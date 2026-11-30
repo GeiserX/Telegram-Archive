@@ -11,9 +11,12 @@
     <meta name="theme-color" content="#17212b" media="(prefers-color-scheme: dark)">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-title" content="TG Archive">
+    <meta name="application-name" content="Telegram Archive">
+    <meta name="mobile-web-app-capable" content="yes">
     <link rel="icon" type="image/x-icon" href="/static/favicon.ico">
     <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
-    <link rel="manifest" href="/static/manifest.json">
+    <link rel="manifest" href="/manifest.json">
     <title>Telegram Archive</title>
     <!-- Third-party assets are vendored under /static/vendor (exact versions,
          origin URLs and hashes in VENDOR-MANIFEST.txt there). They run in the
@@ -6572,6 +6575,14 @@
 
 <body class="bg-tg-header text-tg-ink h-screen overflow-hidden">
     <div id="app" v-cloak class="w-full h-full">
+        <!-- Offline banner: the service worker can show the cached app shell,
+             but the archive's API and media are deliberately not cached. -->
+        <div v-if="!isOnline" role="status"
+            class="fixed top-0 inset-x-0 z-[60] bg-amber-500 text-black text-xs text-center py-1.5"
+            style="padding-top: env(safe-area-inset-top, 0px);">
+            Offline — showing the cached app shell
+        </div>
+
         <!-- Only the first session check: a sign-in attempt keeps the form mounted. -->
         <div v-if="checkingSession"
             role="status" class="fixed inset-0 grid place-items-center bg-tg-header text-tg-muted">
@@ -6591,14 +6602,17 @@
                 </div>
 
                 <h1 class="text-3xl font-bold mb-2 text-center text-tg-ink">Telegram Archive</h1>
-                <p class="text-sm text-tg-warning mb-8 text-center" v-if="authCheckFailed">
+                <p class="text-sm text-tg-warning mb-8 text-center" v-if="!isOnline">
+                    You are offline. Reconnect to load the archive.
+                </p>
+                <p class="text-sm text-tg-warning mb-8 text-center" v-else-if="authCheckFailed">
                     Could not verify authentication. Try opening in your browser instead of in-app.
                 </p>
                 <p class="text-sm text-tg-muted mb-8 text-center" v-else>
                     Sign in to access your backup
                 </p>
 
-                <form @submit.prevent="performLogin" class="space-y-5">
+                <form v-if="isOnline" @submit.prevent="performLogin" class="space-y-5">
                     <!-- Login mode toggle -->
                     <!-- A segmented control: a field-coloured track with a raised thumb
                          under the chosen method. -->
@@ -6643,6 +6657,15 @@
                         Sign in with single sign-on
                     </a>
                 </form>
+                <div v-else class="text-center">
+                    <p class="text-sm text-tg-muted mb-4">
+                        The app shell is cached. Reconnect to sign in and load the archive.
+                    </p>
+                    <button @click="reloadPage" type="button"
+                        class="w-full bg-tg-accent-strong text-tg-on-accent hover:bg-tg-accent-hover rounded-xl py-3 font-semibold transition">
+                        Retry
+                    </button>
+                </div>
             </div>
         </div>
 
@@ -6682,6 +6705,13 @@
                                 <span class="truncate">{{ sidebarStatus.text }}</span>
                             </p>
                         </div>
+                        <!-- PWA install: Android/desktop Chrome/Edge expose a
+                             one-shot beforeinstallprompt; iOS and Safari get
+                             manual Add to Home Screen / Add to Dock steps. -->
+                        <button v-if="canShowInstall" @click="promptInstall" type="button"
+                            class="sidebar-icon-btn" title="Install app" aria-label="Install app">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+                        </button>
                         <!-- What changed: the archive's own feed of deletions, edits and
                              transcripts. A list with a small clock, close to Telegram's
                              Recent Actions: never the clock with an arrow, which means
@@ -7440,7 +7470,7 @@
                         class="chat-header relative bg-tg-header border-b border-tg-border flex items-center justify-between gap-2 z-10">
                         <div class="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
                             <!-- Back Button (mobile only) -->
-                            <button type="button" aria-label="Back" @click="currentNav.type === 'chat' && currentNav.topicId ? navigateBack() : closeChat()"
+                            <button type="button" aria-label="Back" @click="closeChatFromHeader()"
                                 class="tap-target md:hidden p-2 -ml-2 text-tg-bar-icon hover:text-tg-ink">
                                 <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
@@ -9672,7 +9702,7 @@
             <video v-else-if="lightboxMedia && isLightboxVideo(lightboxMedia)"
                 :src="getMediaUrl(lightboxMedia)"
                 class="max-h-[90vh] max-w-[100vw] sm:max-w-[90vw] object-contain"
-                controls autoplay
+                controls autoplay playsinline webkit-playsinline
                 @click.stop>
             </video>
 
@@ -10097,6 +10127,43 @@
             </section>
         </div>
 
+        <!-- PWA install instructions: Android/desktop Chrome/Edge use the
+             captured beforeinstallprompt; iOS and Safari have no such event,
+             so the shared install button opens this instead. -->
+        <div v-if="installHintOpen" class="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+            @click.self="installHintOpen = false">
+            <div role="dialog" aria-modal="true" aria-labelledby="install-hint-title"
+                class="bg-tg-sidebar border border-tg-n700 rounded-lg w-full max-w-md p-6">
+                <div class="flex items-start justify-between gap-4">
+                    <h2 id="install-hint-title" class="text-lg font-semibold text-tg-ink">Install Telegram Archive</h2>
+                    <button @click="installHintOpen = false" type="button" aria-label="Close install instructions"
+                        class="text-tg-n400 hover:text-tg-ink p-1">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" class="w-5 h-5" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+                    </button>
+                </div>
+                <div class="mt-4 text-sm text-tg-n300 space-y-3">
+                    <p v-if="isIosSafari">
+                        Open the Share menu, then choose <strong>Add to Home Screen</strong>.
+                    </p>
+                    <p v-else-if="isDesktopSafari">
+                        In Safari, choose <strong>File → Add to Dock</strong>.
+                    </p>
+                    <p v-else>
+                        Open the browser menu and choose <strong>Install app</strong> or
+                        <strong>Add to Home screen</strong>.
+                    </p>
+                    <p class="text-xs text-tg-muted">
+                        The app opens in its own window. Offline mode shows the cached app shell;
+                        messages and media are never cached.
+                    </p>
+                </div>
+                <button @click="installHintOpen = false" type="button"
+                    class="mt-5 w-full bg-tg-accent-strong text-tg-on-accent hover:opacity-90 rounded-lg py-2.5 font-medium transition">
+                    Got it
+                </button>
+            </div>
+        </div>
+
         <!-- Toast notification for background failures -->
         <div v-if="toastMessage" role="status" aria-live="polite" aria-atomic="true"
             class="fixed bottom-6 left-1/2 -translate-x-1/2 w-max max-w-[90vw] break-words bg-tg-n900 text-tg-ink text-sm px-4 py-2 rounded-lg shadow-lg z-[9999]">
@@ -10106,6 +10173,27 @@
 
     <script>
         const { createApp, ref, computed, onMounted, onUpdated, watch, nextTick } = Vue
+
+        // Chrome/Edge fire beforeinstallprompt once the manifest, worker and
+        // secure origin all qualify. Capture it before Vue mounts so the event
+        // is not missed; the app subscribes for later changes. The event is a
+        // one-shot prompt, so it is cleared after use.
+        const pwaInstall = {
+            promptEvent: null,
+            subscribers: new Set(),
+        }
+        const notifyPwaInstall = () => {
+            for (const subscriber of pwaInstall.subscribers) subscriber()
+        }
+        window.addEventListener('beforeinstallprompt', (event) => {
+            event.preventDefault()
+            pwaInstall.promptEvent = event
+            notifyPwaInstall()
+        })
+        window.addEventListener('appinstalled', () => {
+            pwaInstall.promptEvent = null
+            notifyPwaInstall()
+        })
 
         createApp({
             setup() {
@@ -10634,6 +10722,47 @@
                 const userRole = ref('')
                 const currentUsername = ref('')
                 const noDownload = ref(false)
+
+                // PWA install state and offline app-shell state. The install
+                // event itself is captured before Vue mounts; this only mirrors
+                // it and subscribes to later appinstalled changes.
+                const installAvailable = ref(!!pwaInstall.promptEvent)
+                const installHintOpen = ref(false)
+                const isOnline = ref(navigator.onLine !== false)
+                const isStandalone = ref(
+                    (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+                    window.navigator.standalone === true
+                )
+                const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent || '') ||
+                    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+                const isIosSafari = isIos &&
+                    /Safari/.test(navigator.userAgent || '') &&
+                    !/CriOS|FxiOS|EdgiOS/.test(navigator.userAgent || '')
+                const isDesktopSafari = !isIos &&
+                    /Safari/.test(navigator.userAgent || '') &&
+                    !/Chrome|Chromium|CriOS|Edg|OPR|Firefox|FxiOS/.test(navigator.userAgent || '')
+                const canShowInstall = computed(() =>
+                    !isStandalone.value && (installAvailable.value || isIosSafari || isDesktopSafari)
+                )
+                pwaInstall.subscribers.add(() => {
+                    installAvailable.value = !!pwaInstall.promptEvent
+                })
+                const promptInstall = async () => {
+                    const event = pwaInstall.promptEvent
+                    if (event) {
+                        // The event is one-shot: clear it before prompting so a
+                        // second tap cannot call prompt() again.
+                        pwaInstall.promptEvent = null
+                        installAvailable.value = false
+                        event.prompt()
+                        try {
+                            await event.userChoice
+                        } catch (e) { /* the user dismissed or the browser refused */ }
+                        return
+                    }
+                    installHintOpen.value = true
+                }
+                const reloadPage = () => window.location.reload()
 
                 // Accounts (8.12). Since 8.0 one archive can hold several Telegram
                 // accounts, and a chat row now names the accounts it belongs to as
@@ -13418,11 +13547,20 @@
                     await Promise.all([loadAccounts(), loadTranscriptionState(), loadStats()])
                     // A shared link opens beside the sidebar. Neither waits for the
                     // other, and the sidebar loaders never touch the open chat.
-                    const link = openLinkedMessage()
-                    await Promise.all([loadChats(), loadFolders(), loadArchivedCount()])
-                    checkNewChanges()
-                    setupInfiniteScroll()
-                    await link
+                    // Do not create the app's Back guard until the deep-link URL
+                    // has been scrubbed: pushing it first would leave the guard's
+                    // entry carrying ?chat=... and make Back reload it.
+                    appGuardSuppressed = true
+                    try {
+                        const link = openLinkedMessage()
+                        await Promise.all([loadChats(), loadFolders(), loadArchivedCount()])
+                        checkNewChanges()
+                        setupInfiniteScroll()
+                        await link
+                    } finally {
+                        appGuardSuppressed = false
+                        syncAppGuard()
+                    }
                 }
 
                 // Auth check on mount
@@ -13454,6 +13592,22 @@
                         // onmessage= assignment or startMessages() does — so without
                         // this call a click posted during page load sat queued forever.
                         navigator.serviceWorker.startMessages?.()
+                    }
+
+                    // Offline state drives the shell banner and the login page's
+                    // "reconnect" message. Listen once; the refs are read by the
+                    // template, not by a one-shot fetch.
+                    const refreshOnline = () => { isOnline.value = navigator.onLine !== false }
+                    window.addEventListener('online', refreshOnline)
+                    window.addEventListener('offline', refreshOnline)
+                    refreshOnline()
+                    if (window.matchMedia) {
+                        const standaloneQuery = window.matchMedia('(display-mode: standalone)')
+                        const onStandaloneChange = () => {
+                            isStandalone.value = !!standaloneQuery.matches || window.navigator.standalone === true
+                        }
+                        if (standaloneQuery.addEventListener) standaloneQuery.addEventListener('change', onStandaloneChange)
+                        else if (standaloneQuery.addListener) standaloneQuery.addListener(onStandaloneChange)
                     }
 
                     try {
@@ -13534,10 +13688,14 @@
                             // Still show login form so user can try
                         }
                     } catch (e) {
-                        // On network error, mark as failed (likely in-app browser issue)
+                        // A network failure is the offline case: the SW can
+                        // serve the shell, but /api/auth/check is network-only.
+                        // Do not show a password form that cannot work.
                         console.error('[DEBUG] Auth check error:', e.message)
+                        isOnline.value = false
                         authCheckFailed.value = true
-                        // Show login form so user can try
+                        // Show the offline state (or the login form if the
+                        // browser replaced onLine but the request failed).
                     } finally {
                         checkingSession.value = false
                         loadingAuth.value = false
@@ -13799,8 +13957,9 @@
                         pushSubscribed: pushSubscribed.value
                     })
 
-                    // Register service worker (required for both basic and push notifications)
-                    if ('serviceWorker' in navigator && (notificationsEnabled.value || pushEnabled.value)) {
+                    // Register the service worker always: it provides the PWA
+                    // app shell and offline fallback, not only push notifications.
+                    if ('serviceWorker' in navigator) {
                         try {
                             const registration = await navigator.serviceWorker.register('/sw.js', { scope: '/' })
                             console.log('[SW] Service worker registered with scope:', registration.scope)
@@ -21093,6 +21252,215 @@
                     } catch (e) { adminSessionsError.value = 'Network error' }
                 }
 
+                // ---- App Back / browser history ---------------------------------
+                // The viewer renders every screen by swapping Vue state, not by
+                // navigating documents. A phone Back press therefore used to leave
+                // the whole viewer. Keep ONE history entry while any back-able
+                // view is open: Back consumes it, closes the topmost view, and
+                // the watcher arms a fresh entry if more views remain. In-app
+                // close buttons mutate state as before; the watcher drops the
+                // entry when the last view closes. This also keeps the history
+                // from gaining a dead entry per chat, gallery, panel or modal.
+                let appGuardActive = false
+                let appGuardClosing = false
+                let appGuardSuppressed = false
+
+                const ensureAppGuard = () => {
+                    if (appGuardSuppressed || appGuardActive || !hasAppBack.value) return
+                    try {
+                        window.history.pushState(
+                            Object.assign({}, window.history.state, { tgAppGuard: true }),
+                            ''
+                        )
+                        appGuardActive = true
+                    } catch (e) {
+                        // A browser that refuses pushState still has every in-app
+                        // close button; Back simply keeps its previous behaviour.
+                        appGuardActive = false
+                    }
+                }
+
+                const dropAppGuard = () => {
+                    if (!appGuardActive) return
+                    appGuardActive = false
+                    appGuardClosing = true
+                    try {
+                        window.history.back()
+                    } catch (e) {
+                        appGuardClosing = false
+                    }
+                }
+
+                const syncAppGuard = () => {
+                    if (hasAppBack.value) ensureAppGuard()
+                    else dropAppGuard()
+                }
+
+                // Closing a chat is more than clearing selectedChat: the side
+                // panels that were rendering it must close first, and the 3s
+                // polling loop must stop.
+                const closeSelectedChat = () => {
+                    if (!selectedChat.value) return
+                    if (showMediaGallery.value) showMediaGallery.value = false
+                    if (showInfoPanel.value) closeInfoPanel()
+                    if (showPinnedOnly.value) closePinnedView()
+                    if (chatSearchOpen.value) closeChatSearch()
+                    closeChat()
+                    selectedPaneTopic.value = null
+                    selectedMessage.value = null
+                    stopMessageRefresh()
+                }
+
+                // The chat header's own Back arrow. It closes the chat (or pops
+                // the topic view) rather than the topmost modal, so it matches
+                // the arrow's placement; browser Back still uses handleAppBack().
+                const closeChatFromHeader = () => {
+                    if (showMediaGallery.value) showMediaGallery.value = false
+                    if (currentNav.value.type === 'chat' && currentNav.value.topicId) {
+                        navigateBack()
+                        return
+                    }
+                    closeSelectedChat()
+                }
+
+                // One ordered list of the app's back-able views. The order follows
+                // the visual stacking: overlays before panels, panels before the
+                // chat, the chat before the chat-list filter under it.
+                const handleAppBack = () => {
+                    if (confirmState.value) {
+                        settleConfirm(false)
+                        return true
+                    }
+                    if (lightboxOpen.value) {
+                        closeLightbox()
+                        return true
+                    }
+                    if (installHintOpen.value) {
+                        installHintOpen.value = false
+                        return true
+                    }
+                    if (mainMenuOpen.value) {
+                        if (mainMenuPage.value !== 'main') openMainMenuPage('main')
+                        else closeMainMenu()
+                        return true
+                    }
+                    if (showDatePickerModal.value) {
+                        closeDatePicker()
+                        return true
+                    }
+                    if (showExportModal.value) {
+                        showExportModal.value = false
+                        return true
+                    }
+                    if (showAdminPanel.value) {
+                        showAdminPanel.value = false
+                        return true
+                    }
+                    if (tagView.value) {
+                        closeTagView()
+                        return true
+                    }
+                    if (versionsMessage.value) {
+                        closeVersionsPanel()
+                        return true
+                    }
+                    if (senderInfoMessage.value) {
+                        closeSenderInfo()
+                        return true
+                    }
+                    if (showMediaGallery.value) {
+                        showMediaGallery.value = false
+                        return true
+                    }
+                    if (showInfoPanel.value && selectedChat.value) {
+                        closeInfoPanel()
+                        return true
+                    }
+                    if (chatSearchOpen.value || messageSearchQuery.value.trim()) {
+                        closeChatSearch()
+                        return true
+                    }
+                    if (searchActive.value) {
+                        clearSearch()
+                        return true
+                    }
+                    if (showPinnedOnly.value) {
+                        closePinnedView()
+                        return true
+                    }
+                    if (showChangesFeed.value) {
+                        closeChangesFeed()
+                        return true
+                    }
+                    if (currentNav.value.type === 'chat' && currentNav.value.topicId) {
+                        navigateBack()
+                        return true
+                    }
+                    if (currentNav.value.type === 'topics') {
+                        navigateBackToChats()
+                        return true
+                    }
+                    if (selectedChat.value) {
+                        closeSelectedChat()
+                        return true
+                    }
+                    if (currentNav.value.type === 'chatList' && navStack.value.length > 1) {
+                        navigateBack()
+                        return true
+                    }
+                    if (navStack.value.length > 1) {
+                        navigateBack()
+                        return true
+                    }
+                    return false
+                }
+
+                // True while any view that Back should close is open. Keep this
+                // in sync with the template conditions: an info panel without a
+                // selected chat is hidden, so it must not count as a view.
+                const hasAppBack = computed(() => {
+                    return !!(
+                        confirmState.value ||
+                        lightboxOpen.value ||
+                        installHintOpen.value ||
+                        showDatePickerModal.value ||
+                        showExportModal.value ||
+                        showAdminPanel.value ||
+                        tagView.value ||
+                        versionsMessage.value ||
+                        senderInfoMessage.value ||
+                        showMediaGallery.value ||
+                        (showInfoPanel.value && selectedChat.value) ||
+                        chatSearchOpen.value ||
+                        messageSearchQuery.value.trim() ||
+                        searchActive.value ||
+                        showPinnedOnly.value ||
+                        showChangesFeed.value ||
+                        mainMenuOpen.value ||
+                        selectedChat.value ||
+                        navStack.value.length > 1
+                    )
+                })
+
+                watch(hasAppBack, (open) => {
+                    if (open) ensureAppGuard()
+                    else dropAppGuard()
+                })
+
+                // Browser/Android/iOS Back. The guard entry is gone by the time
+                // popstate fires; close exactly one view and re-arm if more remain.
+                window.addEventListener('popstate', () => {
+                    if (appGuardClosing) {
+                        appGuardClosing = false
+                        return
+                    }
+                    const hadGuard = appGuardActive
+                    appGuardActive = false
+                    if (!hadGuard) return
+                    handleAppBack()
+                    if (hasAppBack.value) ensureAppGuard()
+                })
+
                 return {
                     roundVideoHint,
                     toggleRoundVideoSound,
@@ -21112,6 +21480,14 @@
                     selectedChat,
                     selectedPaneTopic,
                     selectedMessage,
+                    closeChatFromHeader,
+                    isOnline,
+                    canShowInstall,
+                    installHintOpen,
+                    isIosSafari,
+                    isDesktopSafari,
+                    promptInstall,
+                    reloadPage,
                     showInfoPanel,
                     infoPanelToggleBtn,
                     infoPanelCloseBtn,

@@ -8,13 +8,41 @@
  * - Handling notification clicks (opening the relevant chat)
  */
 
-const CACHE_NAME = 'telegram-archive-v1';
+// The app shell cache. Bump this string whenever the template or a precached
+// asset changes; the new worker then installs the new shell and drops the old
+// cache. The archive's messages and media are NEVER cached here.
+const SHELL_CACHE = 'telegram-archive-shell-9.11.0-pwa-port2';
 
-// Install event - cache essential files
+// Everything needed to show the login/app shell and an offline notice. Vendor
+// scripts are versioned filenames, so cache-first is safe for them.
+const SHELL_ASSETS = [
+    '/',
+    '/manifest.json',
+    '/static/icon-192.png',
+    '/static/icon-512.png',
+    '/static/apple-touch-icon.png',
+    '/static/favicon.ico',
+    '/static/vendor/vue-3.5.41.global.prod.js',
+    '/static/vendor/tailwindcss-play-3.4.17.js',
+    '/static/vendor/moment-2.29.4.min.js',
+    '/static/vendor/moment-timezone-with-data-1970-2030-0.5.43.min.js',
+    '/static/vendor/flatpickr-4.6.13.min.js',
+    '/static/vendor/flatpickr-4.6.13.min.css',
+    '/static/vendor/lottie_light_canvas-5.13.0.min.js',
+    '/static/wallpapers/pattern-dark.svg',
+    '/static/wallpapers/pattern-light.svg',
+];
+
+// Install event - precache the app shell, then activate immediately.
 self.addEventListener('install', (event) => {
     console.log('[SW] Installing service worker');
-    // Skip waiting to activate immediately
-    self.skipWaiting();
+    event.waitUntil(
+        caches.open(SHELL_CACHE)
+            .then((cache) => Promise.all(
+                SHELL_ASSETS.map((url) => cache.add(url).catch(() => {}))
+            ))
+            .then(() => self.skipWaiting())
+    );
 });
 
 // Activate event - clean up old caches
@@ -24,13 +52,70 @@ self.addEventListener('activate', (event) => {
         caches.keys().then((cacheNames) => {
             return Promise.all(
                 cacheNames
-                    .filter((name) => name !== CACHE_NAME)
+                    .filter((name) => name !== SHELL_CACHE)
                     .map((name) => caches.delete(name))
             );
         })
     );
     // Take control of all pages immediately
     self.clients.claim();
+});
+
+// Fetch event - app shell and static assets only. The archive is private:
+// /api, /media, /auth and /ws are deliberately network-only, so a cached shell
+// can never expose messages, credentials or media on a shared device.
+self.addEventListener('fetch', (event) => {
+    const request = event.request;
+    if (request.method !== 'GET') return;
+
+    const url = new URL(request.url);
+    if (url.origin !== self.location.origin) return;
+
+    // The worker itself must always be fetched from the server so an update
+    // is not delayed by its own cache. API, media, auth and WebSocket traffic
+    // never enters Cache Storage.
+    if (url.pathname === '/sw.js' ||
+        url.pathname.startsWith('/api/') ||
+        url.pathname.startsWith('/media/') ||
+        url.pathname.startsWith('/auth/') ||
+        url.pathname.startsWith('/ws/')) {
+        return;
+    }
+
+    // A navigation is network-first: online users always get the newest shell,
+    // offline users get the last one. The cached response is keyed on '/', so a
+    // deep link (?chat=..., ?theme=...) keeps its URL while rendering the shell.
+    if (request.mode === 'navigate') {
+        event.respondWith(
+            fetch(request)
+                .then((response) => {
+                    if (response.ok) {
+                        const copy = response.clone();
+                        caches.open(SHELL_CACHE).then((cache) => cache.put('/', copy));
+                    }
+                    return response;
+                })
+                .catch(() => caches.match('/'))
+        );
+        return;
+    }
+
+    // Versioned static assets are immutable; cache-first keeps the shell fast
+    // and usable offline. The shell cache version controls replacement.
+    if (url.pathname.startsWith('/static/')) {
+        event.respondWith(
+            caches.match(request).then((cached) => {
+                if (cached) return cached;
+                return fetch(request).then((response) => {
+                    if (response.ok) {
+                        const copy = response.clone();
+                        caches.open(SHELL_CACHE).then((cache) => cache.put(request, copy));
+                    }
+                    return response;
+                });
+            })
+        );
+    }
 });
 
 // Push event - handle incoming push notifications

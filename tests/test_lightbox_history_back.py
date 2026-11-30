@@ -1,0 +1,301 @@
+"""The app's Back guard: phone Back closes one view and stays in the archive.
+
+The viewer renders chat list, chat, topics, gallery, info panel and modals by
+swapping Vue state, so without a history entry a phone's Back button leaves the
+whole document. The viewer keeps ONE guard entry while any back-able view is
+open; Back consumes it, closes the topmost view, and re-arms if more remain.
+Using an in-app close button mutates state as before, and the watcher drops the
+guard when the last view closes.
+"""
+
+from pathlib import Path
+
+from test_frontend_audit_fixes import _run_node
+
+INDEX_HTML = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "templates" / "index.html"
+GUARD_START = "                // ---- App Back / browser history"
+GUARD_END = "                return {"
+
+PRELUDE = r"""
+"use strict";
+const assert = require('node:assert/strict');
+const ref = value => ({ value });
+const computed = getter => ({ get value() { return getter(); } });
+const watched = [];
+const watch = (source, cb) => watched.push({ source, cb });
+const historyCalls = { pushes: 0, backs: 0, states: [] };
+let popstateHandler = null;
+const window = {
+    history: {
+        state: {},
+        pushState(state, title) {
+            this.state = state;
+            historyCalls.pushes += 1;
+            historyCalls.states.push(state);
+        },
+        back() { historyCalls.backs += 1; },
+    },
+    addEventListener(type, fn) {
+        if (type === 'popstate') popstateHandler = fn;
+    },
+};
+const confirmState = ref(null);
+const settleConfirm = (v) => { confirmState.value = null; };
+const lightboxOpen = ref(false);
+const installHintOpen = ref(false);
+const showDatePickerModal = ref(false);
+const showExportModal = ref(false);
+const showAdminPanel = ref(false);
+const tagView = ref(null);
+const versionsMessage = ref(null);
+const senderInfoMessage = ref(null);
+const showMediaGallery = ref(false);
+const showInfoPanel = ref(false);
+const chatSearchOpen = ref(false);
+const messageSearchQuery = ref('');
+const selectedChat = ref(null);
+const selectedPaneTopic = ref(null);
+const selectedMessage = ref(null);
+const searchQuery = ref('');
+const searchActive = computed(() => searchQuery.value.trim().length > 0);
+const showPinnedOnly = ref(false);
+const showChangesFeed = ref(false);
+const mainMenuOpen = ref(false);
+const mainMenuPage = ref('main');
+const navStack = ref([{ type: 'chatList', filter: 'all' }]);
+const currentNav = computed(() => navStack.value[navStack.value.length - 1]);
+const closeLightbox = () => { lightboxOpen.value = false; };
+const closeDatePicker = () => { showDatePickerModal.value = false; };
+const closeTagView = () => { tagView.value = null; };
+const closeVersionsPanel = () => { versionsMessage.value = null; };
+const closeSenderInfo = () => { senderInfoMessage.value = null; };
+const closePinnedView = () => { showPinnedOnly.value = false; };
+const closeInfoPanel = () => { showInfoPanel.value = false; };
+const closeChangesFeed = () => { showChangesFeed.value = false; };
+const closeMainMenu = () => { mainMenuOpen.value = false; };
+const openMainMenuPage = (page) => { mainMenuPage.value = page; };
+const closeChatSearch = async () => {
+    chatSearchOpen.value = false;
+    messageSearchQuery.value = '';
+};
+const clearSearch = () => { searchQuery.value = ''; };
+const stopMessageRefresh = () => {};
+const closeChat = () => { selectedChat.value = null; };
+const navigateBack = () => {
+    if (navStack.value.length > 1) navStack.value.pop();
+};
+const navigateBackToChats = () => {
+    navStack.value = [navStack.value[0]];
+};
+const runAppWatch = () => {
+    const watcher = watched[0];
+    watcher.cb(watcher.source.value);
+};
+"""
+
+
+def _guard_script(body: str) -> str:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    start = html.index(GUARD_START)
+    end = html.index(GUARD_END, start)
+    guard = html[start:end]
+    return "\n".join(
+        [
+            PRELUDE,
+            guard,
+            body,
+            """
+const fail = (error) => {
+    process.stderr.write(`${error.stack}\\n`);
+    process.exitCode = 1;
+};
+Promise.resolve().then(async () => {
+    // body runs above; nothing to await unless a test needs it
+}).catch(fail);
+""",
+        ]
+    )
+
+
+def test_lightbox_video_plays_inline_on_a_phone() -> None:
+    """Without playsinline iOS/Android can take the video fullscreen on open.
+
+    The first Back then only leaves fullscreen, which still feels like the
+    player swallowing the gesture; inline playback keeps the lightbox as the
+    view whose Back closes it.
+    """
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    video = html[html.index("<!-- Video -->") :]
+    video = video[: video.index("<!-- Media Info -->")]
+    assert "controls autoplay playsinline" in video
+
+
+def test_one_guard_covers_a_chat_gallery_and_lightbox_in_order() -> None:
+    _run_node(
+        _guard_script(
+            """
+selectedChat.value = { ref: 'c1' };
+runAppWatch();
+assert.equal(historyCalls.pushes, 1, 'opening a chat should arm exactly one guard');
+
+showMediaGallery.value = true;
+runAppWatch();
+assert.equal(historyCalls.pushes, 1, 'a gallery must reuse the open guard');
+
+lightboxOpen.value = true;
+runAppWatch();
+assert.equal(historyCalls.pushes, 1, 'a lightbox must reuse the open guard');
+
+popstateHandler();  // Back: lightbox
+assert.equal(lightboxOpen.value, false);
+assert.equal(historyCalls.pushes, 2, 'the guard is re-armed while the chat remains');
+assert.equal(showMediaGallery.value, true);
+
+popstateHandler();  // Back: gallery
+assert.equal(showMediaGallery.value, false);
+assert.equal(historyCalls.pushes, 3);
+
+popstateHandler();  // Back: chat
+assert.equal(selectedChat.value, null);
+assert.equal(historyCalls.pushes, 3, 'the last view must not re-arm a guard');
+
+popstateHandler();  // Back at root: no app view to close
+assert.equal(historyCalls.pushes, 3);
+assert.equal(historyCalls.backs, 0);
+"""
+        )
+    )
+
+
+def test_in_app_close_keeps_the_guard_until_the_last_view_closes() -> None:
+    _run_node(
+        _guard_script(
+            """
+selectedChat.value = { ref: 'c1' };
+runAppWatch();
+showMediaGallery.value = true;
+runAppWatch();
+assert.equal(historyCalls.pushes, 1);
+
+// Closing the gallery while the chat remains must not pop the guard.
+showMediaGallery.value = false;
+runAppWatch();
+assert.equal(historyCalls.backs, 0);
+assert.equal(appGuardActive, true);
+
+// Closing the last view drops the guard with one history.back().
+selectedChat.value = null;
+runAppWatch();
+assert.equal(historyCalls.backs, 1);
+assert.equal(appGuardActive, false);
+assert.equal(appGuardClosing, true);
+
+popstateHandler();  // the echo from our own history.back()
+assert.equal(appGuardClosing, false);
+assert.equal(historyCalls.backs, 1, 'the echo must not drop a second entry');
+"""
+        )
+    )
+
+
+def test_back_closes_a_root_modal_without_rearming() -> None:
+    _run_node(
+        _guard_script(
+            """
+showAdminPanel.value = true;
+runAppWatch();
+assert.equal(historyCalls.pushes, 1);
+
+popstateHandler();
+assert.equal(showAdminPanel.value, false);
+assert.equal(historyCalls.pushes, 1, 'nothing remained, so no new guard');
+assert.equal(historyCalls.backs, 0);
+"""
+        )
+    )
+
+
+def test_back_order_is_lightbox_gallery_info_chat() -> None:
+    _run_node(
+        _guard_script(
+            """
+selectedChat.value = { ref: 'c1' };
+showInfoPanel.value = true;
+showMediaGallery.value = true;
+lightboxOpen.value = true;
+runAppWatch();
+assert.equal(historyCalls.pushes, 1);
+
+popstateHandler();  // lightbox
+assert.equal(lightboxOpen.value, false);
+popstateHandler();  // gallery
+assert.equal(showMediaGallery.value, false);
+popstateHandler();  // info panel
+assert.equal(showInfoPanel.value, false);
+popstateHandler();  // chat
+assert.equal(selectedChat.value, null);
+assert.equal(historyCalls.pushes, 4);
+"""
+        )
+    )
+
+
+def test_search_and_pinned_views_are_backable() -> None:
+    _run_node(
+        _guard_script(
+            """
+searchQuery.value = 'holiday';
+runAppWatch();
+assert.equal(historyCalls.pushes, 1);
+popstateHandler();
+assert.equal(searchQuery.value, '', 'Back must clear the chat-list search');
+assert.equal(historyCalls.pushes, 1, 'root has no guard to re-arm');
+
+selectedChat.value = { ref: 'c1' };
+showPinnedOnly.value = true;
+runAppWatch();
+assert.equal(historyCalls.pushes, 2);
+popstateHandler();
+assert.equal(showPinnedOnly.value, false);
+assert.equal(historyCalls.pushes, 3, 'the chat is still open');
+popstateHandler();
+assert.equal(selectedChat.value, null);
+assert.equal(historyCalls.pushes, 3);
+"""
+        )
+    )
+
+
+def test_deep_link_suppression_does_not_push_before_url_cleanup() -> None:
+    _run_node(
+        _guard_script(
+            """
+selectedChat.value = { ref: 'c1' };
+appGuardSuppressed = true;
+ensureAppGuard();
+assert.equal(historyCalls.pushes, 0, 'the deep link must be scrubbed before the guard');
+appGuardSuppressed = false;
+syncAppGuard();
+assert.equal(historyCalls.pushes, 1);
+"""
+        )
+    )
+
+
+def test_chat_header_back_closes_the_gallery_before_the_chat() -> None:
+    _run_node(
+        _guard_script(
+            """
+selectedChat.value = { ref: 'c1' };
+showMediaGallery.value = true;
+runAppWatch();
+assert.equal(historyCalls.pushes, 1);
+
+closeChatFromHeader();
+assert.equal(showMediaGallery.value, false);
+assert.equal(selectedChat.value, null);
+runAppWatch();
+assert.equal(historyCalls.backs, 1, 'the last view closed, so the guard is dropped');
+"""
+        )
+    )
