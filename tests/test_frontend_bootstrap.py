@@ -5870,7 +5870,18 @@ class TestArchivedChatsEntry(unittest.TestCase):
         html = INDEX_HTML.read_text(encoding="utf-8")
         empty = re.search(r'v-else-if="(filteredChats\.length === 0[^"]*)"', html)
         self.assertIsNotNone(empty)
-        self.assertIn("showArchivedEntry", empty.group(1))
+        # Run the real condition: with an empty list, the note must hide when the
+        # row shows and appear when it does not.
+        prelude = "const filteredChats = []; const chatsError = ''; const searchActive = false;\n"
+        cond = empty.group(1)
+        out = _run_setup_program(
+            html,
+            (),
+            prelude,
+            "const showArchivedEntry = true; const a = " + cond + ";\n"
+            "console.log(JSON.stringify([a, (() => { const showArchivedEntry = false; return " + cond + " })()]))",
+        )
+        self.assertEqual(out, [False, True])
         self.assertIn('v-if="showArchivedEntry"', html)
         self.assertIsNotNone(re.search(r"^\s+showArchivedEntry,\s*$", html, re.MULTILINE))
 
@@ -5882,6 +5893,7 @@ class TestArchivedChatsEntry(unittest.TestCase):
             "const archivedCount = ref(0);\n"
             "const currentNav = ref({ type: 'chatList', filter: 'all' });\n"
             "const searchQuery = ref('');\n"
+            "const searchActive = computed(() => searchQuery.value.trim().length > 0);\n"
         )
         out = _run_setup_helpers(
             html,

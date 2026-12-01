@@ -10908,7 +10908,7 @@
                 // one archived chat), so the empty state yields to this predicate
                 // instead of swallowing the row.
                 const showArchivedEntry = computed(
-                    () => archivedCount.value > 0 && currentNav.value.filter === 'all' && !searchQuery.value.trim()
+                    () => archivedCount.value > 0 && currentNav.value.filter === 'all' && !searchActive.value
                 )
                 const activeTopicId = () => {
                     const topicId = selectedPaneTopic.value?.id
