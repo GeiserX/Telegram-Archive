@@ -15378,10 +15378,18 @@
 
                 // The phone's Back button: back to the chat list. Like a view pick, it
                 // ends the outline and the centering, and abandons a link that is still
-                // opening, so a refresh does not reopen the chat the reader left.
+                // opening, so a refresh does not reopen the chat the reader left. The
+                // panels that show the chat close with it, and its 3 s refresh stops.
                 const closeChat = () => {
                     noteViewPick()
+                    if (showMediaGallery.value) showMediaGallery.value = false
+                    if (showInfoPanel.value) closeInfoPanel()
+                    if (showPinnedOnly.value) closePinnedView()
+                    if (chatSearchOpen.value) closeChatSearch()
                     selectedChat.value = null
+                    selectedPaneTopic.value = null
+                    selectedMessage.value = null
+                    stopMessageRefresh()
                 }
 
                 const loadMessagesAroundId = async (messageId, externalGuard = null) => {
@@ -21146,21 +21154,6 @@
                     else dropAppGuard()
                 }
 
-                // Closing a chat is more than clearing selectedChat: the side
-                // panels that were rendering it must close first, and the 3s
-                // polling loop must stop.
-                const closeSelectedChat = () => {
-                    if (!selectedChat.value) return
-                    if (showMediaGallery.value) showMediaGallery.value = false
-                    if (showInfoPanel.value) closeInfoPanel()
-                    if (showPinnedOnly.value) closePinnedView()
-                    if (chatSearchOpen.value) closeChatSearch()
-                    closeChat()
-                    selectedPaneTopic.value = null
-                    selectedMessage.value = null
-                    stopMessageRefresh()
-                }
-
                 // The chat header's own Back arrow. It closes the chat (or pops
                 // the topic view) rather than the topmost modal, so it matches
                 // the arrow's placement; browser Back still uses handleAppBack().
@@ -21170,7 +21163,7 @@
                         navigateBack()
                         return
                     }
-                    closeSelectedChat()
+                    closeChat()
                 }
 
                 // The views Back can close, as [isOpen, close] pairs, topmost
@@ -21200,7 +21193,7 @@
                     [() => showChangesFeed.value, () => closeChangesFeed()],
                     [() => currentNav.value.type === 'chat' && currentNav.value.topicId, () => navigateBack()],
                     [() => currentNav.value.type === 'topics', () => navigateBackToChats()],
-                    [() => selectedChat.value, () => closeSelectedChat()],
+                    [() => selectedChat.value, () => closeChat()],
                     [() => navStack.value.length > 1, () => navigateBack()],
                 ]
 

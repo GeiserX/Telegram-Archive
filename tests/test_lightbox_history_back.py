@@ -11,6 +11,7 @@ guard when the last view closes.
 from pathlib import Path
 
 from test_frontend_audit_fixes import _run_node
+from test_frontend_bootstrap import _setup_slice
 
 INDEX_HTML = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "templates" / "index.html"
 GUARD_START = "                // ---- App Back / browser history"
@@ -456,5 +457,47 @@ assert.ok(!(window.history.state && window.history.state.tgAppGuard), 'the page 
 pressBack();
 assert.equal(leftApp, true, 'Back leaves the archive at once');
 """
+        )
+    )
+
+
+def test_closing_a_chat_closes_its_panels_and_stops_its_refresh() -> None:
+    # Every way out of a chat goes through closeChat: the header arrow, phone
+    # Back and the link tests. The panels that show the chat close with it.
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    _run_node(
+        "\n".join(
+            [
+                """
+"use strict";
+const assert = require('node:assert/strict');
+const ref = value => ({ value });
+const CALLS = [];
+const noteViewPick = () => CALLS.push('noteViewPick');
+const selectedChat = ref({ ref: 'c1' });
+const selectedPaneTopic = ref({ id: 7 });
+const selectedMessage = ref({ id: 42 });
+const showMediaGallery = ref(true);
+const showInfoPanel = ref(true);
+const showPinnedOnly = ref(true);
+const chatSearchOpen = ref(true);
+const closeInfoPanel = () => { CALLS.push('closeInfoPanel'); showInfoPanel.value = false; };
+const closePinnedView = () => { CALLS.push('closePinnedView'); showPinnedOnly.value = false; };
+const closeChatSearch = async () => { CALLS.push('closeChatSearch'); chatSearchOpen.value = false; };
+const stopMessageRefresh = () => CALLS.push('stopMessageRefresh');
+""",
+                _setup_slice(html, "const closeChat = () =>"),
+                """
+closeChat();
+assert.equal(selectedChat.value, null);
+assert.equal(selectedPaneTopic.value, null);
+assert.equal(selectedMessage.value, null);
+assert.equal(showMediaGallery.value, false);
+assert.equal(showInfoPanel.value, false);
+assert.equal(showPinnedOnly.value, false);
+assert.equal(chatSearchOpen.value, false);
+assert.deepEqual(CALLS, ['noteViewPick', 'closeInfoPanel', 'closePinnedView', 'closeChatSearch', 'stopMessageRefresh']);
+""",
+            ]
         )
     )
