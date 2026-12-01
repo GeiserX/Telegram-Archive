@@ -5856,3 +5856,43 @@ def test_a_deleted_gallery_tile_uses_the_photo_pill():
     assert '<span v-if="item.is_deleted" class="media-tile-badge media-tile-deleted">' in html
     assert ':title="item.is_deleted ? deletedTitle(item) : null"' in html
     assert "deleted_at: m.deleted_at || null," in html
+
+
+@unittest.skipIf(NODE is None, "node executable is not installed")
+class TestArchivedChatsEntry(unittest.TestCase):
+    """A viewer restricted to archived chats has an empty main list.
+
+    The Archived Chats row lived inside the non-empty branch, so it vanished
+    exactly when it was the only way to reach the chat.
+    """
+
+    def test_the_empty_note_yields_to_the_archived_entry(self):
+        html = INDEX_HTML.read_text(encoding="utf-8")
+        empty = re.search(r'v-else-if="(filteredChats\.length === 0[^"]*)"', html)
+        self.assertIsNotNone(empty)
+        self.assertIn("showArchivedEntry", empty.group(1))
+        self.assertIn('v-if="showArchivedEntry"', html)
+        self.assertIsNotNone(re.search(r"^\s+showArchivedEntry,\s*$", html, re.MULTILINE))
+
+    def test_the_entry_shows_only_in_the_all_chats_view(self):
+        html = INDEX_HTML.read_text(encoding="utf-8")
+        prelude = (
+            "const ref = (v) => ({ value: v });\n"
+            "const computed = (fn) => ({ get value() { return fn(); } });\n"
+            "const archivedCount = ref(0);\n"
+            "const currentNav = ref({ type: 'chatList', filter: 'all' });\n"
+            "const searchQuery = ref('');\n"
+        )
+        out = _run_setup_helpers(
+            html,
+            ("const showArchivedEntry = computed(",),
+            "["
+            "showArchivedEntry.value,"
+            "(archivedCount.value = 1, showArchivedEntry.value),"
+            "(currentNav.value = { type: 'chatList', filter: 'archived' }, showArchivedEntry.value),"
+            "(currentNav.value = { type: 'chatList', filter: 'all' }, searchQuery.value = 'query', showArchivedEntry.value),"
+            "(searchQuery.value = '   ', showArchivedEntry.value)"
+            "]",
+            prelude,
+        )
+        self.assertEqual(out, [False, True, False, False, True])
