@@ -24,21 +24,47 @@ const computed = getter => ({ get value() { return getter(); } });
 const watched = [];
 const watch = (source, cb) => watched.push({ source, cb });
 const historyCalls = { pushes: 0, backs: 0, states: [] };
+// A session history like Chromium's: one list of entries and the one the page
+// is on. history.back() is asynchronous, and its target is fixed when it is
+// called: a pushState before the popstate arrives does not move it.
+const entries = [{ state: null }];
+let entryIndex = 0;
+const pendingBacks = [];
+let leftApp = false;
 let popstateHandler = null;
 const window = {
     history: {
-        state: {},
+        get state() { return entries[entryIndex].state; },
         pushState(state, title) {
-            this.state = state;
+            entries.splice(entryIndex + 1);
+            entries.push({ state });
+            entryIndex += 1;
             historyCalls.pushes += 1;
             historyCalls.states.push(state);
         },
-        back() { historyCalls.backs += 1; },
+        replaceState(state, title) { entries[entryIndex] = { state }; },
+        back() {
+            historyCalls.backs += 1;
+            pendingBacks.push(entryIndex - 1);
+        },
     },
     addEventListener(type, fn) {
         if (type === 'popstate') popstateHandler = fn;
     },
 };
+const goTo = (target) => {
+    if (target < 0) { leftApp = true; return; }
+    if (target >= entries.length) return;
+    entryIndex = target;
+    popstateHandler({ state: entries[entryIndex].state });
+};
+// The popstate events of the page's own history.back() calls arrive.
+const deliverHistory = () => {
+    while (pendingBacks.length) goTo(pendingBacks.shift());
+};
+// The reader presses Back (or Forward) once the page is idle.
+const pressBack = () => { deliverHistory(); goTo(entryIndex - 1); deliverHistory(); };
+const pressForward = () => { deliverHistory(); goTo(entryIndex + 1); deliverHistory(); };
 const confirmState = ref(null);
 const settleConfirm = (v) => { confirmState.value = null; };
 const lightboxOpen = ref(false);
@@ -147,20 +173,21 @@ lightboxOpen.value = true;
 runAppWatch();
 assert.equal(historyCalls.pushes, 1, 'a lightbox must reuse the open guard');
 
-popstateHandler();  // Back: lightbox
+pressBack();  // Back: lightbox
 assert.equal(lightboxOpen.value, false);
 assert.equal(historyCalls.pushes, 2, 'the guard is re-armed while the chat remains');
 assert.equal(showMediaGallery.value, true);
 
-popstateHandler();  // Back: gallery
+pressBack();  // Back: gallery
 assert.equal(showMediaGallery.value, false);
 assert.equal(historyCalls.pushes, 3);
 
-popstateHandler();  // Back: chat
+pressBack();  // Back: chat
 assert.equal(selectedChat.value, null);
 assert.equal(historyCalls.pushes, 3, 'the last view must not re-arm a guard');
 
-popstateHandler();  // Back at root: no app view to close
+pressBack();  // Back at root: no app view to close, so it leaves
+assert.equal(leftApp, true);
 assert.equal(historyCalls.pushes, 3);
 assert.equal(historyCalls.backs, 0);
 """
@@ -191,7 +218,7 @@ assert.equal(historyCalls.backs, 1);
 assert.equal(appGuardActive, false);
 assert.equal(appGuardClosing, true);
 
-popstateHandler();  // the echo from our own history.back()
+deliverHistory();  // the echo from our own history.back()
 assert.equal(appGuardClosing, false);
 assert.equal(historyCalls.backs, 1, 'the echo must not drop a second entry');
 """
@@ -207,7 +234,7 @@ showAdminPanel.value = true;
 runAppWatch();
 assert.equal(historyCalls.pushes, 1);
 
-popstateHandler();
+pressBack();
 assert.equal(showAdminPanel.value, false);
 assert.equal(historyCalls.pushes, 1, 'nothing remained, so no new guard');
 assert.equal(historyCalls.backs, 0);
@@ -227,13 +254,13 @@ lightboxOpen.value = true;
 runAppWatch();
 assert.equal(historyCalls.pushes, 1);
 
-popstateHandler();  // lightbox
+pressBack();  // lightbox
 assert.equal(lightboxOpen.value, false);
-popstateHandler();  // gallery
+pressBack();  // gallery
 assert.equal(showMediaGallery.value, false);
-popstateHandler();  // info panel
+pressBack();  // info panel
 assert.equal(showInfoPanel.value, false);
-popstateHandler();  // chat
+pressBack();  // chat
 assert.equal(selectedChat.value, null);
 assert.equal(historyCalls.pushes, 4);
 """
@@ -248,7 +275,7 @@ def test_search_and_pinned_views_are_backable() -> None:
 searchQuery.value = 'holiday';
 runAppWatch();
 assert.equal(historyCalls.pushes, 1);
-popstateHandler();
+pressBack();
 assert.equal(searchQuery.value, '', 'Back must clear the chat-list search');
 assert.equal(historyCalls.pushes, 1, 'root has no guard to re-arm');
 
@@ -256,10 +283,10 @@ selectedChat.value = { ref: 'c1' };
 showPinnedOnly.value = true;
 runAppWatch();
 assert.equal(historyCalls.pushes, 2);
-popstateHandler();
+pressBack();
 assert.equal(showPinnedOnly.value, false);
 assert.equal(historyCalls.pushes, 3, 'the chat is still open');
-popstateHandler();
+pressBack();
 assert.equal(selectedChat.value, null);
 assert.equal(historyCalls.pushes, 3);
 """
@@ -353,6 +380,33 @@ OPENERS.forEach(([name, open], index) => {
     assert.equal(handleAppBack(), true, `${name}: Back closes something`);
     assert.notEqual(topAppBackView(), appBackViews[index], `${name} must close on Back`);
 });
+"""
+        )
+    )
+
+
+def test_a_view_that_opens_while_the_guard_drops_gets_a_new_guard() -> None:
+    # The last view closes, so dropAppGuard calls history.back(). A new view
+    # opens before that popstate arrives. Chromium still goes back to the entry
+    # under the old guard, so the open view needs a new guard, or the next Back
+    # leaves the archive with the view open.
+    _run_node(
+        _guard_script(
+            """
+selectedChat.value = { ref: 'c1' };
+runAppWatch();
+selectedChat.value = null;
+runAppWatch();
+assert.equal(historyCalls.backs, 1, 'closing the last view drops the guard');
+selectedChat.value = { ref: 'c2' };
+runAppWatch();
+deliverHistory();
+assert.equal(window.history.state && window.history.state.tgAppGuard, true, 'the open chat needs a guard entry');
+assert.equal(appGuardActive, true);
+
+pressBack();
+assert.equal(selectedChat.value, null, 'Back closes the chat');
+assert.equal(leftApp, false, 'Back must not leave the archive while a chat is open');
 """
         )
     )

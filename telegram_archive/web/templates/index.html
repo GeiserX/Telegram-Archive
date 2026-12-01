@@ -21225,7 +21225,12 @@
                 // popstate fires; close exactly one view and re-arm if more remain.
                 window.addEventListener('popstate', () => {
                     if (appGuardClosing) {
+                        // Our own history.back() arriving. A view can open while
+                        // it is on its way, and the browser still leaves the
+                        // guard entry, so that view needs a new one.
                         appGuardClosing = false
+                        appGuardActive = false
+                        syncAppGuard()
                         return
                     }
                     const hadGuard = appGuardActive
