@@ -232,7 +232,8 @@ const loadTranscriptionState = () => later('transcription')
 const loadStats = () => later('stats')
 let CHATS_LOAD = async () => {}
 const loadChats = async () => { EVENTS.push('chats'); await CHATS_LOAD() }
-const loadFolders = async () => { EVENTS.push('folders') }
+let FOLDERS_LOAD = async () => {}
+const loadFolders = async () => { EVENTS.push('folders'); await FOLDERS_LOAD() }
 const loadArchivedCount = async () => { EVENTS.push('archived') }
 const checkNewChanges = () => { EVENTS.push('changes') }
 const setupInfiniteScroll = () => { EVENTS.push('scroll') }
@@ -240,6 +241,10 @@ let TARGET = async () => true
 const openNotificationTarget = (ref, id) => { EVENTS.push(['target', ref, id]); return TARGET(ref, id) }
 let PROBE = async () => ({ ok: true, json: async () => [] })
 const fetch = (url) => { EVENTS.push(['probe', url]); return PROBE(url) }
+// The Back guard waits while a link opens. GUARD records the URL at each sync.
+let appGuardSuppressed = false
+const GUARD = []
+const syncAppGuard = () => { GUARD.push(location.search) }
 """
 
 # An older template reads the link from these instead.
@@ -276,6 +281,29 @@ class TestTheLinkOpensBesideTheSidebar(unittest.TestCase):
             + "})().catch((e) => { console.error(e); process.exit(1) })"
         )
         return _run_setup_program(self.html, tuple(declarations), prelude, epilogue)
+
+    def test_the_back_guard_waits_until_the_link_left_the_url(self) -> None:
+        # A Back guard armed while the link opens would copy ?chat=&msg= into
+        # the entry under it, and Back would show the link again.
+        out = self._run(
+            "let SUPPRESSED = null\nTARGET = async () => { SUPPRESSED = appGuardSuppressed; return true }",
+            "await openInitialView()\nEVENTS.push(['guard', GUARD, SUPPRESSED, appGuardSuppressed])",
+        )
+        self.assertEqual(out["events"][-1], ["guard", ["?keep=1"], True, False])
+
+    def test_a_stalled_sidebar_does_not_hold_the_back_guard(self) -> None:
+        # The folder list never answers. A chat the reader opens must still get
+        # its guard, or the first Back leaves the archive. With a link, the
+        # guard waits only until the link left the URL.
+        for name, url in (("no link", "?keep=1"), ("a link", "?chat=target&msg=42&keep=1")):
+            with self.subTest(name):
+                out = self._run(
+                    f"location = new URL('https://archive.example/{url}')\n"
+                    + "FOLDERS_LOAD = () => new Promise(() => {})",
+                    "openInitialView(); await new Promise((r) => setTimeout(r, 50))\n"
+                    + "EVENTS.push(['guard', GUARD, appGuardSuppressed])",
+                )
+                self.assertEqual(out["events"][-1], ["guard", ["?keep=1"], False])
 
     def test_a_stalled_link_does_not_hold_the_sidebar(self) -> None:
         out = self._run(
@@ -719,6 +747,10 @@ console.log = () => {}
 console.error = () => {}
 let location = new URL('https://archive.example/?chat=target&msg=42&keep=1#frag')
 const history = { state: null, replaceState(state, _, url) { location = new URL(url) } }
+// The Back guard's hold while a link opens. GUARD records the URL at each sync.
+let appGuardSuppressed = false
+const GUARD = []
+const syncAppGuard = () => { GUARD.push(location.search) }
 const ref = (value) => ({ value })
 const selectedChat = ref(null)
 const selectedPaneTopic = ref(null)
@@ -850,6 +882,16 @@ class TestTheReaderLeavingAbandonsTheLink(unittest.TestCase):
                 _setup_function(html, "const loadMessagesAroundId = async (messageId, externalGuard = null) =>"),
                 _optional(html, "const asLinkPick = (open) =>", "const asLinkPick = (open) => open()"),
                 _optional(html, "const noteViewPick = () =>", "const noteViewPick = () => {}"),
+                # The panels closeChat closes with the chat.
+                """
+const showInfoPanel = ref(false)
+const closeInfoPanel = () => { showInfoPanel.value = false }
+const closePinnedView = () => { showPinnedOnly.value = false }
+const chatSearchOpen = ref(false)
+const closeChatSearch = async () => { chatSearchOpen.value = false }
+const selectedMessage = ref(null)
+const messageFilterOn = () => false
+""",
                 # Before closeChat the Back button only closed the pane.
                 _optional(html, "const closeChat = () =>", "const closeChat = () => { selectedChat.value = null }"),
             )
@@ -884,6 +926,17 @@ class TestTheReaderLeavingAbandonsTheLink(unittest.TestCase):
         self.assertEqual(out["windows"], [])
         self.assertEqual(out["toasts"], [])
         # A refresh must not reopen the link the reader left. The rest stays.
+        self.assertEqual(out["url"], "?keep=1#frag")
+
+    def test_a_chat_the_reader_opens_while_the_link_stalls_gets_the_back_guard(self) -> None:
+        # The chat lookup for the link never answers. The reader opens another
+        # chat: the link leaves the URL, and the guard stops waiting for it.
+        out = self._run(
+            "LOOKUP_MS = 1e9\nappGuardSuppressed = true",
+            "openLinkedMessage()\nawait sleep(10)\nSEEN.before = [appGuardSuppressed, GUARD.length]\n"
+            + "noteViewPick()\nSEEN.after = [appGuardSuppressed, GUARD]",
+        )
+        self.assertEqual(out["seen"], {"before": [True, 0], "after": [False, ["?keep=1"]]})
         self.assertEqual(out["url"], "?keep=1#frag")
 
     def test_a_topic_the_reader_opens_while_the_forum_probe_runs_stays_open(self) -> None:
@@ -962,23 +1015,27 @@ class TestTheReaderLeavingAbandonsTheLink(unittest.TestCase):
 
     def test_the_back_button_leaves_through_close_chat(self) -> None:
         # The chat header's Back button (phones), compiled and clicked: in a topic
-        # it steps back to the topic list, anywhere else it leaves the chat
-        # through closeChat.
-        start = self.html.index('aria-label="Back" @click="currentNav.type')
+        # it closes the topic through closeTopic, so the topic list shows,
+        # anywhere else it leaves the chat through closeChat.
+        start = self.html.index('aria-label="Back" @click="closeChatFromHeader()"')
         tag = self.html[self.html.rindex("<button", 0, start) : self.html.index(">", start) + 1]
         program = (
             _VUE_RUNTIME
-            + f"""
+            + """
 const CALLS = []
-const clicks = {{}}
+const clicks = {}
+const currentNav = { value: null }
+const showMediaGallery = { value: false }
+const navigateBack = () => CALLS.push('navigateBack')
+const closeTopic = () => CALLS.push('closeTopic')
+const closeChat = () => CALLS.push('closeChat')
+"""
+            + _setup_slice(self.html, "const closeChatFromHeader = () =>")
+            + f"""
 for (const [name, nav] of [['in a topic', {{ type: 'chat', topicId: 7 }}], ['in a chat', {{ type: 'chat' }}]]) {{
     CALLS.length = 0
-    const root = mount({json.dumps("<div>" + tag + "</button></div>")}, () => ({{
-        currentNav: nav,
-        selectedChat: {{ ref: 'target' }},
-        navigateBack: () => CALLS.push('navigateBack'),
-        closeChat: () => CALLS.push('closeChat'),
-    }}))
+    currentNav.value = nav
+    const root = mount({json.dumps("<div>" + tag + "</button></div>")}, () => ({{ closeChatFromHeader }}))
     walk(root).find((n) => n.tag === 'button').props.onClick()
     clicks[name] = [...CALLS]
 }}
@@ -986,7 +1043,7 @@ console.log(JSON.stringify(clicks))
 """
         )
         out = _run_setup_program(self.html, (), program, "")
-        self.assertEqual(out, {"in a topic": ["navigateBack"], "in a chat": ["closeChat"]})
+        self.assertEqual(out, {"in a topic": ["closeTopic"], "in a chat": ["closeChat"]})
 
     def test_a_failed_window_reloads_the_chat_and_keeps_the_link(self) -> None:
         # The reload is the link's own pick: the pane gets the newest page, and

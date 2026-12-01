@@ -492,6 +492,7 @@ Below 768 px wide, the layout changes:
 
 - The sidebar hides once a chat is open, and the chat takes the full width.
 - A back button in the chat header returns to the chat list.
+- The phone's Back button closes the view on top, one at a time: a dialog, a photo, the gallery, the info panel, a search in the chat, a topic, the chat, then a search of the chat list. A chat opened from search results returns to the results. A topic returns to its forum's topic list. With nothing open, Back leaves the viewer. The browser's Back button does the same on a computer. In Chrome and other Chromium browsers, the first Back after a shared link opens still leaves the viewer, until you tap or click the page. Two Back presses in very quick succession can also leave the viewer while views are open.
 - The info panel covers the whole screen.
 - Header buttons get 44 px touch targets, and the menus and dialogs open as bottom sheets.
 - The resize handles are hidden.
