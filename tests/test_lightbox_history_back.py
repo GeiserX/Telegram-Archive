@@ -127,6 +127,8 @@ def test_lightbox_video_plays_inline_on_a_phone() -> None:
     video = html[html.index("<!-- Video -->") :]
     video = video[: video.index("<!-- Media Info -->")]
     assert "controls autoplay playsinline" in video
+    # Every other <video> in the template uses the standard attribute alone.
+    assert "webkit-playsinline" not in html
 
 
 def test_one_guard_covers_a_chat_gallery_and_lightbox_in_order() -> None:
