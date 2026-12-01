@@ -6,8 +6,15 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
 ## [Unreleased]
 
+## [9.12.0] - 2026-12-01
+
+On a phone, Back now closes the open view instead of leaving the archive, and a viewer limited to archived chats can reach them again. No migration. Docker deployments only need the new pins.
+
 ### Added
 - **Back closes the open view instead of leaving the viewer.** A phone's Back button, or the browser's, closes the view on top, one at a time. The order is a dialog, a photo, a menu, the gallery, the info panel, a search in the chat, the pinned messages, What changed, a topic, the chat, the topic list, then a search of the chat list. A chat opened from search results closes back to the results, and the next Back clears the search. A topic closes back to its forum's topic list, and the next Back shows the chat list. With nothing open, Back leaves the viewer as before. The viewer keeps one history entry while a view is open, so the browser history does not grow by one entry per view. The chat header's back arrow closes the gallery with the chat, and in a forum topic it returns to the topic list. A video in the photo viewer plays inline on a phone. Before, a phone could play it full screen, and the first Back then only left full screen. The manifest now names `/` as its `id` and `scope`. Thanks to @alkaid-ops. (#650)
+
+### Fixed
+- **The Archived Chats row shows when the main list is empty.** A viewer login allowed only archived chats saw "No chats yet" and had no way to reach its chats except search. The row and the empty note now share one rule, so the row shows whenever archived chats exist in the All Chats view. Thanks to @alkaid-ops. (#649)
 
 ## [9.11.0] - 2026-11-26
 
