@@ -21163,13 +21163,27 @@
                     else dropAppGuard()
                 }
 
-                // The chat header's own Back arrow. It closes the chat (or pops
-                // the topic view) rather than the topmost modal, so it matches
-                // the arrow's placement; browser Back still uses handleAppBack().
+                // Leave an open forum topic for its topic list. The topic's
+                // entries come off the nav stack and the pane closes, so the
+                // phone shows the topic list again (the sidebar hides while a
+                // chat is selected). The topics entry stays, so the next Back
+                // returns to the chat list.
+                const closeTopic = () => {
+                    while (navStack.value.length > 1) {
+                        const top = navStack.value[navStack.value.length - 1]
+                        if (top.type !== 'chat' || !top.topicId) break
+                        navStack.value.pop()
+                    }
+                    closeChat()
+                }
+
+                // The chat header's own Back arrow. It closes the chat (or the
+                // topic) rather than the topmost modal, so it matches the
+                // arrow's placement; browser Back still uses handleAppBack().
                 const closeChatFromHeader = () => {
                     if (showMediaGallery.value) showMediaGallery.value = false
                     if (currentNav.value.type === 'chat' && currentNav.value.topicId) {
-                        navigateBack()
+                        closeTopic()
                         return
                     }
                     closeChat()
@@ -21177,7 +21191,7 @@
 
                 // The views Back can close, as [isOpen, close] pairs, topmost
                 // first: overlays before panels, panels before the chat, the chat
-                // before the chat-list filters under it. Back closes the first
+                // before the chat-list search under it. Back closes the first
                 // open one. hasAppBack and handleAppBack both read this table, so
                 // every view that arms the guard is one that Back can close.
                 const appBackViews = [
@@ -21197,12 +21211,14 @@
                     // An info panel without a selected chat is hidden.
                     [() => showInfoPanel.value && selectedChat.value, () => closeInfoPanel()],
                     [() => chatSearchOpen.value || messageSearchQuery.value.trim(), () => closeChatSearch()],
-                    [() => searchActive.value, () => clearSearch()],
                     [() => showPinnedOnly.value, () => closePinnedView()],
                     [() => showChangesFeed.value, () => closeChangesFeed()],
-                    [() => currentNav.value.type === 'chat' && currentNav.value.topicId, () => navigateBack()],
+                    [() => currentNav.value.type === 'chat' && currentNav.value.topicId, () => closeTopic()],
                     [() => currentNav.value.type === 'topics', () => navigateBackToChats()],
                     [() => selectedChat.value, () => closeChat()],
+                    // Below the chat: a chat opened from the results closes back to
+                    // them. Clearing must not focus the field and raise a phone keyboard.
+                    [() => searchActive.value, () => clearSearch({ keepFocus: false })],
                     [() => navStack.value.length > 1, () => navigateBack()],
                 ]
 

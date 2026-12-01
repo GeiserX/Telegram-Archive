@@ -28,7 +28,7 @@ const historyCalls = { pushes: 0, backs: 0, states: [] };
 // A session history like Chromium's: one list of entries and the one the page
 // is on. history.back() is asynchronous, and its target is fixed when it is
 // called: a pushState before the popstate arrives does not move it.
-const entries = [{ state: null }];
+const entries = [{ state: null, url: 'http://localhost/' }];
 let entryIndex = 0;
 const pendingBacks = [];
 let leftApp = false;
@@ -36,14 +36,18 @@ let popstateHandler = null;
 const window = {
     history: {
         get state() { return entries[entryIndex].state; },
-        pushState(state, title) {
+        pushState(state, title, url) {
+            const next = url ? new URL(url, location.href).href : location.href;
             entries.splice(entryIndex + 1);
-            entries.push({ state });
+            entries.push({ state, url: next });
             entryIndex += 1;
             historyCalls.pushes += 1;
             historyCalls.states.push(state);
         },
-        replaceState(state, title) { entries[entryIndex] = { state }; },
+        replaceState(state, title, url) {
+            const next = url ? new URL(url, location.href).href : location.href;
+            entries[entryIndex] = { state, url: next };
+        },
         back() {
             historyCalls.backs += 1;
             pendingBacks.push(entryIndex - 1);
@@ -52,6 +56,16 @@ const window = {
     addEventListener(type, fn) {
         if (type === 'popstate') popstateHandler = fn;
     },
+};
+const location = { get href() { return entries[entryIndex].url; } };
+const history = window.history;
+// The link state the guard reads (the real dropLinkParams sets the flag).
+let linkParamsDropped = false;
+const dropLinkParams = (...names) => {
+    if (names.includes('chat')) linkParamsDropped = true;
+    const url = new URL(location.href);
+    for (const name of names) url.searchParams.delete(name);
+    history.replaceState(history.state, '', url);
 };
 const goTo = (target) => {
     if (target < 0) { leftApp = true; return; }
@@ -79,6 +93,11 @@ const showMediaGallery = ref(false);
 const showInfoPanel = ref(false);
 const chatSearchOpen = ref(false);
 const messageSearchQuery = ref('');
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value;
+const chatMenuOpen = ref(false);
+const changesFilterOpen = ref(false);
 const selectedChat = ref(null);
 const selectedPaneTopic = ref(null);
 const selectedMessage = ref(null);
@@ -103,8 +122,11 @@ const openMainMenuPage = (page) => { mainMenuPage.value = page; };
 const closeChatSearch = async () => {
     chatSearchOpen.value = false;
     messageSearchQuery.value = '';
+    deletedOnly.value = false;
+    editedOnly.value = false;
 };
-const clearSearch = () => { searchQuery.value = ''; };
+const CLEAR_SEARCH_CALLS = [];
+const clearSearch = (options = {}) => { CLEAR_SEARCH_CALLS.push(options); searchQuery.value = ''; };
 const stopMessageRefresh = () => {};
 const closeChat = () => { selectedChat.value = null; };
 const navigateBack = () => {
@@ -358,17 +380,19 @@ const OPENERS = [
     ['gallery', () => { chat(); showMediaGallery.value = true; }],
     ['info panel', () => { chat(); showInfoPanel.value = true; }],
     ['chat search', () => { chat(); chatSearchOpen.value = true; }],
-    ['chat-list search', () => { searchQuery.value = 'holiday'; }],
     ['pinned view', () => { chat(); showPinnedOnly.value = true; }],
     ['what changed', () => { showChangesFeed.value = true; }],
     ['topic', () => { chat(); navStack.value = [navStack.value[0], { type: 'topics' }, { type: 'chat', topicId: 7 }]; }],
     ['topic list', () => { navStack.value = [navStack.value[0], { type: 'topics' }]; }],
     ['chat', () => { chat(); }],
+    ['chat-list search', () => { searchQuery.value = 'holiday'; }],
     ['archived chats', () => { navStack.value = [navStack.value[0], { type: 'chatList', filter: 'archived' }]; }],
 ];
 assert.equal(OPENERS.length, appBackViews.length, 'every table entry needs an opener here');
 const reset = () => {
     confirmState.value = null; lightboxOpen.value = false; mainMenuOpen.value = false;
+    chatMenuOpen.value = false; changesFilterOpen.value = false;
+    deletedOnly.value = false; editedOnly.value = false;
     mainMenuPage.value = 'main'; showDatePickerModal.value = false; showExportModal.value = false;
     showAdminPanel.value = false; tagView.value = null; versionsMessage.value = null;
     senderInfoMessage.value = null; showMediaGallery.value = false; showInfoPanel.value = false;
@@ -481,6 +505,7 @@ const showMediaGallery = ref(true);
 const showInfoPanel = ref(true);
 const showPinnedOnly = ref(true);
 const chatSearchOpen = ref(true);
+const messageFilterOn = () => false;
 const closeInfoPanel = () => { CALLS.push('closeInfoPanel'); showInfoPanel.value = false; };
 const closePinnedView = () => { CALLS.push('closePinnedView'); showPinnedOnly.value = false; };
 const closeChatSearch = async () => { CALLS.push('closeChatSearch'); chatSearchOpen.value = false; };
@@ -499,5 +524,87 @@ assert.equal(chatSearchOpen.value, false);
 assert.deepEqual(CALLS, ['noteViewPick', 'closeInfoPanel', 'closePinnedView', 'closeChatSearch', 'stopMessageRefresh']);
 """,
             ]
+        )
+    )
+
+
+def test_back_from_a_search_hit_returns_to_the_results() -> None:
+    # On a phone the results sit under the open chat. Back closes the chat and
+    # shows them again; the next Back clears the search without focusing the
+    # field, so no keyboard opens.
+    _run_node(
+        _guard_script(
+            """
+searchQuery.value = 'holiday';
+runAppWatch();
+selectedChat.value = { ref: 'c1' };
+runAppWatch();
+assert.equal(historyCalls.pushes, 1);
+
+pressBack();
+assert.equal(selectedChat.value, null, 'the first Back closes the chat');
+assert.equal(searchQuery.value, 'holiday', 'the results stay for the reader');
+assert.equal(leftApp, false);
+
+pressBack();
+assert.equal(searchQuery.value, '', 'the next Back clears the search');
+assert.deepEqual(CLEAR_SEARCH_CALLS, [{ keepFocus: false }], 'clearing must not focus the field');
+
+pressBack();
+assert.equal(leftApp, true);
+"""
+        )
+    )
+
+
+def test_back_from_a_topic_shows_the_topic_list_then_the_chat_list() -> None:
+    # A phone hides the sidebar while a chat is selected. Back from a topic must
+    # clear the selection and keep the topics entry, so the topic list shows.
+    _run_node(
+        _guard_script(
+            """
+const forum = { ref: 'f1', is_forum: true };
+navStack.value.push({ type: 'topics', chatRef: 'f1' });
+runAppWatch();
+navStack.value.push({ type: 'chat', chatRef: 'f1', topicId: 7 });
+selectedChat.value = forum;
+runAppWatch();
+// A second topic picked from the list pushes its own entry.
+navStack.value.push({ type: 'chat', chatRef: 'f1', topicId: 9 });
+assert.equal(historyCalls.pushes, 1);
+
+pressBack();
+assert.equal(selectedChat.value, null, 'the topic pane closes, so the topic list shows');
+assert.equal(currentNav.value.type, 'topics', 'the topic list stays');
+assert.equal(leftApp, false);
+
+pressBack();
+assert.equal(navStack.value.length, 1, 'the next Back shows the chat list');
+assert.equal(leftApp, false);
+
+pressBack();
+assert.equal(leftApp, true);
+"""
+        )
+    )
+
+
+def test_the_header_arrow_in_a_topic_shows_the_topic_list() -> None:
+    _run_node(
+        _guard_script(
+            """
+navStack.value.push({ type: 'topics', chatRef: 'f1' });
+navStack.value.push({ type: 'chat', chatRef: 'f1', topicId: 7 });
+selectedChat.value = { ref: 'f1', is_forum: true };
+showMediaGallery.value = true;
+runAppWatch();
+
+closeChatFromHeader();
+assert.equal(showMediaGallery.value, false);
+assert.equal(selectedChat.value, null);
+assert.equal(currentNav.value.type, 'topics');
+runAppWatch();
+assert.equal(historyCalls.backs, 0, 'the topic list still holds the guard');
+"""
         )
     )

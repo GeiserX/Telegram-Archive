@@ -871,6 +871,7 @@ const closePinnedView = () => { showPinnedOnly.value = false }
 const chatSearchOpen = ref(false)
 const closeChatSearch = async () => { chatSearchOpen.value = false }
 const selectedMessage = ref(null)
+const messageFilterOn = () => false
 """,
                 # Before closeChat the Back button only closed the pane.
                 _optional(html, "const closeChat = () =>", "const closeChat = () => { selectedChat.value = null }"),
@@ -984,8 +985,8 @@ const selectedMessage = ref(null)
 
     def test_the_back_button_leaves_through_close_chat(self) -> None:
         # The chat header's Back button (phones), compiled and clicked: in a topic
-        # it steps back to the topic list, anywhere else it leaves the chat
-        # through closeChat.
+        # it closes the topic through closeTopic, so the topic list shows,
+        # anywhere else it leaves the chat through closeChat.
         start = self.html.index('aria-label="Back" @click="closeChatFromHeader()"')
         tag = self.html[self.html.rindex("<button", 0, start) : self.html.index(">", start) + 1]
         program = (
@@ -996,6 +997,7 @@ const clicks = {}
 const currentNav = { value: null }
 const showMediaGallery = { value: false }
 const navigateBack = () => CALLS.push('navigateBack')
+const closeTopic = () => CALLS.push('closeTopic')
 const closeChat = () => CALLS.push('closeChat')
 """
             + _setup_slice(self.html, "const closeChatFromHeader = () =>")
@@ -1011,7 +1013,7 @@ console.log(JSON.stringify(clicks))
 """
         )
         out = _run_setup_program(self.html, (), program, "")
-        self.assertEqual(out, {"in a topic": ["navigateBack"], "in a chat": ["closeChat"]})
+        self.assertEqual(out, {"in a topic": ["closeTopic"], "in a chat": ["closeChat"]})
 
     def test_a_failed_window_reloads_the_chat_and_keeps_the_link(self) -> None:
         # The reload is the link's own pick: the pane gets the newest page, and
