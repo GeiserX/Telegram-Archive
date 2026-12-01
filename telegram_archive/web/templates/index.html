@@ -16,7 +16,7 @@
     <meta name="mobile-web-app-capable" content="yes">
     <link rel="icon" type="image/x-icon" href="/static/favicon.ico">
     <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
-    <link rel="manifest" href="/manifest.json">
+    <link rel="manifest" href="/static/manifest.json">
     <title>Telegram Archive</title>
     <!-- Third-party assets are vendored under /static/vendor (exact versions,
          origin URLs and hashes in VENDOR-MANIFEST.txt there). They run in the
@@ -6575,14 +6575,6 @@
 
 <body class="bg-tg-header text-tg-ink h-screen overflow-hidden">
     <div id="app" v-cloak class="w-full h-full">
-        <!-- Offline banner: the service worker can show the cached app shell,
-             but the archive's API and media are deliberately not cached. -->
-        <div v-if="!isOnline" role="status"
-            class="fixed top-0 inset-x-0 z-[60] bg-amber-500 text-black text-xs text-center py-1.5"
-            style="padding-top: env(safe-area-inset-top, 0px);">
-            Offline — showing the cached app shell
-        </div>
-
         <!-- Only the first session check: a sign-in attempt keeps the form mounted. -->
         <div v-if="checkingSession"
             role="status" class="fixed inset-0 grid place-items-center bg-tg-header text-tg-muted">
@@ -6602,17 +6594,14 @@
                 </div>
 
                 <h1 class="text-3xl font-bold mb-2 text-center text-tg-ink">Telegram Archive</h1>
-                <p class="text-sm text-tg-warning mb-8 text-center" v-if="!isOnline">
-                    You are offline. Reconnect to load the archive.
-                </p>
-                <p class="text-sm text-tg-warning mb-8 text-center" v-else-if="authCheckFailed">
+                <p class="text-sm text-tg-warning mb-8 text-center" v-if="authCheckFailed">
                     Could not verify authentication. Try opening in your browser instead of in-app.
                 </p>
                 <p class="text-sm text-tg-muted mb-8 text-center" v-else>
                     Sign in to access your backup
                 </p>
 
-                <form v-if="isOnline" @submit.prevent="performLogin" class="space-y-5">
+                <form @submit.prevent="performLogin" class="space-y-5">
                     <!-- Login mode toggle -->
                     <!-- A segmented control: a field-coloured track with a raised thumb
                          under the chosen method. -->
@@ -6657,15 +6646,6 @@
                         Sign in with single sign-on
                     </a>
                 </form>
-                <div v-else class="text-center">
-                    <p class="text-sm text-tg-muted mb-4">
-                        The app shell is cached. Reconnect to sign in and load the archive.
-                    </p>
-                    <button @click="reloadPage" type="button"
-                        class="w-full bg-tg-accent-strong text-tg-on-accent hover:bg-tg-accent-hover rounded-xl py-3 font-semibold transition">
-                        Retry
-                    </button>
-                </div>
             </div>
         </div>
 
@@ -10723,12 +10703,11 @@
                 const currentUsername = ref('')
                 const noDownload = ref(false)
 
-                // PWA install state and offline app-shell state. The install
-                // event itself is captured before Vue mounts; this only mirrors
-                // it and subscribes to later appinstalled changes.
+                // PWA install state. The install event itself is captured before
+                // Vue mounts; this only mirrors it and subscribes to later
+                // appinstalled changes.
                 const installAvailable = ref(!!pwaInstall.promptEvent)
                 const installHintOpen = ref(false)
-                const isOnline = ref(navigator.onLine !== false)
                 const isStandalone = ref(
                     (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
                     window.navigator.standalone === true
@@ -10762,7 +10741,6 @@
                     }
                     installHintOpen.value = true
                 }
-                const reloadPage = () => window.location.reload()
 
                 // Accounts (8.12). Since 8.0 one archive can hold several Telegram
                 // accounts, and a chat row now names the accounts it belongs to as
@@ -13594,13 +13572,6 @@
                         navigator.serviceWorker.startMessages?.()
                     }
 
-                    // Offline state drives the shell banner and the login page's
-                    // "reconnect" message. Listen once; the refs are read by the
-                    // template, not by a one-shot fetch.
-                    const refreshOnline = () => { isOnline.value = navigator.onLine !== false }
-                    window.addEventListener('online', refreshOnline)
-                    window.addEventListener('offline', refreshOnline)
-                    refreshOnline()
                     if (window.matchMedia) {
                         const standaloneQuery = window.matchMedia('(display-mode: standalone)')
                         const onStandaloneChange = () => {
@@ -13688,14 +13659,10 @@
                             // Still show login form so user can try
                         }
                     } catch (e) {
-                        // A network failure is the offline case: the SW can
-                        // serve the shell, but /api/auth/check is network-only.
-                        // Do not show a password form that cannot work.
+                        // On network error, mark as failed (likely in-app browser issue)
                         console.error('[DEBUG] Auth check error:', e.message)
-                        isOnline.value = false
                         authCheckFailed.value = true
-                        // Show the offline state (or the login form if the
-                        // browser replaced onLine but the request failed).
+                        // Show login form so user can try
                     } finally {
                         checkingSession.value = false
                         loadingAuth.value = false
@@ -13957,9 +13924,8 @@
                         pushSubscribed: pushSubscribed.value
                     })
 
-                    // Register the service worker always: it provides the PWA
-                    // app shell and offline fallback, not only push notifications.
-                    if ('serviceWorker' in navigator) {
+                    // Register service worker (required for both basic and push notifications)
+                    if ('serviceWorker' in navigator && (notificationsEnabled.value || pushEnabled.value)) {
                         try {
                             const registration = await navigator.serviceWorker.register('/sw.js', { scope: '/' })
                             console.log('[SW] Service worker registered with scope:', registration.scope)
@@ -21481,13 +21447,11 @@
                     selectedPaneTopic,
                     selectedMessage,
                     closeChatFromHeader,
-                    isOnline,
                     canShowInstall,
                     installHintOpen,
                     isIosSafari,
                     isDesktopSafari,
                     promptInstall,
-                    reloadPage,
                     showInfoPanel,
                     infoPanelToggleBtn,
                     infoPanelCloseBtn,

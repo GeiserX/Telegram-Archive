@@ -1725,33 +1725,7 @@ async def serve_service_worker():
     if not sw_path.exists():
         raise HTTPException(status_code=404, detail="Service worker not found")
 
-    return FileResponse(
-        sw_path,
-        media_type="application/javascript",
-        # Revalidate the worker on every launch. A cached sw.js delays every
-        # PWA update until the browser's own revalidation window, and the
-        # template cache version is bumped with the worker.
-        headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"},
-    )
-
-
-@app.get("/manifest.json")
-async def serve_manifest():
-    """Serve the web app manifest from the root with its required MIME type.
-
-    It lives at /static/manifest.json for the static mount, but its default
-    scope would then be /static/ while start_url is /. Serving it from / gives
-    the manifest the root scope Chrome needs for installability.
-    """
-    manifest_path = static_dir / "manifest.json"
-    if not manifest_path.exists():
-        raise HTTPException(status_code=404, detail="Manifest not found")
-
-    return FileResponse(
-        manifest_path,
-        media_type="application/manifest+json",
-        headers={"Cache-Control": "no-cache"},
-    )
+    return FileResponse(sw_path, media_type="application/javascript", headers={"Service-Worker-Allowed": "/"})
 
 
 # Mount static directory (no auth needed for CSS/JS/icons)
