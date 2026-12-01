@@ -300,3 +300,59 @@ assert.equal(historyCalls.backs, 1, 'the last view closed, so the guard is dropp
 """
         )
     )
+
+
+def test_every_view_in_the_back_table_arms_the_guard_and_back_closes_it() -> None:
+    # hasAppBack and handleAppBack read one table. Each view below, opened on
+    # its own (with the chat it lives in), is the top entry of that table, arms
+    # the guard, and is gone after one Back. A view added to the table without
+    # an opener here fails the length check.
+    _run_node(
+        _guard_script(
+            """
+const chat = () => { selectedChat.value = { ref: 'c1' }; };
+const OPENERS = [
+    ['confirm', () => { confirmState.value = { action: 'Delete' }; }],
+    ['lightbox', () => { lightboxOpen.value = true; }],
+    ['main menu', () => { mainMenuOpen.value = true; }],
+    ['date picker', () => { chat(); showDatePickerModal.value = true; }],
+    ['export', () => { chat(); showExportModal.value = true; }],
+    ['admin panel', () => { showAdminPanel.value = true; }],
+    ['tag view', () => { tagView.value = { tag: '#example' }; }],
+    ['edit history', () => { chat(); versionsMessage.value = { id: 1 }; }],
+    ['sender info', () => { chat(); senderInfoMessage.value = { id: 1 }; }],
+    ['gallery', () => { chat(); showMediaGallery.value = true; }],
+    ['info panel', () => { chat(); showInfoPanel.value = true; }],
+    ['chat search', () => { chat(); chatSearchOpen.value = true; }],
+    ['chat-list search', () => { searchQuery.value = 'holiday'; }],
+    ['pinned view', () => { chat(); showPinnedOnly.value = true; }],
+    ['what changed', () => { showChangesFeed.value = true; }],
+    ['topic', () => { chat(); navStack.value = [navStack.value[0], { type: 'topics' }, { type: 'chat', topicId: 7 }]; }],
+    ['topic list', () => { navStack.value = [navStack.value[0], { type: 'topics' }]; }],
+    ['chat', () => { chat(); }],
+    ['archived chats', () => { navStack.value = [navStack.value[0], { type: 'chatList', filter: 'archived' }]; }],
+];
+assert.equal(OPENERS.length, appBackViews.length, 'every table entry needs an opener here');
+const reset = () => {
+    confirmState.value = null; lightboxOpen.value = false; mainMenuOpen.value = false;
+    mainMenuPage.value = 'main'; showDatePickerModal.value = false; showExportModal.value = false;
+    showAdminPanel.value = false; tagView.value = null; versionsMessage.value = null;
+    senderInfoMessage.value = null; showMediaGallery.value = false; showInfoPanel.value = false;
+    chatSearchOpen.value = false; messageSearchQuery.value = ''; searchQuery.value = '';
+    showPinnedOnly.value = false; showChangesFeed.value = false; selectedChat.value = null;
+    navStack.value = [{ type: 'chatList', filter: 'all' }];
+};
+reset();
+assert.equal(hasAppBack.value, false, 'nothing is open at the root');
+assert.equal(handleAppBack(), false);
+OPENERS.forEach(([name, open], index) => {
+    reset();
+    open();
+    assert.equal(hasAppBack.value, true, `${name} must arm the guard`);
+    assert.equal(topAppBackView(), appBackViews[index], `${name} must be entry ${index}`);
+    assert.equal(handleAppBack(), true, `${name}: Back closes something`);
+    assert.notEqual(topAppBackView(), appBackViews[index], `${name} must close on Back`);
+});
+"""
+        )
+    )

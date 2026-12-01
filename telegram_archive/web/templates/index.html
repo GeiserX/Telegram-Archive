@@ -21173,119 +21173,48 @@
                     closeSelectedChat()
                 }
 
-                // One ordered list of the app's back-able views. The order follows
-                // the visual stacking: overlays before panels, panels before the
-                // chat, the chat before the chat-list filter under it.
-                const handleAppBack = () => {
-                    if (confirmState.value) {
-                        settleConfirm(false)
-                        return true
-                    }
-                    if (lightboxOpen.value) {
-                        closeLightbox()
-                        return true
-                    }
-                    if (mainMenuOpen.value) {
+                // The views Back can close, as [isOpen, close] pairs, topmost
+                // first: overlays before panels, panels before the chat, the chat
+                // before the chat-list filters under it. Back closes the first
+                // open one. hasAppBack and handleAppBack both read this table, so
+                // every view that arms the guard is one that Back can close.
+                const appBackViews = [
+                    [() => confirmState.value, () => settleConfirm(false)],
+                    [() => lightboxOpen.value, () => closeLightbox()],
+                    [() => mainMenuOpen.value, () => {
                         if (mainMenuPage.value !== 'main') openMainMenuPage('main')
                         else closeMainMenu()
-                        return true
-                    }
-                    if (showDatePickerModal.value) {
-                        closeDatePicker()
-                        return true
-                    }
-                    if (showExportModal.value) {
-                        showExportModal.value = false
-                        return true
-                    }
-                    if (showAdminPanel.value) {
-                        showAdminPanel.value = false
-                        return true
-                    }
-                    if (tagView.value) {
-                        closeTagView()
-                        return true
-                    }
-                    if (versionsMessage.value) {
-                        closeVersionsPanel()
-                        return true
-                    }
-                    if (senderInfoMessage.value) {
-                        closeSenderInfo()
-                        return true
-                    }
-                    if (showMediaGallery.value) {
-                        showMediaGallery.value = false
-                        return true
-                    }
-                    if (showInfoPanel.value && selectedChat.value) {
-                        closeInfoPanel()
-                        return true
-                    }
-                    if (chatSearchOpen.value || messageSearchQuery.value.trim()) {
-                        closeChatSearch()
-                        return true
-                    }
-                    if (searchActive.value) {
-                        clearSearch()
-                        return true
-                    }
-                    if (showPinnedOnly.value) {
-                        closePinnedView()
-                        return true
-                    }
-                    if (showChangesFeed.value) {
-                        closeChangesFeed()
-                        return true
-                    }
-                    if (currentNav.value.type === 'chat' && currentNav.value.topicId) {
-                        navigateBack()
-                        return true
-                    }
-                    if (currentNav.value.type === 'topics') {
-                        navigateBackToChats()
-                        return true
-                    }
-                    if (selectedChat.value) {
-                        closeSelectedChat()
-                        return true
-                    }
-                    if (currentNav.value.type === 'chatList' && navStack.value.length > 1) {
-                        navigateBack()
-                        return true
-                    }
-                    if (navStack.value.length > 1) {
-                        navigateBack()
-                        return true
-                    }
-                    return false
-                }
+                    }],
+                    [() => showDatePickerModal.value, () => closeDatePicker()],
+                    [() => showExportModal.value, () => { showExportModal.value = false }],
+                    [() => showAdminPanel.value, () => { showAdminPanel.value = false }],
+                    [() => tagView.value, () => closeTagView()],
+                    [() => versionsMessage.value, () => closeVersionsPanel()],
+                    [() => senderInfoMessage.value, () => closeSenderInfo()],
+                    [() => showMediaGallery.value, () => { showMediaGallery.value = false }],
+                    // An info panel without a selected chat is hidden.
+                    [() => showInfoPanel.value && selectedChat.value, () => closeInfoPanel()],
+                    [() => chatSearchOpen.value || messageSearchQuery.value.trim(), () => closeChatSearch()],
+                    [() => searchActive.value, () => clearSearch()],
+                    [() => showPinnedOnly.value, () => closePinnedView()],
+                    [() => showChangesFeed.value, () => closeChangesFeed()],
+                    [() => currentNav.value.type === 'chat' && currentNav.value.topicId, () => navigateBack()],
+                    [() => currentNav.value.type === 'topics', () => navigateBackToChats()],
+                    [() => selectedChat.value, () => closeSelectedChat()],
+                    [() => navStack.value.length > 1, () => navigateBack()],
+                ]
 
-                // True while any view that Back should close is open. Keep this
-                // in sync with the template conditions: an info panel without a
-                // selected chat is hidden, so it must not count as a view.
-                const hasAppBack = computed(() => {
-                    return !!(
-                        confirmState.value ||
-                        lightboxOpen.value ||
-                        showDatePickerModal.value ||
-                        showExportModal.value ||
-                        showAdminPanel.value ||
-                        tagView.value ||
-                        versionsMessage.value ||
-                        senderInfoMessage.value ||
-                        showMediaGallery.value ||
-                        (showInfoPanel.value && selectedChat.value) ||
-                        chatSearchOpen.value ||
-                        messageSearchQuery.value.trim() ||
-                        searchActive.value ||
-                        showPinnedOnly.value ||
-                        showChangesFeed.value ||
-                        mainMenuOpen.value ||
-                        selectedChat.value ||
-                        navStack.value.length > 1
-                    )
-                })
+                const topAppBackView = () => appBackViews.find(([isOpen]) => isOpen())
+
+                // True while any view that Back should close is open.
+                const hasAppBack = computed(() => !!topAppBackView())
+
+                const handleAppBack = () => {
+                    const view = topAppBackView()
+                    if (!view) return false
+                    view[1]()
+                    return true
+                }
 
                 watch(hasAppBack, (open) => {
                     if (open) ensureAppGuard()
