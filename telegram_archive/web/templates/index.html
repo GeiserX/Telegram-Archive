@@ -7055,8 +7055,10 @@
                             </svg>
                             <span class="text-sm">Loading chats...</span>
                         </div>
-                        <!-- Empty state -->
-                        <div v-else-if="filteredChats.length === 0 && !chatsError && !searchActive" class="flex justify-center py-10" role="status">
+                        <!-- Empty state. A viewer restricted to archived chats has an
+                             empty main list, so the Archived Chats row below must still
+                             be reachable; the empty note yields to it. -->
+                        <div v-else-if="filteredChats.length === 0 && !chatsError && !searchActive && !showArchivedEntry" class="flex justify-center py-10" role="status">
                             <span class="pane-note-plain">{{ currentNav.filter === 'archived' ? 'No archived chats' : 'No chats yet' }}</span>
                         </div>
                         <template v-else>
@@ -7082,7 +7084,7 @@
                             </div>
 
                             <!-- v6.2.0: Archived Chats Row (only in "All Chats" view) -->
-                            <div v-if="archivedCount > 0 && currentNav.filter === 'all' && !searchQuery"
+                            <div v-if="showArchivedEntry"
                                 @click="showArchived()"
                                 @keydown.enter.self.prevent="showArchived()"
                                 @keydown.space.self.prevent="showArchived()"
@@ -10901,6 +10903,13 @@
 
                 const currentNav = computed(() => navStack.value[navStack.value.length - 1])
                 const canGoBack = computed(() => navStack.value.length > 1)
+                // The "All Chats" view carries an Archived Chats entry. It has to
+                // render even when the main list is empty (a viewer restricted to
+                // one archived chat), so the empty state yields to this predicate
+                // instead of swallowing the row.
+                const showArchivedEntry = computed(
+                    () => archivedCount.value > 0 && currentNav.value.filter === 'all' && !searchActive.value
+                )
                 const activeTopicId = () => {
                     const topicId = selectedPaneTopic.value?.id
                     return !topicId || topicId === 'all' ? null : topicId
@@ -21635,6 +21644,7 @@
                     navigateBackToChats,
                     folders,
                     archivedCount,
+                    showArchivedEntry,
                     topics,
                     loadingTopics,
                     topicsError,
