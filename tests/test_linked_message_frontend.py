@@ -240,6 +240,10 @@ let TARGET = async () => true
 const openNotificationTarget = (ref, id) => { EVENTS.push(['target', ref, id]); return TARGET(ref, id) }
 let PROBE = async () => ({ ok: true, json: async () => [] })
 const fetch = (url) => { EVENTS.push(['probe', url]); return PROBE(url) }
+// The Back guard waits while a link opens. GUARD records the URL at each sync.
+let appGuardSuppressed = false
+const GUARD = []
+const syncAppGuard = () => { GUARD.push(location.search) }
 """
 
 # An older template reads the link from these instead.
@@ -276,6 +280,15 @@ class TestTheLinkOpensBesideTheSidebar(unittest.TestCase):
             + "})().catch((e) => { console.error(e); process.exit(1) })"
         )
         return _run_setup_program(self.html, tuple(declarations), prelude, epilogue)
+
+    def test_the_back_guard_waits_until_the_link_left_the_url(self) -> None:
+        # A Back guard armed while the link opens would copy ?chat=&msg= into
+        # the entry under it, and Back would show the link again.
+        out = self._run(
+            "let SUPPRESSED = null\nTARGET = async () => { SUPPRESSED = appGuardSuppressed; return true }",
+            "await openInitialView()\nEVENTS.push(['guard', GUARD, SUPPRESSED, appGuardSuppressed])",
+        )
+        self.assertEqual(out["events"][-1], ["guard", ["?keep=1"], True, False])
 
     def test_a_stalled_link_does_not_hold_the_sidebar(self) -> None:
         out = self._run(
@@ -850,6 +863,15 @@ class TestTheReaderLeavingAbandonsTheLink(unittest.TestCase):
                 _setup_function(html, "const loadMessagesAroundId = async (messageId, externalGuard = null) =>"),
                 _optional(html, "const asLinkPick = (open) =>", "const asLinkPick = (open) => open()"),
                 _optional(html, "const noteViewPick = () =>", "const noteViewPick = () => {}"),
+                # The panels closeChat closes with the chat.
+                """
+const showInfoPanel = ref(false)
+const closeInfoPanel = () => { showInfoPanel.value = false }
+const closePinnedView = () => { showPinnedOnly.value = false }
+const chatSearchOpen = ref(false)
+const closeChatSearch = async () => { chatSearchOpen.value = false }
+const selectedMessage = ref(null)
+""",
                 # Before closeChat the Back button only closed the pane.
                 _optional(html, "const closeChat = () =>", "const closeChat = () => { selectedChat.value = null }"),
             )
@@ -964,21 +986,24 @@ class TestTheReaderLeavingAbandonsTheLink(unittest.TestCase):
         # The chat header's Back button (phones), compiled and clicked: in a topic
         # it steps back to the topic list, anywhere else it leaves the chat
         # through closeChat.
-        start = self.html.index('aria-label="Back" @click="currentNav.type')
+        start = self.html.index('aria-label="Back" @click="closeChatFromHeader()"')
         tag = self.html[self.html.rindex("<button", 0, start) : self.html.index(">", start) + 1]
         program = (
             _VUE_RUNTIME
-            + f"""
+            + """
 const CALLS = []
-const clicks = {{}}
+const clicks = {}
+const currentNav = { value: null }
+const showMediaGallery = { value: false }
+const navigateBack = () => CALLS.push('navigateBack')
+const closeChat = () => CALLS.push('closeChat')
+"""
+            + _setup_slice(self.html, "const closeChatFromHeader = () =>")
+            + f"""
 for (const [name, nav] of [['in a topic', {{ type: 'chat', topicId: 7 }}], ['in a chat', {{ type: 'chat' }}]]) {{
     CALLS.length = 0
-    const root = mount({json.dumps("<div>" + tag + "</button></div>")}, () => ({{
-        currentNav: nav,
-        selectedChat: {{ ref: 'target' }},
-        navigateBack: () => CALLS.push('navigateBack'),
-        closeChat: () => CALLS.push('closeChat'),
-    }}))
+    currentNav.value = nav
+    const root = mount({json.dumps("<div>" + tag + "</button></div>")}, () => ({{ closeChatFromHeader }}))
     walk(root).find((n) => n.tag === 'button').props.onClick()
     clicks[name] = [...CALLS]
 }}
