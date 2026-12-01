@@ -50,7 +50,7 @@ jobs:
 
       - name: Create Release with changelog
         if: steps.changelog.outputs.has_notes == 'true'
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           body_path: /tmp/release_notes.md
           draft: false
@@ -60,7 +60,7 @@ jobs:
 
       - name: Create Release with auto-generated notes
         if: steps.changelog.outputs.has_notes != 'true'
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           generate_release_notes: true
           draft: false
@@ -91,7 +91,7 @@ jobs:
           python-version: '3.14'
 
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       # A tag that disagrees with the version files would publish a package
       # whose version no git tag describes. Refuse before anything is built.
