@@ -59,14 +59,6 @@ const window = {
 };
 const location = { get href() { return entries[entryIndex].url; } };
 const history = window.history;
-// The link state the guard reads (the real dropLinkParams sets the flag).
-let linkParamsDropped = false;
-const dropLinkParams = (...names) => {
-    if (names.includes('chat')) linkParamsDropped = true;
-    const url = new URL(location.href);
-    for (const name of names) url.searchParams.delete(name);
-    history.replaceState(history.state, '', url);
-};
 const goTo = (target) => {
     if (target < 0) { leftApp = true; return; }
     if (target >= entries.length) return;
@@ -155,6 +147,9 @@ def _guard_script(body: str, history: str = "") -> str:
     return "\n".join(
         [
             PRELUDE,
+            # The real link state the guard reads: dropLinkParams and the flag
+            # it sets when the link leaves the address bar.
+            _setup_slice(html, "const dropLinkParams = (...names) =>"),
             history,
             guard,
             body,
@@ -385,8 +380,8 @@ const OPENERS = [
     ['pinned view', () => { chat(); showPinnedOnly.value = true; }],
     ['what changed', () => { showChangesFeed.value = true; }],
     ['topic', () => { chat(); navStack.value = [navStack.value[0], { type: 'topics' }, { type: 'chat', topicId: 7 }]; }],
-    ['topic list', () => { navStack.value = [navStack.value[0], { type: 'topics' }]; }],
     ['chat', () => { chat(); }],
+    ['topic list', () => { navStack.value = [navStack.value[0], { type: 'topics' }]; }],
     ['chat-list search', () => { searchQuery.value = 'holiday'; }],
     ['archived chats', () => { navStack.value = [navStack.value[0], { type: 'chatList', filter: 'archived' }]; }],
 ];
@@ -656,6 +651,31 @@ assert.equal(new URL(location.href).search, '', 'the entry under the guard must 
     )
 
 
+def test_a_left_link_is_scrubbed_from_the_entry_under_the_guard() -> None:
+    # The same with a view still open: Back closes the lightbox, lands on the
+    # entry under the guard (it still holds the link) and re-arms the guard
+    # for the chat. Neither entry may keep the link.
+    _run_node(
+        _guard_script(
+            """
+selectedChat.value = { ref: 'c1' };
+runAppWatch();
+lightboxOpen.value = true;
+runAppWatch();
+dropLinkParams('chat', 'msg');  // the reader picked another view
+assert.equal(entries[0].url, 'http://localhost/?chat=c1&msg=5&keep=1', 'only the guard entry is clean yet');
+
+pressBack();
+assert.equal(lightboxOpen.value, false);
+assert.ok(selectedChat.value, 'the chat stays open');
+assert.equal(entries[0].url, 'http://localhost/?keep=1', 'the entry under the guard must lose the link');
+assert.equal(location.href, 'http://localhost/?keep=1');
+""",
+            history="entries[0].url = 'http://localhost/?chat=c1&msg=5&keep=1';",
+        )
+    )
+
+
 def test_a_retryable_link_stays_when_the_reader_did_not_leave_it() -> None:
     _run_node(
         _guard_script(
@@ -669,6 +689,62 @@ assert.equal(lightboxOpen.value, false);
 assert.equal(new URL(location.href).searchParams.get('chat'), 'c1', 'a refresh still retries the link');
 """,
             history="entries[0].url = 'http://localhost/?chat=c1&msg=5';",
+        )
+    )
+
+
+def test_a_topic_list_hidden_behind_a_chat_closes_after_the_chat() -> None:
+    # A desktop reader opens a chat, then a forum's topic list in the sidebar,
+    # and narrows the window to a phone's width. The phone hides the sidebar
+    # while a chat is open, so Back closes the chat it shows first.
+    _run_node(
+        _guard_script(
+            """
+selectedChat.value = { ref: 'c1' };
+navStack.value = [navStack.value[0], { type: 'topics', chatRef: 'f1' }];
+runAppWatch();
+
+pressBack();
+assert.equal(selectedChat.value, null, 'Back closes the chat on screen');
+assert.equal(currentNav.value.type, 'topics', 'the topic list shows under it');
+
+pressBack();
+assert.equal(currentNav.value.type, 'chatList');
+assert.equal(leftApp, false);
+pressBack();
+assert.equal(leftApp, true);
+"""
+        )
+    )
+
+
+def test_the_more_actions_menu_closes_when_a_phone_width_hides_it() -> None:
+    # Below 640px the menu's button hides, and the menu with it. A menu left
+    # open there would keep the Back guard for a view nobody can see.
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    _run_node(
+        "\n".join(
+            [
+                """
+"use strict";
+const assert = require('node:assert/strict');
+const ref = value => ({ value });
+const QUERIES = {};
+const window = {
+    matchMedia: (query) => ({ addEventListener: (type, fn) => { QUERIES[query] = fn; } }),
+};
+""",
+                _setup_slice(html, "const chatMenuOpen = ref(false)"),
+                """
+const narrow = QUERIES['(max-width: 639px)'];
+assert.ok(narrow, 'the menu follows the width that hides its button');
+chatMenuOpen.value = true;
+narrow({ matches: false });  // wider again: nothing to close
+assert.equal(chatMenuOpen.value, true);
+narrow({ matches: true });
+assert.equal(chatMenuOpen.value, false);
+""",
+            ]
         )
     )
 

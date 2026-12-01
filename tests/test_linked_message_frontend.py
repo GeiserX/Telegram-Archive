@@ -232,7 +232,8 @@ const loadTranscriptionState = () => later('transcription')
 const loadStats = () => later('stats')
 let CHATS_LOAD = async () => {}
 const loadChats = async () => { EVENTS.push('chats'); await CHATS_LOAD() }
-const loadFolders = async () => { EVENTS.push('folders') }
+let FOLDERS_LOAD = async () => {}
+const loadFolders = async () => { EVENTS.push('folders'); await FOLDERS_LOAD() }
 const loadArchivedCount = async () => { EVENTS.push('archived') }
 const checkNewChanges = () => { EVENTS.push('changes') }
 const setupInfiniteScroll = () => { EVENTS.push('scroll') }
@@ -289,6 +290,20 @@ class TestTheLinkOpensBesideTheSidebar(unittest.TestCase):
             "await openInitialView()\nEVENTS.push(['guard', GUARD, SUPPRESSED, appGuardSuppressed])",
         )
         self.assertEqual(out["events"][-1], ["guard", ["?keep=1"], True, False])
+
+    def test_a_stalled_sidebar_does_not_hold_the_back_guard(self) -> None:
+        # The folder list never answers. A chat the reader opens must still get
+        # its guard, or the first Back leaves the archive. With a link, the
+        # guard waits only until the link left the URL.
+        for name, url in (("no link", "?keep=1"), ("a link", "?chat=target&msg=42&keep=1")):
+            with self.subTest(name):
+                out = self._run(
+                    f"location = new URL('https://archive.example/{url}')\n"
+                    + "FOLDERS_LOAD = () => new Promise(() => {})",
+                    "openInitialView(); await new Promise((r) => setTimeout(r, 50))\n"
+                    + "EVENTS.push(['guard', GUARD, appGuardSuppressed])",
+                )
+                self.assertEqual(out["events"][-1], ["guard", ["?keep=1"], False])
 
     def test_a_stalled_link_does_not_hold_the_sidebar(self) -> None:
         out = self._run(
@@ -732,6 +747,10 @@ console.log = () => {}
 console.error = () => {}
 let location = new URL('https://archive.example/?chat=target&msg=42&keep=1#frag')
 const history = { state: null, replaceState(state, _, url) { location = new URL(url) } }
+// The Back guard's hold while a link opens. GUARD records the URL at each sync.
+let appGuardSuppressed = false
+const GUARD = []
+const syncAppGuard = () => { GUARD.push(location.search) }
 const ref = (value) => ({ value })
 const selectedChat = ref(null)
 const selectedPaneTopic = ref(null)
@@ -907,6 +926,17 @@ const messageFilterOn = () => false
         self.assertEqual(out["windows"], [])
         self.assertEqual(out["toasts"], [])
         # A refresh must not reopen the link the reader left. The rest stays.
+        self.assertEqual(out["url"], "?keep=1#frag")
+
+    def test_a_chat_the_reader_opens_while_the_link_stalls_gets_the_back_guard(self) -> None:
+        # The chat lookup for the link never answers. The reader opens another
+        # chat: the link leaves the URL, and the guard stops waiting for it.
+        out = self._run(
+            "LOOKUP_MS = 1e9\nappGuardSuppressed = true",
+            "openLinkedMessage()\nawait sleep(10)\nSEEN.before = [appGuardSuppressed, GUARD.length]\n"
+            + "noteViewPick()\nSEEN.after = [appGuardSuppressed, GUARD]",
+        )
+        self.assertEqual(out["seen"], {"before": [True, 0], "after": [False, ["?keep=1"]]})
         self.assertEqual(out["url"], "?keep=1#frag")
 
     def test_a_topic_the_reader_opens_while_the_forum_probe_runs_stays_open(self) -> None:

@@ -12734,6 +12734,11 @@
                     ...viewerThemes.filter((theme) => theme.dark).map((theme) => ({ key: theme.id, theme })),
                 ]
                 const chatMenuOpen = ref(false)  // the chat header's "More actions" menu
+                // Below 640px the menu's button hides (.phone-hide) and the menu with
+                // it. Close it there, so Back never closes a menu nobody can see.
+                window.matchMedia?.('(max-width: 639px)').addEventListener?.('change', (e) => {
+                    if (e.matches) chatMenuOpen.value = false
+                })
                 const currentTheme = ref('system')
                 const systemDarkQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null
                 // What "Match system" shows right now, for the picker's hint.
@@ -13364,6 +13369,11 @@
                     pendingLink = null
                     const params = new URL(location.href).searchParams
                     if (params.has('chat') || params.has('msg')) dropLinkParams('chat', 'msg')
+                    // The link left the URL, so the Back guard no longer waits for it.
+                    if (appGuardSuppressed) {
+                        appGuardSuppressed = false
+                        syncAppGuard()
+                    }
                 }
 
                 // Whether the archive answers that this chat has no message with this id.
@@ -13431,20 +13441,19 @@
                     await Promise.all([loadAccounts(), loadTranscriptionState(), loadStats()])
                     // A shared link opens beside the sidebar. Neither waits for the
                     // other, and the sidebar loaders never touch the open chat.
-                    // Do not create the app's Back guard until the deep-link URL
-                    // has been scrubbed: pushing it first would leave the guard's
-                    // entry carrying ?chat=... and make Back reload it.
+                    // The app's Back guard waits for the link alone: a guard armed
+                    // while the link is in the URL would copy ?chat=... into its
+                    // entry and make Back reload it. A slow sidebar must not hold
+                    // it, or the first Back leaves the archive.
                     appGuardSuppressed = true
-                    try {
-                        const link = openLinkedMessage()
-                        await Promise.all([loadChats(), loadFolders(), loadArchivedCount()])
-                        checkNewChanges()
-                        setupInfiniteScroll()
-                        await link
-                    } finally {
+                    const link = openLinkedMessage().finally(() => {
                         appGuardSuppressed = false
                         syncAppGuard()
-                    }
+                    })
+                    await Promise.all([loadChats(), loadFolders(), loadArchivedCount()])
+                    checkNewChanges()
+                    setupInfiniteScroll()
+                    await link
                 }
 
                 // Auth check on mount
@@ -21222,8 +21231,10 @@
                     [() => showPinnedOnly.value, () => closePinnedView()],
                     [() => showChangesFeed.value, () => closeChangesFeed()],
                     [() => currentNav.value.type === 'chat' && currentNav.value.topicId, () => closeTopic()],
-                    [() => currentNav.value.type === 'topics', () => navigateBackToChats()],
                     [() => selectedChat.value, () => closeChat()],
+                    // A forum's topic list sits in the sidebar, which a phone hides
+                    // while a chat is open, so it comes after the chat.
+                    [() => currentNav.value.type === 'topics', () => navigateBackToChats()],
                     // Below the chat: a chat opened from the results closes back to
                     // them. Clearing must not focus the field and raise a phone keyboard.
                     [() => searchActive.value, () => clearSearch({ keepFocus: false })],
