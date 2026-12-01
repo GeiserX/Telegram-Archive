@@ -119,7 +119,12 @@ const runAppWatch = () => {
 """
 
 
-def _guard_script(body: str) -> str:
+def _guard_script(body: str, history: str = "") -> str:
+    """The guard code between the prelude and ``body``.
+
+    ``history`` runs before the guard code, so it sets the history the page
+    starts on, as after a reload.
+    """
     html = INDEX_HTML.read_text(encoding="utf-8")
     start = html.index(GUARD_START)
     end = html.index(GUARD_END, start)
@@ -127,6 +132,7 @@ def _guard_script(body: str) -> str:
     return "\n".join(
         [
             PRELUDE,
+            history,
             guard,
             body,
             """
@@ -407,6 +413,48 @@ assert.equal(appGuardActive, true);
 pressBack();
 assert.equal(selectedChat.value, null, 'Back closes the chat');
 assert.equal(leftApp, false, 'Back must not leave the archive while a chat is open');
+"""
+        )
+    )
+
+
+def test_a_reload_on_a_guard_entry_steps_off_it() -> None:
+    # A reload keeps the entry the page was on. On an old guard entry with no
+    # view open, the second Back after a chat used to do nothing at all.
+    _run_node(
+        _guard_script(
+            """
+deliverHistory();
+assert.ok(!(window.history.state && window.history.state.tgAppGuard), 'the page steps off the old guard entry');
+assert.equal(appGuardActive, false);
+
+selectedChat.value = { ref: 'c1' };
+runAppWatch();
+pressBack();
+assert.equal(selectedChat.value, null);
+assert.equal(leftApp, false);
+pressBack();
+assert.equal(leftApp, true, 'with nothing open, Back leaves the archive at once');
+""",
+            history="entries.push({ state: { tgAppGuard: true } });\nentryIndex = 1;",
+        )
+    )
+
+
+def test_forward_onto_a_guard_entry_steps_off_it() -> None:
+    _run_node(
+        _guard_script(
+            """
+selectedChat.value = { ref: 'c1' };
+runAppWatch();
+pressBack();
+assert.equal(selectedChat.value, null);
+assert.equal(leftApp, false);
+
+pressForward();  // back onto the guard entry, with no view open
+assert.ok(!(window.history.state && window.history.state.tgAppGuard), 'the page steps off a guard entry no view owns');
+pressBack();
+assert.equal(leftApp, true, 'Back leaves the archive at once');
 """
         )
     )

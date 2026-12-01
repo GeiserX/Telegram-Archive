@@ -21221,24 +21221,32 @@
                     else dropAppGuard()
                 })
 
-                // Browser/Android/iOS Back. The guard entry is gone by the time
-                // popstate fires; close exactly one view and re-arm if more remain.
-                window.addEventListener('popstate', () => {
+                // The entry the browser is on decides whether a guard exists. A
+                // reload or Forward can land on an old guard entry with no view
+                // open. Taking it as the guard lets syncAppGuard step off it, so
+                // the next Back is not a press that does nothing.
+                const settleAppGuard = (state) => {
+                    appGuardActive = !!(state && state.tgAppGuard)
+                    syncAppGuard()
+                }
+
+                // Browser/Android/iOS Back and Forward. The guard entry is gone
+                // by the time popstate fires: close exactly one view, then arm
+                // a new guard if more remain.
+                window.addEventListener('popstate', (event) => {
                     if (appGuardClosing) {
                         // Our own history.back() arriving. A view can open while
                         // it is on its way, and the browser still leaves the
-                        // guard entry, so that view needs a new one.
+                        // guard entry, so settleAppGuard arms a new one.
                         appGuardClosing = false
-                        appGuardActive = false
-                        syncAppGuard()
-                        return
+                    } else if (appGuardActive) {
+                        handleAppBack()
                     }
-                    const hadGuard = appGuardActive
-                    appGuardActive = false
-                    if (!hadGuard) return
-                    handleAppBack()
-                    if (hasAppBack.value) ensureAppGuard()
+                    settleAppGuard(event.state)
                 })
+
+                // A reload keeps the entry the page was on, guard or not.
+                settleAppGuard(window.history.state)
 
                 return {
                     roundVideoHint,
