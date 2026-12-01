@@ -8,10 +8,6 @@
   "display": "standalone",
   "background_color": "#0f172a",
   "theme_color": "#0f172a",
-  "lang": "en",
-  "dir": "ltr",
-  "categories": ["social", "utilities"],
-  "prefer_related_applications": false,
   "icons": [
     {
       "src": "/static/icon-192.png",

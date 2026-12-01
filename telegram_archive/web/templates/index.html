@@ -11,9 +11,6 @@
     <meta name="theme-color" content="#17212b" media="(prefers-color-scheme: dark)">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-title" content="TG Archive">
-    <meta name="application-name" content="Telegram Archive">
-    <meta name="mobile-web-app-capable" content="yes">
     <link rel="icon" type="image/x-icon" href="/static/favicon.ico">
     <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
     <link rel="manifest" href="/static/manifest.json">
@@ -6685,13 +6682,6 @@
                                 <span class="truncate">{{ sidebarStatus.text }}</span>
                             </p>
                         </div>
-                        <!-- PWA install: Android/desktop Chrome/Edge expose a
-                             one-shot beforeinstallprompt; iOS and Safari get
-                             manual Add to Home Screen / Add to Dock steps. -->
-                        <button v-if="canShowInstall" @click="promptInstall" type="button"
-                            class="sidebar-icon-btn" title="Install app" aria-label="Install app">
-                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
-                        </button>
                         <!-- What changed: the archive's own feed of deletions, edits and
                              transcripts. A list with a small clock, close to Telegram's
                              Recent Actions: never the clock with an arrow, which means
@@ -10107,43 +10097,6 @@
             </section>
         </div>
 
-        <!-- PWA install instructions: Android/desktop Chrome/Edge use the
-             captured beforeinstallprompt; iOS and Safari have no such event,
-             so the shared install button opens this instead. -->
-        <div v-if="installHintOpen" class="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
-            @click.self="installHintOpen = false">
-            <div role="dialog" aria-modal="true" aria-labelledby="install-hint-title"
-                class="bg-tg-sidebar border border-tg-n700 rounded-lg w-full max-w-md p-6">
-                <div class="flex items-start justify-between gap-4">
-                    <h2 id="install-hint-title" class="text-lg font-semibold text-tg-ink">Install Telegram Archive</h2>
-                    <button @click="installHintOpen = false" type="button" aria-label="Close install instructions"
-                        class="text-tg-n400 hover:text-tg-ink p-1">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" class="w-5 h-5" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
-                    </button>
-                </div>
-                <div class="mt-4 text-sm text-tg-n300 space-y-3">
-                    <p v-if="isIosSafari">
-                        Open the Share menu, then choose <strong>Add to Home Screen</strong>.
-                    </p>
-                    <p v-else-if="isDesktopSafari">
-                        In Safari, choose <strong>File → Add to Dock</strong>.
-                    </p>
-                    <p v-else>
-                        Open the browser menu and choose <strong>Install app</strong> or
-                        <strong>Add to Home screen</strong>.
-                    </p>
-                    <p class="text-xs text-tg-muted">
-                        The app opens in its own window. Offline mode shows the cached app shell;
-                        messages and media are never cached.
-                    </p>
-                </div>
-                <button @click="installHintOpen = false" type="button"
-                    class="mt-5 w-full bg-tg-accent-strong text-tg-on-accent hover:opacity-90 rounded-lg py-2.5 font-medium transition">
-                    Got it
-                </button>
-            </div>
-        </div>
-
         <!-- Toast notification for background failures -->
         <div v-if="toastMessage" role="status" aria-live="polite" aria-atomic="true"
             class="fixed bottom-6 left-1/2 -translate-x-1/2 w-max max-w-[90vw] break-words bg-tg-n900 text-tg-ink text-sm px-4 py-2 rounded-lg shadow-lg z-[9999]">
@@ -10153,27 +10106,6 @@
 
     <script>
         const { createApp, ref, computed, onMounted, onUpdated, watch, nextTick } = Vue
-
-        // Chrome/Edge fire beforeinstallprompt once the manifest, worker and
-        // secure origin all qualify. Capture it before Vue mounts so the event
-        // is not missed; the app subscribes for later changes. The event is a
-        // one-shot prompt, so it is cleared after use.
-        const pwaInstall = {
-            promptEvent: null,
-            subscribers: new Set(),
-        }
-        const notifyPwaInstall = () => {
-            for (const subscriber of pwaInstall.subscribers) subscriber()
-        }
-        window.addEventListener('beforeinstallprompt', (event) => {
-            event.preventDefault()
-            pwaInstall.promptEvent = event
-            notifyPwaInstall()
-        })
-        window.addEventListener('appinstalled', () => {
-            pwaInstall.promptEvent = null
-            notifyPwaInstall()
-        })
 
         createApp({
             setup() {
@@ -10702,45 +10634,6 @@
                 const userRole = ref('')
                 const currentUsername = ref('')
                 const noDownload = ref(false)
-
-                // PWA install state. The install event itself is captured before
-                // Vue mounts; this only mirrors it and subscribes to later
-                // appinstalled changes.
-                const installAvailable = ref(!!pwaInstall.promptEvent)
-                const installHintOpen = ref(false)
-                const isStandalone = ref(
-                    (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
-                    window.navigator.standalone === true
-                )
-                const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent || '') ||
-                    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
-                const isIosSafari = isIos &&
-                    /Safari/.test(navigator.userAgent || '') &&
-                    !/CriOS|FxiOS|EdgiOS/.test(navigator.userAgent || '')
-                const isDesktopSafari = !isIos &&
-                    /Safari/.test(navigator.userAgent || '') &&
-                    !/Chrome|Chromium|CriOS|Edg|OPR|Firefox|FxiOS/.test(navigator.userAgent || '')
-                const canShowInstall = computed(() =>
-                    !isStandalone.value && (installAvailable.value || isIosSafari || isDesktopSafari)
-                )
-                pwaInstall.subscribers.add(() => {
-                    installAvailable.value = !!pwaInstall.promptEvent
-                })
-                const promptInstall = async () => {
-                    const event = pwaInstall.promptEvent
-                    if (event) {
-                        // The event is one-shot: clear it before prompting so a
-                        // second tap cannot call prompt() again.
-                        pwaInstall.promptEvent = null
-                        installAvailable.value = false
-                        event.prompt()
-                        try {
-                            await event.userChoice
-                        } catch (e) { /* the user dismissed or the browser refused */ }
-                        return
-                    }
-                    installHintOpen.value = true
-                }
 
                 // Accounts (8.12). Since 8.0 one archive can hold several Telegram
                 // accounts, and a chat row now names the accounts it belongs to as
@@ -13570,15 +13463,6 @@
                         // onmessage= assignment or startMessages() does — so without
                         // this call a click posted during page load sat queued forever.
                         navigator.serviceWorker.startMessages?.()
-                    }
-
-                    if (window.matchMedia) {
-                        const standaloneQuery = window.matchMedia('(display-mode: standalone)')
-                        const onStandaloneChange = () => {
-                            isStandalone.value = !!standaloneQuery.matches || window.navigator.standalone === true
-                        }
-                        if (standaloneQuery.addEventListener) standaloneQuery.addEventListener('change', onStandaloneChange)
-                        else if (standaloneQuery.addListener) standaloneQuery.addListener(onStandaloneChange)
                     }
 
                     try {
@@ -21301,10 +21185,6 @@
                         closeLightbox()
                         return true
                     }
-                    if (installHintOpen.value) {
-                        installHintOpen.value = false
-                        return true
-                    }
                     if (mainMenuOpen.value) {
                         if (mainMenuPage.value !== 'main') openMainMenuPage('main')
                         else closeMainMenu()
@@ -21388,7 +21268,6 @@
                     return !!(
                         confirmState.value ||
                         lightboxOpen.value ||
-                        installHintOpen.value ||
                         showDatePickerModal.value ||
                         showExportModal.value ||
                         showAdminPanel.value ||
@@ -21447,11 +21326,6 @@
                     selectedPaneTopic,
                     selectedMessage,
                     closeChatFromHeader,
-                    canShowInstall,
-                    installHintOpen,
-                    isIosSafari,
-                    isDesktopSafari,
-                    promptInstall,
                     showInfoPanel,
                     infoPanelToggleBtn,
                     infoPanelCloseBtn,

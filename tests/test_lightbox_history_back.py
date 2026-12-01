@@ -42,7 +42,6 @@ const window = {
 const confirmState = ref(null);
 const settleConfirm = (v) => { confirmState.value = null; };
 const lightboxOpen = ref(false);
-const installHintOpen = ref(false);
 const showDatePickerModal = ref(false);
 const showExportModal = ref(false);
 const showAdminPanel = ref(false);
