@@ -371,6 +371,8 @@ const OPENERS = [
     ['confirm', () => { confirmState.value = { action: 'Delete' }; }],
     ['lightbox', () => { lightboxOpen.value = true; }],
     ['main menu', () => { mainMenuOpen.value = true; }],
+    ['chat menu', () => { chat(); chatMenuOpen.value = true; }],
+    ['what changed filter', () => { showChangesFeed.value = true; changesFilterOpen.value = true; }],
     ['date picker', () => { chat(); showDatePickerModal.value = true; }],
     ['export', () => { chat(); showExportModal.value = true; }],
     ['admin panel', () => { showAdminPanel.value = true; }],
@@ -606,5 +608,104 @@ assert.equal(currentNav.value.type, 'topics');
 runAppWatch();
 assert.equal(historyCalls.backs, 0, 'the topic list still holds the guard');
 """
+        )
+    )
+
+
+def test_back_clears_a_folded_chat_filter_before_the_chat() -> None:
+    # On a phone the search field folds back to its icon while a deleted or
+    # edited filter still applies. Back clears the filter first.
+    _run_node(
+        _guard_script(
+            """
+selectedChat.value = { ref: 'c1' };
+deletedOnly.value = true;
+runAppWatch();
+pressBack();
+assert.equal(deletedOnly.value, false);
+assert.ok(selectedChat.value, 'the chat stays open');
+pressBack();
+assert.equal(selectedChat.value, null);
+"""
+        )
+    )
+
+
+def test_a_left_link_does_not_come_back_with_the_entry_under_the_guard() -> None:
+    # The page opened /?chat=...&msg=... and the link failed on the way, so the
+    # URL kept it for a retry and the guard entry copied it. The reader then
+    # left the link (the address bar drops it), and closing the last view goes
+    # back to the entry under the guard. That entry must lose the link too, or
+    # a refresh opens the link the reader left.
+    _run_node(
+        _guard_script(
+            """
+selectedChat.value = { ref: 'c1' };
+runAppWatch();
+assert.equal(new URL(location.href).searchParams.get('chat'), 'c1', 'the guard copies the retryable link');
+
+dropLinkParams('chat', 'msg');  // the reader picked another view
+selectedChat.value = null;
+runAppWatch();
+deliverHistory();
+assert.ok(!(window.history.state && window.history.state.tgAppGuard));
+assert.equal(new URL(location.href).search, '', 'the entry under the guard must lose the link');
+""",
+            history="entries[0].url = 'http://localhost/?chat=c1&msg=5';",
+        )
+    )
+
+
+def test_a_retryable_link_stays_when_the_reader_did_not_leave_it() -> None:
+    _run_node(
+        _guard_script(
+            """
+selectedChat.value = { ref: 'c1' };
+runAppWatch();
+lightboxOpen.value = true;
+runAppWatch();
+pressBack();
+assert.equal(lightboxOpen.value, false);
+assert.equal(new URL(location.href).searchParams.get('chat'), 'c1', 'a refresh still retries the link');
+""",
+            history="entries[0].url = 'http://localhost/?chat=c1&msg=5';",
+        )
+    )
+
+
+def test_closing_a_chat_clears_a_folded_chat_filter() -> None:
+    # The field folded back to its icon, but its deleted filter still applies.
+    # It closes with the chat, so no hidden filter keeps the Back guard armed.
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    _run_node(
+        "\n".join(
+            [
+                """
+"use strict";
+const assert = require('node:assert/strict');
+const ref = value => ({ value });
+const CALLS = [];
+const noteViewPick = () => {};
+const selectedChat = ref({ ref: 'c1' });
+const selectedPaneTopic = ref(null);
+const selectedMessage = ref(null);
+const showMediaGallery = ref(false);
+const showInfoPanel = ref(false);
+const showPinnedOnly = ref(false);
+const chatSearchOpen = ref(false);
+const deletedOnly = ref(true);
+const messageFilterOn = () => deletedOnly.value;
+const closeInfoPanel = () => {};
+const closePinnedView = () => {};
+const closeChatSearch = async () => { CALLS.push('closeChatSearch'); deletedOnly.value = false; };
+const stopMessageRefresh = () => {};
+""",
+                _setup_slice(html, "const closeChat = () =>"),
+                """
+closeChat();
+assert.deepEqual(CALLS, ['closeChatSearch']);
+assert.equal(deletedOnly.value, false);
+""",
+            ]
         )
     )

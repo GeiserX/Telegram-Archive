@@ -13328,6 +13328,7 @@
 
                 // Remove link fields from the address bar, keeping everything else.
                 const dropLinkParams = (...names) => {
+                    if (names.includes('chat')) linkParamsDropped = true
                     const url = new URL(location.href)
                     for (const name of names) url.searchParams.delete(name)
                     history.replaceState(history.state, '', url)
@@ -13335,6 +13336,9 @@
                 // The shared link being opened ({ chatRef, messageId }), or null. The
                 // reader picking a chat or a topic abandons it at once.
                 let pendingLink = null
+                // Set once the link left the address bar: popstate keeps it out of
+                // every entry after that, the one under the Back guard included.
+                let linkParamsDropped = false
                 // True only while the link itself calls selectChat or selectTopic.
                 let linkPicking = false
 
@@ -15394,7 +15398,7 @@
                     if (showMediaGallery.value) showMediaGallery.value = false
                     if (showInfoPanel.value) closeInfoPanel()
                     if (showPinnedOnly.value) closePinnedView()
-                    if (chatSearchOpen.value) closeChatSearch()
+                    if (chatSearchOpen.value || messageFilterOn()) closeChatSearch()
                     selectedChat.value = null
                     selectedPaneTopic.value = null
                     selectedMessage.value = null
@@ -21201,6 +21205,8 @@
                         if (mainMenuPage.value !== 'main') openMainMenuPage('main')
                         else closeMainMenu()
                     }],
+                    [() => chatMenuOpen.value, () => { chatMenuOpen.value = false }],
+                    [() => changesFilterOpen.value, () => { changesFilterOpen.value = false }],
                     [() => showDatePickerModal.value, () => closeDatePicker()],
                     [() => showExportModal.value, () => { showExportModal.value = false }],
                     [() => showAdminPanel.value, () => { showAdminPanel.value = false }],
@@ -21210,7 +21216,9 @@
                     [() => showMediaGallery.value, () => { showMediaGallery.value = false }],
                     // An info panel without a selected chat is hidden.
                     [() => showInfoPanel.value && selectedChat.value, () => closeInfoPanel()],
-                    [() => chatSearchOpen.value || messageSearchQuery.value.trim(), () => closeChatSearch()],
+                    // A phone folds the search field back to its icon while its
+                    // query or its deleted/edited filter still applies.
+                    [() => selectedChat.value && (chatSearchOpen.value || messageFilterOn()), () => closeChatSearch()],
                     [() => showPinnedOnly.value, () => closePinnedView()],
                     [() => showChangesFeed.value, () => closeChangesFeed()],
                     [() => currentNav.value.type === 'chat' && currentNav.value.topicId, () => closeTopic()],
@@ -21252,6 +21260,13 @@
                 // by the time popstate fires: close exactly one view, then arm
                 // a new guard if more remain.
                 window.addEventListener('popstate', (event) => {
+                    // A shared link the reader left stays out of the address bar.
+                    // The entry under the guard still holds ?chat= when the link
+                    // was left on the guard entry, and a re-armed guard copies it.
+                    if (linkParamsDropped) {
+                        const params = new URL(location.href).searchParams
+                        if (params.has('chat') || params.has('msg')) dropLinkParams('chat', 'msg')
+                    }
                     if (appGuardClosing) {
                         // Our own history.back() arriving. A view can open while
                         // it is on its way, and the browser still leaves the
