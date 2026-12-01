@@ -6,6 +6,9 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
 ## [Unreleased]
 
+### Added
+- **Back closes the open view instead of leaving the viewer.** A phone's Back button, or the browser's, closes the view on top, one at a time. The order is a dialog, a photo, the main menu, the gallery, the info panel, a search, the pinned messages, What changed, a topic, then the chat. With nothing open, Back leaves the viewer as before. The viewer keeps one history entry while a view is open, so the browser history does not grow by one entry per view. The chat header's back arrow closes the gallery with the chat, and in a forum topic it returns to the topic list. A video in the photo viewer plays inline on a phone. Before, a phone could play it full screen, and the first Back then only left full screen. The manifest now names `/` as its `id` and `scope`. Thanks to @alkaid-ops. (#650)
+
 ## [9.11.0] - 2026-11-26
 
 A shared message link now opens on its message, centered and outlined, after any kind of sign-in. No migration. Docker deployments only need the new pins.
