@@ -6322,7 +6322,10 @@
 
         /* Resizable side panes (#433): a 10px grab strip on each pane's inner edge,
            desktop only. The widths are CSS variables the app sets from localStorage;
-           below md the chat list stays full-width and the info panel is a page. */
+           below md the chat list stays full-width and the info panel is a page.
+           Tablets are the middle case: the chat list and chat sit side by side,
+           and the info panel is an overlay rather than a third column. */
+        .info-panel-scrim { display: none; }
         .chat-list-pane { width: 100%; }
         /* On a phone the list is the whole screen: no divider down its edge.
            `html` raises it over the border-r utility. */
@@ -6357,6 +6360,25 @@
         @media (min-width: 768px) {
             .chat-list-pane { width: var(--chat-list-width, 320px); }
             .info-panel { width: var(--info-panel-width, 320px); }
+        }
+        @media (min-width: 768px) and (max-width: 1023px) {
+            .chat-list-pane { width: clamp(280px, 36vw, 340px); }
+            .info-panel-scrim {
+                display: block;
+                position: fixed;
+                inset: 0;
+                z-index: 39;
+                background: rgb(0 0 0 / 0.28);
+            }
+            #info-panel {
+                position: fixed;
+                inset: 0 0 0 auto;
+                z-index: 40;
+                width: min(380px, 46vw);
+                border-left: 1px solid rgb(var(--tg-border));
+                box-shadow: -8px 0 24px rgb(0 0 0 / 0.18);
+            }
+            .pane-resize-handle { display: none; }
         }
 
         /* ---- Mobile polish (app-like feel) ---- */
@@ -6458,7 +6480,88 @@
         .custom-emoji.is-failed > .custom-emoji-picture {
             display: none;
         }
-    </style>
+            /* Message actions: a compact context menu on desktop and a bottom
+           sheet on a phone. Both render the same ordered action list. */
+        .message-menu-scrim {
+            position: fixed;
+            inset: 0;
+            z-index: 44;
+        }
+        .message-menu {
+            position: fixed;
+            z-index: 45;
+            width: 260px;
+            max-height: min(70vh, 420px);
+            overflow-y: auto;
+            background: rgb(var(--tg-sidebar));
+            border: 1px solid rgb(var(--tg-border));
+            border-radius: 12px;
+            box-shadow: 0 8px 28px rgb(0 0 0 / 0.22);
+            padding: 6px;
+        }
+        .message-menu-head {
+            padding: 6px 10px 8px;
+            margin-bottom: 4px;
+            border-bottom: 1px solid rgb(var(--tg-border));
+        }
+        .message-menu-title {
+            display: block;
+            font-size: 13px;
+            line-height: 18px;
+            font-weight: 600;
+            color: rgb(var(--tg-ink));
+        }
+        .message-menu-sub {
+            display: block;
+            font-size: 11px;
+            line-height: 16px;
+            color: rgb(var(--tg-muted));
+        }
+        .message-menu-item {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            width: 100%;
+            min-height: 40px;
+            padding: 8px 10px;
+            border-radius: 8px;
+            color: rgb(var(--tg-ink));
+            font-size: 14px;
+            text-align: start;
+        }
+        .message-menu-item:hover,
+        .message-menu-item:focus-visible {
+            background: rgb(var(--tg-hover));
+            outline: none;
+        }
+        .message-menu-item svg {
+            width: 18px;
+            height: 18px;
+            flex: none;
+            color: rgb(var(--tg-muted));
+        }
+        @media (max-width: 767px) {
+            .message-menu-scrim {
+                background: rgb(0 0 0 / 0.35);
+            }
+            .message-menu {
+                left: 0;
+                right: 0;
+                bottom: 0;
+                width: auto;
+                max-height: 70vh;
+                border-radius: 16px 16px 0 0;
+                border-bottom: 0;
+                padding: 6px 6px calc(6px + env(safe-area-inset-bottom, 0px));
+            }
+            .message-menu-head {
+                padding-top: 12px;
+            }
+            .message-menu-item {
+                min-height: 48px;
+            }
+        }
+</style>
     <script>
         tailwind.config = {
             darkMode: 'class',
@@ -6653,7 +6756,7 @@
                 :class="{'hidden md:flex': selectedChat || showChangesFeed}"
                 :style="{ '--chat-list-width': chatListWidth + 'px' }">
                 <!-- Drag to resize (#433); with the keyboard, focus it and use the arrow keys -->
-                <div class="pane-resize-handle hidden md:block" role="separator" aria-orientation="vertical"
+                <div class="pane-resize-handle hidden lg:block" role="separator" aria-orientation="vertical"
                     aria-label="Resize chat list" title="Drag to resize" tabindex="0"
                     @pointerdown="startPaneResize('chatList', $event)" @keydown="resizePaneByKey('chatList', $event)"></div>
                 <!-- The sidebar header: one bar level with the chat header. The
@@ -7970,6 +8073,12 @@
                             <div v-else-if="!isHiddenAlbumMessage(msg, index)" :data-msg-id="msg.id"
                                 class="message-row flex items-end"
                                 @click="selectMessage(msg, $event)"
+                                @contextmenu.prevent="openMessageMenu(msg, $event)"
+                                @pointerdown="startMessageLongPress(msg, $event)"
+                                @pointermove="moveMessageLongPress($event)"
+                                @pointerup="cancelMessageLongPress"
+                                @pointercancel="cancelMessageLongPress"
+                                @pointerleave="cancelMessageLongPress"
                                 :class="[
                                     isOwnMessage(msg) ? 'justify-end' : 'justify-start',
                                     getRunClasses(index),
@@ -8997,14 +9106,17 @@
             </aside>
 
             <!-- Info panel (#433): the apps' right-hand "Chat Info" column. A resizable
-                 column on desktop; on a phone it takes the whole screen, like the apps'
-                 info page, and the back arrow returns to the messages. The Open buttons
-                 exist only for the master account and only when MEDIA_OPEN_CMD /
-                 MEDIA_OPEN_PATH_CMD name the command behind them. -->
+                 column on desktop; on a tablet an overlay over the chat; on a phone it
+                 takes the whole screen, like the apps' info page, and the back arrow
+                 returns to the messages. The Open buttons exist only for the master
+                 account and only when MEDIA_OPEN_CMD / MEDIA_OPEN_PATH_CMD name the
+                 command behind them. -->
+            <div v-if="showInfoPanel && selectedChat" class="info-panel-scrim" aria-hidden="true"
+                @click="closeInfoPanel"></div>
             <aside v-if="showInfoPanel && selectedChat" id="info-panel" role="complementary" :aria-label="infoPanelTitle"
                 class="info-panel fixed inset-0 z-40 md:relative md:inset-auto md:z-auto bg-tg-sidebar md:border-l md:border-tg-n700 flex flex-col shrink-0"
                 :style="{ '--info-panel-width': infoPanelWidth + 'px' }">
-                <div class="pane-resize-handle hidden md:block" role="separator" aria-orientation="vertical"
+                <div class="pane-resize-handle hidden lg:block" role="separator" aria-orientation="vertical"
                     aria-label="Resize information panel" title="Drag to resize" tabindex="0"
                     @pointerdown="startPaneResize('info', $event)" @keydown="resizePaneByKey('info', $event)"></div>
 
@@ -10097,6 +10209,29 @@
                     <button type="button" class="tg-text-btn" :class="{ 'is-danger': confirmState.danger }" @click="settleConfirm(true)">{{ confirmState.action }}</button>
                 </div>
             </section>
+        </div>
+
+        <!-- Message actions: the desktop context menu and the phone long-press
+             sheet. Both draw the same action list from messageMenuActions. -->
+        <div v-if="messageMenu" class="message-menu-scrim" @click="closeMessageMenu()"
+            @contextmenu.prevent></div>
+        <div v-if="messageMenu" ref="messageMenuEl" class="message-menu"
+            :class="{ 'is-sheet': messageMenu.sheet }" :style="messageMenuStyle"
+            role="menu" aria-label="Message actions"
+            @keydown.esc.stop.prevent="closeMessageMenu()"
+            @keydown.tab="cycleTabWithin(messageMenuEl, $event)">
+            <div class="message-menu-head">
+                <span class="message-menu-title truncate">{{ getSenderName(messageMenu.msg) || 'Message' }}</span>
+                <span class="message-menu-sub">{{ formatDate(messageMenu.msg.date) }} · {{ formatTime(messageMenu.msg.date) }}</span>
+            </div>
+            <button v-for="action in messageMenuActions" :key="action.id" type="button" role="menuitem"
+                class="message-menu-item" @click="runMessageMenuAction(action)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                    stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path :d="action.icon" />
+                </svg>
+                <span>{{ action.label }}</span>
+            </button>
         </div>
 
         <!-- Toast notification for background failures -->
@@ -19306,6 +19441,174 @@
                     await loadMessagesAroundId(msgId)
                 }
 
+                // ---- Read-only message actions ---------------------------------
+                // One ordered action list feeds the desktop context menu and the
+                // phone long-press sheet. Both presentations call the same
+                // functions, so a new action cannot work on one device only.
+                const messageMenu = ref(null)
+                const messageMenuEl = ref(null)
+                let messageMenuTrigger = null
+                let messageLongPressTimer = null
+                let messageLongPressStart = null
+                let messageMenuOpenedAt = 0
+
+                const MESSAGE_MENU_ICONS = {
+                    copy: 'M8 7V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2M16 17H7a2 2 0 0 1-2-2V7',
+                    link: 'M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71',
+                    media: 'M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM4 15l4-4 3 3 3-3 2 2',
+                    download: 'M12 3v12m-5-5 5 5 5-5M5 21h14',
+                    reply: 'M9 17H7a4 4 0 0 1 0-8h12m-5-5 5 5-5-5',
+                    forward: 'M15 10l5 5-5 5M4 4v7a4 4 0 0 0 4 4h12',
+                    versions: 'M12 8v4l3 2M3 12a9 9 0 1 0 3-6.7M3 4v4h4',
+                    info: 'M12 8h.01M12 12h.01M12 16h.01M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0',
+                    sender: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM5 21a7 7 0 0 1 14 0',
+                }
+
+                const downloadMessageMedia = (msg) => {
+                    const url = mediaDownloadUrl(getMediaUrl(msg))
+                    if (!url) return
+                    const a = document.createElement('a')
+                    a.href = url
+                    a.download = ''
+                    a.rel = 'noopener'
+                    document.body.appendChild(a)
+                    a.click()
+                    a.remove()
+                }
+
+                const messageMenuActions = computed(() => {
+                    const msg = messageMenu.value?.msg
+                    if (!msg) return []
+                    const actions = []
+                    if (msg.text) {
+                        actions.push({
+                            id: 'copy', label: 'Copy text', icon: MESSAGE_MENU_ICONS.copy,
+                            run: () => copyText(msg.text, 'Message copied'),
+                        })
+                    }
+                    actions.push({
+                        id: 'copyLink', label: 'Copy message link', icon: MESSAGE_MENU_ICONS.link,
+                        run: () => copyMessageLink(msg),
+                    })
+                    if (getMediaUrl(msg)) {
+                        actions.push({
+                            id: 'openMedia', label: isVideoMedia(msg) ? 'Open video' : 'Open media', icon: MESSAGE_MENU_ICONS.media,
+                            run: () => openMedia(msg),
+                        })
+                        if (!noDownload.value) {
+                            actions.push({
+                                id: 'download', label: 'Download media', icon: MESSAGE_MENU_ICONS.download,
+                                run: () => downloadMessageMedia(msg),
+                            })
+                        }
+                    }
+                    if (msg.reply_to_msg_id) {
+                        actions.push({
+                            id: 'reply', label: 'Go to replied message', icon: MESSAGE_MENU_ICONS.reply,
+                            run: () => jumpToReply(msg.reply_to_msg_id),
+                        })
+                    }
+                    if (hasForwardHeader(msg)) {
+                        actions.push({
+                            id: 'forward', label: 'Open forwarded from', icon: MESSAGE_MENU_ICONS.forward,
+                            run: () => openForwardOrigin(msg),
+                        })
+                    }
+                    if (Number(msg.version_count) > 0) {
+                        actions.push({
+                            id: 'versions', label: 'Open edit history', icon: MESSAGE_MENU_ICONS.versions,
+                            run: () => toggleMessageVersions(msg),
+                        })
+                    }
+                    if (msg.sender_id != null) {
+                        actions.push({
+                            id: 'sender', label: 'Sender info', icon: MESSAGE_MENU_ICONS.sender,
+                            run: () => openSenderInfo(msg),
+                        })
+                    }
+                    actions.push({
+                        id: 'info', label: 'Message info', icon: MESSAGE_MENU_ICONS.info,
+                        run: () => openMessageInfo(msg),
+                    })
+                    return actions
+                })
+
+                const messageMenuStyle = computed(() => {
+                    const menu = messageMenu.value
+                    if (!menu || menu.sheet) return {}
+                    return {
+                        left: `${Math.max(8, Math.min(menu.x, window.innerWidth - 280))}px`,
+                        top: `${Math.max(8, Math.min(menu.y, window.innerHeight - 330))}px`,
+                    }
+                })
+
+                const closeMessageMenu = (restoreFocus = true) => {
+                    if (!messageMenu.value) return
+                    messageMenu.value = null
+                    const trigger = messageMenuTrigger
+                    messageMenuTrigger = null
+                    if (restoreFocus) nextTick(() => {
+                        if (trigger?.isConnected) trigger.focus()
+                    })
+                }
+
+                const openMessageMenu = (msg, event) => {
+                    if (!msg) return
+                    event?.preventDefault?.()
+                    // A long press can also end in a contextmenu event; one menu
+                    // per gesture is enough.
+                    if (Date.now() - messageMenuOpenedAt < 500) return
+                    messageMenuOpenedAt = Date.now()
+                    if (chatMenuOpen.value) chatMenuOpen.value = false
+                    if (mainMenuOpen.value) closeMainMenu(false)
+                    messageMenuTrigger = event?.currentTarget || null
+                    messageMenu.value = {
+                        msg,
+                        sheet: window.innerWidth < 768,
+                        x: event?.clientX || 0,
+                        y: event?.clientY || 0,
+                    }
+                    nextTick(() => messageMenuEl.value?.querySelector('button')?.focus?.())
+                }
+
+                const runMessageMenuAction = (action) => {
+                    closeMessageMenu(false)
+                    action.run()
+                }
+
+                const cancelMessageLongPress = () => {
+                    if (messageLongPressTimer) {
+                        clearTimeout(messageLongPressTimer)
+                        messageLongPressTimer = null
+                    }
+                    messageLongPressStart = null
+                }
+                const startMessageLongPress = (msg, event) => {
+                    if (event.pointerType === 'mouse') return
+                    if (event.target?.closest?.('a, button, video, audio, input, select, textarea, [role="button"]')) return
+                    cancelMessageLongPress()
+                    messageLongPressStart = { x: event.clientX, y: event.clientY, msg, target: event.currentTarget }
+                    messageLongPressTimer = setTimeout(() => {
+                        messageLongPressTimer = null
+                        const start = messageLongPressStart
+                        messageLongPressStart = null
+                        if (!start) return
+                        openMessageMenu(start.msg, {
+                            preventDefault() {},
+                            currentTarget: start.target,
+                            clientX: start.x,
+                            clientY: start.y,
+                        })
+                    }, 500)
+                }
+                const moveMessageLongPress = (event) => {
+                    if (!messageLongPressStart) return
+                    if (Math.abs(event.clientX - messageLongPressStart.x) > 10 ||
+                        Math.abs(event.clientY - messageLongPressStart.y) > 10) {
+                        cancelMessageLongPress()
+                    }
+                }
+
                 // ---------------------------------------------------------------
                 // Global audio player (#250)
                 //
@@ -21210,6 +21513,7 @@
                 const appBackViews = [
                     [() => confirmState.value, () => settleConfirm(false)],
                     [() => lightboxOpen.value, () => closeLightbox()],
+                    [() => messageMenu.value, () => closeMessageMenu()],
                     [() => mainMenuOpen.value, () => {
                         if (mainMenuPage.value !== 'main') openMainMenuPage('main')
                         else closeMainMenu()
@@ -21323,6 +21627,16 @@
                     selectMessage,
                     metaOpensInfo,
                     openMessageInfo,
+                    messageMenu,
+                    messageMenuEl,
+                    messageMenuActions,
+                    messageMenuStyle,
+                    closeMessageMenu,
+                    openMessageMenu,
+                    runMessageMenuAction,
+                    startMessageLongPress,
+                    moveMessageLongPress,
+                    cancelMessageLongPress,
                     infoMessageSection,
                     toggleInfoPanel,
                     openChatInfo,

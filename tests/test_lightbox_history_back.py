@@ -75,6 +75,8 @@ const pressForward = () => { deliverHistory(); goTo(entryIndex + 1); deliverHist
 const confirmState = ref(null);
 const settleConfirm = (v) => { confirmState.value = null; };
 const lightboxOpen = ref(false);
+const messageMenu = ref(null);
+const closeMessageMenu = () => { messageMenu.value = null; };
 const showDatePickerModal = ref(false);
 const showExportModal = ref(false);
 const showAdminPanel = ref(false);
@@ -365,6 +367,7 @@ const chat = () => { selectedChat.value = { ref: 'c1' }; };
 const OPENERS = [
     ['confirm', () => { confirmState.value = { action: 'Delete' }; }],
     ['lightbox', () => { lightboxOpen.value = true; }],
+    ['message menu', () => { chat(); messageMenu.value = { msg: { id: 1 } }; }],
     ['main menu', () => { mainMenuOpen.value = true; }],
     ['chat menu', () => { chat(); chatMenuOpen.value = true; }],
     ['what changed filter', () => { showChangesFeed.value = true; changesFilterOpen.value = true; }],
