@@ -464,7 +464,7 @@ def test_the_template_wires_the_panel_the_way_the_functions_expect() -> None:
     )
     assert palette.findall(aside) == [], "the panel uses theme tokens only"
     assert "getChatAvatarFill(selectedChat)" in aside, "the initials fill is the chat's peer colour"
-    assert aside.count('class="pane-resize-handle hidden md:block"') == 1, "the grab strip is a desktop affordance"
+    assert aside.count('class="pane-resize-handle hidden lg:block"') == 1, "the grab strip is a desktop affordance"
     assert 'ref="infoPanelCloseBtn"' in aside
     assert "formatDateFull(infoPanelMessage.date)" in aside and "formatTime(infoPanelMessage.date)" in aside
     assert "selectedMessage.date" not in aside, "raw timestamps never reach the panel"
@@ -482,7 +482,7 @@ def test_the_template_wires_the_panel_the_way_the_functions_expect() -> None:
         "@click=\"launchMedia(mediaMsg, 'open')\"" in aside and "@click=\"launchMedia(mediaMsg, 'open-path')\"" in aside
     )
 
-    assert html.count('class="pane-resize-handle hidden md:block"') == 2, "one handle per pane, both desktop only"
+    assert html.count('class="pane-resize-handle hidden lg:block"') == 2, "one handle per pane, both desktop only"
     assert 'class="chat-list-pane relative bg-tg-sidebar' in html, "the chat list width is a CSS variable"
     assert "'--chat-list-width': chatListWidth + 'px'" in html
     assert '@click="selectMessage(msg, $event)"' in html

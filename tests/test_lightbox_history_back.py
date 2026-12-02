@@ -77,6 +77,8 @@ const settleConfirm = (v) => { confirmState.value = null; };
 const lightboxOpen = ref(false);
 const messageMenu = ref(null);
 const closeMessageMenu = () => { messageMenu.value = null; };
+const selectionMode = ref(false);
+const exitMessageSelection = () => { selectionMode.value = false; };
 const showDatePickerModal = ref(false);
 const showExportModal = ref(false);
 const showAdminPanel = ref(false);
@@ -382,6 +384,7 @@ const OPENERS = [
     ['chat search', () => { chat(); chatSearchOpen.value = true; }],
     ['pinned view', () => { chat(); showPinnedOnly.value = true; }],
     ['what changed', () => { showChangesFeed.value = true; }],
+    ['selection', () => { chat(); selectionMode.value = true; }],
     ['topic', () => { chat(); navStack.value = [navStack.value[0], { type: 'topics' }, { type: 'chat', topicId: 7 }]; }],
     ['chat', () => { chat(); }],
     ['topic list', () => { navStack.value = [navStack.value[0], { type: 'topics' }]; }],

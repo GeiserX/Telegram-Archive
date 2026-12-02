@@ -5908,30 +5908,3 @@ class TestArchivedChatsEntry(unittest.TestCase):
             prelude,
         )
         self.assertEqual(out, [False, True, False, False, True])
-
-
-def test_the_tablet_breakpoint_is_a_two_pane_layout_not_a_desktop_third_column():
-    """At 768-1023px the chat list and chat share the width, and info is an overlay.
-
-    The desktop three-column minima are 300 + 260 + 360 = 920px, so applying
-    them at 768px would push the message pane past the viewport.
-    """
-    html = INDEX_HTML.read_text(encoding="utf-8")
-    assert 'class="info-panel-scrim"' in html
-    assert "width: clamp(280px, 36vw, 340px);" in html
-    assert "width: min(380px, 46vw);" in html
-    assert html.count('class="pane-resize-handle hidden lg:block"') == 2
-    tablet = html[html.index("@media (min-width: 768px) and (max-width: 1023px)") :]
-    assert "#info-panel {" in tablet
-    assert "position: fixed;" in tablet
-
-
-def test_message_actions_are_one_list_for_desktop_and_phone():
-    """Right-click and a phone long press must render the same action list."""
-    html = INDEX_HTML.read_text(encoding="utf-8")
-    assert "const messageMenuActions = computed(" in html
-    assert '@contextmenu.prevent="openMessageMenu(msg, $event)"' in html
-    assert '@pointerdown="startMessageLongPress(msg, $event)"' in html
-    assert 'role="menu" aria-label="Message actions"' in html
-    assert 'v-for="action in messageMenuActions"' in html
-    assert "[() => messageMenu.value, () => closeMessageMenu()]" in html

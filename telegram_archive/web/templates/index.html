@@ -2530,6 +2530,43 @@
             -webkit-backdrop-filter: blur(12px);
             backdrop-filter: blur(12px);
         }
+        /* Zoom and video-speed controls sit clear of the close and download
+           discs, on the scrim, with the same white-on-dark rule as the rest. */
+        .lightbox-zoom-control,
+        .lightbox-speed-control {
+            position: absolute;
+            left: max(12px, env(safe-area-inset-left, 0px));
+            top: max(64px, calc(env(safe-area-inset-top, 0px) + 56px));
+            z-index: 60;
+            display: flex;
+            align-items: center;
+            gap: 2px;
+            padding: 3px;
+            border-radius: 999px;
+            background: rgb(0 0 0 / 0.42);
+            backdrop-filter: blur(8px);
+        }
+        .lightbox-zoom-control button,
+        .lightbox-speed-control button {
+            min-width: 40px;
+            height: 36px;
+            padding: 0 10px;
+            border-radius: 999px;
+            color: #fff;
+            font-size: 13px;
+            font-weight: 600;
+            line-height: 36px;
+        }
+        .lightbox-zoom-control button:hover,
+        .lightbox-speed-control button:hover,
+        .lightbox-zoom-control button:focus-visible,
+        .lightbox-speed-control button:focus-visible {
+            background: rgb(255 255 255 / 0.18);
+            outline: none;
+        }
+        .lightbox-speed-control button.is-on {
+            background: rgb(255 255 255 / 0.24);
+        }
         /* "9 of 11", top centre, level with the close button; top left on a
            phone, where the three buttons on the right leave no centre. */
         .lightbox-counter {
@@ -6480,7 +6517,72 @@
         .custom-emoji.is-failed > .custom-emoji-picture {
             display: none;
         }
-            /* Message actions: a compact context menu on desktop and a bottom
+            /* Multi-select: a read-only toolbar over the messages, and a check
+           on every row that can be picked. */
+        .selection-bar {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+            min-height: 48px;
+            padding: 4px 10px;
+            background: rgb(var(--tg-header));
+            border-bottom: 1px solid rgb(var(--tg-border));
+            flex: none;
+        }
+        .selection-count {
+            font-size: 13px;
+            line-height: 18px;
+            font-weight: 600;
+            color: rgb(var(--tg-ink));
+            white-space: nowrap;
+        }
+        .selection-actions {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            margin-left: auto;
+            overflow-x: auto;
+        }
+        .selection-actions .tg-text-btn:disabled {
+            opacity: 0.45;
+        }
+        .message-selection-check {
+            width: 22px;
+            height: 22px;
+            margin: 0 4px;
+            border-radius: 50%;
+            border: 1.5px solid rgb(var(--tg-border-strong));
+            background: rgb(var(--tg-sidebar));
+            color: transparent;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            flex: none;
+            font-size: 13px;
+            line-height: 1;
+        }
+        .message-selection-check.is-on {
+            background: rgb(var(--tg-accent-strong));
+            border-color: rgb(var(--tg-accent-strong));
+            color: rgb(var(--tg-on-accent));
+        }
+        .message-row.is-bulk-selected > .message-bubble {
+            box-shadow: inset 0 0 0 1px rgb(var(--tg-accent-strong));
+        }
+        @media (max-width: 767px) {
+            .selection-bar {
+                padding-left: 4px;
+                padding-right: 4px;
+            }
+            .selection-actions {
+                width: 100%;
+                margin-left: 0;
+                padding-bottom: 2px;
+            }
+        }
+
+        /* Message actions: a compact context menu on desktop and a bottom
            sheet on a phone. Both render the same ordered action list. */
         .message-menu-scrim {
             position: fixed;
@@ -7803,6 +7905,23 @@
                         </button>
                     </div>
 
+                    <!-- Selection toolbar: the same read-only actions on every device. -->
+                    <div v-if="selectionMode" class="selection-bar" role="toolbar" aria-label="Selected messages">
+                        <button type="button" class="tg-icon-btn" @click="exitMessageSelection"
+                            aria-label="Exit selection" title="Exit selection">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+                        </button>
+                        <span class="selection-count">{{ bulkSelectionCount }} selected</span>
+                        <button type="button" class="tg-text-btn" @click="selectAllLoaded">Select all</button>
+                        <div class="selection-actions">
+                            <button v-for="action in selectionActions" :key="action.id" type="button"
+                                class="tg-text-btn" :disabled="action.disabled" @click="action.run()">
+                                {{ action.label }}
+                            </button>
+                        </div>
+                    </div>
+
                     <!-- Pinned Message Banner (only shown in normal view, not in pinned-only view) -->
                     <!-- Click on message content → scroll to message + cycle to next -->
                     <!-- Click on pin icon (right side) → open pinned messages view -->
@@ -8073,6 +8192,7 @@
                             <div v-else-if="!isHiddenAlbumMessage(msg, index)" :data-msg-id="msg.id"
                                 class="message-row flex items-end"
                                 @click="selectMessage(msg, $event)"
+                                @click.capture="handleMessageRowClickCapture(msg, $event)"
                                 @contextmenu.prevent="openMessageMenu(msg, $event)"
                                 @pointerdown="startMessageLongPress(msg, $event)"
                                 @pointermove="moveMessageLongPress($event)"
@@ -8084,8 +8204,11 @@
                                     getRunClasses(index),
                                     isSenderBreak(index) ? 'message-run-break' : 'message-run-continue',
                                     isSelectedMessage(msg) || isVersionsPanelOpenFor(msg) ? 'message-info-selected' : '',
-                                    isJumpTarget(msg.id) && !isFirstInAlbum(msg, index) ? 'jump-target' : ''
+                                    isJumpTarget(msg.id) && !isFirstInAlbum(msg, index) ? 'jump-target' : '',
+                                    selectionMode && bulkSelected(msg) ? 'is-bulk-selected' : ''
                                 ]">
+                                <div v-if="selectionMode" class="message-selection-check"
+                                    :class="{ 'is-on': bulkSelected(msg) }" aria-hidden="true">✓</div>
                                 <!-- Sender avatar gutter (#229): group + non-own only.
                                      The circle sits on the run's LAST bubble, beside the
                                      tail, as in every Telegram client; an empty gutter keeps
@@ -9780,15 +9903,36 @@
             <img v-if="lightboxMedia && isLightboxImage(lightboxMedia)"
                 :src="getMediaUrl(lightboxMedia)"
                 class="max-h-[90vh] max-w-[100vw] sm:max-w-[90vw] object-contain"
-                @click.stop>
+                :style="lightboxImageStyle"
+                @click.stop @dblclick.prevent="toggleLightboxZoom"
+                @wheel.prevent="onLightboxWheel"
+                @pointerdown="onLightboxPointerDown"
+                @pointermove="onLightboxPointerMove"
+                @pointerup="onLightboxPointerUp"
+                @pointercancel="onLightboxPointerCancel">
 
             <!-- Video -->
             <video v-else-if="lightboxMedia && isLightboxVideo(lightboxMedia)"
+                ref="lightboxVideo"
                 :src="getMediaUrl(lightboxMedia)"
                 class="max-h-[90vh] max-w-[100vw] sm:max-w-[90vw] object-contain"
                 controls autoplay playsinline
                 @click.stop>
             </video>
+
+            <!-- Zoom and playback-speed controls, drawn on the scrim. -->
+            <div v-if="lightboxCanZoom" class="lightbox-zoom-control" role="group" aria-label="Zoom">
+                <button type="button" @click.stop="lightboxZoomOut" aria-label="Zoom out" title="Zoom out">−</button>
+                <button type="button" @click.stop="resetLightboxZoom" :aria-label="`Reset zoom, ${lightboxZoomLabel}`">{{ lightboxZoomLabel }}</button>
+                <button type="button" @click.stop="lightboxZoomIn" aria-label="Zoom in" title="Zoom in">+</button>
+            </div>
+            <div v-if="lightboxMedia && isLightboxVideo(lightboxMedia)" class="lightbox-speed-control"
+                role="group" aria-label="Playback speed">
+                <button v-for="rate in [1, 1.5, 2]" :key="rate" type="button"
+                    :class="{ 'is-on': lightboxVideoRate === rate }"
+                    :aria-pressed="lightboxVideoRate === rate"
+                    @click.stop="setLightboxVideoRate(rate)">{{ rate }}x</button>
+            </div>
 
             <!-- Phone tap zones over the picture's outer thirds (a picture only:
                  a video keeps its own controls there). The keyboard has the
@@ -19015,6 +19159,7 @@
                 const lightboxCloseBtn = ref(null)
                 let lightboxTrigger = null
                 const showLightbox = () => {
+                    resetLightboxZoom()
                     if (!lightboxOpen.value) {
                         lightboxTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null
                         document.addEventListener('keydown', handleLightboxKeydown)
@@ -19026,6 +19171,10 @@
                     lightboxOpen.value = false
                     lightboxMedia.value = null
                     lightboxList.value = []
+                    lightboxZoom.value = 1
+                    lightboxPanX.value = 0
+                    lightboxPanY.value = 0
+                    lightboxVideoRate.value = 1
                     document.removeEventListener('keydown', handleLightboxKeydown)
                     const trigger = lightboxTrigger
                     lightboxTrigger = null
@@ -19044,6 +19193,7 @@
                     if (lightboxIndex.value > 0) {
                         lightboxIndex.value--
                         lightboxMedia.value = list[lightboxIndex.value]
+                        resetLightboxZoom()
                     }
                 }
 
@@ -19052,10 +19202,107 @@
                     if (lightboxIndex.value < list.length - 1) {
                         lightboxIndex.value++
                         lightboxMedia.value = list[lightboxIndex.value]
+                        resetLightboxZoom()
                     }
                 }
 
                 const lightboxCount = computed(() => (lightboxList.value.length || mediaMessages.value.length))
+
+                // ---- Media viewer zoom and video speed -------------------------
+                // Pictures zoom, pan and pinch; videos keep their native controls
+                // and gain the playback speeds the official apps offer.
+                const lightboxVideo = ref(null)
+                const lightboxZoom = ref(1)
+                const lightboxPanX = ref(0)
+                const lightboxPanY = ref(0)
+                const lightboxVideoRate = ref(1)
+                const lightboxCanZoom = computed(() => !!lightboxMedia.value && isLightboxImage(lightboxMedia.value))
+                const lightboxZoomLabel = computed(() => `${Math.round(lightboxZoom.value * 100)}%`)
+                const lightboxImageStyle = computed(() => ({
+                    transform: `translate3d(${lightboxPanX.value}px, ${lightboxPanY.value}px, 0) scale(${lightboxZoom.value})`,
+                    transformOrigin: 'center center',
+                    touchAction: 'none',
+                    cursor: lightboxZoom.value > 1 ? 'grab' : 'zoom-in',
+                }))
+                const resetLightboxZoom = () => {
+                    lightboxZoom.value = 1
+                    lightboxPanX.value = 0
+                    lightboxPanY.value = 0
+                }
+                const setLightboxZoom = (value) => {
+                    lightboxZoom.value = Math.max(1, Math.min(4, Number(value) || 1))
+                    if (lightboxZoom.value === 1) {
+                        lightboxPanX.value = 0
+                        lightboxPanY.value = 0
+                    }
+                }
+                const lightboxZoomIn = () => setLightboxZoom(lightboxZoom.value + 0.5)
+                const lightboxZoomOut = () => setLightboxZoom(lightboxZoom.value - 0.5)
+                const toggleLightboxZoom = () => {
+                    if (!lightboxCanZoom.value) return
+                    if (lightboxZoom.value > 1) resetLightboxZoom()
+                    else setLightboxZoom(2)
+                }
+                const setLightboxVideoRate = (rate) => {
+                    lightboxVideoRate.value = rate
+                    if (lightboxVideo.value) lightboxVideo.value.playbackRate = rate
+                }
+                const onLightboxWheel = (event) => {
+                    if (!lightboxCanZoom.value) return
+                    event.preventDefault()
+                    setLightboxZoom(lightboxZoom.value + (event.deltaY < 0 ? 0.25 : -0.25))
+                }
+                const lightboxPointers = new Map()
+                let lightboxPinch = null
+                let lightboxDrag = null
+                const onLightboxPointerDown = (event) => {
+                    if (!lightboxCanZoom.value) return
+                    if (event.pointerType === 'mouse' && event.button !== 0) return
+                    lightboxPointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+                    event.currentTarget.setPointerCapture?.(event.pointerId)
+                    if (lightboxPointers.size === 2) {
+                        const [a, b] = [...lightboxPointers.values()]
+                        lightboxPinch = {
+                            distance: Math.hypot(a.x - b.x, a.y - b.y),
+                            zoom: lightboxZoom.value,
+                        }
+                        lightboxDrag = null
+                    } else if (lightboxZoom.value > 1) {
+                        lightboxDrag = {
+                            x: event.clientX,
+                            y: event.clientY,
+                            panX: lightboxPanX.value,
+                            panY: lightboxPanY.value,
+                        }
+                    }
+                }
+                const onLightboxPointerMove = (event) => {
+                    if (!lightboxPointers.has(event.pointerId)) return
+                    lightboxPointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+                    if (lightboxPointers.size === 2 && lightboxPinch) {
+                        const [a, b] = [...lightboxPointers.values()]
+                        const distance = Math.hypot(a.x - b.x, a.y - b.y)
+                        if (lightboxPinch.distance > 0) {
+                            setLightboxZoom(lightboxPinch.zoom * distance / lightboxPinch.distance)
+                        }
+                        return
+                    }
+                    if (lightboxDrag) {
+                        lightboxPanX.value = lightboxDrag.panX + (event.clientX - lightboxDrag.x)
+                        lightboxPanY.value = lightboxDrag.panY + (event.clientY - lightboxDrag.y)
+                    }
+                }
+                const onLightboxPointerUp = (event) => {
+                    lightboxPointers.delete(event.pointerId)
+                    event.currentTarget.releasePointerCapture?.(event.pointerId)
+                    if (lightboxPointers.size < 2) lightboxPinch = null
+                    if (lightboxPointers.size === 0) lightboxDrag = null
+                }
+                const onLightboxPointerCancel = (event) => {
+                    lightboxPointers.delete(event.pointerId)
+                    lightboxPinch = null
+                    lightboxDrag = null
+                }
 
                 // The caption of the picture's message, or of its album. A gallery
                 // item carries its own message's text; a profile photo has none.
@@ -19071,7 +19318,9 @@
                 watch(lightboxMedia, async () => {
                     lightboxCaptionOpen.value = false
                     lightboxCaptionClamped.value = false
+                    resetLightboxZoom()
                     await nextTick()
+                    if (lightboxVideo.value) lightboxVideo.value.playbackRate = lightboxVideoRate.value
                     const el = lightboxCaptionEl.value
                     if (el) lightboxCaptionClamped.value = el.scrollHeight > el.clientHeight + 1
                 })
@@ -19129,7 +19378,7 @@
                 let lightboxTouchX = null
                 let lightboxTouchY = null
                 const lightboxTouchStart = (event) => {
-                    if (event.touches.length !== 1) {
+                    if (lightboxZoom.value > 1 || event.touches.length !== 1) {
                         lightboxTouchX = null
                         return
                     }
@@ -19137,7 +19386,7 @@
                     lightboxTouchY = event.touches[0].clientY
                 }
                 const lightboxTouchEnd = (event) => {
-                    if (lightboxTouchX === null) return
+                    if (lightboxZoom.value > 1 || lightboxTouchX === null) return
                     const dx = event.changedTouches[0].clientX - lightboxTouchX
                     const dy = event.changedTouches[0].clientY - lightboxTouchY
                     lightboxTouchX = null
@@ -19151,6 +19400,9 @@
                     if (e.key === 'Escape') closeLightbox()
                     else if (e.key === 'ArrowLeft') lightboxPrev()
                     else if (e.key === 'ArrowRight') lightboxNext()
+                    else if (e.key === '+' || e.key === '=') { if (lightboxCanZoom.value) lightboxZoomIn() }
+                    else if (e.key === '-') { if (lightboxCanZoom.value) lightboxZoomOut() }
+                    else if (e.key === '0') { if (lightboxCanZoom.value) resetLightboxZoom() }
                     else if (e.key === 'Tab') cycleTabWithin(lightboxDialog.value, e)
                 }
 
@@ -19462,6 +19714,7 @@
                     versions: 'M12 8v4l3 2M3 12a9 9 0 1 0 3-6.7M3 4v4h4',
                     info: 'M12 8h.01M12 12h.01M12 16h.01M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0',
                     sender: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM5 21a7 7 0 0 1 14 0',
+                    select: 'M9 11l3 3L22 4M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0',
                 }
 
                 const downloadMessageMedia = (msg) => {
@@ -19526,6 +19779,10 @@
                             run: () => openSenderInfo(msg),
                         })
                     }
+                    actions.push({
+                        id: 'select', label: 'Select message', icon: MESSAGE_MENU_ICONS.select,
+                        run: () => beginMessageSelection(msg),
+                    })
                     actions.push({
                         id: 'info', label: 'Message info', icon: MESSAGE_MENU_ICONS.info,
                         run: () => openMessageInfo(msg),
@@ -19608,6 +19865,81 @@
                         cancelMessageLongPress()
                     }
                 }
+
+                // ---- Multi-select ------------------------------------------------
+                // Selection is a read-only view of the archive: it copies and
+                // downloads what is already here. The same action list drives the
+                // toolbar on every device.
+                const selectionMode = ref(false)
+                const bulkSelection = ref({})
+                const bulkSelectionCount = computed(() => Object.keys(bulkSelection.value).length)
+                const bulkSelectionKey = (msg) => `${msg.chat_id ?? ''}:${msg.id}`
+                const bulkSelected = (msg) => !!bulkSelection.value[bulkSelectionKey(msg)]
+                const bulkSelectedMessages = computed(() =>
+                    Object.values(bulkSelection.value).sort((a, b) => {
+                        const ad = String(a.date || '')
+                        const bd = String(b.date || '')
+                        return ad.localeCompare(bd) || (a.id - b.id)
+                    })
+                )
+
+                const exitMessageSelection = () => {
+                    selectionMode.value = false
+                    bulkSelection.value = {}
+                }
+                const beginMessageSelection = (msg) => {
+                    closeMessageMenu(false)
+                    if (showInfoPanel.value) closeInfoPanel()
+                    selectionMode.value = true
+                    bulkSelection.value = {}
+                    if (msg) bulkSelection.value[bulkSelectionKey(msg)] = msg
+                }
+                const toggleBulkSelection = (msg) => {
+                    if (!msg) return
+                    const key = bulkSelectionKey(msg)
+                    const next = { ...bulkSelection.value }
+                    if (next[key]) delete next[key]
+                    else next[key] = msg
+                    bulkSelection.value = next
+                }
+                const handleMessageRowClickCapture = (msg, event) => {
+                    if (!selectionMode.value) return
+                    if (event?.target?.closest?.('[data-selection-ignore]')) return
+                    event.preventDefault()
+                    event.stopPropagation()
+                    toggleBulkSelection(msg)
+                }
+                const selectAllLoaded = () => {
+                    const next = {}
+                    for (const msg of messages.value) {
+                        if (msg?.id != null) next[bulkSelectionKey(msg)] = msg
+                    }
+                    bulkSelection.value = next
+                }
+                const copySelectedMessages = () => {
+                    const texts = bulkSelectedMessages.value.map(m => m.text).filter(Boolean)
+                    if (!texts.length) return showToast('Nothing to copy')
+                    copyText(texts.join('\n\n'), `${texts.length} message${texts.length === 1 ? '' : 's'} copied`)
+                }
+                const copySelectedLinks = () => {
+                    if (!selectedChat.value || !bulkSelectedMessages.value.length) return
+                    const links = bulkSelectedMessages.value.map(msg =>
+                        `${window.location.origin}/?chat=${encodeURIComponent(selectedChat.value.ref)}&msg=${msg.id}`
+                    )
+                    copyText(links.join('\n'), `${links.length} link${links.length === 1 ? '' : 's'} copied`)
+                }
+                const downloadSelectedMedia = () => {
+                    if (noDownload.value) return
+                    const withMedia = bulkSelectedMessages.value.filter(msg => getMediaUrl(msg))
+                    if (!withMedia.length) return showToast('No media in the selection')
+                    for (const msg of withMedia) downloadMessageMedia(msg)
+                }
+                const selectionActions = computed(() => [
+                    { id: 'copy', label: 'Copy text', run: copySelectedMessages, disabled: !bulkSelectionCount.value },
+                    { id: 'links', label: 'Copy links', run: copySelectedLinks, disabled: !selectedChat.value || !bulkSelectionCount.value },
+                    { id: 'download', label: 'Download media', run: downloadSelectedMedia, disabled: noDownload.value || !bulkSelectionCount.value },
+                ])
+                watch(() => selectedChat.value?.ref, () => exitMessageSelection())
 
                 // ---------------------------------------------------------------
                 // Global audio player (#250)
@@ -21534,6 +21866,7 @@
                     [() => selectedChat.value && (chatSearchOpen.value || messageFilterOn()), () => closeChatSearch()],
                     [() => showPinnedOnly.value, () => closePinnedView()],
                     [() => showChangesFeed.value, () => closeChangesFeed()],
+                    [() => selectionMode.value, () => exitMessageSelection()],
                     [() => currentNav.value.type === 'chat' && currentNav.value.topicId, () => closeTopic()],
                     [() => selectedChat.value, () => closeChat()],
                     // A forum's topic list sits in the sidebar, which a phone hides
@@ -21570,6 +21903,57 @@
                     appGuardActive = !!(state && state.tgAppGuard)
                     syncAppGuard()
                 }
+
+                // Desktop shortcuts use the same state as the buttons. Typing
+                // fields keep their keys; the lightbox has its own key handler.
+                const shortcutIsTyping = (event) => {
+                    const target = event.target
+                    return !!target?.closest?.('input, textarea, select, [contenteditable="true"]')
+                }
+                const focusChatListSearch = () => {
+                    if (!isAuthenticated.value) return
+                    searchInput.value?.focus?.()
+                    searchInput.value?.select?.()
+                }
+                const focusChatSearchOrList = () => {
+                    if (selectedChat.value) openChatSearch()
+                    else focusChatListSearch()
+                }
+                const switchChatByShortcut = (delta) => {
+                    if (!selectedChat.value || !filteredChats.value.length) return
+                    const index = filteredChats.value.findIndex(c => c.ref === selectedChat.value.ref)
+                    if (index < 0) return
+                    const next = filteredChats.value[index + delta]
+                    if (next) selectChat(next)
+                }
+                const handleViewerShortcut = (event) => {
+                    const mod = event.ctrlKey || event.metaKey
+                    if (mod && event.key.toLowerCase() === 'k') {
+                        event.preventDefault()
+                        focusChatListSearch()
+                        return
+                    }
+                    if (mod && event.key.toLowerCase() === 'f') {
+                        event.preventDefault()
+                        focusChatSearchOrList()
+                        return
+                    }
+                    if (mod && event.key.toLowerCase() === 'a' && selectionMode.value) {
+                        event.preventDefault()
+                        selectAllLoaded()
+                        return
+                    }
+                    if (!mod && event.key === '/' && !shortcutIsTyping(event)) {
+                        event.preventDefault()
+                        focusChatListSearch()
+                        return
+                    }
+                    if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+                        event.preventDefault()
+                        switchChatByShortcut(event.key === 'ArrowUp' ? -1 : 1)
+                    }
+                }
+                window.addEventListener('keydown', handleViewerShortcut)
 
                 // Browser/Android/iOS Back and Forward. The guard entry is gone
                 // by the time popstate fires: close exactly one view, then arm
@@ -21637,6 +22021,20 @@
                     startMessageLongPress,
                     moveMessageLongPress,
                     cancelMessageLongPress,
+                    selectionMode,
+                    bulkSelection,
+                    bulkSelectionCount,
+                    bulkSelected,
+                    bulkSelectedMessages,
+                    exitMessageSelection,
+                    beginMessageSelection,
+                    toggleBulkSelection,
+                    handleMessageRowClickCapture,
+                    selectAllLoaded,
+                    copySelectedMessages,
+                    copySelectedLinks,
+                    downloadSelectedMedia,
+                    selectionActions,
                     infoMessageSection,
                     toggleInfoPanel,
                     openChatInfo,
@@ -21885,6 +22283,22 @@
                     lightboxPrev,
                     lightboxNext,
                     lightboxCount,
+                    lightboxVideo,
+                    lightboxZoom,
+                    lightboxZoomLabel,
+                    lightboxImageStyle,
+                    lightboxCanZoom,
+                    lightboxVideoRate,
+                    resetLightboxZoom,
+                    lightboxZoomIn,
+                    lightboxZoomOut,
+                    toggleLightboxZoom,
+                    setLightboxVideoRate,
+                    onLightboxWheel,
+                    onLightboxPointerDown,
+                    onLightboxPointerMove,
+                    onLightboxPointerUp,
+                    onLightboxPointerCancel,
                     lightboxSender,
                     lightboxAvatarCaption,
                     lightboxCaption,
