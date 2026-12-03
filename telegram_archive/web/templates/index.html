@@ -2530,6 +2530,36 @@
             -webkit-backdrop-filter: blur(12px);
             backdrop-filter: blur(12px);
         }
+        /* Zoom controls sit clear of the close and download discs, on the
+           scrim, with the same white-on-dark rule as the rest. */
+        .lightbox-zoom-control {
+            position: absolute;
+            left: max(12px, env(safe-area-inset-left, 0px));
+            top: max(64px, calc(env(safe-area-inset-top, 0px) + 56px));
+            z-index: 60;
+            display: flex;
+            align-items: center;
+            gap: 2px;
+            padding: 3px;
+            border-radius: 999px;
+            background: rgb(0 0 0 / 0.42);
+            backdrop-filter: blur(8px);
+        }
+        .lightbox-zoom-control button {
+            min-width: 40px;
+            height: 36px;
+            padding: 0 10px;
+            border-radius: 999px;
+            color: #fff;
+            font-size: 13px;
+            font-weight: 600;
+            line-height: 36px;
+        }
+        .lightbox-zoom-control button:hover,
+        .lightbox-zoom-control button:focus-visible {
+            background: rgb(255 255 255 / 0.18);
+            outline: none;
+        }
         /* "9 of 11", top centre, level with the close button; top left on a
            phone, where the three buttons on the right leave no centre. */
         .lightbox-counter {
@@ -2563,12 +2593,17 @@
                 bottom: 72px;
                 width: 33%;
                 z-index: 55;
+                /* A pinch that starts on a zone zooms the picture, not the page. */
+                touch-action: none;
             }
             .lightbox-tap.is-prev {
                 left: 0;
             }
             .lightbox-tap.is-next {
                 right: 0;
+            }
+            .lightbox-tap.is-zoomed {
+                pointer-events: none;
             }
         }
         /* A bar under the chat header in the pinned bar's shape: the header
@@ -6322,7 +6357,10 @@
 
         /* Resizable side panes (#433): a 10px grab strip on each pane's inner edge,
            desktop only. The widths are CSS variables the app sets from localStorage;
-           below md the chat list stays full-width and the info panel is a page. */
+           below md the chat list stays full-width and the info panel is a page.
+           Tablets are the middle case: the chat list and chat sit side by side,
+           and the info panel is an overlay rather than a third column. */
+        .info-panel-scrim { display: none; }
         .chat-list-pane { width: 100%; }
         /* On a phone the list is the whole screen: no divider down its edge.
            `html` raises it over the border-r utility. */
@@ -6357,6 +6395,29 @@
         @media (min-width: 768px) {
             .chat-list-pane { width: var(--chat-list-width, 320px); }
             .info-panel { width: var(--info-panel-width, 320px); }
+        }
+        @media (min-width: 768px) and (max-width: 1023px) {
+            .chat-list-pane { width: clamp(280px, 36vw, 340px); }
+            #info-panel {
+                position: fixed;
+                inset: 0 0 0 auto;
+                z-index: 40;
+                width: min(380px, 46vw);
+                border-left: 1px solid rgb(var(--tg-border));
+                box-shadow: -8px 0 24px rgb(0 0 0 / 0.18);
+            }
+            .pane-resize-handle { display: none; }
+        }
+        /* The scrim is for touch: a tap beside the overlay closes it. With a
+           mouse, a click on a message selects it for the panel, as on a desktop. */
+        @media (min-width: 768px) and (max-width: 1023px) and (pointer: coarse) {
+            .info-panel-scrim {
+                display: block;
+                position: fixed;
+                inset: 0;
+                z-index: 39;
+                background: rgb(0 0 0 / 0.28);
+            }
         }
 
         /* ---- Mobile polish (app-like feel) ---- */
@@ -6457,6 +6518,88 @@
         }
         .custom-emoji.is-failed > .custom-emoji-picture {
             display: none;
+        }
+
+        /* Message actions: a compact context menu on desktop and a bottom
+           sheet on a phone. Both render the same ordered action list. */
+        .message-menu-scrim {
+            position: fixed;
+            inset: 0;
+            z-index: 44;
+        }
+        .message-menu {
+            position: fixed;
+            z-index: 45;
+            width: 260px;
+            max-height: min(70vh, 420px);
+            overflow-y: auto;
+            background: rgb(var(--tg-sidebar));
+            border: 1px solid rgb(var(--tg-border));
+            border-radius: 12px;
+            box-shadow: 0 8px 28px rgb(0 0 0 / 0.22);
+            padding: 6px;
+        }
+        .message-menu-head {
+            padding: 6px 10px 8px;
+            margin-bottom: 4px;
+            border-bottom: 1px solid rgb(var(--tg-border));
+        }
+        .message-menu-title {
+            display: block;
+            font-size: 13px;
+            line-height: 18px;
+            font-weight: 600;
+            color: rgb(var(--tg-ink));
+        }
+        .message-menu-sub {
+            display: block;
+            font-size: 11px;
+            line-height: 16px;
+            color: rgb(var(--tg-muted));
+        }
+        .message-menu-item {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            width: 100%;
+            min-height: 40px;
+            padding: 8px 10px;
+            border-radius: 8px;
+            color: rgb(var(--tg-ink));
+            font-size: 14px;
+            text-align: start;
+        }
+        .message-menu-item:hover,
+        .message-menu-item:focus-visible {
+            background: rgb(var(--tg-hover));
+            outline: none;
+        }
+        .message-menu-item svg {
+            width: 18px;
+            height: 18px;
+            flex: none;
+            color: rgb(var(--tg-muted));
+        }
+        @media (max-width: 767px) {
+            .message-menu-scrim {
+                background: rgb(0 0 0 / 0.35);
+            }
+            .message-menu {
+                left: 0;
+                right: 0;
+                bottom: 0;
+                width: auto;
+                max-height: 70vh;
+                border-radius: 16px 16px 0 0;
+                border-bottom: 0;
+                padding: 6px 6px calc(6px + env(safe-area-inset-bottom, 0px));
+            }
+            .message-menu-head {
+                padding-top: 12px;
+            }
+            .message-menu-item {
+                min-height: 48px;
+            }
         }
     </style>
     <script>
@@ -6653,7 +6796,7 @@
                 :class="{'hidden md:flex': selectedChat || showChangesFeed}"
                 :style="{ '--chat-list-width': chatListWidth + 'px' }">
                 <!-- Drag to resize (#433); with the keyboard, focus it and use the arrow keys -->
-                <div class="pane-resize-handle hidden md:block" role="separator" aria-orientation="vertical"
+                <div class="pane-resize-handle hidden lg:block" role="separator" aria-orientation="vertical"
                     aria-label="Resize chat list" title="Drag to resize" tabindex="0"
                     @pointerdown="startPaneResize('chatList', $event)" @keydown="resizePaneByKey('chatList', $event)"></div>
                 <!-- The sidebar header: one bar level with the chat header. The
@@ -7970,6 +8113,12 @@
                             <div v-else-if="!isHiddenAlbumMessage(msg, index)" :data-msg-id="msg.id"
                                 class="message-row flex items-end"
                                 @click="selectMessage(msg, $event)"
+                                @contextmenu="openMessageMenu(msg, $event)"
+                                @pointerdown="startMessageLongPress(msg, $event)"
+                                @pointermove="moveMessageLongPress($event)"
+                                @pointerup="cancelMessageLongPress"
+                                @pointercancel="cancelMessageLongPress"
+                                @pointerleave="cancelMessageLongPress"
                                 :class="[
                                     isOwnMessage(msg) ? 'justify-end' : 'justify-start',
                                     getRunClasses(index),
@@ -8997,14 +9146,17 @@
             </aside>
 
             <!-- Info panel (#433): the apps' right-hand "Chat Info" column. A resizable
-                 column on desktop; on a phone it takes the whole screen, like the apps'
-                 info page, and the back arrow returns to the messages. The Open buttons
-                 exist only for the master account and only when MEDIA_OPEN_CMD /
-                 MEDIA_OPEN_PATH_CMD name the command behind them. -->
+                 column on desktop; on a tablet an overlay over the chat; on a phone it
+                 takes the whole screen, like the apps' info page, and the back arrow
+                 returns to the messages. The Open buttons exist only for the master
+                 account and only when MEDIA_OPEN_CMD / MEDIA_OPEN_PATH_CMD name the
+                 command behind them. -->
+            <div v-if="showInfoPanel && selectedChat" class="info-panel-scrim" aria-hidden="true"
+                @click="closeInfoPanel"></div>
             <aside v-if="showInfoPanel && selectedChat" id="info-panel" role="complementary" :aria-label="infoPanelTitle"
                 class="info-panel fixed inset-0 z-40 md:relative md:inset-auto md:z-auto bg-tg-sidebar md:border-l md:border-tg-n700 flex flex-col shrink-0"
                 :style="{ '--info-panel-width': infoPanelWidth + 'px' }">
-                <div class="pane-resize-handle hidden md:block" role="separator" aria-orientation="vertical"
+                <div class="pane-resize-handle hidden lg:block" role="separator" aria-orientation="vertical"
                     aria-label="Resize information panel" title="Drag to resize" tabindex="0"
                     @pointerdown="startPaneResize('info', $event)" @keydown="resizePaneByKey('info', $event)"></div>
 
@@ -9666,9 +9818,17 @@
 
             <!-- Image -->
             <img v-if="lightboxMedia && isLightboxImage(lightboxMedia)"
+                ref="lightboxImage"
                 :src="getMediaUrl(lightboxMedia)"
                 class="max-h-[90vh] max-w-[100vw] sm:max-w-[90vw] object-contain"
-                @click.stop>
+                :style="lightboxImageStyle"
+                draggable="false" @dragstart.prevent
+                @click.stop @dblclick.prevent="toggleLightboxZoom"
+                @wheel.prevent="onLightboxWheel"
+                @pointerdown="onLightboxPointerDown"
+                @pointermove="onLightboxPointerMove"
+                @pointerup="onLightboxPointerUp"
+                @pointercancel="onLightboxPointerCancel">
 
             <!-- Video -->
             <video v-else-if="lightboxMedia && isLightboxVideo(lightboxMedia)"
@@ -9678,12 +9838,25 @@
                 @click.stop>
             </video>
 
+            <!-- Zoom controls, drawn on the scrim. -->
+            <div v-if="lightboxCanZoom" class="lightbox-zoom-control" role="group" aria-label="Zoom">
+                <button type="button" @click.stop="lightboxZoomOut" aria-label="Zoom out" title="Zoom out">−</button>
+                <button type="button" @click.stop="resetLightboxZoom" :aria-label="`Reset zoom, ${lightboxZoomLabel}`">{{ lightboxZoomLabel }}</button>
+                <button type="button" @click.stop="lightboxZoomIn" aria-label="Zoom in" title="Zoom in">+</button>
+            </div>
+
             <!-- Phone tap zones over the picture's outer thirds (a picture only:
                  a video keeps its own controls there). The keyboard has the
-                 arrow keys, so these stay out of the tab order. -->
+                 arrow keys, so these stay out of the tab order. A pinch that
+                 starts on a zone still zooms; a zoomed picture takes every touch,
+                 so a tap meant for panning does not move to the next item. -->
             <template v-if="lightboxMedia && isLightboxImage(lightboxMedia)">
-                <div v-if="lightboxIndex > 0" class="lightbox-tap is-prev" aria-hidden="true" @click.stop="lightboxPrev"></div>
-                <div v-if="lightboxIndex < lightboxCount - 1" class="lightbox-tap is-next" aria-hidden="true" @click.stop="lightboxNext"></div>
+                <div v-if="lightboxIndex > 0" class="lightbox-tap is-prev" :class="{ 'is-zoomed': lightboxZoom > 1 }" aria-hidden="true"
+                    @click.stop="lightboxPrev" @pointerdown="onLightboxPointerDown" @pointermove="onLightboxPointerMove"
+                    @pointerup="onLightboxPointerUp" @pointercancel="onLightboxPointerCancel"></div>
+                <div v-if="lightboxIndex < lightboxCount - 1" class="lightbox-tap is-next" :class="{ 'is-zoomed': lightboxZoom > 1 }" aria-hidden="true"
+                    @click.stop="lightboxNext" @pointerdown="onLightboxPointerDown" @pointermove="onLightboxPointerMove"
+                    @pointerup="onLightboxPointerUp" @pointercancel="onLightboxPointerCancel"></div>
             </template>
 
             <!-- Media Info -->
@@ -10099,6 +10272,30 @@
             </section>
         </div>
 
+        <!-- Message actions: the desktop context menu and the phone long-press
+             sheet. Both draw the same action list from messageMenuActions. -->
+        <div v-if="messageMenu" class="message-menu-scrim" @click="closeMessageMenu()"
+            @pointerdown="letPressThroughMessageMenuScrim"
+            @contextmenu.prevent="closeMessageMenu()"></div>
+        <div v-if="messageMenu" ref="messageMenuEl" class="message-menu"
+            :class="{ 'is-sheet': messageMenu.sheet }" :style="messageMenuStyle"
+            role="menu" aria-label="Message actions"
+            @keydown.esc.stop.prevent="closeMessageMenu()"
+            @keydown.tab="cycleTabWithin(messageMenuEl, $event)">
+            <div class="message-menu-head">
+                <span class="message-menu-title truncate">{{ getSenderName(messageMenu.msg) || 'Message' }}</span>
+                <span class="message-menu-sub">{{ formatDateTitle(messageMenu.msg.date) }}</span>
+            </div>
+            <button v-for="action in messageMenuActions" :key="action.id" type="button" role="menuitem"
+                class="message-menu-item" @click="runMessageMenuAction(action)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                    stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path :d="action.icon" />
+                </svg>
+                <span>{{ action.label }}</span>
+            </button>
+        </div>
+
         <!-- Toast notification for background failures -->
         <div v-if="toastMessage" role="status" aria-live="polite" aria-atomic="true"
             class="fixed bottom-6 left-1/2 -translate-x-1/2 w-max max-w-[90vw] break-words bg-tg-n900 text-tg-ink text-sm px-4 py-2 rounded-lg shadow-lg z-[9999]">
@@ -10343,7 +10540,9 @@
                     if (event.key === 'Escape') {
                         event.preventDefault()
                         closeInfoPanel()
-                    } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && moveMessageSelection(event.key === 'ArrowDown' ? 1 : -1)) {
+                    } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') &&
+                        !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&  // Alt+Up/Down switches the chat
+                        moveMessageSelection(event.key === 'ArrowDown' ? 1 : -1)) {
                         event.preventDefault()
                     }
                 }
@@ -10451,6 +10650,10 @@
                 }
                 // The path on the archive's disk means something only to whoever runs it.
                 const showArchivePath = computed(() => userRole.value === 'master')
+                // Below 1024 px the info panel lies over the chat (a page on a
+                // phone, an overlay on a tablet), so what it opens in the chat
+                // pane closes it first. The CSS breakpoint is the same.
+                const infoPanelCoversChat = () => !!window.matchMedia?.('(max-width: 1023px)').matches
                 const openSharedMedia = (tabId) => {
                     // Opening the gallery fires its watcher, which clears and loads the tab; an
                     // already-open gallery is an unchanged ref, so that case loads itself.
@@ -10460,7 +10663,7 @@
                         mediaGalleryTab.value = tabId
                         showMediaGallery.value = true
                     }
-                    if (window.innerWidth < 768) closeInfoPanel()  // the gallery renders under the phone-layout panel
+                    if (infoPanelCoversChat()) closeInfoPanel()  // the gallery renders under the panel
                 }
                 // Long descriptions fold to four lines with a "Show more", as the apps do.
                 const descriptionExpanded = ref(false)
@@ -17716,7 +17919,7 @@
                 }
                 // From the info panel, which covers the chat on a narrow screen.
                 const openDeletedOnlyFromInfo = () => {
-                    if (window.matchMedia?.('(max-width: 767px)').matches) closeInfoPanel()
+                    if (infoPanelCoversChat()) closeInfoPanel()
                     openDeletedOnly()
                 }
                 // The way out: the filter's own close, back to the chat (and to the
@@ -17746,7 +17949,7 @@
                     await openChatSearch()
                 }
                 const openEditedOnlyFromInfo = () => {
-                    if (window.matchMedia?.('(max-width: 767px)').matches) closeInfoPanel()
+                    if (infoPanelCoversChat()) closeInfoPanel()
                     openEditedOnly()
                 }
                 const closeEditedOnly = async () => {
@@ -18897,6 +19100,7 @@
                 const lightboxCloseBtn = ref(null)
                 let lightboxTrigger = null
                 const showLightbox = () => {
+                    resetLightboxZoom()
                     if (!lightboxOpen.value) {
                         lightboxTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null
                         document.addEventListener('keydown', handleLightboxKeydown)
@@ -18908,6 +19112,9 @@
                     lightboxOpen.value = false
                     lightboxMedia.value = null
                     lightboxList.value = []
+                    lightboxZoom.value = 1
+                    lightboxPanX.value = 0
+                    lightboxPanY.value = 0
                     document.removeEventListener('keydown', handleLightboxKeydown)
                     const trigger = lightboxTrigger
                     lightboxTrigger = null
@@ -18926,6 +19133,7 @@
                     if (lightboxIndex.value > 0) {
                         lightboxIndex.value--
                         lightboxMedia.value = list[lightboxIndex.value]
+                        resetLightboxZoom()
                     }
                 }
 
@@ -18934,10 +19142,113 @@
                     if (lightboxIndex.value < list.length - 1) {
                         lightboxIndex.value++
                         lightboxMedia.value = list[lightboxIndex.value]
+                        resetLightboxZoom()
                     }
                 }
 
                 const lightboxCount = computed(() => (lightboxList.value.length || mediaMessages.value.length))
+
+                // ---- Media viewer zoom -----------------------------------------
+                // Pictures zoom, pan and pinch. Videos keep their native controls,
+                // which already offer playback speed.
+                const lightboxImage = ref(null)
+                const lightboxZoom = ref(1)
+                const lightboxPanX = ref(0)
+                const lightboxPanY = ref(0)
+                const lightboxCanZoom = computed(() => !!lightboxMedia.value && isLightboxImage(lightboxMedia.value))
+                const lightboxZoomLabel = computed(() => `${Math.round(lightboxZoom.value * 100)}%`)
+                const lightboxImageStyle = computed(() => ({
+                    transform: `translate3d(${lightboxPanX.value}px, ${lightboxPanY.value}px, 0) scale(${lightboxZoom.value})`,
+                    transformOrigin: 'center center',
+                    touchAction: 'none',
+                    cursor: lightboxZoom.value > 1 ? 'grab' : 'zoom-in',
+                }))
+                const resetLightboxZoom = () => {
+                    lightboxZoom.value = 1
+                    lightboxPanX.value = 0
+                    lightboxPanY.value = 0
+                }
+                // A zoomed picture pans only as far as its own edges: the scaled
+                // overhang on each side, never off screen.
+                const clampLightboxPan = () => {
+                    const el = lightboxImage.value
+                    const spare = lightboxZoom.value - 1
+                    const maxX = el ? spare * el.offsetWidth / 2 : 0
+                    const maxY = el ? spare * el.offsetHeight / 2 : 0
+                    lightboxPanX.value = Math.max(-maxX, Math.min(maxX, lightboxPanX.value)) || 0
+                    lightboxPanY.value = Math.max(-maxY, Math.min(maxY, lightboxPanY.value)) || 0
+                }
+                const setLightboxZoom = (value) => {
+                    lightboxZoom.value = Math.max(1, Math.min(4, Number(value) || 1))
+                    clampLightboxPan()
+                }
+                const lightboxZoomIn = () => setLightboxZoom(lightboxZoom.value + 0.5)
+                const lightboxZoomOut = () => setLightboxZoom(lightboxZoom.value - 0.5)
+                const toggleLightboxZoom = () => {
+                    if (!lightboxCanZoom.value) return
+                    if (lightboxZoom.value > 1) resetLightboxZoom()
+                    else setLightboxZoom(2)
+                }
+                const onLightboxWheel = (event) => {
+                    if (!lightboxCanZoom.value) return
+                    event.preventDefault()
+                    // In step with the wheel's distance: a trackpad sends many
+                    // small deltas, a mouse wheel a few large ones (or lines).
+                    const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY
+                    setLightboxZoom(lightboxZoom.value * Math.exp(-delta * 0.002))
+                }
+                const lightboxPointers = new Map()
+                let lightboxPinch = null
+                let lightboxDrag = null
+                const onLightboxPointerDown = (event) => {
+                    if (!lightboxCanZoom.value) return
+                    if (event.pointerType === 'mouse' && event.button !== 0) return
+                    lightboxPointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+                    event.currentTarget.setPointerCapture?.(event.pointerId)
+                    if (lightboxPointers.size === 2) {
+                        const [a, b] = [...lightboxPointers.values()]
+                        lightboxPinch = {
+                            distance: Math.hypot(a.x - b.x, a.y - b.y),
+                            zoom: lightboxZoom.value,
+                        }
+                        lightboxDrag = null
+                    } else if (lightboxZoom.value > 1) {
+                        lightboxDrag = {
+                            x: event.clientX,
+                            y: event.clientY,
+                            panX: lightboxPanX.value,
+                            panY: lightboxPanY.value,
+                        }
+                    }
+                }
+                const onLightboxPointerMove = (event) => {
+                    if (!lightboxPointers.has(event.pointerId)) return
+                    lightboxPointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+                    if (lightboxPointers.size === 2 && lightboxPinch) {
+                        const [a, b] = [...lightboxPointers.values()]
+                        const distance = Math.hypot(a.x - b.x, a.y - b.y)
+                        if (lightboxPinch.distance > 0) {
+                            setLightboxZoom(lightboxPinch.zoom * distance / lightboxPinch.distance)
+                        }
+                        return
+                    }
+                    if (lightboxDrag) {
+                        lightboxPanX.value = lightboxDrag.panX + (event.clientX - lightboxDrag.x)
+                        lightboxPanY.value = lightboxDrag.panY + (event.clientY - lightboxDrag.y)
+                        clampLightboxPan()
+                    }
+                }
+                const onLightboxPointerUp = (event) => {
+                    lightboxPointers.delete(event.pointerId)
+                    event.currentTarget.releasePointerCapture?.(event.pointerId)
+                    if (lightboxPointers.size < 2) lightboxPinch = null
+                    if (lightboxPointers.size === 0) lightboxDrag = null
+                }
+                const onLightboxPointerCancel = (event) => {
+                    lightboxPointers.delete(event.pointerId)
+                    lightboxPinch = null
+                    lightboxDrag = null
+                }
 
                 // The caption of the picture's message, or of its album. A gallery
                 // item carries its own message's text; a profile photo has none.
@@ -18953,6 +19264,7 @@
                 watch(lightboxMedia, async () => {
                     lightboxCaptionOpen.value = false
                     lightboxCaptionClamped.value = false
+                    resetLightboxZoom()
                     await nextTick()
                     const el = lightboxCaptionEl.value
                     if (el) lightboxCaptionClamped.value = el.scrollHeight > el.clientHeight + 1
@@ -19011,7 +19323,7 @@
                 let lightboxTouchX = null
                 let lightboxTouchY = null
                 const lightboxTouchStart = (event) => {
-                    if (event.touches.length !== 1) {
+                    if (lightboxZoom.value > 1 || event.touches.length !== 1) {
                         lightboxTouchX = null
                         return
                     }
@@ -19019,7 +19331,7 @@
                     lightboxTouchY = event.touches[0].clientY
                 }
                 const lightboxTouchEnd = (event) => {
-                    if (lightboxTouchX === null) return
+                    if (lightboxZoom.value > 1 || lightboxTouchX === null) return
                     const dx = event.changedTouches[0].clientX - lightboxTouchX
                     const dy = event.changedTouches[0].clientY - lightboxTouchY
                     lightboxTouchX = null
@@ -19033,6 +19345,9 @@
                     if (e.key === 'Escape') closeLightbox()
                     else if (e.key === 'ArrowLeft') lightboxPrev()
                     else if (e.key === 'ArrowRight') lightboxNext()
+                    else if (e.key === '+' || e.key === '=') { if (lightboxCanZoom.value) lightboxZoomIn() }
+                    else if (e.key === '-') { if (lightboxCanZoom.value) lightboxZoomOut() }
+                    else if (e.key === '0') { if (lightboxCanZoom.value) resetLightboxZoom() }
                     else if (e.key === 'Tab') cycleTabWithin(lightboxDialog.value, e)
                 }
 
@@ -19322,6 +19637,261 @@
                     }
                     await loadMessagesAroundId(msgId)
                 }
+
+                // ---- Read-only message actions ---------------------------------
+                // One ordered action list feeds the desktop context menu and the
+                // phone long-press sheet. Both presentations call the same
+                // functions, so a new action cannot work on one device only.
+                const messageMenu = ref(null)
+                const messageMenuEl = ref(null)
+                let messageMenuTrigger = null
+                let messageLongPressTimer = null
+                let messageLongPressStart = null
+                // A touch long press opens the menu from its own timer. The
+                // contextmenu that the same press may fire next is not a second
+                // menu, and the click that lifting the finger fires is not a
+                // choice of the item now under it.
+                let messageMenuLongPressUntil = 0
+                let messageMenuSuppressClickUntil = 0
+
+                const MESSAGE_MENU_ICONS = {
+                    copy: 'M8 7V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2M16 17H7a2 2 0 0 1-2-2V7',
+                    link: 'M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71',
+                    media: 'M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM4 15l4-4 3 3 3-3 2 2',
+                    download: 'M12 3v12m-5-5 5 5 5-5M5 21h14',
+                    reply: 'M9 17H7a4 4 0 0 1 0-8h12m-5-5 5 5-5-5',
+                    forward: 'M15 10l5 5-5 5M4 4v7a4 4 0 0 0 4 4h12',
+                    versions: 'M12 8v4l3 2M3 12a9 9 0 1 0 3-6.7M3 4v4h4',
+                    info: 'M12 8h.01M12 12h.01M12 16h.01M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0',
+                    sender: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM5 21a7 7 0 0 1 14 0',
+                }
+
+                const downloadMessageMedia = (msg) => {
+                    const url = mediaDownloadUrl(getMediaUrl(msg))
+                    if (!url) return
+                    const a = document.createElement('a')
+                    a.href = url
+                    a.download = ''
+                    a.rel = 'noopener'
+                    document.body.appendChild(a)
+                    a.click()
+                    a.remove()
+                }
+
+                const messageMenuActions = computed(() => {
+                    const msg = messageMenu.value?.msg
+                    if (!msg) return []
+                    const actions = []
+                    if (msg.text) {
+                        actions.push({
+                            id: 'copy', label: 'Copy text', icon: MESSAGE_MENU_ICONS.copy,
+                            run: () => copyText(msg.text, 'Message copied'),
+                        })
+                    }
+                    actions.push({
+                        id: 'copyLink', label: 'Copy message link', icon: MESSAGE_MENU_ICONS.link,
+                        run: () => copyMessageLink(msg),
+                    })
+                    if (getMediaUrl(msg)) {
+                        actions.push({
+                            id: 'openMedia', label: isVideoMedia(msg) ? 'Open video' : 'Open media', icon: MESSAGE_MENU_ICONS.media,
+                            run: () => openMedia(msg),
+                        })
+                        if (!noDownload.value) {
+                            actions.push({
+                                id: 'download', label: 'Download media', icon: MESSAGE_MENU_ICONS.download,
+                                run: () => downloadMessageMedia(msg),
+                            })
+                        }
+                    }
+                    if (msg.reply_to_msg_id) {
+                        actions.push({
+                            id: 'reply', label: 'Go to replied message', icon: MESSAGE_MENU_ICONS.reply,
+                            run: () => jumpToReply(msg.reply_to_msg_id),
+                        })
+                    }
+                    // The info panel's rule: only a forward whose origin chat
+                    // the archive can open.
+                    if (getForwardOriginChat(msg)) {
+                        actions.push({
+                            id: 'forward', label: 'Open forwarded from', icon: MESSAGE_MENU_ICONS.forward,
+                            run: () => openForwardOrigin(msg),
+                        })
+                    }
+                    if (Number(msg.version_count) > 0) {
+                        actions.push({
+                            id: 'versions', label: 'Open edit history', icon: MESSAGE_MENU_ICONS.versions,
+                            run: () => toggleMessageVersions(msg),
+                        })
+                    }
+                    if (msg.sender_id != null) {
+                        actions.push({
+                            id: 'sender', label: 'Sender info', icon: MESSAGE_MENU_ICONS.sender,
+                            run: () => openSenderInfo(msg),
+                        })
+                    }
+                    actions.push({
+                        id: 'info', label: 'Message info', icon: MESSAGE_MENU_ICONS.info,
+                        run: () => openMessageInfo(msg),
+                    })
+                    return actions
+                })
+
+                // A popover stays inside the window: its measured size, once it
+                // has rendered, decides how far it moves in from the edges.
+                const messageMenuStyle = computed(() => {
+                    const menu = messageMenu.value
+                    if (!menu || menu.sheet) return {}
+                    const width = menu.width || 260
+                    const height = menu.height || 330
+                    return {
+                        left: `${Math.max(8, Math.min(menu.x, window.innerWidth - width - 8))}px`,
+                        top: `${Math.max(8, Math.min(menu.y, window.innerHeight - height - 8))}px`,
+                    }
+                })
+                // Measured again whenever its size or the window's can change:
+                // an action that arrives late (the forward's origin chat), or a
+                // resize, which also changes the 70vh cap on its height. The new
+                // object makes the style above read the window again.
+                const measureMessageMenu = () => {
+                    const el = messageMenuEl.value
+                    const menu = messageMenu.value
+                    if (!el || !menu || menu.sheet) return
+                    messageMenu.value = { ...menu, width: el.offsetWidth, height: el.offsetHeight }
+                }
+
+                const closeMessageMenu = (restoreFocus = true) => {
+                    if (!messageMenu.value) return
+                    messageMenu.value = null
+                    const trigger = messageMenuTrigger
+                    messageMenuTrigger = null
+                    if (restoreFocus) nextTick(() => {
+                        if (trigger?.isConnected) trigger.focus()
+                    })
+                }
+
+                const showMessageMenu = (msg, { trigger = null, x = 0, y = 0 } = {}) => {
+                    if (chatMenuOpen.value) chatMenuOpen.value = false
+                    if (mainMenuOpen.value) closeMainMenu(false)
+                    messageMenuTrigger = trigger
+                    messageMenu.value = {
+                        msg,
+                        sheet: !!window.matchMedia?.('(max-width: 767px)').matches,
+                        x,
+                        y,
+                    }
+                    nextTick(() => {
+                        measureMessageMenu()
+                        messageMenuEl.value?.querySelector('button')?.focus?.()
+                    })
+                }
+
+                const hasTextSelectedIn = (el) => {
+                    const selection = window.getSelection?.()
+                    if (!el || !selection || selection.isCollapsed || !selection.toString().trim()) return false
+                    return !!selection.containsNode?.(el, true)
+                }
+                // Links, pictures (photos, stickers, custom emoji, link previews),
+                // players, controls and text the reader selected in this message
+                // keep the browser's own menu (open in a new tab, copy the
+                // selection, save the file); Shift+right-click always gets it.
+                const messageMenuGivesWay = (event) => {
+                    if (event?.shiftKey) return true
+                    if (event?.target?.closest?.('a, img, button, video, audio, input, select, textarea, [role="button"]')) return true
+                    return hasTextSelectedIn(event?.currentTarget)
+                }
+
+                const openMessageMenu = (msg, event) => {
+                    if (!msg) return
+                    cancelMessageLongPress()
+                    if (messageMenuGivesWay(event)) return
+                    event?.preventDefault?.()
+                    if (messageMenu.value && Date.now() < messageMenuLongPressUntil) return
+                    showMessageMenu(msg, {
+                        trigger: event?.currentTarget || null,
+                        x: event?.clientX || 0,
+                        y: event?.clientY || 0,
+                    })
+                }
+
+                // A right press (or any press but a plain primary one) beside the
+                // popover closes it and reaches what lies under it: another
+                // message opens its own menu, Shift still gets the browser's.
+                // The scrim stops taking the pointer at once, so the contextmenu
+                // that follows lands on that message. A plain click only closes.
+                const letPressThroughMessageMenuScrim = (event) => {
+                    if (event.button === 0 && !event.ctrlKey) return
+                    event.currentTarget.style.pointerEvents = 'none'
+                    closeMessageMenu(false)
+                }
+
+                const runMessageMenuAction = (action) => {
+                    closeMessageMenu(false)
+                    action.run()
+                }
+
+                const cancelMessageLongPress = () => {
+                    if (messageLongPressTimer) {
+                        clearTimeout(messageLongPressTimer)
+                        messageLongPressTimer = null
+                    }
+                    messageLongPressStart = null
+                }
+                // The finger that held the row lifts over the sheet: the click
+                // that follows within 400 ms belongs to the long press.
+                const endLongPressMenuGesture = (event) => {
+                    document.removeEventListener('pointerup', endLongPressMenuGesture, true)
+                    document.removeEventListener('pointercancel', endLongPressMenuGesture, true)
+                    if (event.type === 'pointerup') messageMenuSuppressClickUntil = Date.now() + 400
+                }
+                document.addEventListener('click', (event) => {
+                    if (Date.now() >= messageMenuSuppressClickUntil) return
+                    messageMenuSuppressClickUntil = 0
+                    event.preventDefault()
+                    event.stopPropagation()
+                }, true)
+                const startMessageLongPress = (msg, event) => {
+                    if (event.pointerType === 'mouse') return
+                    if (messageMenuGivesWay(event)) return
+                    cancelMessageLongPress()
+                    messageLongPressStart = { x: event.clientX, y: event.clientY, msg, target: event.currentTarget }
+                    messageLongPressTimer = setTimeout(() => {
+                        messageLongPressTimer = null
+                        const start = messageLongPressStart
+                        messageLongPressStart = null
+                        if (!start) return
+                        // The press turned into a text selection: the system's
+                        // own handles and menu own it.
+                        if (hasTextSelectedIn(start.target)) return
+                        messageMenuLongPressUntil = Date.now() + 1000
+                        document.addEventListener('pointerup', endLongPressMenuGesture, true)
+                        document.addEventListener('pointercancel', endLongPressMenuGesture, true)
+                        showMessageMenu(start.msg, { trigger: start.target, x: start.x, y: start.y })
+                    }, 500)
+                }
+                const moveMessageLongPress = (event) => {
+                    if (!messageLongPressStart) return
+                    if (Math.abs(event.clientX - messageLongPressStart.x) > 10 ||
+                        Math.abs(event.clientY - messageLongPressStart.y) > 10) {
+                        cancelMessageLongPress()
+                    }
+                }
+                // Its actions act on the open chat, so the menu never outlives it,
+                // and neither does a hold still waiting to open it.
+                watch(() => selectedChat.value?.ref, () => {
+                    cancelMessageLongPress()
+                    closeMessageMenu(false)
+                })
+                // A sheet turned into a popover, or the other way, would sit off
+                // screen: a rotation across the phone width closes the menu and
+                // drops a pending hold.
+                window.matchMedia?.('(max-width: 767px)')?.addEventListener?.('change', () => {
+                    cancelMessageLongPress()
+                    closeMessageMenu(false)
+                })
+                watch(() => messageMenuActions.value.length, () => nextTick(measureMessageMenu))
+                window.addEventListener('resize', measureMessageMenu)
+
 
                 // ---------------------------------------------------------------
                 // Global audio player (#250)
@@ -21227,6 +21797,7 @@
                 const appBackViews = [
                     [() => confirmState.value, () => settleConfirm(false)],
                     [() => lightboxOpen.value, () => closeLightbox()],
+                    [() => messageMenu.value, () => closeMessageMenu()],
                     [() => mainMenuOpen.value, () => {
                         if (mainMenuPage.value !== 'main') openMainMenuPage('main')
                         else closeMainMenu()
@@ -21284,6 +21855,46 @@
                     syncAppGuard()
                 }
 
+                // Desktop shortcuts use the same state as the buttons. Typing
+                // fields keep their keys, an open overlay (the lightbox, a menu,
+                // a dialog) owns the keyboard, and a key the viewer
+                // does not act on stays the browser's (find in page with no chat).
+                const shortcutIsTyping = (event) => {
+                    const target = event.target
+                    return !!target?.closest?.('input, textarea, select, [contenteditable="true"]')
+                }
+                // Below 1024 px the info panel lies over the chat, so it owns the
+                // keys too: the search and the chat list are under it.
+                const shortcutOverlayOpen = () => !!(lightboxOpen.value || messageMenu.value || confirmState.value ||
+                    mainMenuOpen.value || chatMenuOpen.value || (showInfoPanel.value && infoPanelCoversChat()) ||
+                    document.querySelector('[role="dialog"], [aria-modal="true"]'))
+                const switchChatByShortcut = (delta) => {
+                    if (!selectedChat.value || !filteredChats.value.length) return false
+                    const index = filteredChats.value.findIndex(c => c.ref === selectedChat.value.ref)
+                    if (index < 0) return false
+                    const next = filteredChats.value[index + delta]
+                    if (!next) return false
+                    selectChat(next)
+                    return true
+                }
+                const handleViewerShortcut = (event) => {
+                    if (event.defaultPrevented || shortcutOverlayOpen()) return
+                    const mod = event.ctrlKey || event.metaKey
+                    if (mod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+                        // What changed takes the chat's place: there is no chat search
+                        // to open, so find stays the browser's.
+                        if (!selectedChat.value || showChangesFeed.value) return
+                        event.preventDefault()
+                        openChatSearch()
+                        return
+                    }
+                    if (event.altKey && !mod && !event.shiftKey &&
+                        (event.key === 'ArrowUp' || event.key === 'ArrowDown') && !shortcutIsTyping(event)) {
+                        if (switchChatByShortcut(event.key === 'ArrowUp' ? -1 : 1)) event.preventDefault()
+                    }
+                }
+                window.addEventListener('keydown', handleViewerShortcut)
+
                 // Browser/Android/iOS Back and Forward. The guard entry is gone
                 // by the time popstate fires: close exactly one view, then arm
                 // a new guard if more remain.
@@ -21340,6 +21951,17 @@
                     selectMessage,
                     metaOpensInfo,
                     openMessageInfo,
+                    messageMenu,
+                    messageMenuEl,
+                    messageMenuActions,
+                    messageMenuStyle,
+                    closeMessageMenu,
+                    openMessageMenu,
+                    runMessageMenuAction,
+                    letPressThroughMessageMenuScrim,
+                    startMessageLongPress,
+                    moveMessageLongPress,
+                    cancelMessageLongPress,
                     infoMessageSection,
                     toggleInfoPanel,
                     openChatInfo,
@@ -21588,6 +22210,20 @@
                     lightboxPrev,
                     lightboxNext,
                     lightboxCount,
+                    lightboxImage,
+                    lightboxZoom,
+                    lightboxZoomLabel,
+                    lightboxImageStyle,
+                    lightboxCanZoom,
+                    resetLightboxZoom,
+                    lightboxZoomIn,
+                    lightboxZoomOut,
+                    toggleLightboxZoom,
+                    onLightboxWheel,
+                    onLightboxPointerDown,
+                    onLightboxPointerMove,
+                    onLightboxPointerUp,
+                    onLightboxPointerCancel,
                     lightboxSender,
                     lightboxAvatarCaption,
                     lightboxCaption,

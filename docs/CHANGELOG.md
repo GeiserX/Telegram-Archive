@@ -6,6 +6,9 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
 ## [Unreleased]
 
+### Added
+- **A message menu, a tablet layout and picture zoom.** Right-click a message, or long-press it on a phone, for its actions: copy the text or a link, open or download the media, go to the reply or the forward's original chat, the edit history, the sender and the message info. A phone shows the same list as a bottom sheet. Links, pictures, players and selected text keep the browser's own menu, and <kbd>Shift</kbd>+right-click always opens it. From 768 to 1023 px the info panel opens over the chat instead of as a third column. Pictures in the lightbox zoom with the buttons, the wheel, a double-click, a pinch or <kbd>+</kbd> <kbd>-</kbd> <kbd>0</kbd>, and a zoomed picture pans up to its edges. With a chat open, <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>F</kbd> opens the search in the chat, and <kbd>Alt</kbd>+<kbd>Up</kbd> or <kbd>Down</kbd> opens the previous or next chat. Thanks to @alkaid-ops. (#655)
+
 ## [9.12.0] - 2026-12-01
 
 On a phone, Back now closes the open view instead of leaving the archive, and a viewer limited to archived chats can reach them again. No migration. Docker deployments only need the new pins.
