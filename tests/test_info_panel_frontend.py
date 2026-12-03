@@ -31,7 +31,11 @@ const document = {
     querySelector: () => dialogOpen ? {} : null,
     body: { classList: { add: c => bodyClasses.add(c), remove: c => bodyClasses.delete(c), contains: c => bodyClasses.has(c) } },
 };
-const window = { innerWidth: 1400 };
+const window = {
+    innerWidth: 1400,
+    // A media query answers from the same width the test sets.
+    matchMedia: (query) => ({ get matches() { return window.innerWidth <= parseInt(query.split('max-width:')[1], 10); } }),
+};
 const stored = new Map();
 const localStorage = { getItem: k => stored.has(k) ? stored.get(k) : null, setItem: (k, v) => stored.set(k, String(v)) };
 const messages = ref([]);

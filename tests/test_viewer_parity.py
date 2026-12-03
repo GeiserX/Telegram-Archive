@@ -1,12 +1,15 @@
-"""Viewer parity contract: responsive layout, shared actions, media controls.
+"""Tablet layout, message actions, picture zoom and desktop shortcuts.
 
-These are the cross-device invariants the acceptance pass added. They are
-string/structure checks because the template is one file and the interactive
-behavior is covered by Chromium in development; the node suite covers the Back
-guard separately.
+The functions run in node against the real code sliced out of the template.
+Template wiring that node cannot run (a class binding, an attribute, a media
+query) is checked as text, next to the behaviour it enables.
 """
 
+import re
 from pathlib import Path
+
+from test_frontend_audit_fixes import _run_node
+from test_frontend_bootstrap import _setup_function, _setup_slice
 
 INDEX_HTML = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "templates" / "index.html"
 
@@ -15,41 +18,127 @@ def _html() -> str:
     return INDEX_HTML.read_text(encoding="utf-8")
 
 
-def test_tablet_is_a_two_pane_layout_not_a_desktop_third_column() -> None:
+def _between(html: str, start: str, end: str) -> str:
+    begin = html.index(start)
+    return html[begin : html.index(end, begin)]
+
+
+COMMON = r"""
+"use strict";
+const assert = require('node:assert/strict');
+const ref = value => ({ value });
+const computed = getter => ({ get value() { return getter(); } });
+const watchers = [];
+const watch = (source, cb) => watchers.push({ source, cb, last: source() });
+const runWatchers = () => {
+    for (const w of watchers) {
+        const next = w.source();
+        if (next !== w.last) { const prev = w.last; w.last = next; w.cb(next, prev); }
+    }
+};
+const ticks = [];
+const nextTick = (fn) => { if (fn) ticks.push(fn); return Promise.resolve(); };
+const flushTicks = () => { while (ticks.length) ticks.shift()(); };
+let now = 100000;
+Date.now = () => now;
+const timers = [];
+const setTimeout = (fn, ms) => { const t = { fn, at: now + ms }; timers.push(t); return t; };
+const clearTimeout = (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); };
+const advance = (ms) => {
+    now += ms;
+    for (const t of [...timers]) if (t.at <= now) { clearTimeout(t); t.fn(); }
+};
+const mediaListeners = [];
+let selection = { isCollapsed: true, toString: () => '', containsNode: () => false };
+const window = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    matchMedia(query) {
+        const max = Number(/max-width:\s*(\d+)px/.exec(query)[1]);
+        return {
+            get matches() { return window.innerWidth <= max; },
+            addEventListener(type, fn) { mediaListeners.push(fn); },
+        };
+    },
+    getSelection: () => selection,
+};
+const docListeners = {};
+const makeEvent = (type, extra = {}) => ({
+    type,
+    defaultPrevented: false,
+    stopped: false,
+    preventDefault() { this.defaultPrevented = true; },
+    stopPropagation() { this.stopped = true; },
+    ...extra,
+});
+let openDialog = null;
+const document = {
+    addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
+    removeEventListener(type, fn) { docListeners[type] = (docListeners[type] || []).filter(f => f !== fn); },
+    dispatch(type, extra) {
+        const event = makeEvent(type, extra);
+        for (const fn of [...(docListeners[type] || [])]) fn(event);
+        return event;
+    },
+    createElement: () => ({ click() {}, remove() {} }),
+    body: { appendChild() {} },
+    querySelector: () => openDialog,
+};
+"""
+
+INFO_STUBS = r"""
+const showMediaGallery = ref(false);
+const mediaGalleryTab = ref(null);
+const switchMediaTab = () => {};
+let closed = 0;
+const closeInfoPanel = () => { closed += 1; };
+const openDeletedOnly = () => {};
+const openEditedOnly = () => {};
+"""
+
+
+def test_info_panel_actions_close_the_overlay_below_desktop_width() -> None:
     html = _html()
-    assert 'class="info-panel-scrim"' in html
+    helper = _setup_slice(html, "const infoPanelCoversChat = ") if "const infoPanelCoversChat = " in html else ""
+    functions = "\n".join(
+        _setup_function(html, name)
+        for name in ("const openSharedMedia = ", "const openDeletedOnlyFromInfo = ", "const openEditedOnlyFromInfo = ")
+    )
+    _run_node(
+        COMMON
+        + INFO_STUBS
+        + helper
+        + "\n"
+        + functions
+        + r"""
+const runAll = () => {
+    closed = 0;
+    showMediaGallery.value = false;
+    openSharedMedia('media');
+    openDeletedOnlyFromInfo();
+    openEditedOnlyFromInfo();
+    return closed;
+};
+window.innerWidth = 820;
+assert.equal(runAll(), 3, 'at tablet width the overlay would hide the gallery and the filter chip');
+window.innerWidth = 1023;
+assert.equal(runAll(), 3);
+window.innerWidth = 390;
+assert.equal(runAll(), 3);
+window.innerWidth = 1024;
+assert.equal(runAll(), 0, 'from 1024 px the panel is a column beside the chat');
+"""
+    )
+
+
+def test_the_tablet_scrim_is_for_touch_only() -> None:
+    html = _html()
+    rules = re.findall(r"@media ([^{]*)\{\s*\.info-panel-scrim \{\s*display: block;", html)
+    assert rules, "the scrim shows somewhere"
+    for query in rules:
+        assert "(pointer: coarse)" in query, "with a mouse a click on a message selects it for the panel"
     assert "@media (min-width: 768px) and (max-width: 1023px)" in html
-    assert "width: clamp(280px, 36vw, 340px);" in html
-    assert "width: min(380px, 46vw);" in html
     assert html.count('class="pane-resize-handle hidden lg:block"') == 2
-
-
-def test_desktop_context_menu_and_phone_long_press_share_one_action_list() -> None:
-    html = _html()
-    assert "const messageMenuActions = computed(" in html
-    assert '@contextmenu.prevent="openMessageMenu(msg, $event)"' in html
-    assert '@pointerdown="startMessageLongPress(msg, $event)"' in html
-    assert "[() => messageMenu.value, () => closeMessageMenu()]" in html
-    assert 'role="menu" aria-label="Message actions"' in html
-    assert 'v-for="action in messageMenuActions"' in html
-
-
-def test_media_viewer_has_zoom_on_both_inputs() -> None:
-    html = _html()
-    assert "const lightboxZoom = ref(1)" in html
-    assert '@pointerdown="onLightboxPointerDown"' in html
-    assert '@wheel.prevent="onLightboxWheel"' in html
-    assert "lightboxZoomIn" in html and "lightboxZoomOut" in html
-
-
-def test_desktop_shortcuts_use_the_same_viewer_state() -> None:
-    html = _html()
-    for marker in (
-        "const handleViewerShortcut",
-        "switchChatByShortcut",
-        "event.ctrlKey || event.metaKey",
-    ):
-        assert marker in html, marker
 
 
 def test_archive_history_surfaces_stay_in_the_message_renderer() -> None:

@@ -6393,13 +6393,6 @@
         }
         @media (min-width: 768px) and (max-width: 1023px) {
             .chat-list-pane { width: clamp(280px, 36vw, 340px); }
-            .info-panel-scrim {
-                display: block;
-                position: fixed;
-                inset: 0;
-                z-index: 39;
-                background: rgb(0 0 0 / 0.28);
-            }
             #info-panel {
                 position: fixed;
                 inset: 0 0 0 auto;
@@ -6409,6 +6402,17 @@
                 box-shadow: -8px 0 24px rgb(0 0 0 / 0.18);
             }
             .pane-resize-handle { display: none; }
+        }
+        /* The scrim is for touch: a tap beside the overlay closes it. With a
+           mouse, a click on a message selects it for the panel, as on a desktop. */
+        @media (min-width: 768px) and (max-width: 1023px) and (pointer: coarse) {
+            .info-panel-scrim {
+                display: block;
+                position: fixed;
+                inset: 0;
+                z-index: 39;
+                background: rgb(0 0 0 / 0.28);
+            }
         }
 
         /* ---- Mobile polish (app-like feel) ---- */
@@ -10630,6 +10634,10 @@
                 }
                 // The path on the archive's disk means something only to whoever runs it.
                 const showArchivePath = computed(() => userRole.value === 'master')
+                // Below 1024 px the info panel lies over the chat (a page on a
+                // phone, an overlay on a tablet), so what it opens in the chat
+                // pane closes it first. The CSS breakpoint is the same.
+                const infoPanelCoversChat = () => !!window.matchMedia?.('(max-width: 1023px)').matches
                 const openSharedMedia = (tabId) => {
                     // Opening the gallery fires its watcher, which clears and loads the tab; an
                     // already-open gallery is an unchanged ref, so that case loads itself.
@@ -10639,7 +10647,7 @@
                         mediaGalleryTab.value = tabId
                         showMediaGallery.value = true
                     }
-                    if (window.innerWidth < 768) closeInfoPanel()  // the gallery renders under the phone-layout panel
+                    if (infoPanelCoversChat()) closeInfoPanel()  // the gallery renders under the panel
                 }
                 // Long descriptions fold to four lines with a "Show more", as the apps do.
                 const descriptionExpanded = ref(false)
@@ -17878,7 +17886,7 @@
                 }
                 // From the info panel, which covers the chat on a narrow screen.
                 const openDeletedOnlyFromInfo = () => {
-                    if (window.matchMedia?.('(max-width: 767px)').matches) closeInfoPanel()
+                    if (infoPanelCoversChat()) closeInfoPanel()
                     openDeletedOnly()
                 }
                 // The way out: the filter's own close, back to the chat (and to the
@@ -17908,7 +17916,7 @@
                     await openChatSearch()
                 }
                 const openEditedOnlyFromInfo = () => {
-                    if (window.matchMedia?.('(max-width: 767px)').matches) closeInfoPanel()
+                    if (infoPanelCoversChat()) closeInfoPanel()
                     openEditedOnly()
                 }
                 const closeEditedOnly = async () => {
