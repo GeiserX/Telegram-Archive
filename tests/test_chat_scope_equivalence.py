@@ -320,8 +320,12 @@ async def test_chat_search_count_describes_the_page(seeded_adapter):
 
 async def test_global_search_reports_its_total(seeded_adapter):
     """The sidebar's Messages header reads a total from the same hit set as the page."""
-    payload = await seeded_adapter.search_messages_global("scope", scope=ChatScope(), limit=100, fold_shared=True)
-    assert payload["total"] >= len(payload["results"])
+    full = await seeded_adapter.search_messages_global("scope", scope=ChatScope(), limit=100, fold_shared=True)
+    payload = await seeded_adapter.search_messages_global("scope", scope=ChatScope(), limit=2, fold_shared=True)
+    # A page smaller than the hit set: the total is the set's size, not the page's.
+    assert len(payload["results"]) == 2
+    assert payload["has_more"] is True
+    assert payload["total"] == len(full["results"]) == 8
     assert payload["total_capped"] is False
 
 
@@ -338,8 +342,22 @@ async def test_tag_search_reports_its_total(seeded_adapter):
         },
         account_id=1,
     )
-    payload = await seeded_adapter.search_messages_by_tag(
-        "#scope", scope=ChatScope(), chat_id=700000001, account_id=1, limit=100
+    await seeded_adapter.insert_message(
+        {
+            "id": 2001,
+            "chat_id": 700000001,
+            "sender_id": 4242,
+            "date": BASE_DATE + timedelta(minutes=91),
+            "text": "#scope second fixture tag",
+            "raw_data": {},
+        },
+        account_id=1,
     )
-    assert payload["total"] >= len(payload["results"])
+    payload = await seeded_adapter.search_messages_by_tag(
+        "#scope", scope=ChatScope(), chat_id=700000001, account_id=1, limit=1
+    )
+    # Two tagged messages among the chat's untagged ones, one per page.
+    assert [row["id"] for row in payload["results"]] == [2001]
+    assert payload["has_more"] is True
+    assert payload["total"] == 2
     assert payload["total_capped"] is False
