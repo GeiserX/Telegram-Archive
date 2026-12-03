@@ -16,9 +16,9 @@ import unittest
 from pathlib import Path
 
 from test_frontend_bootstrap import (
-    _PRODUCER_PRELUDE,
     INDEX_HTML,
     NODE,
+    _producer_prelude,
     _run_setup_program,
     _setup_function,
     _setup_slice,
@@ -81,6 +81,7 @@ const mount = (template, setup) => {{
 _ONT_DECLARATION = next(
     d
     for d in (
+        "const openNotificationTarget = async (chatRef, messageId, externalGuard = null, { guardWindow = false } = {}) =>",
         "const openNotificationTarget = async (chatRef, messageId, externalGuard = null) =>",
         "const openNotificationTarget = async (chatRef, messageId) =>",
     )
@@ -549,7 +550,7 @@ class TestOnlyTheLinkSpeaksForTheLink(unittest.TestCase):
 
     def test_a_window_without_its_target_returns_false_quietly(self) -> None:
         prelude = (
-            _PRODUCER_PRELUDE.replace(
+            _producer_prelude(self.html).replace(
                 "const showToast = () => {}", "const TOASTS = []\nconst showToast = (m) => { TOASTS.push(m) }"
             )
             + """

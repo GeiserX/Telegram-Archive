@@ -10,7 +10,7 @@ guard when the last view closes.
 
 from pathlib import Path
 
-from test_frontend_audit_fixes import _run_node
+from test_frontend_audit_fixes import _run_node, _search_predicates
 from test_frontend_bootstrap import _setup_slice
 
 INDEX_HTML = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "templates" / "index.html"
@@ -88,8 +88,6 @@ const chatSearchOpen = ref(false);
 const messageSearchQuery = ref('');
 const deletedOnly = ref(false);
 const editedOnly = ref(false);
-const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value;
-const chatSearchPanelOn = () => messageFilterOn();
 const chatMenuOpen = ref(false);
 const changesFilterOpen = ref(false);
 const selectedChat = ref(null);
@@ -148,6 +146,7 @@ def _guard_script(body: str, history: str = "") -> str:
     return "\n".join(
         [
             PRELUDE,
+            _search_predicates(html),
             # The real link state the guard reads: dropLinkParams and the flag
             # it sets when the link leaves the address bar.
             _setup_slice(html, "const dropLinkParams = (...names) =>"),
@@ -503,13 +502,15 @@ const showMediaGallery = ref(true);
 const showInfoPanel = ref(true);
 const showPinnedOnly = ref(true);
 const chatSearchOpen = ref(true);
-const messageFilterOn = () => false;
-const chatSearchPanelOn = () => messageFilterOn();
+const messageSearchQuery = ref('');
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
 const closeInfoPanel = () => { CALLS.push('closeInfoPanel'); showInfoPanel.value = false; };
 const closePinnedView = () => { CALLS.push('closePinnedView'); showPinnedOnly.value = false; };
 const closeChatSearch = async () => { CALLS.push('closeChatSearch'); chatSearchOpen.value = false; };
 const stopMessageRefresh = () => CALLS.push('stopMessageRefresh');
 """,
+                _search_predicates(html),
                 _setup_slice(html, "const closeChat = () =>"),
                 """
 closeChat();
@@ -772,13 +773,14 @@ const showInfoPanel = ref(false);
 const showPinnedOnly = ref(false);
 const chatSearchOpen = ref(false);
 const deletedOnly = ref(true);
-const messageFilterOn = () => deletedOnly.value;
-const chatSearchPanelOn = () => messageFilterOn();
+const messageSearchQuery = ref('');
+const editedOnly = ref(false);
 const closeInfoPanel = () => {};
 const closePinnedView = () => {};
 const closeChatSearch = async () => { CALLS.push('closeChatSearch'); deletedOnly.value = false; };
 const stopMessageRefresh = () => {};
 """,
+                _search_predicates(html),
                 _setup_slice(html, "const closeChat = () =>"),
                 """
 closeChat();

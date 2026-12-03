@@ -14,9 +14,9 @@ import unittest
 from pathlib import Path
 
 from test_frontend_bootstrap import (
-    _PRODUCER_PRELUDE,
     INDEX_HTML,
     NODE,
+    _producer_prelude,
     _run_setup_program,
     _setup_slice,
 )
@@ -452,7 +452,7 @@ class TestTheDeletedOnlyMode(unittest.TestCase):
                 "const resetMessagePagination = () =>",
                 "const loadMessages = async () =>",
             ),
-            _PRODUCER_PRELUDE,
+            _producer_prelude(self.html),
             epilogue,
         )
         self.assertNotIn("deleted_only", out["plain"]["url"])

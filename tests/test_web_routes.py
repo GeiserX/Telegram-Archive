@@ -2400,6 +2400,13 @@ class TestGlobalSearchEndpoint(_WebTestBase):
         self.mock_db.search_messages_global.assert_not_awaited()
 
     async def test_passes_the_viewer_scope_and_paging_through(self):
+        self.mock_db.search_messages_global.return_value = {
+            "results": [],
+            "has_more": False,
+            "indexed": True,
+            "total": None,
+            "total_capped": None,
+        }
         async with self._client() as client:
             resp = await client.get("/api/search/messages?q=hello&limit=25&offset=50")
         self.assertEqual(resp.status_code, 200)
@@ -2411,8 +2418,8 @@ class TestGlobalSearchEndpoint(_WebTestBase):
                 "offset": 50,
                 "has_more": False,
                 "indexed": True,
-                "total": 0,
-                "total_capped": False,
+                "total": None,
+                "total_capped": None,
                 "results": [],
             },
         )

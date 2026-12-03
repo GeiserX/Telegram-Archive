@@ -9,7 +9,7 @@ the Open buttons posting only where the operator configured a command.
 import json
 import re
 
-from test_frontend_audit_fixes import INDEX_HTML, _extract_const_arrow_function, _run_node
+from test_frontend_audit_fixes import INDEX_HTML, _extract_const_arrow_function, _run_node, _search_predicates
 
 BLOCK_START = "                const selectedMessage = ref(null)\n"
 BLOCK_END = "                const selectedPaneTopic = ref(null)\n"
@@ -65,10 +65,9 @@ let clipboardOk = true;
 const navigator = { clipboard: { writeText: async text => { if (!clipboardOk) throw new Error('denied'); navigator.written = text; } } };
 const noEvent = { target: { closest: () => null } };
 const messageSearchQuery = ref('');
+const chatSearchHits = ref([]);
 const deletedOnly = ref(false);
 const editedOnly = ref(false);
-const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value;
-const messageSearchActive = () => !!messageSearchQuery.value;
 let messageSearchNavSeq = 0;
 const messageSearchIndex = ref(0);
 const messageHighlight = ref(null);
@@ -85,7 +84,7 @@ def _panel_block(html: str, capabilities: dict) -> str:
 
 def _script(body: str, capabilities: dict | None = None) -> str:
     html = INDEX_HTML.read_text(encoding="utf-8")
-    parts = [PRELUDE, _panel_block(html, capabilities or {"file": False, "path": False})]
+    parts = [PRELUDE, _search_predicates(html), _panel_block(html, capabilities or {"file": False, "path": False})]
     parts.append(_extract_const_arrow_function(html, "isVideoMedia", asynchronous=False))
     parts.append(body)
     return "\n".join(parts)

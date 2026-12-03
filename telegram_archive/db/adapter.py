@@ -7894,6 +7894,7 @@ class DatabaseAdapter:
                         Message.id,
                         Message.date,
                         Message.text,
+                        Message.reply_to_top_id,
                         Message.is_outgoing,
                         Message.sender_name,
                         # Derives sender_account_id below; never returned.
@@ -7948,6 +7949,7 @@ class DatabaseAdapter:
                             "id": row["id"],
                             "date": row["date"],
                             "text": row["text"],
+                            "reply_to_top_id": row["reply_to_top_id"],
                             "is_outgoing": row["is_outgoing"],
                             "sender_name": row["sender_name"],
                             "sender_id": row["sender_id"],

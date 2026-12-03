@@ -17,6 +17,20 @@ INDEX_HTML = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / 
 SERVICE_WORKER = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "static" / "sw.js"
 
 
+def _const_line(html: str, name: str) -> str:
+    """A one-line ``const name = ...`` from the shipped template, verbatim."""
+    match = re.search(rf"^\s*const {re.escape(name)} = .*$", html, re.MULTILINE)
+    assert match, name
+    return match.group(0).strip()
+
+
+def _search_predicates(html: str) -> str:
+    """The shipped definitions of the three search-mode predicates, never a copy."""
+    return "\n".join(
+        _const_line(html, name) for name in ("messageFilterOn", "messageSearchActive", "chatSearchPanelOn")
+    )
+
+
 def _matching_closing_brace(source: str, opening_brace: int) -> int:
     """Find a JavaScript block's closing brace while ignoring strings and comments."""
     depth = 0
@@ -492,6 +506,8 @@ const chatSearchTag = ref(null);
 const chatSearchTagTab = ref('chat');
 const chatSearchHitsLoading = ref(false);
 let chatSearchHitsSeq = 0;
+let chatSearchHitsOffset = 0;
+const chatSearchTagTruncated = ref(false);
 const messageFilterOn = () => deletedOnly.value || editedOnly.value;
 const chatSearchPanelOn = () => !!messageSearchQuery.value || messageFilterOn();
 const messageSearchActive = () => !!messageSearchQuery.value.trim();

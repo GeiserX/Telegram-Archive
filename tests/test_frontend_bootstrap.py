@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from test_frontend_audit_fixes import _search_predicates
+
 from telegram_archive.message_utils import service_action_type, service_message_text
 
 INDEX_HTML = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "templates" / "index.html"
@@ -2126,9 +2128,6 @@ const messageSearchIndex = { value: 0 }
 let messageSearchNavSeq = 0
 const deletedOnly = { value: false }
 const editedOnly = { value: false }
-const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value
-const messageSearchActive = () => !!messageSearchQuery.value
-const chatSearchPanelOn = () => messageSearchActive() || messageFilterOn()
 const chatStats = { value: null }
 const pinnedMessages = { value: [] }
 const currentPinnedIndex = { value: 0 }
@@ -2237,7 +2236,7 @@ const loadMessagesAroundId = async (messageId) => {
                 "const selectTopic = async (chat, topic, options = {}) =>",
                 "const selectChat = async (chat, options = {}) =>",
             ),
-            prelude,
+            prelude + _search_predicates(self.html) + "\n",
             # focusAudioTrackMessage is followed by audioEngine listener wiring,
             # not a 16-space const, so _setup_slice would swallow it — lift the
             # function by exact brace match and define it just before the driver.
@@ -2725,9 +2724,6 @@ const messageSearchIndex = { value: 0 }
 let messageSearchNavSeq = 0
 const deletedOnly = { value: false }
 const editedOnly = { value: false }
-const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value
-const messageSearchActive = () => !!messageSearchQuery.value
-const chatSearchPanelOn = () => messageSearchActive() || messageFilterOn()
 const selectedChat = { value: { id: 7, ref: 'r7', title: 'chat' } }
 let oldestMessageCursor = null
 let loadFailureStreak = 0
@@ -2760,6 +2756,10 @@ const fetch = async (url) => {
 """
 
 
+def _producer_prelude(html: str) -> str:
+    return _PRODUCER_PRELUDE + _search_predicates(html) + "\n"
+
+
 class TestMessageWindowContiguityIsDeclaredByProducers(unittest.TestCase):
     """#268: contiguity is a POSITIVE property the producer records, not a blacklist.
 
@@ -2788,18 +2788,18 @@ class TestMessageWindowContiguityIsDeclaredByProducers(unittest.TestCase):
 
     @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_load_messages_declares_only_the_unfiltered_chat_page(self) -> None:
-        """``loadMessages`` builds four different requests; only one is the timeline.
+        """Text search keeps the timeline; filtered and topic pages are sparse.
 
-        A search page holds matching rows only. A topic page holds one topic out
-        of many, while the audio queue's ``/media`` endpoint is chat-wide — so
-        the topic pane's newest row is NOT the newest media before it.
+        The playback endpoint is chat-wide, so a filtered or topic page cannot
+        provide a contiguous run of tracks.
         """
-        prelude = _PRODUCER_PRELUDE
+        prelude = _producer_prelude(self.html)
         epilogue = """
 (async () => {
-    const shape = async (search, topic) => {
+    const shape = async (search, topic, deleted = false) => {
         TOPIC = topic
         messageSearchQuery.value = search
+        deletedOnly.value = deleted
         messages.value = []
         loading.value = false
         URLS.length = 0
@@ -2813,6 +2813,7 @@ class TestMessageWindowContiguityIsDeclaredByProducers(unittest.TestCase):
         search: await shape('needle', null),
         topic: await shape('', 4),
         searchInTopic: await shape('needle', 4),
+        filtered: await shape('needle', null, true),
     }))
 })();
 """
@@ -2831,13 +2832,16 @@ class TestMessageWindowContiguityIsDeclaredByProducers(unittest.TestCase):
         for name, result in out.items():
             self.assertFalse(result["afterReset"], name)
         self.assertTrue(out["plain"]["contiguous"])
-        self.assertFalse(out["search"]["contiguous"])
+        self.assertTrue(out["search"]["contiguous"])
         self.assertFalse(out["topic"]["contiguous"])
         self.assertFalse(out["searchInTopic"]["contiguous"])
         # ...and the classification really does track the request that was sent.
         self.assertNotIn("search=", out["plain"]["url"])
         self.assertNotIn("topic_id=", out["plain"]["url"])
-        self.assertIn("search=needle", out["search"]["url"])
+        self.assertNotIn("search=", out["search"]["url"])
+        self.assertFalse(out["filtered"]["contiguous"])
+        self.assertIn("search=needle", out["filtered"]["url"])
+        self.assertIn("deleted_only=true", out["filtered"]["url"])
         self.assertIn("topic_id=4", out["topic"]["url"])
 
     @unittest.skipUnless(NODE, "node is required to execute the helper")
@@ -2853,7 +2857,7 @@ class TestMessageWindowContiguityIsDeclaredByProducers(unittest.TestCase):
         # another `const`, so it is lifted brace-matched and handed over in the
         # prelude — still VERBATIM template code, just cut at the right place.
         prelude = (
-            _PRODUCER_PRELUDE
+            _producer_prelude(self.html)
             + """
 const newestLoadedMessageId = () => 9
 const setupMessagesScrollObserver = () => {}
@@ -2959,11 +2963,11 @@ class TestAudioQueueForwardCursorContiguity(unittest.TestCase):
         has to be right rather than merely plausible.
 
         Pre-fix each sparse view played the gap it was shown: pinned-only
-        2 -> 11 -> 12, search 2 -> 11 -> 12, topic 2 -> 6 -> 11 -> 12. Tracks
+        2 -> 11 -> 12, deleted-only search 2 -> 11 -> 12, topic 2 -> 6 -> 11 -> 12. Tracks
         3-10 were never asked for at all.
         """
         prelude = (
-            _PRODUCER_PRELUDE
+            _producer_prelude(self.html)
             + """
 const computed = (fn) => ({ get value() { return fn() } })
 const pinnedMessages = { value: [] }
@@ -3014,7 +3018,7 @@ const flush = async () => { for (let i = 0; i < 8; i++) await new Promise(r => s
 """
         )
         epilogue = """
-const run = async ({ search = '', topic = null, pinnedIds = null, rowIds }, clickedId) => {
+const run = async ({ search = '', deleted = false, topic = null, pinnedIds = null, rowIds }, clickedId) => {
     REQUESTED.length = 0
     PLAYED.length = 0
     audioQueue.value = []
@@ -3029,6 +3033,7 @@ const run = async ({ search = '', topic = null, pinnedIds = null, rowIds }, clic
     PANE_ROWS = rowIds.slice().sort((a, b) => b - a).map(messageRow)
     TOPIC = topic
     messageSearchQuery.value = search
+    deletedOnly.value = deleted
     messages.value = []
     loading.value = false
     resetMessagePagination()
@@ -3053,8 +3058,8 @@ const run = async ({ search = '', topic = null, pinnedIds = null, rowIds }, clic
 (async () => {
     // Two pinned voice notes nine tracks apart, over a contiguous window.
     const pinned = await run({ rowIds: [1, 2, 3, 4, 5], pinnedIds: [2, 11] }, 2)
-    // An in-chat search: only the matching rows survive.
-    const search = await run({ search: 'needle', rowIds: [2, 11] }, 2)
+    // A deleted-only search: only the matching deleted rows survive.
+    const search = await run({ search: 'needle', deleted: true, rowIds: [2, 11] }, 2)
     // A forum topic: this topic's rows, scattered through a chat-wide timeline.
     const topic = await run({ topic: 4, rowIds: [2, 6, 11] }, 2)
     // The ordinary view: a contiguous window of the same chat.
@@ -3508,9 +3513,6 @@ const messageSearchIndex = { value: 0 }
 let messageSearchNavSeq = 0
 const deletedOnly = ref(false)
 const editedOnly = ref(false)
-const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value
-const messageSearchActive = () => !!messageSearchQuery.value
-const chatSearchPanelOn = () => messageSearchActive() || messageFilterOn()
 const selectedChat = ref({ id: 7, ref: 'r7', title: 'chat' })
 const selectedPaneTopic = ref(null)
 const pinnedMessages = ref([])
@@ -3715,7 +3717,10 @@ class TestAppendsCannotPunchAHoleInTheWindow(unittest.TestCase):
         return _run_setup_program(
             self.html,
             _APPEND_DECLARATIONS,
-            _APPEND_PRELUDE + _setup_function(self.html, "const handleWebSocketMessage = (data) => {"),
+            _APPEND_PRELUDE
+            + _search_predicates(self.html)
+            + "\n"
+            + _setup_function(self.html, "const handleWebSocketMessage = (data) => {"),
             _APPEND_EPILOGUE_HELPERS + epilogue,
         )
 
