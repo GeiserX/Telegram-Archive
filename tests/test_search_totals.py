@@ -6,7 +6,10 @@ tests hold the count to the rows: the same filters, the same query, the same
 cap, and no count on pages the viewer never reads it from.
 """
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta
+
+from sqlalchemy import event
 
 from telegram_archive.db.adapter import ChatScope
 
@@ -33,6 +36,23 @@ async def _seed_message(adapter, message_id: int, text: str, *, chat_id: int = C
         },
         account_id=1,
     )
+
+
+@contextmanager
+def _tag_scans(adapter):
+    """Collect the tag scan's prefilter SELECTs (the ILIKE chunks), one entry each."""
+    scans: list[str] = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("SELECT") and "LIKE" in statement.upper():
+            scans.append(statement)
+
+    engine = adapter.db_manager.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        yield scans
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
 
 
 async def _rows(adapter, **filters) -> list[int]:
@@ -108,20 +128,50 @@ class TestTagSearchTotal:
         assert payload["total_capped"] is True
         assert payload["has_more"] is True
 
+    async def test_a_first_page_cut_at_the_cap_is_not_truncated_while_pages_remain(self, real_adapter):
+        """``truncated`` means the next page is out of reach, not that the count stopped early."""
+        await _seed_chat(real_adapter)
+        for message_id in range(1, 151):
+            # Every fifth row passes the ILIKE prefilter but not the token check.
+            tag = "#fixtures" if message_id % 5 == 0 else "#fixture"
+            await _seed_message(real_adapter, message_id, f"log {message_id} {tag}")
+
+        first = await real_adapter.search_messages_by_tag(
+            "#fixture", scope=UNRESTRICTED, chat_id=CHAT, account_id=1, limit=20, scan_cap=100
+        )
+        # Two chunks of 60 rows pass the cap of 100: 96 matches, more unread.
+        assert (first["total"], first["total_capped"]) == (96, True)
+        assert first["has_more"] is True
+        assert first["truncated"] is False
+
+        # The last reachable page is the one that says the scan was cut short.
+        last = await real_adapter.search_messages_by_tag(
+            "#fixture", scope=UNRESTRICTED, chat_id=CHAT, account_id=1, limit=20, offset=80, scan_cap=100
+        )
+        assert len(last["results"]) == 16
+        assert last["has_more"] is False
+        assert last["truncated"] is True
+
     async def test_later_pages_neither_count_nor_scan_to_the_cap(self, real_adapter):
         """Offset paging re-scans from the top; only the first page pays for the total."""
         await _seed_chat(real_adapter)
         for message_id in range(1, 201):
             await _seed_message(real_adapter, message_id, f"log {message_id} #fixture")
 
-        first = await real_adapter.search_messages_by_tag(
-            "#fixture", scope=UNRESTRICTED, chat_id=CHAT, account_id=1, limit=20
-        )
+        with _tag_scans(real_adapter) as first_scans:
+            first = await real_adapter.search_messages_by_tag(
+                "#fixture", scope=UNRESTRICTED, chat_id=CHAT, account_id=1, limit=20
+            )
         assert (first["total"], first["total_capped"]) == (200, False)
+        # Control: the first page reads the whole table, 60 rows a chunk.
+        assert len(first_scans) == 4
 
-        later = await real_adapter.search_messages_by_tag(
-            "#fixture", scope=UNRESTRICTED, chat_id=CHAT, account_id=1, limit=20, offset=20
-        )
+        with _tag_scans(real_adapter) as later_scans:
+            later = await real_adapter.search_messages_by_tag(
+                "#fixture", scope=UNRESTRICTED, chat_id=CHAT, account_id=1, limit=20, offset=20
+            )
+        # Rows 1-41 prove the page and has_more; they sit in the first chunk.
+        assert len(later_scans) == 1, later_scans
         assert [row["id"] for row in later["results"]] == list(range(180, 160, -1))
         assert later["has_more"] is True
         assert later["truncated"] is False
