@@ -7066,7 +7066,7 @@
                                  Telegram Desktop puts its one-off prompts: a tap asks the
                                  browser, the cross dismisses it for good. The main menu keeps
                                  the switch. -->
-                            <div v-if="notificationPromptVisible && currentNav.filter === 'all' && !searchQuery"
+                            <div v-if="notificationPromptVisible && currentNav.filter === 'all' && !searchActive"
                                 class="chat-row notify-prompt flex items-center">
                                 <button type="button" @click="askForNotifications()"
                                     class="flex-1 min-w-0 flex items-center gap-3 text-left rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-tg-focus">
@@ -7243,7 +7243,7 @@
                         </template>
 
                         <!-- Infinite Scroll Sentinel (loads more when visible) -->
-                        <div v-if="hasMoreChats && !searchQuery" ref="infiniteScrollSentinel" class="p-3 flex justify-center">
+                        <div v-if="hasMoreChats && !searchActive" ref="infiniteScrollSentinel" class="p-3 flex justify-center">
                             <div v-if="loadingMoreChats" class="flex items-center gap-2 text-tg-muted text-sm">
                                 <svg class="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24">
                                     <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
@@ -10893,6 +10893,9 @@
                 const navStack = ref([{ type: 'chatList', filter: 'all' }])
                 const folders = ref([])
                 const archivedCount = ref(0)
+                // Every archived count request takes a ticket and only the newest
+                // may write, so a late answer cannot bring back a row that is gone.
+                let archivedCountSeq = 0
                 const topics = ref([])
                 const loadingTopics = ref(false)
                 const topicsError = ref('')
@@ -11310,6 +11313,11 @@
                         // v6.2.0: Build URL with navigation filters
                         let url = `/api/chats?limit=${limit}&offset=${offset}`
                         const nav = currentNav.value
+                        // The Archived Chats row and the empty state read this count:
+                        // refresh it with every All Chats reload, not only at page load.
+                        if (!append && nav.filter === 'all') loadArchivedCount()
+                        // The archived list's total is the same count: keep its header true.
+                        const countSeq = !append && nav.filter === 'archived' ? ++archivedCountSeq : 0
                         if (nav.filter === 'archived') {
                             url += '&archived=true'
                         } else if (nav.filter === 'all') {
@@ -11336,6 +11344,7 @@
                         }
                         chatsError.value = ''
                         const data = await res.json()
+                        if (countSeq && countSeq === archivedCountSeq) archivedCount.value = data.total
 
                         if (append) {
                             chats.value.push(...data.chats)
@@ -11362,7 +11371,7 @@
                 }
 
                 const loadMoreChats = () => {
-                    if (!loadingMoreChats.value && hasMoreChats.value && !searchQuery.value) {
+                    if (!loadingMoreChats.value && hasMoreChats.value && !searchActive.value) {
                         loadChats(true)
                     }
                 }
@@ -11741,7 +11750,7 @@
 
                     infiniteScrollObserver = new IntersectionObserver(
                         (entries) => {
-                            if (entries[0].isIntersecting && hasMoreChats.value && !loadingMoreChats.value && !searchQuery.value) {
+                            if (entries[0].isIntersecting && hasMoreChats.value && !loadingMoreChats.value && !searchActive.value) {
                                 loadMoreChats()
                             }
                         },
@@ -11755,6 +11764,13 @@
                         }
                     })
                 }
+                // The sentinel's v-if builds a new element after every reload or
+                // search: move the observer to it, or the next page never loads.
+                watch(infiniteScrollSentinel, (el) => {
+                    if (!infiniteScrollObserver) return
+                    infiniteScrollObserver.disconnect()
+                    if (el) infiniteScrollObserver.observe(el)
+                }, { flush: 'post' })
 
                 // v6.2.0: Navigation functions
                 const navigateTo = (state) => {
@@ -11806,11 +11822,12 @@
                 }
 
                 const loadArchivedCount = async () => {
+                    const requestSeq = ++archivedCountSeq
                     try {
                         const res = await fetch('/api/archived/count', { credentials: 'include' })
                         if (res.ok) {
                             const data = await res.json()
-                            archivedCount.value = data.count || 0
+                            if (requestSeq === archivedCountSeq) archivedCount.value = data.count || 0
                         }
                     } catch (e) {
                         console.error('Failed to load archived count:', e)
@@ -13450,7 +13467,7 @@
                         appGuardSuppressed = false
                         syncAppGuard()
                     })
-                    await Promise.all([loadChats(), loadFolders(), loadArchivedCount()])
+                    await Promise.all([loadChats(), loadFolders()])
                     checkNewChanges()
                     setupInfiniteScroll()
                     await link
