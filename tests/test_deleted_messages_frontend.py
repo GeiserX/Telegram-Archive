@@ -42,6 +42,7 @@ const viewerTimezone = { value: 'UTC' }
 const selectedChat = { value: { id: 7, ref: 'r7' } }
 const messageSearchQuery = { value: '' }
 const messageSearchActive = () => !!messageSearchQuery.value
+const chatSearchHits = { value: [] }
 const deletedOnly = { value: false }
 const editedOnly = { value: false }
 const openDeletedMessages = { value: {} }
@@ -59,6 +60,7 @@ _FOLD_DECLARATIONS = (
     "const deletedFoldable = (msg) =>",
     "const deletedKey = (msg) =>",
     "const isDeletedOpen = (msg) =>",
+    "const isChatSearchHit = (msg) =>",
     "const isDeletedFolded = (msg) =>",
     "const PAYLOAD_CARD_KINDS = [",
     "const payloadCardKind = (msg) =>",
@@ -220,7 +222,12 @@ class TestTheFoldingRules(unittest.TestCase):
     res.opened = isDeletedFolded(msg)
     openDeletedMessages.value = {{}}
     messageSearchQuery.value = 'north'
+    chatSearchHits.value = [{{ id: 5 }}]
     res.searching = isDeletedFolded(msg)
+    // The rest of the timeline around the hits keeps its folds.
+    chatSearchHits.value = [{{ id: 9 }}]
+    res.searchingNotAHit = isDeletedFolded(msg)
+    chatSearchHits.value = []
     messageSearchQuery.value = ''
     deletedOnly.value = true
     res.deletedOnly = isDeletedFolded(msg)
@@ -239,6 +246,7 @@ class TestTheFoldingRules(unittest.TestCase):
                 "folded": True,
                 "opened": False,
                 "searching": False,
+                "searchingNotAHit": True,
                 "deletedOnly": False,
                 "back": True,
                 "otherChat": True,

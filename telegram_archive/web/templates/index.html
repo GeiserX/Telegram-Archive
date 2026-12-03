@@ -18510,7 +18510,10 @@
                 }
                 const deletedKey = (msg) => `${msg.chat_id ?? selectedChat.value?.id}:${msg.id}`
                 const isDeletedOpen = (msg) => !!openDeletedMessages.value[deletedKey(msg)]
-                const isDeletedFolded = (msg) => deletedFoldable(msg) && !messageFilterOn() && !messageSearchActive() && !isDeletedOpen(msg)
+                // A text search unfolds its own hits only; the rest of the timeline
+                // around them keeps its folded deletions.
+                const isChatSearchHit = (msg) => messageSearchActive() && chatSearchHits.value.some(hit => hit.id === msg.id)
+                const isDeletedFolded = (msg) => deletedFoldable(msg) && !messageFilterOn() && !isChatSearchHit(msg) && !isDeletedOpen(msg)
                 // "Deleted photo", by what the message held.
                 const DELETED_KIND = {
                     photo: 'Deleted photo',

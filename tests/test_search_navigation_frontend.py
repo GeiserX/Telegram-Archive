@@ -768,6 +768,39 @@ const goToSearchResult = async index => { jumps.push([index, messageSearchTotal.
     _run_node(script)
 
 
+def test_a_text_search_unfolds_its_hits_only() -> None:
+    """The whole timeline stays on screen, so the deletions that are not hits stay folded."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const messageSearchQuery = ref('lantern');
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+const chatSearchHits = ref([{ id: 2 }]);
+const openDeletedMessages = ref({});
+const selectedChat = ref({ id: 77 });
+const deletedFoldable = msg => !!msg.is_deleted;
+"""
+        + _search_predicates(html)
+        + "\n"
+        + "\n".join(
+            _const_line(html, name) for name in ("deletedKey", "isDeletedOpen", "isChatSearchHit", "isDeletedFolded")
+        )
+        + """
+assert.equal(isDeletedFolded({ id: 2, is_deleted: 1 }), false, 'a deleted hit is shown');
+assert.equal(isDeletedFolded({ id: 3, is_deleted: 1 }), true, 'a deleted non-hit stays folded');
+messageSearchQuery.value = '';
+assert.equal(isDeletedFolded({ id: 2, is_deleted: 1 }), true, 'no search, no unfolding');
+deletedOnly.value = true;
+assert.equal(isDeletedFolded({ id: 3, is_deleted: 1 }), false, 'the Deleted only list shows every row');
+"""
+    )
+    _run_node(script)
+
+
 def test_sidebar_walk_stops_when_the_query_changes() -> None:
     """A Next still loading its page must not page or open the new query's results."""
     html = INDEX_HTML.read_text(encoding="utf-8")
