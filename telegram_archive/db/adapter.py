@@ -7862,7 +7862,11 @@ class DatabaseAdapter:
         advertising them would loop the client forever — and ``truncated``
         turns True so the UI can say the search was cut short.
 
-        Returns ``{"results": [...], "has_more": bool, "truncated": bool}``;
+        Returns ``{"results": [...], "has_more": bool, "truncated": bool,
+        "total": int | None, "total_capped": bool | None}``. ``total`` is the
+        number of matches inside the scan cap, counted on the first page
+        (``offset=0``) only; ``total_capped`` says the scan stopped at the cap
+        before the table ended, so the real number may be larger;
         rows carry message id/date/text/is_outgoing/sender_name plus
         chat_ref/chat_title/chat_type so the viewer addresses the jump by
         ref, never by id.
@@ -7872,9 +7876,11 @@ class DatabaseAdapter:
         flags = re.IGNORECASE if tag.startswith("#") else 0
         boundary = re.compile(rf"(?<![\w#$]){re.escape(tag)}(?!\w)", flags)
         escaped = tag.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-        # Collect every match inside the scan cap, not just the requested page:
-        # the viewer needs the total for its Previous/Next counter.
-        needed = scan_cap
+        # The first page collects every match inside the scan cap: the viewer
+        # reads the total there, once per query. Later pages (offset paging
+        # re-scans from the top) stop at the row that proves has_more.
+        counting = offset == 0
+        needed = scan_cap if counting else offset + limit + 1
         matched: list[dict[str, Any]] = []
         scanned = 0
         cursor: tuple[Any, ...] | None = None
@@ -7926,7 +7932,9 @@ class DatabaseAdapter:
 
                 rows = (await session.execute(stmt)).mappings().all()
                 scanned += len(rows)
+                consumed = 0
                 for row in rows:
+                    consumed += 1
                     if not boundary.search(row["text"] or ""):
                         continue
                     title = (
@@ -7949,12 +7957,14 @@ class DatabaseAdapter:
                     )
                     if len(matched) >= needed:
                         break
-                if len(rows) < chunk:
+                # A short chunk ends the table only once every row in it was
+                # read; stopping at `needed` inside it leaves matches unseen.
+                if len(rows) < chunk and consumed == len(rows):
                     exhausted = True
                     break
                 cursor = tuple(rows[-1][key] for key in ("date", "account_id", "chat_id", "id"))
 
-        truncated = not exhausted and scanned >= scan_cap and len(matched) < needed
+        truncated = not exhausted and scanned >= scan_cap and len(matched) <= offset + limit
         page = matched[offset : offset + limit]
         # Same two steps as the global search: derive the account, drop the id.
         await self.attach_sender_accounts(page)
@@ -7964,8 +7974,9 @@ class DatabaseAdapter:
             "results": page,
             "has_more": len(matched) > offset + limit,
             "truncated": truncated,
-            "total": len(matched),
-            "total_capped": not exhausted,
+            # Only the first page counts; later pages answer None.
+            "total": len(matched) if counting else None,
+            "total_capped": (not exhausted) if counting else None,
         }
 
     # --- Global (cross-chat) text search: the sidebar's Messages section ------
@@ -8065,8 +8076,11 @@ class DatabaseAdapter:
         ``with_transcripts`` False (a no-download login), the transcript side
         is absent.
 
-        Returns ``{"results": [...], "has_more": bool, "indexed": bool}``; one
-        extra row is fetched to answer ``has_more``.
+        Returns ``{"results": [...], "has_more": bool, "indexed": bool,
+        "total": int | None, "total_capped": bool | None}``; one extra row is
+        fetched to answer ``has_more``. ``total`` is the hit count, capped at
+        ``dense_hits`` (then ``total_capped`` is True), on the first page
+        (``offset=0``) only; later pages answer None.
         """
         if not search_has_words(search):
             return {"results": [], "has_more": False, "indexed": True, "total": 0, "total_capped": False}
@@ -8086,7 +8100,13 @@ class DatabaseAdapter:
                 ),
             }
 
-            hit_count = await self._global_search_hit_count(session, predicate, scope, dense_hits, **sides)
+            # The sidebar reads the total from the first page only. PostgreSQL
+            # needs the capped count on every page to pick its plan; SQLite
+            # has one plan, so its later pages skip the count.
+            counting = offset == 0
+            hit_count = None
+            if counting or not self._is_sqlite:
+                hit_count = await self._global_search_hit_count(session, predicate, scope, dense_hits, **sides)
             if self._is_sqlite or hit_count < dense_hits:
                 rows = await self._global_search_sorted_hits(session, predicate, scope, limit, offset, **sides)
             else:
@@ -8133,8 +8153,8 @@ class DatabaseAdapter:
             "results": results,
             "has_more": len(rows) > limit,
             "indexed": True,
-            "total": hit_count,
-            "total_capped": hit_count >= dense_hits,
+            "total": hit_count if counting else None,
+            "total_capped": (hit_count >= dense_hits) if counting else None,
         }
 
     @staticmethod

@@ -11931,8 +11931,12 @@
                         state.results = append ? state.results.concat(rows) : rows
                         state.hasMore = Boolean(data.has_more)
                         state.indexed = data.indexed !== false
-                        state.total = Number(data.total) || 0
-                        state.total_capped = Boolean(data.total_capped)
+                        // The server counts on the first page only; later pages
+                        // answer null and keep the first page's total.
+                        if (!append || data.total != null) {
+                            state.total = Number(data.total) || 0
+                            state.total_capped = Boolean(data.total_capped)
+                        }
                         if (!append) {
                             state.truncated = false
                             state.index = 0

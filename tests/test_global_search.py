@@ -94,6 +94,7 @@ class TestOrderingAndPaging:
         page = await _search(real_adapter, "budget", limit=3)
         assert [row["id"] for row in page["results"]] == [4, 3, 2]
         assert page["has_more"] is True
+        assert (page["total"], page["total_capped"]) == (4, False)
 
         last = await _search(real_adapter, "budget", limit=3, offset=3)
         assert [row["id"] for row in last["results"]] == [1]
@@ -103,8 +104,9 @@ class TestOrderingAndPaging:
             "results": [],
             "has_more": False,
             "indexed": True,
-            "total": 4,
-            "total_capped": False,
+            # Counted on the first page only.
+            "total": None,
+            "total_capped": None,
         }
 
     async def test_matches_the_per_chat_search_for_the_same_words(self, real_adapter):

@@ -78,3 +78,86 @@ class TestChatSearchCount:
 
         assert await _rows(real_adapter, search=" : ") == await _rows(real_adapter, search=":") == [1, 2]
         assert await real_adapter.count_messages_for_search(CHAT, account_id=1, search=" : ") == 2
+
+
+class TestTagSearchTotal:
+    async def test_exact_total_with_a_page_smaller_than_the_matches(self, real_adapter):
+        await _seed_chat(real_adapter)
+        for message_id in range(1, 4):
+            await _seed_message(real_adapter, message_id, f"note {message_id} #fixture")
+        await _seed_message(real_adapter, 4, "not #fixtures")
+
+        payload = await real_adapter.search_messages_by_tag(
+            "#fixture", scope=UNRESTRICTED, chat_id=CHAT, account_id=1, limit=1
+        )
+        assert [row["id"] for row in payload["results"]] == [3]
+        assert payload["has_more"] is True
+        assert payload["total"] == 3
+        assert payload["total_capped"] is False
+
+    async def test_a_short_last_chunk_cut_at_the_cap_is_not_the_end(self, real_adapter):
+        """110 matches, cap 100, chunk 60: the second chunk is short but only 40 of its rows were read."""
+        await _seed_chat(real_adapter)
+        for message_id in range(1, 111):
+            await _seed_message(real_adapter, message_id, f"log {message_id} #fixture")
+
+        payload = await real_adapter.search_messages_by_tag(
+            "#fixture", scope=UNRESTRICTED, chat_id=CHAT, account_id=1, limit=20, scan_cap=100
+        )
+        assert payload["total"] == 100
+        assert payload["total_capped"] is True
+        assert payload["has_more"] is True
+
+    async def test_later_pages_neither_count_nor_scan_to_the_cap(self, real_adapter):
+        """Offset paging re-scans from the top; only the first page pays for the total."""
+        await _seed_chat(real_adapter)
+        for message_id in range(1, 201):
+            await _seed_message(real_adapter, message_id, f"log {message_id} #fixture")
+
+        first = await real_adapter.search_messages_by_tag(
+            "#fixture", scope=UNRESTRICTED, chat_id=CHAT, account_id=1, limit=20
+        )
+        assert (first["total"], first["total_capped"]) == (200, False)
+
+        later = await real_adapter.search_messages_by_tag(
+            "#fixture", scope=UNRESTRICTED, chat_id=CHAT, account_id=1, limit=20, offset=20
+        )
+        assert [row["id"] for row in later["results"]] == list(range(180, 160, -1))
+        assert later["has_more"] is True
+        assert later["truncated"] is False
+        assert later["total"] is None
+        assert later["total_capped"] is None
+
+
+class TestGlobalSearchTotal:
+    async def test_exact_total_with_a_page_smaller_than_the_matches(self, real_adapter):
+        await _seed_chat(real_adapter)
+        for message_id in range(1, 4):
+            await _seed_message(real_adapter, message_id, f"summit lantern {message_id}")
+
+        payload = await real_adapter.search_messages_global("lantern", scope=UNRESTRICTED, limit=1)
+        assert len(payload["results"]) == 1
+        assert payload["has_more"] is True
+        assert payload["total"] == 3
+        assert payload["total_capped"] is False
+
+    async def test_later_pages_skip_the_count_on_sqlite(self, real_adapter, monkeypatch):
+        """SQLite has one plan, so a later page has no reason to count up to 10,000 hits."""
+        await _seed_chat(real_adapter)
+        for message_id in range(1, 4):
+            await _seed_message(real_adapter, message_id, f"summit lantern {message_id}")
+
+        counted = []
+        original = real_adapter._global_search_hit_count
+
+        async def spy(*args, **kwargs):
+            counted.append(True)
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(real_adapter, "_global_search_hit_count", spy)
+        later = await real_adapter.search_messages_global("lantern", scope=UNRESTRICTED, limit=1, offset=1)
+        assert len(later["results"]) == 1
+        assert later["total"] is None
+        assert later["total_capped"] is None
+        if real_adapter._is_sqlite:
+            assert counted == []

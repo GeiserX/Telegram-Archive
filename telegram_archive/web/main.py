@@ -2514,7 +2514,8 @@ async def search_messages(
         "has_more": payload["has_more"],
         "indexed": payload["indexed"],
         "total": payload.get("total", len(results)),
-        "total_capped": bool(payload.get("total_capped")),
+        # Counted on the first page only; later pages answer None.
+        "total_capped": payload.get("total_capped", False),
         "results": results,
     }
 
