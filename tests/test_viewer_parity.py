@@ -222,6 +222,9 @@ def test_the_template_keeps_tap_zones_off_a_zoomed_picture_and_the_mouse_drag_ou
         ):
             assert handler in zone, f"a pinch that starts on a zone needs {handler}"
     assert re.search(r"\.lightbox-tap\.is-zoomed \{\s*pointer-events: none;", html)
+    # Without it the browser takes a pinch that starts on a zone and zooms the page.
+    phone_zone = _between(html, "            .lightbox-tap {\n                display: block;", "}")
+    assert "touch-action: none;" in phone_zone, "a pinch on a phone tap zone zoomed the page, not the picture"
 
 
 MENU_STUBS = r"""
@@ -528,6 +531,12 @@ const next = rightClick({ currentTarget: otherRow });
 openMessageMenu(msgB, next);
 assert.equal(next.defaultPrevented, true);
 assert.equal(messageMenu.value.msg, msgB);
+
+// On a Mac, Control-click is the right press: it reaches the message under the scrim too.
+const macScrim = { style: {} };
+letPressThroughMessageMenuScrim(makeEvent('pointerdown', { button: 0, ctrlKey: true, currentTarget: macScrim }));
+assert.equal(messageMenu.value, null, 'Control-click closes the menu like a right press');
+assert.equal(macScrim.style.pointerEvents, 'none', 'and lets its contextmenu reach the message under it');
 """)
     )
     html = _html()
@@ -799,6 +808,41 @@ handleViewerShortcut(find);
 assert.equal(find.defaultPrevented, true, 'beside the chat the panel covers nothing');
 assert.equal(searchOpened, 1);
 """)
+    )
+
+
+def test_the_info_panel_moves_its_message_on_plain_arrows_only() -> None:
+    html = _html()
+    handler = _between(
+        html, "                const handleInfoPanelKeydown = ", "                // Closing hands focus back"
+    )
+    _run_node(
+        COMMON
+        + r"""
+const lightboxOpen = ref(false);
+let moved = [];
+const moveMessageSelection = (direction) => { moved.push(direction); return true; };
+const closeInfoPanel = () => {};
+const page = { closest: () => null };
+const key = (k, extra = {}) => makeEvent('keydown', {
+    key: k, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, target: page, ...extra,
+});
+"""
+        + handler
+        + r"""
+let event = key('ArrowDown');
+handleInfoPanelKeydown(event);
+assert.deepEqual(moved, [1], 'a plain arrow moves the message the panel shows');
+assert.equal(event.defaultPrevented, true);
+
+for (const mod of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey']) {
+    moved = [];
+    event = key('ArrowDown', { [mod]: true });
+    handleInfoPanelKeydown(event);
+    assert.deepEqual(moved, [], `${mod}+Down is not the panel's`);
+    assert.equal(event.defaultPrevented, false, `${mod}+Down reaches the chat shortcut and the browser`);
+}
+"""
     )
 
 

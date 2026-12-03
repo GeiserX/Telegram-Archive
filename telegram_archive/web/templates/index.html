@@ -2593,6 +2593,8 @@
                 bottom: 72px;
                 width: 33%;
                 z-index: 55;
+                /* A pinch that starts on a zone zooms the picture, not the page. */
+                touch-action: none;
             }
             .lightbox-tap.is-prev {
                 left: 0;
@@ -10538,7 +10540,9 @@
                     if (event.key === 'Escape') {
                         event.preventDefault()
                         closeInfoPanel()
-                    } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && moveMessageSelection(event.key === 'ArrowDown' ? 1 : -1)) {
+                    } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') &&
+                        !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&  // Alt+Up/Down switches the chat
+                        moveMessageSelection(event.key === 'ArrowDown' ? 1 : -1)) {
                         event.preventDefault()
                     }
                 }
