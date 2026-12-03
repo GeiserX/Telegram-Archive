@@ -737,3 +737,37 @@ def test_sidebar_walk_stops_when_the_query_changes() -> None:
 """
     )
     _run_node(script)
+
+
+def test_the_list_rows_follow_the_chat_query_and_mark_the_current_hit() -> None:
+    """Template refs are unwrapped: `.value` there is undefined and fell back to the sidebar query."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    start = html.index('class="chat-search-results-overlay"')
+    block = html[start : html.index("</div>", html.index('class="chat-search-results-list"', start))]
+    assert "searchSnippetHtml(chatSearchRowText(msg), messageSearchQuery)" in block
+    assert "messageSearchQuery.value" not in block
+    assert "'is-active': !chatSearchScopeIsCrossChat() && index === messageSearchIndex" in block
+
+
+def test_tag_rows_never_name_an_unnamed_sender_deleted_account() -> None:
+    """The tag API returns no sender id or user name: an unnamed sender is blank, as the old tag dialog showed."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const chatSearchTag = ref('#trailnotes');
+const chatSearchTagTab = ref('chat');
+const chatSearchScopeIsCrossChat = () => !!chatSearchTag.value && chatSearchTagTab.value !== 'chat';
+const getSenderName = msg => msg.sender_name || 'Deleted Account';
+"""
+        + _extract_const_arrow_function(html, "chatSearchListTitle", asynchronous=False)
+        + """
+assert.equal(chatSearchListTitle({ sender_name: null }), '');
+assert.equal(chatSearchListTitle({ sender_name: 'Juniper Vale' }), 'Juniper Vale');
+chatSearchTag.value = null;
+assert.equal(chatSearchListTitle({ sender_name: null }), 'Deleted Account', 'text search rows keep the timeline name');
+"""
+    )
+    _run_node(script)

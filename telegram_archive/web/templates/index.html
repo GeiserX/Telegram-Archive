@@ -9216,6 +9216,7 @@
                         <div class="chat-search-results-list">
                             <button v-for="(msg, index) in chatSearchListRows" :key="msg.id" type="button"
                                 class="chat-search-result-row" role="listitem"
+                                :class="{ 'is-active': !chatSearchScopeIsCrossChat() && index === messageSearchIndex }"
                                 :aria-label="`Open result ${index + 1} of ${formatCount(messageSearchTotal)}, ${chatSearchListTitle(msg)}`"
                                 @click="selectChatSearchListResult(index)">
                                 <span class="chat-search-result-avatar" :style="{ background: chatSearchListAvatarFill(msg) }" aria-hidden="true">
@@ -9229,7 +9230,7 @@
                                         <span class="chat-search-result-date">{{ formatDate(msg.date) }} · {{ formatTime(msg.date) }}</span>
                                     </span>
                                     <span class="chat-search-result-text" dir="auto"
-                                        v-html="searchSnippetHtml(chatSearchRowText(msg), messageSearchQuery.value)"></span>
+                                        v-html="searchSnippetHtml(chatSearchRowText(msg), messageSearchQuery)"></span>
                                 </span>
                             </button>
                             <div v-if="chatSearchListHasMore" class="chat-search-results-more">
@@ -17289,6 +17290,9 @@
                     !!chatSearchTag.value && chatSearchTagTab.value !== 'chat'
                 const chatSearchListTitle = (msg) => {
                     if (chatSearchScopeIsCrossChat()) return msg.chat_title || msg.sender_name || 'Unknown'
+                    // Tag rows carry no sender id or user name, so getSenderName
+                    // would call every unnamed sender "Deleted Account".
+                    if (chatSearchTag.value) return msg.sender_name || ''
                     return getSenderName(msg)
                 }
                 const chatSearchListInitial = (msg) => {
@@ -22710,6 +22714,7 @@
                     chatSearchListLoading,
                     setChatSearchTagTab,
                     chatSearchListTitle,
+                    chatSearchScopeIsCrossChat,
                     chatSearchListInitial,
                     chatSearchListAvatarFill,
                     toggleChatSearchList,
