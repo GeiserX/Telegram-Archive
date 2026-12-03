@@ -31,7 +31,11 @@ const document = {
     querySelector: () => dialogOpen ? {} : null,
     body: { classList: { add: c => bodyClasses.add(c), remove: c => bodyClasses.delete(c), contains: c => bodyClasses.has(c) } },
 };
-const window = { innerWidth: 1400 };
+const window = {
+    innerWidth: 1400,
+    // A media query answers from the same width the test sets.
+    matchMedia: (query) => ({ get matches() { return window.innerWidth <= parseInt(query.split('max-width:')[1], 10); } }),
+};
 const stored = new Map();
 const localStorage = { getItem: k => stored.has(k) ? stored.get(k) : null, setItem: (k, v) => stored.set(k, String(v)) };
 const messages = ref([]);
@@ -472,7 +476,7 @@ def test_the_template_wires_the_panel_the_way_the_functions_expect() -> None:
     )
     assert palette.findall(aside) == [], "the panel uses theme tokens only"
     assert "getChatAvatarFill(selectedChat)" in aside, "the initials fill is the chat's peer colour"
-    assert aside.count('class="pane-resize-handle hidden md:block"') == 1, "the grab strip is a desktop affordance"
+    assert aside.count('class="pane-resize-handle hidden lg:block"') == 1, "the grab strip is a desktop affordance"
     assert 'ref="infoPanelCloseBtn"' in aside
     assert "formatDateFull(infoPanelMessage.date)" in aside and "formatTime(infoPanelMessage.date)" in aside
     assert "selectedMessage.date" not in aside, "raw timestamps never reach the panel"
@@ -490,7 +494,7 @@ def test_the_template_wires_the_panel_the_way_the_functions_expect() -> None:
         "@click=\"launchMedia(mediaMsg, 'open')\"" in aside and "@click=\"launchMedia(mediaMsg, 'open-path')\"" in aside
     )
 
-    assert html.count('class="pane-resize-handle hidden md:block"') == 2, "one handle per pane, both desktop only"
+    assert html.count('class="pane-resize-handle hidden lg:block"') == 2, "one handle per pane, both desktop only"
     assert 'class="chat-list-pane relative bg-tg-sidebar' in html, "the chat list width is a CSS variable"
     assert "'--chat-list-width': chatListWidth + 'px'" in html
     assert '@click="selectMessage(msg, $event)"' in html

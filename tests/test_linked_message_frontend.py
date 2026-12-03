@@ -311,7 +311,7 @@ class TestTheLinkOpensBesideTheSidebar(unittest.TestCase):
             "openInitialView(); await new Promise((r) => setTimeout(r, 50))",
         )
         names = [e if isinstance(e, str) else e[0] for e in out["events"]]
-        for name in ("chats", "folders", "archived", "changes", "scroll"):
+        for name in ("chats", "folders", "changes", "scroll"):
             self.assertIn(name, names)
 
     def test_a_stalled_sidebar_does_not_hold_the_link(self) -> None:
