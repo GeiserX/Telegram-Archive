@@ -7,23 +7,39 @@ navigation functions under node with stubbed pages and check both the counter
 and the single scroll/open that belongs to the latest click.
 """
 
+import re
+
 from test_frontend_audit_fixes import INDEX_HTML, _extract_const_arrow_function, _run_node
+
+
+def _const_line(html: str, name: str) -> str:
+    """A one-line ``const name = ...`` from the shipped template, verbatim."""
+    match = re.search(rf"^\s*const {re.escape(name)} = .*$", html, re.MULTILINE)
+    assert match, name
+    return match.group(0).strip()
+
+
+def _search_predicates(html: str) -> str:
+    """The shipped definitions of the three search-mode predicates, never a copy."""
+    return "\n".join(
+        _const_line(html, name) for name in ("messageFilterOn", "messageSearchActive", "chatSearchPanelOn")
+    )
+
 
 CHAT_PRELUDE = """
 "use strict";
 const assert = require('node:assert/strict');
 const ref = value => ({ value });
-const messageSearchQuery = ref('needle');
+const messageSearchQuery = ref('');
 const messageSearchTotal = ref(500);
 const messageSearchTotalCapped = ref(false);
 const messageSearchTotalLoading = ref(false);
 const messageSearchCountError = ref(false);
 const messageSearchIndex = ref(0);
 let messageSearchNavSeq = 0;
-const deletedOnly = ref(false);
+// The "Deleted only" list: the one mode where row N of the timeline is hit N.
+const deletedOnly = ref(true);
 const editedOnly = ref(false);
-const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value;
-const chatSearchPanelOn = () => messageFilterOn();
 const messages = ref([]);
 const hasMore = ref(true);
 const loading = ref(false);
@@ -85,6 +101,8 @@ def test_chat_search_counter_advances_before_the_page_catches_up() -> None:
     html = INDEX_HTML.read_text(encoding="utf-8")
     script = (
         CHAT_PRELUDE
+        + _search_predicates(html)
+        + "\n"
         + _functions(html, (("loadMoreMessages", False), ("waitForMessagesIdle", True), ("goToSearchResult", True)))
         + """
 (async () => {
@@ -148,9 +166,9 @@ def test_chat_row_click_selects_that_result() -> None:
 const assert = require("node:assert/strict");
 const ref = value => ({ value });
 const messageSearchQuery = ref('needle');
-const deletedOnly = ref(false);
+const deletedOnly = ref(true);
 const editedOnly = ref(false);
-const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value;
+const chatSearchHits = ref([]);
 const messages = ref([{ id: 11 }, { id: 12 }, { id: 13 }]);
 let messageSearchNavSeq = 0;
 const messageSearchIndex = ref(0);
@@ -159,6 +177,8 @@ const showInfoPanel = ref(false);
 const selectedMessage = ref(null);
 globalThis.window = { getSelection: () => null };
 """
+        + _search_predicates(html)
+        + "\n"
         + _extract_const_arrow_function(html, "selectMessage", asynchronous=False)
         + """
 const plainClick = { target: { closest: () => null } };
@@ -175,6 +195,17 @@ assert.equal(selectedMessage.value.id, 12);
 const before = messageSearchIndex.value;
 selectMessage(messages.value[0], { target: { closest: selector => selector.includes('button') ? {} : null } });
 assert.equal(messageSearchIndex.value, before, 'a click on an inner control is not a result choice');
+
+// Chat mode: the whole timeline is shown; only a click on a hit moves the counter.
+deletedOnly.value = false;
+showInfoPanel.value = false;
+chatSearchHits.value = [{ id: 13 }, { id: 11 }];
+messageSearchIndex.value = 0;
+selectMessage({ id: 12 }, plainClick);
+assert.equal(messageSearchIndex.value, 0, 'a message that is not a hit leaves the counter alone');
+selectMessage({ id: 11 }, plainClick);
+assert.equal(messageSearchIndex.value, 1);
+assert.deepEqual(messageHighlight.value, { query: 'needle', messageId: null });
 """
     )
     _run_node(script)
@@ -191,9 +222,9 @@ const ref = value => ({ value });
 const messageSearchQuery = ref('needle');
 const deletedOnly = ref(false);
 const editedOnly = ref(false);
-const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value;
-const chatSearchPanelOn = () => messageFilterOn();
-const chatSearchListRows = { get value() { return messages.value; } };
+// Chat mode: the list shows the hit pages, not the timeline.
+const chatSearchHits = ref([{ id: 11 }, { id: 12 }, { id: 13 }]);
+const chatSearchListRows = { get value() { return messageFilterOn() ? messages.value : chatSearchHits.value; } };
 const chatSearchTag = ref(null);
 const chatSearchTagTab = ref('chat');
 const chatSearchScopeIsCrossChat = () => !!chatSearchTag.value && chatSearchTagTab.value !== 'chat';
@@ -209,9 +240,12 @@ const chatSearchResults = ref({ scrollTo: options => scrolled.push(options && op
 const nextTick = async () => {};
 let loadCalls = 0;
 const loadMessages = async () => { loadCalls++; };
+const loadChatSearchHitsPage = async () => { loadCalls++; };
 const jumps = [];
 const goToSearchResult = async index => { jumps.push(index); };
 """
+        + _search_predicates(html)
+        + "\n"
         + _extract_const_arrow_function(html, "toggleChatSearchList", asynchronous=True)
         + "\n"
         + _extract_const_arrow_function(html, "selectChatSearchListResult", asynchronous=True)
@@ -234,6 +268,12 @@ const goToSearchResult = async index => { jumps.push(index); };
     await selectChatSearchListResult(2);
     assert.equal(chatSearchListOpen.value, false);
     assert.deepEqual(jumps, [2]);
+
+    // Opened with no hits loaded yet, the list loads the hit page, not the timeline.
+    chatSearchHits.value = [];
+    await toggleChatSearchList();
+    assert.equal(chatSearchListOpen.value, true);
+    assert.equal(loadCalls, 1);
 })();
 """
     )
@@ -491,3 +531,68 @@ def test_the_android_search_surfaces_are_present() -> None:
         "/messages/search-count",
     ):
         assert marker in html, marker
+
+
+def test_chat_mode_rapid_clicks_walk_the_hit_pages() -> None:
+    """Chat mode: fast clicks stack on the counter, load hit pages, and open only the last hit."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const messageSearchQuery = ref('needle');
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+const messageSearchTotal = ref(500);
+const messageSearchTotalCapped = ref(false);
+const messageSearchTotalLoading = ref(false);
+const messageSearchIndex = ref(0);
+let messageSearchNavSeq = 0;
+const chatSearchHits = ref(Array.from({ length: 50 }, (_, index) => ({ id: 1000 - index })));
+const chatSearchHitsHasMore = ref(true);
+const chatSearchHitsLoading = ref(false);
+let hitPages = 0;
+const loadChatSearchHitsPage = async () => {
+    chatSearchHitsLoading.value = true;
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const start = chatSearchHits.value.length;
+    chatSearchHits.value = chatSearchHits.value.concat(
+        Array.from({ length: 50 }, (_, index) => ({ id: 1000 - start - index })));
+    hitPages++;
+    chatSearchHitsLoading.value = false;
+};
+// Every hit is already in the timeline, so the walk ends in a plain scroll.
+const messages = { get value() { return chatSearchHits.value; } };
+const messageHighlight = ref(null);
+const hasMore = ref(false);
+const hasMoreNewer = ref(false);
+const loading = ref(false);
+const loadingNewer = ref(false);
+const loadMoreMessages = async () => {};
+const loadNewerMessages = async () => {};
+const waitForMessagesIdle = async () => {};
+const waitForNewerIdle = async () => {};
+const loadMessagesAroundId = async () => { throw new Error('no window swap expected'); };
+const scrolled = [];
+const scrollToMessage = async (id) => { scrolled.push(id); };
+"""
+        + _search_predicates(html)
+        + "\n"
+        + _extract_const_arrow_function(html, "goToSearchResult", asynchronous=True)
+        + """
+(async () => {
+    const clicks = [];
+    for (let index = 0; index < 55; index++) clicks.push(goToSearchResult(messageSearchIndex.value + 1));
+    await Promise.all(clicks);
+    assert.equal(messageSearchIndex.value, 55);
+    assert.equal(hitPages, 1, 'one hit page, not one per click');
+    // Hits 2-50 are loaded and scroll at once; of the clicks that waited for
+    // page two, only the latest scrolls.
+    assert.equal(scrolled.length, 50);
+    assert.deepEqual(scrolled.slice(-2), [1000 - 49, 1000 - 55]);
+    assert.deepEqual(messageHighlight.value, { query: 'needle', messageId: null });
+})();
+"""
+    )
+    _run_node(script)
