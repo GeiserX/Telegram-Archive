@@ -505,6 +505,7 @@ const chatSearchHitsHasMore = ref(false);
 const chatSearchTag = ref(null);
 const chatSearchTagTab = ref('chat');
 const chatSearchHitsLoading = ref(false);
+const chatSearchHitsError = ref(false);
 let chatSearchHitsSeq = 0;
 let chatSearchHitsOffset = 0;
 const chatSearchTagTruncated = ref(false);

@@ -8344,6 +8344,7 @@
                     </div>
                     <div class="flex-1 relative min-h-0">
                     <div ref="messagesContainer" class="h-full overflow-y-auto flex flex-col-reverse messages-scroll"
+                        :inert="chatSearchPanelOn() && chatSearchListOpen && !showMediaGallery && !showPinnedOnly"
                         :class="{ 'chat-search-bottom-pad': chatSearchPanelOn() && !chatSearchListOpen }" @scroll="handleScroll">
                         <div v-if="loading && messages.length === 0" class="text-center py-4">
                             <span class="pane-note text-sm">Loading messages...</span>
@@ -9342,7 +9343,8 @@
                          reachable by heading navigation without announcing on every scroll tick. -->
                     <div v-if="floatingDateLabel && !showPinnedOnly && sortedMessages.length > 0"
                         ref="floatingDatePill" data-idle class="floating-date-pill" :class="{ 'is-covered': floatingDateCovered }"
-                        :aria-hidden="floatingDateCovered ? 'true' : null">
+                        :aria-hidden="floatingDateCovered ? 'true' : null"
+                        :inert="chatSearchPanelOn() && chatSearchListOpen && !showMediaGallery && !showPinnedOnly">
                         <button type="button" role="heading" aria-level="5"
                             @click="floatingDateIso && openDatePicker(floatingDateIso)"
                             :aria-label="`Currently viewing ${floatingDateLabel} — open date picker`">
@@ -9354,6 +9356,7 @@
                     <button v-if="showScrollToBottom || unseenMessageCount > 0 || viewingPinnedWindow"
                         @click="scrollToLatest"
                         class="scroll-to-bottom-btn"
+                        :inert="chatSearchPanelOn() && chatSearchListOpen && !showMediaGallery && !showPinnedOnly"
                         :class="{ 'is-above-search': chatSearchPanelOn() && !showMediaGallery && !showPinnedOnly }"
                         :aria-label="unseenMessageCount > 0 ? `${formatCount(unseenMessageCount)} new ${unseenMessageCount === 1 ? 'message' : 'messages'}. Scroll to the latest` : 'Scroll to the latest messages'"
                         title="Scroll to latest messages">
@@ -9370,7 +9373,7 @@
                          a dedicated list, so selecting one can never open a photo
                          or a hashtag by accident. -->
                     <div v-if="chatSearchPanelOn() && chatSearchListOpen && !showMediaGallery && !showPinnedOnly"
-                        ref="chatSearchResults" class="chat-search-results-overlay">
+                        ref="chatSearchResults" class="chat-search-results-overlay" tabindex="-1">
                         <div class="chat-search-results-list">
                             <div role="list" aria-label="Search results">
                                 <div v-for="(msg, index) in chatSearchListRows" :key="`${msg.chat_ref ?? msg.chat_id ?? ''}:${msg.id}`" role="listitem">
@@ -9403,8 +9406,8 @@
                                 <span class="pane-note-plain">Search stopped before reaching older messages.</span>
                             </div>
                             <div v-else-if="!chatSearchListRows.length && !chatSearchListLoading" class="flex justify-center items-center gap-2 py-8" role="status">
-                                <template v-if="chatSearchTag && messageSearchCountError">
-                                    <span class="pane-note-plain">Could not load tag results.</span>
+                                <template v-if="chatSearchHitsError">
+                                    <span class="pane-note-plain">{{ chatSearchTag ? 'Could not load tag results.' : 'Could not load search results.' }}</span>
                                     <button type="button" class="tg-text-btn" @click="loadChatSearchHitsPage()">Retry</button>
                                 </template>
                                 <span v-else class="pane-note-plain">No results</span>
@@ -9418,11 +9421,12 @@
                         <div class="chat-search-panel-inner">
                             <template v-if="chatSearchListOpen">
                                 <span v-if="messageSearchTotalLoading" class="chat-search-panel-count">…</span>
+                                <span v-else-if="chatSearchHitsError" class="chat-search-panel-count">Search failed</span>
                                 <span v-else-if="messageSearchTotal" class="chat-search-panel-count">{{ formatCount(messageSearchTotal) }}{{ messageSearchTotalCapped ? '+' : '' }} results</span>
-                                <span v-else-if="chatSearchTag && messageSearchCountError" class="chat-search-panel-count">Search failed</span>
                                 <span v-else-if="chatSearchTagTruncated" class="chat-search-panel-count">Search incomplete</span>
                                 <span v-else class="chat-search-panel-count">No results</span>
                             </template>
+                            <span v-else-if="chatSearchHitsError" class="chat-search-panel-count" role="status">Search failed</span>
                             <search-result-nav v-else variant="panel" context="search" :show-arrows="false"
                                 :current="messageSearchIndex + 1"
                                 :total="messageSearchTotal"
@@ -9433,7 +9437,7 @@
                                ></search-result-nav>
                             <button v-if="!chatSearchTag || chatSearchTagTab === 'chat'" type="button"
                                 class="chat-search-list-toggle"
-                                :disabled="messageSearchTotalLoading || !messageSearchTotal"
+                                :disabled="messageSearchTotalLoading || (!chatSearchListOpen && !messageSearchTotal && !chatSearchHitsError)"
                                 @click="toggleChatSearchList">{{ chatSearchListOpen ? 'Show as Chat' : 'Show as List' }}</button>
                         </div>
                     </div>
@@ -11263,6 +11267,7 @@
                 let chatSearchHitsOffset = 0
                 const chatSearchHitsHasMore = ref(false)
                 const chatSearchHitsLoading = ref(false)
+                const chatSearchHitsError = ref(false)
                 let chatSearchHitsSeq = 0
                 // The last position the arrows may reach. Without a count, one
                 // past the loaded hits while more exist: that step loads the page.
@@ -11575,6 +11580,7 @@
                 // used by background polls so they never cancel a user-initiated action.
                 // This asymmetry is deliberate — polls follow, they don't preempt.
                 let chatVersion = 0  // Incremented on each selectChat to invalidate stale requests
+                let viewPickSeq = 0  // Updated by noteViewPick when the reader changes views
 
                 // Minimal toast for surfacing background failures that would otherwise be
                 // console-only (and thus invisible to the user, who just sees a stalled UI).
@@ -13853,9 +13859,9 @@
                 // A sidebar search also guards the message window because a newer
                 // result can still be resolving its chat while the old window loads.
                 // A link's window survives opening the topic drawer in the same pane.
-                const openNotificationTarget = async (chatRef, messageId, externalGuard = null, { guardWindow = false } = {}) => {
+                const openNotificationTarget = async (chatRef, messageId, externalGuard = null, { guardWindow = false, pickView = null } = {}) => {
                     const current = () => !externalGuard || externalGuard()
-                    const pick = externalGuard && !guardWindow ? asLinkPick : (open) => open()
+                    const pick = pickView || (externalGuard && !guardWindow ? asLinkPick : (open) => open())
                     const targetChat = await resolveChatById(chatRef)
                     if (!current()) return false
                     if (!targetChat) {
@@ -14080,6 +14086,7 @@
                 // the reader also abandons the link, and drops it from the address
                 // bar, so a refresh does not reopen a link the reader left.
                 const noteViewPick = () => {
+                    viewPickSeq++
                     jumpTarget.value = null
                     stopHoldingJumpTarget()
                     if (linkPicking) return
@@ -16166,7 +16173,10 @@
                         const afterFetchComplete = newer !== null
                         const afterRows = newer || []
                         messages.value = [...afterRows, ...windowRows]
+                        // The instant search jump keeps the selected transcript open.
+                        const searchHighlight = instant ? messageHighlight.value : null
                         resetMessagePagination()
+                        if (searchHighlight?.transcriptMessageId === messageId) messageHighlight.value = searchHighlight
                         // #268: declare what was just written. Both halves are pages of the
                         // timeline hinged on the same id, so an unscoped jump window IS a
                         // contiguous slice. A TOPIC-scoped one is not: it holds one topic's
@@ -17157,6 +17167,7 @@
                     chatSearchTagTruncated.value = false
                     chatSearchHitsHasMore.value = false
                     chatSearchHitsLoading.value = false
+                    chatSearchHitsError.value = false
                     chatSearchHitsSeq++
                     chatSearchTag.value = null
                     chatSearchTagTab.value = 'chat'
@@ -17236,25 +17247,27 @@
                                 return false
                             }
                         }
+                        chatSearchHitsError.value = false
                         chatSearchHitsOffset += rows.length
-                        const fromHits = messageSearchTotalFromHits.value
-                        if (tag) {
-                            chatSearchHits.value = chatSearchHits.value.concat(rows)
-                            chatSearchHitsHasMore.value = hasNextTagPage
-                        } else {
-                            // A newer match can move a row from the last page into
-                            // this one. Skip it without reusing the server's offset.
-                            const seen = new Set(chatSearchHits.value.map(row => row.id))
-                            const newHits = rows.filter(row => {
-                                if (seen.has(row.id)) return false
-                                seen.add(row.id)
-                                return true
-                            })
-                            chatSearchHits.value = chatSearchHits.value.concat(newHits)
-                            chatSearchHitsHasMore.value = rows.length === 50 && (fromHits ||
-                                !messageSearchTotal.value || chatSearchHits.value.length < messageSearchTotal.value)
+                        // A newer match can move a row into the next page. Skip
+                        // repeats without reusing the server's offset.
+                        const key = row => tag ? `${row.chat_ref}:${row.id}` : row.id
+                        const seen = new Set(chatSearchHits.value.map(key))
+                        const newHits = rows.filter(row => {
+                            const hitKey = key(row)
+                            if (seen.has(hitKey)) return false
+                            seen.add(hitKey)
+                            return true
+                        })
+                        chatSearchHits.value = chatSearchHits.value.concat(newHits)
+                        if (!tag && messageSearchCountError.value && chatSearchHits.value.length) {
+                            messageSearchTotalFromHits.value = true
+                            messageSearchCountError.value = false
                         }
-                        if (fromHits) {
+                        const fromHits = messageSearchTotalFromHits.value
+                        chatSearchHitsHasMore.value = tag ? hasNextTagPage : rows.length === 50 && (fromHits ||
+                            !messageSearchTotal.value || chatSearchHits.value.length < messageSearchTotal.value)
+                        if (!tag && (fromHits || rows.length < 50)) {
                             messageSearchTotal.value = chatSearchHits.value.length
                             messageSearchTotalCapped.value = chatSearchHitsHasMore.value
                         }
@@ -17262,12 +17275,10 @@
                     } catch (e) {
                         // A later page that fails keeps Load more and the step past the
                         // loaded hits, so the reader can ask for that page again.
-                        if (expectedSeq === chatSearchHitsSeq && !offset) {
+                        if (expectedSeq === chatSearchHitsSeq && !offset && messageSearchQuery.value.trim() === query) {
+                            chatSearchHitsError.value = true
                             chatSearchHitsHasMore.value = false
-                            if (chatSearchTag.value) {
-                                messageSearchTotalLoading.value = false
-                                messageSearchCountError.value = true
-                            }
+                            if (tag) messageSearchTotalLoading.value = false
                         }
                         console.error('Chat search hits failed:', e?.message || e)
                         return false
@@ -17298,6 +17309,7 @@
                     chatSearchTagTruncated.value = false
                     chatSearchHitsHasMore.value = true
                     chatSearchHitsLoading.value = false
+                    chatSearchHitsError.value = false
                     messageHighlight.value = null
                     const tag = chatSearchTagForQuery(query)
                     chatSearchTag.value = tag
@@ -17313,13 +17325,17 @@
                         const countPromise = loadMessageSearchTotal()
                         await loadChatSearchHitsPage(seq)
                         await countPromise
-                        if (seq === chatSearchHitsSeq && messageSearchCountError.value && chatSearchHits.value.length) {
-                            // The count is an extra, not a gate: when it fails, walk
-                            // the hits that did load and say "50+" while more exist.
-                            messageSearchTotal.value = chatSearchHits.value.length
-                            messageSearchTotalCapped.value = chatSearchHitsHasMore.value
-                            messageSearchTotalFromHits.value = true
-                            messageSearchCountError.value = false
+                        if (seq === chatSearchHitsSeq && !chatSearchHitsError.value) {
+                            if (messageSearchCountError.value && chatSearchHits.value.length) {
+                                // Keep walking the loaded hits when the count fails.
+                                messageSearchTotalFromHits.value = true
+                                messageSearchCountError.value = false
+                            }
+                            // The concurrent count may have landed after a short page.
+                            if (messageSearchTotalFromHits.value || (!chatSearchHitsHasMore.value && !messageSearchCountError.value)) {
+                                messageSearchTotal.value = chatSearchHits.value.length
+                                messageSearchTotalCapped.value = chatSearchHitsHasMore.value
+                            }
                         }
                     }
                     if (seq !== chatSearchHitsSeq || !messageSearchActive() ||
@@ -17349,6 +17365,7 @@
                     chatSearchTagTruncated.value = false
                     chatSearchHitsHasMore.value = false
                     chatSearchHitsLoading.value = false
+                    chatSearchHitsError.value = false
                     chatSearchTag.value = null
                     chatSearchTagTab.value = 'chat'
                     chatSearchListOpen.value = false
@@ -17648,20 +17665,26 @@
                     chatSearchTagTruncated.value = false
                     chatSearchHitsHasMore.value = true
                     chatSearchHitsLoading.value = false
+                    chatSearchHitsError.value = false
                     await loadChatSearchHitsPage(seq)
                 }
                 const toggleChatSearchList = async () => {
-                    if (!chatSearchPanelOn() || messageSearchTotalLoading.value || !messageSearchTotal.value) return
+                    if (!chatSearchPanelOn() || messageSearchTotalLoading.value) return
                     if (chatSearchScopeIsCrossChat()) return
+                    if (!chatSearchListOpen.value && !messageSearchTotal.value && !chatSearchHitsError.value) return
                     const opening = !chatSearchListOpen.value
                     chatSearchListOpen.value = opening
                     if (opening) {
                         chatSearchOpen.value = true
-                        if (!chatSearchListRows.value.length && messageSearchTotal.value) {
+                        await nextTick()
+                        const results = chatSearchResults.value
+                        results?.scrollTo?.({ top: 0 })
+                        const firstControl = results?.querySelector('button:not([disabled])')
+                        if (firstControl) firstControl.focus()
+                        else results?.focus()
+                        if (!chatSearchListRows.value.length && messageSearchTotal.value && !chatSearchHitsError.value) {
                             await (messageFilterOn() ? loadMessages() : loadChatSearchHitsPage())
                         }
-                        await nextTick()
-                        chatSearchResults.value?.scrollTo?.({ top: 0 })
                     } else if (chatSearchTag.value) {
                         // This Chat's context has not been loaded while the list
                         // was up; Show as Chat loads the current hit in it.
@@ -17672,6 +17695,14 @@
                 const openTagResultInChat = async (row) => {
                     if (!row?.chat_ref || row.id == null) return
                     const query = chatSearchTag.value
+                    let pickSeq = ++viewPickSeq
+                    const current = () => pickSeq === viewPickSeq
+                    const pickView = (open) => {
+                        // A jump owns the view picks it starts synchronously.
+                        const pending = open()
+                        pickSeq = viewPickSeq
+                        return pending
+                    }
                     chatSearchListOpen.value = false
                     chatSearchOpen.value = false
                     messageSearchQuery.value = ''
@@ -17686,8 +17717,9 @@
                     messageSearchCountError.value = false
                     messageSearchTotalFromHits.value = false
                     messageHighlight.value = null
-                    const opened = await openNotificationTarget(row.chat_ref, row.id)
-                    if (opened && query && selectedChat.value?.ref === row.chat_ref) {
+                    chatSearchHitsError.value = false
+                    const opened = await openNotificationTarget(row.chat_ref, row.id, current, { guardWindow: true, pickView })
+                    if (opened && current() && query && selectedChat.value?.ref === row.chat_ref) {
                         messageHighlight.value = { query, messageId: row.id }
                     }
                 }
@@ -23481,6 +23513,7 @@
                     chatSearchTagTab,
                     chatSearchTagTabs,
                     chatSearchListLoading,
+                    chatSearchHitsError,
                     loadChatSearchHitsPage,
                     setChatSearchTagTab,
                     chatSearchListTitle,

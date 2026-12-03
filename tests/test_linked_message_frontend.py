@@ -81,6 +81,8 @@ const mount = (template, setup) => {{
 _ONT_DECLARATION = next(
     d
     for d in (
+        "const openNotificationTarget = async (chatRef, messageId, externalGuard = null, "
+        "{ guardWindow = false, pickView = null } = {}) =>",
         "const openNotificationTarget = async (chatRef, messageId, externalGuard = null, { guardWindow = false } = {}) =>",
         "const openNotificationTarget = async (chatRef, messageId, externalGuard = null) =>",
         "const openNotificationTarget = async (chatRef, messageId) =>",
@@ -771,6 +773,7 @@ const navStack = ref([{ type: 'chatList', filter: 'all' }])
 const currentNav = { get value() { return navStack.value[navStack.value.length - 1] } }
 const topics = ref([])
 let chatVersion = 0
+let viewPickSeq = 0
 let galleryReturnState = null
 const GENERAL_TOPIC_ID = 1
 const TOASTS = []
