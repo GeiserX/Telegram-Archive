@@ -3771,10 +3771,9 @@ async def count_chat_messages(
 
     Uses exactly the filters the messages page uses, including the forum topic
     and a no-download login's text-only search. Read-only and inside the chat
-    the route already resolved.
+    the route already resolved (``require_chat`` needs the database, so the
+    body never runs without one).
     """
-    if not db:
-        raise HTTPException(status_code=503, detail="Database not available")
     try:
         count = await db.count_messages_for_search(
             chat.chat_id,

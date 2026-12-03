@@ -617,6 +617,13 @@ class TestMessagesEndpoint(_WebTestBase):
             resp = await client.get("/api/chats/1/messages/search-count?q=north")
         self.assertEqual(resp.status_code, 503)
 
+    async def test_search_count_generic_error_returns_500(self):
+        self.mock_db.count_messages_for_search = AsyncMock(side_effect=ValueError("boom"))
+        async with self._client() as client:
+            resp = await client.get("/api/chats/1/messages/search-count?q=north")
+        self.assertEqual(resp.status_code, 500)
+        self.assertEqual(resp.json(), {"detail": "Internal server error"})
+
 
 @_skip_unless_web
 class TestMessageVersionsEndpoint(_WebTestBase):
