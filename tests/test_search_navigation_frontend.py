@@ -714,6 +714,60 @@ assert.ok(chatSearchHitsSeq > 4 && messageSearchNavSeq > 4 && messageSearchCount
     _run_node(script)
 
 
+def test_a_failed_count_falls_back_to_the_loaded_hits() -> None:
+    """The count is an extra: when it fails, the loaded hits stay walkable as "50+"."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const selectedChat = ref({ ref: 'c1' });
+const messageSearchQuery = ref('lantern');
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+let chatSearchHitsSeq = 0;
+let messageSearchNavSeq = 0;
+const messageSearchIndex = ref(0);
+const messageSearchTotal = ref(0);
+const messageSearchTotalCapped = ref(false);
+const messageSearchCountError = ref(false);
+const messageSearchTotalLoading = ref(false);
+const chatSearchHits = ref([]);
+const chatSearchHitsHasMore = ref(false);
+const chatSearchHitsLoading = ref(false);
+const messageHighlight = ref(null);
+const chatSearchTag = ref(null);
+const chatSearchTagTab = ref('chat');
+const chatSearchListOpen = ref(false);
+const chatSearchTagForQuery = () => null;
+const loadMessageSearchTotal = async () => {
+    messageSearchTotalLoading.value = false;
+    messageSearchCountError.value = true;
+};
+const loadChatSearchHitsPage = async () => {
+    chatSearchHits.value = Array.from({ length: 50 }, (_, index) => ({ id: 500 - index }));
+    chatSearchHitsHasMore.value = true;
+};
+const jumps = [];
+const goToSearchResult = async index => { jumps.push([index, messageSearchTotal.value]); };
+"""
+        + _search_predicates(html)
+        + "\n"
+        + _extract_const_arrow_function(html, "startChatSearch", asynchronous=True)
+        + """
+(async () => {
+    await startChatSearch();
+    assert.equal(messageSearchCountError.value, false);
+    assert.equal(messageSearchTotal.value, 50);
+    assert.equal(messageSearchTotalCapped.value, true, 'shown as 50+');
+    assert.deepEqual(jumps, [[0, 50]], 'the first hit opens');
+})();
+"""
+    )
+    _run_node(script)
+
+
 def test_sidebar_walk_stops_when_the_query_changes() -> None:
     """A Next still loading its page must not page or open the new query's results."""
     html = INDEX_HTML.read_text(encoding="utf-8")

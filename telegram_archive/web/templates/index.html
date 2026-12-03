@@ -17019,6 +17019,13 @@
                         const countPromise = loadMessageSearchTotal()
                         await loadChatSearchHitsPage(seq)
                         await countPromise
+                        if (seq === chatSearchHitsSeq && messageSearchCountError.value && chatSearchHits.value.length) {
+                            // The count is an extra, not a gate: when it fails, walk
+                            // the hits that did load and say "50+" while more exist.
+                            messageSearchTotal.value = chatSearchHits.value.length
+                            messageSearchTotalCapped.value = chatSearchHitsHasMore.value
+                            messageSearchCountError.value = false
+                        }
                     }
                     if (seq !== chatSearchHitsSeq || !messageSearchActive() ||
                         messageSearchQuery.value.trim() !== query) return
