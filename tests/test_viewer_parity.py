@@ -141,6 +141,78 @@ def test_the_tablet_scrim_is_for_touch_only() -> None:
     assert html.count('class="pane-resize-handle hidden lg:block"') == 2
 
 
+LIGHTBOX_STUBS = r"""
+const lightboxMedia = ref({ id: 1 });
+const isLightboxImage = () => true;
+const lightboxImage = ref(null);
+const lightboxVideo = ref(null);
+const pointer = (extra = {}) => ({
+    pointerId: 1, pointerType: 'mouse', button: 0, clientX: 0, clientY: 0,
+    currentTarget: { setPointerCapture() {}, releasePointerCapture() {} },
+    preventDefault() {},
+    ...extra,
+});
+"""
+
+
+def _lightbox_program(body: str) -> str:
+    html = _html()
+    section = _between(
+        html, "                const lightboxZoom = ref(1)", "                // The caption of the picture's message"
+    )
+    return COMMON + LIGHTBOX_STUBS + section + "\n" + body
+
+
+def test_a_zoomed_picture_pans_only_to_its_own_edges() -> None:
+    _run_node(
+        _lightbox_program(r"""
+lightboxImage.value = { offsetWidth: 400, offsetHeight: 300 };
+toggleLightboxZoom();
+assert.equal(lightboxZoom.value, 2);
+onLightboxPointerDown(pointer());
+onLightboxPointerMove(pointer({ clientX: 4000, clientY: 2000 }));
+assert.equal(lightboxPanX.value, 200, 'half of the 400 px overhang');
+assert.equal(lightboxPanY.value, 150);
+onLightboxPointerUp(pointer());
+lightboxZoomOut();
+assert.equal(lightboxZoom.value, 1.5);
+assert.equal(lightboxPanX.value, 100, 'zooming out pulls the picture back in');
+assert.equal(lightboxPanY.value, 75);
+""")
+    )
+
+
+def test_wheel_zoom_follows_the_distance_scrolled() -> None:
+    _run_node(
+        _lightbox_program(r"""
+const wheel = (deltaY, deltaMode = 0) => ({ deltaY, deltaMode, preventDefault() {} });
+for (let i = 0; i < 8; i += 1) onLightboxWheel(wheel(-4));
+assert.ok(lightboxZoom.value > 1 && lightboxZoom.value < 1.2,
+    `eight small trackpad steps stay a small zoom, got ${lightboxZoom.value}`);
+resetLightboxZoom();
+onLightboxWheel(wheel(-100));
+assert.ok(lightboxZoom.value > 1.15, 'one mouse-wheel notch still zooms visibly');
+resetLightboxZoom();
+onLightboxWheel(wheel(-3, 1));
+assert.ok(lightboxZoom.value > 1.05, 'a wheel that counts in lines zooms too');
+onLightboxWheel(wheel(100000));
+assert.equal(lightboxZoom.value, 1, 'never below 100%');
+""")
+    )
+
+
+def test_the_template_keeps_tap_zones_off_a_zoomed_picture_and_the_mouse_drag_ours() -> None:
+    html = _html()
+    image = _between(html, '<img v-if="lightboxMedia && isLightboxImage(lightboxMedia)"', ">")
+    assert 'draggable="false"' in image and "@dragstart.prevent" in image, "a native image drag cancels the pan"
+    zones = re.findall(r'<div v-if="[^"]*" class="lightbox-tap [\s\S]*?></div>', html)
+    assert len(zones) == 2
+    for zone in zones:
+        assert ":class=\"{ 'is-zoomed': lightboxZoom > 1 }\"" in zone, "a tap meant for panning moved to the next item"
+        assert '@pointerdown="onLightboxPointerDown"' in zone, "a pinch that starts on a zone still zooms"
+    assert re.search(r"\.lightbox-tap\.is-zoomed \{\s*pointer-events: none;", html)
+
+
 def test_archive_history_surfaces_stay_in_the_message_renderer() -> None:
     html = _html()
     # The parity pass must not hide the archive-only surfaces the viewer exists

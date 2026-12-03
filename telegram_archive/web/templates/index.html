@@ -2600,6 +2600,9 @@
             .lightbox-tap.is-next {
                 right: 0;
             }
+            .lightbox-tap.is-zoomed {
+                pointer-events: none;
+            }
         }
         /* A bar under the chat header in the pinned bar's shape: the header
            surface, a 2px accent line, a glyph and one 14px sentence. The
@@ -9813,9 +9816,11 @@
 
             <!-- Image -->
             <img v-if="lightboxMedia && isLightboxImage(lightboxMedia)"
+                ref="lightboxImage"
                 :src="getMediaUrl(lightboxMedia)"
                 class="max-h-[90vh] max-w-[100vw] sm:max-w-[90vw] object-contain"
                 :style="lightboxImageStyle"
+                draggable="false" @dragstart.prevent
                 @click.stop @dblclick.prevent="toggleLightboxZoom"
                 @wheel.prevent="onLightboxWheel"
                 @pointerdown="onLightboxPointerDown"
@@ -9840,10 +9845,16 @@
 
             <!-- Phone tap zones over the picture's outer thirds (a picture only:
                  a video keeps its own controls there). The keyboard has the
-                 arrow keys, so these stay out of the tab order. -->
+                 arrow keys, so these stay out of the tab order. A pinch that
+                 starts on a zone still zooms; a zoomed picture takes every touch,
+                 so a tap meant for panning does not move to the next item. -->
             <template v-if="lightboxMedia && isLightboxImage(lightboxMedia)">
-                <div v-if="lightboxIndex > 0" class="lightbox-tap is-prev" aria-hidden="true" @click.stop="lightboxPrev"></div>
-                <div v-if="lightboxIndex < lightboxCount - 1" class="lightbox-tap is-next" aria-hidden="true" @click.stop="lightboxNext"></div>
+                <div v-if="lightboxIndex > 0" class="lightbox-tap is-prev" :class="{ 'is-zoomed': lightboxZoom > 1 }" aria-hidden="true"
+                    @click.stop="lightboxPrev" @pointerdown="onLightboxPointerDown" @pointermove="onLightboxPointerMove"
+                    @pointerup="onLightboxPointerUp" @pointercancel="onLightboxPointerCancel"></div>
+                <div v-if="lightboxIndex < lightboxCount - 1" class="lightbox-tap is-next" :class="{ 'is-zoomed': lightboxZoom > 1 }" aria-hidden="true"
+                    @click.stop="lightboxNext" @pointerdown="onLightboxPointerDown" @pointermove="onLightboxPointerMove"
+                    @pointerup="onLightboxPointerUp" @pointercancel="onLightboxPointerCancel"></div>
             </template>
 
             <!-- Media Info -->
@@ -19118,6 +19129,7 @@
                 // ---- Media viewer zoom -----------------------------------------
                 // Pictures zoom, pan and pinch. Videos keep their native controls,
                 // which already offer playback speed.
+                const lightboxImage = ref(null)
                 const lightboxZoom = ref(1)
                 const lightboxPanX = ref(0)
                 const lightboxPanY = ref(0)
@@ -19134,12 +19146,19 @@
                     lightboxPanX.value = 0
                     lightboxPanY.value = 0
                 }
+                // A zoomed picture pans only as far as its own edges: the scaled
+                // overhang on each side, never off screen.
+                const clampLightboxPan = () => {
+                    const el = lightboxImage.value
+                    const spare = lightboxZoom.value - 1
+                    const maxX = el ? spare * el.offsetWidth / 2 : 0
+                    const maxY = el ? spare * el.offsetHeight / 2 : 0
+                    lightboxPanX.value = Math.max(-maxX, Math.min(maxX, lightboxPanX.value)) || 0
+                    lightboxPanY.value = Math.max(-maxY, Math.min(maxY, lightboxPanY.value)) || 0
+                }
                 const setLightboxZoom = (value) => {
                     lightboxZoom.value = Math.max(1, Math.min(4, Number(value) || 1))
-                    if (lightboxZoom.value === 1) {
-                        lightboxPanX.value = 0
-                        lightboxPanY.value = 0
-                    }
+                    clampLightboxPan()
                 }
                 const lightboxZoomIn = () => setLightboxZoom(lightboxZoom.value + 0.5)
                 const lightboxZoomOut = () => setLightboxZoom(lightboxZoom.value - 0.5)
@@ -19151,7 +19170,10 @@
                 const onLightboxWheel = (event) => {
                     if (!lightboxCanZoom.value) return
                     event.preventDefault()
-                    setLightboxZoom(lightboxZoom.value + (event.deltaY < 0 ? 0.25 : -0.25))
+                    // In step with the wheel's distance: a trackpad sends many
+                    // small deltas, a mouse wheel a few large ones (or lines).
+                    const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY
+                    setLightboxZoom(lightboxZoom.value * Math.exp(-delta * 0.002))
                 }
                 const lightboxPointers = new Map()
                 let lightboxPinch = null
@@ -19191,6 +19213,7 @@
                     if (lightboxDrag) {
                         lightboxPanX.value = lightboxDrag.panX + (event.clientX - lightboxDrag.x)
                         lightboxPanY.value = lightboxDrag.panY + (event.clientY - lightboxDrag.y)
+                        clampLightboxPan()
                     }
                 }
                 const onLightboxPointerUp = (event) => {
@@ -22065,6 +22088,7 @@
                     lightboxPrev,
                     lightboxNext,
                     lightboxCount,
+                    lightboxImage,
                     lightboxZoom,
                     lightboxZoomLabel,
                     lightboxImageStyle,
