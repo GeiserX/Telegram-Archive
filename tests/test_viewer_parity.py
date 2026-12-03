@@ -637,6 +637,7 @@ const confirmState = ref(null);
 const mainMenuOpen = ref(false);
 const chatMenuOpen = ref(false);
 const showInfoPanel = ref(false);
+const showChangesFeed = ref(false);
 const field = { closest: sel => (sel.includes('input') ? {} : null) };
 const page = { closest: () => null };
 const key = (k, extra = {}) => makeEvent('keydown', {
@@ -681,6 +682,26 @@ for (const k of ['k', '/']) {
     handleViewerShortcut(event);
     assert.equal(event.defaultPrevented, false, `${k} stays the browser's`);
 }
+""")
+    )
+
+
+def test_ctrl_f_stays_the_browsers_while_what_changed_replaces_the_chat() -> None:
+    _run_node(
+        _shortcut_program(r"""
+selectedChat.value = { ref: 'b' };
+showChangesFeed.value = true;
+for (const mod of [{ metaKey: true }, { ctrlKey: true }]) {
+    const find = key('f', mod);
+    handleViewerShortcut(find);
+    assert.equal(find.defaultPrevented, false, 'no chat search is on screen, so find in page stays');
+}
+assert.equal(searchOpened, 0);
+showChangesFeed.value = false;
+const find = key('f', { ctrlKey: true });
+handleViewerShortcut(find);
+assert.equal(find.defaultPrevented, true, 'back in the chat, Ctrl+F opens its search');
+assert.equal(searchOpened, 1);
 """)
     )
 

@@ -532,7 +532,7 @@ After you upgrade the viewer, reload any open tabs or app windows. An open page 
 |-----|-------|------|
 | <kbd>Esc</kbd> | search field | clears the field, then leaves it |
 | <kbd>Esc</kbd> | info panel, lightbox, message actions, edit history, the peek at an edit, Jump to date, sender details, What changed, main menu, More actions, dialogs | closes it |
-| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>F</kbd> | open chat, nothing over it | opens the search in the chat. With no chat open, the browser's find stays |
+| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>F</kbd> | open chat, nothing over it | opens the search in the chat. With no chat open, or with What changed in its place, the browser's find stays |
 | <kbd>Alt</kbd>+<kbd>Up</kbd> <kbd>Down</kbd> | open chat, nothing over it, outside a field | opens the previous or next chat in the list |
 | <kbd>+</kbd> <kbd>−</kbd> <kbd>0</kbd> | lightbox picture | zooms in, out, or back to 100% |
 | <kbd>Up</kbd> <kbd>Down</kbd> | main menu, More actions | moves between rows |

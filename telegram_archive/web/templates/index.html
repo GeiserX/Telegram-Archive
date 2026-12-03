@@ -21864,7 +21864,9 @@
                     if (event.defaultPrevented || shortcutOverlayOpen()) return
                     const mod = event.ctrlKey || event.metaKey
                     if (mod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
-                        if (!selectedChat.value) return
+                        // What changed takes the chat's place: there is no chat search
+                        // to open, so find stays the browser's.
+                        if (!selectedChat.value || showChangesFeed.value) return
                         event.preventDefault()
                         openChatSearch()
                         return
