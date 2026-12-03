@@ -826,6 +826,46 @@ def test_sidebar_walk_stops_when_the_query_changes() -> None:
     _run_node(script)
 
 
+def test_sidebar_keeps_the_first_page_total_when_later_pages_answer_null() -> None:
+    """The server counts on the first page only; an appended page must not zero "N of M"."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const MESSAGE_SEARCH_MAX_OFFSET = 5000;
+const searchQuery = ref('lantern');
+const messageSearch = ref({ results: [], loading: false, hasMore: true, error: '', truncated: false,
+    indexed: true, total: 0, total_capped: false, index: 0 });
+let searchGeneration = 0;
+const isAuthenticated = ref(true);
+const nextTick = async () => {};
+const observeMessageSearchSentinel = () => {};
+globalThis.fetch = async (url) => {
+    const offset = Number(new URL(url, 'http://viewer').searchParams.get('offset'));
+    const rows = Array.from({ length: 20 }, (_, index) => ({ id: offset + index + 1 }));
+    const body = offset === 0
+        ? { results: rows, has_more: true, indexed: true, total: 189, total_capped: false }
+        : { results: rows, has_more: true, indexed: true, total: null, total_capped: null };
+    return { ok: true, status: 200, json: async () => body };
+};
+"""
+        + _extract_const_arrow_function(html, "runMessageSearch", asynchronous=True)
+        + """
+(async () => {
+    await runMessageSearch(false);
+    assert.equal(messageSearch.value.total, 189);
+    await runMessageSearch(true);
+    assert.equal(messageSearch.value.results.length, 40);
+    assert.equal(messageSearch.value.total, 189);
+    assert.equal(messageSearch.value.total_capped, false);
+})();
+"""
+    )
+    _run_node(script)
+
+
 def test_the_list_rows_follow_the_chat_query_and_mark_the_current_hit() -> None:
     """Template refs are unwrapped: `.value` there is undefined and fell back to the sidebar query."""
     html = INDEX_HTML.read_text(encoding="utf-8")
