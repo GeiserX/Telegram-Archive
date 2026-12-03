@@ -16987,7 +16987,9 @@
                         }
                         return rows.length > 0
                     } catch (e) {
-                        if (expectedSeq === chatSearchHitsSeq) {
+                        // A later page that fails keeps Load more and the step past the
+                        // loaded hits, so the reader can ask for that page again.
+                        if (expectedSeq === chatSearchHitsSeq && !offset) {
                             chatSearchHitsHasMore.value = false
                             if (chatSearchTag.value) {
                                 messageSearchTotalLoading.value = false
@@ -17204,8 +17206,10 @@
                         seq === messageSearchNavSeq && guard++ < 300) {
                         if (chatSearchHitsLoading.value) {
                             await new Promise((resolve) => setTimeout(resolve, 50))
-                        } else {
-                            await loadChatSearchHitsPage()
+                        } else if (!(await loadChatSearchHitsPage())) {
+                            // A page that failed stays the reader's to ask for again;
+                            // never retry it here in a loop.
+                            break
                         }
                         if (seq !== messageSearchNavSeq) return
                     }

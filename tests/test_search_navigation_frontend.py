@@ -1060,6 +1060,40 @@ def test_without_a_count_the_arrows_and_rows_reach_every_hit() -> None:
     _run_node(script)
 
 
+def test_a_failed_later_page_can_be_asked_for_again() -> None:
+    """One failed hit page keeps Load more and the next-hit arrow; the retry reaches hit 51."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = _fallback_script(
+        html,
+        """
+(async () => {
+    const realFetch = globalThis.fetch;
+    let failures = 1;
+    globalThis.fetch = async (url) => {
+        if (failures > 0) {
+            failures -= 1;
+            fetched.push('failed');
+            return { ok: false, status: 503, json: async () => ({}) };
+        }
+        return realFetch(url);
+    };
+    messageSearchIndex.value = 49;
+    await goToSearchResult(50);
+    assert.deepEqual(fetched, ['failed'], 'one request: the walk never retries a failed page by itself');
+    assert.equal(messageSearchIndex.value, 49, 'the failed page leaves the reader on hit 50');
+    assert.equal(chatSearchHitsHasMore.value, true, 'Load more and the next-hit arrow stay');
+    assert.equal(chatSearchHitsLoading.value, false);
+    assert.equal(messageSearchTotalCapped.value, true, 'the count still says 50+');
+    await goToSearchResult(50);
+    assert.equal(messageSearchIndex.value, 50);
+    assert.equal(scrolled.at(-1), 1000 - 50, 'the retry opens hit 51');
+    assert.deepEqual(fetched, ['failed', 50]);
+})();
+""",
+    )
+    _run_node(script)
+
+
 def test_a_stale_search_never_applies_the_count_fallback() -> None:
     """A search whose count returns after a newer search began leaves that search's total alone."""
     html = INDEX_HTML.read_text(encoding="utf-8")

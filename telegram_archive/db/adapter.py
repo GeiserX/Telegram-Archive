@@ -7928,13 +7928,14 @@ class DatabaseAdapter:
                 order_cols = (Message.date, Message.account_id, Message.chat_id, Message.id)
                 if cursor is not None:
                     stmt = stmt.where(tuple_(*order_cols) < cursor)
-                stmt = stmt.order_by(*(col.desc() for col in order_cols)).limit(chunk)
+                # Never read past the cap: a whole last chunk would let the total
+                # depend on the page size the client asked for.
+                take = min(chunk, scan_cap - scanned)
+                stmt = stmt.order_by(*(col.desc() for col in order_cols)).limit(take)
 
                 rows = (await session.execute(stmt)).mappings().all()
                 scanned += len(rows)
-                consumed = 0
                 for row in rows:
-                    consumed += 1
                     if not boundary.search(row["text"] or ""):
                         continue
                     title = (
@@ -7957,9 +7958,12 @@ class DatabaseAdapter:
                     )
                     if len(matched) >= needed:
                         break
-                # A short chunk ends the table only once every row in it was
-                # read; stopping at `needed` inside it leaves matches unseen.
-                if len(rows) < chunk and consumed == len(rows):
+                # A chunk shorter than asked for is the end of the table, even if
+                # the scan stopped at `needed` inside it. On the first page
+                # `needed` is the cap, and `take` never reads past it, so that
+                # stop cannot happen there. On later pages `exhausted` only
+                # clears `truncated`, which is right at the end of the table.
+                if len(rows) < take:
                     exhausted = True
                     break
                 cursor = tuple(rows[-1][key] for key in ("date", "account_id", "chat_id", "id"))

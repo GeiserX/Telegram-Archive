@@ -116,7 +116,7 @@ class TestTagSearchTotal:
         assert payload["total_capped"] is False
 
     async def test_a_short_last_chunk_cut_at_the_cap_is_not_the_end(self, real_adapter):
-        """110 matches, cap 100, chunk 60: the second chunk is short but only 40 of its rows were read."""
+        """110 matches, cap 100: the scan stops at the cap, so the total is 100 and capped, not the end."""
         await _seed_chat(real_adapter)
         for message_id in range(1, 111):
             await _seed_message(real_adapter, message_id, f"log {message_id} #fixture")
@@ -139,18 +139,34 @@ class TestTagSearchTotal:
         first = await real_adapter.search_messages_by_tag(
             "#fixture", scope=UNRESTRICTED, chat_id=CHAT, account_id=1, limit=20, scan_cap=100
         )
-        # Two chunks of 60 rows pass the cap of 100: 96 matches, more unread.
-        assert (first["total"], first["total_capped"]) == (96, True)
+        # The scan stops at the cap of 100 rows: 80 matches, more unread.
+        assert (first["total"], first["total_capped"]) == (80, True)
         assert first["has_more"] is True
         assert first["truncated"] is False
 
         # The last reachable page is the one that says the scan was cut short.
         last = await real_adapter.search_messages_by_tag(
-            "#fixture", scope=UNRESTRICTED, chat_id=CHAT, account_id=1, limit=20, offset=80, scan_cap=100
+            "#fixture", scope=UNRESTRICTED, chat_id=CHAT, account_id=1, limit=20, offset=60, scan_cap=100
         )
-        assert len(last["results"]) == 16
+        assert len(last["results"]) == 20
         assert last["has_more"] is False
         assert last["truncated"] is True
+
+    async def test_the_total_does_not_depend_on_the_page_size(self, real_adapter):
+        """The scan reads at most ``scan_cap`` rows, whatever chunk the page size gives it."""
+        await _seed_chat(real_adapter)
+        for message_id in range(1, 151):
+            # Every fifth row passes the ILIKE prefilter but not the token check.
+            tag = "#fixtures" if message_id % 5 == 0 else "#fixture"
+            await _seed_message(real_adapter, message_id, f"log {message_id} {tag}")
+
+        totals = set()
+        for limit in (20, 33):  # chunks of 60 and of 99 rows
+            payload = await real_adapter.search_messages_by_tag(
+                "#fixture", scope=UNRESTRICTED, chat_id=CHAT, account_id=1, limit=limit, scan_cap=100
+            )
+            totals.add((payload["total"], payload["total_capped"]))
+        assert totals == {(80, True)}
 
     async def test_later_pages_neither_count_nor_scan_to_the_cap(self, real_adapter):
         """Offset paging re-scans from the top; only the first page pays for the total."""
