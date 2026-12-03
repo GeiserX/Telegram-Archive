@@ -493,6 +493,7 @@ const chatSearchHitsLoading = ref(false);
 let chatSearchHitsSeq = 0;
 const messageFilterOn = () => deletedOnly.value || editedOnly.value;
 const chatSearchPanelOn = () => !!messageSearchQuery.value || messageFilterOn();
+const messageSearchActive = () => !!messageSearchQuery.value.trim();
 const loadMessageSearchTotal = async () => {};
 const messageHighlight = ref({ query: 'stale', messageId: 4 });
 const selectedMessage = ref({ id: 4 });

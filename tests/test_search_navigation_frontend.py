@@ -596,3 +596,118 @@ const scrollToMessage = async (id) => { scrolled.push(id); };
 """
     )
     _run_node(script)
+
+
+TIMELINE_RESET_PRELUDE = """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const messageSearchQuery = ref('lantern');
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+const messageSearchTotal = ref(160);
+const messageSearchTotalCapped = ref(false);
+const messageSearchIndex = ref(155);
+const messageHighlight = ref({ query: 'lantern', messageId: null });
+const selectedMessage = ref(null);
+const previewFallback = ref({});
+const page = ref(3);
+const hasMore = ref(false);
+let oldestMessageCursor = 'x';
+let loadFailureStreak = 0;
+const messagesLoadError = ref(false);
+const hasMoreNewer = ref(true);
+const loadingNewer = ref(false);
+const newerLoadError = ref('');
+let newestMessageId = 5;
+let newerLoadRequestSeq = 0;
+const resetCalendarAvailability = () => {};
+const viewingPinnedWindow = ref(true);
+const messageWindowIsContiguous = ref(true);
+const unseenMessageCount = ref(0);
+const showScrollToBottom = ref(true);
+let chatVersion = 0;
+const loading = ref(false);
+const messages = ref([{ id: 9 }]);
+const loadMessages = async () => { messages.value = [{ id: 1 }, { id: 2 }]; };
+const nextTick = async () => {};
+const setupMessagesScrollObserver = () => {};
+const startMessageRefresh = () => {};
+const scrollToBottom = () => {};
+"""
+
+
+def test_scroll_to_latest_keeps_the_search_counter_and_its_marks() -> None:
+    """Back to the newest messages from a far hit: the search is still open, so "156 of 160" stays."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        TIMELINE_RESET_PRELUDE
+        + _search_predicates(html)
+        + "\n"
+        + _extract_const_arrow_function(html, "resetMessagePagination", asynchronous=False)
+        + "\n"
+        + _extract_const_arrow_function(html, "scrollToLatest", asynchronous=True)
+        + """
+(async () => {
+    await scrollToLatest();
+    assert.equal(viewingPinnedWindow.value, false, 'the live tail was reloaded');
+    assert.equal(messageSearchTotal.value, 160);
+    assert.equal(messageSearchIndex.value, 155);
+    assert.deepEqual(messageHighlight.value, { query: 'lantern', messageId: null });
+
+    // Without an open search the reset still drops every emphasis.
+    messageSearchQuery.value = '';
+    messageHighlight.value = { query: 'x', messageId: 4 };
+    resetMessagePagination();
+    assert.equal(messageHighlight.value, null);
+})();
+"""
+    )
+    _run_node(script)
+
+
+def test_chat_switch_clears_the_tag_scope_and_the_counter() -> None:
+    """Another chat opens without the last chat's hashtag tabs, hits or "N of M"."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    watcher = html[html.index("watch(() => [selectedChat.value?.ref, selectedPaneTopic.value?.id]") :]
+    watcher = watcher[: watcher.index("})")]
+    assert "resetChatSearchState()" in watcher
+    script = (
+        """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+let chatSearchHitsSeq = 4;
+let messageSearchNavSeq = 4;
+let messageSearchCountSeq = 4;
+const chatSearchHits = ref([{ id: 1 }]);
+const chatSearchHitsHasMore = ref(true);
+const chatSearchHitsLoading = ref(true);
+const chatSearchTag = ref('#trailnotes');
+const chatSearchTagTab = ref('all');
+const chatSearchListOpen = ref(true);
+const messageSearchIndex = ref(3);
+const messageSearchTotal = ref(214);
+const messageSearchTotalCapped = ref(true);
+const messageSearchCountError = ref(true);
+const messageSearchTotalLoading = ref(true);
+"""
+        + _extract_const_arrow_function(html, "resetChatSearchState", asynchronous=False)
+        + """
+resetChatSearchState();
+assert.equal(chatSearchTag.value, null);
+assert.equal(chatSearchTagTab.value, 'chat');
+assert.equal(chatSearchListOpen.value, false);
+assert.deepEqual(chatSearchHits.value, []);
+assert.equal(chatSearchHitsHasMore.value, false);
+assert.equal(chatSearchHitsLoading.value, false);
+assert.equal(messageSearchIndex.value, 0);
+assert.equal(messageSearchTotal.value, 0);
+assert.equal(messageSearchTotalCapped.value, false);
+assert.equal(messageSearchCountError.value, false);
+assert.equal(messageSearchTotalLoading.value, false);
+assert.ok(chatSearchHitsSeq > 4 && messageSearchNavSeq > 4 && messageSearchCountSeq > 4,
+    'answers still in flight for the old chat are dropped');
+"""
+    )
+    _run_node(script)

@@ -11537,9 +11537,9 @@
                 const resetMessagePagination = () => {
                     page.value = 0
                     hasMore.value = true
-                    messageSearchTotal.value = 0
-                    messageSearchTotalCapped.value = false
-                    messageSearchIndex.value = 0
+                    // The search counter is not timeline state: a reply jump, the
+                    // date picker or scroll-to-latest reloads the timeline while
+                    // the search stays. It resets in resetChatSearchState only.
                     oldestMessageCursor = null
                     loadFailureStreak = 0
                     messagesLoadError.value = false
@@ -11560,8 +11560,10 @@
                     // View-entry chokepoint: every message-list swap goes through here, so the
                     // unseen-badge from the previous view resets alongside pagination.
                     unseenMessageCount.value = 0
-                    // A new view: whatever the previous one emphasised no longer applies.
-                    messageHighlight.value = null
+                    // A new view: whatever the previous one emphasised no longer applies,
+                    // except the words of a chat search that is still open.
+                    const searchWords = messageSearchActive() ? messageSearchQuery.value.trim() : ''
+                    messageHighlight.value = searchWords ? { query: searchWords, messageId: null } : null
                     // ...and the info panel's selected row belonged to the old list (#433),
                     // as did its preview fallbacks (message ids repeat across chats).
                     selectedMessage.value = null
@@ -17019,10 +17021,13 @@
                     await goToSearchResult(0)
                 }
 
-                const clearChatSearchView = async () => {
-                    const myVersion = ++chatVersion
+                // Everything a chat search holds besides its query: the hits, the
+                // tag scope, the list mode and the counter. Every request still in
+                // flight sees its sequence move and drops its answer.
+                const resetChatSearchState = () => {
                     chatSearchHitsSeq++
                     messageSearchNavSeq++
+                    messageSearchCountSeq++
                     chatSearchHits.value = []
                     chatSearchHitsHasMore.value = false
                     chatSearchHitsLoading.value = false
@@ -17034,6 +17039,11 @@
                     messageSearchTotalCapped.value = false
                     messageSearchCountError.value = false
                     messageSearchTotalLoading.value = false
+                }
+
+                const clearChatSearchView = async () => {
+                    const myVersion = ++chatVersion
+                    resetChatSearchState()
                     messageHighlight.value = null
                     loading.value = false
                     messages.value = []
@@ -17163,8 +17173,6 @@
                         return
                     }
                     const query = messageSearchQuery.value.trim()
-                    const totalBefore = messageSearchTotal.value
-                    const cappedBefore = messageSearchTotalCapped.value
                     messageHighlight.value = { query, messageId: null }
                     let loadedHit = messages.value.some(item => item.id === hit.id)
                     if (!loadedHit) {
@@ -17197,9 +17205,6 @@
                         await loadMessagesAroundId(hit.id, null, true)
                         if (seq !== messageSearchNavSeq || !messageSearchActive() ||
                             messageSearchQuery.value.trim() !== query) return
-                        messageSearchTotal.value = totalBefore
-                        messageSearchTotalCapped.value = cappedBefore
-                        messageSearchIndex.value = target
                         messageHighlight.value = { query, messageId: null }
                         await scrollToMessage(hit.id, true)
                         return
@@ -17253,10 +17258,12 @@
                     if (!chatSearchPanelOn()) chatSearchOpen.value = false
                 }
                 // Another chat or another topic opens with its header, not the last
-                // one's search: both reset the query.
+                // one's search: both reset the query, and this resets the rest (a
+                // hashtag's scope tabs, the hits, the counter).
                 watch(() => [selectedChat.value?.ref, selectedPaneTopic.value?.id], () => {
                     chatSearchOpen.value = false
                     chatMenuOpen.value = false
+                    resetChatSearchState()
                 })
 
                 const chatSearchRowText = (msg) => {
