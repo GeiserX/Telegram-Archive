@@ -12062,16 +12062,20 @@
                     state.index = target
                     searchActiveIndex.value = filteredChats.value.length + target
                     const seq = ++globalSearchNavSeq
+                    // A new query (or a cleared search) ends this walk: it must not
+                    // page the new results or open their hit at the old position.
+                    const query = searchQuery.value.trim()
+                    const current = () => seq === globalSearchNavSeq && messageSearch.value === state &&
+                        searchQuery.value.trim() === query
                     let guard = 0
-                    while (target >= state.results.length && state.hasMore &&
-                        seq === globalSearchNavSeq && guard++ < 300) {
+                    while (target >= state.results.length && state.hasMore && current() && guard++ < 300) {
                         if (state.loading) {
                             await new Promise((resolve) => setTimeout(resolve, 50))
                         } else {
                             await runMessageSearch(true)
                         }
                     }
-                    if (seq !== globalSearchNavSeq) return
+                    if (!current()) return
                     const row = state.results[target]
                     if (!row) {
                         if (state.results.length) state.index = state.results.length - 1

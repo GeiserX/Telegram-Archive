@@ -68,6 +68,7 @@ const MESSAGE_SEARCH_MAX_OFFSET = 5000;
 const messageSearch = ref({
     results: [], loading: false, hasMore: true, total: 60, total_capped: false, index: 0,
 });
+const searchQuery = ref('lantern');
 const filteredChats = ref([{ ref: 'c1' }]);
 const searchActiveIndex = ref(-1);
 let globalSearchNavSeq = 0;
@@ -708,6 +709,31 @@ assert.equal(messageSearchCountError.value, false);
 assert.equal(messageSearchTotalLoading.value, false);
 assert.ok(chatSearchHitsSeq > 4 && messageSearchNavSeq > 4 && messageSearchCountSeq > 4,
     'answers still in flight for the old chat are dropped');
+"""
+    )
+    _run_node(script)
+
+
+def test_sidebar_walk_stops_when_the_query_changes() -> None:
+    """A Next still loading its page must not page or open the new query's results."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        GLOBAL_PRELUDE
+        + _functions(html, (("openGlobalMessageAt", True),))
+        + """
+(async () => {
+    messageSearch.value.results = Array.from({ length: 20 }, (_, index) => ({ id: index + 1 }));
+    messageSearch.value.index = 19;
+    const walk = openGlobalMessageAt(20);
+    // The reader types a new query while page two is loading.
+    searchQuery.value = 'campfire';
+    await runMessageSearch(false);
+    await walk;
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.deepEqual(opened, [], 'no hit of the new query opens unasked');
+    assert.equal(messageSearch.value.results.length, 20, 'the new query is not paged');
+    assert.equal(messageSearch.value.index, 0);
+})();
 """
     )
     _run_node(script)
