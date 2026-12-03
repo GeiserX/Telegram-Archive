@@ -10273,6 +10273,7 @@
         <!-- Message actions: the desktop context menu and the phone long-press
              sheet. Both draw the same action list from messageMenuActions. -->
         <div v-if="messageMenu" class="message-menu-scrim" @click="closeMessageMenu()"
+            @pointerdown="letPressThroughMessageMenuScrim"
             @contextmenu.prevent="closeMessageMenu()"></div>
         <div v-if="messageMenu" ref="messageMenuEl" class="message-menu"
             :class="{ 'is-sheet': messageMenu.sheet }" :style="messageMenuStyle"
@@ -19727,6 +19728,16 @@
                         top: `${Math.max(8, Math.min(menu.y, window.innerHeight - height - 8))}px`,
                     }
                 })
+                // Measured again whenever its size or the window's can change:
+                // an action that arrives late (the forward's origin chat), or a
+                // resize, which also changes the 70vh cap on its height. The new
+                // object makes the style above read the window again.
+                const measureMessageMenu = () => {
+                    const el = messageMenuEl.value
+                    const menu = messageMenu.value
+                    if (!el || !menu || menu.sheet) return
+                    messageMenu.value = { ...menu, width: el.offsetWidth, height: el.offsetHeight }
+                }
 
                 const closeMessageMenu = (restoreFocus = true) => {
                     if (!messageMenu.value) return
@@ -19749,11 +19760,8 @@
                         y,
                     }
                     nextTick(() => {
-                        const el = messageMenuEl.value
-                        const menu = messageMenu.value
-                        if (!el || !menu) return
-                        if (!menu.sheet) messageMenu.value = { ...menu, width: el.offsetWidth, height: el.offsetHeight }
-                        el.querySelector('button')?.focus?.()
+                        measureMessageMenu()
+                        messageMenuEl.value?.querySelector('button')?.focus?.()
                     })
                 }
 
@@ -19762,12 +19770,13 @@
                     if (!el || !selection || selection.isCollapsed || !selection.toString().trim()) return false
                     return !!selection.containsNode?.(el, true)
                 }
-                // Links, players, controls and text the reader selected in this
-                // message keep the browser's own menu (open in a new tab, copy the
+                // Links, pictures (photos, stickers, custom emoji, link previews),
+                // players, controls and text the reader selected in this message
+                // keep the browser's own menu (open in a new tab, copy the
                 // selection, save the file); Shift+right-click always gets it.
                 const messageMenuGivesWay = (event) => {
                     if (event?.shiftKey) return true
-                    if (event?.target?.closest?.('a, button, video, audio, input, select, textarea, [role="button"]')) return true
+                    if (event?.target?.closest?.('a, img, button, video, audio, input, select, textarea, [role="button"]')) return true
                     return hasTextSelectedIn(event?.currentTarget)
                 }
 
@@ -19782,6 +19791,17 @@
                         x: event?.clientX || 0,
                         y: event?.clientY || 0,
                     })
+                }
+
+                // A right press (or any press but a plain primary one) beside the
+                // popover closes it and reaches what lies under it: another
+                // message opens its own menu, Shift still gets the browser's.
+                // The scrim stops taking the pointer at once, so the contextmenu
+                // that follows lands on that message. A plain click only closes.
+                const letPressThroughMessageMenuScrim = (event) => {
+                    if (event.button === 0 && !event.ctrlKey) return
+                    event.currentTarget.style.pointerEvents = 'none'
+                    closeMessageMenu(false)
                 }
 
                 const runMessageMenuAction = (action) => {
@@ -19835,11 +19855,21 @@
                         cancelMessageLongPress()
                     }
                 }
-                // Its actions act on the open chat, so the menu never outlives it.
-                watch(() => selectedChat.value?.ref, () => closeMessageMenu(false))
+                // Its actions act on the open chat, so the menu never outlives it,
+                // and neither does a hold still waiting to open it.
+                watch(() => selectedChat.value?.ref, () => {
+                    cancelMessageLongPress()
+                    closeMessageMenu(false)
+                })
                 // A sheet turned into a popover, or the other way, would sit off
-                // screen: a rotation across the phone width closes the menu.
-                window.matchMedia?.('(max-width: 767px)')?.addEventListener?.('change', () => closeMessageMenu(false))
+                // screen: a rotation across the phone width closes the menu and
+                // drops a pending hold.
+                window.matchMedia?.('(max-width: 767px)')?.addEventListener?.('change', () => {
+                    cancelMessageLongPress()
+                    closeMessageMenu(false)
+                })
+                watch(() => messageMenuActions.value.length, () => nextTick(measureMessageMenu))
+                window.addEventListener('resize', measureMessageMenu)
 
 
                 // ---------------------------------------------------------------
@@ -21812,8 +21842,11 @@
                     const target = event.target
                     return !!target?.closest?.('input, textarea, select, [contenteditable="true"]')
                 }
+                // Below 1024 px the info panel lies over the chat, so it owns the
+                // keys too: the search and the chat list are under it.
                 const shortcutOverlayOpen = () => !!(lightboxOpen.value || messageMenu.value || confirmState.value ||
-                    mainMenuOpen.value || chatMenuOpen.value || document.querySelector('[role="dialog"], [aria-modal="true"]'))
+                    mainMenuOpen.value || chatMenuOpen.value || (showInfoPanel.value && infoPanelCoversChat()) ||
+                    document.querySelector('[role="dialog"], [aria-modal="true"]'))
                 const switchChatByShortcut = (delta) => {
                     if (!selectedChat.value || !filteredChats.value.length) return false
                     const index = filteredChats.value.findIndex(c => c.ref === selectedChat.value.ref)
@@ -21902,6 +21935,7 @@
                     closeMessageMenu,
                     openMessageMenu,
                     runMessageMenuAction,
+                    letPressThroughMessageMenuScrim,
                     startMessageLongPress,
                     moveMessageLongPress,
                     cancelMessageLongPress,

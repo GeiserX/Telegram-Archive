@@ -100,7 +100,7 @@ A `#hashtag` or `$CASHTAG` opens a tag view with three tabs: **This chat**, **My
 
 Right-click a message, or long-press one on a phone, for the same read-only actions: copy its text, copy a link to it, open or download its media, go to the message it replies to, open the chat it was forwarded from, open the edit history and sender details, and open its information. **Open forwarded from** shows only when the archive can open the original chat. The phone presents the same list as a bottom sheet.
 
-Links, pictures, players and buttons keep the browser's own menu, and so does text that you selected in the message. Right-click the bubble's text or the space beside the bubble for the message menu. <kbd>Shift</kbd>+right-click always opens the browser's menu. On a phone the long press works the same way: on text and on the empty part of the row. A press that selects text leaves the selection to the system.
+Links, pictures, players and buttons keep the browser's own menu, and so does text that you selected in the message. Right-click the bubble's text or the space beside the bubble for the message menu. <kbd>Shift</kbd>+right-click always opens the browser's menu. While the menu is open, a right-click on another message opens that message's menu. On a phone the long press works the same way: on text and on the empty part of the row. A press that selects text leaves the selection to the system.
 
 ### Replies and forwards
 
@@ -532,8 +532,8 @@ After you upgrade the viewer, reload any open tabs or app windows. An open page 
 |-----|-------|------|
 | <kbd>Esc</kbd> | search field | clears the field, then leaves it |
 | <kbd>Esc</kbd> | info panel, lightbox, message actions, edit history, the peek at an edit, Jump to date, sender details, What changed, main menu, More actions, dialogs | closes it |
-| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>F</kbd> | open chat | opens the search in the chat. With no chat open, the browser's find stays |
-| <kbd>Alt</kbd>+<kbd>Up</kbd> <kbd>Down</kbd> | open chat, outside a field | opens the previous or next chat in the list |
+| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>F</kbd> | open chat, nothing over it | opens the search in the chat. With no chat open, the browser's find stays |
+| <kbd>Alt</kbd>+<kbd>Up</kbd> <kbd>Down</kbd> | open chat, nothing over it, outside a field | opens the previous or next chat in the list |
 | <kbd>+</kbd> <kbd>−</kbd> <kbd>0</kbd> | lightbox picture | zooms in, out, or back to 100% |
 | <kbd>Up</kbd> <kbd>Down</kbd> | main menu, More actions | moves between rows |
 | <kbd>Up</kbd> <kbd>Down</kbd> | search results | moves between chats and messages |
@@ -545,5 +545,7 @@ After you upgrade the viewer, reload any open tabs or app windows. An open page 
 | <kbd>Enter</kbd> | search results | opens the highlighted result |
 | <kbd>Enter</kbd> <kbd>Space</kbd> | spoiler, round video | reveals the spoiler, toggles the sound |
 | <kbd>Tab</kbd> | Jump to date, sender details, edit history on a phone, lightbox | stays inside the dialog |
+
+"Nothing over it" means no lightbox, menu or dialog is open, and no info panel lies over the chat. Below 1024 px an open info panel lies over the chat, so these two shortcuts wait until you close it.
 
 There are no single-letter shortcuts such as `j` and `k`.

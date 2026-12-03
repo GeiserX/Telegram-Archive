@@ -61,6 +61,9 @@ const window = {
         };
     },
     getSelection: () => selection,
+    listeners: {},
+    addEventListener(type, fn) { (window.listeners[type] ||= []).push(fn); },
+    dispatch(type) { for (const fn of window.listeners[type] || []) fn(makeEvent(type)); },
 };
 const docListeners = {};
 const makeEvent = (type, extra = {}) => ({
@@ -145,7 +148,6 @@ LIGHTBOX_STUBS = r"""
 const lightboxMedia = ref({ id: 1 });
 const isLightboxImage = () => true;
 const lightboxImage = ref(null);
-const lightboxVideo = ref(null);
 const pointer = (extra = {}) => ({
     pointerId: 1, pointerType: 'mouse', button: 0, clientX: 0, clientY: 0,
     currentTarget: { setPointerCapture() {}, releasePointerCapture() {} },
@@ -205,11 +207,20 @@ def test_the_template_keeps_tap_zones_off_a_zoomed_picture_and_the_mouse_drag_ou
     html = _html()
     image = _between(html, '<img v-if="lightboxMedia && isLightboxImage(lightboxMedia)"', ">")
     assert 'draggable="false"' in image and "@dragstart.prevent" in image, "a native image drag cancels the pan"
+    assert 'ref="lightboxImage"' in image, "without the ref the pan has no edges to stop at, so it never moves"
     zones = re.findall(r'<div v-if="[^"]*" class="lightbox-tap [\s\S]*?></div>', html)
     assert len(zones) == 2
     for zone in zones:
         assert ":class=\"{ 'is-zoomed': lightboxZoom > 1 }\"" in zone, "a tap meant for panning moved to the next item"
-        assert '@pointerdown="onLightboxPointerDown"' in zone, "a pinch that starts on a zone still zooms"
+        # The zone captures the pointer it saw go down, so the rest of the
+        # pinch (move, lift, cancel) arrives at the zone, not at the picture.
+        for handler in (
+            '@pointerdown="onLightboxPointerDown"',
+            '@pointermove="onLightboxPointerMove"',
+            '@pointerup="onLightboxPointerUp"',
+            '@pointercancel="onLightboxPointerCancel"',
+        ):
+            assert handler in zone, f"a pinch that starts on a zone needs {handler}"
     assert re.search(r"\.lightbox-tap\.is-zoomed \{\s*pointer-events: none;", html)
 
 
@@ -232,15 +243,33 @@ const mediaDownloadUrl = url => url;
 const jumpToReply = () => {};
 const getForwardName = msg => msg.raw_data?.forward_from_name || null;
 const hasForwardHeader = msg => Boolean(msg.forward_from_id || getForwardName(msg) || msg.raw_data?.forward_origin);
-const getForwardOriginChat = msg => (msg.raw_data?.forward_origin ? { ref: 'origin-chat' } : null);
+// The origin chat resolves in the background: until then the action is absent.
+let originResolved = true;
+const getForwardOriginChat = msg => (msg.raw_data?.forward_origin && originResolved ? { ref: 'origin-chat' } : null);
 const openForwardOrigin = () => {};
 const toggleMessageVersions = () => {};
 const openSenderInfo = () => {};
 const openMessageInfo = () => {};
 const row = { isConnected: true, focus() {} };
 const otherRow = { isConnected: true, focus() {} };
-const plain = { closest: () => null };
-const link = { closest: sel => (sel.split(',').some(s => s.trim().startsWith('a')) ? {} : null) };
+// An element with a tag, attributes and a parent; closest() matches a tag
+// name or an [attr="value"] part of a selector list, as the browser does.
+const el = (tag, attrs = {}, parent = null) => ({
+    tag, attrs, parent,
+    closest(selector) {
+        const parts = selector.split(',').map(s => s.trim());
+        for (let node = this; node; node = node.parent) {
+            for (const part of parts) {
+                const attr = /^\[([\w-]+)="([^"]*)"\]$/.exec(part);
+                if (attr ? node.attrs[attr[1]] === attr[2] : node.tag === part) return node;
+            }
+        }
+        return null;
+    },
+});
+const bubble = el('div', { class: 'message-row' });
+const plain = el('span', {}, el('div', { class: 'message-text' }, bubble));
+const link = el('span', {}, el('a', { href: 'https://example.com' }, bubble));
 const rightClick = (extra = {}) => makeEvent('contextmenu', {
     target: plain, currentTarget: row, clientX: 120, clientY: 700, shiftKey: false, ...extra,
 });
@@ -414,6 +443,177 @@ def test_the_template_lets_the_native_menu_through_and_names_the_full_date() -> 
     assert "[() => messageMenu.value, () => closeMessageMenu()]" in html, "Back closes the menu"
 
 
+def test_pictures_players_and_controls_keep_the_browser_menu_and_text_does_not() -> None:
+    _run_node(
+        _menu_program(r"""
+// Each target sits inside the message; only the plain text opens our menu.
+const inside = (tag, attrs) => el('span', {}, el(tag, attrs, bubble));
+const native = {
+    'a link': inside('a', { href: '#' }),
+    'a picture (photo, sticker, custom emoji, link preview)': el('img', {}, bubble),
+    'a button': inside('button'),
+    'a video': el('video', {}, bubble),
+    'a voice note': el('audio', {}, bubble),
+    'a field': el('input', {}, bubble),
+    'a list': el('select', {}, bubble),
+    'a text box': el('textarea', {}, bubble),
+    'a role=button': inside('div', { role: 'button' }),
+};
+for (const [name, target] of Object.entries(native)) {
+    now += 2000;
+    const event = rightClick({ target });
+    openMessageMenu(msgA, event);
+    assert.equal(event.defaultPrevented, false, `${name} keeps the browser menu`);
+    assert.equal(messageMenu.value, null, `${name} opens no message menu`);
+}
+now += 2000;
+const event = rightClick({ target: plain });
+openMessageMenu(msgA, event);
+assert.equal(event.defaultPrevented, true, 'the message text opens the message menu');
+assert.equal(messageMenu.value.msg, msgA);
+""")
+    )
+
+
+def test_a_long_press_on_a_link_or_a_picture_is_left_to_the_system() -> None:
+    _run_node(
+        _menu_program(r"""
+window.innerWidth = 390;
+for (const target of [link, el('img', {}, bubble)]) {
+    startMessageLongPress(msgA, { pointerType: 'touch', target, currentTarget: row, clientX: 60, clientY: 400 });
+    advance(500);
+    assert.equal(messageMenu.value, null, 'the system menu of a link or picture owns the press');
+}
+""")
+    )
+
+
+def test_a_pending_hold_dies_with_a_chat_switch_or_a_breakpoint_crossing() -> None:
+    _run_node(
+        _menu_program(r"""
+window.innerWidth = 390;
+const press = { pointerType: 'touch', target: plain, currentTarget: row, clientX: 60, clientY: 400 };
+startMessageLongPress(msgA, press);
+advance(200);
+selectedChat.value = { ref: 'chat-b' };
+runWatchers();
+advance(400);
+assert.equal(messageMenu.value, null, 'a menu for the old message would copy a link with the new chat');
+
+startMessageLongPress(msgA, press);
+advance(200);
+window.innerWidth = 820;
+mediaListeners.forEach(fn => fn({ matches: false }));
+advance(400);
+assert.equal(messageMenu.value, null, 'a hold begun on a phone does not open after a rotation');
+""")
+    )
+
+
+def test_a_right_press_beside_the_popover_reaches_what_lies_under_it() -> None:
+    _run_node(
+        _menu_program(r"""
+openMessageMenu(msgA, rightClick());
+const scrim = { style: {} };
+letPressThroughMessageMenuScrim(makeEvent('pointerdown', { button: 0, ctrlKey: false, currentTarget: scrim }));
+assert.ok(messageMenu.value, 'a plain click is the scrim click, which only closes the menu');
+assert.equal(scrim.style.pointerEvents, undefined);
+
+letPressThroughMessageMenuScrim(makeEvent('pointerdown', { button: 2, ctrlKey: false, currentTarget: scrim }));
+assert.equal(messageMenu.value, null, 'a right press closes the menu at once');
+assert.equal(scrim.style.pointerEvents, 'none', 'so the contextmenu that follows lands on the message under it');
+
+// That contextmenu then opens the other message's menu, or the browser's with Shift.
+const next = rightClick({ currentTarget: otherRow });
+openMessageMenu(msgB, next);
+assert.equal(next.defaultPrevented, true);
+assert.equal(messageMenu.value.msg, msgB);
+""")
+    )
+    html = _html()
+    scrim = _between(html, '<div v-if="messageMenu" class="message-menu-scrim"', "</div>")
+    assert '@pointerdown="letPressThroughMessageMenuScrim"' in scrim
+    # A touch long press on the phone sheet's scrim fires a contextmenu with no
+    # right press before it: it closes the sheet and shows no system menu.
+    assert '@contextmenu.prevent="closeMessageMenu()"' in scrim
+
+
+def test_the_popover_re_measures_when_an_action_arrives_or_the_window_resizes() -> None:
+    _run_node(
+        _menu_program(r"""
+const menuEl = { offsetWidth: 260, offsetHeight: 360, querySelector: () => ({ focus() {} }) };
+messageMenuEl.value = menuEl;
+originResolved = false;
+const forwarded = { ...msgA, raw_data: { forward_origin: { chat_id: 9, message_id: 3 } } };
+openMessageMenu(forwarded, rightClick({ clientX: 200, clientY: 790 }));
+flushTicks();
+assert.equal(messageMenuStyle.value.top, `${800 - 360 - 8}px`);
+
+// The origin chat resolves: one more row, 40 px taller.
+originResolved = true;
+menuEl.offsetHeight = 400;
+runWatchers();
+flushTicks();
+assert.equal(messageMenuStyle.value.top, `${800 - 400 - 8}px`, 'the new row stays inside the window');
+
+// A shorter window caps the menu at 70vh: it is measured again.
+window.innerHeight = 500;
+window.innerWidth = 900;
+menuEl.offsetHeight = 350;
+window.dispatch('resize');
+assert.equal(messageMenuStyle.value.top, `${500 - 350 - 8}px`, 'the whole menu stays in a resized window');
+assert.equal(messageMenuStyle.value.left, '200px');
+""")
+    )
+
+
+def test_a_contextmenu_that_follows_a_long_press_moves_nothing() -> None:
+    _run_node(
+        _menu_program(r"""
+// At tablet width the long press opens a popover where the finger was.
+window.innerWidth = 900;
+startMessageLongPress(msgA, { pointerType: 'touch', target: plain, currentTarget: row, clientX: 60, clientY: 400 });
+advance(500);
+const first = messageMenu.value;
+assert.equal(first.x, 60);
+const late = rightClick({ clientX: 300, clientY: 120 });
+openMessageMenu(msgA, late);
+assert.equal(late.defaultPrevented, true, 'no system menu over ours');
+assert.equal(messageMenu.value, first, 'the same press does not open the menu a second time somewhere else');
+""")
+    )
+
+
+def test_a_contextmenu_during_the_hold_wins_over_the_timer() -> None:
+    _run_node(
+        _menu_program(r"""
+// Some browsers fire contextmenu for a touch hold before our 500 ms.
+window.innerWidth = 900;
+startMessageLongPress(msgA, { pointerType: 'touch', target: plain, currentTarget: row, clientX: 60, clientY: 400 });
+advance(300);
+openMessageMenu(msgA, rightClick({ clientX: 300, clientY: 120 }));
+const opened = messageMenu.value;
+assert.equal(opened.x, 300);
+advance(300);
+assert.equal(messageMenu.value, opened, 'the hold timer does not open a second menu');
+""")
+    )
+
+
+def test_only_the_first_click_after_the_finger_lifts_is_swallowed() -> None:
+    _run_node(
+        _menu_program(r"""
+window.innerWidth = 390;
+startMessageLongPress(msgA, { pointerType: 'touch', target: plain, currentTarget: row, clientX: 60, clientY: 400 });
+advance(500);
+document.dispatch('pointerup');
+assert.equal(document.dispatch('click').defaultPrevented, true);
+advance(50);
+assert.equal(document.dispatch('click').defaultPrevented, false, 'a quick real tap on an item still works');
+""")
+    )
+
+
 SHORTCUT_STUBS = r"""
 const isAuthenticated = ref(true);
 const searchInput = ref({ focus() {}, select() {} });
@@ -427,8 +627,7 @@ const messageMenu = ref(null);
 const confirmState = ref(null);
 const mainMenuOpen = ref(false);
 const chatMenuOpen = ref(false);
-const selectionMode = ref(false);
-const selectAllLoaded = () => {};
+const showInfoPanel = ref(false);
 const field = { closest: sel => (sel.includes('input') ? {} : null) };
 const page = { closest: () => null };
 const key = (k, extra = {}) => makeEvent('keydown', {
@@ -444,7 +643,8 @@ def _shortcut_program(body: str) -> str:
         "                const shortcutIsTyping = ",
         "                window.addEventListener('keydown', handleViewerShortcut)",
     )
-    return COMMON + SHORTCUT_STUBS + section + "\n" + body
+    covers = _setup_slice(html, "const infoPanelCoversChat = ")
+    return COMMON + SHORTCUT_STUBS + covers + "\n" + section + "\n" + body
 
 
 def test_ctrl_f_opens_the_chat_search_only_with_a_chat_open() -> None:
@@ -510,6 +710,94 @@ event = key('ArrowDown', { altKey: true });
 handleViewerShortcut(event);
 assert.equal(selectedChat.value.ref, 'c', 'the last chat has no next');
 assert.equal(event.defaultPrevented, false);
+""")
+    )
+
+
+def test_a_handled_key_modifier_combinations_and_open_menus_leave_the_shortcuts_alone() -> None:
+    _run_node(
+        _shortcut_program(r"""
+selectedChat.value = { ref: 'b' };
+const tryKeys = (label) => {
+    const find = key('f', { ctrlKey: true });
+    handleViewerShortcut(find);
+    const down = key('ArrowDown', { altKey: true });
+    handleViewerShortcut(down);
+    assert.equal(find.defaultPrevented, false, `${label}: Ctrl+F stays the browser's`);
+    assert.equal(down.defaultPrevented, false, `${label}: Alt+Down does nothing`);
+    assert.equal(searchOpened, 0, label);
+    assert.equal(selectedChat.value.ref, 'b', label);
+};
+for (const [label, open, close] of [
+    ['the main menu', () => { mainMenuOpen.value = true; }, () => { mainMenuOpen.value = false; }],
+    ['the chat menu', () => { chatMenuOpen.value = true; }, () => { chatMenuOpen.value = false; }],
+    ['a confirmation', () => { confirmState.value = { action: 'Delete' }; }, () => { confirmState.value = null; }],
+]) {
+    open();
+    tryKeys(label);
+    close();
+}
+
+// Someone else (a field, a dialog) already handled the key.
+for (const extra of [{ ctrlKey: true, key: 'f' }, { altKey: true, key: 'ArrowDown' }]) {
+    const event = key(extra.key, extra);
+    event.defaultPrevented = true;
+    handleViewerShortcut(event);
+}
+assert.equal(searchOpened, 0, 'a handled Ctrl+F is not handled twice');
+assert.equal(selectedChat.value.ref, 'b', 'a handled Alt+Down is not handled twice');
+
+for (const extra of [{ ctrlKey: true, altKey: true }, { ctrlKey: true, shiftKey: true }, { metaKey: true, shiftKey: true }]) {
+    const event = key('f', extra);
+    handleViewerShortcut(event);
+    assert.equal(event.defaultPrevented, false, `Ctrl/Cmd+F with ${JSON.stringify(extra)} is another shortcut`);
+}
+assert.equal(searchOpened, 0);
+for (const extra of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }]) {
+    const event = key('ArrowDown', { altKey: true, ...extra });
+    handleViewerShortcut(event);
+    assert.equal(event.defaultPrevented, false, `Alt+Down with ${JSON.stringify(extra)} is another shortcut`);
+}
+assert.equal(selectedChat.value.ref, 'b');
+""")
+    )
+
+
+def test_alt_arrows_need_an_open_chat_in_the_list() -> None:
+    _run_node(
+        _shortcut_program(r"""
+let event = key('ArrowDown', { altKey: true });
+handleViewerShortcut(event);
+assert.equal(selectedChat.value, null, 'no chat open: nothing to step from');
+assert.equal(event.defaultPrevented, false);
+
+selectedChat.value = { ref: 'z' };
+event = key('ArrowDown', { altKey: true });
+handleViewerShortcut(event);
+assert.equal(selectedChat.value.ref, 'z', 'a chat the filter hides has no neighbours, so the first chat does not open');
+assert.equal(event.defaultPrevented, false);
+""")
+    )
+
+
+def test_the_tablet_info_overlay_owns_the_keys_and_the_desktop_column_does_not() -> None:
+    _run_node(
+        _shortcut_program(r"""
+selectedChat.value = { ref: 'b' };
+showInfoPanel.value = true;
+for (const width of [900, 390]) {
+    window.innerWidth = width;
+    const find = key('f', { ctrlKey: true });
+    handleViewerShortcut(find);
+    assert.equal(find.defaultPrevented, false, `at ${width} px the search would open under the panel`);
+    handleViewerShortcut(key('ArrowDown', { altKey: true }));
+    assert.equal(selectedChat.value.ref, 'b', `at ${width} px the chat under the panel stays`);
+}
+window.innerWidth = 1280;
+const find = key('f', { ctrlKey: true });
+handleViewerShortcut(find);
+assert.equal(find.defaultPrevented, true, 'beside the chat the panel covers nothing');
+assert.equal(searchOpened, 1);
 """)
     )
 
