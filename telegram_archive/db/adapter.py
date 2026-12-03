@@ -8082,8 +8082,10 @@ class DatabaseAdapter:
         ``dense_hits`` (then ``total_capped`` is True), on the first page
         (``offset=0``) only; later pages answer None.
         """
+        # Like every page: a total on the first page only, None after it.
+        empty_total = {"total": 0, "total_capped": False} if offset == 0 else {"total": None, "total_capped": None}
         if not search_has_words(search):
-            return {"results": [], "has_more": False, "indexed": True, "total": 0, "total_capped": False}
+            return {"results": [], "has_more": False, "indexed": True, **empty_total}
         if dense_hits is None:
             dense_hits = self.GLOBAL_SEARCH_DENSE_HITS
         if walk_timeout_ms is None:
@@ -8092,7 +8094,7 @@ class DatabaseAdapter:
         async with self.db_manager.async_session_factory() as session:
             predicate = await self._text_search_predicate(session, search)
             if predicate is None:
-                return {"results": [], "has_more": False, "indexed": False, "total": 0, "total_capped": False}
+                return {"results": [], "has_more": False, "indexed": False, **empty_total}
             sides = {
                 "fold_shared": fold_shared,
                 "transcript_predicate": (
