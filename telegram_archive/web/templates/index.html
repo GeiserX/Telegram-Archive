@@ -21805,28 +21805,36 @@
                 }
 
                 // Desktop shortcuts use the same state as the buttons. Typing
-                // fields keep their keys; the lightbox has its own key handler.
+                // fields keep their keys, an open overlay (the lightbox, a menu,
+                // a dialog) owns the keyboard, and a key the viewer
+                // does not act on stays the browser's (find in page with no chat).
                 const shortcutIsTyping = (event) => {
                     const target = event.target
                     return !!target?.closest?.('input, textarea, select, [contenteditable="true"]')
                 }
+                const shortcutOverlayOpen = () => !!(lightboxOpen.value || messageMenu.value || confirmState.value ||
+                    mainMenuOpen.value || chatMenuOpen.value || document.querySelector('[role="dialog"], [aria-modal="true"]'))
                 const switchChatByShortcut = (delta) => {
-                    if (!selectedChat.value || !filteredChats.value.length) return
+                    if (!selectedChat.value || !filteredChats.value.length) return false
                     const index = filteredChats.value.findIndex(c => c.ref === selectedChat.value.ref)
-                    if (index < 0) return
+                    if (index < 0) return false
                     const next = filteredChats.value[index + delta]
-                    if (next) selectChat(next)
+                    if (!next) return false
+                    selectChat(next)
+                    return true
                 }
                 const handleViewerShortcut = (event) => {
+                    if (event.defaultPrevented || shortcutOverlayOpen()) return
                     const mod = event.ctrlKey || event.metaKey
-                    if (mod && event.key.toLowerCase() === 'f') {
+                    if (mod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+                        if (!selectedChat.value) return
                         event.preventDefault()
-                        if (selectedChat.value) openChatSearch()
+                        openChatSearch()
                         return
                     }
-                    if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
-                        event.preventDefault()
-                        switchChatByShortcut(event.key === 'ArrowUp' ? -1 : 1)
+                    if (event.altKey && !mod && !event.shiftKey &&
+                        (event.key === 'ArrowUp' || event.key === 'ArrowDown') && !shortcutIsTyping(event)) {
+                        if (switchChatByShortcut(event.key === 'ArrowUp' ? -1 : 1)) event.preventDefault()
                     }
                 }
                 window.addEventListener('keydown', handleViewerShortcut)

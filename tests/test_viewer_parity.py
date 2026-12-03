@@ -414,6 +414,106 @@ def test_the_template_lets_the_native_menu_through_and_names_the_full_date() -> 
     assert "[() => messageMenu.value, () => closeMessageMenu()]" in html, "Back closes the menu"
 
 
+SHORTCUT_STUBS = r"""
+const isAuthenticated = ref(true);
+const searchInput = ref({ focus() {}, select() {} });
+const selectedChat = ref(null);
+const filteredChats = ref([{ ref: 'a' }, { ref: 'b' }, { ref: 'c' }]);
+const selectChat = chat => { selectedChat.value = chat; };
+let searchOpened = 0;
+const openChatSearch = () => { searchOpened += 1; };
+const lightboxOpen = ref(false);
+const messageMenu = ref(null);
+const confirmState = ref(null);
+const mainMenuOpen = ref(false);
+const chatMenuOpen = ref(false);
+const selectionMode = ref(false);
+const selectAllLoaded = () => {};
+const field = { closest: sel => (sel.includes('input') ? {} : null) };
+const page = { closest: () => null };
+const key = (k, extra = {}) => makeEvent('keydown', {
+    key: k, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, target: page, ...extra,
+});
+"""
+
+
+def _shortcut_program(body: str) -> str:
+    html = _html()
+    section = _between(
+        html,
+        "                const shortcutIsTyping = ",
+        "                window.addEventListener('keydown', handleViewerShortcut)",
+    )
+    return COMMON + SHORTCUT_STUBS + section + "\n" + body
+
+
+def test_ctrl_f_opens_the_chat_search_only_with_a_chat_open() -> None:
+    _run_node(
+        _shortcut_program(r"""
+let event = key('f', { ctrlKey: true });
+handleViewerShortcut(event);
+assert.equal(event.defaultPrevented, false, 'with no chat the browser keeps find in page');
+
+selectedChat.value = { ref: 'b' };
+event = key('f', { metaKey: true });
+handleViewerShortcut(event);
+assert.equal(event.defaultPrevented, true);
+assert.equal(searchOpened, 1);
+
+lightboxOpen.value = true;
+event = key('f', { ctrlKey: true });
+handleViewerShortcut(event);
+assert.equal(event.defaultPrevented, false, 'focus must not move behind the lightbox');
+assert.equal(searchOpened, 1);
+
+lightboxOpen.value = false;
+for (const k of ['k', '/']) {
+    event = key(k, { ctrlKey: k === 'k' });
+    handleViewerShortcut(event);
+    assert.equal(event.defaultPrevented, false, `${k} stays the browser's`);
+}
+""")
+    )
+
+
+def test_alt_arrows_switch_chats_only_outside_fields_and_overlays() -> None:
+    _run_node(
+        _shortcut_program(r"""
+selectedChat.value = { ref: 'b' };
+let event = key('ArrowDown', { altKey: true, target: field });
+handleViewerShortcut(event);
+assert.equal(event.defaultPrevented, false, 'Option+Down moves the caret in a field');
+assert.equal(selectedChat.value.ref, 'b');
+
+messageMenu.value = { msg: { id: 1 } };
+event = key('ArrowDown', { altKey: true });
+handleViewerShortcut(event);
+assert.equal(selectedChat.value.ref, 'b', 'the chat under an open menu stays');
+messageMenu.value = null;
+
+lightboxOpen.value = true;
+handleViewerShortcut(key('ArrowUp', { altKey: true }));
+assert.equal(selectedChat.value.ref, 'b', 'the chat under the lightbox stays');
+lightboxOpen.value = false;
+
+openDialog = {};
+handleViewerShortcut(key('ArrowUp', { altKey: true }));
+assert.equal(selectedChat.value.ref, 'b', 'a dialog owns the keys');
+openDialog = null;
+
+event = key('ArrowDown', { altKey: true });
+handleViewerShortcut(event);
+assert.equal(selectedChat.value.ref, 'c');
+assert.equal(event.defaultPrevented, true);
+
+event = key('ArrowDown', { altKey: true });
+handleViewerShortcut(event);
+assert.equal(selectedChat.value.ref, 'c', 'the last chat has no next');
+assert.equal(event.defaultPrevented, false);
+""")
+    )
+
+
 def test_archive_history_surfaces_stay_in_the_message_renderer() -> None:
     html = _html()
     # The parity pass must not hide the archive-only surfaces the viewer exists
