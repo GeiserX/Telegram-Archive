@@ -139,6 +139,26 @@ def test_sidebar_messages_counter_advances_before_the_page_catches_up() -> None:
     _run_node(script)
 
 
+def test_search_jump_target_parses_and_clamps() -> None:
+    """A typed 1-based result number is clamped to what that surface can load."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        '"use strict";\nconst assert = require("node:assert/strict");\n'
+        + _extract_const_arrow_function(html, "searchJumpTarget", asynchronous=False)
+        + """
+assert.equal(searchJumpTarget('56', 704), 56);
+assert.equal(searchJumpTarget(' 1,234 ', 704), 704);
+assert.equal(searchJumpTarget('0', 704), 1);
+assert.equal(searchJumpTarget('9999', 704), 704);
+assert.equal(searchJumpTarget('', 704), null);
+assert.equal(searchJumpTarget('abc', 704), null);
+assert.equal(searchJumpTarget('6000', 5000), 5000);
+assert.equal(searchJumpTarget('5', 0), null);
+"""
+    )
+    _run_node(script)
+
+
 def test_chat_row_click_selects_that_result() -> None:
     """The filtered message list is the result list: choosing row N sets the counter."""
     html = INDEX_HTML.read_text(encoding="utf-8")
@@ -457,10 +477,13 @@ def test_the_android_search_surfaces_are_present() -> None:
         "SearchResultNav",
         "search-result-nav",
         "search-result-label",
+        "search-result-input",
+        "searchJumpTarget",
         "messageSearchTotalLoading",
         "messageSearchCountError",
         "searchResultPrev",
         "searchResultNext",
+        "searchResultJump",
         "chat-search-panel",
         "chat-search-list-toggle",
         "chat-search-results-overlay",
@@ -478,6 +501,7 @@ def test_the_android_search_surfaces_are_present() -> None:
         "Show as Chat",
         "globalSearchPrev",
         "globalSearchNext",
+        "globalSearchJump",
         "openChatTagSearch",
         "chatSearchTag",
         "chatSearchTagTab",

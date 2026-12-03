@@ -3666,10 +3666,52 @@
             font-variant-numeric: tabular-nums;
             white-space: nowrap;
         }
+        .search-result-label:not(:disabled):hover {
+            color: rgb(var(--tg-ink));
+            background: rgb(var(--tg-ink) / 0.06);
+        }
+        .search-result-label:not(:disabled):focus-visible {
+            outline: 2px solid rgb(var(--tg-focus));
+            outline-offset: 1px;
+        }
+        .search-result-label:disabled {
+            cursor: default;
+            opacity: 0.75;
+        }
         .search-result-nav.is-inline .search-result-label {
             padding: 1px 3px;
             font-size: 11px;
             line-height: 16px;
+            font-weight: 400;
+        }
+        .search-result-input {
+            width: 3.75em;
+            height: 20px;
+            padding: 0 3px;
+            border: 1px solid rgb(var(--tg-border));
+            border-radius: 5px;
+            background: rgb(var(--tg-field));
+            color: rgb(var(--tg-ink));
+            font: inherit;
+            font-size: 12px;
+            line-height: 18px;
+            text-align: center;
+            font-variant-numeric: tabular-nums;
+            outline: none;
+        }
+        .search-result-input:focus {
+            border-color: rgb(var(--tg-focus));
+            box-shadow: 0 0 0 2px rgb(var(--tg-focus) / 0.35);
+        }
+        .search-result-total {
+            color: rgb(var(--tg-muted));
+            font-size: 12px;
+            line-height: 18px;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+        .search-result-nav.is-inline .search-result-total {
+            font-size: 11px;
             font-weight: 400;
         }
         .search-result-buttons {
@@ -3697,6 +3739,15 @@
         }
         .search-result-nav.is-panel .search-result-label {
             padding: 4px 6px;
+            font-size: 14px;
+            line-height: 20px;
+        }
+        .search-result-nav.is-panel .search-result-input {
+            width: 3.5em;
+            height: 24px;
+            font-size: 14px;
+        }
+        .search-result-nav.is-panel .search-result-total {
             font-size: 14px;
             line-height: 20px;
         }
@@ -7458,7 +7509,7 @@
                                     :total-capped="messageSearch.total_capped"
                                     :loading="messageSearch.loading && !messageSearch.total"
                                     :error="!!messageSearch.error && !messageSearch.total"
-                                    @prev="globalSearchPrev" @next="globalSearchNext"></search-result-nav>
+                                    @prev="globalSearchPrev" @next="globalSearchNext" @jump="globalSearchJump"></search-result-nav>
                             </div>
                             <div v-if="messageSearch.error" role="presentation" class="px-3 pb-2 text-sm text-tg-danger">{{ messageSearch.error }}</div>
                             <div v-else-if="!messageSearch.indexed" role="presentation" class="px-3 pb-2 text-sm text-tg-muted">Message search needs the full-text index. The backup builds it when it starts on 8.5 or later.</div>
@@ -9255,7 +9306,7 @@
                                 :total-capped="messageSearchTotalCapped"
                                 :loading="messageSearchTotalLoading"
                                 :error="messageSearchCountError"
-                               ></search-result-nav>
+                                @jump="searchResultJump"></search-result-nav>
                             <button v-if="!chatSearchTag || chatSearchTagTab === 'chat'" type="button"
                                 class="chat-search-list-toggle"
                                 :disabled="messageSearchTotalLoading || !messageSearchTotal"
@@ -10432,9 +10483,19 @@
         const { createApp, ref, computed, onMounted, onUpdated, watch, nextTick } = Vue
 
         // Search result navigation, shared by the chat search, the sidebar's
-        // Messages list and the tag view. It shows the current hit, its total
-        // and the Previous/Next buttons that move through those results.
+        // Messages list and the tag view. The counter is read-only until it is
+        // clicked; then the same 1-based number can be typed and entered, which
+        // jumps straight to that result on the surface that owns it.
         const formatResultNumber = (value) => Number(value || 0).toLocaleString('en-US')
+        const searchJumpTarget = (raw, max) => {
+            const digits = String(raw ?? '').replace(/[^\d]/g, '')
+            if (!digits) return null
+            const number = Number.parseInt(digits, 10)
+            if (!Number.isFinite(number)) return null
+            const limit = Math.max(0, Number(max) || 0)
+            if (limit < 1) return null
+            return Math.max(1, Math.min(number, limit))
+        }
 
         const SearchResultNav = {
             props: {
@@ -10448,7 +10509,10 @@
                 context: { type: String, default: 'search' },
                 showArrows: { type: Boolean, default: true },
             },
-            emits: ['prev', 'next'],
+            emits: ['prev', 'next', 'jump'],
+            data() {
+                return { editing: false, draft: '' }
+            },
             computed: {
                 limit() {
                     if (!this.total) return 0
@@ -10458,6 +10522,9 @@
                 displayCurrent() {
                     if (!this.limit) return 0
                     return Math.max(1, Math.min(this.current, this.limit))
+                },
+                canEdit() {
+                    return !this.loading && !this.error && this.limit > 0
                 },
                 label() {
                     if (this.loading) return '…'
@@ -10477,6 +10544,9 @@
                 nextAria() {
                     return `Next ${this.contextLabel} result`
                 },
+                editAria() {
+                    return `Go to ${this.contextLabel} result, ${this.displayCurrent} of ${this.totalText}`
+                },
                 prevDisabled() {
                     return this.loading || !this.limit || this.displayCurrent <= 1
                 },
@@ -10485,6 +10555,30 @@
                 },
             },
             methods: {
+                startEdit() {
+                    if (!this.canEdit) return
+                    this.draft = String(this.displayCurrent)
+                    this.editing = true
+                    this.$nextTick(() => {
+                        const input = this.$refs.input
+                        if (input) {
+                            input.focus()
+                            input.select?.()
+                        }
+                    })
+                },
+                commit() {
+                    if (!this.editing) return
+                    const target = searchJumpTarget(this.draft, this.limit)
+                    this.editing = false
+                    this.$nextTick(() => this.$refs.label?.focus?.())
+                    if (target != null && target !== this.displayCurrent) this.$emit('jump', target)
+                },
+                cancel() {
+                    if (!this.editing) return
+                    this.editing = false
+                    this.$nextTick(() => this.$refs.label?.focus?.())
+                },
                 onPrev() {
                     if (!this.prevDisabled) this.$emit('prev')
                 },
@@ -10496,7 +10590,15 @@
                 <div class="search-result-nav" :class="'is-' + variant" role="group"
                     :aria-label="variant === 'inline' ? 'Message result navigation' : 'Search result navigation'">
                     <span class="search-result-current" role="status" aria-live="polite" aria-atomic="true">
-                        <span class="search-result-label">{{ label }}</span>
+                        <input v-if="editing" ref="input" v-model="draft" type="text" inputmode="numeric"
+                            autocomplete="off" class="search-result-input" :aria-label="editAria"
+                            @keydown.stop @keydown.enter.prevent.stop="commit" @keydown.esc.prevent.stop="cancel"
+                            @blur="cancel">
+                        <button v-else ref="label" type="button" class="search-result-label"
+                            :disabled="!canEdit" :aria-label="canEdit ? editAria : label"
+                            :title="canEdit ? 'Jump to result' : label"
+                            @click="startEdit">{{ label }}</button>
+                        <span v-if="editing" class="search-result-total">of {{ totalText }}</span>
                     </span>
                     <span v-if="showArrows" class="search-result-buttons">
                         <button type="button" class="tg-icon-btn" @click="onPrev" :disabled="prevDisabled"
@@ -12076,6 +12178,7 @@
                 }
                 const globalSearchPrev = () => openGlobalMessageAt(messageSearch.value.index - 1)
                 const globalSearchNext = () => openGlobalMessageAt(messageSearch.value.index + 1)
+                const globalSearchJump = (number) => openGlobalMessageAt(number - 1)
 
                 // The results stay in the sidebar while the message opens, so the next
                 // hit is one click away — the official clients keep them too.
@@ -17205,6 +17308,7 @@
 
                 const searchResultPrev = () => goToSearchResult(messageSearchIndex.value - 1)
                 const searchResultNext = () => goToSearchResult(messageSearchIndex.value + 1)
+                const searchResultJump = (number) => goToSearchResult(number - 1)
 
                 // Every keystroke used to run searchMessages directly, and it defeats
                 // loadMessages' own in-flight gate by design, so a 10-character query issued
@@ -22241,6 +22345,7 @@
                     globalSearchLastIndex,
                     globalSearchPrev,
                     globalSearchNext,
+                    globalSearchJump,
                     selectGlobalMessageResult,
                     messageSearchSentinel,
                     clearSearch,
@@ -22323,6 +22428,7 @@
                     messageSearchIndex,
                     searchResultPrev,
                     searchResultNext,
+                    searchResultJump,
                     goToSearchResult,
                     loading,
                     isGroup,
