@@ -96,11 +96,9 @@ Only `http`, `https` and `tg` links are clickable. Mentions are highlighted. Web
 
 A `#hashtag` or `$CASHTAG` opens a tag view with three tabs: **This chat**, **My messages** and **All chats**.
 
-### Message actions and selection
+### Message actions
 
 Right-click a message, or long-press one on a phone, for the same read-only actions: copy its text, copy a link to it, open or download its media, go to the message it replies to or forwards from, open the edit history and sender details, and open its information. The phone presents the same list as a bottom sheet. On a phone the long press works on text, pictures and empty parts of the row; use **Message info** or the time button when you want the facts without the menu.
-
-**Select message** in that menu enters selection mode. Every message gets a check, a tap toggles it, **Select all** takes the loaded page, and the toolbar copies the selected text or links, or downloads the selected media. Back and the close button leave selection mode without closing the chat.
 
 ### Replies and forwards
 
@@ -323,7 +321,7 @@ Items load 50 at a time, and the next 50 load as you reach the end. A **Load mor
 
 A photo or video whose message was deleted in Telegram carries a dark pill in its tile's bottom left corner, the same pill a photo's time uses in the chat, with a trash and the word "deleted". Small tiles show the trash alone. Hover the tile to see when it was deleted.
 
-Photos, videos and GIFs open in the lightbox. It shows the sender, the date and the caption, and "deleted" after the date when Telegram deleted the message, whether you opened it from the chat or from here. **Show in chat** closes it and goes to the message in the chat around it, leaving the pinned-only view or an in-chat search if one is open. A round video tile jumps to its message. Press <kbd>Esc</kbd> to close the lightbox and <kbd>Left</kbd> or <kbd>Right</kbd> to move between items. Pictures add zoom: use the controls, the mouse wheel, a double-click, or a pinch on a phone; drag a zoomed picture to pan. A video offers 1x, 1.5x and 2x playback, and keeps its native fullscreen and picture-in-picture controls. Files have a download button and a go-to-message button. Download buttons are hidden for [no-download logins](access.md#no-download-logins).
+Photos, videos and GIFs open in the lightbox. It shows the sender, the date and the caption, and "deleted" after the date when Telegram deleted the message, whether you opened it from the chat or from here. **Show in chat** closes it and goes to the message in the chat around it, leaving the pinned-only view or an in-chat search if one is open. A round video tile jumps to its message. Press <kbd>Esc</kbd> to close the lightbox and <kbd>Left</kbd> or <kbd>Right</kbd> to move between items. Pictures add zoom: use the controls, the mouse wheel, a double-click, or a pinch on a phone; drag a zoomed picture to pan. Files have a download button and a go-to-message button. Download buttons are hidden for [no-download logins](access.md#no-download-logins).
 
 How thumbnails are made and cached is on [Media downloads](../configuration/media.md).
 
@@ -500,9 +498,9 @@ Below 768 px wide, the layout changes:
 
 - The sidebar hides once a chat is open, and the chat takes the full width.
 - A back button in the chat header returns to the chat list.
-- The phone's Back button closes the view on top, one at a time: a dialog, the message actions sheet, a photo, the gallery, a selection, the info panel, a search in the chat, a topic, the chat, then a search of the chat list. A chat opened from search results returns to the results. A topic returns to its forum's topic list. With nothing open, Back leaves the viewer. The browser's Back button does the same on a computer. In Chrome and other Chromium browsers, the first Back after a shared link opens still leaves the viewer, until you tap or click the page. Two Back presses in very quick succession can also leave the viewer while views are open.
+- The phone's Back button closes the view on top, one at a time: a dialog, the message actions sheet, a photo, the gallery, the info panel, a search in the chat, a topic, the chat, then a search of the chat list. A chat opened from search results returns to the results. A topic returns to its forum's topic list. With nothing open, Back leaves the viewer. The browser's Back button does the same on a computer. In Chrome and other Chromium browsers, the first Back after a shared link opens still leaves the viewer, until you tap or click the page. Two Back presses in very quick succession can also leave the viewer while views are open.
 - The info panel covers the whole screen.
-- A long press opens the same message actions as the desktop right-click, as a bottom sheet. Selection mode uses the same toolbar as the desktop.
+- A long press opens the same message actions as the desktop right-click, as a bottom sheet.
 - Header buttons get 44 px touch targets, and the menus and dialogs open as bottom sheets.
 - The resize handles are hidden.
 
@@ -532,9 +530,7 @@ After you upgrade the viewer, reload any open tabs or app windows. An open page 
 |-----|-------|------|
 | <kbd>Esc</kbd> | search field | clears the field, then leaves it |
 | <kbd>Esc</kbd> | info panel, lightbox, edit history, the peek at an edit, Jump to date, sender details, What changed, main menu, More actions, dialogs | closes it |
-| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>K</kbd> or <kbd>/</kbd> | anywhere outside a field | focuses the chat-list search |
-| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>F</kbd> | open chat | opens the search in the chat; with no chat, focuses the chat-list search |
-| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>A</kbd> | selection mode | selects every loaded message |
+| <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>F</kbd> | open chat | opens the search in the chat |
 | <kbd>Alt</kbd>+<kbd>Up</kbd> <kbd>Down</kbd> | open chat | opens the previous or next chat in the list |
 | <kbd>+</kbd> <kbd>−</kbd> <kbd>0</kbd> | lightbox picture | zooms in, out, or back to 100% |
 | <kbd>Up</kbd> <kbd>Down</kbd> | main menu, More actions | moves between rows |

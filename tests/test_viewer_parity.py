@@ -34,22 +34,11 @@ def test_desktop_context_menu_and_phone_long_press_share_one_action_list() -> No
     assert 'v-for="action in messageMenuActions"' in html
 
 
-def test_selection_toolbar_is_one_shared_action_list() -> None:
-    html = _html()
-    assert "const selectionActions = computed(" in html
-    assert '@click.capture="handleMessageRowClickCapture(msg, $event)"' in html
-    assert 'class="selection-bar"' in html
-    assert "[() => selectionMode.value, () => exitMessageSelection()]" in html
-    assert 'v-for="action in selectionActions"' in html
-
-
-def test_media_viewer_has_zoom_and_video_speed_on_both_inputs() -> None:
+def test_media_viewer_has_zoom_on_both_inputs() -> None:
     html = _html()
     assert "const lightboxZoom = ref(1)" in html
     assert '@pointerdown="onLightboxPointerDown"' in html
     assert '@wheel.prevent="onLightboxWheel"' in html
-    assert "const lightboxVideoRate = ref(1)" in html
-    assert 'class="lightbox-speed-control"' in html
     assert "lightboxZoomIn" in html and "lightboxZoomOut" in html
 
 
@@ -57,8 +46,6 @@ def test_desktop_shortcuts_use_the_same_viewer_state() -> None:
     html = _html()
     for marker in (
         "const handleViewerShortcut",
-        "focusChatListSearch",
-        "focusChatSearchOrList",
         "switchChatByShortcut",
         "event.ctrlKey || event.metaKey",
     ):
