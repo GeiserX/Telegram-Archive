@@ -2513,6 +2513,8 @@ async def search_messages(
         "offset": offset,
         "has_more": payload["has_more"],
         "indexed": payload["indexed"],
+        "total": payload.get("total", len(results)),
+        "total_capped": bool(payload.get("total_capped")),
         "results": results,
     }
 
@@ -3756,6 +3758,41 @@ async def get_messages(
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+@app.get("/api/chats/{chat_ref}/messages/search-count")
+async def count_chat_messages(
+    q: str | None = Query(None, max_length=500),
+    topic_id: int | None = None,
+    deleted_only: bool = False,
+    edited_only: bool = False,
+    chat: ChatContext = Depends(require_chat),
+    user: UserContext = Depends(require_auth),
+):
+    """The size of the chat-search result set, for the "1 of N" navigator.
+
+    Uses exactly the filters the messages page uses, including the forum topic
+    and a no-download login's text-only search. Read-only and inside the chat
+    the route already resolved.
+    """
+    if not db:
+        raise HTTPException(status_code=503, detail="Database not available")
+    try:
+        count = await db.count_messages_for_search(
+            chat.chat_id,
+            search=(q or "").strip() or None,
+            topic_id=topic_id,
+            account_id=chat.account_id,
+            with_transcripts=not user.no_download,
+            deleted_only=deleted_only,
+            edited_only=edited_only,
+        )
+    except Exception as e:
+        logger.error(f"Error counting chat search: {type(e).__name__}")
+        if _is_db_connection_error(e):
+            raise HTTPException(status_code=503, detail="Database temporarily unavailable")
+        raise HTTPException(status_code=500, detail="Internal server error")
+    return {"count": count}
+
+
 # A tag is a #hashtag (word chars, at least one non-digit — Telegram excludes
 # pure numbers) or a $CASHTAG (1-8 latin letters, the official shape).
 _TAG_PATTERN = re.compile(r"^#(?!\d+$)\w{1,64}$|^\$[A-Z]{1,8}$")
@@ -3803,6 +3840,10 @@ async def search_tag(
         if _is_db_connection_error(e):
             raise HTTPException(status_code=503, detail="Database temporarily unavailable")
         raise HTTPException(status_code=500, detail="Internal server error")
+    # One response shape for every adapter: the navigator's total is the
+    # matched set's size, not the loaded page's, even if a source omits it.
+    payload.setdefault("total", len(payload.get("results") or []))
+    payload.setdefault("total_capped", False)
     payload["tag"] = tag
     await _mask_unentitled_sender_accounts(payload.get("results") or [], user)
     return payload

@@ -7872,7 +7872,9 @@ class DatabaseAdapter:
         flags = re.IGNORECASE if tag.startswith("#") else 0
         boundary = re.compile(rf"(?<![\w#$]){re.escape(tag)}(?!\w)", flags)
         escaped = tag.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-        needed = offset + limit + 1  # one extra row proves has_more
+        # Collect every match inside the scan cap, not just the requested page:
+        # the viewer needs the total for its Previous/Next counter.
+        needed = scan_cap
         matched: list[dict[str, Any]] = []
         scanned = 0
         cursor: tuple[Any, ...] | None = None
@@ -7962,6 +7964,8 @@ class DatabaseAdapter:
             "results": page,
             "has_more": len(matched) > offset + limit,
             "truncated": truncated,
+            "total": len(matched),
+            "total_capped": not exhausted,
         }
 
     # --- Global (cross-chat) text search: the sidebar's Messages section ------
@@ -8065,7 +8069,7 @@ class DatabaseAdapter:
         extra row is fetched to answer ``has_more``.
         """
         if not search_has_words(search):
-            return {"results": [], "has_more": False, "indexed": True}
+            return {"results": [], "has_more": False, "indexed": True, "total": 0, "total_capped": False}
         if dense_hits is None:
             dense_hits = self.GLOBAL_SEARCH_DENSE_HITS
         if walk_timeout_ms is None:
@@ -8074,7 +8078,7 @@ class DatabaseAdapter:
         async with self.db_manager.async_session_factory() as session:
             predicate = await self._text_search_predicate(session, search)
             if predicate is None:
-                return {"results": [], "has_more": False, "indexed": False}
+                return {"results": [], "has_more": False, "indexed": False, "total": 0, "total_capped": False}
             sides = {
                 "fold_shared": fold_shared,
                 "transcript_predicate": (
@@ -8082,10 +8086,8 @@ class DatabaseAdapter:
                 ),
             }
 
-            if (
-                self._is_sqlite
-                or await self._global_search_hit_count(session, predicate, scope, dense_hits, **sides) < dense_hits
-            ):
+            hit_count = await self._global_search_hit_count(session, predicate, scope, dense_hits, **sides)
+            if self._is_sqlite or hit_count < dense_hits:
                 rows = await self._global_search_sorted_hits(session, predicate, scope, limit, offset, **sides)
             else:
                 try:
@@ -8127,7 +8129,13 @@ class DatabaseAdapter:
         await self.attach_sender_accounts(results)
         for result in results:
             result.pop("sender_id", None)
-        return {"results": results, "has_more": len(rows) > limit, "indexed": True}
+        return {
+            "results": results,
+            "has_more": len(rows) > limit,
+            "indexed": True,
+            "total": hit_count,
+            "total_capped": hit_count >= dense_hits,
+        }
 
     @staticmethod
     def _global_search_scoped(stmt, scope: ChatScope, *, fold_shared: bool = False):
@@ -8511,6 +8519,60 @@ class DatabaseAdapter:
                 or _canonical_json(first) != _canonical_json(snapshot["payload"]),
             }
         return snapshots
+
+    async def count_messages_for_search(
+        self,
+        chat_id: int,
+        *,
+        search: str | None = None,
+        topic_id: int | None = None,
+        account_id: int | None = None,
+        with_transcripts: bool = True,
+        deleted_only: bool = False,
+        edited_only: bool = False,
+    ) -> int:
+        """Count the rows the chat search paginator would return.
+
+        The same filters as ``get_messages_paginated``: message text or a voice
+        transcript, the forum topic, the account, deleted-only and edited-only.
+        The viewer shows "1 of N" and Prev/Next, so N must describe the same
+        result set the page does, not the loaded page.
+        """
+        async with self.db_manager.async_session_factory() as session:
+            stmt = select(func.count()).select_from(Message).where(Message.chat_id == chat_id)
+            if account_id is not None:
+                stmt = stmt.where(Message.account_id == account_id)
+            if topic_id is not None:
+                stmt = stmt.where(func.coalesce(Message.reply_to_top_id, 1) == topic_id)
+            if deleted_only:
+                stmt = stmt.where(Message.is_deleted == 1)
+            if edited_only:
+                stmt = stmt.where(self._edited_predicate())
+            if search:
+                fts_predicate = await self._text_search_predicate(session, search)
+                transcript_predicate = None
+                if fts_predicate is not None and with_transcripts:
+                    transcript_predicate = await self._transcript_search_predicate(session, search)
+                if transcript_predicate is not None:
+                    message_keys = select(Message.account_id, Message.id).where(
+                        Message.chat_id == chat_id, fts_predicate
+                    )
+                    transcript_keys = self._transcript_hit_messages(select(Message.account_id, Message.id)).where(
+                        Message.chat_id == chat_id, transcript_predicate
+                    )
+                    if account_id is not None:
+                        message_keys = message_keys.where(Message.account_id == account_id)
+                        transcript_keys = transcript_keys.where(Message.account_id == account_id)
+                    hit_keys = union(message_keys, transcript_keys).subquery("chat_search_count_hits")
+                    stmt = stmt.where(
+                        tuple_(Message.account_id, Message.id).in_(select(hit_keys.c.account_id, hit_keys.c.id))
+                    )
+                elif fts_predicate is not None:
+                    stmt = stmt.where(fts_predicate)
+                else:
+                    escaped = search.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+                    stmt = stmt.where(Message.text.ilike(f"%{escaped}%", escape="\\"))
+            return int((await session.execute(stmt)).scalar_one())
 
     async def get_messages_paginated(
         self,

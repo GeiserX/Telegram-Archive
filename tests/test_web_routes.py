@@ -53,6 +53,7 @@ def _mock_db():
     db.get_media_for_message = AsyncMock(return_value=None)
     db.get_message_sender_id = AsyncMock(return_value=None)
     db.get_messages_paginated = AsyncMock(return_value=[])
+    db.count_messages_for_search = AsyncMock(return_value=0)
     db.get_message_versions = AsyncMock(return_value=[])
     db.get_pinned_messages = AsyncMock(return_value=[])
     db.get_all_folders = AsyncMock(return_value=[])
@@ -579,6 +580,41 @@ class TestMessagesEndpoint(_WebTestBase):
         self.mock_db.get_messages_paginated = AsyncMock(side_effect=ConnectionRefusedError("conn refused"))
         async with self._client() as client:
             resp = await client.get("/api/chats/1/messages")
+        self.assertEqual(resp.status_code, 503)
+
+    async def test_search_count_uses_the_same_filters_as_the_page(self):
+        """The navigator's total must describe the rows its Prev/Next walk."""
+        self.mock_db.count_messages_for_search = AsyncMock(return_value=42)
+        async with self._client() as client:
+            resp = await client.get(
+                "/api/chats/1/messages/search-count?q=north&topic_id=4&deleted_only=true&edited_only=true"
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {"count": 42})
+        args, kwargs = self.mock_db.count_messages_for_search.await_args
+        self.assertEqual(args, (1,))
+        self.assertEqual(kwargs["search"], "north")
+        self.assertEqual(kwargs["topic_id"], 4)
+        self.assertEqual(kwargs["account_id"], 1)
+        self.assertIs(kwargs["deleted_only"], True)
+        self.assertIs(kwargs["edited_only"], True)
+        self.assertIs(kwargs["with_transcripts"], True)
+
+    async def test_search_count_without_a_query_is_the_whole_filtered_list(self):
+        self.mock_db.count_messages_for_search = AsyncMock(return_value=9)
+        async with self._client() as client:
+            resp = await client.get("/api/chats/1/messages/search-count?deleted_only=true")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {"count": 9})
+        kwargs = self.mock_db.count_messages_for_search.await_args.kwargs
+        self.assertIsNone(kwargs["search"])
+        self.assertIs(kwargs["deleted_only"], True)
+        self.assertIsNone(kwargs["topic_id"])
+
+    async def test_search_count_db_connection_error_returns_503(self):
+        self.mock_db.count_messages_for_search = AsyncMock(side_effect=ConnectionRefusedError("conn refused"))
+        async with self._client() as client:
+            resp = await client.get("/api/chats/1/messages/search-count?q=north")
         self.assertEqual(resp.status_code, 503)
 
 
@@ -2269,7 +2305,10 @@ class TestTagSearchEndpoint(_WebTestBase):
         async with self._client() as client:
             resp = await client.get("/api/tags/%23news")
             self.assertEqual(resp.status_code, 200)
-            self.assertEqual(resp.json(), {"results": [], "has_more": False, "tag": "#news"})
+            self.assertEqual(
+                resp.json(),
+                {"results": [], "has_more": False, "tag": "#news", "total": 0, "total_capped": False},
+            )
 
             resp = await client.get("/api/tags/%24TSLA")
             self.assertEqual(resp.status_code, 200)
@@ -2359,7 +2398,16 @@ class TestGlobalSearchEndpoint(_WebTestBase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(
             resp.json(),
-            {"query": "hello", "limit": 25, "offset": 50, "has_more": False, "indexed": True, "results": []},
+            {
+                "query": "hello",
+                "limit": 25,
+                "offset": 50,
+                "has_more": False,
+                "indexed": True,
+                "total": 0,
+                "total_capped": False,
+                "results": [],
+            },
         )
         args, kwargs = self.mock_db.search_messages_global.await_args
         self.assertEqual(args, ("hello",))
