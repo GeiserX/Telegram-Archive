@@ -480,6 +480,7 @@ const messageSearchTotal = ref(0);
 const messageSearchTotalCapped = ref(false);
 const messageSearchTotalLoading = ref(false);
 const messageSearchCountError = ref(false);
+const messageSearchTotalFromHits = ref(false);
 const messageSearchIndex = ref(0);
 let messageSearchNavSeq = 0;
 const chatSearchListOpen = ref(false);

@@ -33,6 +33,7 @@ const ref = value => ({ value });
 const messageSearchQuery = ref('');
 const messageSearchTotal = ref(500);
 const messageSearchTotalCapped = ref(false);
+const messageSearchTotalFromHits = ref(false);
 const messageSearchTotalLoading = ref(false);
 const messageSearchCountError = ref(false);
 const messageSearchIndex = ref(0);
@@ -91,6 +92,19 @@ const runMessageSearch = async (append = false) => {
 """
 
 
+def _nav_functions(html: str) -> str:
+    """``goToSearchResult`` with the bound it clamps to, when the template has one.
+
+    A template without the bound fails on the behaviour, not on the slicing:
+    a ``goToSearchResult`` that still calls it throws in node.
+    """
+    parts = []
+    if "const messageSearchLastIndex = " in html:
+        parts.append(_extract_const_arrow_function(html, "messageSearchLastIndex", asynchronous=False))
+    parts.append(_extract_const_arrow_function(html, "goToSearchResult", asynchronous=True))
+    return "\n".join(parts)
+
+
 def _functions(html: str, names: tuple[tuple[str, bool], ...]) -> str:
     return "\n".join(
         _extract_const_arrow_function(html, name, asynchronous=asynchronous) for name, asynchronous in names
@@ -104,7 +118,9 @@ def test_chat_search_counter_advances_before_the_page_catches_up() -> None:
         CHAT_PRELUDE
         + _search_predicates(html)
         + "\n"
-        + _functions(html, (("loadMoreMessages", False), ("waitForMessagesIdle", True), ("goToSearchResult", True)))
+        + _functions(html, (("loadMoreMessages", False), ("waitForMessagesIdle", True)))
+        + "\n"
+        + _nav_functions(html)
         + """
 (async () => {
     messageSearchTotalLoading.value = true;
@@ -239,9 +255,10 @@ let messageSearchNavSeq = 0;
 const scrolled = [];
 const chatSearchResults = ref({ scrollTo: options => scrolled.push(options && options.top) });
 const nextTick = async () => {};
-let loadCalls = 0;
-const loadMessages = async () => { loadCalls++; };
-const loadChatSearchHitsPage = async () => { loadCalls++; };
+let timelineLoads = 0;
+let hitPageLoads = 0;
+const loadMessages = async () => { timelineLoads++; };
+const loadChatSearchHitsPage = async () => { hitPageLoads++; };
 const jumps = [];
 const goToSearchResult = async index => { jumps.push(index); };
 """
@@ -254,7 +271,7 @@ const goToSearchResult = async index => { jumps.push(index); };
 (async () => {
     await toggleChatSearchList();
     assert.equal(chatSearchListOpen.value, true);
-    assert.equal(loadCalls, 0, 'the first page is already loaded');
+    assert.equal(hitPageLoads + timelineLoads, 0, 'the first page is already loaded');
     assert.deepEqual(scrolled, [0]);
 
     await toggleChatSearchList();
@@ -274,7 +291,8 @@ const goToSearchResult = async index => { jumps.push(index); };
     chatSearchHits.value = [];
     await toggleChatSearchList();
     assert.equal(chatSearchListOpen.value, true);
-    assert.equal(loadCalls, 1);
+    assert.equal(hitPageLoads, 1);
+    assert.equal(timelineLoads, 0);
 })();
 """
     )
@@ -335,6 +353,7 @@ const messageSearchActive = () => !!messageSearchQuery.value;
 const chatSearchPanelOn = () => messageSearchActive() || messageFilterOn();
 const messageSearchTotal = ref(100);
 const messageSearchTotalCapped = ref(false);
+const messageSearchTotalFromHits = ref(false);
 const messageSearchTotalLoading = ref(false);
 const messageSearchIndex = ref(0);
 let messageSearchNavSeq = 0;
@@ -357,7 +376,7 @@ const scrolls = [];
 const loadMessagesAroundId = async id => { contexts.push(id); };
 const scrollToMessage = async (id, instant) => { scrolls.push([id, instant]); };
 """
-        + _extract_const_arrow_function(html, "goToSearchResult", asynchronous=True)
+        + _nav_functions(html)
         + """
 (async () => {
     await goToSearchResult(10);
@@ -378,7 +397,7 @@ def test_chat_up_goes_to_the_older_hit_and_down_to_the_newer_one() -> None:
     block = html[start : html.index("</div>", start)]
     up, down = block.split('<button type="button" class="chat-search-nav-button"', 2)[1:]
     assert '@click="searchResultNext"' in up
-    assert "messageSearchIndex >= messageSearchTotal - 1" in up
+    assert "messageSearchIndex >= messageSearchLastIndex()" in up
     assert '@click="searchResultPrev"' in down
     assert "messageSearchIndex <= 0" in down
 
@@ -399,6 +418,7 @@ const messageSearchActive = () => !!messageSearchQuery.value;
 const chatSearchPanelOn = () => messageSearchActive() || messageFilterOn();
 const messageSearchTotal = ref(100);
 const messageSearchTotalCapped = ref(false);
+const messageSearchTotalFromHits = ref(false);
 const messageSearchTotalLoading = ref(false);
 const messageSearchIndex = ref(9);
 let messageSearchNavSeq = 0;
@@ -430,7 +450,7 @@ const loadMessagesAroundId = async () => { contextLoads++; };
 const scrolls = [];
 const scrollToMessage = async (id, instant) => { scrolls.push([id, instant]); };
 """
-        + _extract_const_arrow_function(html, "goToSearchResult", asynchronous=True)
+        + _nav_functions(html)
         + """
 (async () => {
     await goToSearchResult(10);
@@ -463,6 +483,7 @@ let chatSearchHitsSeq = 0;
 const messageSearchIndex = ref(9);
 const messageSearchTotal = ref(100);
 const messageSearchTotalCapped = ref(false);
+const messageSearchTotalFromHits = ref(false);
 const messageSearchCountError = ref(false);
 const messageSearchTotalLoading = ref(false);
 const chatSearchHits = ref([{ id: 1 }]);
@@ -547,6 +568,7 @@ const deletedOnly = ref(false);
 const editedOnly = ref(false);
 const messageSearchTotal = ref(500);
 const messageSearchTotalCapped = ref(false);
+const messageSearchTotalFromHits = ref(false);
 const messageSearchTotalLoading = ref(false);
 const messageSearchIndex = ref(0);
 let messageSearchNavSeq = 0;
@@ -580,7 +602,7 @@ const scrollToMessage = async (id) => { scrolled.push(id); };
 """
         + _search_predicates(html)
         + "\n"
-        + _extract_const_arrow_function(html, "goToSearchResult", asynchronous=True)
+        + _nav_functions(html)
         + """
 (async () => {
     const clicks = [];
@@ -608,6 +630,7 @@ const deletedOnly = ref(false);
 const editedOnly = ref(false);
 const messageSearchTotal = ref(160);
 const messageSearchTotalCapped = ref(false);
+const messageSearchTotalFromHits = ref(false);
 const messageSearchIndex = ref(155);
 const messageHighlight = ref({ query: 'lantern', messageId: null });
 const selectedMessage = ref(null);
@@ -690,6 +713,7 @@ const chatSearchListOpen = ref(true);
 const messageSearchIndex = ref(3);
 const messageSearchTotal = ref(214);
 const messageSearchTotalCapped = ref(true);
+const messageSearchTotalFromHits = ref(true);
 const messageSearchCountError = ref(true);
 const messageSearchTotalLoading = ref(true);
 """
@@ -706,6 +730,7 @@ assert.equal(messageSearchIndex.value, 0);
 assert.equal(messageSearchTotal.value, 0);
 assert.equal(messageSearchTotalCapped.value, false);
 assert.equal(messageSearchCountError.value, false);
+assert.equal(messageSearchTotalFromHits.value, false);
 assert.equal(messageSearchTotalLoading.value, false);
 assert.ok(chatSearchHitsSeq > 4 && messageSearchNavSeq > 4 && messageSearchCountSeq > 4,
     'answers still in flight for the old chat are dropped');
@@ -731,6 +756,7 @@ let messageSearchNavSeq = 0;
 const messageSearchIndex = ref(0);
 const messageSearchTotal = ref(0);
 const messageSearchTotalCapped = ref(false);
+const messageSearchTotalFromHits = ref(false);
 const messageSearchCountError = ref(false);
 const messageSearchTotalLoading = ref(false);
 const chatSearchHits = ref([]);
@@ -761,6 +787,7 @@ const goToSearchResult = async index => { jumps.push([index, messageSearchTotal.
     assert.equal(messageSearchCountError.value, false);
     assert.equal(messageSearchTotal.value, 50);
     assert.equal(messageSearchTotalCapped.value, true, 'shown as 50+');
+    assert.equal(messageSearchTotalFromHits.value, true, 'later hit pages grow the total');
     assert.deepEqual(jumps, [[0, 50]], 'the first hit opens');
 })();
 """
@@ -916,3 +943,232 @@ def test_scroll_to_latest_sits_above_the_search_panel() -> None:
     assert html.index(".scroll-to-bottom-btn.is-above-search {") > html.index(
         ".audio-player-open .scroll-to-bottom-btn {"
     )
+
+
+# The count answered 500, so the panel walks the loaded hits: 50 of the 160
+# this chat holds, shown as "50+". The hit pages come from the real loader.
+FALLBACK_PRELUDE = """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const selectedChat = ref({ ref: 'c1' });
+const messageSearchQuery = ref('lantern');
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+let chatSearchHitsSeq = 1;
+let messageSearchNavSeq = 0;
+const chatSearchTag = ref(null);
+const chatSearchTagTab = ref('chat');
+const chatSearchHits = ref(Array.from({ length: 50 }, (_, index) => ({ id: 1000 - index })));
+const chatSearchHitsHasMore = ref(true);
+const chatSearchHitsLoading = ref(false);
+const messageSearchIndex = ref(0);
+const messageSearchTotal = ref(50);
+const messageSearchTotalCapped = ref(true);
+const messageSearchTotalLoading = ref(false);
+const messageSearchCountError = ref(false);
+const messageSearchTotalFromHits = ref(true);
+const activeTopicId = () => null;
+const fetched = [];
+globalThis.fetch = async (url) => {
+    const offset = Number(new URL(url, 'http://viewer').searchParams.get('offset'));
+    fetched.push(offset);
+    const size = Math.max(0, Math.min(50, 160 - offset));
+    const rows = Array.from({ length: size }, (_, index) => ({ id: 1000 - offset - index }));
+    return { ok: true, status: 200, json: async () => rows };
+};
+// Every hit is already in the timeline, so opening one is a plain scroll.
+const messages = { get value() { return chatSearchHits.value; } };
+const messageHighlight = ref(null);
+const hasMore = ref(false);
+const hasMoreNewer = ref(false);
+const loading = ref(false);
+const loadingNewer = ref(false);
+const loadMoreMessages = async () => {};
+const loadNewerMessages = async () => {};
+const waitForMessagesIdle = async () => {};
+const waitForNewerIdle = async () => {};
+const loadMessagesAroundId = async () => { throw new Error('no window swap expected'); };
+const scrolled = [];
+const scrollToMessage = async (id) => { scrolled.push(id); };
+"""
+
+
+def _fallback_script(html: str, body: str) -> str:
+    return (
+        FALLBACK_PRELUDE
+        + _search_predicates(html)
+        + "\n"
+        + _extract_const_arrow_function(html, "loadChatSearchHitsPage", asynchronous=True)
+        + "\n"
+        + _nav_functions(html)
+        + body
+    )
+
+
+def test_without_a_count_load_more_grows_the_total_until_the_last_page() -> None:
+    """Show as List's Load more keeps going past the first page, and the "+" goes on the last one."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = _fallback_script(
+        html,
+        """
+(async () => {
+    const seen = [];
+    while (chatSearchHitsHasMore.value) {
+        await loadChatSearchHitsPage();
+        seen.push([chatSearchHits.value.length, messageSearchTotal.value, messageSearchTotalCapped.value]);
+    }
+    assert.deepEqual(seen, [[100, 100, true], [150, 150, true], [160, 160, false]]);
+    assert.deepEqual(fetched, [50, 100, 150]);
+    assert.equal(await loadChatSearchHitsPage(), false, 'no request after the last page');
+    assert.deepEqual(fetched, [50, 100, 150]);
+})();
+""",
+    )
+    _run_node(script)
+
+
+def test_without_a_count_the_arrows_and_rows_reach_every_hit() -> None:
+    """The step past the loaded hits loads the next page; rows 51 and 101 open their own hits."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = _fallback_script(
+        html,
+        """
+(async () => {
+    // The older-hit arrow on hit 50 of "50+".
+    messageSearchIndex.value = 49;
+    await goToSearchResult(50);
+    assert.equal(messageSearchIndex.value, 50);
+    assert.equal(scrolled.at(-1), 1000 - 50, 'hit 51 opens');
+    assert.equal(messageSearchTotal.value, 100);
+    // A list row on the third page, after Load more.
+    await loadChatSearchHitsPage();
+    await goToSearchResult(100);
+    assert.equal(messageSearchIndex.value, 100);
+    assert.equal(scrolled.at(-1), 1000 - 100, 'row 101 opens hit 101');
+    // Step to the oldest hit, and once more: the walk stops on hit 160.
+    for (let step = 0; step < 70; step++) await goToSearchResult(messageSearchIndex.value + 1);
+    assert.equal(messageSearchIndex.value, 159);
+    assert.equal(scrolled.at(-1), 1000 - 159);
+    assert.equal(messageSearchTotal.value, 160);
+    assert.equal(messageSearchTotalCapped.value, false, 'the "+" goes with the last page');
+    assert.equal(chatSearchHitsHasMore.value, false);
+    assert.deepEqual(fetched, [50, 100, 150]);
+})();
+""",
+    )
+    _run_node(script)
+
+
+def test_a_stale_search_never_applies_the_count_fallback() -> None:
+    """A search whose count returns after a newer search began leaves that search's total alone."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const selectedChat = ref({ ref: 'c1' });
+const messageSearchQuery = ref('lantern');
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+let chatSearchHitsSeq = 0;
+let messageSearchNavSeq = 0;
+const messageSearchIndex = ref(0);
+const messageSearchTotal = ref(0);
+const messageSearchTotalCapped = ref(false);
+const messageSearchTotalFromHits = ref(false);
+const messageSearchCountError = ref(false);
+const messageSearchTotalLoading = ref(false);
+const chatSearchHits = ref([]);
+const chatSearchHitsHasMore = ref(false);
+const chatSearchHitsLoading = ref(false);
+const messageHighlight = ref(null);
+const chatSearchTag = ref(null);
+const chatSearchTagTab = ref('chat');
+const chatSearchListOpen = ref(false);
+const chatSearchTagForQuery = () => null;
+// The count of the first search is slow; its answer is dropped as stale.
+let releaseCount;
+const loadMessageSearchTotal = () => new Promise(resolve => { releaseCount = resolve; });
+const loadChatSearchHitsPage = async () => {
+    chatSearchHits.value = Array.from({ length: 50 }, (_, index) => ({ id: 500 - index }));
+    chatSearchHitsHasMore.value = true;
+};
+const jumps = [];
+const goToSearchResult = async index => { jumps.push(index); };
+"""
+        + _search_predicates(html)
+        + "\n"
+        + _extract_const_arrow_function(html, "startChatSearch", asynchronous=True)
+        + """
+(async () => {
+    const first = startChatSearch();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    // A newer tag search took over: 214 results, then its Load more failed.
+    chatSearchHitsSeq++;
+    messageSearchQuery.value = '#trailnotes';
+    chatSearchTag.value = '#trailnotes';
+    chatSearchHits.value = Array.from({ length: 50 }, (_, index) => ({ id: 900 - index }));
+    chatSearchHitsHasMore.value = false;
+    messageSearchTotal.value = 214;
+    messageSearchCountError.value = true;
+    releaseCount();
+    await first;
+    assert.equal(messageSearchTotal.value, 214);
+    assert.equal(messageSearchCountError.value, true, 'the tag error stays on screen');
+    assert.equal(messageSearchTotalFromHits.value, false);
+    assert.deepEqual(jumps, []);
+})();
+"""
+    )
+    _run_node(script)
+
+
+def test_sidebar_walk_stops_when_the_same_words_are_searched_again() -> None:
+    """A fresh search of the same text replaces the state; the old walk must not open its stale hit."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        GLOBAL_PRELUDE
+        + _functions(html, (("openGlobalMessageAt", True),))
+        + """
+(async () => {
+    messageSearch.value.results = Array.from({ length: 20 }, (_, index) => ({ id: index + 1 }));
+    messageSearch.value.index = 19;
+    const walk = openGlobalMessageAt(20);
+    // Cleared and typed again while page two loads: a new state, the same query.
+    messageSearch.value = { results: [], loading: false, hasMore: true, total: 60, total_capped: false, index: 0 };
+    searchActiveIndex.value = -1;
+    await runMessageSearch(false);
+    await walk;
+    assert.deepEqual(opened, [], 'the old walk opens nothing');
+    assert.equal(messageSearch.value.index, 0);
+    assert.equal(searchActiveIndex.value, -1);
+})();
+"""
+    )
+    _run_node(script)
+
+
+def test_sidebar_walk_stops_paging_as_soon_as_the_query_changes() -> None:
+    """A Next two pages away must not keep paging the new query's results."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        GLOBAL_PRELUDE
+        + _functions(html, (("openGlobalMessageAt", True),))
+        + """
+(async () => {
+    messageSearch.value.results = Array.from({ length: 20 }, (_, index) => ({ id: index + 1 }));
+    messageSearch.value.index = 19;
+    const walk = openGlobalMessageAt(45);
+    searchQuery.value = 'campfire';
+    await runMessageSearch(false);
+    await walk;
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.deepEqual(opened, []);
+    assert.equal(messageSearch.value.results.length, 20, 'the new query is not paged');
+    assert.equal(pageLoads, 2, 'the one page in flight and the new search, nothing after');
+})();
+"""
+    )
+    _run_node(script)

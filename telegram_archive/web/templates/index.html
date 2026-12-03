@@ -9281,7 +9281,7 @@
                              (position - 1). At the newest hit the down control is off;
                              at the oldest the up control is off. -->
                         <button type="button" class="chat-search-nav-button"
-                            :disabled="messageSearchTotalLoading || !messageSearchTotal || messageSearchIndex >= messageSearchTotal - 1"
+                            :disabled="messageSearchTotalLoading || !messageSearchTotal || messageSearchIndex >= messageSearchLastIndex()"
                             @click="searchResultNext" aria-label="Previous search result" title="Previous result">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>
@@ -11030,6 +11030,10 @@
                 const messageSearchTotalCapped = ref(false)
                 const messageSearchTotalLoading = ref(false)
                 const messageSearchCountError = ref(false)
+                // True while the count failed and the total follows the loaded
+                // hits instead: it grows with each hit page, and its "+" stays
+                // only while another page exists.
+                const messageSearchTotalFromHits = ref(false)
                 const messageSearchIndex = ref(0)
                 let messageSearchCountSeq = 0
                 let messageSearchNavSeq = 0
@@ -11040,6 +11044,12 @@
                 const chatSearchHitsHasMore = ref(false)
                 const chatSearchHitsLoading = ref(false)
                 let chatSearchHitsSeq = 0
+                // The last position the arrows may reach. Without a count, one
+                // past the loaded hits while more exist: that step loads the page.
+                const messageSearchLastIndex = () => {
+                    if (messageSearchTotalFromHits.value && chatSearchHitsHasMore.value) return messageSearchTotal.value
+                    return messageSearchTotal.value - 1
+                }
                 const chatSearchTag = ref(null)
                 const chatSearchTagTabs = [
                     { key: 'chat', label: 'This chat' },
@@ -16899,6 +16909,7 @@
                     messageSearchTotal.value = 0
                     messageSearchTotalCapped.value = false
                     messageSearchCountError.value = false
+                    messageSearchTotalFromHits.value = false
                     messageSearchNavSeq++
                     chatSearchListOpen.value = false
                     // Only a filtered view has a total to wait for. Set before the
@@ -16967,8 +16978,13 @@
                             }
                         }
                         chatSearchHits.value = offset ? chatSearchHits.value.concat(rows) : rows
-                        chatSearchHitsHasMore.value = rows.length === 50 &&
-                            (!messageSearchTotal.value || chatSearchHits.value.length < messageSearchTotal.value)
+                        const fromHits = messageSearchTotalFromHits.value
+                        chatSearchHitsHasMore.value = rows.length === 50 && (fromHits ||
+                            !messageSearchTotal.value || chatSearchHits.value.length < messageSearchTotal.value)
+                        if (fromHits) {
+                            messageSearchTotal.value = chatSearchHits.value.length
+                            messageSearchTotalCapped.value = chatSearchHitsHasMore.value
+                        }
                         return rows.length > 0
                     } catch (e) {
                         if (expectedSeq === chatSearchHitsSeq) {
@@ -17000,6 +17016,7 @@
                     messageSearchTotal.value = 0
                     messageSearchTotalCapped.value = false
                     messageSearchCountError.value = false
+                    messageSearchTotalFromHits.value = false
                     messageSearchTotalLoading.value = true
                     chatSearchHits.value = []
                     chatSearchHitsHasMore.value = true
@@ -17024,6 +17041,7 @@
                             // the hits that did load and say "50+" while more exist.
                             messageSearchTotal.value = chatSearchHits.value.length
                             messageSearchTotalCapped.value = chatSearchHitsHasMore.value
+                            messageSearchTotalFromHits.value = true
                             messageSearchCountError.value = false
                         }
                     }
@@ -17059,6 +17077,7 @@
                     messageSearchTotal.value = 0
                     messageSearchTotalCapped.value = false
                     messageSearchCountError.value = false
+                    messageSearchTotalFromHits.value = false
                     messageSearchTotalLoading.value = false
                 }
 
@@ -17095,11 +17114,13 @@
                         messageSearchTotalCapped.value = false
                         messageSearchTotalLoading.value = false
                         messageSearchCountError.value = false
+                        messageSearchTotalFromHits.value = false
                         return
                     }
                     const seq = ++messageSearchCountSeq
                     messageSearchTotalLoading.value = true
                     messageSearchCountError.value = false
+                    messageSearchTotalFromHits.value = false
                     const params = new URLSearchParams()
                     if (query) params.set('q', query)
                     if (topicId != null) params.set('topic_id', String(topicId))
@@ -17120,6 +17141,7 @@
                         messageSearchTotalCapped.value = false
                         messageSearchTotalLoading.value = false
                         messageSearchCountError.value = false
+                        messageSearchTotalFromHits.value = false
                         if (messageSearchIndex.value >= messageSearchTotal.value) messageSearchIndex.value = 0
                     } catch (e) {
                         if (seq === messageSearchCountSeq) {
@@ -17147,7 +17169,7 @@
                 const goToSearchResult = async (index) => {
                     if (messageSearchTotalLoading.value) return
                     if (!chatSearchPanelOn() || !messageSearchTotal.value) return
-                    const target = Math.max(0, Math.min(index, messageSearchTotal.value - 1))
+                    const target = Math.max(0, Math.min(index, messageSearchLastIndex()))
                     // The counter moves at once, as in the official clients: a click
                     // repeated before the page lands must count again, not be lost.
                     const previousIndex = messageSearchIndex.value
@@ -17332,6 +17354,7 @@
                     messageSearchTotal.value = 0
                     messageSearchTotalCapped.value = false
                     messageSearchCountError.value = false
+                    messageSearchTotalFromHits.value = false
                     messageSearchTotalLoading.value = true
                     chatSearchHits.value = []
                     chatSearchHitsHasMore.value = true
@@ -17370,6 +17393,7 @@
                     messageSearchTotalCapped.value = false
                     messageSearchTotalLoading.value = false
                     messageSearchCountError.value = false
+                    messageSearchTotalFromHits.value = false
                     messageHighlight.value = null
                     const opened = await openNotificationTarget(row.chat_ref, row.id)
                     if (opened && query && selectedChat.value?.ref === row.chat_ref) {
@@ -22358,6 +22382,7 @@
                     messageSearchTotalCapped,
                     messageSearchTotalLoading,
                     messageSearchCountError,
+                    messageSearchLastIndex,
                     messageSearchIndex,
                     searchResultPrev,
                     searchResultNext,
