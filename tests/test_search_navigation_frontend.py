@@ -771,3 +771,21 @@ assert.equal(chatSearchListTitle({ sender_name: null }), 'Deleted Account', 'tex
 """
     )
     _run_node(script)
+
+
+def test_scroll_to_latest_sits_above_the_search_panel() -> None:
+    """The panel (44px) and the up/down column (56px + 88px) covered the button; it moves above both."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    button = html[html.index('@click="scrollToLatest"') :]
+    button = button[: button.index(">")]
+    assert "'is-above-search': chatSearchPanelOn() && !showMediaGallery && !showPinnedOnly" in button
+    rule = re.search(r"\.scroll-to-bottom-btn\.is-above-search \{([^}]*)\}", html)
+    assert rule, "the lifted position is styled"
+    bottom = int(re.search(r"bottom:\s*(\d+)px", rule.group(1)).group(1))
+    nav = re.search(r"\.chat-search-nav-buttons \{([^}]*)\}", html).group(1)
+    nav_bottom = int(re.search(r"bottom:\s*(\d+)px", nav).group(1))
+    assert bottom >= nav_bottom + 2 * 40 + 8, (bottom, nav_bottom)
+    # Declared after the playbar rule, which has the same specificity.
+    assert html.index(".scroll-to-bottom-btn.is-above-search {") > html.index(
+        ".audio-player-open .scroll-to-bottom-btn {"
+    )

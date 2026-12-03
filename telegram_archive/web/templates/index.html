@@ -5903,6 +5903,14 @@
             bottom: 92px;
         }
 
+        /* While the chat search panel is up, the button sits above the panel
+           and the up/down controls (56px + 2 x 40px + 8px gap), so neither
+           covers it. Declared after the playbar rule so it wins there too. */
+        .scroll-to-bottom-btn.is-above-search {
+            right: 12px;
+            bottom: 152px;
+        }
+
         /* Loading Spinner (Telegram-style) */
         .loading-spinner {
             width: 24px;
@@ -9197,6 +9205,7 @@
                     <button v-if="showScrollToBottom || unseenMessageCount > 0 || viewingPinnedWindow"
                         @click="scrollToLatest"
                         class="scroll-to-bottom-btn"
+                        :class="{ 'is-above-search': chatSearchPanelOn() && !showMediaGallery && !showPinnedOnly }"
                         :aria-label="unseenMessageCount > 0 ? `${formatCount(unseenMessageCount)} new ${unseenMessageCount === 1 ? 'message' : 'messages'}. Scroll to the latest` : 'Scroll to the latest messages'"
                         title="Scroll to latest messages">
                         <svg fill="none" stroke="currentColor" viewBox="0 0 24 24">
