@@ -60,6 +60,14 @@ const fetch = async (url, init) => { requests.push([url, init && init.method]); 
 let clipboardOk = true;
 const navigator = { clipboard: { writeText: async text => { if (!clipboardOk) throw new Error('denied'); navigator.written = text; } } };
 const noEvent = { target: { closest: () => null } };
+const messageSearchQuery = ref('');
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value;
+const messageSearchActive = () => !!messageSearchQuery.value;
+let messageSearchNavSeq = 0;
+const messageSearchIndex = ref(0);
+const messageHighlight = ref(null);
 const rowsIn = ids => ({ querySelectorAll: () => ids.map(id => ({ dataset: { msgId: String(id) }, scrollIntoView() { scrolled.push(id); } })) });
 const scrolled = [];
 """

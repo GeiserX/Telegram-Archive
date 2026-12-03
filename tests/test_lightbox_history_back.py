@@ -78,7 +78,6 @@ const lightboxOpen = ref(false);
 const showDatePickerModal = ref(false);
 const showExportModal = ref(false);
 const showAdminPanel = ref(false);
-const tagView = ref(null);
 const versionsMessage = ref(null);
 const senderInfoMessage = ref(null);
 const showMediaGallery = ref(false);
@@ -88,6 +87,7 @@ const messageSearchQuery = ref('');
 const deletedOnly = ref(false);
 const editedOnly = ref(false);
 const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value;
+const chatSearchPanelOn = () => messageFilterOn();
 const chatMenuOpen = ref(false);
 const changesFilterOpen = ref(false);
 const selectedChat = ref(null);
@@ -103,7 +103,6 @@ const navStack = ref([{ type: 'chatList', filter: 'all' }]);
 const currentNav = computed(() => navStack.value[navStack.value.length - 1]);
 const closeLightbox = () => { lightboxOpen.value = false; };
 const closeDatePicker = () => { showDatePickerModal.value = false; };
-const closeTagView = () => { tagView.value = null; };
 const closeVersionsPanel = () => { versionsMessage.value = null; };
 const closeSenderInfo = () => { senderInfoMessage.value = null; };
 const closePinnedView = () => { showPinnedOnly.value = false; };
@@ -371,7 +370,6 @@ const OPENERS = [
     ['date picker', () => { chat(); showDatePickerModal.value = true; }],
     ['export', () => { chat(); showExportModal.value = true; }],
     ['admin panel', () => { showAdminPanel.value = true; }],
-    ['tag view', () => { tagView.value = { tag: '#example' }; }],
     ['edit history', () => { chat(); versionsMessage.value = { id: 1 }; }],
     ['sender info', () => { chat(); senderInfoMessage.value = { id: 1 }; }],
     ['gallery', () => { chat(); showMediaGallery.value = true; }],
@@ -391,7 +389,7 @@ const reset = () => {
     chatMenuOpen.value = false; changesFilterOpen.value = false;
     deletedOnly.value = false; editedOnly.value = false;
     mainMenuPage.value = 'main'; showDatePickerModal.value = false; showExportModal.value = false;
-    showAdminPanel.value = false; tagView.value = null; versionsMessage.value = null;
+    showAdminPanel.value = false; versionsMessage.value = null;
     senderInfoMessage.value = null; showMediaGallery.value = false; showInfoPanel.value = false;
     chatSearchOpen.value = false; messageSearchQuery.value = ''; searchQuery.value = '';
     showPinnedOnly.value = false; showChangesFeed.value = false; selectedChat.value = null;
@@ -503,6 +501,7 @@ const showInfoPanel = ref(true);
 const showPinnedOnly = ref(true);
 const chatSearchOpen = ref(true);
 const messageFilterOn = () => false;
+const chatSearchPanelOn = () => messageFilterOn();
 const closeInfoPanel = () => { CALLS.push('closeInfoPanel'); showInfoPanel.value = false; };
 const closePinnedView = () => { CALLS.push('closePinnedView'); showPinnedOnly.value = false; };
 const closeChatSearch = async () => { CALLS.push('closeChatSearch'); chatSearchOpen.value = false; };
@@ -771,6 +770,7 @@ const showPinnedOnly = ref(false);
 const chatSearchOpen = ref(false);
 const deletedOnly = ref(true);
 const messageFilterOn = () => deletedOnly.value;
+const chatSearchPanelOn = () => messageFilterOn();
 const closeInfoPanel = () => {};
 const closePinnedView = () => {};
 const closeChatSearch = async () => { CALLS.push('closeChatSearch'); deletedOnly.value = false; };

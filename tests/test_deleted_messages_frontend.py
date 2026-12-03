@@ -41,6 +41,7 @@ _FOLD_PRELUDE = (
 const viewerTimezone = { value: 'UTC' }
 const selectedChat = { value: { id: 7, ref: 'r7' } }
 const messageSearchQuery = { value: '' }
+const messageSearchActive = () => !!messageSearchQuery.value
 const deletedOnly = { value: false }
 const editedOnly = { value: false }
 const openDeletedMessages = { value: {} }
@@ -324,7 +325,7 @@ const window = {{ matchMedia: () => ({{ matches: true }}) }}
 """
         return _run_setup_program(
             self.html,
-            (*_FOLD_DECLARATIONS, "const scrollToMessage = (msgId) =>"),
+            (*_FOLD_DECLARATIONS, "const scrollToMessage = (msgId, instant = false) =>"),
             _FOLD_PRELUDE + prelude,
             f"""scrollToMessage({target})
 setTimeout(() => console.log(JSON.stringify({{ open: Object.keys(openDeletedMessages.value), scrolled: SCROLLED }})), 20)""",
@@ -346,7 +347,7 @@ setTimeout(() => console.log(JSON.stringify({{ open: Object.keys(openDeletedMess
             rows.append(row)
         out = _run_setup_program(
             self.html,
-            (*_FOLD_DECLARATIONS, "const scrollToMessage = (msgId) =>"),
+            (*_FOLD_DECLARATIONS, "const scrollToMessage = (msgId, instant = false) =>"),
             _FOLD_PRELUDE
             + f"""
 ALBUMS = {{ 77: {json.dumps(rows)} }}

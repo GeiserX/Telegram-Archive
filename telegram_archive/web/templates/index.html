@@ -3623,6 +3623,277 @@
             background: rgb(var(--tg-header));
             border-bottom: 1px solid rgb(var(--tg-border));
         }
+        .search-result-nav {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            min-width: 0;
+        }
+        .search-result-nav.is-chat {
+            min-height: 40px;
+            padding: 2px 8px 2px 12px;
+            background: rgb(var(--tg-header));
+            border-bottom: 1px solid rgb(var(--tg-border));
+            flex: none;
+        }
+        .search-result-nav.is-tag {
+            min-height: 38px;
+            padding: 2px 10px;
+            border-bottom: 1px solid rgb(var(--tg-border));
+            flex: none;
+        }
+        .search-result-nav.is-inline {
+            gap: 1px;
+        }
+        .search-result-current {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            min-width: 0;
+            margin-right: auto;
+        }
+        .search-result-label {
+            appearance: none;
+            border: 0;
+            border-radius: 6px;
+            padding: 2px 4px;
+            background: transparent;
+            color: rgb(var(--tg-muted));
+            font: inherit;
+            font-size: 12px;
+            line-height: 18px;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+        }
+        .search-result-nav.is-inline .search-result-label {
+            padding: 1px 3px;
+            font-size: 11px;
+            line-height: 16px;
+            font-weight: 400;
+        }
+        .search-result-buttons {
+            display: inline-flex;
+            align-items: center;
+        }
+        .search-result-nav .tg-icon-btn {
+            width: 28px;
+            height: 28px;
+        }
+        .search-result-nav.is-inline .tg-icon-btn {
+            width: 24px;
+            height: 24px;
+        }
+        .search-result-nav .tg-icon-btn:disabled {
+            opacity: 0.35;
+        }
+        .search-result-nav.is-panel {
+            gap: 4px;
+            flex: 1 1 auto;
+            min-width: 0;
+        }
+        .search-result-nav.is-panel .search-result-current {
+            margin-right: 0;
+        }
+        .search-result-nav.is-panel .search-result-label {
+            padding: 4px 6px;
+            font-size: 14px;
+            line-height: 20px;
+        }
+        .chat-search-panel {
+            position: absolute;
+            right: 0;
+            bottom: 0;
+            left: 0;
+            z-index: 30;
+            background: rgb(var(--tg-header));
+            border-top: 1px solid rgb(var(--tg-border));
+        }
+        .chat-search-panel-inner {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            min-height: 44px;
+            padding: 0 16px;
+        }
+        .chat-search-panel-count {
+            flex: 1 1 auto;
+            min-width: 0;
+            overflow: hidden;
+            color: rgb(var(--tg-ink));
+            font-size: 14px;
+            line-height: 20px;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .chat-search-list-toggle {
+            flex: none;
+            min-height: 36px;
+            padding: 0 8px;
+            border: 0;
+            border-radius: 6px;
+            background: transparent;
+            color: rgb(var(--tg-accent-strong));
+            font: inherit;
+            font-size: 14px;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+        .chat-search-list-toggle:not(:disabled):hover {
+            background: rgb(var(--tg-ink) / 0.06);
+        }
+        .chat-search-list-toggle:not(:disabled):focus-visible {
+            outline: 2px solid rgb(var(--tg-focus));
+            outline-offset: 1px;
+        }
+        .chat-search-list-toggle:disabled {
+            cursor: default;
+            opacity: 0.5;
+        }
+        .chat-search-nav-buttons {
+            position: absolute;
+            right: 12px;
+            bottom: 56px;
+            z-index: 29;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .chat-search-nav-button {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            width: 40px;
+            height: 40px;
+            border: 1px solid rgb(var(--tg-border));
+            border-radius: 50%;
+            background: rgb(var(--tg-header));
+            box-shadow: 0 2px 8px rgb(0 0 0 / 0.18);
+            color: rgb(var(--tg-ink));
+        }
+        .chat-search-nav-button:not(:disabled):hover {
+            background: rgb(var(--tg-ink) / 0.06);
+        }
+        .chat-search-nav-button:not(:disabled):focus-visible {
+            outline: 2px solid rgb(var(--tg-focus));
+            outline-offset: 2px;
+        }
+        .chat-search-nav-button:disabled {
+            opacity: 0.35;
+        }
+        .chat-search-results-overlay {
+            position: absolute;
+            inset: 0 0 44px 0;
+            z-index: 28;
+            overflow-y: auto;
+            background: rgb(var(--tg-sidebar));
+        }
+        .chat-search-results-list {
+            width: 100%;
+            max-width: 760px;
+            margin: 0 auto;
+            padding: 4px 0 12px;
+        }
+        .chat-search-result-row {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            width: 100%;
+            min-height: 64px;
+            padding: 6px 16px;
+            border: 0;
+            border-bottom: 1px solid rgb(var(--tg-border) / 0.55);
+            background: transparent;
+            text-align: left;
+        }
+        .chat-search-result-row:hover {
+            background: rgb(var(--tg-ink) / 0.05);
+        }
+        .chat-search-result-row.is-active {
+            background: rgb(var(--tg-active) / 0.15);
+            box-shadow: inset 2px 0 0 rgb(var(--tg-accent-strong));
+        }
+        .chat-search-result-row:focus-visible {
+            outline: 2px solid rgb(var(--tg-focus));
+            outline-offset: -2px;
+        }
+        .chat-search-result-avatar {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex: none;
+            width: 42px;
+            height: 42px;
+            overflow: hidden;
+            border-radius: 50%;
+            color: rgb(var(--tg-avatar-fg));
+            font-size: 15px;
+            font-weight: 600;
+        }
+        .chat-search-result-avatar img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        .chat-search-result-main {
+            flex: 1 1 auto;
+            min-width: 0;
+        }
+        .chat-search-result-head {
+            display: flex;
+            align-items: baseline;
+            gap: 8px;
+            min-width: 0;
+        }
+        .chat-search-result-name {
+            min-width: 0;
+            overflow: hidden;
+            color: rgb(var(--tg-ink));
+            font-size: 14px;
+            line-height: 20px;
+            font-weight: 600;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .chat-search-result-date {
+            flex: none;
+            margin-left: auto;
+            color: rgb(var(--tg-muted));
+            font-size: 11px;
+            line-height: 16px;
+            white-space: nowrap;
+        }
+        .chat-search-result-text {
+            display: block;
+            overflow: hidden;
+            color: rgb(var(--tg-muted));
+            font-size: 13px;
+            line-height: 18px;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .chat-search-results-more {
+            display: flex;
+            justify-content: center;
+            padding: 10px 16px 2px;
+        }
+        .chat-search-bottom-pad {
+            padding-bottom: 54px;
+        }
+        .tag-search-tabs {
+            display: flex;
+            flex: none;
+            gap: 2px;
+            padding: 0 12px;
+            overflow-x: auto;
+            background: rgb(var(--tg-header));
+            border-bottom: 1px solid rgb(var(--tg-border));
+        }
+        .tag-search-tabs .folder-tab {
+            flex: none;
+        }
         .deleted-filter-chip {
             display: inline-flex;
             align-items: center;
@@ -7177,10 +7448,17 @@
                             </div>
                             <!-- Search: message hits across every entitled chat -->
                             <template v-if="searchActive">
-                            <div role="presentation" class="px-3 pt-3 pb-1 text-[11px] font-semibold uppercase tracking-wide text-tg-muted flex justify-between"
+                            <div role="presentation" class="px-3 pt-3 pb-1 text-[11px] font-semibold uppercase tracking-wide text-tg-muted flex items-center justify-between gap-2"
                                 :class="{ 'border-t border-tg-n700/50': filteredChats.length }">
                                 <span>Messages</span>
-                                <span v-if="messageSearch.results.length" class="normal-case tracking-normal font-normal">{{ messageSearch.results.length }}{{ messageSearch.hasMore ? '+' : '' }} {{ messageSearch.results.length === 1 && !messageSearch.hasMore ? 'message' : 'messages' }}</span>
+                                <search-result-nav variant="inline" context="message"
+                                    :current="messageSearch.index + 1"
+                                    :total="messageSearch.total"
+                                    :max="globalSearchLastIndex + 1"
+                                    :total-capped="messageSearch.total_capped"
+                                    :loading="messageSearch.loading && !messageSearch.total"
+                                    :error="!!messageSearch.error && !messageSearch.total"
+                                    @prev="globalSearchPrev" @next="globalSearchNext"></search-result-nav>
                             </div>
                             <div v-if="messageSearch.error" role="presentation" class="px-3 pb-2 text-sm text-tg-danger">{{ messageSearch.error }}</div>
                             <div v-else-if="!messageSearch.indexed" role="presentation" class="px-3 pb-2 text-sm text-tg-muted">Message search needs the full-text index. The backup builds it when it starts on 8.5 or later.</div>
@@ -7188,7 +7466,7 @@
                             <div v-for="(row, index) in messageSearch.results" :key="row.chat.ref + ':' + row.id"
                                 :id="`search-option-${filteredChats.length + index}`" role="option"
                                 :aria-selected="String(searchActiveIndex === filteredChats.length + index)"
-                                @click="leaveChangesFeed(); openMessageSearchResult(row)"
+                                @click="leaveChangesFeed(); selectGlobalMessageResult(row, index)"
                                 class="chat-row cursor-pointer transition-colors flex items-center"
                                 :class="{'ring-2 ring-inset ring-tg-focus': searchActiveIndex === filteredChats.length + index}">
                                 <div class="chat-avatar avatar-initials rounded-full flex items-center justify-center text-tg-avatar-fg shrink-0 overflow-hidden relative"
@@ -7901,8 +8179,21 @@
 
                     <!-- Messages - uses flex-col-reverse for instant scroll-to-bottom -->
                     <template v-else>
+                    <!-- Android's hashtag search tabs: This Chat / My Messages /
+                         All Chats. A tag query opens the list first; This Chat can
+                         switch to the full chat with the up/down controls. -->
+                    <div v-if="chatSearchTag" class="tag-search-tabs" role="tablist" aria-label="Tag search scope">
+                        <button v-for="t in chatSearchTagTabs" :key="t.key" type="button"
+                            @click="setChatSearchTagTab(t.key)"
+                            :disabled="t.key === 'chat' && !selectedChat"
+                            :aria-selected="chatSearchTagTab === t.key ? 'true' : 'false'"
+                            class="folder-tab" :class="{ 'is-active': chatSearchTagTab === t.key }">
+                            {{ t.label }}
+                        </button>
+                    </div>
                     <div class="flex-1 relative min-h-0">
-                    <div ref="messagesContainer" class="h-full overflow-y-auto flex flex-col-reverse messages-scroll" @scroll="handleScroll">
+                    <div ref="messagesContainer" class="h-full overflow-y-auto flex flex-col-reverse messages-scroll"
+                        :class="{ 'chat-search-bottom-pad': chatSearchPanelOn() && !chatSearchListOpen }" @scroll="handleScroll">
                         <div v-if="loading && messages.length === 0" class="text-center py-4">
                             <span class="pane-note text-sm">Loading messages...</span>
                         </div>
@@ -8916,6 +9207,82 @@
                             {{ unseenMessageCount > 99 ? '99+' : unseenMessageCount }}
                         </span>
                     </button>
+
+                    <!-- Android's "Show as List": the compact result rows are
+                         a dedicated list, so selecting one can never open a photo
+                         or a hashtag by accident. -->
+                    <div v-if="chatSearchPanelOn() && chatSearchListOpen && !showMediaGallery && !showPinnedOnly"
+                        ref="chatSearchResults" class="chat-search-results-overlay" role="list" aria-label="Search results">
+                        <div class="chat-search-results-list">
+                            <button v-for="(msg, index) in chatSearchListRows" :key="msg.id" type="button"
+                                class="chat-search-result-row" role="listitem"
+                                :aria-label="`Open result ${index + 1} of ${formatCount(messageSearchTotal)}, ${chatSearchListTitle(msg)}`"
+                                @click="selectChatSearchListResult(index)">
+                                <span class="chat-search-result-avatar" :style="{ background: chatSearchListAvatarFill(msg) }" aria-hidden="true">
+                                    <img v-if="msg.sender_avatar_url" :src="msg.sender_avatar_url" loading="lazy" alt=""
+                                        @error="msg.sender_avatar_url = null">
+                                    <template v-else>{{ chatSearchListInitial(msg) }}</template>
+                                </span>
+                                <span class="chat-search-result-main">
+                                    <span class="chat-search-result-head">
+                                        <span class="chat-search-result-name">{{ chatSearchListTitle(msg) }}</span>
+                                        <span class="chat-search-result-date">{{ formatDate(msg.date) }} · {{ formatTime(msg.date) }}</span>
+                                    </span>
+                                    <span class="chat-search-result-text" dir="auto"
+                                        v-html="searchSnippetHtml(chatSearchRowText(msg), messageSearchQuery.value)"></span>
+                                </span>
+                            </button>
+                            <div v-if="chatSearchListHasMore" class="chat-search-results-more">
+                                <button type="button" class="tg-text-btn" :disabled="chatSearchListLoading" @click="loadChatSearchListMore()">
+                                    {{ chatSearchListLoading ? 'Loading…' : 'Load more' }}
+                                </button>
+                            </div>
+                            <div v-if="!chatSearchListRows.length && !chatSearchListLoading" class="flex justify-center py-8" role="status">
+                                <span class="pane-note-plain">No results</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Android's search panel sits under the message list, above
+                         the input (this viewer has no input, so at the pane's edge). -->
+                    <div v-if="chatSearchPanelOn() && !showMediaGallery && !showPinnedOnly" class="chat-search-panel">
+                        <div class="chat-search-panel-inner">
+                            <span v-if="chatSearchListOpen" class="chat-search-panel-count">{{ messageSearchTotal ? `${formatCount(messageSearchTotal)}${messageSearchTotalCapped ? '+' : ''} results` : (messageSearchTotalLoading ? '…' : 'No results') }}</span>
+                            <search-result-nav v-else variant="panel" context="search" :show-arrows="false"
+                                :current="messageSearchIndex + 1"
+                                :total="messageSearchTotal"
+                                :max="messageSearchTotal"
+                                :total-capped="messageSearchTotalCapped"
+                                :loading="messageSearchTotalLoading"
+                                :error="messageSearchCountError"
+                               ></search-result-nav>
+                            <button v-if="!chatSearchTag || chatSearchTagTab === 'chat'" type="button"
+                                class="chat-search-list-toggle"
+                                :disabled="messageSearchTotalLoading || !messageSearchTotal"
+                                @click="toggleChatSearchList">{{ chatSearchListOpen ? 'Show as Chat' : 'Show as List' }}</button>
+                        </div>
+                    </div>
+
+                    <!-- Android's floating previous/next controls, only in chat mode. -->
+                    <div v-if="chatSearchPanelOn() && !chatSearchListOpen && !showMediaGallery && !showPinnedOnly"
+                        class="chat-search-nav-buttons" role="group" aria-label="Search result navigation">
+                        <!-- Official direction: the up control goes to the older
+                             result (position + 1), the down control to the newer one
+                             (position - 1). At the newest hit the down control is off;
+                             at the oldest the up control is off. -->
+                        <button type="button" class="chat-search-nav-button"
+                            :disabled="messageSearchTotalLoading || !messageSearchTotal || messageSearchIndex >= messageSearchTotal - 1"
+                            @click="searchResultNext" aria-label="Previous search result" title="Previous result">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>
+                        </button>
+                        <button type="button" class="chat-search-nav-button"
+                            :disabled="messageSearchTotalLoading || messageSearchIndex <= 0"
+                            @click="searchResultPrev" aria-label="Next search result" title="Next result">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                        </button>
+                    </div>
                     </div>
                     </template>
                 </template>
@@ -9713,51 +10080,6 @@
         </div>
 
         <!-- Admin Panel (v7.0.0) -->
-        <!-- Tag view: #hashtag / $cashtag click-through (official-app tab structure).
-             The dialog shape, folder tabs, and rows drawn like the sidebar's search
-             hits. -->
-        <div v-if="tagView" class="tg-dialog-scrim is-sheet" @click.self="closeTagView()">
-            <div role="dialog" aria-modal="true" aria-labelledby="tag-view-title"
-                class="tag-dialog tg-dialog max-w-lg max-h-[80vh] flex flex-col overflow-hidden">
-                <div class="tg-dialog-head !pb-2">
-                    <span id="tag-view-title" ref="tagViewTitle" tabindex="-1" class="tg-dialog-title truncate focus:outline-none">{{ tagView.tag }}</span>
-                    <button type="button" @click="closeTagView()" aria-label="Close tag search" title="Close" class="tg-icon-btn -mr-2 -mt-2">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
-                    </button>
-                </div>
-                <div class="flex px-3 border-b border-tg-border">
-                    <button v-for="t in tagTabs" :key="t.key" type="button" @click="setTagTab(t.key)"
-                        :disabled="t.key === 'chat' && !selectedChat"
-                        :aria-pressed="tagView.tab === t.key ? 'true' : 'false'"
-                        class="folder-tab" :class="{ 'is-active': tagView.tab === t.key }">
-                        {{ t.label }}
-                    </button>
-                </div>
-                <div class="overflow-y-auto flex-1 min-h-[8rem] p-1.5">
-                    <div v-if="tagView.loading && !tagView.results.length" class="flex justify-center py-8" role="status"><span class="pane-note-plain">Loading…</span></div>
-                    <div v-else-if="tagView.error" class="warning-row rounded-lg" role="status">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
-                        <span class="min-w-0 flex-1">{{ tagView.error }}</span>
-                    </div>
-                    <div v-else-if="!tagView.results.length" class="flex justify-center py-8" role="status"><span class="pane-note-plain">No messages with {{ tagView.tag }}</span></div>
-                    <button v-for="r in tagView.results" :key="r.chat_ref + ':' + r.id" type="button" @click="openTagResult(r)"
-                        class="gallery-row w-full text-left !items-start">
-                        <span class="min-w-0 flex-1">
-                            <span class="flex items-baseline justify-between gap-2">
-                                <span class="truncate text-[15px] leading-5 font-semibold text-tg-ink">{{ tagView.tab === 'chat' ? (r.sender_name || '') : r.chat_title }}</span>
-                                <span class="shrink-0 text-xs text-tg-muted" :title="formatDateTitle(r.date)">{{ formatDate(r.date) }}</span>
-                            </span>
-                            <span class="block text-[13px] leading-[18px] text-tg-muted line-clamp-2 break-words" dir="auto">{{ r.text }}</span>
-                        </span>
-                    </button>
-                    <div v-if="tagView.has_more" class="flex justify-center p-2">
-                        <button type="button" @click="loadTagResults(false)" :disabled="tagView.loading" class="tg-text-btn">Load more</button>
-                    </div>
-                    <p v-if="tagView.truncated" class="tg-note text-center">The search stopped early; older matches may exist.</p>
-                </div>
-            </div>
-        </div>
-
         <!-- Admin settings (the owner): a 640px dialog in the look of Telegram
              Desktop's settings, a full page with a back arrow on a phone. Four
              folder tabs; each list is rows with icon buttons, each form opens in
@@ -10109,6 +10431,90 @@
     <script>
         const { createApp, ref, computed, onMounted, onUpdated, watch, nextTick } = Vue
 
+        // Search result navigation, shared by the chat search, the sidebar's
+        // Messages list and the tag view. It shows the current hit, its total
+        // and the Previous/Next buttons that move through those results.
+        const formatResultNumber = (value) => Number(value || 0).toLocaleString('en-US')
+
+        const SearchResultNav = {
+            props: {
+                current: { type: Number, default: 0 },
+                total: { type: Number, default: 0 },
+                max: { type: Number, default: 0 },
+                totalCapped: { type: Boolean, default: false },
+                loading: { type: Boolean, default: false },
+                error: { type: Boolean, default: false },
+                variant: { type: String, default: 'inline' },
+                context: { type: String, default: 'search' },
+                showArrows: { type: Boolean, default: true },
+            },
+            emits: ['prev', 'next'],
+            computed: {
+                limit() {
+                    if (!this.total) return 0
+                    const max = Number(this.max)
+                    return Math.min(this.total, Number.isFinite(max) && max > 0 ? max : this.total)
+                },
+                displayCurrent() {
+                    if (!this.limit) return 0
+                    return Math.max(1, Math.min(this.current, this.limit))
+                },
+                label() {
+                    if (this.loading) return '…'
+                    if (this.error) return 'Result count unavailable'
+                    if (!this.total) return 'No results'
+                    return `${this.displayCurrent} of ${this.totalText}`
+                },
+                totalText() {
+                    return `${formatResultNumber(this.total)}${this.totalCapped ? '+' : ''}`
+                },
+                contextLabel() {
+                    return ({ search: 'search', message: 'message', tag: 'tag' })[this.context] || 'search'
+                },
+                prevAria() {
+                    return `Previous ${this.contextLabel} result`
+                },
+                nextAria() {
+                    return `Next ${this.contextLabel} result`
+                },
+                prevDisabled() {
+                    return this.loading || !this.limit || this.displayCurrent <= 1
+                },
+                nextDisabled() {
+                    return this.loading || !this.limit || this.displayCurrent >= this.limit
+                },
+            },
+            methods: {
+                onPrev() {
+                    if (!this.prevDisabled) this.$emit('prev')
+                },
+                onNext() {
+                    if (!this.nextDisabled) this.$emit('next')
+                },
+            },
+            template: `
+                <div class="search-result-nav" :class="'is-' + variant" role="group"
+                    :aria-label="variant === 'inline' ? 'Message result navigation' : 'Search result navigation'">
+                    <span class="search-result-current" role="status" aria-live="polite" aria-atomic="true">
+                        <span class="search-result-label">{{ label }}</span>
+                    </span>
+                    <span v-if="showArrows" class="search-result-buttons">
+                        <button type="button" class="tg-icon-btn" @click="onPrev" :disabled="prevDisabled"
+                            :aria-label="prevAria" title="Previous result">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                        </button>
+                        <button type="button" class="tg-icon-btn" @click="onNext" :disabled="nextDisabled"
+                            :aria-label="nextAria" title="Next result">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+                        </button>
+                    </span>
+                </div>
+            `,
+        }
+
+
         createApp({
             setup() {
                 const chats = ref([])
@@ -10313,9 +10719,29 @@
                 // would announce nothing. Clicks on the row's own controls (links, media, the
                 // sender avatar, buttons) keep their meaning and do not select.
                 const selectMessage = (msg, event) => {
-                    if (!showInfoPanel.value) return
                     if (event?.target?.closest?.('a, button, video, audio, input, select, textarea, [role="button"]')) return
                     if (window.getSelection?.()?.toString()) return  // the click that ends a text selection is not a choice
+                    if (messageFilterOn()) {
+                        // Deleted/edited lists ARE the search result list: row N is hit N.
+                        const hitIndex = messages.value.findIndex(item => item.id === msg.id)
+                        if (hitIndex >= 0) {
+                            messageSearchNavSeq++
+                            messageSearchIndex.value = hitIndex
+                            const query = messageSearchQuery.value.trim()
+                            messageHighlight.value = query ? { query, messageId: msg.id } : null
+                        }
+                    } else if (messageSearchActive()) {
+                        // Android chat mode: a click on one of the highlighted hits
+                        // moves the counter to that hit; other messages leave it alone.
+                        const query = messageSearchQuery.value.trim()
+                        const hitIndex = chatSearchHits.value.findIndex(item => item.id === msg.id)
+                        if (hitIndex >= 0) {
+                            messageSearchNavSeq++
+                            messageSearchIndex.value = hitIndex
+                            messageHighlight.value = query ? { query, messageId: null } : null
+                        }
+                    }
+                    if (!showInfoPanel.value) return
                     selectedMessage.value = msg
                 }
                 // The arrow keys walk the rendered rows. The pane is flex-col-reverse: the DOM's
@@ -10562,9 +10988,13 @@
                 const searchActive = computed(() => searchQuery.value.trim().length > 0)
                 const searchActiveIndex = ref(-1)
                 const searchInput = ref(null)
-                const messageSearch = ref({ results: [], loading: false, hasMore: false, error: '', truncated: false, indexed: true })
+                const messageSearch = ref({ results: [], loading: false, hasMore: false, error: '', truncated: false, indexed: true, total: 0, total_capped: false, index: 0 })
                 // The API caps offset at 5000: past it the search must be refined, not paged.
                 const MESSAGE_SEARCH_MAX_OFFSET = 5000
+                // The last hit the Messages navigator can actually load. The reported
+                // total may be larger (capped counts) or reach past the offset cap.
+                const globalSearchLastIndex = computed(() =>
+                    Math.max(0, Math.min(messageSearch.value.total - 1, MESSAGE_SEARCH_MAX_OFFSET - 1)))
                 const messageSearchSentinel = ref(null)
                 let searchGeneration = 0  // one counter for both halves: chats and messages
                 let messageSearchObserver = null
@@ -10576,9 +11006,40 @@
                 // Its "Edited only" twin: the chat's edited messages, the same way.
                 // The two modes never hold at once.
                 const editedOnly = ref(false)
-                // Whether the list shows a filtered set (a search, or the deleted or
-                // the edited messages only) rather than the chat's timeline.
-                const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value
+                // Whether the message list itself is filtered. A text search is NOT a
+                // filter any more: as in Telegram Android, chat mode keeps the whole
+                // timeline and just scrolls/highlights the hit. Only the deleted/edited
+                // lists replace the timeline.
+                const messageFilterOn = () => deletedOnly.value || editedOnly.value
+                const messageSearchActive = () => !!messageSearchQuery.value.trim()
+                const chatSearchPanelOn = () => messageSearchActive() || messageFilterOn()
+                // The chat search's result navigator: total comes from the same
+                // filters the page uses, and the index walks the loaded result
+                // pages, loading older ones as needed.
+                const messageSearchTotal = ref(0)
+                const messageSearchTotalCapped = ref(false)
+                const messageSearchTotalLoading = ref(false)
+                const messageSearchCountError = ref(false)
+                const messageSearchIndex = ref(0)
+                let messageSearchCountSeq = 0
+                let messageSearchNavSeq = 0
+                // Chat-mode search hits, separate from the timeline. Android keeps the
+                // whole chat on screen and this list behind the down/up controls and
+                // the "Show as List" rows.
+                const chatSearchHits = ref([])
+                const chatSearchHitsHasMore = ref(false)
+                const chatSearchHitsLoading = ref(false)
+                let chatSearchHitsSeq = 0
+                const chatSearchTag = ref(null)
+                const chatSearchTagTabs = [
+                    { key: 'chat', label: 'This chat' },
+                    { key: 'mine', label: 'My messages' },
+                    { key: 'all', label: 'All chats' },
+                ]
+                const chatSearchTagTab = ref('chat')
+                const chatSearchListRows = computed(() => messageFilterOn() ? messages.value : chatSearchHits.value)
+                const chatSearchListHasMore = computed(() => messageFilterOn() ? hasMore.value : chatSearchHitsHasMore.value)
+                const chatSearchListLoading = computed(() => messageFilterOn() ? loading.value : chatSearchHitsLoading.value)
                 // The deleted messages the reader opened with Show, for this session:
                 // "chatId:messageId" keys. A deleted message is folded to one line
                 // until it is opened here, reached by a jump, or found by a search.
@@ -11076,6 +11537,9 @@
                 const resetMessagePagination = () => {
                     page.value = 0
                     hasMore.value = true
+                    messageSearchTotal.value = 0
+                    messageSearchTotalCapped.value = false
+                    messageSearchIndex.value = 0
                     oldestMessageCursor = null
                     loadFailureStreak = 0
                     messagesLoadError.value = false
@@ -11467,7 +11931,12 @@
                         state.results = append ? state.results.concat(rows) : rows
                         state.hasMore = Boolean(data.has_more)
                         state.indexed = data.indexed !== false
-                        if (!append) state.truncated = false
+                        state.total = Number(data.total) || 0
+                        state.total_capped = Boolean(data.total_capped)
+                        if (!append) {
+                            state.truncated = false
+                            state.index = 0
+                        }
                         await nextTick()
                         if (generation === searchGeneration) observeMessageSearchSentinel()
                     } catch (e) {
@@ -11507,7 +11976,7 @@
                     searchResults.value = []
                     searchLoading.value = false
                     searchActiveIndex.value = -1
-                    messageSearch.value = { results: [], loading: false, hasMore: false, error: '', truncated: false, indexed: true }
+                    messageSearch.value = { results: [], loading: false, hasMore: false, error: '', truncated: false, indexed: true, total: 0, total_capped: false, index: 0 }
                     if (messageSearchObserver) {
                         messageSearchObserver.disconnect()
                         messageSearchObserver = null
@@ -11559,8 +12028,54 @@
                         return
                     }
                     const row = messageSearch.value.results[index - chatCount]
-                    if (row) openMessageSearchResult(row)
+                    if (row) selectGlobalMessageResult(row, index - chatCount)
                 }
+
+                // The Messages section has its own Previous/Next, so a hit can be
+                // visited without leaving the search; the loaded page grows as needed.
+                let globalSearchNavSeq = 0
+                const selectGlobalMessageResult = async (row, index) => {
+                    if (!row) return
+                    const state = messageSearch.value
+                    // Choosing a row cancels any arrow navigation still loading
+                    // its own target; the row the reader clicked owns the view.
+                    globalSearchNavSeq++
+                    state.index = Math.max(0, Math.min(index, Math.max(0, state.results.length - 1)))
+                    searchActiveIndex.value = filteredChats.value.length + state.index
+                    await openMessageSearchResult(row)
+                }
+                const openGlobalMessageAt = async (index) => {
+                    const state = messageSearch.value
+                    // The offset API cannot page past 5,000, so the last reachable
+                    // hit is the boundary even when the reported total is larger.
+                    const lastReachable = Math.min(state.total - 1, MESSAGE_SEARCH_MAX_OFFSET - 1)
+                    if (index < 0 || index > lastReachable) return
+                    const target = index
+                    // As in the chat search: the counter moves first so repeated
+                    // clicks stack, and only the latest navigation opens its hit.
+                    state.index = target
+                    searchActiveIndex.value = filteredChats.value.length + target
+                    const seq = ++globalSearchNavSeq
+                    let guard = 0
+                    while (target >= state.results.length && state.hasMore &&
+                        seq === globalSearchNavSeq && guard++ < 300) {
+                        if (state.loading) {
+                            await new Promise((resolve) => setTimeout(resolve, 50))
+                        } else {
+                            await runMessageSearch(true)
+                        }
+                    }
+                    if (seq !== globalSearchNavSeq) return
+                    const row = state.results[target]
+                    if (!row) {
+                        if (state.results.length) state.index = state.results.length - 1
+                        searchActiveIndex.value = filteredChats.value.length + state.index
+                        return
+                    }
+                    await openMessageSearchResult(row)
+                }
+                const globalSearchPrev = () => openGlobalMessageAt(messageSearch.value.index - 1)
+                const globalSearchNext = () => openGlobalMessageAt(messageSearch.value.index + 1)
 
                 // The results stay in the sidebar while the message opens, so the next
                 // hit is one click away — the official clients keep them too.
@@ -11628,11 +12143,11 @@
                 // A window of the message around its first matching word, with every
                 // matched word emphasised. Escaping happens per piece AFTER matching,
                 // so a query can never see (or split) an entity the escaper produced.
-                const searchSnippetHtml = (text) => {
+                const searchSnippetHtml = (text, query = searchQuery.value) => {
                     const raw = (text || '').replace(/\s+/g, ' ').trim()
                     if (!raw) return ''
                     const WINDOW = 180
-                    const pattern = searchMatchPattern(searchQuery.value)
+                    const pattern = searchMatchPattern(query)
                     if (!pattern) return escapeHtml(raw.slice(0, WINDOW)) + (raw.length > WINDOW ? '…' : '')
                     const first = searchMatchRanges(raw, pattern)[0]
                     const start = first && first[0] > 60 ? first[0] - 40 : 0
@@ -13201,99 +13716,20 @@
                 // chat list (the listener is registered before the first await below,
                 // so it hears clicks from the very start). Until the app can act on a
                 // click it is parked here, then replayed exactly once — never dropped.
-                // ---- Tag view: #hashtag / $cashtag click-through ----
-                // Official-app tab structure mapped onto an archive: This Chat /
-                // My Messages (the archive's outgoing side) / All Chats.
-                const tagTabs = [
-                    { key: 'chat', label: 'This chat' },
-                    { key: 'mine', label: 'My messages' },
-                    { key: 'all', label: 'All chats' },
-                ]
-                const tagView = ref(null)
-                const openTagView = (tag) => {
+                const openChatTagSearch = async (tag) => {
                     if (!tag) return
-                    tagView.value = {
-                        tag,
-                        tab: selectedChat.value ? 'chat' : 'all',
-                        results: [], loading: false, has_more: false, truncated: false,
-                        offset: 0, error: null, gen: 0,
-                    }
-                    loadTagResults(true)
-                }
-                const closeTagView = () => { tagView.value = null }
-                // Like every modal dialog: focus goes in when it opens (its title),
-                // Tab stays inside, Escape closes it from anywhere in it, and focus
-                // goes back to the tag that opened it.
-                const tagViewTitle = ref(null)
-                let tagViewTrigger = null
-                const handleTagViewKeydown = (event) => {
-                    if (!tagView.value || event.defaultPrevented) return
-                    if (event.key === 'Tab') {
-                        cycleTabWithin(document.querySelector('.tag-dialog'), event)
+                    if (selectedChat.value) {
+                        messageSearchQuery.value = tag
+                        chatSearchTagTab.value = 'chat'
+                        chatSearchOpen.value = true
+                        chatSearchListOpen.value = true
+                        await nextTick()
+                        await searchMessages()
                         return
                     }
-                    if (event.key !== 'Escape') return
-                    event.preventDefault()
-                    closeTagView()
-                }
-                watch(() => !!tagView.value, (open) => {
-                    if (open) {
-                        const active = document.activeElement
-                        tagViewTrigger = active instanceof HTMLElement && active !== document.body ? active : null
-                        document.addEventListener('keydown', handleTagViewKeydown)
-                        nextTick(() => tagViewTitle.value?.focus())
-                        return
-                    }
-                    document.removeEventListener('keydown', handleTagViewKeydown)
-                    const trigger = tagViewTrigger
-                    tagViewTrigger = null
-                    nextTick(() => { if (trigger?.isConnected) trigger.focus() })
-                })
-                const setTagTab = (tab) => {
-                    const view = tagView.value
-                    if (!view || view.tab === tab) return
-                    if (tab === 'chat' && !selectedChat.value) return
-                    Object.assign(view, { tab, results: [], offset: 0, has_more: false, truncated: false, error: null })
-                    loadTagResults(true)
-                }
-                const loadTagResults = async (reset) => {
-                    const view = tagView.value
-                    if (!view) return
-                    // A reset (open or tab switch) supersedes whatever is in
-                    // flight: bump the generation so the old response, which
-                    // still holds the same view object, cannot land under the
-                    // new tab. Only a load-more yields to an active request.
-                    if (view.loading && !reset) return
-                    const gen = ++view.gen
-                    const current = () => tagView.value === view && view.gen === gen
-                    view.loading = true
-                    try {
-                        const params = new URLSearchParams({
-                            scope: view.tab,
-                            limit: '50',
-                            offset: String(reset ? 0 : view.offset),
-                        })
-                        if (view.tab === 'chat' && selectedChat.value) params.set('chat_ref', selectedChat.value.ref)
-                        const resp = await fetch(`/api/tags/${encodeURIComponent(view.tag)}?${params}`)
-                        if (!resp.ok) throw new Error(`tag search ${resp.status}`)
-                        const data = await resp.json()
-                        if (!current()) return
-                        view.results = reset ? data.results : view.results.concat(data.results)
-                        view.offset = view.results.length
-                        view.has_more = data.has_more
-                        view.truncated = Boolean(data.truncated)
-                    } catch (e) {
-                        if (current()) view.error = 'Could not load results'
-                    } finally {
-                        if (current()) view.loading = false
-                    }
-                }
-                const openTagResult = async (row) => {
-                    // The jump takes the reader to the result; focus going back to
-                    // the tag would scroll the list back to where it was.
-                    tagViewTrigger = null
-                    closeTagView()
-                    await openNotificationTarget(row.chat_ref, row.id)
+                    searchQuery.value = tag
+                    await nextTick()
+                    searchInput.value?.focus()
                 }
                 // One delegated listener: tag anchors are injected via v-html, so
                 // they cannot carry Vue handlers themselves.
@@ -13304,7 +13740,7 @@
                     // the spoiler handler below owns that first click.
                     if (link.closest('.tg-spoiler:not(.tg-spoiler-revealed)')) return
                     event.preventDefault()
-                    openTagView(link.dataset.tag)
+                    openChatTagSearch(link.dataset.tag)
                 })
                 // Spoilers are injected via v-html too — same delegated pattern.
                 const toggleSpoiler = (event) => {
@@ -13644,7 +14080,7 @@
                         case 'new_message':
                             // Add to messages if we're viewing that chat/topic (deduplicate by ID)
                             if (selectedChat.value?.ref === data.chat_ref && data.message?.id != null && messageBelongsToCurrentTopic(data.message)) {
-                                if (viewingPinnedWindow.value || messageFilterOn()) {
+                                if (viewingPinnedWindow.value || messageFilterOn() || messageSearchActive()) {
                                     // Mirror the realtime-poll guard (#213): a detached jump window
                                     // must not grow live-tail rows (the near-bottom autoscroll below
                                     // would snap the view back to newest), and a search view must not
@@ -15407,14 +15843,14 @@
                     if (showMediaGallery.value) showMediaGallery.value = false
                     if (showInfoPanel.value) closeInfoPanel()
                     if (showPinnedOnly.value) closePinnedView()
-                    if (chatSearchOpen.value || messageFilterOn()) closeChatSearch()
+                    if (chatSearchOpen.value || chatSearchPanelOn()) closeChatSearch()
                     selectedChat.value = null
                     selectedPaneTopic.value = null
                     selectedMessage.value = null
                     stopMessageRefresh()
                 }
 
-                const loadMessagesAroundId = async (messageId, externalGuard = null) => {
+                const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) => {
                     if (!selectedChat.value) return false
                     // Same stale-response idiom as selectChat/selectTopic: bump chatVersion so
                     // in-flight polls/loads for the previous view discard themselves, and re-check
@@ -15469,7 +15905,7 @@
                         await nextTick()
                         if (!isCurrentIntent()) return
                         setupMessagesScrollObserver()
-                        const found = await scrollToMessage(messageId)
+                        const found = await scrollToMessage(messageId, instant)
                         if (!isCurrentIntent()) return
                         return found
                     } catch (e) {
@@ -16131,7 +16567,7 @@
                 // Check for new messages and deletions
                 let isRefreshing = false
                 const checkForNewMessages = async () => {
-                    if (!selectedChat.value || isRefreshing || messageFilterOn() || viewingPinnedWindow.value) return
+                    if (!selectedChat.value || isRefreshing || messageFilterOn() || messageSearchActive() || viewingPinnedWindow.value) return
 
                     isRefreshing = true
                     const myVersion = chatVersion
@@ -16420,7 +16856,10 @@
                     loadNewerMessages()
                 }
 
-                const searchMessages = async () => {
+                // The deleted/edited lists still replace the timeline, exactly as before.
+                // A plain text search does not: that is the Android chat mode, handled by
+                // startChatSearch below.
+                const searchFilteredMessages = async () => {
                     // Invalidate in-flight polls/loads: their post-await guards check chatVersion,
                     // so bumping it here keeps unfiltered rows out of fresh search results.
                     chatVersion++
@@ -16430,13 +16869,342 @@
                     loading.value = false
                     messages.value = []
                     resetMessagePagination()
+                    chatSearchHits.value = []
+                    chatSearchHitsHasMore.value = false
+                    chatSearchHitsLoading.value = false
+                    chatSearchHitsSeq++
+                    chatSearchTag.value = null
+                    chatSearchTagTab.value = 'chat'
+                    messageSearchIndex.value = 0
+                    messageSearchTotal.value = 0
+                    messageSearchTotalCapped.value = false
+                    messageSearchCountError.value = false
+                    messageSearchNavSeq++
+                    chatSearchListOpen.value = false
+                    // Only a filtered view has a total to wait for. Set before the
+                    // request so the bar says it is counting, never "No results".
+                    messageSearchTotalLoading.value = chatSearchPanelOn()
                     // Every row the filter shows matched this query: mark the words in each.
                     // Set before the load so the marks land as soon as the rows render, on
                     // this page and every page the scroll loads after it.
                     const query = messageSearchQuery.value.trim()
                     messageHighlight.value = query ? { query, messageId: null } : null
+                    if (chatSearchPanelOn()) void loadMessageSearchTotal()
                     await loadMessages()
                 }
+
+                const chatSearchTagForQuery = (query) => {
+                    const value = (query || '').trim()
+                    const match = /^([#$])([\p{L}\p{N}_]+)$/u.exec(value)
+                    return match && isTagToken(match[1], match[2]) ? value : null
+                }
+                const loadChatSearchHitsPage = async (expectedSeq = chatSearchHitsSeq) => {
+                    const chat = selectedChat.value
+                    const query = messageSearchQuery.value.trim()
+                    const tag = chatSearchTag.value
+                    if (!chat || !query || !messageSearchActive()) return false
+                    if (chatSearchHitsLoading.value) return false
+                    if (chatSearchHits.value.length && !chatSearchHitsHasMore.value) return false
+                    const offset = chatSearchHits.value.length
+                    chatSearchHitsLoading.value = true
+                    try {
+                        let rows = []
+                        if (tag) {
+                            const tab = chatSearchTagTab.value
+                            const params = new URLSearchParams({
+                                scope: tab, limit: '50', offset: String(offset),
+                            })
+                            if (tab === 'chat') params.set('chat_ref', chat.ref)
+                            const res = await fetch(`/api/tags/${encodeURIComponent(tag)}?${params}`, { credentials: 'include' })
+                            if (!res.ok) throw new Error(`tag hits ${res.status}`)
+                            const payload = await res.json()
+                            rows = payload.results || []
+                            if (expectedSeq !== chatSearchHitsSeq || !messageSearchActive() ||
+                                messageSearchQuery.value.trim() !== query || chatSearchTag.value !== tag ||
+                                chatSearchTagTab.value !== tab || selectedChat.value?.ref !== chat.ref) {
+                                return false
+                            }
+                            if (!offset) {
+                                messageSearchTotal.value = Number(payload.total) || 0
+                                messageSearchTotalCapped.value = Boolean(payload.total_capped)
+                                messageSearchTotalLoading.value = false
+                            }
+                        } else {
+                            const params = new URLSearchParams({ search: query, limit: '50', offset: String(offset) })
+                            const topicId = activeTopicId()
+                            if (topicId != null) params.set('topic_id', String(topicId))
+                            const res = await fetch(
+                                `/api/chats/${encodeURIComponent(chat.ref)}/messages?${params}`,
+                                { credentials: 'include' },
+                            )
+                            if (!res.ok) throw new Error(`search hits ${res.status}`)
+                            const payload = await res.json()
+                            rows = Array.isArray(payload) ? payload : (payload.messages || [])
+                            if (expectedSeq !== chatSearchHitsSeq || !messageSearchActive() ||
+                                messageSearchQuery.value.trim() !== query || chatSearchTag.value !== null ||
+                                selectedChat.value?.ref !== chat.ref) {
+                                return false
+                            }
+                        }
+                        chatSearchHits.value = offset ? chatSearchHits.value.concat(rows) : rows
+                        chatSearchHitsHasMore.value = rows.length === 50 &&
+                            (!messageSearchTotal.value || chatSearchHits.value.length < messageSearchTotal.value)
+                        return rows.length > 0
+                    } catch (e) {
+                        if (expectedSeq === chatSearchHitsSeq) {
+                            chatSearchHitsHasMore.value = false
+                            if (chatSearchTag.value) {
+                                messageSearchTotalLoading.value = false
+                                messageSearchCountError.value = true
+                            }
+                        }
+                        console.error('Chat search hits failed:', e?.message || e)
+                        return false
+                    } finally {
+                        if (expectedSeq === chatSearchHitsSeq && messageSearchQuery.value.trim() === query) {
+                            chatSearchHitsLoading.value = false
+                        }
+                    }
+                }
+
+                // Android's chat mode: keep the whole timeline, load around the first
+                // hit, and let the up/down controls walk the hit list behind it.
+                const startChatSearch = async () => {
+                    const chat = selectedChat.value
+                    const query = messageSearchQuery.value.trim()
+                    if (!chat || !query) return
+                    const seq = ++chatSearchHitsSeq
+                    const wasTag = !!chatSearchTag.value
+                    messageSearchNavSeq++
+                    messageSearchIndex.value = 0
+                    messageSearchTotal.value = 0
+                    messageSearchTotalCapped.value = false
+                    messageSearchCountError.value = false
+                    messageSearchTotalLoading.value = true
+                    chatSearchHits.value = []
+                    chatSearchHitsHasMore.value = true
+                    chatSearchHitsLoading.value = false
+                    messageHighlight.value = null
+                    const tag = chatSearchTagForQuery(query)
+                    chatSearchTag.value = tag
+                    if (tag) {
+                        // Android opens hashtag search in list mode, on This Chat.
+                        if (!wasTag) chatSearchTagTab.value = selectedChat.value ? 'chat' : 'all'
+                        chatSearchListOpen.value = true
+                        // The tag API returns the exact-token total with its first page.
+                        await loadChatSearchHitsPage(seq)
+                    } else {
+                        chatSearchTagTab.value = 'chat'
+                        chatSearchListOpen.value = false
+                        const countPromise = loadMessageSearchTotal()
+                        await loadChatSearchHitsPage(seq)
+                        await countPromise
+                    }
+                    if (seq !== chatSearchHitsSeq || !messageSearchActive() ||
+                        messageSearchQuery.value.trim() !== query) return
+                    if (tag) {
+                        // The list is the destination; Show as Chat loads context.
+                        return
+                    }
+                    if (!chatSearchHits.value.length) {
+                        // No hit: leave the timeline where it is, with "No results"
+                        // in the panel (the count has settled by now).
+                        messageHighlight.value = null
+                        return
+                    }
+                    await goToSearchResult(0)
+                }
+
+                const clearChatSearchView = async () => {
+                    const myVersion = ++chatVersion
+                    chatSearchHitsSeq++
+                    messageSearchNavSeq++
+                    chatSearchHits.value = []
+                    chatSearchHitsHasMore.value = false
+                    chatSearchHitsLoading.value = false
+                    chatSearchTag.value = null
+                    chatSearchTagTab.value = 'chat'
+                    chatSearchListOpen.value = false
+                    messageSearchIndex.value = 0
+                    messageSearchTotal.value = 0
+                    messageSearchTotalCapped.value = false
+                    messageSearchCountError.value = false
+                    messageSearchTotalLoading.value = false
+                    messageHighlight.value = null
+                    loading.value = false
+                    messages.value = []
+                    resetMessagePagination()
+                    await loadMessages()
+                    if (chatVersion !== myVersion) return
+                    await nextTick()
+                    if (chatVersion !== myVersion) return
+                    setupMessagesScrollObserver()
+                    startMessageRefresh()
+                    scrollToBottom()
+                }
+
+                const searchMessages = async () => {
+                    if (messageFilterOn()) return searchFilteredMessages()
+                    if (messageSearchActive()) return startChatSearch()
+                    return clearChatSearchView()
+                }
+
+                const loadMessageSearchTotal = async () => {
+                    const chat = selectedChat.value
+                    const query = messageSearchQuery.value.trim()
+                    const topicId = activeTopicId()
+                    const deleted = deletedOnly.value
+                    const edited = editedOnly.value
+                    if (!chat || !chatSearchPanelOn()) {
+                        messageSearchTotal.value = 0
+                        messageSearchTotalCapped.value = false
+                        messageSearchTotalLoading.value = false
+                        messageSearchCountError.value = false
+                        return
+                    }
+                    const seq = ++messageSearchCountSeq
+                    messageSearchTotalLoading.value = true
+                    messageSearchCountError.value = false
+                    const params = new URLSearchParams()
+                    if (query) params.set('q', query)
+                    if (topicId != null) params.set('topic_id', String(topicId))
+                    if (deleted) params.set('deleted_only', 'true')
+                    if (edited) params.set('edited_only', 'true')
+                    try {
+                        const res = await fetch(
+                            `/api/chats/${encodeURIComponent(chat.ref)}/messages/search-count?${params}`,
+                            { credentials: 'include' },
+                        )
+                        if (!res.ok) throw new Error(`count ${res.status}`)
+                        const data = await res.json()
+                        if (seq !== messageSearchCountSeq || selectedChat.value?.ref !== chat.ref ||
+                            messageSearchQuery.value.trim() !== query ||
+                            deletedOnly.value !== deleted || editedOnly.value !== edited ||
+                            activeTopicId() !== topicId) return
+                        messageSearchTotal.value = Number(data.count) || 0
+                        messageSearchTotalCapped.value = false
+                        messageSearchTotalLoading.value = false
+                        messageSearchCountError.value = false
+                        if (messageSearchIndex.value >= messageSearchTotal.value) messageSearchIndex.value = 0
+                    } catch (e) {
+                        if (seq === messageSearchCountSeq) {
+                            messageSearchTotal.value = 0
+                            messageSearchTotalCapped.value = false
+                            messageSearchTotalLoading.value = false
+                            messageSearchCountError.value = true
+                        }
+                    }
+                }
+
+                const waitForMessagesIdle = async () => {
+                    let guard = 0
+                    while (loading.value && guard++ < 120) {
+                        await new Promise((resolve) => setTimeout(resolve, 50))
+                    }
+                }
+                const waitForNewerIdle = async () => {
+                    let guard = 0
+                    while (loadingNewer.value && guard++ < 120) {
+                        await new Promise((resolve) => setTimeout(resolve, 50))
+                    }
+                }
+
+                const goToSearchResult = async (index) => {
+                    if (messageSearchTotalLoading.value) return
+                    if (!chatSearchPanelOn() || !messageSearchTotal.value) return
+                    const target = Math.max(0, Math.min(index, messageSearchTotal.value - 1))
+                    // The counter moves at once, as in the official clients: a click
+                    // repeated before the page lands must count again, not be lost.
+                    const previousIndex = messageSearchIndex.value
+                    messageSearchIndex.value = target
+                    const seq = ++messageSearchNavSeq
+                    if (messageFilterOn()) {
+                        // Deleted/edited lists ARE the result list; the old paging walk.
+                        let guard = 0
+                        while (target >= messages.value.length && hasMore.value &&
+                            seq === messageSearchNavSeq && guard++ < 300) {
+                            await loadMoreMessages()
+                            await waitForMessagesIdle()
+                            if (seq !== messageSearchNavSeq) return
+                            if (target >= messages.value.length && !loading.value && !hasMore.value) break
+                        }
+                        if (seq !== messageSearchNavSeq) return
+                        const msg = messages.value[target]
+                        if (!msg) {
+                            if (messages.value.length) messageSearchIndex.value = messages.value.length - 1
+                            return
+                        }
+                        const query = messageSearchQuery.value.trim()
+                        messageHighlight.value = query ? { query, messageId: msg.id } : null
+                        await scrollToMessage(msg.id)
+                        return
+                    }
+                    // Chat mode: walk the hit list, then put that hit in its real
+                    // chat context instead of replacing the chat with search rows.
+                    if (!messageSearchActive()) return
+                    let guard = 0
+                    while (target >= chatSearchHits.value.length && chatSearchHitsHasMore.value &&
+                        seq === messageSearchNavSeq && guard++ < 300) {
+                        if (chatSearchHitsLoading.value) {
+                            await new Promise((resolve) => setTimeout(resolve, 50))
+                        } else {
+                            await loadChatSearchHitsPage()
+                        }
+                        if (seq !== messageSearchNavSeq) return
+                    }
+                    if (seq !== messageSearchNavSeq) return
+                    const hit = chatSearchHits.value[target]
+                    if (!hit) {
+                        if (chatSearchHits.value.length) messageSearchIndex.value = chatSearchHits.value.length - 1
+                        return
+                    }
+                    const query = messageSearchQuery.value.trim()
+                    const totalBefore = messageSearchTotal.value
+                    const cappedBefore = messageSearchTotalCapped.value
+                    messageHighlight.value = { query, messageId: null }
+                    let loadedHit = messages.value.some(item => item.id === hit.id)
+                    if (!loadedHit) {
+                        // First extend the timeline the way ordinary scrolling does:
+                        // older pages are appended above, newer pages below, so the
+                        // old view stays put and the target is reached with a scroll,
+                        // not by dropping a replacement window under the reader.
+                        const older = target > previousIndex
+                        let guard = 0
+                        if (older) {
+                            while (!messages.value.some(item => item.id === hit.id) &&
+                                hasMore.value && seq === messageSearchNavSeq && guard++ < 3) {
+                                await loadMoreMessages()
+                                await waitForMessagesIdle()
+                                if (seq !== messageSearchNavSeq) return
+                            }
+                        } else {
+                            while (!messages.value.some(item => item.id === hit.id) &&
+                                hasMoreNewer.value && seq === messageSearchNavSeq && guard++ < 3) {
+                                await loadNewerMessages()
+                                await waitForNewerIdle()
+                                if (seq !== messageSearchNavSeq) return
+                            }
+                        }
+                        loadedHit = messages.value.some(item => item.id === hit.id)
+                    }
+                    if (!loadedHit) {
+                        // The hit is beyond the pages worth walking in one step: load
+                        // its window and land instantly, without a visible sweep.
+                        await loadMessagesAroundId(hit.id, null, true)
+                        if (seq !== messageSearchNavSeq || !messageSearchActive() ||
+                            messageSearchQuery.value.trim() !== query) return
+                        messageSearchTotal.value = totalBefore
+                        messageSearchTotalCapped.value = cappedBefore
+                        messageSearchIndex.value = target
+                        messageHighlight.value = { query, messageId: null }
+                        await scrollToMessage(hit.id, true)
+                        return
+                    }
+                    await scrollToMessage(hit.id)
+                }
+
+                const searchResultPrev = () => goToSearchResult(messageSearchIndex.value - 1)
+                const searchResultNext = () => goToSearchResult(messageSearchIndex.value + 1)
 
                 // Every keystroke used to run searchMessages directly, and it defeats
                 // loadMessages' own in-flight gate by design, so a 10-character query issued
@@ -16447,10 +17215,13 @@
                 // The chat header's search: an icon that opens the field, in the bar
                 // on a wide screen and over the whole bar on a phone.
                 const chatSearchOpen = ref(false)
+                const chatSearchListOpen = ref(false)
+                const chatSearchResults = ref(null)
                 const chatSearchInput = ref(null)
                 const chatSearchButton = ref(null)
                 const openChatSearch = async () => {
                     chatSearchOpen.value = true
+                    chatSearchListOpen.value = false
                     await nextTick()
                     chatSearchInput.value?.focus()
                 }
@@ -16459,6 +17230,7 @@
                 // button disappear, and focus must not fall to the page.
                 const closeChatSearch = async () => {
                     chatSearchOpen.value = false
+                    chatSearchListOpen.value = false
                     if (messageSearchQuery.value || deletedOnly.value || editedOnly.value) {
                         messageSearchQuery.value = ''
                         deletedOnly.value = false
@@ -16470,15 +17242,11 @@
                 }
                 // An empty field folds back to its icon when focus leaves the search
                 // (the field and its close button); one holding a query stays open, so
-                // the filter it applies stays named. On a phone the open field covers
-                // the whole bar (Back, the title, the info button), so there it folds
-                // back even with a query: the filter stays, and the lit search icon
-                // says so. Focus moving between the two stays inside and changes nothing.
-                const PHONE_BAR_QUERY = '(max-width: 639px)'
+                // the filter it applies stays named — on a phone too, as in Telegram
+                // Android, where the search field stays in the top bar while searching.
                 const onChatSearchFocusOut = (event) => {
                     if (event.relatedTarget && event.currentTarget.contains(event.relatedTarget)) return
-                    const coversBar = window.matchMedia?.(PHONE_BAR_QUERY).matches
-                    if (!messageFilterOn() || coversBar) chatSearchOpen.value = false
+                    if (!chatSearchPanelOn()) chatSearchOpen.value = false
                 }
                 // Another chat or another topic opens with its header, not the last
                 // one's search: both reset the query.
@@ -16486,6 +17254,107 @@
                     chatSearchOpen.value = false
                     chatMenuOpen.value = false
                 })
+
+                const chatSearchRowText = (msg) => {
+                    const text = (msg?.text || '').trim()
+                    if (text) return text
+                    if (msg?.is_deleted) return deletedKindLabel(msg)
+                    if (msg?.media) {
+                        const kind = {
+                            photo: 'Photo', video: 'Video', voice: 'Voice message',
+                            audio: 'Audio', sticker: 'Sticker', poll: 'Poll',
+                            location: 'Location', contact: 'Contact',
+                        }[msg.media.type]
+                        if (kind) return kind
+                        return getMediaDisplayName(msg.media)
+                    }
+                    return 'No text'
+                }
+                const chatSearchScopeIsCrossChat = () =>
+                    !!chatSearchTag.value && chatSearchTagTab.value !== 'chat'
+                const chatSearchListTitle = (msg) => {
+                    if (chatSearchScopeIsCrossChat()) return msg.chat_title || msg.sender_name || 'Unknown'
+                    return getSenderName(msg)
+                }
+                const chatSearchListInitial = (msg) => {
+                    const name = chatSearchListTitle(msg)
+                    return name.split(/\s+/).filter(Boolean).map(part => part[0]).join('').slice(0, 2).toUpperCase() || '?'
+                }
+                const chatSearchListAvatarFill = (msg) => {
+                    if (chatSearchTag.value) return getSearchChatAvatarFill({ ref: msg.chat_ref || selectedChat.value?.ref })
+                    return getAvatarFill(msg)
+                }
+                const setChatSearchTagTab = async (tab) => {
+                    if (!chatSearchTag.value || chatSearchTagTab.value === tab) return
+                    if (tab === 'chat' && !selectedChat.value) return
+                    chatSearchTagTab.value = tab
+                    chatSearchOpen.value = true
+                    chatSearchListOpen.value = true
+                    messageHighlight.value = null
+                    messageSearchNavSeq++
+                    const seq = ++chatSearchHitsSeq
+                    messageSearchIndex.value = 0
+                    messageSearchTotal.value = 0
+                    messageSearchTotalCapped.value = false
+                    messageSearchCountError.value = false
+                    messageSearchTotalLoading.value = true
+                    chatSearchHits.value = []
+                    chatSearchHitsHasMore.value = true
+                    chatSearchHitsLoading.value = false
+                    await loadChatSearchHitsPage(seq)
+                }
+                const toggleChatSearchList = async () => {
+                    if (!chatSearchPanelOn() || messageSearchTotalLoading.value || !messageSearchTotal.value) return
+                    if (chatSearchScopeIsCrossChat()) return
+                    const opening = !chatSearchListOpen.value
+                    chatSearchListOpen.value = opening
+                    if (opening) {
+                        chatSearchOpen.value = true
+                        if (!chatSearchListRows.value.length && messageSearchTotal.value) {
+                            await (messageFilterOn() ? loadMessages() : loadChatSearchHitsPage())
+                        }
+                        await nextTick()
+                        chatSearchResults.value?.scrollTo?.({ top: 0 })
+                    } else if (chatSearchTag.value) {
+                        // This Chat's context has not been loaded while the list
+                        // was up; Show as Chat loads the current hit in it.
+                        await nextTick()
+                        await goToSearchResult(messageSearchIndex.value)
+                    }
+                }
+                const openCrossChatTagResult = async (row) => {
+                    if (!row?.chat_ref || row.id == null) return
+                    const query = chatSearchTag.value
+                    chatSearchListOpen.value = false
+                    chatSearchOpen.value = false
+                    messageSearchQuery.value = ''
+                    chatSearchTag.value = null
+                    chatSearchTagTab.value = 'chat'
+                    chatSearchHits.value = []
+                    messageSearchTotal.value = 0
+                    messageSearchTotalCapped.value = false
+                    messageSearchTotalLoading.value = false
+                    messageSearchCountError.value = false
+                    messageHighlight.value = null
+                    const opened = await openNotificationTarget(row.chat_ref, row.id)
+                    if (opened && query && selectedChat.value?.ref === row.chat_ref) {
+                        messageHighlight.value = { query, messageId: row.id }
+                    }
+                }
+                const selectChatSearchListResult = async (index) => {
+                    if (!chatSearchPanelOn()) return
+                    if (chatSearchScopeIsCrossChat()) {
+                        const row = chatSearchListRows.value[index]
+                        if (row) await openCrossChatTagResult(row)
+                        return
+                    }
+                    chatSearchListOpen.value = false
+                    await nextTick()
+                    await goToSearchResult(index)
+                }
+                const loadChatSearchListMore = () => {
+                    return messageFilterOn() ? loadMoreMessages() : loadChatSearchHitsPage()
+                }
 
                 const onMessageSearchInput = () => {
                     if (messageSearchDebounceTimer) {
@@ -16529,8 +17398,10 @@
                 // Manual load more function (fallback for when infinite scroll doesn't trigger)
                 const loadMoreMessages = () => {
                     if (!loading.value && hasMore.value) {
-                        loadMessages()
+                        // Returned so navigation can await the page it asked for.
+                        return loadMessages()
                     }
+                    return Promise.resolve()
                 }
 
                 const scrollToBottom = (immediate = false) => {
@@ -17604,7 +18475,7 @@
                 }
                 const deletedKey = (msg) => `${msg.chat_id ?? selectedChat.value?.id}:${msg.id}`
                 const isDeletedOpen = (msg) => !!openDeletedMessages.value[deletedKey(msg)]
-                const isDeletedFolded = (msg) => deletedFoldable(msg) && !messageFilterOn() && !isDeletedOpen(msg)
+                const isDeletedFolded = (msg) => deletedFoldable(msg) && !messageFilterOn() && !messageSearchActive() && !isDeletedOpen(msg)
                 // "Deleted photo", by what the message held.
                 const DELETED_KIND = {
                     photo: 'Deleted photo',
@@ -19267,7 +20138,7 @@
                     stopHoldingJumpTarget = stop
                 }
 
-                const scrollToMessage = (msgId) => {
+                const scrollToMessage = (msgId, instant = false) => {
                     return nextTick(async () => {
                         let el = findMessageElement(msgId)
                         if (!el) {
@@ -19293,7 +20164,9 @@
                         // An album member is one picture in its row's grid: center that picture.
                         const target = el.querySelector(`[data-album-message-id="${Number(msgId)}"]`) || el
                         const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-                        target.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' })
+                        // A replaced search window must land in one frame: a smooth
+                        // scroll from its new bottom edge reads as a pull-down.
+                        target.scrollIntoView({ behavior: instant || reduceMotion ? 'auto' : 'smooth', block: 'center' })
                         return true
                     })
                 }
@@ -21219,7 +22092,6 @@
                     [() => showDatePickerModal.value, () => closeDatePicker()],
                     [() => showExportModal.value, () => { showExportModal.value = false }],
                     [() => showAdminPanel.value, () => { showAdminPanel.value = false }],
-                    [() => tagView.value, () => closeTagView()],
                     [() => versionsMessage.value, () => closeVersionsPanel()],
                     [() => senderInfoMessage.value, () => closeSenderInfo()],
                     [() => showMediaGallery.value, () => { showMediaGallery.value = false }],
@@ -21227,7 +22099,7 @@
                     [() => showInfoPanel.value && selectedChat.value, () => closeInfoPanel()],
                     // A phone folds the search field back to its icon while its
                     // query or its deleted/edited filter still applies.
-                    [() => selectedChat.value && (chatSearchOpen.value || messageFilterOn()), () => closeChatSearch()],
+                    [() => selectedChat.value && (chatSearchOpen.value || chatSearchPanelOn()), () => closeChatSearch()],
                     [() => showPinnedOnly.value, () => closePinnedView()],
                     [() => showChangesFeed.value, () => closeChangesFeed()],
                     [() => currentNav.value.type === 'chat' && currentNav.value.topicId, () => closeTopic()],
@@ -21366,6 +22238,10 @@
                     searchActiveIndex,
                     searchInput,
                     messageSearch,
+                    globalSearchLastIndex,
+                    globalSearchPrev,
+                    globalSearchNext,
+                    selectGlobalMessageResult,
                     messageSearchSentinel,
                     clearSearch,
                     onSearchEscape,
@@ -21418,6 +22294,7 @@
                     editedLabel,
                     editedHeadText,
                     messageFilterOn,
+                    chatSearchPanelOn,
                     versionsSheet,
                     editPeek,
                     editPeekEl,
@@ -21439,6 +22316,14 @@
                     openVersionsFromPeek,
                     formatLightboxDate,
                     messageSearchQuery,
+                    messageSearchTotal,
+                    messageSearchTotalCapped,
+                    messageSearchTotalLoading,
+                    messageSearchCountError,
+                    messageSearchIndex,
+                    searchResultPrev,
+                    searchResultNext,
+                    goToSearchResult,
                     loading,
                     isGroup,
                     selectChat,
@@ -21585,14 +22470,6 @@
                     linkifyText,
                     renderMessageHtml,
                     // Tag view
-                    tagView,
-                    tagTabs,
-                    openTagView,
-                    tagViewTitle,
-                    closeTagView,
-                    setTagTab,
-                    loadTagResults,
-                    openTagResult,
                     isHttpUrl,
                     // Global audio player (#250)
                     audioTrack,
@@ -21808,6 +22685,22 @@
                     retryNewerMessages,
                     retryLoadMessages,
                     chatSearchOpen,
+                    chatSearchListOpen,
+                    chatSearchResults,
+                    chatSearchListRows,
+                    chatSearchListHasMore,
+                    chatSearchTag,
+                    chatSearchTagTab,
+                    chatSearchTagTabs,
+                    chatSearchListLoading,
+                    setChatSearchTagTab,
+                    chatSearchListTitle,
+                    chatSearchListInitial,
+                    chatSearchListAvatarFill,
+                    toggleChatSearchList,
+                    selectChatSearchListResult,
+                    loadChatSearchListMore,
+                    chatSearchRowText,
                     chatSearchInput,
                     openChatSearch,
                     closeChatSearch,
@@ -21958,7 +22851,7 @@
                     getTopicColor,
                 }
             }
-        }).mount('#app')
+        }).component('search-result-nav', SearchResultNav).mount('#app')
     </script>
 </body>
 

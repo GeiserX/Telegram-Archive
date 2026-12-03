@@ -1,0 +1,493 @@
+"""Search result navigation, executed: totals, previous/next and page loading.
+
+The official clients move the counter first and open the hit afterwards. A
+click repeated while the next result page is still loading must therefore
+advance again, not be swallowed by the page load. These tests run the shipped
+navigation functions under node with stubbed pages and check both the counter
+and the single scroll/open that belongs to the latest click.
+"""
+
+from test_frontend_audit_fixes import INDEX_HTML, _extract_const_arrow_function, _run_node
+
+CHAT_PRELUDE = """
+"use strict";
+const assert = require('node:assert/strict');
+const ref = value => ({ value });
+const messageSearchQuery = ref('needle');
+const messageSearchTotal = ref(500);
+const messageSearchTotalCapped = ref(false);
+const messageSearchTotalLoading = ref(false);
+const messageSearchCountError = ref(false);
+const messageSearchIndex = ref(0);
+let messageSearchNavSeq = 0;
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value;
+const chatSearchPanelOn = () => messageFilterOn();
+const messages = ref([]);
+const hasMore = ref(true);
+const loading = ref(false);
+const messageHighlight = ref(null);
+const scrolled = [];
+const scrollToMessage = async (id) => { scrolled.push(id); };
+let pageLoads = 0;
+const loadMessages = async () => {
+    if (loading.value || !hasMore.value) return;
+    loading.value = true;
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const start = messages.value.length;
+    const rows = Array.from({ length: 50 }, (_, index) => ({ id: start + index + 1 }));
+    messages.value = messages.value.concat(rows);
+    pageLoads++;
+    if (messages.value.length >= messageSearchTotal.value) hasMore.value = false;
+    loading.value = false;
+};
+"""
+
+GLOBAL_PRELUDE = """
+"use strict";
+const assert = require('node:assert/strict');
+const ref = value => ({ value });
+const MESSAGE_SEARCH_MAX_OFFSET = 5000;
+const messageSearch = ref({
+    results: [], loading: false, hasMore: true, total: 60, total_capped: false, index: 0,
+});
+const filteredChats = ref([{ ref: 'c1' }]);
+const searchActiveIndex = ref(-1);
+let globalSearchNavSeq = 0;
+let pageLoads = 0;
+const opened = [];
+const openMessageSearchResult = async (row) => { opened.push(row.id); };
+const runMessageSearch = async (append = false) => {
+    const state = messageSearch.value;
+    if (append && (state.loading || !state.hasMore)) return;
+    state.loading = true;
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const start = state.results.length;
+    const rows = Array.from({ length: 20 }, (_, index) => ({ id: start + index + 1 }));
+    state.results = append ? state.results.concat(rows) : rows;
+    state.hasMore = state.results.length < state.total;
+    if (!append) state.index = 0;
+    pageLoads++;
+    state.loading = false;
+};
+"""
+
+
+def _functions(html: str, names: tuple[tuple[str, bool], ...]) -> str:
+    return "\n".join(
+        _extract_const_arrow_function(html, name, asynchronous=asynchronous) for name, asynchronous in names
+    )
+
+
+def test_chat_search_counter_advances_before_the_page_catches_up() -> None:
+    """Fifty-five fast Next clicks end on hit 56, not on whatever page returns first."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        CHAT_PRELUDE
+        + _functions(html, (("loadMoreMessages", False), ("waitForMessagesIdle", True), ("goToSearchResult", True)))
+        + """
+(async () => {
+    messageSearchTotalLoading.value = true;
+    await goToSearchResult(9);
+    assert.equal(messageSearchIndex.value, 0);
+    messageSearchTotalLoading.value = false;
+
+    const clicks = [];
+    for (let index = 0; index < 55; index++) {
+        clicks.push(goToSearchResult(messageSearchIndex.value + 1));
+    }
+    await Promise.all(clicks);
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    assert.equal(messageSearchIndex.value, 55);
+    assert.equal(pageLoads, 2);
+    assert.deepEqual(scrolled, [56]);
+})();
+"""
+    )
+    _run_node(script)
+
+
+def test_sidebar_messages_counter_advances_before_the_page_catches_up() -> None:
+    """The same rule for the cross-chat list, whose pages are 20 hits."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        GLOBAL_PRELUDE
+        + _functions(html, (("openGlobalMessageAt", True),))
+        + """
+(async () => {
+    const clicks = [];
+    for (let index = 0; index < 55; index++) {
+        clicks.push(openGlobalMessageAt(messageSearch.value.index + 1));
+    }
+    await Promise.all(clicks);
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    assert.equal(messageSearch.value.index, 55);
+    assert.equal(pageLoads, 3);
+    assert.equal(messageSearch.value.results.length, 60);
+    assert.deepEqual(opened, [56]);
+
+    const before = messageSearch.value.index;
+    messageSearch.value.total = 6000;
+    await openGlobalMessageAt(5200);
+    assert.equal(messageSearch.value.index, before);
+})();
+"""
+    )
+    _run_node(script)
+
+
+def test_chat_row_click_selects_that_result() -> None:
+    """The filtered message list is the result list: choosing row N sets the counter."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const messageSearchQuery = ref('needle');
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value;
+const messages = ref([{ id: 11 }, { id: 12 }, { id: 13 }]);
+let messageSearchNavSeq = 0;
+const messageSearchIndex = ref(0);
+const messageHighlight = ref(null);
+const showInfoPanel = ref(false);
+const selectedMessage = ref(null);
+globalThis.window = { getSelection: () => null };
+"""
+        + _extract_const_arrow_function(html, "selectMessage", asynchronous=False)
+        + """
+const plainClick = { target: { closest: () => null } };
+selectMessage(messages.value[2], plainClick);
+assert.equal(messageSearchIndex.value, 2);
+assert.deepEqual(messageHighlight.value, { query: 'needle', messageId: 13 });
+assert.equal(messageSearchNavSeq, 1);
+assert.equal(selectedMessage.value, null, 'the info panel stays closed');
+
+showInfoPanel.value = true;
+selectMessage(messages.value[1], plainClick);
+assert.equal(selectedMessage.value.id, 12);
+
+const before = messageSearchIndex.value;
+selectMessage(messages.value[0], { target: { closest: selector => selector.includes('button') ? {} : null } });
+assert.equal(messageSearchIndex.value, before, 'a click on an inner control is not a result choice');
+"""
+    )
+    _run_node(script)
+
+
+def test_chat_show_as_list_toggles_and_selecting_a_row_navigates() -> None:
+    """Android's Show as List is a dedicated list: selecting a row is not a media click."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const messageSearchQuery = ref('needle');
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value;
+const chatSearchPanelOn = () => messageFilterOn();
+const chatSearchListRows = { get value() { return messages.value; } };
+const chatSearchTag = ref(null);
+const chatSearchTagTab = ref('chat');
+const chatSearchScopeIsCrossChat = () => !!chatSearchTag.value && chatSearchTagTab.value !== 'chat';
+const messageSearchTotal = ref(3);
+const messageSearchTotalLoading = ref(false);
+const chatSearchListOpen = ref(false);
+const chatSearchOpen = ref(false);
+const messages = ref([{ id: 11 }, { id: 12 }, { id: 13 }]);
+const loading = ref(false);
+let messageSearchNavSeq = 0;
+const scrolled = [];
+const chatSearchResults = ref({ scrollTo: options => scrolled.push(options && options.top) });
+const nextTick = async () => {};
+let loadCalls = 0;
+const loadMessages = async () => { loadCalls++; };
+const jumps = [];
+const goToSearchResult = async index => { jumps.push(index); };
+"""
+        + _extract_const_arrow_function(html, "toggleChatSearchList", asynchronous=True)
+        + "\n"
+        + _extract_const_arrow_function(html, "selectChatSearchListResult", asynchronous=True)
+        + """
+(async () => {
+    await toggleChatSearchList();
+    assert.equal(chatSearchListOpen.value, true);
+    assert.equal(loadCalls, 0, 'the first page is already loaded');
+    assert.deepEqual(scrolled, [0]);
+
+    await toggleChatSearchList();
+    assert.equal(chatSearchListOpen.value, false);
+
+    messageSearchTotalLoading.value = true;
+    await toggleChatSearchList();
+    assert.equal(chatSearchListOpen.value, false, 'no list while the count is still loading');
+
+    messageSearchTotalLoading.value = false;
+    chatSearchListOpen.value = true;
+    await selectChatSearchListResult(2);
+    assert.equal(chatSearchListOpen.value, false);
+    assert.deepEqual(jumps, [2]);
+})();
+"""
+    )
+    _run_node(script)
+
+
+def test_text_search_dispatches_to_chat_context_not_a_filtered_list() -> None:
+    """Android chat mode keeps the timeline; only deleted/edited still filter it."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const messageSearchQuery = ref('needle');
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+const messageFilterOn = () => deletedOnly.value || editedOnly.value;
+const messageSearchActive = () => !!messageSearchQuery.value.trim();
+const calls = [];
+const searchFilteredMessages = async () => { calls.push('filtered'); };
+const startChatSearch = async () => { calls.push('chat'); };
+const clearChatSearchView = async () => { calls.push('clear'); };
+"""
+        + _extract_const_arrow_function(html, "searchMessages", asynchronous=True)
+        + """
+(async () => {
+    await searchMessages();
+    assert.deepEqual(calls, ['chat']);
+
+    deletedOnly.value = true;
+    await searchMessages();
+    assert.deepEqual(calls, ['chat', 'filtered']);
+
+    deletedOnly.value = false;
+    messageSearchQuery.value = '   ';
+    await searchMessages();
+    assert.deepEqual(calls, ['chat', 'filtered', 'clear']);
+})();
+"""
+    )
+    _run_node(script)
+
+
+def test_chat_search_loads_the_selected_hit_in_its_real_context() -> None:
+    """The hit list is navigation data; the pane keeps the surrounding chat."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const messageSearchQuery = ref('needle');
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+const messageFilterOn = () => deletedOnly.value || editedOnly.value;
+const messageSearchActive = () => !!messageSearchQuery.value;
+const chatSearchPanelOn = () => messageSearchActive() || messageFilterOn();
+const messageSearchTotal = ref(100);
+const messageSearchTotalCapped = ref(false);
+const messageSearchTotalLoading = ref(false);
+const messageSearchIndex = ref(0);
+let messageSearchNavSeq = 0;
+let chatSearchHitsSeq = 0;
+const chatSearchHitsLoading = ref(false);
+const chatSearchHitsHasMore = ref(false);
+const chatSearchHits = ref(Array.from({ length: 60 }, (_, index) => ({ id: 100 + index })));
+const messages = ref([]);
+const messageHighlight = ref(null);
+const hasMore = ref(false);
+const hasMoreNewer = ref(false);
+const loading = ref(false);
+const loadingNewer = ref(false);
+const loadMoreMessages = async () => {};
+const loadNewerMessages = async () => {};
+const waitForMessagesIdle = async () => {};
+const waitForNewerIdle = async () => {};
+const contexts = [];
+const scrolls = [];
+const loadMessagesAroundId = async id => { contexts.push(id); };
+const scrollToMessage = async (id, instant) => { scrolls.push([id, instant]); };
+"""
+        + _extract_const_arrow_function(html, "goToSearchResult", asynchronous=True)
+        + """
+(async () => {
+    await goToSearchResult(10);
+    assert.equal(messageSearchIndex.value, 10);
+    assert.deepEqual(contexts, [110], 'loads around the hit, not 50 filter pages');
+    assert.deepEqual(scrolls, [[110, true]]);
+    assert.deepEqual(messageHighlight.value, { query: 'needle', messageId: null });
+})();
+"""
+    )
+    _run_node(script)
+
+
+def test_chat_up_goes_to_the_older_hit_and_down_to_the_newer_one() -> None:
+    """Official direction: the up control increments the position, down decrements it."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    start = html.index('class="chat-search-nav-buttons"')
+    block = html[start : html.index("</div>", start)]
+    up, down = block.split('<button type="button" class="chat-search-nav-button"', 2)[1:]
+    assert '@click="searchResultNext"' in up
+    assert "messageSearchIndex >= messageSearchTotal - 1" in up
+    assert '@click="searchResultPrev"' in down
+    assert "messageSearchIndex <= 0" in down
+
+
+def test_chat_search_loads_the_next_message_page_before_replacing_the_window() -> None:
+    """An older hit one page away extends the timeline; it does not swap the window."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const messageSearchQuery = ref('needle');
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+const messageFilterOn = () => deletedOnly.value || editedOnly.value;
+const messageSearchActive = () => !!messageSearchQuery.value;
+const chatSearchPanelOn = () => messageSearchActive() || messageFilterOn();
+const messageSearchTotal = ref(100);
+const messageSearchTotalCapped = ref(false);
+const messageSearchTotalLoading = ref(false);
+const messageSearchIndex = ref(9);
+let messageSearchNavSeq = 0;
+let chatSearchHitsSeq = 0;
+const chatSearchHitsLoading = ref(false);
+const chatSearchHitsHasMore = ref(false);
+const chatSearchHits = ref(Array.from({ length: 60 }, (_, index) => ({ id: 100 + index })));
+const messages = ref([{ id: 150 }]);
+const messageHighlight = ref(null);
+const hasMore = ref(true);
+const hasMoreNewer = ref(false);
+const loading = ref(false);
+const loadingNewer = ref(false);
+let pageLoads = 0;
+const loadMoreMessages = async () => {
+    if (loading.value) return;
+    loading.value = true;
+    await new Promise(resolve => setTimeout(resolve, 5));
+    messages.value = messages.value.concat([{ id: 120 }, { id: 110 }]);
+    pageLoads++;
+    loading.value = false;
+    hasMore.value = false;
+};
+const loadNewerMessages = async () => {};
+const waitForMessagesIdle = async () => { while (loading.value) await new Promise(r => setTimeout(r, 2)); };
+const waitForNewerIdle = async () => {};
+let contextLoads = 0;
+const loadMessagesAroundId = async () => { contextLoads++; };
+const scrolls = [];
+const scrollToMessage = async (id, instant) => { scrolls.push([id, instant]); };
+"""
+        + _extract_const_arrow_function(html, "goToSearchResult", asynchronous=True)
+        + """
+(async () => {
+    await goToSearchResult(10);
+    assert.equal(pageLoads, 1);
+    assert.equal(contextLoads, 0, 'the window is extended, not replaced');
+    assert.deepEqual(scrolls, [[110, undefined]]);
+    assert.equal(messageSearchIndex.value, 10);
+})();
+"""
+    )
+    _run_node(script)
+
+
+def test_tag_tabs_switch_the_searched_scope_in_list_mode() -> None:
+    """This Chat / My Messages / All Chats reload that scope as a result list."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const chatSearchTag = ref('#tag');
+const chatSearchTagTab = ref('chat');
+const chatSearchOpen = ref(false);
+const chatSearchListOpen = ref(false);
+const selectedChat = ref({ ref: 'c1' });
+const messageHighlight = ref({ query: 'stale', messageId: null });
+let messageSearchNavSeq = 0;
+let chatSearchHitsSeq = 0;
+const messageSearchIndex = ref(9);
+const messageSearchTotal = ref(100);
+const messageSearchTotalCapped = ref(false);
+const messageSearchCountError = ref(false);
+const messageSearchTotalLoading = ref(false);
+const chatSearchHits = ref([{ id: 1 }]);
+const chatSearchHitsHasMore = ref(false);
+const chatSearchHitsLoading = ref(false);
+const loads = [];
+const loadChatSearchHitsPage = async seq => { loads.push(seq); };
+"""
+        + _extract_const_arrow_function(html, "setChatSearchTagTab", asynchronous=True)
+        + """
+(async () => {
+    await setChatSearchTagTab('all');
+    assert.equal(chatSearchTagTab.value, 'all');
+    assert.equal(chatSearchListOpen.value, true);
+    assert.equal(chatSearchOpen.value, true);
+    assert.equal(messageSearchTotalLoading.value, true);
+    assert.deepEqual(loads.map(seq => seq > 0), [true]);
+
+    const seq = chatSearchHitsSeq;
+    await setChatSearchTagTab('mine');
+    assert.equal(chatSearchTagTab.value, 'mine');
+    assert.ok(chatSearchHitsSeq > seq);
+})();
+"""
+    )
+    _run_node(script)
+
+
+def test_the_android_search_surfaces_are_present() -> None:
+    """The panel, the counter, the list toggle and the tag scopes ship together."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    for marker in (
+        "SearchResultNav",
+        "search-result-nav",
+        "search-result-label",
+        "messageSearchTotalLoading",
+        "messageSearchCountError",
+        "searchResultPrev",
+        "searchResultNext",
+        "chat-search-panel",
+        "chat-search-list-toggle",
+        "chat-search-results-overlay",
+        "chat-search-nav-buttons",
+        "chatSearchListOpen",
+        "toggleChatSearchList",
+        "selectChatSearchListResult",
+        "searchFilteredMessages",
+        "startChatSearch",
+        "loadChatSearchHitsPage",
+        "chatSearchHits",
+        "messageSearchActive",
+        "chatSearchListRows",
+        "Show as List",
+        "Show as Chat",
+        "globalSearchPrev",
+        "globalSearchNext",
+        "openChatTagSearch",
+        "chatSearchTag",
+        "chatSearchTagTab",
+        "chatSearchTagTabs",
+        "tag-search-tabs",
+        "scope: tab",
+        "setChatSearchTagTab",
+        "chatSearchListTitle",
+        "lastReachable",
+        "globalSearchLastIndex",
+        "/messages/search-count",
+    ):
+        assert marker in html, marker
