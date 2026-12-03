@@ -213,6 +213,207 @@ def test_the_template_keeps_tap_zones_off_a_zoomed_picture_and_the_mouse_drag_ou
     assert re.search(r"\.lightbox-tap\.is-zoomed \{\s*pointer-events: none;", html)
 
 
+MENU_STUBS = r"""
+const chatMenuOpen = ref(false);
+const mainMenuOpen = ref(false);
+const closeMainMenu = () => { mainMenuOpen.value = false; };
+const selectedChat = ref({ ref: 'chat-a' });
+const messages = ref([]);
+const showInfoPanel = ref(false);
+const closeInfoPanel = () => { showInfoPanel.value = false; };
+const showToast = () => {};
+const copyText = () => {};
+const copyMessageLink = () => {};
+const getMediaUrl = () => null;
+const isVideoMedia = () => false;
+const openMedia = () => {};
+const noDownload = ref(false);
+const mediaDownloadUrl = url => url;
+const jumpToReply = () => {};
+const getForwardName = msg => msg.raw_data?.forward_from_name || null;
+const hasForwardHeader = msg => Boolean(msg.forward_from_id || getForwardName(msg) || msg.raw_data?.forward_origin);
+const getForwardOriginChat = msg => (msg.raw_data?.forward_origin ? { ref: 'origin-chat' } : null);
+const openForwardOrigin = () => {};
+const toggleMessageVersions = () => {};
+const openSenderInfo = () => {};
+const openMessageInfo = () => {};
+const row = { isConnected: true, focus() {} };
+const otherRow = { isConnected: true, focus() {} };
+const plain = { closest: () => null };
+const link = { closest: sel => (sel.split(',').some(s => s.trim().startsWith('a')) ? {} : null) };
+const rightClick = (extra = {}) => makeEvent('contextmenu', {
+    target: plain, currentTarget: row, clientX: 120, clientY: 700, shiftKey: false, ...extra,
+});
+const msgA = { id: 1, text: 'Trail log', sender_id: 5, date: '2026-01-02T10:00:00' };
+const msgB = { id: 2, text: 'Second', sender_id: 6, date: '2026-01-02T10:01:00' };
+"""
+
+
+def _menu_program(body: str) -> str:
+    html = _html()
+    section = _between(
+        html, "                // ---- Read-only message actions", "                // Global audio player (#250)"
+    )
+    return COMMON + MENU_STUBS + section + "\n" + body
+
+
+def test_right_click_on_a_link_a_selection_or_with_shift_keeps_the_browser_menu() -> None:
+    _run_node(
+        _menu_program(r"""
+let event = rightClick({ target: link });
+openMessageMenu(msgA, event);
+assert.equal(event.defaultPrevented, false, 'a link keeps Open in new tab and Copy link address');
+assert.equal(messageMenu.value, null);
+
+now += 2000;
+selection = { isCollapsed: false, toString: () => 'more notes', containsNode: el => el === row };
+event = rightClick();
+openMessageMenu(msgA, event);
+assert.equal(event.defaultPrevented, false, 'text selected in this message keeps the native Copy');
+assert.equal(messageMenu.value, null);
+
+now += 2000;
+selection = { isCollapsed: false, toString: () => 'elsewhere', containsNode: el => el === otherRow };
+event = rightClick();
+openMessageMenu(msgA, event);
+assert.equal(event.defaultPrevented, true, 'a selection in another message does not stop this menu');
+assert.equal(messageMenu.value.msg, msgA);
+closeMessageMenu(false);
+
+now += 2000;
+selection = { isCollapsed: true, toString: () => '', containsNode: () => false };
+event = rightClick({ shiftKey: true });
+openMessageMenu(msgA, event);
+assert.equal(event.defaultPrevented, false, 'Shift+right-click is always the browser menu');
+assert.equal(messageMenu.value, null);
+""")
+    )
+
+
+def test_a_quick_second_right_click_opens_the_menu_again() -> None:
+    _run_node(
+        _menu_program(r"""
+openMessageMenu(msgA, rightClick());
+assert.equal(messageMenu.value.msg, msgA);
+closeMessageMenu(false);
+now += 150;
+const event = rightClick({ currentTarget: otherRow });
+openMessageMenu(msgB, event);
+assert.equal(event.defaultPrevented, true);
+assert.ok(messageMenu.value, 'the long-press guard must not swallow a mouse right-click');
+assert.equal(messageMenu.value.msg, msgB);
+""")
+    )
+
+
+def test_forwarded_from_is_offered_only_when_the_origin_chat_can_open() -> None:
+    _run_node(
+        _menu_program(r"""
+const ids = () => messageMenuActions.value.map(a => a.id);
+openMessageMenu({ ...msgA, forward_from_id: 7100003, raw_data: { forward_from_name: 'Sender A' } }, rightClick());
+assert.ok(!ids().includes('forward'), 'a forward from a user has no origin chat to open');
+closeMessageMenu(false);
+now += 2000;
+openMessageMenu({ ...msgA, raw_data: { forward_origin: { chat_id: 9, message_id: 3 } } }, rightClick());
+assert.ok(ids().includes('forward'));
+""")
+    )
+
+
+def test_the_menu_closes_when_the_chat_changes_or_the_window_crosses_the_phone_width() -> None:
+    _run_node(
+        _menu_program(r"""
+openMessageMenu(msgA, rightClick());
+assert.ok(messageMenu.value);
+selectedChat.value = { ref: 'chat-b' };
+runWatchers();
+assert.equal(messageMenu.value, null, 'a link copied from it would name the new chat with the old message');
+
+now += 2000;
+openMessageMenu(msgA, rightClick());
+assert.ok(messageMenu.value);
+assert.equal(messageMenu.value.sheet, false);
+window.innerWidth = 700;
+assert.ok(mediaListeners.length > 0, 'the phone breakpoint is watched');
+mediaListeners.forEach(fn => fn({ matches: true }));
+assert.equal(messageMenu.value, null, 'a popover never turns into a 60 px sheet');
+""")
+    )
+
+
+def test_the_popover_stays_inside_the_window_by_its_measured_height() -> None:
+    _run_node(
+        _menu_program(r"""
+openMessageMenu(msgA, rightClick({ clientX: 1250, clientY: 760 }));
+messageMenuEl.value = { offsetWidth: 260, offsetHeight: 400, querySelector: () => ({ focus() {} }) };
+flushTicks();
+const style = messageMenuStyle.value;
+assert.equal(style.top, `${800 - 400 - 8}px`, 'an eight-item menu ends above the bottom edge');
+assert.equal(style.left, `${1280 - 260 - 8}px`);
+""")
+    )
+
+
+def test_lifting_the_finger_after_a_long_press_does_not_run_a_menu_item() -> None:
+    _run_node(
+        _menu_program(r"""
+window.innerWidth = 390;
+const press = { pointerType: 'touch', target: plain, currentTarget: row, clientX: 60, clientY: 400 };
+startMessageLongPress(msgA, press);
+advance(500);
+assert.ok(messageMenu.value, 'a 500 ms hold opens the sheet');
+assert.equal(messageMenu.value.sheet, true);
+
+// The same press may also fire a contextmenu: no second menu, no native one.
+const late = rightClick({ currentTarget: row });
+openMessageMenu(msgA, late);
+assert.equal(late.defaultPrevented, true);
+assert.equal(messageMenu.value.msg, msgA);
+
+document.dispatch('pointerup');
+const lift = document.dispatch('click');
+assert.equal(lift.defaultPrevented, true, 'the click under the lifted finger is swallowed');
+assert.equal(lift.stopped, true);
+
+advance(600);
+const tap = document.dispatch('click');
+assert.equal(tap.defaultPrevented, false, 'a later, real tap on an item works');
+""")
+    )
+
+
+def test_a_cancelled_long_press_or_one_that_selected_text_leaves_clicks_alone() -> None:
+    _run_node(
+        _menu_program(r"""
+window.innerWidth = 390;
+const press = { pointerType: 'touch', target: plain, currentTarget: row, clientX: 60, clientY: 400 };
+startMessageLongPress(msgA, press);
+advance(500);
+assert.ok(messageMenu.value);
+document.dispatch('pointercancel');
+advance(10);
+assert.equal(document.dispatch('click').defaultPrevented, false, 'no click follows a cancel, so none is swallowed');
+closeMessageMenu(false);
+
+now += 5000;
+startMessageLongPress(msgA, press);
+selection = { isCollapsed: false, toString: () => 'Trail', containsNode: el => el === row };
+advance(500);
+assert.equal(messageMenu.value, null, 'the system selection handles own a press that selected text');
+""")
+    )
+
+
+def test_the_template_lets_the_native_menu_through_and_names_the_full_date() -> None:
+    html = _html()
+    assert '@contextmenu="openMessageMenu(msg, $event)"' in html
+    assert '@contextmenu.prevent="openMessageMenu' not in html, "openMessageMenu decides when to prevent"
+    head = _between(html, '<div class="message-menu-head">', "</div>")
+    assert "formatDateTitle(messageMenu.msg.date)" in head, "today's messages showed the time twice"
+    assert 'role="menu" aria-label="Message actions"' in html
+    assert "[() => messageMenu.value, () => closeMessageMenu()]" in html, "Back closes the menu"
+
+
 def test_archive_history_surfaces_stay_in_the_message_renderer() -> None:
     html = _html()
     # The parity pass must not hide the archive-only surfaces the viewer exists
