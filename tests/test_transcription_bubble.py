@@ -200,7 +200,7 @@ class TestBubbleMarkup(unittest.TestCase):
         toggle = _between(html, '<button v-if="transcriptionState.enabled"', "</button>")
         self.assertIn('@click="toggleExpandAllTranscripts"', toggle)
         self.assertIn(":aria-pressed=", toggle)
-        self.assertIn("'Collapse all transcripts' : 'Expand all transcripts'", toggle)
+        self.assertIn("t('Collapse all transcripts') : t('Expand all transcripts')", toggle)
         # Archive status: a "Voice transcripts" row, the engine as a link or the
         # state in words as its value, and how to set one up when none is set.
         self.assertIn('<span v-else class="tg-row-value">{{ transcriptionSettingText }}</span>', html)

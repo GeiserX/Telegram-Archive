@@ -17,6 +17,7 @@ PRELUDE = """
 "use strict";
 const assert = require('node:assert/strict');
 const isGroupChatType = (type) => type === 'group' || type === 'supergroup';
+const t = key => key;
 """
 
 

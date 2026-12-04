@@ -897,7 +897,8 @@ def test_unseen_message_badge_tracks_background_arrivals():
     # Button shows for the badge even before the distance threshold (and always
     # while a detached jump window is pinned), with an aria-label.
     assert 'v-if="showScrollToBottom || unseenMessageCount > 0 || viewingPinnedWindow"' in html
-    assert "new ${unseenMessageCount === 1 ? 'message' : 'messages'}. Scroll to the latest`" in html
+    assert "plural(unseenMessageCount, '{count} new message', '{count} new messages')" in html
+    assert "t('Scroll to the latest messages')" in html
 
 
 def test_reaction_ws_case_patches_message_reactions():
@@ -4627,10 +4628,12 @@ class TestPlaybarDate(unittest.TestCase):
         use the same moment.utc(...).tz(...) form as ``formatTime``.
         """
         body = _setup_slice(self.html, "const formatShortDate = (dateStr) =>")
-        self.assertIn("moment.utc(dateStr).tz(viewerTimezone.value)", body)
-        self.assertNotIn("Date.parse", body)
-        self.assertNotIn("new Date(", body)
-        self.assertNotIn("toLocaleDateString", body)
+        self.assertIn("intlDate(dateStr", body)
+        helper = _setup_slice(self.html, "const intlDate = (dateStr,")
+        self.assertIn("moment.utc(dateStr).tz(viewerTimezone.value)", helper)
+        self.assertNotIn("Date.parse", body + helper)
+        self.assertNotIn("new Date(", body + helper)
+        self.assertNotIn("toLocaleDateString", body + helper)
 
     def test_helper_is_registered_and_used_in_the_playbar(self) -> None:
         self.assertIn("\n                    formatShortDate,\n", self.html)

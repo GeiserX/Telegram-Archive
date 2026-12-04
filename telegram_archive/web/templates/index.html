@@ -50,6 +50,7 @@
     <script src="/static/vendor/tailwindcss-play-3.4.17.js"></script>
     <script src="/static/vendor/vue-3.5.41.global.prod.js"></script>
     <script src="/static/vendor/moment-2.29.4.min.js"></script>
+    <script src="/static/vendor/moment-2.29.4-locales.min.js"></script>
     <script src="/static/vendor/moment-timezone-with-data-1970-2030-0.5.43.min.js"></script>
     <!-- Flatpickr for date picker -->
     <link rel="stylesheet" href="/static/vendor/flatpickr-4.6.13.min.css">
@@ -4848,6 +4849,11 @@
             font-weight: 600;
             color: rgb(var(--tg-ink));
         }
+        /* The back arrow and every menu chevron point the other way in RTL. */
+        html[dir="rtl"] .menu-page-head .tg-icon-btn svg,
+        html[dir="rtl"] .tg-row-chevron {
+            transform: scaleX(-1);
+        }
         .menu-footer {
             margin-top: 6px;
             padding: 10px 12px 4px;
@@ -7139,7 +7145,7 @@
                                     <div v-if="authRequired && isAuthenticated" class="menu-account">
                                         <span class="menu-account-disc avatar-initials" :style="{ background: accountDiscFill }" aria-hidden="true">{{ accountInitials }}</span>
                                         <span class="min-w-0 flex-1">
-                                            <span class="block truncate text-[15px] leading-5 font-semibold text-tg-ink">{{ accountName || 'Signed in' }}</span>
+                                            <span class="block truncate text-[15px] leading-5 font-semibold text-tg-ink">{{ accountName || t('Signed in') }}</span>
                                             <span class="block truncate text-[13px] leading-[18px] text-tg-muted">{{ accountRoleLine }}</span>
                                         </span>
                                     </div>
@@ -7157,6 +7163,12 @@
                                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22a10 10 0 1 1 10-10c0 2.5-2 4-4.2 4H15.5a1.8 1.8 0 0 0-1.3 3.1 1.8 1.8 0 0 1-1.3 2.9z"/><circle cx="7.5" cy="11" r="1.2"/><circle cx="10.5" cy="6.8" r="1.2"/><circle cx="15.5" cy="7.2" r="1.2"/></svg>
                                         <span class="tg-row-label">Theme</span>
                                         <span class="tg-row-value">{{ currentThemeLabel }}</span>
+                                        <svg class="tg-row-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+                                    </button>
+                                    <button type="button" class="tg-row menu-row" @click="openMainMenuPage('language')">
+                                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.4 2.4 3.6 5.4 3.6 9s-1.2 6.6-3.6 9c-2.4-2.4-3.6-5.4-3.6-9S9.6 5.4 12 3Z"/></svg>
+                                        <span class="tg-row-label">Language</span>
+                                        <span class="tg-row-value">{{ currentLanguageName }}</span>
                                         <svg class="tg-row-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
                                     </button>
                                     <!-- Notifications: one switch, on subscribes and off
@@ -7226,6 +7238,30 @@
                                     </div>
                                 </template>
 
+                                <!-- Language: the official Telegram language list. The
+                                     browser picks the first one; the choice is remembered
+                                     and can be reset to the browser default. -->
+                                <template v-else-if="mainMenuPage === 'language'">
+                                    <div class="menu-page-head">
+                                        <button type="button" class="tg-icon-btn menu-row" @click="openMainMenuPage('main')" aria-label="Back to the menu">
+                                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                                        </button>
+                                        <h2 class="menu-page-title">Language</h2>
+                                    </div>
+                                    <button type="button" class="tg-row menu-row" @click="setUiLanguage('system')">
+                                        <span class="tg-row-label">System language</span>
+                                        <span class="tg-row-value" data-i18n-skip>{{ currentLanguageName }}</span>
+                                        <svg v-if="usingSystemLocale" class="w-4 h-4 shrink-0 text-tg-accent-soft" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                                    </button>
+                                    <button v-for="lang in uiLanguages" :key="lang.code" :data-code="lang.code" type="button" class="tg-row menu-row" @click="setUiLanguage(lang.code)">
+                                        <span class="min-w-0 flex-1" data-i18n-skip>
+                                            <span class="block truncate text-[15px] leading-5 text-tg-ink">{{ languageNativeName(lang.code) }}</span>
+                                            <span v-if="lang.name !== languageNativeName(lang.code)" class="block truncate text-[13px] leading-[18px] text-tg-muted">{{ lang.name }}</span>
+                                        </span>
+                                        <svg v-if="currentLocale === lang.code && !usingSystemLocale" class="w-4 h-4 shrink-0 text-tg-accent-soft" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                                    </button>
+                                </template>
+
                                 <!-- Statistics: what the archive holds, as Telegram's Storage
                                      Usage lists it. Every figure in full, sizes in KB, MB
                                      and GB. A row the API leaves out stays hidden. -->
@@ -7250,8 +7286,8 @@
                                         <div v-else-if="statsData.total_size_mb != null" class="tg-row"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><path d="M6 16h.01"/><path d="M10 16h.01"/></svg><span class="tg-row-label">Media on disk</span><span class="tg-row-value">{{ formatBytes(statsData.total_size_mb * 1048576) }}</span></div>
                                     </div>
                                     <div class="flex items-center justify-between gap-2 px-3 pt-2 pb-1 text-[12px] leading-4 text-tg-muted">
-                                        <span :title="formatStamp(statsData.stats_calculated_at, true)">Updated {{ formatAgo(statsData.stats_calculated_at) }}</span>
-                                        <span v-if="statsData.backup_in_progress" class="inline-flex items-center gap-1.5 shrink-0"><span class="status-dot bg-tg-accent" aria-hidden="true"></span>Backup running</span>
+                                        <span :title="formatStamp(statsData.stats_calculated_at, true)">{{ t('Updated') }} {{ formatAgo(statsData.stats_calculated_at) }}</span>
+                                        <span v-if="statsData.backup_in_progress" class="inline-flex items-center gap-1.5 shrink-0"><span class="status-dot bg-tg-accent" aria-hidden="true"></span>{{ t('Backup running') }}</span>
                                     </div>
                                     </template>
                                 </template>
@@ -7393,7 +7429,7 @@
                             </button>
                             <div class="min-w-0 flex-1">
                                 <h3 class="list-back-title truncate">{{ topicsNavEntry.chatName }}</h3>
-                                <p v-if="!loadingTopics && !topicsError" class="list-back-sub">{{ formatCount(topics.length) }} {{ topics.length === 1 ? 'topic' : 'topics' }}</p>
+                                <p v-if="!loadingTopics && !topicsError" class="list-back-sub">{{ plural(topics.length, '{count} topic', '{count} topics') }}</p>
                             </div>
                         </div>
 
@@ -7448,7 +7484,7 @@
                                 </div>
                                 <div class="chat-row-line flex items-center gap-2 min-w-0">
                                     <p class="chat-row-sub text-tg-muted truncate flex-1 min-w-0">
-                                        {{ formatCount(topic.message_count) }} {{ Number(topic.message_count) === 1 ? 'message' : 'messages' }}
+                                        {{ plural(topic.message_count, '{count} message', '{count} messages') }}
                                     </p>
                                     <span v-if="topic.is_pinned" class="topic-pin" title="Pinned"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg><span class="sr-only">Pinned</span></span>
                                 </div>
@@ -7465,7 +7501,7 @@
                             </button>
                             <div class="min-w-0 flex-1">
                                 <h3 class="list-back-title truncate">{{ currentNav.filter === 'archived' ? 'Archived Chats' : 'Back' }}</h3>
-                                <p v-if="currentNav.filter === 'archived' && !searchActive" class="list-back-sub">{{ formatCount(archivedCount) }} {{ archivedCount === 1 ? 'chat' : 'chats' }}</p>
+                                <p v-if="currentNav.filter === 'archived' && !searchActive" class="list-back-sub">{{ plural(archivedCount, '{count} chat', '{count} chats') }}</p>
                             </div>
                         </div>
 
@@ -7520,7 +7556,7 @@
                                 </div>
                                 <div class="flex-1 min-w-0">
                                     <h3 class="chat-row-title truncate text-tg-ink">Archived Chats</h3>
-                                    <p class="chat-row-sub text-tg-muted truncate">{{ formatCount(archivedCount) }} {{ archivedCount === 1 ? 'chat' : 'chats' }}</p>
+                                    <p class="chat-row-sub text-tg-muted truncate">{{ plural(archivedCount, '{count} chat', '{count} chats') }}</p>
                                 </div>
                                 <svg class="w-5 h-5 text-tg-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path>
@@ -7664,7 +7700,7 @@
                                         <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
                                         <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
                                     </svg>
-                                    <span>{{ messageSearch.results.length ? 'Loading more…' : 'Searching…' }}</span>
+                                    <span>{{ messageSearch.results.length ? t('Loading more…') : t('Searching…') }}</span>
                                 </div>
                             </div>
                             <div v-if="messageSearch.truncated" class="px-3 py-2 text-xs text-tg-muted text-center">Showing the first 5,000 matches. Refine the search for older ones.</div>
@@ -7681,7 +7717,7 @@
                                 <span>Loading more...</span>
                             </div>
                             <div v-else class="text-xs text-tg-muted">
-                                {{ formatCount(chatTotal - chats.length) }} more {{ chatTotal - chats.length === 1 ? 'chat' : 'chats' }}
+                                {{ plural(chatTotal - chats.length, '{count} more chat', '{count} more chats') }}
                             </div>
                         </div>
 
@@ -7761,7 +7797,7 @@
                         :aria-busy="changesLoading ? 'true' : 'false'">
                         <div class="changes-column">
                             <div v-if="changesLoading && !changesFeed.length" role="status" class="flex justify-center py-8">
-                                <span class="pane-note text-sm">Loading…</span>
+                                <span class="pane-note text-sm">{{ t('Loading…') }}</span>
                             </div>
                             <!-- A failed first page says so and offers the load again. Never
                                  "Nothing changed", which would be a claim about the archive. -->
@@ -7929,7 +7965,7 @@
                                              query); the info panel names the account in full. -->
                                         <span class="chat-header-status flex items-center min-w-0 text-tg-muted">
                                             <span class="min-w-0 truncate">
-                                                <template v-if="selectedPaneTopic?.title"><bdi>{{ getChatName(selectedChat) }}</bdi><template v-if="selectedPaneTopic.message_count != null"> · {{ formatCount(selectedPaneTopic.message_count) }} {{ Number(selectedPaneTopic.message_count) === 1 ? 'message' : 'messages' }}</template></template>
+                                                <template v-if="selectedPaneTopic?.title"><bdi>{{ getChatName(selectedChat) }}</bdi><template v-if="selectedPaneTopic.message_count != null"> · {{ plural(selectedPaneTopic.message_count, '{count} message', '{count} messages') }}</template></template>
                                                 <template v-else>{{ chatStatusLine(selectedChat) }}</template>
                                             </span>
                                             <template v-if="multiAccount && chatAccountLabels(selectedChat).length">
@@ -7961,8 +7997,8 @@
                                 @focusout="onChatSearchFocusOut">
                                 <div class="relative flex-1 min-w-0">
                                 <input ref="chatSearchInput" v-model="messageSearchQuery" @input="onMessageSearchInput" type="text"
-                                    :placeholder="deletedOnly ? 'Search deleted' : editedOnly ? 'Search edited' : 'Search in chat'"
-                                    :aria-label="deletedOnly ? 'Search the deleted messages of this chat' : editedOnly ? 'Search the edited messages of this chat' : 'Search in this chat'"
+                                    :placeholder="deletedOnly ? t('Search deleted') : editedOnly ? t('Search edited') : t('Search in chat')"
+                                    :aria-label="deletedOnly ? t('Search the deleted messages of this chat') : editedOnly ? t('Search the edited messages of this chat') : t('Search in this chat')"
                                     @keydown.escape="closeChatSearch"
                                     class="search-pill w-full h-10 sm:h-9 bg-tg-field text-tg-ink placeholder-tg-muted rounded-full pl-9 pr-3 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-tg-focus">
                                 <svg class="chat-search-icon text-tg-n400 pointer-events-none" fill="none"
@@ -8052,10 +8088,10 @@
                                          The menu stays open, so the new state shows. -->
                                     <button v-if="transcriptionState.enabled && !noDownload" type="button" @click="toggleExpandAllTranscripts"
                                         :aria-pressed="transcriptsExpandedForChat() ? 'true' : 'false'"
-                                        :aria-label="transcriptsExpandedForChat() ? 'Collapse all transcripts' : 'Expand all transcripts'"
+                                        :aria-label="transcriptsExpandedForChat() ? t('Collapse all transcripts') : t('Expand all transcripts')"
                                         class="info-action">
                                         <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10v4"/><path d="M6.5 7v10"/><path d="M10 9.5v5"/><path d="M14 8h7"/><path d="M14 12h7"/><path d="M14 16h4"/></svg>
-                                        <span class="flex-1 text-left">{{ transcriptsExpandedForChat() ? 'Collapse all transcripts' : 'Expand all transcripts' }}</span>
+                                        <span class="flex-1 text-left">{{ transcriptsExpandedForChat() ? t('Collapse all transcripts') : t('Expand all transcripts') }}</span>
                                     </button>
                                 </div>
                             </div>
@@ -8086,7 +8122,7 @@
                             <span>Deleted only</span>
                             <svg class="deleted-filter-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
                         </button>
-                        <span v-if="chatDeletedCount != null && !messageSearchQuery && !selectedPaneTopic" class="deleted-filter-count">{{ formatCount(chatDeletedCount) }} {{ chatDeletedCount === 1 ? 'deleted message' : 'deleted messages' }}</span>
+                        <span v-if="chatDeletedCount != null && !messageSearchQuery && !selectedPaneTopic" class="deleted-filter-count">{{ plural(chatDeletedCount, '{count} deleted message', '{count} deleted messages') }}</span>
                     </div>
                     <!-- The "Edited only" mode, the same line: the pressed chip removes
                          the filter, the count is the chat's edited messages. -->
@@ -8097,7 +8133,7 @@
                             <span>Edited only</span>
                             <svg class="deleted-filter-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
                         </button>
-                        <span v-if="chatEditedCount != null && !messageSearchQuery && !selectedPaneTopic" class="deleted-filter-count">{{ formatCount(chatEditedCount) }} {{ chatEditedCount === 1 ? 'edited message' : 'edited messages' }}</span>
+                        <span v-if="chatEditedCount != null && !messageSearchQuery && !selectedPaneTopic" class="deleted-filter-count">{{ plural(chatEditedCount, '{count} edited message', '{count} edited messages') }}</span>
                     </div>
 
                     <!-- Group ↔ supergroup migration banner (#228). Display-only pointer;
@@ -8176,7 +8212,7 @@
                         <button type="button" @click="closePinnedView" aria-label="Back to the chat" class="tg-icon-btn -ml-2">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
                         </button>
-                        <h2 class="chat-header-title truncate flex-1">{{ formatCount(pinnedMessages.length) }} pinned {{ pinnedMessages.length === 1 ? 'message' : 'messages' }}</h2>
+                        <h2 class="chat-header-title truncate flex-1">{{ plural(pinnedMessages.length, '{count} pinned message', '{count} pinned messages') }}</h2>
                     </div>
 
                     <!-- Media Gallery View (replaces message area when active) -->
@@ -8319,7 +8355,7 @@
                                  stays on screen: a short page or a filter can leave the end
                                  in view with nothing for the automatic load to react to. -->
                             <div v-if="mediaGalleryHasMore && mediaGalleryItems.length > 0" ref="mediaGallerySentinel" class="flex justify-center py-4" role="status">
-                                <span v-if="mediaGalleryLoading" class="pane-note-plain">Loading…</span>
+                                <span v-if="mediaGalleryLoading" class="pane-note-plain">{{ t('Loading…') }}</span>
                                 <button v-else-if="mediaGalleryError" type="button" @click="loadMoreMediaByHand" class="tg-text-btn">Could not load more. Retry</button>
                                 <button v-else type="button" @click="loadMoreMediaByHand" class="tg-text-btn">Load more</button>
                             </div>
@@ -9358,7 +9394,7 @@
                         class="scroll-to-bottom-btn"
                         :inert="chatSearchPanelOn() && chatSearchListOpen && !showMediaGallery && !showPinnedOnly"
                         :class="{ 'is-above-search': chatSearchPanelOn() && !showMediaGallery && !showPinnedOnly }"
-                        :aria-label="unseenMessageCount > 0 ? `${formatCount(unseenMessageCount)} new ${unseenMessageCount === 1 ? 'message' : 'messages'}. Scroll to the latest` : 'Scroll to the latest messages'"
+                        :aria-label="unseenMessageCount > 0 ? `${plural(unseenMessageCount, '{count} new message', '{count} new messages')}. ${t('Scroll to the latest messages')}` : t('Scroll to the latest messages')"
                         title="Scroll to latest messages">
                         <svg fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 14l-7 7m0 0l-7-7m7 7V3"></path>
@@ -9399,18 +9435,18 @@
                             </div>
                             <div v-if="chatSearchListHasMore" class="chat-search-results-more">
                                 <button type="button" class="tg-text-btn" :disabled="chatSearchListLoading" @click="loadChatSearchListMore()">
-                                    {{ chatSearchListLoading ? 'Loading…' : 'Load more' }}
+                                    {{ chatSearchListLoading ? t('Loading…') : t('Load more') }}
                                 </button>
                             </div>
                             <div v-if="chatSearchTagTruncated" class="flex justify-center px-4 py-8" role="status">
-                                <span class="pane-note-plain">Search stopped before reaching older messages.</span>
+                                <span class="pane-note-plain">{{ t('Search stopped before reaching older messages.') }}</span>
                             </div>
                             <div v-else-if="!chatSearchListRows.length && !chatSearchListLoading" class="flex justify-center items-center gap-2 py-8" role="status">
                                 <template v-if="chatSearchHitsError">
-                                    <span class="pane-note-plain">{{ chatSearchTag ? 'Could not load tag results.' : 'Could not load search results.' }}</span>
-                                    <button type="button" class="tg-text-btn" @click="loadChatSearchHitsPage()">Retry</button>
+                                    <span class="pane-note-plain">{{ chatSearchTag ? t('Could not load tag results.') : t('Could not load search results.') }}</span>
+                                    <button type="button" class="tg-text-btn" @click="loadChatSearchHitsPage()">{{ t('Retry') }}</button>
                                 </template>
-                                <span v-else class="pane-note-plain">No results</span>
+                                <span v-else class="pane-note-plain">{{ t('No results') }}</span>
                             </div>
                         </div>
                     </div>
@@ -9421,12 +9457,12 @@
                         <div class="chat-search-panel-inner">
                             <template v-if="chatSearchListOpen">
                                 <span v-if="messageSearchTotalLoading" class="chat-search-panel-count">…</span>
-                                <span v-else-if="chatSearchHitsError" class="chat-search-panel-count">Search failed</span>
-                                <span v-else-if="messageSearchTotal" class="chat-search-panel-count">{{ formatCount(messageSearchTotal) }}{{ messageSearchTotalCapped ? '+' : '' }} results</span>
-                                <span v-else-if="chatSearchTagTruncated" class="chat-search-panel-count">Search incomplete</span>
-                                <span v-else class="chat-search-panel-count">No results</span>
+                                <span v-else-if="chatSearchHitsError" class="chat-search-panel-count">{{ t('Search failed') }}</span>
+                                <span v-else-if="messageSearchTotal" class="chat-search-panel-count">{{ t(messageSearchTotal === 1 ? '{count} result' : '{count} results', { count: `${formatCount(messageSearchTotal)}${messageSearchTotalCapped ? '+' : ''}` }) }}</span>
+                                <span v-else-if="chatSearchTagTruncated" class="chat-search-panel-count">{{ t('Search incomplete') }}</span>
+                                <span v-else class="chat-search-panel-count">{{ t('No results') }}</span>
                             </template>
-                            <span v-else-if="chatSearchHitsError" class="chat-search-panel-count" role="status">Search failed</span>
+                            <span v-else-if="chatSearchHitsError" class="chat-search-panel-count" role="status">{{ t('Search failed') }}</span>
                             <search-result-nav v-else variant="panel" context="search" :show-arrows="false"
                                 :current="messageSearchIndex + 1"
                                 :total="messageSearchTotal"
@@ -9438,7 +9474,7 @@
                             <button v-if="!chatSearchTag || chatSearchTagTab === 'chat'" type="button"
                                 class="chat-search-list-toggle"
                                 :disabled="messageSearchTotalLoading || (!chatSearchListOpen && !messageSearchTotal && !chatSearchHitsError)"
-                                @click="toggleChatSearchList">{{ chatSearchListOpen ? 'Show as Chat' : 'Show as List' }}</button>
+                                @click="toggleChatSearchList">{{ chatSearchListOpen ? t('Show as Chat') : t('Show as List') }}</button>
                         </div>
                     </div>
 
@@ -9706,7 +9742,7 @@
                             :aria-pressed="transcriptsExpandedForChat() ? 'true' : 'false'"
                             class="info-action">
                             <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10v4"/><path d="M6.5 7v10"/><path d="M10 9.5v5"/><path d="M14 8h7"/><path d="M14 12h7"/><path d="M14 16h4"/></svg>
-                            <span class="flex-1 text-left">{{ transcriptsExpandedForChat() ? 'Collapse all transcripts' : 'Expand all transcripts' }}</span>
+                            <span class="flex-1 text-left">{{ transcriptsExpandedForChat() ? t('Collapse all transcripts') : t('Expand all transcripts') }}</span>
                         </button>
                     </section>
 
@@ -10658,10 +10694,61 @@
     <script>
         const { createApp, ref, computed, onMounted, onUpdated, watch, nextTick } = Vue
 
+        // ---- UI language (Telegram language codes; English is the source) ----
+        const currentLocale = ref('en')
+        let i18nData = {}
+        const I18N_MOMENT_LOCALES = {
+            'zh-hans': 'zh-cn',
+            'zh-hant': 'zh-tw',
+            'pt-br': 'pt-br',
+            'pt-pt': 'pt',
+        }
+        const I18N_RTL = new Set(['ar', 'he', 'fa', 'ur'])
+        const bcp47For = (code) => code || 'en'
+        const momentLocaleFor = (code) => I18N_MOMENT_LOCALES[code] || code || 'en'
+        // Set the first guess before Vue mounts, so dates and numbers are born
+        // in the right locale. The dictionary itself arrives asynchronously.
+        const firstLocaleGuess = () => {
+            const normalize = (value) => {
+                const code = String(value || '').toLowerCase()
+                if (code.startsWith('zh-')) {
+                    return /tw|hk|mo|hant/.test(code) ? 'zh-hant' : 'zh-hans'
+                }
+                if (code === 'zh') return 'zh-hans'
+                if (code === 'pt-br') return 'pt-br'
+                if (code === 'pt' || code === 'pt-pt') return 'pt-pt'
+                if (code === 'no' || code === 'nb') return 'nb'
+                if (code === 'tl' || code === 'fil') return 'fil'
+                if (code === 'iw') return 'he'
+                if (code === 'in') return 'id'
+                return code.split('-')[0] || 'en'
+            }
+            const saved = localStorage.getItem('viewerLocale')
+            if (saved) return saved
+            const browser = (navigator.languages && navigator.languages[0]) || navigator.language || 'en'
+            return normalize(browser)
+        }
+        const firstLocale = (() => {
+            try { return firstLocaleGuess() } catch (e) { return 'en' }
+        })()
+        currentLocale.value = firstLocale
+        document.documentElement.lang = bcp47For(firstLocale)
+        document.documentElement.dir = I18N_RTL.has(firstLocale) ? 'rtl' : 'ltr'
+        moment.locale(momentLocaleFor(firstLocale))
+        const t = (key, params) => {
+            if (!key) return ''
+            const value = currentLocale.value === 'en' ? key : (i18nData[key] ?? key)
+            if (!params) return value
+            return value.replace(/\{(\w+)\}/g, (match, name) =>
+                params[name] == null ? match : String(params[name]))
+        }
+
         // Search result navigation, shared by the chat search, the sidebar's
         // Messages list and the tag view. It shows the current hit, its total
         // and the Previous/Next buttons that move through those results.
-        const formatResultNumber = (value) => Number(value || 0).toLocaleString('en-US')
+        const formatResultNumber = (value) => Number(value || 0).toLocaleString(
+            typeof currentLocale !== 'undefined' && typeof bcp47For === 'function' ? bcp47For(currentLocale.value) : 'en-US'
+        )
 
         const SearchResultNav = {
             props: {
@@ -10688,9 +10775,11 @@
                 },
                 label() {
                     if (this.loading) return '…'
-                    if (this.error) return 'Result count unavailable'
-                    if (!this.total) return 'No results'
-                    return `${this.displayCurrent} of ${this.totalText}`
+                    if (this.error) return typeof t === 'function' ? t('Result count unavailable') : 'Result count unavailable'
+                    if (!this.total) return typeof t === 'function' ? t('No results') : 'No results'
+                    return typeof t === 'function'
+                        ? t('{current} of {total}', { current: this.displayCurrent, total: this.totalText })
+                        : `${this.displayCurrent} of ${this.totalText}`
                 },
                 totalText() {
                     return `${formatResultNumber(this.total)}${this.totalCapped ? '+' : ''}`
@@ -10699,10 +10788,10 @@
                     return ({ search: 'search', message: 'message', tag: 'tag' })[this.context] || 'search'
                 },
                 prevAria() {
-                    return `Previous ${this.contextLabel} result`
+                    return typeof t === 'function' ? t('Previous result') : 'Previous result'
                 },
                 nextAria() {
-                    return `Next ${this.contextLabel} result`
+                    return typeof t === 'function' ? t('Next result') : 'Next result'
                 },
                 prevDisabled() {
                     return this.loading || !this.limit || this.displayCurrent <= 1
@@ -10744,6 +10833,133 @@
 
         createApp({
             setup() {
+                // ---- UI language: official Telegram codes, browser default ----
+                const uiLanguages = ref([{ code: 'en', name: 'English', native: 'English' }])
+                const usingSystemLocale = ref((() => {
+                    try { return !localStorage.getItem('viewerLocale') } catch (e) { return true }
+                })())
+                const I18N_SKIP_SELECTOR = '.message-text, .transcript-text, .chat-search-result-text, .chat-search-result-name, .chat-search-result-date, .chat-row-title, .chat-row-sub, .chat-preview-sender, .tg-fact-value, .info-technical, .media-placeholder-file, [data-i18n-skip]'
+                let i18nFrame = 0
+                let i18nReady = false
+                const languageNativeName = (code) => {
+                    const found = uiLanguages.value.find((row) => row.code === code)
+                    if (found?.native) return found.native
+                    if (found?.name) return found.name
+                    return code
+                }
+                const currentLanguageName = computed(() => languageNativeName(currentLocale.value))
+                const translateDom = () => {
+                    if (currentLocale.value === 'en' || !i18nReady) return
+                    const root = document.getElementById('app')
+                    if (!root) return
+                    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+                        acceptNode(node) {
+                            const value = node.nodeValue || ''
+                            if (!value.trim()) return NodeFilter.FILTER_REJECT
+                            const parent = node.parentElement
+                            if (!parent || parent.closest(I18N_SKIP_SELECTOR)) return NodeFilter.FILTER_REJECT
+                            return NodeFilter.FILTER_ACCEPT
+                        },
+                    })
+                    let node
+                    while ((node = walker.nextNode())) {
+                        const raw = node.nodeValue
+                        const key = raw.trim()
+                        const translated = i18nData[key]
+                        if (translated && translated !== key) node.nodeValue = raw.replace(key, translated)
+                    }
+                    for (const element of root.querySelectorAll('[placeholder], [title], [aria-label]')) {
+                        if (element.closest(I18N_SKIP_SELECTOR)) continue
+                        for (const attr of ['placeholder', 'title', 'aria-label']) {
+                            const value = element.getAttribute(attr)
+                            if (!value) continue
+                            const translated = i18nData[value.trim()]
+                            if (translated && translated !== value) element.setAttribute(attr, translated)
+                        }
+                    }
+                }
+                const scheduleTranslate = () => {
+                    if (currentLocale.value === 'en' || !i18nReady || i18nFrame) return
+                    i18nFrame = requestAnimationFrame(() => {
+                        i18nFrame = 0
+                        translateDom()
+                    })
+                }
+                const resolveLocaleCode = (requested, available) => {
+                    if (!requested) return null
+                    const value = String(requested).toLowerCase()
+                    if (available.has(value)) return value
+                    const aliases = {
+                        zh: 'zh-hans', 'zh-cn': 'zh-hans', 'zh-sg': 'zh-hans',
+                        'zh-tw': 'zh-hant', 'zh-hk': 'zh-hant', 'zh-mo': 'zh-hant',
+                        pt: 'pt-pt', 'no': 'nb', tl: 'fil', iw: 'he', in: 'id',
+                    }
+                    if (aliases[value] && available.has(aliases[value])) return aliases[value]
+                    const base = value.split('-')[0]
+                    if (available.has(base)) return base
+                    if (aliases[base] && available.has(aliases[base])) return aliases[base]
+                    return null
+                }
+                const loadUiLanguage = async (code) => {
+                    const available = new Set(uiLanguages.value.map((row) => row.code))
+                    const wanted = code && available.has(code) ? code : 'en'
+                    if (wanted === 'en') {
+                        i18nData = {}
+                        i18nReady = true
+                        currentLocale.value = 'en'
+                        document.documentElement.lang = 'en'
+                        document.documentElement.dir = 'ltr'
+                        moment.locale('en')
+                        return
+                    }
+                    try {
+                        const response = await fetch(`/static/i18n/${encodeURIComponent(wanted)}.json`, { credentials: 'same-origin' })
+                        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+                        i18nData = await response.json()
+                        i18nReady = true
+                        currentLocale.value = wanted
+                        document.documentElement.lang = bcp47For(wanted)
+                        document.documentElement.dir = I18N_RTL.has(wanted) ? 'rtl' : 'ltr'
+                        moment.locale(momentLocaleFor(wanted))
+                        await nextTick()
+                        translateDom()
+                    } catch (e) {
+                        console.warn('[i18n] could not load', wanted, e)
+                        i18nData = {}
+                        i18nReady = true
+                        currentLocale.value = 'en'
+                        document.documentElement.lang = 'en'
+                        document.documentElement.dir = 'ltr'
+                        moment.locale('en')
+                    }
+                }
+                const setUiLanguage = (code) => {
+                    if (code === 'system') localStorage.removeItem('viewerLocale')
+                    else localStorage.setItem('viewerLocale', code)
+                    location.reload()
+                }
+                onMounted(async () => {
+                    try {
+                        const response = await fetch('/static/i18n/languages.json', { credentials: 'same-origin' })
+                        if (response.ok) {
+                            const rows = await response.json()
+                            uiLanguages.value = [{ code: 'en', name: 'English', native: 'English' }, ...rows]
+                        }
+                    } catch (e) {
+                        console.warn('[i18n] could not load language list', e)
+                    }
+                    const available = new Set(uiLanguages.value.map((row) => row.code))
+                    const saved = localStorage.getItem('viewerLocale')
+                    const browser = saved || (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || 'en'])
+                    let wanted = null
+                    for (const candidate of (Array.isArray(browser) ? browser : [browser])) {
+                        wanted = resolveLocaleCode(candidate, available)
+                        if (wanted) break
+                    }
+                    await loadUiLanguage(wanted || 'en')
+                })
+                onUpdated(scheduleTranslate)
+
                 const chats = ref([])
                 const messages = ref([])
                 const messageVersionsByMessage = ref({})
@@ -10848,20 +11064,20 @@
                 const isGroupChatType = (type) => type === 'group' || type === 'supergroup'
                 const infoPanelTitle = computed(() => {
                     const type = selectedChat.value?.type
-                    if (type === 'private') return 'User info'
-                    if (isGroupChatType(type)) return 'Group info'
-                    if (type === 'channel') return 'Channel info'
-                    return 'Chat info'
+                    if (type === 'private') return t('User info')
+                    if (isGroupChatType(type)) return t('Group info')
+                    if (type === 'channel') return t('Channel info')
+                    return t('Chat info')
                 })
                 const getChatTypeLabel = (chat) => {
                     if (!chat) return ''
                     const isPublic = !!chat.username
-                    if (chat.type === 'private') return isDeletedChat(chat) ? 'deleted account' : 'private chat'
+                    if (chat.type === 'private') return t(isDeletedChat(chat) ? 'deleted account' : 'private chat')
                     if (isGroupChatType(chat.type)) {
-                        const kind = chat.is_forum ? 'group with topics' : 'group'
-                        return `${isPublic ? 'public' : 'private'} ${kind}`
+                        if (isPublic) return t(chat.is_forum ? 'public group with topics' : 'public group')
+                        return t(chat.is_forum ? 'private group with topics' : 'private group')
                     }
-                    if (chat.type === 'channel') return `${isPublic ? 'public' : 'private'} channel`
+                    if (chat.type === 'channel') return t(isPublic ? 'public channel' : 'private channel')
                     return ''
                 }
                 // The line under the name: the member count when the archive knows it
@@ -10870,8 +11086,9 @@
                 const chatMemberCount = (chat) => {
                     const count = Number(chat?.participants_count)
                     if (!(count > 0) || chat.type === 'private') return ''
-                    const noun = chat.type === 'channel' ? 'subscriber' : 'member'
-                    return `${formatCount(count)} ${count === 1 ? noun : noun + 's'}`
+                    return chat.type === 'channel'
+                        ? plural(count, '{count} subscriber', '{count} subscribers')
+                        : plural(count, '{count} member', '{count} members')
                 }
                 // Lower case, like the status line of the apps: "24 members",
                 // "private chat", "public channel".
@@ -10885,16 +11102,16 @@
                 // "private chat" when there is none. A group's username is in the
                 // info panel.
                 const chatKindLabel = (chat) => {
-                    if (chat?.type === 'private') return 'private chat'
-                    if (chat?.type === 'channel') return 'channel'
-                    return 'group'
+                    if (chat?.type === 'private') return t('private chat')
+                    if (chat?.type === 'channel') return t('channel')
+                    return t('group')
                 }
                 const chatListLine = (chat) => {
                     if (chat?.type === 'private') {
                         if (chat.username) return `@${chat.username}`
-                        return isDeletedChat(chat) ? 'deleted account' : 'private chat'
+                        return t(isDeletedChat(chat) ? 'deleted account' : 'private chat')
                     }
-                    const kind = chat?.is_forum ? 'forum' : chatKindLabel(chat)
+                    const kind = chat?.is_forum ? t('forum') : chatKindLabel(chat)
                     const size = chatMemberCount(chat)
                     return size ? `${kind} · ${size}` : kind
                 }
@@ -13172,13 +13389,31 @@
                         statusLoading.value = false
                     }
                 }
+                // Dates and times in the selected language: Intl owns the month
+                // names, the field order and the digits; moment still does the UTC
+                // to viewer-timezone conversion and the "today" comparisons.
+                const intlDate = (dateStr, options, fallbackFormat = '') => {
+                    if (!dateStr) return ''
+                    const when = moment.utc(dateStr).tz(viewerTimezone.value)
+                    if (!when.isValid()) return ''
+                    try {
+                        return new Intl.DateTimeFormat(bcp47For(currentLocale.value), {
+                            ...options,
+                            timeZone: viewerTimezone.value,
+                        }).format(when.toDate())
+                    } catch (e) {
+                        return fallbackFormat ? when.format(fallbackFormat) : ''
+                    }
+                }
                 // A time of day, with the day when it is not today: "09:12",
                 // "Sep 28, 09:12".
                 const formatClock = (iso) => {
                     if (!iso) return ''
                     const when = moment.utc(iso).tz(viewerTimezone.value)
                     const now = moment().tz(viewerTimezone.value)
-                    return when.isSame(now, 'day') ? when.format('HH:mm') : when.format('MMM D, HH:mm')
+                    return when.isSame(now, 'day')
+                        ? intlDate(iso, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }, 'HH:mm')
+                        : intlDate(iso, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }, 'MMM D, HH:mm')
                 }
                 // The backup's health, by the rule `telegram-archive status` uses
                 // (status.py health_problems): never ran; running; or not running
@@ -13230,24 +13465,28 @@
                 // last_backup_time is written when a pass starts, so while one
                 // runs it is that pass's start.
                 const sidebarStatusNow = () => {
-                    if (loadingStats.value && !lastBackupTime.value) return { kind: 'loading', text: 'Loading…', title: '' }
+                    const tr = (key, params) => typeof t === 'function'
+                        ? t(key, params)
+                        : key.replace(/\{(\w+)\}/g, (match, name) => params?.[name] == null ? match : String(params[name]))
+                    if (loadingStats.value && !lastBackupTime.value) return { kind: 'loading', text: tr('Loading…'), title: '' }
                     const last = lastBackupTime.value
                     const zoned = last ? formatStamp(last, true) : ''
                     const health = backupHealth.value
                     if (health === 'unfinished' && userRole.value === 'master') {
-                        return { kind: 'unfinished', text: 'Last backup did not finish', title: `The backup started on ${zoned} did not finish. Open Archive status.` }
+                        return { kind: 'unfinished', text: tr('Last backup did not finish'), title: tr('The backup started on {time} did not finish. Open Archive status.', { time: zoned }) }
                     }
                     if (listenerActive.value) {
-                        const facts = ['New messages arrive as they are sent.']
-                        if (health === 'running') facts.push(last ? `A full pass is running, started on ${zoned}.` : 'A full pass is running.')
-                        else if (last) facts.push(`Last full pass started on ${zoned}.`)
-                        return { kind: 'live', text: last ? `Live · full pass ${formatAgo(last)}` : 'Live', title: facts.join(' ') }
+                        const facts = [tr('New messages arrive as they are sent.')]
+                        if (health === 'running') facts.push(last ? tr('A full pass is running, started on {time}.', { time: zoned }) : tr('A full pass is running.'))
+                        else if (last) facts.push(tr('Last full pass started on {time}.', { time: zoned }))
+                        const liveText = last ? tr('Live · full pass {time}', { time: formatAgo(last) }) : tr('Live')
+                        return { kind: 'live', text: liveText, title: facts.join(' ') }
                     }
                     if (health === 'running') {
-                        return { kind: 'running', text: 'Backing up…', title: last ? `A backup is running. The one before ran on ${zoned}.` : 'A backup is running.' }
+                        return { kind: 'running', text: tr('Backing up…'), title: last ? tr('A backup is running. The one before ran on {time}.', { time: zoned }) : tr('A backup is running.') }
                     }
-                    if (!last) return { kind: 'never', text: 'No backup yet', title: '' }
-                    return { kind: 'idle', text: `Backed up ${formatAgo(last)}`, title: `Last backup: ${zoned}` }
+                    if (!last) return { kind: 'never', text: tr('No backup yet'), title: '' }
+                    return { kind: 'idle', text: tr('Backed up {time}', { time: formatAgo(last) }), title: tr('Last backup: {time}', { time: zoned }) }
                 }
                 // The minute tick re-reads the line; the same words hand back the
                 // same object, so an unchanged line does not redraw the page.
@@ -13668,8 +13907,8 @@
                     // database size from the status.
                     if (page === 'stats' && userRole.value === 'master' && !statusData.value && !statusLoading.value) loadStatusData()
                 }
-                const MAIN_MENU_LABELS = { main: 'Main menu', theme: 'Theme', stats: 'Statistics', status: 'Archive status' }
-                const mainMenuLabel = computed(() => MAIN_MENU_LABELS[mainMenuPage.value] || 'Main menu')
+                const MAIN_MENU_LABELS = { main: 'Main menu', theme: 'Theme', language: 'Language', stats: 'Statistics', status: 'Archive status' }
+                const mainMenuLabel = computed(() => typeof t === 'function' ? t(MAIN_MENU_LABELS[mainMenuPage.value] || 'Main menu') : (MAIN_MENU_LABELS[mainMenuPage.value] || 'Main menu'))
                 // The menu's header: an initials disc for the signed-in name, and the
                 // role in words.
                 // A share-link session is named "token:<label>": the menu shows the label.
@@ -13687,8 +13926,8 @@
                 })
                 const ROLE_WORDS = { master: 'Owner', viewer: 'Viewer', token: 'Shared link' }
                 const accountRoleLine = computed(() => {
-                    const role = ROLE_WORDS[userRole.value] || 'Viewer'
-                    return noDownload.value ? `${role} · downloads off` : role
+                    const role = t(ROLE_WORDS[userRole.value] || 'Viewer')
+                    return noDownload.value ? `${role} · ${t('downloads off')}` : role
                 })
                 const showStatsUI = ref(true)  // Can be disabled via SHOW_STATS=false
 
@@ -13748,7 +13987,11 @@
                 //
                 // A count with all its digits: "12,345". The archive never rounds a
                 // figure into "12K": the exact number is what people come for.
-                const formatCount = (n) => Number(n || 0).toLocaleString('en-US')
+                const formatCount = (n) => Number(n || 0).toLocaleString(
+                    typeof currentLocale !== 'undefined' && typeof bcp47For === 'function' ? bcp47For(currentLocale.value) : 'en-US'
+                )
+                const plural = (count, one, many) =>
+                    t(Number(count) === 1 ? one : many, { count })
                 // A size as Telegram labels storage: base 1024, B, KB, MB, GB, TB.
                 // Under 10 of a unit one decimal ("1.6 MB"), from 10 up whole
                 // ("24 MB"). The tier is chosen on the ROUNDED figure, so 1023.8 KB
@@ -13791,20 +14034,30 @@
                 document.addEventListener('visibilitychange', refreshStatsIfShown)
                 const formatAgo = (iso) => {
                     if (!iso) return ''
+                    const tr = (key, params, fallback) => typeof t === 'function' ? t(key, params) : fallback
+                    const dateIntl = typeof intlDate === 'function'
+                        ? intlDate
+                        : (value, options, fallback) => moment.utc(value).tz(viewerTimezone.value).format(fallback)
                     void clockTick.value
                     const when = moment.utc(iso).tz(viewerTimezone.value)
                     if (!when.isValid()) return ''
                     const now = moment().tz(viewerTimezone.value)
                     const minutes = now.diff(when, 'minutes')
-                    if (minutes < 1) return 'just now'
-                    if (minutes < 60) return `${minutes} ${minutes === 1 ? 'minute' : 'minutes'} ago`
+                    if (minutes < 1) return tr('just now', null, 'just now')
+                    if (minutes < 60) {
+                        return minutes === 1
+                            ? tr('{minutes} minute ago', { minutes }, `${minutes} minute ago`)
+                            : tr('{minutes} minutes ago', { minutes }, `${minutes} minutes ago`)
+                    }
                     const daysAgo = now.clone().startOf('day').diff(when.clone().startOf('day'), 'days')
-                    const time = when.format('HH:mm')
-                    if (daysAgo === 0) return `today at ${time}`
-                    if (daysAgo === 1) return `yesterday at ${time}`
-                    if (daysAgo < 7) return `${when.format('ddd')} at ${time}`
-                    if (when.isSame(now, 'year')) return `${when.format('MMM D')} at ${time}`
-                    return when.format('MMM D, YYYY')
+                    const time = dateIntl(iso, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }, 'HH:mm')
+                    if (daysAgo === 0) return tr('today at {time}', { time }, `today at ${time}`)
+                    if (daysAgo === 1) return tr('yesterday at {time}', { time }, `yesterday at ${time}`)
+                    const weekday = dateIntl(iso, { weekday: 'short' }, 'ddd')
+                    if (daysAgo < 7) return tr('{weekday} at {time}', { weekday, time }, `${weekday} at ${time}`)
+                    const date = dateIntl(iso, { month: 'short', day: 'numeric' }, 'MMM D')
+                    if (when.isSame(now, 'year')) return tr('{date} at {time}', { date, time }, `${date} at ${time}`)
+                    return dateIntl(iso, { month: 'short', day: 'numeric', year: 'numeric' }, 'MMM D, YYYY')
                 }
                 // An absolute time for tooltips and detail rows: "September 29, 2026
                 // at 17:42", with the zone's name on archive-wide times.
@@ -13812,7 +14065,14 @@
                     if (!iso) return ''
                     const when = moment.utc(iso).tz(viewerTimezone.value)
                     if (!when.isValid()) return ''
-                    const text = when.format('MMMM D, YYYY [at] HH:mm')
+                    const dateIntl = typeof intlDate === 'function'
+                        ? intlDate
+                        : (value, options, fallback) => moment.utc(value).tz(viewerTimezone.value).format(fallback)
+                    const date = dateIntl(iso, { month: 'long', day: 'numeric', year: 'numeric' }, 'MMMM D, YYYY')
+                    const time = dateIntl(iso, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }, 'HH:mm')
+                    const text = typeof t === 'function'
+                        ? t('{date} at {time}', { date, time })
+                        : `${date} at ${time}`
                     return withZone ? `${text} (${viewerTimezone.value})` : text
                 }
                 // A length of time: "0:14", "12:03", "1:02:45".
@@ -16121,7 +16381,9 @@
                     if (!dateStr) return ''
                     const when = moment.utc(dateStr).tz(viewerTimezone.value)
                     const now = moment().tz(viewerTimezone.value)
-                    return when.isSame(now, 'year') ? when.format('MMM D') : when.format('MMM D, YYYY')
+                    return when.isSame(now, 'year')
+                        ? intlDate(dateStr, { month: 'short', day: 'numeric' }, 'MMM D')
+                        : intlDate(dateStr, { month: 'short', day: 'numeric', year: 'numeric' }, 'MMM D, YYYY')
                 }
 
                 // The phone's Back button: back to the chat list. Like a view pick, it
@@ -18782,44 +19044,40 @@
                     const when = moment.utc(dateStr).tz(viewerTimezone.value)
                     const now = moment().tz(viewerTimezone.value)
                     const daysAgo = now.clone().startOf('day').diff(when.clone().startOf('day'), 'days')
-                    if (daysAgo === 0) return when.format('HH:mm')
-                    if (daysAgo > 0 && daysAgo < 7) return when.format('ddd')
-                    if (when.isSame(now, 'year')) return when.format('MMM D')
-                    return when.format('MMM D, YYYY')
+                    if (daysAgo === 0) return intlDate(dateStr, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }, 'HH:mm')
+                    if (daysAgo > 0 && daysAgo < 7) return intlDate(dateStr, { weekday: 'short' }, 'ddd')
+                    if (when.isSame(now, 'year')) return intlDate(dateStr, { month: 'short', day: 'numeric' }, 'MMM D')
+                    return intlDate(dateStr, { month: 'short', day: 'numeric', year: 'numeric' }, 'MMM D, YYYY')
                 }
                 const formatDateTitle = (dateStr) =>
                     dateStr ? `${formatDateFull(dateStr)} ${formatTime(dateStr)}` : ''
 
-                const formatDateFull = (dateStr) => {
-                    // Parse as UTC (DB stores UTC) then convert to viewer timezone
-                    return moment.utc(dateStr).tz(viewerTimezone.value).format('MMMM D, YYYY')
-                }
+                const formatDateFull = (dateStr) =>
+                    intlDate(dateStr, { month: 'long', day: 'numeric', year: 'numeric' }, 'MMMM D, YYYY')
 
                 // A day pill, as Telegram writes it: no year for a day of this year
                 // ("September 29"), the year for any other ("September 29, 2025").
                 const formatDatePill = (dateStr) => {
                     const when = moment.utc(dateStr).tz(viewerTimezone.value)
                     const now = moment().tz(viewerTimezone.value)
-                    return when.isSame(now, 'year') ? when.format('MMMM D') : when.format('MMMM D, YYYY')
+                    return when.isSame(now, 'year')
+                        ? intlDate(dateStr, { month: 'long', day: 'numeric' }, 'MMMM D')
+                        : intlDate(dateStr, { month: 'long', day: 'numeric', year: 'numeric' }, 'MMMM D, YYYY')
                 }
 
-                const formatTime = (dateStr) => {
-                    // Parse as UTC (DB stores UTC) then convert to viewer timezone
-                    return moment.utc(dateStr).tz(viewerTimezone.value).format('HH:mm')
-                }
+                const formatTime = (dateStr) =>
+                    intlDate(dateStr, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }, 'HH:mm')
 
-                const formatShortDate = (dateStr) => {
-                    if (!dateStr) return ''
-                    // #262: SAME reading as formatTime — moment.utc(...).tz(...). The
-                    // stored timestamp is naive UTC, and the native parsers read a naive
-                    // string as LOCAL time, which shows the wrong calendar day for
-                    // anything near midnight. 'll' is locale-aware (no US-only mm/dd/yy).
-                    return moment.utc(dateStr).tz(viewerTimezone.value).format('ll')
-                }
+                const formatShortDate = (dateStr) =>
+                    intlDate(dateStr, { month: 'short', day: 'numeric', year: 'numeric' }, 'll')
 
                 // The lightbox caption: "Sep 29, 2026 at 05:39".
-                const formatLightboxDate = (dateStr) =>
-                    moment.utc(dateStr).tz(viewerTimezone.value).format('MMM D, YYYY [at] HH:mm')
+                const formatLightboxDate = (dateStr) => {
+                    if (!dateStr) return ''
+                    const date = formatDateFull(dateStr)
+                    const time = formatTime(dateStr)
+                    return typeof t === 'function' ? t('{date} at {time}', { date, time }) : `${date} at ${time}`
+                }
 
                 const formatMetadataTimestampTitle = (label, dateStr) => {
                     if (!dateStr) return label
@@ -22121,6 +22379,36 @@
                     cycleTabWithin(datePickerDialog.value, event)
                 }
 
+                // Flatpickr has no locale files here; Intl supplies the month
+                // and weekday names, so the calendar follows the UI language
+                // without another vendored bundle.
+                const buildFlatpickrLocale = () => {
+                    const code = bcp47For(currentLocale.value)
+                    const month = (index, style) => {
+                        try { return new Intl.DateTimeFormat(code, { month: style, timeZone: 'UTC' }).format(new Date(Date.UTC(2020, index, 1))) }
+                        catch (e) { return String(index + 1) }
+                    }
+                    const weekday = (index, style) => {
+                        try { return new Intl.DateTimeFormat(code, { weekday: style, timeZone: 'UTC' }).format(new Date(Date.UTC(2020, 0, 5 + index))) }
+                        catch (e) { return String(index) }
+                    }
+                    let firstDay = 1
+                    try {
+                        firstDay = new Intl.Locale(code).weekInfo?.firstDay ?? 1
+                    } catch (e) {}
+                    return {
+                        firstDayOfWeek: firstDay % 7,
+                        weekdays: {
+                            shorthand: Array.from({ length: 7 }, (_, index) => weekday(index, 'short')),
+                            longhand: Array.from({ length: 7 }, (_, index) => weekday(index, 'long')),
+                        },
+                        months: {
+                            shorthand: Array.from({ length: 12 }, (_, index) => month(index, 'short')),
+                            longhand: Array.from({ length: 12 }, (_, index) => month(index, 'long')),
+                        },
+                    }
+                }
+
                 const openDatePicker = (initialDate) => {
                     if (!selectedChat.value) return
                     // A jump unless the export asked for one of its days.
@@ -22143,6 +22431,7 @@
                                 maxDate: viewerToday,
                                 disableMobile: true,
                                 inline: true,
+                                locale: buildFlatpickrLocale(),
                                 monthSelectorType: 'static',
                                 appendTo: datePickerCalendarHost.value,
                                 // One click picks: a jump goes, an export day is set.
@@ -22228,7 +22517,16 @@
                     jumpToDate()
                 }
                 // An export day as a person reads it: "Aug 16, 2026".
-                const formatDayValue = (dateStr) => moment(dateStr, 'YYYY-MM-DD').format('MMM D, YYYY')
+                const formatDayValue = (dateStr) => {
+                    if (!dateStr) return ''
+                    try {
+                        return new Intl.DateTimeFormat(bcp47For(currentLocale.value), {
+                            month: 'short', day: 'numeric', year: 'numeric',
+                        }).format(moment(dateStr, 'YYYY-MM-DD').toDate())
+                    } catch (e) {
+                        return moment(dateStr, 'YYYY-MM-DD').format('MMM D, YYYY')
+                    }
+                }
 
                 const closeDatePicker = (invalidateJump = true) => {
                     if (invalidateJump) dateJumpRequestSeq++
@@ -23177,6 +23475,7 @@
                     jumpToMessage,
                     formatDuration,
                     formatCount,
+                    plural,
                     formatBytes,
                     formatAgo,
                     formatStamp,
@@ -23609,6 +23908,13 @@
                     closeMainMenu,
                     openMainMenuPage,
                     mainMenuLabel,
+                    t,
+                    currentLocale,
+                    uiLanguages,
+                    usingSystemLocale,
+                    setUiLanguage,
+                    languageNativeName,
+                    currentLanguageName,
                     accountName,
                     accountInitials,
                     accountDiscFill,
