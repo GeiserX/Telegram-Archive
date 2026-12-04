@@ -39,6 +39,10 @@ const selectedChat = ref(null);
 let openOutcome = true;
 const selectChat = async chat => { opened.push(['chat', chat.ref]); };
 const openNotificationTarget = async (chatRef, messageId) => { opened.push(['message', chatRef, messageId]); await new Promise(r => setTimeout(r, 5)); selectedChat.value = { ref: chatRef }; return openOutcome; };
+const selectGlobalMessageResult = async (row, index) => {
+    messageSearch.value.index = index;
+    await openMessageSearchResult(row);
+};
 const requests = [];
 // Each request resolves when the test releases it, so answer order is under test control.
 const pending = new Map();

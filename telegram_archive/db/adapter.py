@@ -7862,7 +7862,11 @@ class DatabaseAdapter:
         advertising them would loop the client forever — and ``truncated``
         turns True so the UI can say the search was cut short.
 
-        Returns ``{"results": [...], "has_more": bool, "truncated": bool}``;
+        Returns ``{"results": [...], "has_more": bool, "truncated": bool,
+        "total": int | None, "total_capped": bool | None}``. ``total`` is the
+        number of matches inside the scan cap, counted on the first page
+        (``offset=0``) only; ``total_capped`` says the scan stopped at the cap
+        before the table ended, so the real number may be larger;
         rows carry message id/date/text/is_outgoing/sender_name plus
         chat_ref/chat_title/chat_type so the viewer addresses the jump by
         ref, never by id.
@@ -7872,7 +7876,11 @@ class DatabaseAdapter:
         flags = re.IGNORECASE if tag.startswith("#") else 0
         boundary = re.compile(rf"(?<![\w#$]){re.escape(tag)}(?!\w)", flags)
         escaped = tag.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-        needed = offset + limit + 1  # one extra row proves has_more
+        # The first page collects every match inside the scan cap: the viewer
+        # reads the total there, once per query. Later pages (offset paging
+        # re-scans from the top) stop at the row that proves has_more.
+        counting = offset == 0
+        needed = scan_cap if counting else offset + limit + 1
         matched: list[dict[str, Any]] = []
         scanned = 0
         cursor: tuple[Any, ...] | None = None
@@ -7886,6 +7894,7 @@ class DatabaseAdapter:
                         Message.id,
                         Message.date,
                         Message.text,
+                        Message.reply_to_top_id,
                         Message.is_outgoing,
                         Message.sender_name,
                         # Derives sender_account_id below; never returned.
@@ -7920,7 +7929,10 @@ class DatabaseAdapter:
                 order_cols = (Message.date, Message.account_id, Message.chat_id, Message.id)
                 if cursor is not None:
                     stmt = stmt.where(tuple_(*order_cols) < cursor)
-                stmt = stmt.order_by(*(col.desc() for col in order_cols)).limit(chunk)
+                # Never read past the cap: a whole last chunk would let the total
+                # depend on the page size the client asked for.
+                take = min(chunk, scan_cap - scanned)
+                stmt = stmt.order_by(*(col.desc() for col in order_cols)).limit(take)
 
                 rows = (await session.execute(stmt)).mappings().all()
                 scanned += len(rows)
@@ -7937,6 +7949,7 @@ class DatabaseAdapter:
                             "id": row["id"],
                             "date": row["date"],
                             "text": row["text"],
+                            "reply_to_top_id": row["reply_to_top_id"],
                             "is_outgoing": row["is_outgoing"],
                             "sender_name": row["sender_name"],
                             "sender_id": row["sender_id"],
@@ -7947,12 +7960,17 @@ class DatabaseAdapter:
                     )
                     if len(matched) >= needed:
                         break
-                if len(rows) < chunk:
+                # A chunk shorter than asked for is the end of the table, even if
+                # the scan stopped at `needed` inside it. On the first page
+                # `needed` is the cap, and `take` never reads past it, so that
+                # stop cannot happen there. On later pages `exhausted` only
+                # clears `truncated`, which is right at the end of the table.
+                if len(rows) < take:
                     exhausted = True
                     break
                 cursor = tuple(rows[-1][key] for key in ("date", "account_id", "chat_id", "id"))
 
-        truncated = not exhausted and scanned >= scan_cap and len(matched) < needed
+        truncated = not exhausted and scanned >= scan_cap and len(matched) <= offset + limit
         page = matched[offset : offset + limit]
         # Same two steps as the global search: derive the account, drop the id.
         await self.attach_sender_accounts(page)
@@ -7962,6 +7980,9 @@ class DatabaseAdapter:
             "results": page,
             "has_more": len(matched) > offset + limit,
             "truncated": truncated,
+            # Only the first page counts; later pages answer None.
+            "total": len(matched) if counting else None,
+            "total_capped": (not exhausted) if counting else None,
         }
 
     # --- Global (cross-chat) text search: the sidebar's Messages section ------
@@ -8061,11 +8082,16 @@ class DatabaseAdapter:
         ``with_transcripts`` False (a no-download login), the transcript side
         is absent.
 
-        Returns ``{"results": [...], "has_more": bool, "indexed": bool}``; one
-        extra row is fetched to answer ``has_more``.
+        Returns ``{"results": [...], "has_more": bool, "indexed": bool,
+        "total": int | None, "total_capped": bool | None}``; one extra row is
+        fetched to answer ``has_more``. ``total`` is the hit count, capped at
+        ``dense_hits`` (then ``total_capped`` is True), on the first page
+        (``offset=0``) only; later pages answer None.
         """
+        # Like every page: a total on the first page only, None after it.
+        empty_total = {"total": 0, "total_capped": False} if offset == 0 else {"total": None, "total_capped": None}
         if not search_has_words(search):
-            return {"results": [], "has_more": False, "indexed": True}
+            return {"results": [], "has_more": False, "indexed": True, **empty_total}
         if dense_hits is None:
             dense_hits = self.GLOBAL_SEARCH_DENSE_HITS
         if walk_timeout_ms is None:
@@ -8074,7 +8100,7 @@ class DatabaseAdapter:
         async with self.db_manager.async_session_factory() as session:
             predicate = await self._text_search_predicate(session, search)
             if predicate is None:
-                return {"results": [], "has_more": False, "indexed": False}
+                return {"results": [], "has_more": False, "indexed": False, **empty_total}
             sides = {
                 "fold_shared": fold_shared,
                 "transcript_predicate": (
@@ -8082,10 +8108,14 @@ class DatabaseAdapter:
                 ),
             }
 
-            if (
-                self._is_sqlite
-                or await self._global_search_hit_count(session, predicate, scope, dense_hits, **sides) < dense_hits
-            ):
+            # The sidebar reads the total from the first page only. PostgreSQL
+            # needs the capped count on every page to pick its plan; SQLite
+            # has one plan, so its later pages skip the count.
+            counting = offset == 0
+            hit_count = None
+            if counting or not self._is_sqlite:
+                hit_count = await self._global_search_hit_count(session, predicate, scope, dense_hits, **sides)
+            if self._is_sqlite or hit_count < dense_hits:
                 rows = await self._global_search_sorted_hits(session, predicate, scope, limit, offset, **sides)
             else:
                 try:
@@ -8127,7 +8157,13 @@ class DatabaseAdapter:
         await self.attach_sender_accounts(results)
         for result in results:
             result.pop("sender_id", None)
-        return {"results": results, "has_more": len(rows) > limit, "indexed": True}
+        return {
+            "results": results,
+            "has_more": len(rows) > limit,
+            "indexed": True,
+            "total": hit_count if counting else None,
+            "total_capped": (hit_count >= dense_hits) if counting else None,
+        }
 
     @staticmethod
     def _global_search_scoped(stmt, scope: ChatScope, *, fold_shared: bool = False):
@@ -8512,6 +8548,105 @@ class DatabaseAdapter:
             }
         return snapshots
 
+    async def _chat_search_filters(
+        self,
+        session,
+        stmt,
+        chat_id: int,
+        *,
+        search: str | None,
+        topic_id: int | None,
+        account_id: int | None,
+        with_transcripts: bool,
+        deleted_only: bool,
+        edited_only: bool,
+    ):
+        """Apply the chat search's WHERE clause to ``stmt``.
+
+        One builder for the messages page and its count, so the "1 of N"
+        navigator can never describe a different result set than the rows.
+        Returns ``(stmt, fts_predicate, transcript_predicate)``; both predicates
+        stay None without a search, and ``transcript_predicate`` stays None on
+        the ILIKE fallback and without the transcript objects.
+        """
+        if account_id is not None:
+            stmt = stmt.where(Message.account_id == account_id)
+
+        # v6.2.0: Filter by forum topic. NULL reply_to_top_id == General (id=1),
+        # matching the coalesce in get_forum_topics counts.
+        # Mirrored by messageBelongsToCurrentTopic in the viewer (GENERAL_TOPIC_ID).
+        if topic_id is not None:
+            stmt = stmt.where(func.coalesce(Message.reply_to_top_id, 1) == topic_id)
+
+        # The viewer's "Deleted only" list: the kept deletions of this chat.
+        if deleted_only:
+            stmt = stmt.where(Message.is_deleted == 1)
+
+        # The viewer's "Edited only" list: what the bubble marks as edited.
+        if edited_only:
+            stmt = stmt.where(self._edited_predicate())
+
+        # Chat search, like global search, is the UNION of two indexed key
+        # sets: the message index and the transcript index reached through
+        # media (docs/TRANSCRIPTION.md).
+        fts_predicate = transcript_predicate = None
+        if search:
+            fts_predicate = await self._text_search_predicate(session, search)
+            if fts_predicate is not None and with_transcripts:
+                transcript_predicate = await self._transcript_search_predicate(session, search)
+            if transcript_predicate is not None:
+                message_keys = select(Message.account_id, Message.id).where(Message.chat_id == chat_id, fts_predicate)
+                transcript_keys = self._transcript_hit_messages(select(Message.account_id, Message.id)).where(
+                    Message.chat_id == chat_id, transcript_predicate
+                )
+                if account_id is not None:
+                    message_keys = message_keys.where(Message.account_id == account_id)
+                    transcript_keys = transcript_keys.where(Message.account_id == account_id)
+                hit_keys = union(message_keys, transcript_keys).subquery("chat_search_hits")
+                stmt = stmt.where(
+                    tuple_(Message.account_id, Message.id).in_(select(hit_keys.c.account_id, hit_keys.c.id))
+                )
+            elif fts_predicate is not None:
+                stmt = stmt.where(fts_predicate)
+            else:
+                escaped = search.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+                stmt = stmt.where(Message.text.ilike(f"%{escaped}%", escape="\\"))
+        return stmt, fts_predicate, transcript_predicate
+
+    async def count_messages_for_search(
+        self,
+        chat_id: int,
+        *,
+        search: str | None = None,
+        topic_id: int | None = None,
+        account_id: int | None = None,
+        with_transcripts: bool = True,
+        deleted_only: bool = False,
+        edited_only: bool = False,
+    ) -> int:
+        """Count the rows the chat search paginator would return.
+
+        The same filters as ``get_messages_paginated`` (``_chat_search_filters``):
+        message text or a voice transcript, the forum topic, the account,
+        deleted-only and edited-only. The viewer shows "1 of N" and Prev/Next,
+        so N must describe the same result set the page does.
+        """
+        search = (search or "").strip() or None
+        async with self.db_manager.async_session_factory() as session:
+            stmt = select(func.count()).select_from(Message).where(Message.chat_id == chat_id)
+            stmt, _, _ = await self._chat_search_filters(
+                session,
+                stmt,
+                chat_id,
+                search=search,
+                topic_id=topic_id,
+                account_id=account_id,
+                with_transcripts=with_transcripts,
+                deleted_only=deleted_only,
+                edited_only=edited_only,
+            )
+            return int((await session.execute(stmt)).scalar_one())
+
     async def get_messages_paginated(
         self,
         chat_id: int,
@@ -8570,6 +8705,9 @@ class DatabaseAdapter:
             ``removed_reactions``: the emojis taken back, each with the count it
             had and ``removed_at``, when the archive noticed, newest first.
         """
+        # Padding is not part of the query: the ILIKE fallback would otherwise
+        # match " : " literally while the count route matched ":".
+        search = (search or "").strip() or None
         async with self.db_manager.async_session_factory() as session:
             # Build query with joins - v6.0.0: join on composite key
             # No Media join here: a message can carry SEVERAL media rows (a
@@ -8592,51 +8730,17 @@ class DatabaseAdapter:
                 .where(Message.chat_id == chat_id)
             )
 
-            if account_id is not None:
-                stmt = stmt.where(Message.account_id == account_id)
-
-            # v6.2.0: Filter by forum topic. NULL reply_to_top_id == General (id=1),
-            # matching the coalesce in get_forum_topics counts.
-            # Mirrored by messageBelongsToCurrentTopic in the viewer (GENERAL_TOPIC_ID).
-            if topic_id is not None:
-                stmt = stmt.where(func.coalesce(Message.reply_to_top_id, 1) == topic_id)
-
-            # The viewer's "Deleted only" list: the kept deletions of this chat.
-            if deleted_only:
-                stmt = stmt.where(Message.is_deleted == 1)
-
-            # The viewer's "Edited only" list: what the bubble marks as edited.
-            if edited_only:
-                stmt = stmt.where(self._edited_predicate())
-
-            # Chat search, like global search, is the UNION of two indexed key
-            # sets: the message index and the transcript index reached through
-            # media (docs/TRANSCRIPTION.md). ``transcript_predicate`` stays None
-            # on the ILIKE fallback and without the transcript objects.
-            fts_predicate = transcript_predicate = None
-            if search:
-                fts_predicate = await self._text_search_predicate(session, search)
-                if fts_predicate is not None and with_transcripts:
-                    transcript_predicate = await self._transcript_search_predicate(session, search)
-                if transcript_predicate is not None:
-                    message_keys = select(Message.account_id, Message.id).where(
-                        Message.chat_id == chat_id, fts_predicate
-                    )
-                    transcript_keys = self._transcript_hit_messages(select(Message.account_id, Message.id)).where(
-                        Message.chat_id == chat_id, transcript_predicate
-                    )
-                    if account_id is not None:
-                        message_keys = message_keys.where(Message.account_id == account_id)
-                        transcript_keys = transcript_keys.where(Message.account_id == account_id)
-                    hit_keys = union(message_keys, transcript_keys).subquery("chat_search_hits")
-                    stmt = stmt.where(
-                        tuple_(Message.account_id, Message.id).in_(select(hit_keys.c.account_id, hit_keys.c.id))
-                    )
-                elif fts_predicate is not None:
-                    stmt = stmt.where(fts_predicate)
-                else:
-                    escaped = search.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-                    stmt = stmt.where(Message.text.ilike(f"%{escaped}%", escape="\\"))
+            stmt, fts_predicate, transcript_predicate = await self._chat_search_filters(
+                session,
+                stmt,
+                chat_id,
+                search=search,
+                topic_id=topic_id,
+                account_id=account_id,
+                with_transcripts=with_transcripts,
+                deleted_only=deleted_only,
+                edited_only=edited_only,
+            )
 
             # Cursor-based pagination (preferred - O(1) performance)
             # Mirrored by the viewer (telegram_archive/web/templates/index.html: compareMessagesDesc/messageCursor) — keep in sync.

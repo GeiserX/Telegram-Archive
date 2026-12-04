@@ -17,6 +17,20 @@ INDEX_HTML = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / 
 SERVICE_WORKER = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "static" / "sw.js"
 
 
+def _const_line(html: str, name: str) -> str:
+    """A one-line ``const name = ...`` from the shipped template, verbatim."""
+    match = re.search(rf"^\s*const {re.escape(name)} = .*$", html, re.MULTILINE)
+    assert match, name
+    return match.group(0).strip()
+
+
+def _search_predicates(html: str) -> str:
+    """The shipped definitions of the three search-mode predicates, never a copy."""
+    return "\n".join(
+        _const_line(html, name) for name in ("messageFilterOn", "messageSearchActive", "chatSearchPanelOn")
+    )
+
+
 def _matching_closing_brace(source: str, opening_brace: int) -> int:
     """Find a JavaScript block's closing brace while ignoring strings and comments."""
     depth = 0
@@ -476,6 +490,29 @@ let chatVersion = 0;
 const loading = ref(false);
 const messages = ref([{ id: 1 }]);
 const messageSearchQuery = ref('needle');
+const messageSearchTotal = ref(0);
+const messageSearchTotalCapped = ref(false);
+const messageSearchTotalLoading = ref(false);
+const messageSearchCountError = ref(false);
+const messageSearchTotalFromHits = ref(false);
+const messageSearchIndex = ref(0);
+let messageSearchNavSeq = 0;
+const chatSearchListOpen = ref(false);
+const deletedOnly = ref(true);
+const editedOnly = ref(false);
+const chatSearchHits = ref([]);
+const chatSearchHitsHasMore = ref(false);
+const chatSearchTag = ref(null);
+const chatSearchTagTab = ref('chat');
+const chatSearchHitsLoading = ref(false);
+const chatSearchHitsError = ref(false);
+let chatSearchHitsSeq = 0;
+let chatSearchHitsOffset = 0;
+const chatSearchTagTruncated = ref(false);
+const messageFilterOn = () => deletedOnly.value || editedOnly.value;
+const chatSearchPanelOn = () => !!messageSearchQuery.value || messageFilterOn();
+const messageSearchActive = () => !!messageSearchQuery.value.trim();
+const loadMessageSearchTotal = async () => {};
 const messageHighlight = ref({ query: 'stale', messageId: 4 });
 const selectedMessage = ref({ id: 4 });
 const previewFallback = ref({ 4: 'hidden' });
@@ -497,17 +534,17 @@ const unseenMessageCount = ref(2);
 const loadMessages = async () => { order.push(['load', JSON.stringify(messageHighlight.value)]); };
 """,
             _extract_const_arrow_function(html, "resetMessagePagination", asynchronous=False),
-            _extract_const_arrow_function(html, "searchMessages", asynchronous=True),
+            _extract_const_arrow_function(html, "searchFilteredMessages", asynchronous=True),
             """
 (async () => {
-    await searchMessages();
+    await searchFilteredMessages();
     // The load saw the intent already set for its own query.
     assert.deepEqual(order, [['load', JSON.stringify({ query: 'needle', messageId: null })]]);
     assert.deepEqual(messageHighlight.value, { query: 'needle', messageId: null });
 
     // Clearing the box clears the intent.
     messageSearchQuery.value = '   ';
-    await searchMessages();
+    await searchFilteredMessages();
     assert.equal(messageHighlight.value, null);
 
     // Any view entry drops whatever the previous view emphasised.
@@ -1754,18 +1791,6 @@ assert.equal(showAdminPanel.value, false, 'Escape outside a form closes the dial
         ]
     )
     _run_node(script)
-
-
-def test_tag_view_takes_focus_and_escape_closes_it_from_anywhere() -> None:
-    html = INDEX_HTML.read_text(encoding="utf-8")
-    scrim = html[html.index('<div v-if="tagView"') :]
-    scrim = scrim[: scrim.index(">")]
-    assert "@keydown.escape" not in scrim
-    assert 'id="tag-view-title" ref="tagViewTitle" tabindex="-1"' in html
-    watcher = html[html.index("watch(() => !!tagView.value, (open) => {") :]
-    watcher = watcher[: watcher.index("\n                })\n")]
-    assert "document.addEventListener('keydown', handleTagViewKeydown)" in watcher
-    assert "nextTick(() => tagViewTitle.value?.focus())" in watcher
 
 
 def test_the_changes_feed_does_not_crawl_for_a_filter_that_shows_nothing() -> None:

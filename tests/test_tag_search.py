@@ -27,6 +27,7 @@ async def _seed_message(
     *,
     minutes: int = 0,
     is_outgoing: int = 0,
+    reply_to_top_id: int | None = None,
 ) -> None:
     await adapter.insert_message(
         {
@@ -36,6 +37,7 @@ async def _seed_message(
             "date": BASE + timedelta(minutes=minutes),
             "text": text,
             "is_outgoing": is_outgoing,
+            "reply_to_top_id": reply_to_top_id,
             "sender_name": "Fixture Sender",
             "raw_data": {},
         },
@@ -67,12 +69,13 @@ class TestTagBoundaries:
 
     async def test_rows_carry_ref_and_title_for_the_jump(self, real_adapter):
         await _seed_chat(real_adapter, 910003, title="Tagged Group")
-        await _seed_message(real_adapter, 910003, 1, "#anchor here")
+        await _seed_message(real_adapter, 910003, 1, "#anchor here", reply_to_top_id=3)
 
         row = (await real_adapter.search_messages_by_tag("#anchor", scope=UNRESTRICTED))["results"][0]
         assert row["chat_title"] == "Tagged Group"
         assert isinstance(row["chat_ref"], str) and len(row["chat_ref"]) > 10
         assert row["sender_name"] == "Fixture Sender"
+        assert row["reply_to_top_id"] == 3
 
 
 class TestTagScoping:

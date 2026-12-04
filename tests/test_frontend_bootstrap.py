@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from test_frontend_audit_fixes import _search_predicates
+
 from telegram_archive.message_utils import service_action_type, service_message_text
 
 INDEX_HTML = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "templates" / "index.html"
@@ -504,7 +506,7 @@ def test_jump_to_message_resets_history_pagination():
     """Replacing the message window should rebuild history pagination from that window."""
     html = INDEX_HTML.read_text(encoding="utf-8")
 
-    jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null) =>")
+    jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>")
     jump_body = html[jump_start : html.index("watch(showMediaGallery", jump_start)]
 
     assert "const myVersion = ++chatVersion" in jump_body
@@ -522,7 +524,7 @@ def test_jump_window_suppresses_realtime_poll():
     """A jump-to-message window pauses the offset=0 poll so it can't snap to newest (#213)."""
     html = INDEX_HTML.read_text(encoding="utf-8")
 
-    jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null) =>")
+    jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>")
     jump_body = html[jump_start : html.index("watch(showMediaGallery", jump_start)]
     refresh_start = html.index("const checkForNewMessages = async () =>")
     refresh_body = html[refresh_start : html.index("const loadMessages = async () =>", refresh_start)]
@@ -555,7 +557,7 @@ def test_jump_window_fetches_context_and_scrolls_to_target():
     """The jump loads history + after-context scoped to the topic and scrolls to the target (#213)."""
     html = INDEX_HTML.read_text(encoding="utf-8")
 
-    jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null) =>")
+    jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>")
     jump_body = html[jump_start : html.index("watch(showMediaGallery", jump_start)]
 
     # Exclusive bound keeps the target as the newest row of the history half.
@@ -565,7 +567,7 @@ def test_jump_window_fetches_context_and_scrolls_to_target():
     assert "${windowLimit}${topicParam}" in jump_body
     assert "await Promise.all([" in jump_body
     # Target scroll goes through the shared id-anchored helper.
-    assert "scrollToMessage(messageId)" in jump_body
+    assert "scrollToMessage(messageId, instant)" in jump_body
 
 
 def test_message_rows_bind_the_msg_id_anchor():
@@ -601,16 +603,16 @@ def test_scroll_to_message_uses_id_anchor_not_positional_index():
     assert "querySelectorAll('.message-bubble')" not in html
 
     helper_start = html.index("const findMessageElement = (msgId) =>")
-    helper_body = html[helper_start : html.index("const scrollToMessage = (msgId) =>", helper_start)]
+    helper_body = html[helper_start : html.index("const scrollToMessage = (msgId, instant = false) =>", helper_start)]
     assert '[data-msg-id="${msgId}"]' in helper_body
     # Album-hidden targets resolve to their visible first-in-album sibling.
     assert "getGroupedId" in helper_body
 
-    scroll_start = html.index("const scrollToMessage = (msgId) =>")
+    scroll_start = html.index("const scrollToMessage = (msgId, instant = false) =>")
     scroll_body = html[scroll_start : html.index("const openDatePicker", scroll_start)]
     assert "findMessageElement(msgId)" in scroll_body
     # Smooth unless the reader asked for reduced motion.
-    assert "scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' })" in scroll_body
+    assert "scrollIntoView({ behavior: instant || reduceMotion ? 'auto' : 'smooth', block: 'center' })" in scroll_body
 
 
 def test_websocket_new_message_respects_pinned_window_and_search():
@@ -620,7 +622,7 @@ def test_websocket_new_message_respects_pinned_window_and_search():
     ws_start = html.index("case 'new_message':")
     ws_body = html[ws_start : html.index("case 'edit':", ws_start)]
 
-    assert "if (viewingPinnedWindow.value || messageFilterOn())" in ws_body
+    assert "if (viewingPinnedWindow.value || messageFilterOn() || messageSearchActive())" in ws_body
     # The guard must run before the upsert/autoscroll path.
     assert ws_body.index("viewingPinnedWindow.value") < ws_body.index("upsertMessages([data.message]")
     # Desktop notifications still fire while pinned (the guard must not break out early).
@@ -647,12 +649,13 @@ def test_realtime_polling_skips_search_results():
 
     refresh_start = html.index("const checkForNewMessages = async () =>")
     refresh_body = html[refresh_start : html.index("const loadMessages = async () =>", refresh_start)]
-    search_start = html.index("const searchMessages = async () =>")
-    search_body = html[search_start : html.index("const handleScroll = (e) =>", search_start)]
+    search_start = html.index("const searchFilteredMessages = async () =>")
+    search_body = html[search_start : html.index("const loadChatSearchHitsPage", search_start)]
 
-    assert "isRefreshing || messageFilterOn()" in refresh_body
-    # The "Deleted only" and "Edited only" lists are filtered views too: the same guards cover them.
-    assert "const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value" in html
+    assert "isRefreshing || messageFilterOn() || messageSearchActive()" in refresh_body
+    # A text search is not a filtered timeline; only deleted/edited still replace it.
+    assert "const messageFilterOn = () => deletedOnly.value || editedOnly.value" in html
+    assert "const messageSearchActive = () => !!messageSearchQuery.value" in html
     assert "chatVersion++" in search_body
     # The version bump makes an invalidated in-flight load skip its own loading=false
     # (finally sees a version mismatch), so search must reset the gate itself or a
@@ -690,8 +693,8 @@ def test_pagination_reset_called_at_all_entry_points():
     topic_body = html[topic_start : html.index("const activeTab = computed", topic_start)]
     chat_start = html.index("const selectChat = async (chat, options = {}) =>")
     chat_body = html[chat_start : html.index("const startMessageRefresh = () =>", chat_start)]
-    search_start = html.index("const searchMessages = async () =>")
-    search_body = html[search_start : html.index("const handleScroll = (e) =>", search_start)]
+    search_start = html.index("const searchFilteredMessages = async () =>")
+    search_body = html[search_start : html.index("const loadChatSearchHitsPage", search_start)]
 
     assert "resetMessagePagination()" in topic_body
     assert "resetMessagePagination()" in chat_body
@@ -832,7 +835,7 @@ def test_toast_exists_and_is_wired_into_jump_failure_path():
     assert "toastMessage," in html
     assert "showToast," in html
 
-    jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null) =>")
+    jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>")
     jump_body = html[jump_start : html.index("watch(showMediaGallery", jump_start)]
     assert "showToast('Could not load messages around that message')" in jump_body
     # HTTP errors and rejected requests share the jump failure handler.
@@ -942,7 +945,7 @@ def test_detached_window_loads_newer_pages_with_independent_state():
     assert "upsertMessages(newMessages)" in loader_body
     assert "newestMessageId = newest.id" in loader_body
 
-    jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null) =>")
+    jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>")
     jump_body = html[jump_start : html.index("watch(showMediaGallery", jump_start)]
     assert "newestMessageId = newestLoadedMessageId()" in jump_body
     assert "hasMoreNewer.value = !afterFetchComplete || afterRows.length === windowLimit" in jump_body
@@ -1087,7 +1090,7 @@ def test_all_pane_requests_use_retained_topic_scope():
     """Forward/history/poll/calendar/date requests must all read the pane topic, not sidebar state."""
     html = INDEX_HTML.read_text(encoding="utf-8")
 
-    jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null) =>")
+    jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>")
     jump_body = html[jump_start : html.index("watch(showMediaGallery", jump_start)]
     refresh_start = html.index("const checkForNewMessages = async () =>")
     refresh_body = html[refresh_start : html.index("const loadMessages = async () =>", refresh_start)]
@@ -1255,7 +1258,9 @@ def test_date_jump_latest_intent_wins_and_cancellation_propagates_to_window_load
     assert "closeDatePicker(false)" in jump_body
     assert "() => jumpRequestSeq === dateJumpRequestSeq" in jump_body
 
-    window_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null) =>")
+    window_start = html.index(
+        "const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>"
+    )
     window_body = html[window_start : html.index("watch(showMediaGallery", window_start)]
     assert "const isCurrentIntent = () =>" in window_body
     assert "!externalGuard || externalGuard()" in window_body
@@ -2115,9 +2120,14 @@ const selectedChat = { value: null }
 const selectedPaneTopic = { value: null }
 const messages = { value: [] }
 const messageSearchQuery = { value: '' }
+const messageSearchTotal = { value: 0 }
+const messageSearchTotalCapped = { value: false }
+const messageSearchTotalLoading = { value: false }
+const messageSearchCountError = { value: false }
+const messageSearchIndex = { value: 0 }
+let messageSearchNavSeq = 0
 const deletedOnly = { value: false }
 const editedOnly = { value: false }
-const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value
 const chatStats = { value: null }
 const pinnedMessages = { value: [] }
 const currentPinnedIndex = { value: 0 }
@@ -2226,7 +2236,7 @@ const loadMessagesAroundId = async (messageId) => {
                 "const selectTopic = async (chat, topic, options = {}) =>",
                 "const selectChat = async (chat, options = {}) =>",
             ),
-            prelude,
+            prelude + _search_predicates(self.html) + "\n",
             # focusAudioTrackMessage is followed by audioEngine listener wiring,
             # not a 16-space const, so _setup_slice would swallow it — lift the
             # function by exact brace match and define it just before the driver.
@@ -2706,9 +2716,14 @@ const previewFallback = { value: {} }
 const messageWindowIsContiguous = { value: false }
 const isAuthenticated = { value: true }
 const messageSearchQuery = { value: '' }
+const messageSearchTotal = { value: 0 }
+const messageSearchTotalCapped = { value: false }
+const messageSearchTotalLoading = { value: false }
+const messageSearchCountError = { value: false }
+const messageSearchIndex = { value: 0 }
+let messageSearchNavSeq = 0
 const deletedOnly = { value: false }
 const editedOnly = { value: false }
-const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value
 const selectedChat = { value: { id: 7, ref: 'r7', title: 'chat' } }
 let oldestMessageCursor = null
 let loadFailureStreak = 0
@@ -2741,6 +2756,10 @@ const fetch = async (url) => {
 """
 
 
+def _producer_prelude(html: str) -> str:
+    return _PRODUCER_PRELUDE + _search_predicates(html) + "\n"
+
+
 class TestMessageWindowContiguityIsDeclaredByProducers(unittest.TestCase):
     """#268: contiguity is a POSITIVE property the producer records, not a blacklist.
 
@@ -2769,18 +2788,18 @@ class TestMessageWindowContiguityIsDeclaredByProducers(unittest.TestCase):
 
     @unittest.skipUnless(NODE, "node is required to execute the helper")
     def test_load_messages_declares_only_the_unfiltered_chat_page(self) -> None:
-        """``loadMessages`` builds four different requests; only one is the timeline.
+        """Text search keeps the timeline; filtered and topic pages are sparse.
 
-        A search page holds matching rows only. A topic page holds one topic out
-        of many, while the audio queue's ``/media`` endpoint is chat-wide — so
-        the topic pane's newest row is NOT the newest media before it.
+        The playback endpoint is chat-wide, so a filtered or topic page cannot
+        provide a contiguous run of tracks.
         """
-        prelude = _PRODUCER_PRELUDE
+        prelude = _producer_prelude(self.html)
         epilogue = """
 (async () => {
-    const shape = async (search, topic) => {
+    const shape = async (search, topic, deleted = false) => {
         TOPIC = topic
         messageSearchQuery.value = search
+        deletedOnly.value = deleted
         messages.value = []
         loading.value = false
         URLS.length = 0
@@ -2794,6 +2813,7 @@ class TestMessageWindowContiguityIsDeclaredByProducers(unittest.TestCase):
         search: await shape('needle', null),
         topic: await shape('', 4),
         searchInTopic: await shape('needle', 4),
+        filtered: await shape('needle', null, true),
     }))
 })();
 """
@@ -2812,13 +2832,16 @@ class TestMessageWindowContiguityIsDeclaredByProducers(unittest.TestCase):
         for name, result in out.items():
             self.assertFalse(result["afterReset"], name)
         self.assertTrue(out["plain"]["contiguous"])
-        self.assertFalse(out["search"]["contiguous"])
+        self.assertTrue(out["search"]["contiguous"])
         self.assertFalse(out["topic"]["contiguous"])
         self.assertFalse(out["searchInTopic"]["contiguous"])
         # ...and the classification really does track the request that was sent.
         self.assertNotIn("search=", out["plain"]["url"])
         self.assertNotIn("topic_id=", out["plain"]["url"])
-        self.assertIn("search=needle", out["search"]["url"])
+        self.assertNotIn("search=", out["search"]["url"])
+        self.assertFalse(out["filtered"]["contiguous"])
+        self.assertIn("search=needle", out["filtered"]["url"])
+        self.assertIn("deleted_only=true", out["filtered"]["url"])
         self.assertIn("topic_id=4", out["topic"]["url"])
 
     @unittest.skipUnless(NODE, "node is required to execute the helper")
@@ -2834,7 +2857,7 @@ class TestMessageWindowContiguityIsDeclaredByProducers(unittest.TestCase):
         # another `const`, so it is lifted brace-matched and handed over in the
         # prelude — still VERBATIM template code, just cut at the right place.
         prelude = (
-            _PRODUCER_PRELUDE
+            _producer_prelude(self.html)
             + """
 const newestLoadedMessageId = () => 9
 const setupMessagesScrollObserver = () => {}
@@ -2843,7 +2866,9 @@ const startMessageRefresh = () => {}
 let messagesNewerObserver = null
 const loadNewerSentinel = { value: null }
 """
-            + _setup_function(self.html, "const loadMessagesAroundId = async (messageId, externalGuard = null) =>")
+            + _setup_function(
+                self.html, "const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>"
+            )
         )
         epilogue = """
 (async () => {
@@ -2938,11 +2963,11 @@ class TestAudioQueueForwardCursorContiguity(unittest.TestCase):
         has to be right rather than merely plausible.
 
         Pre-fix each sparse view played the gap it was shown: pinned-only
-        2 -> 11 -> 12, search 2 -> 11 -> 12, topic 2 -> 6 -> 11 -> 12. Tracks
+        2 -> 11 -> 12, deleted-only search 2 -> 11 -> 12, topic 2 -> 6 -> 11 -> 12. Tracks
         3-10 were never asked for at all.
         """
         prelude = (
-            _PRODUCER_PRELUDE
+            _producer_prelude(self.html)
             + """
 const computed = (fn) => ({ get value() { return fn() } })
 const pinnedMessages = { value: [] }
@@ -2993,7 +3018,7 @@ const flush = async () => { for (let i = 0; i < 8; i++) await new Promise(r => s
 """
         )
         epilogue = """
-const run = async ({ search = '', topic = null, pinnedIds = null, rowIds }, clickedId) => {
+const run = async ({ search = '', deleted = false, topic = null, pinnedIds = null, rowIds }, clickedId) => {
     REQUESTED.length = 0
     PLAYED.length = 0
     audioQueue.value = []
@@ -3008,6 +3033,7 @@ const run = async ({ search = '', topic = null, pinnedIds = null, rowIds }, clic
     PANE_ROWS = rowIds.slice().sort((a, b) => b - a).map(messageRow)
     TOPIC = topic
     messageSearchQuery.value = search
+    deletedOnly.value = deleted
     messages.value = []
     loading.value = false
     resetMessagePagination()
@@ -3032,8 +3058,8 @@ const run = async ({ search = '', topic = null, pinnedIds = null, rowIds }, clic
 (async () => {
     // Two pinned voice notes nine tracks apart, over a contiguous window.
     const pinned = await run({ rowIds: [1, 2, 3, 4, 5], pinnedIds: [2, 11] }, 2)
-    // An in-chat search: only the matching rows survive.
-    const search = await run({ search: 'needle', rowIds: [2, 11] }, 2)
+    // A deleted-only search: only the matching deleted rows survive.
+    const search = await run({ search: 'needle', deleted: true, rowIds: [2, 11] }, 2)
     // A forum topic: this topic's rows, scattered through a chat-wide timeline.
     const topic = await run({ topic: 4, rowIds: [2, 6, 11] }, 2)
     // The ordinary view: a contiguous window of the same chat.
@@ -3479,9 +3505,14 @@ const selectedMessage = ref(null)
 const previewFallback = ref({})
 const isAuthenticated = ref(true)
 const messageSearchQuery = ref('')
+const messageSearchTotal = { value: 0 }
+const messageSearchTotalCapped = { value: false }
+const messageSearchTotalLoading = { value: false }
+const messageSearchCountError = { value: false }
+const messageSearchIndex = { value: 0 }
+let messageSearchNavSeq = 0
 const deletedOnly = ref(false)
 const editedOnly = ref(false)
-const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value
 const selectedChat = ref({ id: 7, ref: 'r7', title: 'chat' })
 const selectedPaneTopic = ref(null)
 const pinnedMessages = ref([])
@@ -3686,7 +3717,10 @@ class TestAppendsCannotPunchAHoleInTheWindow(unittest.TestCase):
         return _run_setup_program(
             self.html,
             _APPEND_DECLARATIONS,
-            _APPEND_PRELUDE + _setup_function(self.html, "const handleWebSocketMessage = (data) => {"),
+            _APPEND_PRELUDE
+            + _search_predicates(self.html)
+            + "\n"
+            + _setup_function(self.html, "const handleWebSocketMessage = (data) => {"),
             _APPEND_EPILOGUE_HELPERS + epilogue,
         )
 

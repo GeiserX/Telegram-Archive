@@ -1143,3 +1143,92 @@ async def test_stored_rows_and_logs_carry_the_ref_and_never_the_chat_id(viewer_a
     for row in token_sessions:
         assert archive.ref_a in (row["allowed_chat_refs"] or "")
         assert row["allowed_chat_ids"] == "[]"
+
+
+# ============================================================================
+# (k) Search stays inside the grant: the chat count, the tag tabs, the sidebar
+# ============================================================================
+
+SEARCH_MESSAGE_ID = 50
+
+
+@pytest.fixture
+async def search_rows(viewer_app):
+    """One "#acltrail lantern" message in each chat, removed after the test."""
+    factory = viewer_app.adapter.db_manager.async_session_factory
+    start = datetime(2026, 4, 2, 9, 0, 0)
+    async with factory() as session:
+        for minutes, chat_id in enumerate((CHAT_A_ID, CHAT_B_ID)):
+            session.add(
+                Message(
+                    account_id=1,
+                    id=SEARCH_MESSAGE_ID,
+                    chat_id=chat_id,
+                    date=start + timedelta(minutes=minutes),
+                    text="#acltrail lantern",
+                )
+            )
+        await session.commit()
+    try:
+        yield
+    finally:
+        async with factory() as session:
+            await session.execute(
+                sa.delete(Message).where(Message.id == SEARCH_MESSAGE_ID, Message.chat_id.in_((CHAT_A_ID, CHAT_B_ID)))
+            )
+            await session.commit()
+
+
+async def test_search_counts_and_tag_tabs_stay_inside_the_grant(viewer_app, search_rows):
+    archive = viewer_app.archive
+    # Control: without a grant, both chats' rows are found and counted.
+    async with _client() as client:
+        await _login_viewer(client, viewer_app.adapter)
+        assert (await client.get("/api/search/messages?q=lantern")).json()["total"] == 2
+        assert (await client.get("/api/tags/%23acltrail?scope=all")).json()["total"] == 2
+
+    async with _client() as client:
+        await _login_viewer(client, viewer_app.adapter, allowed_chat_refs=json.dumps([archive.ref_a]))
+        count = await client.get(f"/api/chats/{archive.ref_a}/messages/search-count?q=lantern")
+        assert (count.status_code, count.json()) == (200, {"count": 1})
+        this_chat = (await client.get(f"/api/tags/%23acltrail?scope=chat&chat_ref={archive.ref_a}")).json()
+        assert ([row["chat_ref"] for row in this_chat["results"]], this_chat["total"]) == ([archive.ref_a], 1)
+
+        # The other chat answers like a chat that does not exist.
+        for url in (
+            f"/api/chats/{archive.ref_b}/messages/search-count?q=lantern",
+            f"/api/tags/%23acltrail?scope=chat&chat_ref={archive.ref_b}",
+        ):
+            denied = await client.get(url)
+            assert (denied.status_code, denied.json()) == (404, UNIFORM_404), url
+
+        # All Chats and the sidebar count the entitled rows only.
+        everywhere = (await client.get("/api/tags/%23acltrail?scope=all")).json()
+        assert ([row["chat_ref"] for row in everywhere["results"]], everywhere["total"]) == ([archive.ref_a], 1)
+        sidebar = (await client.get("/api/search/messages?q=lantern")).json()
+        assert ([row["chat"]["ref"] for row in sidebar["results"]], sidebar["total"]) == ([archive.ref_a], 1)
+
+
+async def test_global_search_totals_come_with_the_first_page_only(viewer_app, monkeypatch):
+    """``total`` and ``total_capped`` are numbers on ``offset=0`` and null after it, on every path."""
+    async with _client() as client:
+        await _login_viewer(client, viewer_app.adapter)
+        first = (await client.get("/api/search/messages?q=alpha&limit=1")).json()
+        assert (first["total"], first["total_capped"], first["has_more"]) == (3, False, True)
+        later = (await client.get("/api/search/messages?q=alpha&limit=1&offset=1")).json()
+        assert len(later["results"]) == 1
+        assert (later["total"], later["total_capped"]) == (None, None)
+
+        # A query without a searchable word, then a missing full-text layer.
+        async def no_layer(session, search):
+            return None
+
+        for patch in (False, True):
+            if patch:
+                monkeypatch.setattr(viewer_app.adapter, "_text_search_predicate", no_layer)
+            query = "alpha" if patch else "%3A%3A"
+            for offset, expected in ((0, (0, False)), (20, (None, None))):
+                body = (await client.get(f"/api/search/messages?q={query}&offset={offset}")).json()
+                assert body["results"] == []
+                assert body["indexed"] is not patch
+                assert (body["total"], body["total_capped"]) == expected, (query, offset)

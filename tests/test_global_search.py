@@ -94,6 +94,7 @@ class TestOrderingAndPaging:
         page = await _search(real_adapter, "budget", limit=3)
         assert [row["id"] for row in page["results"]] == [4, 3, 2]
         assert page["has_more"] is True
+        assert (page["total"], page["total_capped"]) == (4, False)
 
         last = await _search(real_adapter, "budget", limit=3, offset=3)
         assert [row["id"] for row in last["results"]] == [1]
@@ -103,6 +104,9 @@ class TestOrderingAndPaging:
             "results": [],
             "has_more": False,
             "indexed": True,
+            # Counted on the first page only.
+            "total": None,
+            "total_capped": None,
         }
 
     async def test_matches_the_per_chat_search_for_the_same_words(self, real_adapter):
@@ -120,7 +124,13 @@ class TestOrderingAndPaging:
         await _seed_chat(real_adapter, 920005)
         await _seed_message(real_adapter, 920005, 1, "+++ signal +++")
 
-        assert (await _search(real_adapter, "+++")) == {"results": [], "has_more": False, "indexed": True}
+        assert (await _search(real_adapter, "+++")) == {
+            "results": [],
+            "has_more": False,
+            "indexed": True,
+            "total": 0,
+            "total_capped": False,
+        }
         # Control: the same row IS found through a word.
         assert [row["id"] for row in (await _search(real_adapter, "signal"))["results"]] == [1]
 
@@ -135,7 +145,13 @@ class TestNoIndex:
             return None
 
         monkeypatch.setattr(real_adapter, "_text_search_predicate", no_layer)
-        assert (await _search(real_adapter, "findable")) == {"results": [], "has_more": False, "indexed": False}
+        assert (await _search(real_adapter, "findable")) == {
+            "results": [],
+            "has_more": False,
+            "indexed": False,
+            "total": 0,
+            "total_capped": False,
+        }
         # Control: with the layer, the same row is found and the flag says so.
         monkeypatch.undo()
         found = await _search(real_adapter, "findable")
@@ -174,6 +190,8 @@ class TestScope:
                 "results": [],
                 "has_more": False,
                 "indexed": True,
+                "total": 0,
+                "total_capped": False,
             }
 
 

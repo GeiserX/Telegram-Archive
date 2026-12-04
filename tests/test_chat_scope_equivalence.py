@@ -309,3 +309,55 @@ async def test_folder_counts_honour_an_empty_grant(seeded_adapter):
     # grant does not reach must not be counted into the folder.
     other_account = await seeded_adapter.get_all_folders(allowed_chat_pairs={(2, 700000001), (2, 700000002)})
     assert other_account == []
+
+
+async def test_chat_search_count_describes_the_page(seeded_adapter):
+    """The viewer's "1 of N" count must match the rows the search paginator returns."""
+    count = await seeded_adapter.count_messages_for_search(700000001, search="scope", account_id=1)
+    page = await seeded_adapter.get_messages_paginated(700000001, search="scope", account_id=1, limit=100)
+    assert count == len(page) == 3
+
+
+async def test_global_search_reports_its_total(seeded_adapter):
+    """The sidebar's Messages header reads a total from the same hit set as the page."""
+    full = await seeded_adapter.search_messages_global("scope", scope=ChatScope(), limit=100, fold_shared=True)
+    payload = await seeded_adapter.search_messages_global("scope", scope=ChatScope(), limit=2, fold_shared=True)
+    # A page smaller than the hit set: the total is the set's size, not the page's.
+    assert len(payload["results"]) == 2
+    assert payload["has_more"] is True
+    assert payload["total"] == len(full["results"]) == 8
+    assert payload["total_capped"] is False
+
+
+async def test_tag_search_reports_its_total(seeded_adapter):
+    """The tag view's total is the matched set's size, not the loaded page's."""
+    await seeded_adapter.insert_message(
+        {
+            "id": 2000,
+            "chat_id": 700000001,
+            "sender_id": 4242,
+            "date": BASE_DATE + timedelta(minutes=90),
+            "text": "#scope fixture tag",
+            "raw_data": {},
+        },
+        account_id=1,
+    )
+    await seeded_adapter.insert_message(
+        {
+            "id": 2001,
+            "chat_id": 700000001,
+            "sender_id": 4242,
+            "date": BASE_DATE + timedelta(minutes=91),
+            "text": "#scope second fixture tag",
+            "raw_data": {},
+        },
+        account_id=1,
+    )
+    payload = await seeded_adapter.search_messages_by_tag(
+        "#scope", scope=ChatScope(), chat_id=700000001, account_id=1, limit=1
+    )
+    # Two tagged messages among the chat's untagged ones, one per page.
+    assert [row["id"] for row in payload["results"]] == [2001]
+    assert payload["has_more"] is True
+    assert payload["total"] == 2
+    assert payload["total_capped"] is False

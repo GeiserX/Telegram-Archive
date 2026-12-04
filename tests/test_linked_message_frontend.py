@@ -16,9 +16,9 @@ import unittest
 from pathlib import Path
 
 from test_frontend_bootstrap import (
-    _PRODUCER_PRELUDE,
     INDEX_HTML,
     NODE,
+    _producer_prelude,
     _run_setup_program,
     _setup_function,
     _setup_slice,
@@ -81,6 +81,9 @@ const mount = (template, setup) => {{
 _ONT_DECLARATION = next(
     d
     for d in (
+        "const openNotificationTarget = async (chatRef, messageId, externalGuard = null, "
+        "{ guardWindow = false, pickView = null } = {}) =>",
+        "const openNotificationTarget = async (chatRef, messageId, externalGuard = null, { guardWindow = false } = {}) =>",
         "const openNotificationTarget = async (chatRef, messageId, externalGuard = null) =>",
         "const openNotificationTarget = async (chatRef, messageId) =>",
     )
@@ -442,7 +445,7 @@ const pendingLink = null
 """ + self._jump_state("(value) => ({ value })")
         out = _run_setup_program(
             self.html,
-            ("const scrollToMessage = (msgId) =>",),
+            ("const scrollToMessage = (msgId, instant = false) =>",),
             prelude,
             """scrollToMessage(12).then((found) => {
     console.log(JSON.stringify({ found, scrolled: SCROLLED, marked: [isJumpTarget(11), isJumpTarget(12)] }))
@@ -549,7 +552,7 @@ class TestOnlyTheLinkSpeaksForTheLink(unittest.TestCase):
 
     def test_a_window_without_its_target_returns_false_quietly(self) -> None:
         prelude = (
-            _PRODUCER_PRELUDE.replace(
+            _producer_prelude(self.html).replace(
                 "const showToast = () => {}", "const TOASTS = []\nconst showToast = (m) => { TOASTS.push(m) }"
             )
             + """
@@ -561,7 +564,9 @@ let messagesNewerObserver = null
 const loadNewerSentinel = { value: null }
 PANE_ROWS = [messageRow(4)]
 """
-            + _setup_function(self.html, "const loadMessagesAroundId = async (messageId, externalGuard = null) =>")
+            + _setup_function(
+                self.html, "const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>"
+            )
         )
         out = _run_setup_program(
             self.html,
@@ -768,6 +773,7 @@ const navStack = ref([{ type: 'chatList', filter: 'all' }])
 const currentNav = { get value() { return navStack.value[navStack.value.length - 1] } }
 const topics = ref([])
 let chatVersion = 0
+let viewPickSeq = 0
 let galleryReturnState = null
 const GENERAL_TOPIC_ID = 1
 const TOASTS = []
@@ -878,8 +884,10 @@ class TestTheReaderLeavingAbandonsTheLink(unittest.TestCase):
                 _optional(html, "const centerJumpTarget = (msgId) =>", ""),
                 _optional(html, "const JUMP_HOLD_MS = ", "let stopHoldingJumpTarget = () => {}"),
                 _optional(html, "const holdJumpTarget = (msgId) =>", "const holdJumpTarget = () => {}"),
-                _setup_slice(html, "const scrollToMessage = (msgId) =>"),
-                _setup_function(html, "const loadMessagesAroundId = async (messageId, externalGuard = null) =>"),
+                _setup_slice(html, "const scrollToMessage = (msgId, instant = false) =>"),
+                _setup_function(
+                    html, "const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>"
+                ),
                 _optional(html, "const asLinkPick = (open) =>", "const asLinkPick = (open) => open()"),
                 _optional(html, "const noteViewPick = () =>", "const noteViewPick = () => {}"),
                 # The panels closeChat closes with the chat.
@@ -891,6 +899,7 @@ const chatSearchOpen = ref(false)
 const closeChatSearch = async () => { chatSearchOpen.value = false }
 const selectedMessage = ref(null)
 const messageFilterOn = () => false
+const chatSearchPanelOn = () => messageFilterOn()
 """,
                 # Before closeChat the Back button only closed the pane.
                 _optional(html, "const closeChat = () =>", "const closeChat = () => { selectedChat.value = null }"),
@@ -1230,7 +1239,7 @@ class TestALinkHoldsItsTargetCentered(unittest.TestCase):
             + drive
             + "\nprint(JSON.stringify(seen))\nprocess.exit(0)\n})().catch((e) => { console.error(e); process.exit(1) })"
         )
-        return _run_setup_program(html, ("const scrollToMessage = (msgId) =>",), prelude, epilogue)
+        return _run_setup_program(html, ("const scrollToMessage = (msgId, instant = false) =>",), prelude, epilogue)
 
     def test_late_layout_keeps_the_target_centered_until_the_reader_scrolls(self) -> None:
         for reduced in (False, True):

@@ -18,9 +18,9 @@ import unittest
 from test_deleted_messages_frontend import _MOMENT
 from test_entity_rendering_frontend import _renderer_bundle
 from test_frontend_bootstrap import (
-    _PRODUCER_PRELUDE,
     INDEX_HTML,
     NODE,
+    _producer_prelude,
     _run_setup_program,
     _setup_slice,
 )
@@ -1073,7 +1073,7 @@ class TestTheEditedOnlyMode(unittest.TestCase):
                 "const resetMessagePagination = () =>",
                 "const loadMessages = async () =>",
             ),
-            _PRODUCER_PRELUDE,
+            _producer_prelude(HTML),
             epilogue,
         )
         self.assertNotIn("edited_only", out["plain"]["url"])

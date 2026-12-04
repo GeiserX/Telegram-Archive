@@ -14,9 +14,9 @@ import unittest
 from pathlib import Path
 
 from test_frontend_bootstrap import (
-    _PRODUCER_PRELUDE,
     INDEX_HTML,
     NODE,
+    _producer_prelude,
     _run_setup_program,
     _setup_slice,
 )
@@ -41,6 +41,8 @@ _FOLD_PRELUDE = (
 const viewerTimezone = { value: 'UTC' }
 const selectedChat = { value: { id: 7, ref: 'r7' } }
 const messageSearchQuery = { value: '' }
+const messageSearchActive = () => !!messageSearchQuery.value
+const chatSearchHits = { value: [] }
 const deletedOnly = { value: false }
 const editedOnly = { value: false }
 const openDeletedMessages = { value: {} }
@@ -58,6 +60,7 @@ _FOLD_DECLARATIONS = (
     "const deletedFoldable = (msg) =>",
     "const deletedKey = (msg) =>",
     "const isDeletedOpen = (msg) =>",
+    "const isChatSearchHit = (msg) =>",
     "const isDeletedFolded = (msg) =>",
     "const PAYLOAD_CARD_KINDS = [",
     "const payloadCardKind = (msg) =>",
@@ -219,7 +222,12 @@ class TestTheFoldingRules(unittest.TestCase):
     res.opened = isDeletedFolded(msg)
     openDeletedMessages.value = {{}}
     messageSearchQuery.value = 'north'
+    chatSearchHits.value = [{{ id: 5 }}]
     res.searching = isDeletedFolded(msg)
+    // The rest of the timeline around the hits keeps its folds.
+    chatSearchHits.value = [{{ id: 9 }}]
+    res.searchingNotAHit = isDeletedFolded(msg)
+    chatSearchHits.value = []
     messageSearchQuery.value = ''
     deletedOnly.value = true
     res.deletedOnly = isDeletedFolded(msg)
@@ -238,6 +246,7 @@ class TestTheFoldingRules(unittest.TestCase):
                 "folded": True,
                 "opened": False,
                 "searching": False,
+                "searchingNotAHit": True,
                 "deletedOnly": False,
                 "back": True,
                 "otherChat": True,
@@ -324,7 +333,7 @@ const window = {{ matchMedia: () => ({{ matches: true }}) }}
 """
         return _run_setup_program(
             self.html,
-            (*_FOLD_DECLARATIONS, "const scrollToMessage = (msgId) =>"),
+            (*_FOLD_DECLARATIONS, "const scrollToMessage = (msgId, instant = false) =>"),
             _FOLD_PRELUDE + prelude,
             f"""scrollToMessage({target})
 setTimeout(() => console.log(JSON.stringify({{ open: Object.keys(openDeletedMessages.value), scrolled: SCROLLED }})), 20)""",
@@ -346,7 +355,7 @@ setTimeout(() => console.log(JSON.stringify({{ open: Object.keys(openDeletedMess
             rows.append(row)
         out = _run_setup_program(
             self.html,
-            (*_FOLD_DECLARATIONS, "const scrollToMessage = (msgId) =>"),
+            (*_FOLD_DECLARATIONS, "const scrollToMessage = (msgId, instant = false) =>"),
             _FOLD_PRELUDE
             + f"""
 ALBUMS = {{ 77: {json.dumps(rows)} }}
@@ -443,7 +452,7 @@ class TestTheDeletedOnlyMode(unittest.TestCase):
                 "const resetMessagePagination = () =>",
                 "const loadMessages = async () =>",
             ),
-            _PRODUCER_PRELUDE,
+            _producer_prelude(self.html),
             epilogue,
         )
         self.assertNotIn("deleted_only", out["plain"]["url"])

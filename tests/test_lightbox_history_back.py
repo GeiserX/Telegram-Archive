@@ -10,7 +10,7 @@ guard when the last view closes.
 
 from pathlib import Path
 
-from test_frontend_audit_fixes import _run_node
+from test_frontend_audit_fixes import _run_node, _search_predicates
 from test_frontend_bootstrap import _setup_slice
 
 INDEX_HTML = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "templates" / "index.html"
@@ -80,7 +80,6 @@ const closeMessageMenu = () => { messageMenu.value = null; };
 const showDatePickerModal = ref(false);
 const showExportModal = ref(false);
 const showAdminPanel = ref(false);
-const tagView = ref(null);
 const versionsMessage = ref(null);
 const senderInfoMessage = ref(null);
 const showMediaGallery = ref(false);
@@ -89,7 +88,6 @@ const chatSearchOpen = ref(false);
 const messageSearchQuery = ref('');
 const deletedOnly = ref(false);
 const editedOnly = ref(false);
-const messageFilterOn = () => !!messageSearchQuery.value || deletedOnly.value || editedOnly.value;
 const chatMenuOpen = ref(false);
 const changesFilterOpen = ref(false);
 const selectedChat = ref(null);
@@ -105,7 +103,6 @@ const navStack = ref([{ type: 'chatList', filter: 'all' }]);
 const currentNav = computed(() => navStack.value[navStack.value.length - 1]);
 const closeLightbox = () => { lightboxOpen.value = false; };
 const closeDatePicker = () => { showDatePickerModal.value = false; };
-const closeTagView = () => { tagView.value = null; };
 const closeVersionsPanel = () => { versionsMessage.value = null; };
 const closeSenderInfo = () => { senderInfoMessage.value = null; };
 const closePinnedView = () => { showPinnedOnly.value = false; };
@@ -149,6 +146,7 @@ def _guard_script(body: str, history: str = "") -> str:
     return "\n".join(
         [
             PRELUDE,
+            _search_predicates(html),
             # The real link state the guard reads: dropLinkParams and the flag
             # it sets when the link leaves the address bar.
             _setup_slice(html, "const dropLinkParams = (...names) =>"),
@@ -374,7 +372,6 @@ const OPENERS = [
     ['date picker', () => { chat(); showDatePickerModal.value = true; }],
     ['export', () => { chat(); showExportModal.value = true; }],
     ['admin panel', () => { showAdminPanel.value = true; }],
-    ['tag view', () => { tagView.value = { tag: '#example' }; }],
     ['edit history', () => { chat(); versionsMessage.value = { id: 1 }; }],
     ['sender info', () => { chat(); senderInfoMessage.value = { id: 1 }; }],
     ['gallery', () => { chat(); showMediaGallery.value = true; }],
@@ -394,7 +391,7 @@ const reset = () => {
     chatMenuOpen.value = false; changesFilterOpen.value = false;
     deletedOnly.value = false; editedOnly.value = false;
     mainMenuPage.value = 'main'; showDatePickerModal.value = false; showExportModal.value = false;
-    showAdminPanel.value = false; tagView.value = null; versionsMessage.value = null;
+    showAdminPanel.value = false; versionsMessage.value = null;
     senderInfoMessage.value = null; showMediaGallery.value = false; showInfoPanel.value = false;
     chatSearchOpen.value = false; messageSearchQuery.value = ''; searchQuery.value = '';
     showPinnedOnly.value = false; showChangesFeed.value = false; selectedChat.value = null;
@@ -505,12 +502,15 @@ const showMediaGallery = ref(true);
 const showInfoPanel = ref(true);
 const showPinnedOnly = ref(true);
 const chatSearchOpen = ref(true);
-const messageFilterOn = () => false;
+const messageSearchQuery = ref('');
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
 const closeInfoPanel = () => { CALLS.push('closeInfoPanel'); showInfoPanel.value = false; };
 const closePinnedView = () => { CALLS.push('closePinnedView'); showPinnedOnly.value = false; };
 const closeChatSearch = async () => { CALLS.push('closeChatSearch'); chatSearchOpen.value = false; };
 const stopMessageRefresh = () => CALLS.push('stopMessageRefresh');
 """,
+                _search_predicates(html),
                 _setup_slice(html, "const closeChat = () =>"),
                 """
 closeChat();
@@ -773,12 +773,14 @@ const showInfoPanel = ref(false);
 const showPinnedOnly = ref(false);
 const chatSearchOpen = ref(false);
 const deletedOnly = ref(true);
-const messageFilterOn = () => deletedOnly.value;
+const messageSearchQuery = ref('');
+const editedOnly = ref(false);
 const closeInfoPanel = () => {};
 const closePinnedView = () => {};
 const closeChatSearch = async () => { CALLS.push('closeChatSearch'); deletedOnly.value = false; };
 const stopMessageRefresh = () => {};
 """,
+                _search_predicates(html),
                 _setup_slice(html, "const closeChat = () =>"),
                 """
 closeChat();
