@@ -32,12 +32,14 @@ from telethon.errors import (
 from telethon.tl.types import (
     Channel,
     Chat,
+    InputDocumentFileLocation,
     InputPeerSelf,
     Message,
     MessageActionChannelMigrateFrom,
     MessageActionChatMigrateTo,
     PeerChannel,
     PeerChat,
+    PhotoSizeProgressive,
     User,
 )
 from telethon.utils import get_peer_id
@@ -295,7 +297,22 @@ async def _cache_telegram_video_thumb(client, message, source_path: str, media_r
             return False
         if dest320.exists():
             return True
-        data = await client.download_media(message, file=bytes, thumb=thumb)
+        if isinstance(thumb, PhotoSizeProgressive):
+            # Telethon's document helper expects a scalar .size. Progressive
+            # sizes carry byte offsets instead, with the full size last.
+            data = await client.download_file(
+                InputDocumentFileLocation(
+                    id=document.id,
+                    access_hash=document.access_hash,
+                    file_reference=document.file_reference,
+                    thumb_size=thumb.type,
+                ),
+                file=bytes,
+                file_size=_photo_size_bytes(thumb),
+                dc_id=document.dc_id,
+            )
+        else:
+            data = await client.download_media(message, file=bytes, thumb=thumb)
         if not isinstance(data, bytes) or not data:
             return False
         await asyncio.to_thread(_write_telegram_thumb_webp, data, dest320)

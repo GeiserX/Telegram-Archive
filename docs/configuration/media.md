@@ -224,20 +224,20 @@ A FloodWait, an expired download link or a file stored elsewhere goes to the nor
 
 ## Thumbnails
 
-The media gallery and video bubbles show WebP thumbnails. Two places make them.
+The media gallery and video bubbles show WebP thumbnails. The backup, listener and viewer can create them.
 
-After each download, the backup first asks Telegram for the video's own thumbnail (`document.thumbs`). When a usable one exists, it writes the 320 px still under `media/.thumbs/320/<chat_id>/`. When Telegram has no usable thumb, the backup grabs its own 320 px frame with `ffmpeg`. Either way, a thumbnail failure never fails the download: the viewer makes the missing image later.
+After a video download, the backup or listener first asks Telegram for the video's own thumbnail (`document.thumbs`). When a usable one exists, it writes the 320 px still under `media/.thumbs/320/<chat_id>/`. If Telegram has no usable thumbnail, the backup or listener extracts a 320 px frame with `ffmpeg`. If thumbnail creation fails, the download still succeeds. The viewer can create a thumbnail on demand.
 
-The viewer creates any missing thumbnail on demand, at 320 px, in WebP at quality 80. It applies these limits:
+The viewer creates missing thumbnails on demand as WebP images, up to 320 px, at quality 80. These limits apply to generation from source media.
 
 | Source | Limit |
 |--------|-------|
 | Images | Up to 50 MB and 25 megapixels |
-| Videos | Up to 200 MB. On a cache miss the viewer uses `ffmpeg` to grab the frame at 1 s, or at 0 s if that fails. It gives up after 15 s. |
+| Videos | Up to 25 megapixels per decoded frame. On a cache miss the viewer uses `ffmpeg` to grab the frame at 1 s, or at 0 s if the first attempt returns without a frame. Each attempt has a 15 s timeout. |
 | Concurrency | Up to 8 image and 2 video thumbnails generated at once |
 | Failures | Remembered for 300 s before the viewer tries again |
 
-Without `ffmpeg`, the viewer shows no video thumbnails and reports no error. Both Docker images include `ffmpeg`. A native install needs it on the `PATH`.
+Without `ffmpeg`, the viewer can still use cached video thumbnails and Telegram thumbnails saved by the backup or listener. Both Docker images include `ffmpeg`. A native install needs it on the `PATH` to extract frames.
 
 The viewer keeps its thumbnail cache in the first of these that works:
 
@@ -247,7 +247,7 @@ The viewer keeps its thumbnail cache in the first of these that works:
 
 When the cache is anywhere other than `media/.thumbs`, as with `THUMBNAIL_CACHE_DIR` set, the viewer ignores the thumbnails the backup wrote under `media/.thumbs` and makes its own there.
 
-Caches from older releases may still hold `200` and `400` directories. A `400` video still is downscaled to `320` the first time the viewer asks for it, so the old cache avoids another `ffmpeg` run. A `200` file is not upscaled; the source makes the sharper `320` still. After that, the old directories are unused and can be deleted to reclaim disk.
+Caches from older releases may still hold `200` and `400` directories. The viewer can downscale a cached `400` video still to `320` on first use. If two media files share a stem, the viewer extracts a new frame because the old filename could refer to either file. Photos and entries from the `200` cache are rebuilt from the source when requested. Keep the old directories if you want to reuse their posters during export or roll back to a previous version.
 
 !!! note "Docker Compose"
     To use `THUMBNAIL_CACHE_DIR`, add it to the viewer's environment block. See [Environment variables](../reference/environment-variables.md).

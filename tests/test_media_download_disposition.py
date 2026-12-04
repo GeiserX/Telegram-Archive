@@ -332,6 +332,25 @@ class TestMediaUrlEncoding:
         _, size, folder, filename = ensure.await_args[0]
         assert (size, folder, filename) == (320, "-1001", "we#1 who? are.jpg")
 
+    @pytest.mark.parametrize("filename", ["photo.jpg", "clip.mp4"])
+    def test_legacy_thumbnail_urls_use_the_320_cache(self, tmp_path, filename):
+        from PIL import Image
+
+        from telegram_archive.web.thumbnails import _thumb_path
+
+        cached = _thumb_path(tmp_path, 320, "-1001", filename)
+        cached.parent.mkdir(parents=True)
+        Image.new("RGB", (320, 180), "blue").save(cached)
+        with patch.dict(os.environ, ANON_ENV):
+            client, main_mod = _reload_main(media_root=tmp_path)
+            _wire_chat_and_media(main_mod, filename)
+            for size in (200, 400, 320):
+                response = client.get(f"/media/thumb/{size}/{CHAT_REF}/5_photo")
+                assert response.status_code == 200
+                assert response.content == cached.read_bytes()
+
+        assert list(cached.parents[2].iterdir()) == [cached.parents[1]]
+
     def test_hostile_filename_round_trips_through_serve_media(self) -> None:
         """A filename full of reserved characters is reachable through its key URL."""
         with tempfile.TemporaryDirectory() as tmpdir:

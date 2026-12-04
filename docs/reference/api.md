@@ -376,7 +376,7 @@ A media key has the form `{message_id}_{type}`, for example `42_photo` or `7_vid
 | Method and path | Login | Purpose |
 |-----------------|-------|---------|
 | `GET /media/{chat_ref}/{media_key}` | Chat entitlement | The original file. Add `?download=1` to force an attachment. |
-| `GET /media/thumb/{size}/{chat_ref}/{media_key}` | Chat entitlement | A generated WebP thumbnail. `size` is 320. |
+| `GET /media/thumb/{size}/{chat_ref}/{media_key}` | Chat entitlement | A WebP thumbnail up to 320 px. `size` can be 320, or 200 and 400 as aliases for the same thumbnail. |
 | `GET /media/avatar/{chat_ref}` | Chat entitlement | The chat's avatar. `photo_id` picks an older one. |
 | `GET /media/avatar/{chat_ref}/{message_id}` | Chat entitlement | The avatar of that message's sender |
 | `GET /api/custom-emoji` | Any chat | What the archive knows of custom emoji. See [Custom emoji](#custom-emoji). |

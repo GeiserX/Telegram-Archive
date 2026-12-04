@@ -2,11 +2,14 @@
 
 import asyncio
 import io
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from PIL import Image
+from telethon import TelegramClient
+from telethon.sessions import MemorySession
 from telethon.tl import types
 
 from telegram_archive.telegram_backup import (
@@ -75,10 +78,28 @@ def test_a_writes_the_server_thumb_at_320(tmp_path: Path) -> None:
         )
 
     assert asyncio.run(run()) is True
-    thumb320 = media_root / ".thumbs" / "320" / "chat1" / "video.webp"
+    thumb320 = media_root / ".thumbs" / "320" / "chat1" / "video.mp4.webp"
     assert thumb320.exists()
     with Image.open(thumb320) as image:
         assert image.width <= 320 and image.height <= 320
+
+
+def test_a_downloads_a_progressive_document_thumb(tmp_path: Path) -> None:
+    source = tmp_path / "chat1" / "video.mp4"
+    thumb = types.PhotoSizeProgressive("x", 320, 180, [800, 1400])
+    document = types.Document(1, 2, b"fixture", datetime(2026, 1, 1), "video/mp4", 10000, 3, [], thumbs=[thumb])
+    message = types.Message(id=1, peer_id=types.PeerUser(1), media=types.MessageMediaDocument(document=document))
+
+    async def run() -> None:
+        client = TelegramClient(MemorySession(), 1, "fixture")
+        with patch.object(client, "_download_file", new=AsyncMock(return_value=_jpeg_bytes())) as download:
+            assert await _cache_telegram_video_thumb(client, message, str(source), str(tmp_path), "video")
+        location = download.await_args.args[0]
+        assert (location.id, location.thumb_size) == (document.id, thumb.type)
+        assert download.await_args.kwargs["file_size"] == 1400
+        assert download.await_args.kwargs["dc_id"] == document.dc_id
+
+    asyncio.run(run())
 
 
 def test_a_failure_leaves_the_cache_for_b(tmp_path: Path) -> None:
@@ -93,7 +114,7 @@ def test_a_failure_leaves_the_cache_for_b(tmp_path: Path) -> None:
         )
 
     assert asyncio.run(run()) is False
-    assert not (media_root / ".thumbs" / "320" / "chat1" / "video.webp").exists()
+    assert not (media_root / ".thumbs" / "320" / "chat1" / "video.mp4.webp").exists()
 
 
 def test_b_generates_the_local_320px_still(tmp_path: Path) -> None:
@@ -114,7 +135,7 @@ def test_b_generates_the_local_320px_still(tmp_path: Path) -> None:
         _pre_generate_thumbnail(str(source), str(media_root))
 
     assert calls == [320]
-    thumb320 = media_root / ".thumbs" / "320" / "chat1" / "video.webp"
+    thumb320 = media_root / ".thumbs" / "320" / "chat1" / "video.mp4.webp"
     assert thumb320.exists()
     with Image.open(thumb320) as image:
         assert image.width <= 320 and image.height <= 320
@@ -125,7 +146,7 @@ def test_b_does_not_run_ffmpeg_when_a_320px_still_is_already_cached(tmp_path: Pa
     source = media_root / "chat1" / "video.mp4"
     source.parent.mkdir(parents=True)
     source.write_bytes(b"video")
-    thumb320 = media_root / ".thumbs" / "320" / "chat1" / "video.webp"
+    thumb320 = media_root / ".thumbs" / "320" / "chat1" / "video.mp4.webp"
     thumb320.parent.mkdir(parents=True)
     Image.new("RGB", (320, 180), "green").save(thumb320, "WEBP")
 

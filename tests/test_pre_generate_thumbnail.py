@@ -28,7 +28,7 @@ class TestPreGenerateThumbnail(unittest.TestCase):
 
             _pre_generate_thumbnail(str(source), str(media_root))
 
-            dest = media_root / ".thumbs" / "320" / "chat1" / "photo.webp"
+            dest = media_root / ".thumbs" / "320" / "chat1" / "photo.jpg.webp"
             self.assertTrue(dest.exists())
             with PILImage.open(dest) as thumb:
                 self.assertEqual(thumb.format, "WEBP")
@@ -44,7 +44,7 @@ class TestPreGenerateThumbnail(unittest.TestCase):
 
             _pre_generate_thumbnail(str(source), str(media_root))
 
-            dest = media_root / ".thumbs" / "320" / "chat1" / "document.webp"
+            dest = media_root / ".thumbs" / "320" / "chat1" / "document.pdf.webp"
             self.assertFalse(dest.exists())
 
     def test_skips_nonexistent_source(self):
@@ -65,7 +65,7 @@ class TestPreGenerateThumbnail(unittest.TestCase):
                 mock_stat.return_value = MagicMock(st_size=51 * 1024 * 1024)
                 _pre_generate_thumbnail(str(source), str(media_root))
 
-            dest = media_root / ".thumbs" / "320" / "chat1" / "huge.webp"
+            dest = media_root / ".thumbs" / "320" / "chat1" / "huge.jpg.webp"
             self.assertFalse(dest.exists())
 
     def test_skips_source_outside_media_root(self):
@@ -87,7 +87,7 @@ class TestPreGenerateThumbnail(unittest.TestCase):
             source = media_root / "chat1" / "photo.png"
             self._make_image(source)
 
-            dest = media_root / ".thumbs" / "320" / "chat1" / "photo.webp"
+            dest = media_root / ".thumbs" / "320" / "chat1" / "photo.png.webp"
             dest.parent.mkdir(parents=True)
             dest.write_text("existing")
 
@@ -104,7 +104,7 @@ class TestPreGenerateThumbnail(unittest.TestCase):
 
             _pre_generate_thumbnail(str(source), str(media_root))
 
-            dest = media_root / ".thumbs" / "320" / "deep" / "nested" / "dir" / "img.webp"
+            dest = media_root / ".thumbs" / "320" / "deep" / "nested" / "dir" / "img.png.webp"
             self.assertTrue(dest.exists())
 
     def test_handles_corrupt_image_gracefully(self):
@@ -117,7 +117,7 @@ class TestPreGenerateThumbnail(unittest.TestCase):
             # Should not raise
             _pre_generate_thumbnail(str(source), str(media_root))
 
-            dest = media_root / ".thumbs" / "320" / "chat1" / "corrupt.webp"
+            dest = media_root / ".thumbs" / "320" / "chat1" / "corrupt.jpg.webp"
             self.assertFalse(dest.exists())
 
 
@@ -141,7 +141,7 @@ class TestPreGenerateVideoThumbnail(unittest.TestCase):
             gen.assert_called_once()
             called_source, called_dest, called_size = gen.call_args.args
             self.assertEqual(called_source, source)
-            self.assertEqual(called_dest, media_root / ".thumbs" / "320" / "chat1" / "clip.webp")
+            self.assertEqual(called_dest, media_root / ".thumbs" / "320" / "chat1" / "clip.mp4.webp")
             self.assertEqual(called_size, 320)
 
     def test_video_skipped_when_thumbnail_already_cached(self):
@@ -150,7 +150,7 @@ class TestPreGenerateVideoThumbnail(unittest.TestCase):
             source = media_root / "chat1" / "clip.mp4"
             source.parent.mkdir(parents=True)
             source.write_bytes(b"fake-video-bytes")
-            dest = media_root / ".thumbs" / "320" / "chat1" / "clip.webp"
+            dest = media_root / ".thumbs" / "320" / "chat1" / "clip.mp4.webp"
             dest.parent.mkdir(parents=True)
             dest.write_bytes(b"existing")
 
@@ -175,7 +175,7 @@ class TestPreGenerateVideoThumbnail(unittest.TestCase):
 
             _pre_generate_thumbnail(str(source), str(media_root))
 
-            dest = media_root / ".thumbs" / "320" / "chat1" / "real.webp"
+            dest = media_root / ".thumbs" / "320" / "chat1" / "real.mp4.webp"
             self.assertTrue(dest.exists())
             with PILImage.open(dest) as thumb:
                 self.assertEqual(thumb.format, "WEBP")
