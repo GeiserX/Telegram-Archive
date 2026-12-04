@@ -11064,20 +11064,20 @@
                 const isGroupChatType = (type) => type === 'group' || type === 'supergroup'
                 const infoPanelTitle = computed(() => {
                     const type = selectedChat.value?.type
-                    if (type === 'private') return 'User info'
-                    if (isGroupChatType(type)) return 'Group info'
-                    if (type === 'channel') return 'Channel info'
-                    return 'Chat info'
+                    if (type === 'private') return t('User info')
+                    if (isGroupChatType(type)) return t('Group info')
+                    if (type === 'channel') return t('Channel info')
+                    return t('Chat info')
                 })
                 const getChatTypeLabel = (chat) => {
                     if (!chat) return ''
                     const isPublic = !!chat.username
-                    if (chat.type === 'private') return isDeletedChat(chat) ? 'deleted account' : 'private chat'
+                    if (chat.type === 'private') return t(isDeletedChat(chat) ? 'deleted account' : 'private chat')
                     if (isGroupChatType(chat.type)) {
-                        const kind = chat.is_forum ? 'group with topics' : 'group'
-                        return `${isPublic ? 'public' : 'private'} ${kind}`
+                        if (isPublic) return t(chat.is_forum ? 'public group with topics' : 'public group')
+                        return t(chat.is_forum ? 'private group with topics' : 'private group')
                     }
-                    if (chat.type === 'channel') return `${isPublic ? 'public' : 'private'} channel`
+                    if (chat.type === 'channel') return t(isPublic ? 'public channel' : 'private channel')
                     return ''
                 }
                 // The line under the name: the member count when the archive knows it
@@ -11086,8 +11086,9 @@
                 const chatMemberCount = (chat) => {
                     const count = Number(chat?.participants_count)
                     if (!(count > 0) || chat.type === 'private') return ''
-                    const noun = chat.type === 'channel' ? 'subscriber' : 'member'
-                    return `${formatCount(count)} ${count === 1 ? noun : noun + 's'}`
+                    return chat.type === 'channel'
+                        ? plural(count, '{count} subscriber', '{count} subscribers')
+                        : plural(count, '{count} member', '{count} members')
                 }
                 // Lower case, like the status line of the apps: "24 members",
                 // "private chat", "public channel".
@@ -11101,16 +11102,16 @@
                 // "private chat" when there is none. A group's username is in the
                 // info panel.
                 const chatKindLabel = (chat) => {
-                    if (chat?.type === 'private') return 'private chat'
-                    if (chat?.type === 'channel') return 'channel'
-                    return 'group'
+                    if (chat?.type === 'private') return t('private chat')
+                    if (chat?.type === 'channel') return t('channel')
+                    return t('group')
                 }
                 const chatListLine = (chat) => {
                     if (chat?.type === 'private') {
                         if (chat.username) return `@${chat.username}`
-                        return isDeletedChat(chat) ? 'deleted account' : 'private chat'
+                        return t(isDeletedChat(chat) ? 'deleted account' : 'private chat')
                     }
-                    const kind = chat?.is_forum ? 'forum' : chatKindLabel(chat)
+                    const kind = chat?.is_forum ? t('forum') : chatKindLabel(chat)
                     const size = chatMemberCount(chat)
                     return size ? `${kind} · ${size}` : kind
                 }
@@ -23907,6 +23908,7 @@
                     closeMainMenu,
                     openMainMenuPage,
                     mainMenuLabel,
+                    t,
                     currentLocale,
                     uiLanguages,
                     usingSystemLocale,
