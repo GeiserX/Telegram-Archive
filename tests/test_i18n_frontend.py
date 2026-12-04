@@ -25,6 +25,8 @@ def test_language_picker_lives_in_the_main_menu() -> None:
         "navigator.languages",
         "viewerLocale",
         "document.documentElement.dir",
+        "lang.name !== languageNativeName(lang.code)",
+        "accountRoleLine",
     ):
         assert marker in html, marker
 

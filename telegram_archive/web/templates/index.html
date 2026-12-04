@@ -7145,7 +7145,7 @@
                                     <div v-if="authRequired && isAuthenticated" class="menu-account">
                                         <span class="menu-account-disc avatar-initials" :style="{ background: accountDiscFill }" aria-hidden="true">{{ accountInitials }}</span>
                                         <span class="min-w-0 flex-1">
-                                            <span class="block truncate text-[15px] leading-5 font-semibold text-tg-ink">{{ accountName || 'Signed in' }}</span>
+                                            <span class="block truncate text-[15px] leading-5 font-semibold text-tg-ink">{{ accountName || t('Signed in') }}</span>
                                             <span class="block truncate text-[13px] leading-[18px] text-tg-muted">{{ accountRoleLine }}</span>
                                         </span>
                                     </div>
@@ -7256,7 +7256,7 @@
                                     <button v-for="lang in uiLanguages" :key="lang.code" :data-code="lang.code" type="button" class="tg-row menu-row" @click="setUiLanguage(lang.code)">
                                         <span class="min-w-0 flex-1" data-i18n-skip>
                                             <span class="block truncate text-[15px] leading-5 text-tg-ink">{{ languageNativeName(lang.code) }}</span>
-                                            <span class="block truncate text-[13px] leading-[18px] text-tg-muted">{{ lang.name }}</span>
+                                            <span v-if="lang.name !== languageNativeName(lang.code)" class="block truncate text-[13px] leading-[18px] text-tg-muted">{{ lang.name }}</span>
                                         </span>
                                         <svg v-if="currentLocale === lang.code && !usingSystemLocale" class="w-4 h-4 shrink-0 text-tg-accent-soft" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
                                     </button>
@@ -13926,8 +13926,8 @@
                 })
                 const ROLE_WORDS = { master: 'Owner', viewer: 'Viewer', token: 'Shared link' }
                 const accountRoleLine = computed(() => {
-                    const role = ROLE_WORDS[userRole.value] || 'Viewer'
-                    return noDownload.value ? `${role} · downloads off` : role
+                    const role = t(ROLE_WORDS[userRole.value] || 'Viewer')
+                    return noDownload.value ? `${role} · ${t('downloads off')}` : role
                 })
                 const showStatsUI = ref(true)  // Can be disabled via SHOW_STATS=false
 
