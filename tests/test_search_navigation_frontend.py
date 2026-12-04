@@ -1555,6 +1555,115 @@ def test_first_text_hit_page_failure_retries_the_same_query() -> None:
     assert re.search(r'<button[^>]*@click="loadChatSearchHitsPage\(\)"[^>]*>Retry</button>', markup)
 
 
+def test_loaded_text_hits_are_never_capped_by_a_stale_count() -> None:
+    """A count taken before newer matches arrived cannot hide hits already on screen."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    page = "Array.from({ length: 50 }, (_, index) => ({ id: 900 - index }))"
+    for label, total, loading, failFirst, want in (
+        # Retry after a failed first page: the count said 49, the page has 50.
+        ("retry after a 49 count", 49, "false", True, "[50, true, true]"),
+        # The count answered 0 before a bulk import; the page sees 50.
+        ("zero count", 0, "false", False, "[50, true, true]"),
+        # The count is still running: it owns the total, the page does not.
+        ("count still loading", 0, "true", False, "[0, false, false]"),
+        # An exact count that agrees with the rows stays exact.
+        ("exact count", 120, "false", False, "[120, false, false]"),
+    ):
+        _run_node(
+            _hit_page_script(
+                html,
+                f"""
+let completed = false;
+process.on('beforeExit', () => assert.ok(completed, 'assertions did not complete: {label}'));
+(async () => {{
+    chatSearchTag.value = null;
+    messageSearchQuery.value = 'needle';
+    messageSearchTotal.value = {total};
+    messageSearchTotalLoading.value = {loading};
+    replies = {"[null, " + page + "]" if failFirst else "[" + page + "]"};
+    {"await loadChatSearchHitsPage();" if failFirst else ""}
+    await loadChatSearchHitsPage();
+    assert.equal(chatSearchHits.value.length, 50);
+    assert.deepEqual(
+        [messageSearchTotal.value, messageSearchTotalCapped.value, messageSearchTotalFromHits.value],
+        {want},
+        '{label}',
+    );
+    assert.equal(chatSearchHitsHasMore.value, true, 'a full page still asks for the next one');
+    completed = true;
+}})();
+""",
+            )
+        )
+
+
+def test_a_count_that_lands_after_a_fuller_page_follows_the_hits() -> None:
+    """The count runs beside the first page; if it answers fewer than the page holds, the hits win."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const selectedChat = ref({ ref: 'c1' });
+const messageSearchQuery = ref('lantern');
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+let chatSearchHitsSeq = 0;
+let chatSearchHitsOffset = 0;
+const chatSearchTagTruncated = ref(false);
+let messageSearchNavSeq = 0;
+const messageSearchIndex = ref(0);
+const messageSearchTotal = ref(0);
+const messageSearchTotalCapped = ref(false);
+const messageSearchTotalFromHits = ref(false);
+const messageSearchCountError = ref(false);
+const messageSearchTotalLoading = ref(false);
+const chatSearchHits = ref([]);
+const chatSearchHitsHasMore = ref(false);
+const chatSearchHitsLoading = ref(false);
+const chatSearchHitsError = ref(false);
+const messageHighlight = ref(null);
+const chatSearchTag = ref(null);
+const chatSearchTagTab = ref('chat');
+const chatSearchListOpen = ref(false);
+const chatSearchTagForQuery = () => null;
+let releaseCount;
+const loadMessageSearchTotal = () => new Promise(resolve => {
+    releaseCount = () => {
+        messageSearchTotal.value = 0;
+        messageSearchTotalLoading.value = false;
+        resolve();
+    };
+});
+const loadChatSearchHitsPage = async () => {
+    chatSearchHits.value = Array.from({ length: 50 }, (_, index) => ({ id: 500 - index }));
+    chatSearchHitsHasMore.value = true;
+};
+const jumps = [];
+const goToSearchResult = async index => { jumps.push(index); };
+let completed = false;
+process.on('beforeExit', () => assert.ok(completed, 'assertions did not complete'));
+"""
+        + _search_predicates(html)
+        + "\n"
+        + _extract_const_arrow_function(html, "startChatSearch", asynchronous=True)
+        + """
+(async () => {
+    const search = startChatSearch();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    releaseCount();
+    await search;
+    assert.equal(messageSearchTotal.value, 50, 'the 50 loaded hits stay reachable');
+    assert.equal(messageSearchTotalCapped.value, true, 'and more may follow');
+    assert.equal(messageSearchTotalFromHits.value, true);
+    completed = true;
+})();
+"""
+    )
+    _run_node(script)
+
+
 def test_tag_hit_pages_skip_repeats_by_chat_and_message_id() -> None:
     html = INDEX_HTML.read_text(encoding="utf-8")
     _run_node(
@@ -1829,6 +1938,8 @@ const reloadViewAfterFailedJump = async () => assert.fail('no reload');
 let reached;
 let resume;
 const waiting = new Promise(resolve => { reached = resolve; });
+let completed = false;
+process.on('beforeExit', () => assert.ok(completed, `tag jump assertions did not complete (${stage})`));
 const pause = () => new Promise(resolve => { resume = resolve; reached(); });
 const resolveChatById = async ref => {
     if (stage === 'chat') await pause();
@@ -1868,6 +1979,7 @@ const loadMessagesAroundId = async (id, current) => {
         assert.deepEqual(views, ['tag-chat', 3]);
         assert.deepEqual(opened, [22]);
         assert.deepEqual(messageHighlight.value, { query: '#news', messageId: 22 });
+        completed = true;
         return;
     }
     await Promise.race([
@@ -1881,6 +1993,7 @@ const loadMessagesAroundId = async (id, current) => {
     assert.equal(selectedChat.value.ref, 'new-chat');
     assert.deepEqual(opened, []);
     assert.equal(messageHighlight.value, null);
+    completed = true;
 })();
 """
     )

@@ -17260,7 +17260,10 @@
                             return true
                         })
                         chatSearchHits.value = chatSearchHits.value.concat(newHits)
-                        if (!tag && messageSearchCountError.value && chatSearchHits.value.length) {
+                        // A count that failed, or that ran before newer matches
+                        // arrived, cannot cap the hits already on screen.
+                        if (!tag && chatSearchHits.value.length && (messageSearchCountError.value ||
+                            (!messageSearchTotalLoading.value && chatSearchHits.value.length > messageSearchTotal.value))) {
                             messageSearchTotalFromHits.value = true
                             messageSearchCountError.value = false
                         }
@@ -17326,8 +17329,9 @@
                         await loadChatSearchHitsPage(seq)
                         await countPromise
                         if (seq === chatSearchHitsSeq && !chatSearchHitsError.value) {
-                            if (messageSearchCountError.value && chatSearchHits.value.length) {
-                                // Keep walking the loaded hits when the count fails.
+                            if (chatSearchHits.value.length && (messageSearchCountError.value ||
+                                chatSearchHits.value.length > messageSearchTotal.value)) {
+                                // Walk the loaded hits when the count failed or is stale.
                                 messageSearchTotalFromHits.value = true
                                 messageSearchCountError.value = false
                             }
