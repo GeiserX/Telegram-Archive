@@ -3306,12 +3306,16 @@ class TestCallbackRoute:
     async def test_a_stale_timestamp_is_refused(self, real_adapter, tmp_path, callback_route):
         await _running_row(real_adapter, tmp_path)
         body, headers = _delivery(_akou_result("job_0001", SHA))
-        for offset in (-301, 301):
-            stale = str(int(time.time()) + offset)
-            resp = await _post(
-                body, {**headers, "webhook-timestamp": stale, "webhook-signature": _sign("msg_0001", stale, body)}
-            )
-            assert resp.status_code == 401
+        now = 1_800_000_000
+        # Keep signing and verification at the same instant, even if the
+        # request takes long enough to enter the real five-minute window.
+        with patch("telegram_archive.transcription_contract.time", SimpleNamespace(time=lambda: now)):
+            for offset in (-301, 301):
+                stale = str(now + offset)
+                resp = await _post(
+                    body, {**headers, "webhook-timestamp": stale, "webhook-signature": _sign("msg_0001", stale, body)}
+                )
+                assert resp.status_code == 401
         assert (await _rows(real_adapter, "m_1_voice"))[0]["status"] == "running"
         callback_route.assert_not_awaited()
 
