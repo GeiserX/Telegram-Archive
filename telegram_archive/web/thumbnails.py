@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 # Limit decompression to prevent pixel-bomb OOM attacks (~50 megapixels)
 Image.MAX_IMAGE_PIXELS = 50_000_000
 
-ALLOWED_SIZES: set[int] = {200, 400}
+ALLOWED_SIZES: set[int] = {320}
 WEBP_QUALITY = 80
 _MAX_SOURCE_BYTES = 50 * 1024 * 1024  # 50 MB
 # Peak decode memory is set by pixel count, not by compressed size, so the byte

@@ -212,9 +212,9 @@ class TestThumbnailPathTraversal(unittest.IsolatedAsyncioTestCase):
         with patch("telegram_archive.web.thumbnails.ensure_thumbnail", generated):
             async with self._client() as client:
                 for url in (
-                    f"/media/thumb/200/{self.ALLOWED_REF}/%2e%2e/-1002/secret.jpg",
-                    f"/media/thumb/200/{self.ALLOWED_REF}/..%2f-1002/secret.jpg",
-                    "/media/thumb/200/avatars/%2e%2e/-1001/private.jpg",
+                    f"/media/thumb/320/{self.ALLOWED_REF}/%2e%2e/-1002/secret.jpg",
+                    f"/media/thumb/320/{self.ALLOWED_REF}/..%2f-1002/secret.jpg",
+                    "/media/thumb/320/avatars/%2e%2e/-1001/private.jpg",
                     f"/media/{self.ALLOWED_REF}/%2e%2e/-1002/secret.jpg",
                 ):
                     resp = await client.get(url, cookies=cookies)
@@ -231,7 +231,7 @@ class TestThumbnailPathTraversal(unittest.IsolatedAsyncioTestCase):
         generated = AsyncMock(return_value=(Path(self.tmp.name) / "thumb.webp", "-1001"))
         with patch("telegram_archive.web.thumbnails.ensure_thumbnail", generated):
             async with self._client() as client:
-                thumb = await client.get(f"/media/thumb/200/{self.ALLOWED_REF}/9_photo", cookies=cookies)
+                thumb = await client.get(f"/media/thumb/320/{self.ALLOWED_REF}/9_photo", cookies=cookies)
                 media = await client.get(f"/media/{self.ALLOWED_REF}/9_photo", cookies=cookies)
         self.assertEqual(404, thumb.status_code)
         self.assertEqual(404, media.status_code)
@@ -263,7 +263,7 @@ class TestThumbnailPathTraversal(unittest.IsolatedAsyncioTestCase):
         generated = AsyncMock(return_value=(Path(self.tmp.name) / "thumb.webp", "-1001"))
         with patch("telegram_archive.web.thumbnails.ensure_thumbnail", generated):
             async with self._client() as client:
-                resp = await client.get(f"/media/thumb/200/{self.ALLOWED_REF}/9_photo", cookies=cookies)
+                resp = await client.get(f"/media/thumb/320/{self.ALLOWED_REF}/9_photo", cookies=cookies)
         self.assertEqual(403, resp.status_code)
         generated.assert_not_awaited()
 
@@ -277,7 +277,7 @@ class TestThumbnailPathTraversal(unittest.IsolatedAsyncioTestCase):
         )
         with patch("telegram_archive.web.thumbnails.ensure_thumbnail", AsyncMock(return_value=(thumb, "-1001"))):
             async with self._client() as client:
-                resp = await client.get(f"/media/thumb/200/{self.ALLOWED_REF}/9_photo", cookies=cookies)
+                resp = await client.get(f"/media/thumb/320/{self.ALLOWED_REF}/9_photo", cookies=cookies)
         self.assertEqual(200, resp.status_code)
         # The chat bound comes from the RESOLVED chat and rides into SQL as a
         # predicate — it is no longer smuggled inside a reconstructed id string.
@@ -476,7 +476,7 @@ class TestMediaServingHeaders(unittest.IsolatedAsyncioTestCase):
         try:
             with patch("telegram_archive.web.thumbnails.ensure_thumbnail", AsyncMock(return_value=(thumb, "-1001"))):
                 async with self._client() as client:
-                    resp = await client.get(f"/media/thumb/200/{self.REF}/77_photo")
+                    resp = await client.get(f"/media/thumb/320/{self.REF}/77_photo")
         finally:
             web_main._thumb_cache_dir = saved_cache_dir
         self.assertEqual(200, resp.status_code)
@@ -554,7 +554,7 @@ class TestGatedMediaRevalidates(unittest.IsolatedAsyncioTestCase):
     def _urls(self) -> dict[str, str]:
         return {
             "original": f"/media/{self.REF}/77_photo",
-            "thumbnail": f"/media/thumb/200/{self.REF}/77_photo",
+            "thumbnail": f"/media/thumb/320/{self.REF}/77_photo",
             "avatar": f"/media/avatar/{self.REF}",
             "earlier avatar": f"/media/avatar/{self.REF}?photo_id=7",
             "sender avatar": f"/media/avatar/{self.REF}/42",
@@ -729,7 +729,7 @@ class TestExceptionHandlerRedaction(unittest.TestCase):
 
     def _drive_failing_request(self, failure):
         client = TestClient(web_main.app, raise_server_exceptions=False)
-        url = f"/media/thumb/200/{self.CHAT_REF}/{self.FILE_NAME}"
+        url = f"/media/thumb/320/{self.CHAT_REF}/{self.FILE_NAME}"
         with (
             patch("telegram_archive.web.thumbnails.ensure_thumbnail", AsyncMock(side_effect=failure)),
             self.assertLogs("telegram_archive.web.main", level=logging.ERROR) as captured,
@@ -855,7 +855,7 @@ class TestUnhandledExceptionNeverReachesTheServer(unittest.TestCase):
         # with exc_info. So "this call returned a response" == "uvicorn never saw
         # it". Before the middleware, this same call raised the exception.
         client = TestClient(web_main.app, raise_server_exceptions=True)
-        url = f"/media/thumb/200/{self.CHAT_REF}/{self.FILE_NAME}"
+        url = f"/media/thumb/320/{self.CHAT_REF}/{self.FILE_NAME}"
 
         # Capture BOTH 'telegram_archive.web.main' and 'uvicorn.error' by attaching a handler
         # to the ROOT logger (both propagate there), and FORMAT each record so an
@@ -979,7 +979,7 @@ class TestNoDownloadGalleryThumbnails(unittest.IsolatedAsyncioTestCase):
         item = await self._gallery("gal-ok", no_download=False)
         # The gallery id is the chat-free cursor key; both URLs ride the ref.
         self.assertEqual("123_photo", item["id"])
-        self.assertEqual(f"/media/thumb/200/{self.REF}/123_photo", item["thumb_url"])
+        self.assertEqual(f"/media/thumb/320/{self.REF}/123_photo", item["thumb_url"])
         self.assertEqual(f"/media/{self.REF}/123_photo", item["media_url"])
 
 

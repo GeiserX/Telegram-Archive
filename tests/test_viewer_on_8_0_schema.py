@@ -363,7 +363,7 @@ class TestViewerOn80Schema(unittest.IsolatedAsyncioTestCase):
             # cursor), and every URL is ref-addressed — no chat id in either.
             self.assertEqual(item["id"], "30_photo")
             self.assertEqual(item["media_url"], f"/media/{self.ref_a}/30_photo")
-            self.assertEqual(item["thumb_url"], f"/media/thumb/200/{self.ref_a}/30_photo")
+            self.assertEqual(item["thumb_url"], f"/media/thumb/320/{self.ref_a}/30_photo")
 
             resp = await client.get(item["media_url"])
             self.assertEqual(resp.status_code, 200, resp.text)

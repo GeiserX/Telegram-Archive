@@ -867,7 +867,7 @@ async def test_media_via_forbidden_ref_is_indistinguishable(viewer_app):
         for candidate in (archive.ref_a, _fresh_unknown_ref()):
             resp = await client.get(f"/media/{candidate}/2_photo")
             outcomes.add((resp.status_code, resp.text))
-            thumb = await client.get(f"/media/thumb/200/{candidate}/2_photo")
+            thumb = await client.get(f"/media/thumb/320/{candidate}/2_photo")
             outcomes.add((thumb.status_code, thumb.text))
         assert len(outcomes) == 1, outcomes
         status, body = outcomes.pop()

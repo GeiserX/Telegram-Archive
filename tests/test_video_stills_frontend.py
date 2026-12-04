@@ -69,7 +69,7 @@ def test_album_video_draws_a_lazy_still_and_a_tile_without_one():
 
 def test_info_panel_video_draws_a_small_still():
     branch = _branch('<img v-else-if="isVideoMedia(mediaMsg)', 400)
-    assert ':src="videoStillUrl(mediaMsg, 200)"' in branch
+    assert ':src="videoStillUrl(mediaMsg)"' in branch
     assert '@error="failVideoStill(mediaMsg)"' in branch
 
 
@@ -104,8 +104,7 @@ def test_still_url_takes_the_thumbnail_lane():
     _run(
         """
         const msg = { media: { url: '/media/r1/5_video?v=2' } };
-        assert.equal(videoStillUrl(msg), '/media/thumb/400/r1/5_video?v=2');
-        assert.equal(videoStillUrl(msg, 200), '/media/thumb/200/r1/5_video?v=2');
+        assert.equal(videoStillUrl(msg), '/media/thumb/320/r1/5_video?v=2');
         """
     )
 

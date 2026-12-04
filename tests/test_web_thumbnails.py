@@ -167,7 +167,7 @@ class TestGenerateVideoSync(unittest.TestCase):
             _moov_last_clip(source, pad=300 * 1024 * 1024)
             self.assertGreater(source.stat().st_size, 300 * 1024 * 1024)
             dest = Path(tmpdir) / "out.webp"
-            self.assertTrue(_generate_video_sync(source, dest, 200))
+            self.assertTrue(_generate_video_sync(source, dest, 320))
             self.assertTrue(dest.exists())
 
     @patch("telegram_archive.web.thumbnails._check_ffmpeg", return_value=False)
@@ -176,7 +176,7 @@ class TestGenerateVideoSync(unittest.TestCase):
             source = Path(tmpdir) / "clip.mp4"
             source.write_bytes(b"\x00" * 100)
             dest = Path(tmpdir) / "out.webp"
-            result = _generate_video_sync(source, dest, 200)
+            result = _generate_video_sync(source, dest, 320)
             self.assertFalse(result)
 
     def test_returns_false_on_invalid_video(self):
@@ -184,7 +184,7 @@ class TestGenerateVideoSync(unittest.TestCase):
             source = Path(tmpdir) / "corrupt.mp4"
             source.write_text("not a video")
             dest = Path(tmpdir) / "out.webp"
-            result = _generate_video_sync(source, dest, 200)
+            result = _generate_video_sync(source, dest, 320)
             self.assertFalse(result)
 
 
@@ -194,19 +194,19 @@ class TestThumbPath(unittest.TestCase):
     def test_returns_webp_in_thumbs_directory(self):
         """_thumb_path returns .webp file under .thumbs/{size}/{folder}/."""
         media = Path("/media")
-        result = _thumb_path(media, 200, "chat123", "photo.jpg")
-        self.assertEqual(result, Path("/media/.thumbs/200/chat123/photo.webp"))
+        result = _thumb_path(media, 320, "chat123", "photo.jpg")
+        self.assertEqual(result, Path("/media/.thumbs/320/chat123/photo.webp"))
 
     def test_preserves_folder_structure(self):
         """_thumb_path preserves the folder subpath."""
         media = Path("/data/media")
-        result = _thumb_path(media, 400, "avatars/users", "avatar_123.png")
-        self.assertEqual(result, Path("/data/media/.thumbs/400/avatars/users/avatar_123.webp"))
+        result = _thumb_path(media, 320, "avatars/users", "avatar_123.png")
+        self.assertEqual(result, Path("/data/media/.thumbs/320/avatars/users/avatar_123.webp"))
 
     def test_strips_original_extension(self):
         """_thumb_path uses stem of original filename, not full name."""
         media = Path("/m")
-        result = _thumb_path(media, 200, "f", "image.with.dots.jpeg")
+        result = _thumb_path(media, 320, "f", "image.with.dots.jpeg")
         # stem = "image.with.dots" (everything before last .)
         self.assertEqual(result.name, "image.with.dots.webp")
 
@@ -214,9 +214,9 @@ class TestThumbPath(unittest.TestCase):
 class TestConstants(unittest.TestCase):
     """Test module-level constants are sane."""
 
-    def test_allowed_sizes_contains_200_and_400(self):
-        """ALLOWED_SIZES contains exactly 200 and 400."""
-        self.assertEqual(ALLOWED_SIZES, {200, 400})
+    def test_allowed_sizes_contains_320(self):
+        """ALLOWED_SIZES contains exactly 320."""
+        self.assertEqual(ALLOWED_SIZES, {320})
 
     def test_webp_quality_is_reasonable(self):
         """WEBP_QUALITY is between 1 and 100."""
@@ -244,7 +244,7 @@ class TestGenerateSync(unittest.TestCase):
 
             with patch.object(Path, "stat") as mock_stat:
                 mock_stat.return_value = MagicMock(st_size=_MAX_SOURCE_BYTES + 1)
-                result = _generate_sync(source, dest, 200)
+                result = _generate_sync(source, dest, 320)
 
             self.assertFalse(result)
 
@@ -259,7 +259,7 @@ class TestGenerateSync(unittest.TestCase):
             img.save(source)
 
             dest = Path(tmpdir) / "sub" / "dir" / "thumb.webp"
-            result = _generate_sync(source, dest, 200)
+            result = _generate_sync(source, dest, 320)
 
             self.assertTrue(result)
             self.assertTrue(dest.exists())
@@ -275,13 +275,13 @@ class TestGenerateSync(unittest.TestCase):
             img.save(source)
 
             dest = Path(tmpdir) / "thumb.webp"
-            result = _generate_sync(source, dest, 200)
+            result = _generate_sync(source, dest, 320)
 
             self.assertTrue(result)
             with PILImage.open(dest) as thumb:
                 self.assertEqual(thumb.format, "WEBP")
-                self.assertLessEqual(thumb.width, 200)
-                self.assertLessEqual(thumb.height, 200)
+                self.assertLessEqual(thumb.width, 320)
+                self.assertLessEqual(thumb.height, 320)
 
     def test_returns_false_on_corrupt_source(self):
         """_generate_sync returns False when source is not a valid image."""
@@ -290,7 +290,7 @@ class TestGenerateSync(unittest.TestCase):
             source.write_text("not an image")
             dest = Path(tmpdir) / "thumb.webp"
 
-            result = _generate_sync(source, dest, 200)
+            result = _generate_sync(source, dest, 320)
             self.assertFalse(result)
 
 
@@ -304,7 +304,7 @@ class TestEnsureThumbnail(unittest.IsolatedAsyncioTestCase):
 
     async def test_rejects_unsupported_file(self):
         """ensure_thumbnail returns None for unsupported file types."""
-        result = await ensure_thumbnail(Path("/tmp"), 200, "folder", "doc.pdf")
+        result = await ensure_thumbnail(Path("/tmp"), 320, "folder", "doc.pdf")
         self.assertIsNone(result)
 
     async def test_accepts_video_file_extension(self):
@@ -315,7 +315,7 @@ class TestEnsureThumbnail(unittest.IsolatedAsyncioTestCase):
             (media_root / folder).mkdir()
             source = media_root / folder / "clip.mp4"
             source.write_bytes(b"\x00" * 100)
-            result = await ensure_thumbnail(media_root, 200, folder, "clip.mp4")
+            result = await ensure_thumbnail(media_root, 320, folder, "clip.mp4")
             # Returns None because ffmpeg can't decode garbage, but doesn't reject on extension
             self.assertIsNone(result)
 
@@ -324,7 +324,7 @@ class TestEnsureThumbnail(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             media_root = Path(tmpdir) / "media"
             media_root.mkdir()
-            result = await ensure_thumbnail(media_root, 200, "../..", "etc_passwd.jpg")
+            result = await ensure_thumbnail(media_root, 320, "../..", "etc_passwd.jpg")
             self.assertIsNone(result)
 
     async def test_returns_cached_thumbnail_if_exists(self):
@@ -338,11 +338,11 @@ class TestEnsureThumbnail(unittest.IsolatedAsyncioTestCase):
             source.write_text("placeholder")
 
             # Pre-create the thumbnail
-            thumb = _thumb_path(media_root, 200, folder, "img.jpg")
+            thumb = _thumb_path(media_root, 320, folder, "img.jpg")
             thumb.parent.mkdir(parents=True, exist_ok=True)
             thumb.write_text("cached")
 
-            result = await ensure_thumbnail(media_root, 200, folder, "img.jpg")
+            result = await ensure_thumbnail(media_root, 320, folder, "img.jpg")
             self.assertIsNotNone(result)
             thumb_path, resolved_folder = result
             self.assertEqual(thumb_path, thumb.resolve())
@@ -353,7 +353,7 @@ class TestEnsureThumbnail(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             media_root = Path(tmpdir)
             (media_root / "chat1").mkdir()
-            result = await ensure_thumbnail(media_root, 200, "chat1", "missing.jpg")
+            result = await ensure_thumbnail(media_root, 320, "chat1", "missing.jpg")
             self.assertIsNone(result)
 
     async def test_generates_thumbnail_for_valid_source(self):
@@ -368,7 +368,7 @@ class TestEnsureThumbnail(unittest.IsolatedAsyncioTestCase):
             img = PILImage.new("RGB", (300, 300), "green")
             img.save(source)
 
-            result = await ensure_thumbnail(media_root, 200, folder, "photo.png")
+            result = await ensure_thumbnail(media_root, 320, folder, "photo.png")
             self.assertIsNotNone(result)
             thumb_path, resolved_folder = result
             self.assertTrue(thumb_path.exists())
@@ -406,7 +406,7 @@ class TestConcurrentGenerationCollapse(unittest.IsolatedAsyncioTestCase):
 
         with patch("telegram_archive.web.thumbnails._generate_sync", side_effect=fake_generate):
             results = await asyncio.gather(
-                *(ensure_thumbnail(self.media_root, 200, "chat1", "photo.jpg") for _ in range(6))
+                *(ensure_thumbnail(self.media_root, 320, "chat1", "photo.jpg") for _ in range(6))
             )
 
         self.assertEqual(len(calls), 1)
@@ -424,7 +424,7 @@ class TestConcurrentGenerationCollapse(unittest.IsolatedAsyncioTestCase):
 
         with patch("telegram_archive.web.thumbnails._generate_sync", side_effect=fake_generate):
             results = await asyncio.gather(
-                *(ensure_thumbnail(self.media_root, 200, "chat1", "photo.jpg") for _ in range(6))
+                *(ensure_thumbnail(self.media_root, 320, "chat1", "photo.jpg") for _ in range(6))
             )
 
         self.assertEqual(len(calls), 1)
@@ -432,6 +432,7 @@ class TestConcurrentGenerationCollapse(unittest.IsolatedAsyncioTestCase):
 
     async def test_distinct_thumbnails_generate_independently(self):
         (self.media_root / "chat1" / "other.jpg").write_bytes(b"x")
+        (self.media_root / "chat1" / "third.jpg").write_bytes(b"x")
         calls = []
 
         def fake_generate(source, dest, size):
@@ -442,9 +443,9 @@ class TestConcurrentGenerationCollapse(unittest.IsolatedAsyncioTestCase):
 
         with patch("telegram_archive.web.thumbnails._generate_sync", side_effect=fake_generate):
             results = await asyncio.gather(
-                ensure_thumbnail(self.media_root, 200, "chat1", "photo.jpg"),
-                ensure_thumbnail(self.media_root, 400, "chat1", "photo.jpg"),
-                ensure_thumbnail(self.media_root, 200, "chat1", "other.jpg"),
+                ensure_thumbnail(self.media_root, 320, "chat1", "photo.jpg"),
+                ensure_thumbnail(self.media_root, 320, "chat1", "other.jpg"),
+                ensure_thumbnail(self.media_root, 320, "chat1", "third.jpg"),
             )
 
         self.assertEqual(len(calls), 3)
@@ -468,8 +469,8 @@ class TestConcurrentGenerationCollapse(unittest.IsolatedAsyncioTestCase):
             return True
 
         with patch("telegram_archive.web.thumbnails._generate_sync", side_effect=fake_generate):
-            first = asyncio.create_task(ensure_thumbnail(self.media_root, 200, "chat1", "photo.jpg"))
-            second = asyncio.create_task(ensure_thumbnail(self.media_root, 200, "chat1", "photo.jpg"))
+            first = asyncio.create_task(ensure_thumbnail(self.media_root, 320, "chat1", "photo.jpg"))
+            second = asyncio.create_task(ensure_thumbnail(self.media_root, 320, "chat1", "photo.jpg"))
             await asyncio.sleep(0.05)  # both joined the shared generation
 
             second.cancel()
@@ -477,7 +478,7 @@ class TestConcurrentGenerationCollapse(unittest.IsolatedAsyncioTestCase):
                 await second
 
             # A newcomer AFTER the cancellation must join, not restart.
-            third = asyncio.create_task(ensure_thumbnail(self.media_root, 200, "chat1", "photo.jpg"))
+            third = asyncio.create_task(ensure_thumbnail(self.media_root, 320, "chat1", "photo.jpg"))
             await asyncio.sleep(0.05)
             release.set()
 
@@ -497,7 +498,7 @@ class TestConcurrentGenerationCollapse(unittest.IsolatedAsyncioTestCase):
             return True
 
         with patch("telegram_archive.web.thumbnails._generate_sync", side_effect=fake_generate):
-            await ensure_thumbnail(self.media_root, 200, "chat1", "photo.jpg")
+            await ensure_thumbnail(self.media_root, 320, "chat1", "photo.jpg")
 
         self.assertEqual(mod._inflight_tasks, {})
 
@@ -536,13 +537,13 @@ class TestEnsureThumbnailContainment(unittest.IsolatedAsyncioTestCase):
         return path
 
     async def _get(self, folder, filename, cache_dir, generate=False):
-        return await ensure_thumbnail(self.media, 200, folder, filename, cache_dir=cache_dir, generate=generate)
+        return await ensure_thumbnail(self.media, 320, folder, filename, cache_dir=cache_dir, generate=generate)
 
     async def test_plain_request_is_served(self):
         """Positive control: the layout serves a normal cached thumbnail."""
         for cache_dir in (self.cache, None):
             with self.subTest(cache_dir=cache_dir):
-                thumb = self._cached(self._thumbs_root(cache_dir) / "200" / "chat" / "pic.webp")
+                thumb = self._cached(self._thumbs_root(cache_dir) / "320" / "chat" / "pic.webp")
                 self.assertEqual(await self._get("chat", "pic.jpg", cache_dir), (thumb, "chat"))
 
     async def test_dotdot_in_folder_to_sibling_with_root_prefix_is_rejected(self):
@@ -556,7 +557,7 @@ class TestEnsureThumbnailContainment(unittest.IsolatedAsyncioTestCase):
     async def test_dotdot_in_filename_is_rejected(self):
         for cache_dir in (self.cache, None):
             with self.subTest(cache_dir=cache_dir):
-                self._cached(self._thumbs_root(cache_dir) / "200" / "chat" / "pic.webp")
+                self._cached(self._thumbs_root(cache_dir) / "320" / "chat" / "pic.webp")
                 self.assertIsNone(await self._get("chat", "../../outside/pic.jpg", cache_dir))
 
     async def test_absolute_folder_is_rejected(self):
@@ -568,7 +569,7 @@ class TestEnsureThumbnailContainment(unittest.IsolatedAsyncioTestCase):
     async def test_absolute_filename_is_rejected(self):
         for cache_dir in (self.cache, None):
             with self.subTest(cache_dir=cache_dir):
-                self._cached(self._thumbs_root(cache_dir) / "200" / "chat" / "pic.webp")
+                self._cached(self._thumbs_root(cache_dir) / "320" / "chat" / "pic.webp")
                 self.assertIsNone(await self._get("chat", str(self.base / "outside" / "pic.jpg"), cache_dir))
 
     async def test_symlink_in_media_root_pointing_outside_is_rejected(self):
@@ -576,8 +577,8 @@ class TestEnsureThumbnailContainment(unittest.IsolatedAsyncioTestCase):
         (self.media / "linkdir").symlink_to(self.base / "outside", target_is_directory=True)
         for cache_dir in (self.cache, None):
             with self.subTest(cache_dir=cache_dir):
-                self._cached(self._thumbs_root(cache_dir) / "200" / "chat" / "link.webp")
-                self._cached(self._thumbs_root(cache_dir) / "200" / "linkdir" / "pic.webp")
+                self._cached(self._thumbs_root(cache_dir) / "320" / "chat" / "link.webp")
+                self._cached(self._thumbs_root(cache_dir) / "320" / "linkdir" / "pic.webp")
                 self.assertIsNone(await self._get("chat", "link.jpg", cache_dir))
                 self.assertIsNone(await self._get("linkdir", "pic.jpg", cache_dir))
 
@@ -586,7 +587,7 @@ class TestEnsureThumbnailContainment(unittest.IsolatedAsyncioTestCase):
         cases = ((self.cache, self.base / "cache-evil"), (None, self.media / ".thumbs-evil"))
         for cache_dir, evil in cases:
             with self.subTest(cache_dir=cache_dir):
-                size_dir = self._thumbs_root(cache_dir) / "200"
+                size_dir = self._thumbs_root(cache_dir) / "320"
                 size_dir.mkdir(parents=True, exist_ok=True)
                 (size_dir / "chat").symlink_to(evil, target_is_directory=True)
                 self._cached(evil / "pic.webp")
@@ -597,9 +598,9 @@ class TestEnsureThumbnailContainment(unittest.IsolatedAsyncioTestCase):
         (self.media / "chat" / "root.jpg").symlink_to(self.media, target_is_directory=True)
         for cache_dir in (self.cache, None):
             with self.subTest(cache_dir=cache_dir):
-                thumb = self._cached(self._thumbs_root(cache_dir) / "200" / "chat" / "root.webp")
+                thumb = self._cached(self._thumbs_root(cache_dir) / "320" / "chat" / "root.webp")
                 self.assertEqual(await self._get("chat", "root.jpg", cache_dir), (thumb, "chat"))
-        (self.cache / "200" / "chat" / "self.webp").symlink_to(self.cache, target_is_directory=True)
+        (self.cache / "320" / "chat" / "self.webp").symlink_to(self.cache, target_is_directory=True)
         (self.media / "chat" / "self.jpg").write_bytes(b"jpeg")
         self.assertEqual(await self._get("chat", "self.jpg", self.cache), (self.cache, "chat"))
 
@@ -623,7 +624,7 @@ class TestEnsureThumbnailContainment(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(await self._get("1234567890", "evil.jpg", cache_dir, generate=True))
                     gen.assert_not_called()
                     result = await self._get("1234567890", "ok.jpg", cache_dir, generate=True)
-                expected = self._thumbs_root(cache_dir).resolve() / "200" / "1234567890" / "ok.webp"
+                expected = self._thumbs_root(cache_dir).resolve() / "320" / "1234567890" / "ok.webp"
                 self.assertEqual(result, (expected, "-1234567890"))
                 self.assertEqual(gen.call_args.args[0], alt / "ok.jpg")
 
@@ -639,8 +640,8 @@ class TestEnsureThumbnailContainment(unittest.IsolatedAsyncioTestCase):
         cache_link.symlink_to(self.cache, target_is_directory=True)
         for cache_dir, real_root in ((cache_link, self.cache), (None, self.media / ".thumbs")):
             with self.subTest(cache_dir=cache_dir):
-                thumb = self._cached(real_root / "200" / "chat" / "pic.webp")
-                result = await ensure_thumbnail(media_link, 200, "chat", "pic.jpg", cache_dir=cache_dir, generate=False)
+                thumb = self._cached(real_root / "320" / "chat" / "pic.webp")
+                result = await ensure_thumbnail(media_link, 320, "chat", "pic.jpg", cache_dir=cache_dir, generate=False)
                 self.assertEqual(result, (thumb, "chat"))
 
     async def test_legacy_fallback_root_itself_counts_as_inside(self):
@@ -658,6 +659,6 @@ class TestEnsureThumbnailContainment(unittest.IsolatedAsyncioTestCase):
             with self.subTest(cache_dir=cache_dir):
                 with patch("telegram_archive.web.thumbnails._generate_sync", side_effect=fake_generate) as gen:
                     result = await self._get("1234567890", "root.jpg", cache_dir, generate=True)
-                expected = self._thumbs_root(cache_dir).resolve() / "200" / "1234567890" / "root.webp"
+                expected = self._thumbs_root(cache_dir).resolve() / "320" / "1234567890" / "root.webp"
                 self.assertEqual(result, (expected, "-1234567890"))
                 self.assertEqual(gen.call_args.args[0], self.media)

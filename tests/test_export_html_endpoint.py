@@ -361,7 +361,7 @@ class TestTheZip:
         assert '<span class="reaction">🎉 3</span>' in edited and "👍" not in edited
 
     async def test_a_cached_thumbnail_becomes_the_poster(self, viewer, tmp_path):
-        _write(tmp_path / "thumbs" / "400" / str(CHAT) / "900003_clip.webp", b"RIFF cached poster")
+        _write(tmp_path / "thumbs" / "320" / str(CHAT) / "900003_clip.webp", b"RIFF cached poster")
         archive = await _export(viewer[CHAT], media="video")
         assert archive.read(f"{TOP}/video_files/3_1_thumb.webp") == b"RIFF cached poster"
         assert 'poster="video_files/3_1_thumb.webp"' in _message_html(archive, 3)

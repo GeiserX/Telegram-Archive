@@ -53,7 +53,7 @@ const clearTimeout = id => timers.delete(id);
 const fire = id => { const t = timers.get(id); assert.ok(t, 'no such timer'); timers.delete(id); t.fn() };
 // Insertion-ordered, so the first key is the oldest tile still in flight.
 const oldestTimer = () => { assert.ok(timers.size, 'no pending timer'); return [...timers.keys()][0] };
-const items = n => Array.from({ length: n }, (_, i) => ({ id: `${i + 1}_photo`, thumb_url: `/media/thumb/200/ref/${i + 1}_photo` }));
+const items = n => Array.from({ length: n }, (_, i) => ({ id: `${i + 1}_photo`, thumb_url: `/media/thumb/320/ref/${i + 1}_photo` }));
 const admitted = () => [...admittedThumbs.value];
 const failed = () => [...failedThumbs.value];
 const setItems = list => { mediaGalleryItems.value = list };
@@ -114,7 +114,7 @@ assert.equal(timers.size, 4);
 
 // Tile 2 never fires load or error. Only its timer can free that slot.
 const stalled = oldestTimer();
-setItems(items(5).concat([{ id: '6_photo', thumb_url: '/media/thumb/200/ref/6_photo' }]));
+setItems(items(5).concat([{ id: '6_photo', thumb_url: '/media/thumb/320/ref/6_photo' }]));
 assert.equal(admitted().length, 5, 'a full queue admits nothing new');
 fire(stalled);
 assert.deepEqual(admitted().slice(-1), ['6_photo'], 'the stalled tile released its slot');
@@ -152,7 +152,7 @@ def test_a_page_loaded_by_scrolling_gets_its_previews() -> None:
                 VUE_LOADER,
                 PRELUDE,
                 """
-const page = top => Array.from({ length: 50 }, (_, i) => ({ id: `${top - i}_photo`, thumb_url: `/media/thumb/200/ref/${top - i}_photo` }));
+const page = top => Array.from({ length: 50 }, (_, i) => ({ id: `${top - i}_photo`, thumb_url: `/media/thumb/320/ref/${top - i}_photo` }));
 const requests = [];
 const fetch = async url => {
   requests.push(url);

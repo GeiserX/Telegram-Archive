@@ -274,7 +274,7 @@ class TestThumbnails:
         """Test that path traversal is blocked in thumbnails module."""
         from telegram_archive.web.thumbnails import ALLOWED_SIZES, _is_image
 
-        assert 200 in ALLOWED_SIZES
+        assert 320 in ALLOWED_SIZES
         assert _is_image("photo.jpg") is True
         assert _is_image("document.pdf") is False
 
@@ -293,7 +293,7 @@ class TestThumbnails:
         from telegram_archive.web.thumbnails import ensure_thumbnail
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            result = asyncio.run(ensure_thumbnail(Path(tmpdir), 200, "folder", "file.pdf"))
+            result = asyncio.run(ensure_thumbnail(Path(tmpdir), 320, "folder", "file.pdf"))
             assert result is None  # .pdf not an image
 
     def test_thumbnail_path_traversal(self):
@@ -302,7 +302,7 @@ class TestThumbnails:
         from telegram_archive.web.thumbnails import ensure_thumbnail
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            result = asyncio.run(ensure_thumbnail(Path(tmpdir), 200, "../../../etc", "passwd.jpg"))
+            result = asyncio.run(ensure_thumbnail(Path(tmpdir), 320, "../../../etc", "passwd.jpg"))
             assert result is None  # path traversal blocked
 
 
