@@ -7700,7 +7700,7 @@
                                         <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
                                         <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
                                     </svg>
-                                    <span>{{ messageSearch.results.length ? 'Loading more…' : 'Searching…' }}</span>
+                                    <span>{{ messageSearch.results.length ? t('Loading more…') : t('Searching…') }}</span>
                                 </div>
                             </div>
                             <div v-if="messageSearch.truncated" class="px-3 py-2 text-xs text-tg-muted text-center">Showing the first 5,000 matches. Refine the search for older ones.</div>
@@ -7797,7 +7797,7 @@
                         :aria-busy="changesLoading ? 'true' : 'false'">
                         <div class="changes-column">
                             <div v-if="changesLoading && !changesFeed.length" role="status" class="flex justify-center py-8">
-                                <span class="pane-note text-sm">Loading…</span>
+                                <span class="pane-note text-sm">{{ t('Loading…') }}</span>
                             </div>
                             <!-- A failed first page says so and offers the load again. Never
                                  "Nothing changed", which would be a claim about the archive. -->
@@ -7997,8 +7997,8 @@
                                 @focusout="onChatSearchFocusOut">
                                 <div class="relative flex-1 min-w-0">
                                 <input ref="chatSearchInput" v-model="messageSearchQuery" @input="onMessageSearchInput" type="text"
-                                    :placeholder="deletedOnly ? 'Search deleted' : editedOnly ? 'Search edited' : 'Search in chat'"
-                                    :aria-label="deletedOnly ? 'Search the deleted messages of this chat' : editedOnly ? 'Search the edited messages of this chat' : 'Search in this chat'"
+                                    :placeholder="deletedOnly ? t('Search deleted') : editedOnly ? t('Search edited') : t('Search in chat')"
+                                    :aria-label="deletedOnly ? t('Search the deleted messages of this chat') : editedOnly ? t('Search the edited messages of this chat') : t('Search in this chat')"
                                     @keydown.escape="closeChatSearch"
                                     class="search-pill w-full h-10 sm:h-9 bg-tg-field text-tg-ink placeholder-tg-muted rounded-full pl-9 pr-3 text-base sm:text-sm focus:outline-none focus:ring-2 focus:ring-tg-focus">
                                 <svg class="chat-search-icon text-tg-n400 pointer-events-none" fill="none"
@@ -8088,10 +8088,10 @@
                                          The menu stays open, so the new state shows. -->
                                     <button v-if="transcriptionState.enabled && !noDownload" type="button" @click="toggleExpandAllTranscripts"
                                         :aria-pressed="transcriptsExpandedForChat() ? 'true' : 'false'"
-                                        :aria-label="transcriptsExpandedForChat() ? 'Collapse all transcripts' : 'Expand all transcripts'"
+                                        :aria-label="transcriptsExpandedForChat() ? t('Collapse all transcripts') : t('Expand all transcripts')"
                                         class="info-action">
                                         <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10v4"/><path d="M6.5 7v10"/><path d="M10 9.5v5"/><path d="M14 8h7"/><path d="M14 12h7"/><path d="M14 16h4"/></svg>
-                                        <span class="flex-1 text-left">{{ transcriptsExpandedForChat() ? 'Collapse all transcripts' : 'Expand all transcripts' }}</span>
+                                        <span class="flex-1 text-left">{{ transcriptsExpandedForChat() ? t('Collapse all transcripts') : t('Expand all transcripts') }}</span>
                                     </button>
                                 </div>
                             </div>
@@ -8355,7 +8355,7 @@
                                  stays on screen: a short page or a filter can leave the end
                                  in view with nothing for the automatic load to react to. -->
                             <div v-if="mediaGalleryHasMore && mediaGalleryItems.length > 0" ref="mediaGallerySentinel" class="flex justify-center py-4" role="status">
-                                <span v-if="mediaGalleryLoading" class="pane-note-plain">Loading…</span>
+                                <span v-if="mediaGalleryLoading" class="pane-note-plain">{{ t('Loading…') }}</span>
                                 <button v-else-if="mediaGalleryError" type="button" @click="loadMoreMediaByHand" class="tg-text-btn">Could not load more. Retry</button>
                                 <button v-else type="button" @click="loadMoreMediaByHand" class="tg-text-btn">Load more</button>
                             </div>
@@ -9435,18 +9435,18 @@
                             </div>
                             <div v-if="chatSearchListHasMore" class="chat-search-results-more">
                                 <button type="button" class="tg-text-btn" :disabled="chatSearchListLoading" @click="loadChatSearchListMore()">
-                                    {{ chatSearchListLoading ? 'Loading…' : 'Load more' }}
+                                    {{ chatSearchListLoading ? t('Loading…') : t('Load more') }}
                                 </button>
                             </div>
                             <div v-if="chatSearchTagTruncated" class="flex justify-center px-4 py-8" role="status">
-                                <span class="pane-note-plain">Search stopped before reaching older messages.</span>
+                                <span class="pane-note-plain">{{ t('Search stopped before reaching older messages.') }}</span>
                             </div>
                             <div v-else-if="!chatSearchListRows.length && !chatSearchListLoading" class="flex justify-center items-center gap-2 py-8" role="status">
                                 <template v-if="chatSearchHitsError">
-                                    <span class="pane-note-plain">{{ chatSearchTag ? 'Could not load tag results.' : 'Could not load search results.' }}</span>
-                                    <button type="button" class="tg-text-btn" @click="loadChatSearchHitsPage()">Retry</button>
+                                    <span class="pane-note-plain">{{ chatSearchTag ? t('Could not load tag results.') : t('Could not load search results.') }}</span>
+                                    <button type="button" class="tg-text-btn" @click="loadChatSearchHitsPage()">{{ t('Retry') }}</button>
                                 </template>
-                                <span v-else class="pane-note-plain">No results</span>
+                                <span v-else class="pane-note-plain">{{ t('No results') }}</span>
                             </div>
                         </div>
                     </div>
@@ -9457,12 +9457,12 @@
                         <div class="chat-search-panel-inner">
                             <template v-if="chatSearchListOpen">
                                 <span v-if="messageSearchTotalLoading" class="chat-search-panel-count">…</span>
-                                <span v-else-if="chatSearchHitsError" class="chat-search-panel-count">Search failed</span>
+                                <span v-else-if="chatSearchHitsError" class="chat-search-panel-count">{{ t('Search failed') }}</span>
                                 <span v-else-if="messageSearchTotal" class="chat-search-panel-count">{{ t(messageSearchTotal === 1 ? '{count} result' : '{count} results', { count: `${formatCount(messageSearchTotal)}${messageSearchTotalCapped ? '+' : ''}` }) }}</span>
-                                <span v-else-if="chatSearchTagTruncated" class="chat-search-panel-count">Search incomplete</span>
-                                <span v-else class="chat-search-panel-count">No results</span>
+                                <span v-else-if="chatSearchTagTruncated" class="chat-search-panel-count">{{ t('Search incomplete') }}</span>
+                                <span v-else class="chat-search-panel-count">{{ t('No results') }}</span>
                             </template>
-                            <span v-else-if="chatSearchHitsError" class="chat-search-panel-count" role="status">Search failed</span>
+                            <span v-else-if="chatSearchHitsError" class="chat-search-panel-count" role="status">{{ t('Search failed') }}</span>
                             <search-result-nav v-else variant="panel" context="search" :show-arrows="false"
                                 :current="messageSearchIndex + 1"
                                 :total="messageSearchTotal"
@@ -9474,7 +9474,7 @@
                             <button v-if="!chatSearchTag || chatSearchTagTab === 'chat'" type="button"
                                 class="chat-search-list-toggle"
                                 :disabled="messageSearchTotalLoading || (!chatSearchListOpen && !messageSearchTotal && !chatSearchHitsError)"
-                                @click="toggleChatSearchList">{{ chatSearchListOpen ? 'Show as Chat' : 'Show as List' }}</button>
+                                @click="toggleChatSearchList">{{ chatSearchListOpen ? t('Show as Chat') : t('Show as List') }}</button>
                         </div>
                     </div>
 
@@ -9742,7 +9742,7 @@
                             :aria-pressed="transcriptsExpandedForChat() ? 'true' : 'false'"
                             class="info-action">
                             <svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10v4"/><path d="M6.5 7v10"/><path d="M10 9.5v5"/><path d="M14 8h7"/><path d="M14 12h7"/><path d="M14 16h4"/></svg>
-                            <span class="flex-1 text-left">{{ transcriptsExpandedForChat() ? 'Collapse all transcripts' : 'Expand all transcripts' }}</span>
+                            <span class="flex-1 text-left">{{ transcriptsExpandedForChat() ? t('Collapse all transcripts') : t('Expand all transcripts') }}</span>
                         </button>
                     </section>
 

@@ -1523,7 +1523,8 @@ def test_first_tag_page_failure_offers_a_retry_in_the_same_scope() -> None:
         )
     )
     markup = _chat_search_results_markup(html)
-    assert re.search(r'<button[^>]*@click="loadChatSearchHitsPage\(\)"[^>]*>Retry</button>', markup)
+    assert '@click="loadChatSearchHitsPage()"' in markup
+    assert "{{ t('Retry') }}" in markup
 
 
 def test_first_text_hit_page_failure_retries_the_same_query() -> None:
@@ -1552,7 +1553,8 @@ def test_first_text_hit_page_failure_retries_the_same_query() -> None:
     )
     markup = _chat_search_results_markup(html)
     assert 'v-if="chatSearchHitsError"' in markup
-    assert re.search(r'<button[^>]*@click="loadChatSearchHitsPage\(\)"[^>]*>Retry</button>', markup)
+    assert '@click="loadChatSearchHitsPage()"' in markup
+    assert "{{ t('Retry') }}" in markup
 
 
 def test_loaded_text_hits_are_never_capped_by_a_stale_count() -> None:
