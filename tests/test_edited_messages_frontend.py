@@ -1027,7 +1027,7 @@ class TestTheEditedOnlyMode(unittest.TestCase):
         for declaration in ("const selectChat = async (chat, options = {}) =>", "const selectTopic = async ("):
             self.assertIn("editedOnly.value = false", _setup_slice(HTML, declaration), declaration)
         self.assertIn("'No edited messages in this chat'", HTML)
-        self.assertIn("editedOnly ? 'Search edited'", HTML)
+        self.assertIn("editedOnly ? t('Search edited')", HTML)
 
     def test_each_result_offers_the_way_to_the_chat(self) -> None:
         self.assertEqual(
