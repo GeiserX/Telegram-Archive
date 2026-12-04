@@ -667,7 +667,7 @@ class TestThumbnailPreGenerationHardening(unittest.TestCase):
                 with patch.object(ImageFile.ImageFile, "load", spying_load):
                     _pre_generate_thumbnail(str(source), str(media_root))
 
-            self.assertFalse((media_root / ".thumbs" / "200" / "chat1" / "bomb.webp").exists())
+            self.assertFalse((media_root / ".thumbs" / "320" / "chat1" / "bomb.webp").exists())
             self.assertEqual(decoded, [])
 
     def test_pixel_bomb_under_pillows_own_limit_is_still_refused(self):
@@ -685,7 +685,7 @@ class TestThumbnailPreGenerationHardening(unittest.TestCase):
 
             _pre_generate_thumbnail(str(source), str(media_root))
 
-            self.assertFalse((media_root / ".thumbs" / "200" / "chat1" / "bomb.webp").exists())
+            self.assertFalse((media_root / ".thumbs" / "320" / "chat1" / "bomb.webp").exists())
 
     def test_normal_photo_still_gets_a_complete_thumbnail(self):
         """An ordinary photo passes the gate and comes out whole via os.replace()."""
@@ -698,12 +698,12 @@ class TestThumbnailPreGenerationHardening(unittest.TestCase):
 
             _pre_generate_thumbnail(str(source), str(media_root))
 
-            dest = media_root / ".thumbs" / "200" / "chat1" / "photo.webp"
+            dest = media_root / ".thumbs" / "320" / "chat1" / "photo.webp"
             self.assertTrue(dest.exists())
             with PILImage.open(dest) as thumb:
                 self.assertEqual(thumb.format, "WEBP")
-                self.assertLessEqual(thumb.width, 200)
-                self.assertLessEqual(thumb.height, 200)
+                self.assertLessEqual(thumb.width, 320)
+                self.assertLessEqual(thumb.height, 320)
             self.assertEqual(list(dest.parent.glob(".thumb-*.tmp")), [])
 
     def _assert_pregeneration_refuses_without_decoding(self, source: Path, media_root: Path) -> None:
@@ -717,7 +717,7 @@ class TestThumbnailPreGenerationHardening(unittest.TestCase):
         with patch.object(ImageFile.ImageFile, "load", spying_load):
             _pre_generate_thumbnail(str(source), str(media_root))
 
-        self.assertFalse((media_root / ".thumbs" / "200" / "chat1" / source.with_suffix(".webp").name).exists())
+        self.assertFalse((media_root / ".thumbs" / "320" / "chat1" / source.with_suffix(".webp").name).exists())
         self.assertEqual(decoded, [])
 
     def test_oversized_jpeg_is_refused_from_its_header(self):
@@ -751,7 +751,7 @@ class TestThumbnailPreGenerationHardening(unittest.TestCase):
             with patch.object(PILImage.Image, "save", recording_save):
                 _pre_generate_thumbnail(str(source), str(media_root))
 
-            dest = media_root / ".thumbs" / "200" / "chat1" / "photo.webp"
+            dest = media_root / ".thumbs" / "320" / "chat1" / "photo.webp"
             self.assertEqual(len(saved_to), 1)
             self.assertNotEqual(saved_to[0], dest)
             self.assertEqual(saved_to[0].parent, dest.parent)  # same dir, so os.replace() is atomic
@@ -779,7 +779,7 @@ class TestThumbnailPreGenerationHardening(unittest.TestCase):
             with patch.object(PILImage.Image, "save", torn_save):
                 _pre_generate_thumbnail(str(source), str(media_root))
 
-            dest = media_root / ".thumbs" / "200" / "chat1" / "photo.webp"
+            dest = media_root / ".thumbs" / "320" / "chat1" / "photo.webp"
             self.assertFalse(dest.exists())
             self.assertEqual(list(dest.parent.glob("*")), [])  # and no torn temp left behind
 

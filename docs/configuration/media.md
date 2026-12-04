@@ -224,16 +224,16 @@ A FloodWait, an expired download link or a file stored elsewhere goes to the nor
 
 ## Thumbnails
 
-The media gallery shows WebP thumbnails. Two places make them.
+The media gallery and video bubbles show WebP thumbnails. Two places make them.
 
-After each download, the backup tries to write a 200 px thumbnail under `media/.thumbs/200/<chat_id>/`. If that fails, the backup carries on, and the viewer makes the thumbnail later.
+After each download, the backup first asks Telegram for the video's own thumbnail (`document.thumbs`). When a usable one exists, it writes the 320 px still under `media/.thumbs/320/<chat_id>/`. When Telegram has no usable thumb, the backup grabs its own 320 px frame with `ffmpeg`. Either way, a thumbnail failure never fails the download: the viewer makes the missing image later.
 
-The viewer creates any missing thumbnail on demand, at 200 or 400 px, in WebP at quality 80. It applies these limits:
+The viewer creates any missing thumbnail on demand, at 320 px, in WebP at quality 80. It applies these limits:
 
 | Source | Limit |
 |--------|-------|
 | Images | Up to 50 MB and 25 megapixels |
-| Videos | Up to 200 MB. The viewer uses `ffmpeg` to grab the frame at 1 s, or at 0 s if that fails. It gives up after 15 s. |
+| Videos | Up to 200 MB. On a cache miss the viewer uses `ffmpeg` to grab the frame at 1 s, or at 0 s if that fails. It gives up after 15 s. |
 | Concurrency | Up to 8 image and 2 video thumbnails generated at once |
 | Failures | Remembered for 300 s before the viewer tries again |
 
