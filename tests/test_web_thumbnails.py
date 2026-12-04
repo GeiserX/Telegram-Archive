@@ -460,6 +460,69 @@ class TestEnsureThumbnail(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(result)
             self.assertTrue((media_root / ".thumbs" / "320" / folder / "photo.png.webp").exists())
 
+    async def test_a_legacy_400_photo_is_rebuilt_from_its_source(self):
+        """Only video stills migrate; a photo's 400 entry is neither resized nor reused."""
+        from PIL import Image as PILImage
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            media_root = Path(tmpdir)
+            folder = "chat1"
+            (media_root / folder).mkdir()
+            PILImage.new("RGB", (400, 300), "green").save(media_root / folder / "photo.png")
+            legacy = media_root / ".thumbs" / "400" / folder / "photo.webp"
+            legacy.parent.mkdir(parents=True)
+            PILImage.new("RGB", (400, 300), "red").save(legacy, "WEBP")
+
+            self.assertIsNone(await ensure_thumbnail(media_root, 320, folder, "photo.png", generate=False))
+            result = await ensure_thumbnail(media_root, 320, folder, "photo.png")
+
+            self.assertIsNotNone(result)
+            with PILImage.open(result[0]) as thumb:
+                red, green, _ = thumb.convert("RGB").getpixel((0, 0))
+            self.assertGreater(green, 100)
+            self.assertLess(red, 100)
+
+    async def test_an_unreadable_media_folder_does_not_reuse_a_legacy_400(self):
+        """If the stem check cannot list the folder, the legacy still is not trusted."""
+        from PIL import Image as PILImage
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            media_root = Path(tmpdir)
+            folder = "chat1"
+            (media_root / folder).mkdir()
+            (media_root / folder / "clip.mp4").write_bytes(b"video")
+            legacy = media_root / ".thumbs" / "400" / folder / "clip.webp"
+            legacy.parent.mkdir(parents=True)
+            PILImage.new("RGB", (400, 225), "red").save(legacy, "WEBP")
+
+            with (
+                patch("telegram_archive.web.thumbnails.os.scandir", side_effect=PermissionError),
+                patch("telegram_archive.web.thumbnails._generate_video_sync", return_value=False) as generate,
+            ):
+                self.assertIsNone(await ensure_thumbnail(media_root, 320, folder, "clip.mp4", generate=False))
+                self.assertIsNone(await ensure_thumbnail(media_root, 320, folder, "clip.mp4"))
+
+            generate.assert_called_once()
+            self.assertFalse((media_root / ".thumbs" / "320" / folder / "clip.mp4.webp").exists())
+
+    async def test_a_255_byte_filename_still_gets_a_thumbnail(self):
+        """Adding .webp to a maximum-length name would exceed NAME_MAX, so the name is hashed."""
+        from PIL import Image as PILImage
+
+        filename = "p" * 251 + ".png"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            media_root = Path(tmpdir)
+            folder = "chat1"
+            (media_root / folder).mkdir()
+            PILImage.new("RGB", (400, 300), "green").save(media_root / folder / filename)
+
+            result = await ensure_thumbnail(media_root, 320, folder, filename)
+
+            self.assertIsNotNone(result)
+            self.assertTrue(result[0].is_file())
+            self.assertLessEqual(len(result[0].name), 255)
+            self.assertEqual(result[0], _thumb_path(media_root, 320, folder, filename).resolve())
+
 
 if __name__ == "__main__":
     unittest.main()
