@@ -451,7 +451,9 @@ Without the viewer, [`telegram-archive export-chat`](../reference/cli.md#export-
 
 ## Main menu
 
-The three lines at the top of the sidebar open the main menu. It names the signed-in login and its role (Owner for the master login, Viewer, or Shared link), with "downloads off" for a [no-download login](access.md#no-download-logins). Then come **What changed**, **Statistics**, **Theme** (see [Themes and wallpaper](themes.md)), **Notifications** (see [Live updates and notifications](live-updates.md)), and for the master login **Archive status** and **Admin settings**. **Log out** ends the menu. On a phone the menu is a bottom sheet. The arrow keys move between its rows and <kbd>Esc</kbd> closes it.
+The three lines at the top of the sidebar open the main menu. It names the signed-in login and its role (Owner for the master login, Viewer, or Shared link), with "downloads off" for a [no-download login](access.md#no-download-logins). Then come **What changed**, **Statistics**, **Theme** (see [Themes and wallpaper](themes.md)), **Language**, **Notifications** (see [Live updates and notifications](live-updates.md)), and for the master login **Archive status** and **Admin settings**. **Log out** ends the menu. On a phone the menu is a bottom sheet. The arrow keys move between its rows and <kbd>Esc</kbd> closes it.
+
+**Language** uses the official Telegram language codes. On the first visit the browser's preferred language picks the interface; a chosen language is remembered in the browser, and **System language** returns to the browser default. Dates and numbers follow the selected language. The text of the archive itself, its messages and file names, is never translated.
 
 ![The main menu](../images/screenshots/main-menu-desktop.png){ width="480" }
 

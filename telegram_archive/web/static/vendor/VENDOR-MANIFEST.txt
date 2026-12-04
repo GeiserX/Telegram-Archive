@@ -8,3 +8,4 @@ https://cdn.jsdelivr.net/npm/flatpickr@4.6.13/dist/flatpickr.min.css -> 1b34a425
 https://cdn.jsdelivr.net/npm/flatpickr@4.6.13/dist/flatpickr.min.js -> 1eeab1cb779471a0b0aaa93dd91c2eb1aa537d696f01ab05ea9dabc55e8525a1  flatpickr-4.6.13.min.js
 https://registry.npmjs.org/lottie-web/-/lottie-web-5.13.0.tgz#package/build/player/lottie_light_canvas.min.js -> 0930bfecb5b5dad59dd9049a139fa957e57f70e0805fc94a311204e524e45e28  lottie_light_canvas-5.13.0.min.js (MIT, Bodymovin)
 https://registry.npmjs.org/lottie-web/-/lottie-web-5.13.0.tgz#package/LICENSE.md -> 9d8d4d8b4bb99572ee8b51025a30b8493d949798cac465c6c15b1b29420bcb06  lottie-web-5.13.0.LICENSE.md (MIT notice for lottie_light_canvas-5.13.0.min.js)
+https://cdn.jsdelivr.net/npm/moment@2.29.4/min/locales.min.js -> 1a3224b3cabca0fa92ca56e14da46d7f209ed28ce68ed50940b4fa6ed2ffd254  moment-2.29.4-locales.min.js

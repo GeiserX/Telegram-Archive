@@ -1021,7 +1021,7 @@ class TestTheEditedOnlyMode(unittest.TestCase):
         self.assertIn('aria-label="Edited only. Remove this filter"', bar)
         self.assertIn("<span>Edited only</span>", bar)
         self.assertIn('class="deleted-filter-x"', bar)
-        self.assertIn("chatEditedCount === 1 ? 'edited message' : 'edited messages'", bar)
+        self.assertIn("plural(chatEditedCount, '{count} edited message', '{count} edited messages')", bar)
         close = _setup_slice(HTML, "const closeChatSearch = async () =>")
         self.assertIn("editedOnly.value = false", close)
         for declaration in ("const selectChat = async (chat, options = {}) =>", "const selectTopic = async ("):
