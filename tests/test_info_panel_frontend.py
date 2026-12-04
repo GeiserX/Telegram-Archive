@@ -142,7 +142,7 @@ assert.equal(showInfoPanel.value, false, 'on a phone the panel makes way for the
 window.innerWidth = 1400;
 
 const pic = { id: 4, media: { url: '/media/c1/4_photo' } };
-assert.equal(previewSrc(pic), '/media/thumb/200/c1/4_photo', 'the thumbnail lane first');
+assert.equal(previewSrc(pic), '/media/thumb/320/c1/4_photo', 'the thumbnail lane first');
 markPreviewFailed(4);
 assert.equal(previewSrc(pic), '/media/c1/4_photo', 'then the original');
 assert.equal(previewHidden(4), false);

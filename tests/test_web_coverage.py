@@ -537,7 +537,7 @@ class TestServeThumbnail(_WebTestBase):
         """serve_thumbnail returns 404 when media directory not configured."""
         web_main._media_root = None
         async with self._client() as client:
-            resp = await client.get("/media/thumb/200/someChatRef000000123A/5_photo")
+            resp = await client.get("/media/thumb/320/someChatRef000000123A/5_photo")
         self.assertEqual(resp.status_code, 404)
 
     async def test_thumbnail_restricts_by_chat_ref(self):
@@ -551,7 +551,7 @@ class TestServeThumbnail(_WebTestBase):
             )
             async with self._client() as client:
                 resp = await client.get(
-                    "/media/thumb/200/forbiddenRef000000123/5_photo", cookies={"viewer_auth": token}
+                    "/media/thumb/320/forbiddenRef000000123/5_photo", cookies={"viewer_auth": token}
                 )
             self.assertEqual(resp.status_code, 404)
 
@@ -566,7 +566,7 @@ class TestServeThumbnail(_WebTestBase):
             )
             self.mock_db.get_chat_by_ref = AsyncMock(return_value=None)
             async with self._client() as client:
-                resp = await client.get("/media/thumb/200/_shared/secret.jpg", cookies={"viewer_auth": token})
+                resp = await client.get("/media/thumb/320/_shared/secret.jpg", cookies={"viewer_auth": token})
             self.assertEqual(resp.status_code, 404)
 
     async def test_thumbnail_rejects_no_download_for_media_bytes(self):
@@ -580,7 +580,7 @@ class TestServeThumbnail(_WebTestBase):
             )
             async with self._client() as client:
                 resp = await client.get(
-                    "/media/thumb/200/noDownloadRef00000123/5_photo", cookies={"viewer_auth": token}
+                    "/media/thumb/320/noDownloadRef00000123/5_photo", cookies={"viewer_auth": token}
                 )
             self.assertEqual(resp.status_code, 403)
 
@@ -600,7 +600,7 @@ class TestServeThumbnail(_WebTestBase):
                 return_value={"id": "1_5_photo", "file_path": "bare.jpg", "file_name": "bare.jpg"}
             )
             async with self._client() as client:
-                resp = await client.get("/media/thumb/200/someChatRef000000123A/5_photo")
+                resp = await client.get("/media/thumb/320/someChatRef000000123A/5_photo")
             self.assertEqual(resp.status_code, 404)
 
     async def test_thumbnail_returns_404_when_not_generated(self):
@@ -610,7 +610,7 @@ class TestServeThumbnail(_WebTestBase):
             self.mock_db.get_media_for_message = AsyncMock(return_value=self._media_row())
             with patch("telegram_archive.web.thumbnails.ensure_thumbnail", new_callable=AsyncMock, return_value=None):
                 async with self._client() as client:
-                    resp = await client.get("/media/thumb/200/someChatRef000000123A/5_photo")
+                    resp = await client.get("/media/thumb/320/someChatRef000000123A/5_photo")
             self.assertEqual(resp.status_code, 404)
 
     async def test_thumbnail_serves_generated_file(self):
@@ -627,7 +627,7 @@ class TestServeThumbnail(_WebTestBase):
                 return_value=(web_main.Path(thumb_file), "123"),
             ) as mock_ensure:
                 async with self._client() as client:
-                    resp = await client.get("/media/thumb/200/someChatRef000000123A/5_photo")
+                    resp = await client.get("/media/thumb/320/someChatRef000000123A/5_photo")
             self.assertEqual(resp.status_code, 200)
             self.assertIn("image/webp", resp.headers.get("content-type", ""))
             # The folder/filename handed to ensure_thumbnail come from the media

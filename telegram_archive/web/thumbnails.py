@@ -9,6 +9,7 @@ even when the media volume is mounted read-only.
 """
 
 import asyncio
+import hashlib
 import logging
 import os
 import shutil
@@ -20,14 +21,15 @@ from pathlib import Path
 from PIL import Image
 
 from ..message_utils import describe_exception
-from .media_utils import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, legacy_folder_alternates
+from .media_utils import IMAGE_EXTENSIONS, THUMBNAIL_EXTENSIONS, VIDEO_EXTENSIONS, legacy_folder_alternates
 
 logger = logging.getLogger(__name__)
 
 # Limit decompression to prevent pixel-bomb OOM attacks (~50 megapixels)
 Image.MAX_IMAGE_PIXELS = 50_000_000
 
-ALLOWED_SIZES: set[int] = {200, 400}
+THUMBNAIL_SIZE = 320
+ALLOWED_SIZES: set[int] = {200, THUMBNAIL_SIZE, 400}
 WEBP_QUALITY = 80
 _MAX_SOURCE_BYTES = 50 * 1024 * 1024  # 50 MB
 # Peak decode memory is set by pixel count, not by compressed size, so the byte
@@ -225,9 +227,46 @@ def _generate_video_sync(source: Path, dest: Path, size: int) -> bool:
         return False
 
 
+def _thumb_filename(filename: str) -> str:
+    # The original extension distinguishes media such as clip.jpg and clip.mp4.
+    name = Path(filename).name
+    encoded = os.fsencode(name)
+    if len(encoded) + len(".webp") > 255:
+        name = hashlib.sha256(encoded).hexdigest()
+    return f"{name}.webp"
+
+
 def _thumb_path(media_root: Path, size: int, folder: str, filename: str) -> Path:
-    stem = Path(filename).stem
-    return media_root / ".thumbs" / str(size) / folder / f"{stem}.webp"
+    name = _thumb_filename(filename) if size == THUMBNAIL_SIZE else f"{Path(filename).stem}.webp"
+    return media_root / ".thumbs" / str(size) / folder / name
+
+
+def _legacy_still_is_unambiguous(folder: Path, filename: str) -> bool:
+    """A legacy cache keyed by stem cannot distinguish two media with that stem."""
+    prefix = f"{Path(filename).stem}."
+    try:
+        with os.scandir(folder) as entries:
+            return not any(
+                entry.name != filename
+                and entry.name.startswith(prefix)
+                and entry.name[len(prefix) :].lower() in THUMBNAIL_EXTENSIONS
+                for entry in entries
+            )
+    except OSError:
+        return False
+
+
+def _resize_legacy_thumb_sync(source: Path, dest: Path, size: int) -> bool:
+    """Downscale a pre-320 cache file instead of decoding the media again."""
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with Image.open(source) as img:
+            img.thumbnail((size, size), Image.LANCZOS)
+            _save_webp_atomic(img, dest)
+        return True
+    except Exception as e:
+        logger.debug("Legacy thumbnail resize failed: %s", describe_exception(e))
+        return False
 
 
 def _generate_sync(source: Path, dest: Path, size: int) -> bool:
@@ -270,7 +309,9 @@ async def ensure_thumbnail(
     When cache_dir is provided, thumbnails are written there instead of
     under {media_root}/.thumbs/ — this supports read-only media volumes.
 
-    With ``generate=False`` only a thumbnail already in the cache is returned.
+    The 200 and 400 URL sizes are aliases for the 320 cache.
+    With ``generate=False``, reuse an existing thumbnail, including a legacy
+    video still, without writing to the cache.
     """
     if size not in ALLOWED_SIZES:
         return None
@@ -298,8 +339,9 @@ async def ensure_thumbnail(
     # Same layout as _thumb_path, under cache_dir when one is given.
     thumbs_root = cache_dir if cache_dir else media_root / ".thumbs"
     thumbs_root_prefix = os.path.join(os.path.realpath(thumbs_root), "")
-    stem = Path(filename).stem
-    dest_str = os.path.join(os.path.realpath(os.path.join(thumbs_root, str(size), folder, f"{stem}.webp")), "")
+    dest_str = os.path.join(
+        os.path.realpath(os.path.join(thumbs_root, str(THUMBNAIL_SIZE), folder, _thumb_filename(filename))), ""
+    )
     if not dest_str.startswith(thumbs_root_prefix):
         return None
     dest = Path(dest_str)
@@ -308,7 +350,7 @@ async def ensure_thumbnail(
 
     if dest.exists():
         return dest, resolved_folder
-    if not generate:
+    if not generate and not is_vid:
         return None
 
     if not source.exists():
@@ -331,7 +373,21 @@ async def ensure_thumbnail(
         if not found:
             return None
 
-    failure_key = (size, str(source))
+    # Only migrate video stills. The 200 cache is too small, and the
+    # stem-based 400 cache could belong to another file with the same stem.
+    legacy_400 = None
+    if is_vid:
+        stem = Path(filename).stem
+        legacy_str = os.path.join(os.path.realpath(os.path.join(thumbs_root, "400", folder, f"{stem}.webp")), "")
+        folder_str = os.path.join(os.path.realpath(os.path.join(media_root, resolved_folder)), "")
+        if legacy_str.startswith(thumbs_root_prefix) and folder_str.startswith(media_root_prefix):
+            legacy = Path(legacy_str)
+            if legacy.is_file() and await asyncio.to_thread(_legacy_still_is_unambiguous, Path(folder_str), filename):
+                legacy_400 = legacy
+    if not generate:
+        return (legacy_400, resolved_folder) if legacy_400 else None
+
+    failure_key = (THUMBNAIL_SIZE, str(source))
     if _failure_cached(failure_key):
         return None
 
@@ -345,7 +401,7 @@ async def ensure_thumbnail(
     # the task settles, by the task's own done-callback.
     task = _inflight_tasks.get(dest_key)
     if task is None:
-        task = asyncio.create_task(_generate_shared(source, dest, size, is_vid, failure_key))
+        task = asyncio.create_task(_generate_shared(source, dest, THUMBNAIL_SIZE, is_vid, failure_key, legacy_400))
         _inflight_tasks[dest_key] = task
         task.add_done_callback(lambda _t, key=dest_key: _inflight_tasks.pop(key, None))
     # shield: cancelling a waiter stops the WAIT, never the shared work.
@@ -355,7 +411,9 @@ async def ensure_thumbnail(
     return dest, resolved_folder
 
 
-async def _generate_shared(source: Path, dest: Path, size: int, is_vid: bool, failure_key: tuple) -> bool:
+async def _generate_shared(
+    source: Path, dest: Path, size: int, is_vid: bool, failure_key: tuple, legacy_400: Path | None = None
+) -> bool:
     """The single shared generation for one destination.
 
     A duplicate that awaited the task finds the owner's result: the file for
@@ -366,9 +424,12 @@ async def _generate_shared(source: Path, dest: Path, size: int, is_vid: bool, fa
         return True
     if _failure_cached(failure_key):
         return False
+    loop = asyncio.get_running_loop()
     sem = _video_semaphore if is_vid else _generation_semaphore
     async with sem:
-        loop = asyncio.get_running_loop()
+        if legacy_400 is not None:
+            if await loop.run_in_executor(None, _resize_legacy_thumb_sync, legacy_400, dest, size):
+                return True
         gen_fn = _generate_video_sync if is_vid else _generate_sync
         ok = await loop.run_in_executor(None, gen_fn, source, dest, size)
     if not ok:

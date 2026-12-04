@@ -361,10 +361,21 @@ class TestTheZip:
         assert '<span class="reaction">🎉 3</span>' in edited and "👍" not in edited
 
     async def test_a_cached_thumbnail_becomes_the_poster(self, viewer, tmp_path):
-        _write(tmp_path / "thumbs" / "400" / str(CHAT) / "900003_clip.webp", b"RIFF cached poster")
+        _write(tmp_path / "thumbs" / "320" / str(CHAT) / "900003_clip.mp4.webp", b"RIFF cached poster")
         archive = await _export(viewer[CHAT], media="video")
         assert archive.read(f"{TOP}/video_files/3_1_thumb.webp") == b"RIFF cached poster"
         assert 'poster="video_files/3_1_thumb.webp"' in _message_html(archive, 3)
+
+    async def test_a_legacy_poster_survives_an_exhausted_budget(self, viewer, tmp_path, monkeypatch):
+        monkeypatch.setattr(export_html, "POSTER_BUDGET_SECONDS", 0)
+        legacy = tmp_path / "thumbs" / "400" / str(CHAT) / "900003_clip.webp"
+        _write(legacy, b"RIFF legacy poster")
+
+        archive = await _export(viewer[CHAT], media="video")
+
+        assert archive.read(f"{TOP}/video_files/3_1_thumb.webp") == legacy.read_bytes()
+        assert 'poster="video_files/3_1_thumb.webp"' in _message_html(archive, 3)
+        assert not (tmp_path / "thumbs" / "320").exists()
 
     @pytest.mark.parametrize(("value", "players"), [("false", False), ("FALSE", False), ("TRUE", True), ("true", True)])
     async def test_the_players_switch(self, viewer, value, players):

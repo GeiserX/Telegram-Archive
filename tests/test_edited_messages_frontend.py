@@ -416,7 +416,7 @@ messageVersionsByMessage.value = {{ '7:{msg["id"]}': {json.dumps(kept)} }}
                 {
                     "key": f"{_SENT}:0:m0",
                     "url": "/media/r7/5_v3",
-                    "thumbUrl": "/media/thumb/200/r7/5_v3",
+                    "thumbUrl": "/media/thumb/320/r7/5_v3",
                     "label": "Earlier photo",
                 }
             ],
@@ -427,7 +427,7 @@ messageVersionsByMessage.value = {{ '7:{msg["id"]}': {json.dumps(kept)} }}
                 {
                     "key": "current:m0",
                     "url": "/media/r7/5_photo",
-                    "thumbUrl": "/media/thumb/200/r7/5_photo",
+                    "thumbUrl": "/media/thumb/320/r7/5_photo",
                     "label": "Current photo",
                 }
             ],

@@ -84,7 +84,13 @@ from .message_utils import (
     utcnow_naive,
 )
 from .realtime import NotificationType, RealtimeNotifier
-from .telegram_backup import absorb_media_floods, call_with_flood_retry, complete_rich_message
+from .telegram_backup import (
+    _cache_telegram_video_thumb,
+    _pre_generate_thumbnail,
+    absorb_media_floods,
+    call_with_flood_retry,
+    complete_rich_message,
+)
 from .transcription import transcribe_media
 from .transcription_contract import is_transcribable
 from .update_state import remember_saved_state, resume_saved_state
@@ -1490,6 +1496,18 @@ class TelegramListener:
                 if os.path.islink(file_path):
                     resolved = os.path.realpath(file_path)
                 content_hash = await compute_file_hash_async(resolved) if os.path.exists(resolved) else None
+
+            # A: Telegram's own 320px video still. B: a local 320px still.
+            # Both are best-effort; the viewer's ensure_thumbnail remains the
+            # request-time fallback (C).
+            try:
+                await _cache_telegram_video_thumb(self.client, message, file_path, self.config.media_path, media_type)
+            except Exception:
+                pass
+            try:
+                await asyncio.to_thread(_pre_generate_thumbnail, file_path, self.config.media_path)
+            except Exception:
+                pass
 
             # Return the path as stored in DB (relative to media root)
             return f"{self.config.media_path}/{chat_id}/{file_name}", file_name, content_hash

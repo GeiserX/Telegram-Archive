@@ -289,7 +289,7 @@ class TestMediaPaginated:
         resp = client.get("/api/chats/opaque-media-a/media")
         assert resp.status_code == 200
         data = resp.json()
-        assert data["items"][0]["thumb_url"] == "/media/thumb/200/opaque-media-a/100_photo"
+        assert data["items"][0]["thumb_url"] == "/media/thumb/320/opaque-media-a/100_photo"
 
     def test_no_download_strips_media_url(self, auth_env):
         import telegram_archive.web.main as main_mod

@@ -315,7 +315,7 @@ class TestFailedGenerationIsNotRepeated(unittest.IsolatedAsyncioTestCase):
 
             with patch.object(thumbs, gen_name, failing_generator):
                 for _ in range(3):
-                    self.assertIsNone(await ensure_thumbnail(media_root, 200, "chat1", filename))
+                    self.assertIsNone(await ensure_thumbnail(media_root, 320, "chat1", filename))
         return calls
 
     async def test_undecodable_video_runs_ffmpeg_once_not_per_request(self):
@@ -342,11 +342,11 @@ class TestFailedGenerationIsNotRepeated(unittest.IsolatedAsyncioTestCase):
             (media_root / "chat1" / "clip.mp4").write_bytes(b"\x00" * 64)
 
             with patch.object(thumbs, "_generate_video_sync", failing_generator):
-                await ensure_thumbnail(media_root, 200, "chat1", "clip.mp4")
+                await ensure_thumbnail(media_root, 320, "chat1", "clip.mp4")
                 # Age the recorded failure past its TTL.
                 for key in list(thumbs._recent_failures):
                     thumbs._recent_failures[key] = time.monotonic() - 1
-                await ensure_thumbnail(media_root, 200, "chat1", "clip.mp4")
+                await ensure_thumbnail(media_root, 320, "chat1", "clip.mp4")
 
         self.assertEqual(len(calls), 2, "an expired negative result was not retried")
 

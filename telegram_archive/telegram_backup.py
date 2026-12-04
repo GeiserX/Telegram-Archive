@@ -32,12 +32,14 @@ from telethon.errors import (
 from telethon.tl.types import (
     Channel,
     Chat,
+    InputDocumentFileLocation,
     InputPeerSelf,
     Message,
     MessageActionChannelMigrateFrom,
     MessageActionChatMigrateTo,
     PeerChannel,
     PeerChat,
+    PhotoSizeProgressive,
     User,
 )
 from telethon.utils import get_peer_id
@@ -221,8 +223,114 @@ def _is_non_retryable_media_op(exc: BaseException) -> bool:
 _MAX_SOURCE_PIXELS = 25_000_000
 
 
+def _telegram_video_thumb(document) -> object | None:
+    """The largest usable server-side thumbnail for a video document."""
+    from telethon.tl import types
+
+    thumbs = getattr(document, "thumbs", None) or []
+    candidates = [
+        thumb
+        for thumb in thumbs
+        if isinstance(thumb, (types.PhotoSize, types.PhotoSizeProgressive))
+        and max(getattr(thumb, "w", 0), getattr(thumb, "h", 0)) >= 200
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda thumb: max(getattr(thumb, "w", 0), getattr(thumb, "h", 0)))
+
+
+def _video_thumb_cache_path(source_path: str, media_root: str):
+    """The 320px cache destination for a stored video."""
+    from pathlib import Path
+
+    from telegram_archive.web.thumbnails import _thumb_path
+
+    source = Path(source_path)
+    root = Path(media_root)
+    try:
+        relative = source.relative_to(root)
+    except ValueError:
+        return None
+    folder = str(relative.parent)
+    if not folder or folder == ".":
+        return None
+    return _thumb_path(root, 320, folder, source.name)
+
+
+def _write_telegram_thumb_webp(data: bytes, dest320) -> None:
+    """Decode Telegram's JPEG/WebP thumb and write the 320px WebP cache."""
+    import io
+
+    from PIL import Image
+
+    from telegram_archive.web.thumbnails import _save_webp_atomic
+
+    dest320.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(io.BytesIO(data)) as img:
+        img.load()
+        if img.mode not in ("RGB", "RGBA"):
+            img = img.convert("RGB")
+        img.thumbnail((320, 320), Image.LANCZOS)
+        _save_webp_atomic(img, dest320)
+
+
+async def _cache_telegram_video_thumb(client, message, source_path: str, media_root: str, media_type: str) -> bool:
+    """Try Telegram's own 320px thumbnail before generating one locally.
+
+    The official apps show the server's document thumb. Downloading that
+    small file is cheaper than decoding the video, and it is the frame the
+    sender saw. A missing, too-small, stripped or unreachable thumb is not
+    an error: the caller immediately falls back to the local 320px still.
+    """
+    if media_type not in ("video", "animation", "video_note"):
+        return False
+    try:
+        payload = downloadable_media_payload(getattr(message, "media", None))
+        document = getattr(payload, "document", None)
+        if document is None:
+            return False
+        thumb = _telegram_video_thumb(document)
+        if thumb is None:
+            return False
+        dest320 = _video_thumb_cache_path(source_path, media_root)
+        if dest320 is None:
+            return False
+        if dest320.exists():
+            return True
+        if isinstance(thumb, PhotoSizeProgressive):
+            # Telethon's document helper expects a scalar .size. Progressive
+            # sizes carry byte offsets instead, with the full size last.
+            data = await client.download_file(
+                InputDocumentFileLocation(
+                    id=document.id,
+                    access_hash=document.access_hash,
+                    file_reference=document.file_reference,
+                    thumb_size=thumb.type,
+                ),
+                file=bytes,
+                file_size=_photo_size_bytes(thumb),
+                dc_id=document.dc_id,
+            )
+        else:
+            data = await client.download_media(message, file=bytes, thumb=thumb)
+        if not isinstance(data, bytes) or not data:
+            return False
+        await asyncio.to_thread(_write_telegram_thumb_webp, data, dest320)
+        return dest320.exists()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug("Telegram video thumbnail unavailable: %s", describe_exception(e))
+        return False
+
+
 def _pre_generate_thumbnail(source_path: str, media_root: str) -> None:
-    """Pre-generate 200px WebP thumbnail for gallery grid view."""
+    """Pre-generate the 320px WebP thumbnail after a media download.
+
+    One size serves the gallery, the chat bubbles, albums and the HTML export.
+    A server thumb written by ``_cache_telegram_video_thumb`` means this
+    function does nothing for videos and never runs ffmpeg.
+    """
     try:
         import tempfile
         from pathlib import Path
@@ -260,19 +368,18 @@ def _pre_generate_thumbnail(source_path: str, media_root: str) -> None:
 
         rel = source.relative_to(media_root_path)
         folder = str(rel.parent)
-        dest = _thumb_path(media_root_path, 200, folder, source.name)
+        dest = _thumb_path(media_root_path, 320, folder, source.name)
 
         if dest.exists():
             return
 
         if is_video:
-            # The whole guard stack — ffmpeg availability, -max_pixels,
-            # the atomic temp+replace save — lives inside
-            # _generate_video_sync. A False here costs nothing: the request
-            # path (with its failure cache) remains the fallback, exactly as
-            # for images. This runs in the backup's to_thread lane, so the
-            # ffmpeg wait never blocks the event loop.
-            _generate_video_sync(source, dest, 200)
+            # A server thumb written by _cache_telegram_video_thumb already
+            # fills dest; reaching here means A was unavailable or failed. The
+            # whole guard stack — ffmpeg availability, -max_pixels, the atomic
+            # temp+replace save — lives inside _generate_video_sync. A False
+            # costs nothing: the viewer's request-time path remains the fallback.
+            _generate_video_sync(source, dest, 320)
             return
 
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -287,7 +394,7 @@ def _pre_generate_thumbnail(source_path: str, media_root: str) -> None:
             if pixels > _MAX_SOURCE_PIXELS:
                 logger.debug("Thumbnail pre-generation refused oversized source (%d pixels)", pixels)
                 return
-            img.thumbnail((200, 200), Image.LANCZOS)
+            img.thumbnail((320, 320), Image.LANCZOS)
             # The viewer treats dest.exists() as "complete", so saving straight
             # to dest would let a concurrent reader see -- and cache -- a
             # half-written file. Write to a unique temp file in the same
@@ -5326,7 +5433,13 @@ class TelegramBackup:
                 "file_size": file_size,
             }
 
-            # Pre-generate thumbnail for instant gallery loading
+            # Thumbnail order: Telegram's own frame, then a local 320px still,
+            # then the viewer's request-time generation. A false from either
+            # cache step is not fatal; the next one still runs.
+            try:
+                await _cache_telegram_video_thumb(self.client, message, file_path, self.config.media_path, media_type)
+            except Exception:
+                pass
             try:
                 # PIL decode+resize is CPU work; inline it stalls the shared loop
                 # (same invariant as the hashing above).

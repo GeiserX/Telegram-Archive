@@ -203,9 +203,11 @@ async def media_poster(media: dict, media_root: Path, cache_dir: Path, may_gener
     folder, _, filename = (relative or "").rpartition("/")
     if not folder:
         return None
-    from .thumbnails import ensure_thumbnail
+    from .thumbnails import THUMBNAIL_SIZE, ensure_thumbnail
 
-    result = await ensure_thumbnail(media_root, 400, folder, filename, cache_dir=cache_dir, generate=may_generate)
+    result = await ensure_thumbnail(
+        media_root, THUMBNAIL_SIZE, folder, filename, cache_dir=cache_dir, generate=may_generate
+    )
     return result[0] if result else None
 
 
