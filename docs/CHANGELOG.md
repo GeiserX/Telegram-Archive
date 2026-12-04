@@ -6,8 +6,19 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
 ## [Unreleased]
 
+## [9.13.0] - 2026-12-04
+
+Search now shows how many messages match and lets you step through them or open a results list. The viewer also gains a message menu, a tablet layout, and picture zoom. No database migration is needed.
+
 ### Added
 - **A message menu, a tablet layout and picture zoom.** Right-click a message, or long-press it on a phone, for its actions: copy the text or a link, open or download the media, go to the reply or the forward's original chat, the edit history, the sender and the message info. A phone shows the same list as a bottom sheet. Links, pictures, players and selected text keep the browser's own menu, and <kbd>Shift</kbd>+right-click always opens it. From 768 to 1023 px the info panel opens over the chat instead of as a third column. Pictures in the lightbox zoom with the buttons, the wheel, a double-click, a pinch or <kbd>+</kbd> <kbd>-</kbd> <kbd>0</kbd>, and a zoomed picture pans up to its edges. With a chat open, <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>F</kbd> opens the search in the chat, and <kbd>Alt</kbd>+<kbd>Up</kbd> or <kbd>Down</kbd> opens the previous or next chat. Thanks to @alkaid-ops. (#655)
+- **Search shows the total and lets you step through matches.** Use the up and down arrows beside the “N of M” counter, or open **Show as List** and choose a result. Hashtags can search **This Chat**, **My Messages**, or **All Chats**. The viewer shows a `+` when the count is capped. `GET /api/chats/{ref}/messages/search-count` returns the in-chat count using the same filters as the results. Global and tag searches return `total` and `total_capped` on the first page. Thanks to @alkaid-ops. (#656)
+
+### Changed
+- Updated four GitHub Actions dependencies: CodeQL 4.39.5, docker/login-action 4.8.0, setup-uv 10.4.0, and action-gh-release 3.0.4. (#654)
+
+### Fixed
+- **The Archived Chats count refreshes as you use the viewer.** The row updates when All Chats reloads, and the archived list reports its own total. A search containing only spaces now lets the chat list load more pages. (#658, #652)
 
 ## [9.12.0] - 2026-12-01
 
