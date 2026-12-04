@@ -230,6 +230,19 @@ def _thumb_path(media_root: Path, size: int, folder: str, filename: str) -> Path
     return media_root / ".thumbs" / str(size) / folder / f"{stem}.webp"
 
 
+def _resize_legacy_thumb_sync(source: Path, dest: Path, size: int) -> bool:
+    """Downscale a pre-320 cache file instead of decoding the media again."""
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with Image.open(source) as img:
+            img.thumbnail((size, size), Image.LANCZOS)
+            _save_webp_atomic(img, dest)
+        return True
+    except Exception as e:
+        logger.debug("Legacy thumbnail resize failed: %s", describe_exception(e))
+        return False
+
+
 def _generate_sync(source: Path, dest: Path, size: int) -> bool:
     """Blocking thumbnail generation -- meant for run_in_executor."""
     try:
@@ -311,6 +324,15 @@ async def ensure_thumbnail(
     if not generate:
         return None
 
+    # Older releases cached video stills at 400px. Downscaling that file to
+    # 320 is cheap and avoids an ffmpeg run; the 200px directory is not used
+    # because upscaling a 200px image would only make it softer.
+    legacy_400 = None
+    if size == 320:
+        legacy_str = os.path.join(os.path.realpath(os.path.join(thumbs_root, "400", folder, f"{stem}.webp")), "")
+        if legacy_str.startswith(thumbs_root_prefix):
+            legacy_400 = Path(legacy_str)
+
     if not source.exists():
         alt_folders = legacy_folder_alternates(folder)
         found = False
@@ -345,7 +367,7 @@ async def ensure_thumbnail(
     # the task settles, by the task's own done-callback.
     task = _inflight_tasks.get(dest_key)
     if task is None:
-        task = asyncio.create_task(_generate_shared(source, dest, size, is_vid, failure_key))
+        task = asyncio.create_task(_generate_shared(source, dest, size, is_vid, failure_key, legacy_400))
         _inflight_tasks[dest_key] = task
         task.add_done_callback(lambda _t, key=dest_key: _inflight_tasks.pop(key, None))
     # shield: cancelling a waiter stops the WAIT, never the shared work.
@@ -355,7 +377,9 @@ async def ensure_thumbnail(
     return dest, resolved_folder
 
 
-async def _generate_shared(source: Path, dest: Path, size: int, is_vid: bool, failure_key: tuple) -> bool:
+async def _generate_shared(
+    source: Path, dest: Path, size: int, is_vid: bool, failure_key: tuple, legacy_400: Path | None = None
+) -> bool:
     """The single shared generation for one destination.
 
     A duplicate that awaited the task finds the owner's result: the file for
@@ -366,9 +390,12 @@ async def _generate_shared(source: Path, dest: Path, size: int, is_vid: bool, fa
         return True
     if _failure_cached(failure_key):
         return False
+    loop = asyncio.get_running_loop()
     sem = _video_semaphore if is_vid else _generation_semaphore
     async with sem:
-        loop = asyncio.get_running_loop()
+        if size == 320 and legacy_400 is not None and legacy_400.exists():
+            if await loop.run_in_executor(None, _resize_legacy_thumb_sync, legacy_400, dest, size):
+                return True
         gen_fn = _generate_video_sync if is_vid else _generate_sync
         ok = await loop.run_in_executor(None, gen_fn, source, dest, size)
     if not ok:

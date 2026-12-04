@@ -375,6 +375,61 @@ class TestEnsureThumbnail(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(thumb_path.suffix, ".webp")
             self.assertEqual(resolved_folder, folder)
 
+    async def test_a_legacy_400_still_migrates_to_320_without_ffmpeg(self):
+        """Existing 400px video caches are downscaled instead of re-decoded."""
+        from PIL import Image as PILImage
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            media_root = Path(tmpdir)
+            folder = "chat1"
+            (media_root / folder).mkdir()
+            source = media_root / folder / "clip.mp4"
+            source.write_bytes(b"video")
+            legacy = media_root / ".thumbs" / "400" / folder / "clip.webp"
+            legacy.parent.mkdir(parents=True)
+            PILImage.new("RGB", (400, 225), "blue").save(legacy, "WEBP")
+
+            with patch("telegram_archive.web.thumbnails._generate_sync") as generate:
+                result = await ensure_thumbnail(media_root, 320, folder, "clip.mp4")
+
+            generate.assert_not_called()
+            self.assertIsNotNone(result)
+            dest = media_root / ".thumbs" / "320" / folder / "clip.webp"
+            self.assertTrue(dest.exists())
+            with PILImage.open(dest) as thumb:
+                self.assertLessEqual(thumb.width, 320)
+                self.assertLessEqual(thumb.height, 320)
+
+    async def test_a_legacy_200_is_not_upscaled_to_320(self):
+        """The old gallery size is too soft; the source generates the 320 still."""
+        from PIL import Image as PILImage
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            media_root = Path(tmpdir)
+            folder = "chat1"
+            (media_root / folder).mkdir()
+            source = media_root / folder / "photo.png"
+            PILImage.new("RGB", (400, 300), "green").save(source)
+            legacy = media_root / ".thumbs" / "200" / folder / "photo.webp"
+            legacy.parent.mkdir(parents=True)
+            PILImage.new("RGB", (200, 150), "red").save(legacy, "WEBP")
+
+            generated = []
+
+            def fake_generate(source_path, dest, size):
+                generated.append(size)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with PILImage.new("RGB", (320, 240), "green") as image:
+                    image.save(dest, "WEBP")
+                return True
+
+            with patch("telegram_archive.web.thumbnails._generate_sync", fake_generate):
+                result = await ensure_thumbnail(media_root, 320, folder, "photo.png")
+
+            self.assertEqual(generated, [320])
+            self.assertIsNotNone(result)
+            self.assertTrue((media_root / ".thumbs" / "320" / folder / "photo.webp").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

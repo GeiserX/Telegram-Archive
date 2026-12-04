@@ -247,6 +247,8 @@ The viewer keeps its thumbnail cache in the first of these that works:
 
 When the cache is anywhere other than `media/.thumbs`, as with `THUMBNAIL_CACHE_DIR` set, the viewer ignores the thumbnails the backup wrote under `media/.thumbs` and makes its own there.
 
+Caches from older releases may still hold `200` and `400` directories. A `400` video still is downscaled to `320` the first time the viewer asks for it, so the old cache avoids another `ffmpeg` run. A `200` file is not upscaled; the source makes the sharper `320` still. After that, the old directories are unused and can be deleted to reclaim disk.
+
 !!! note "Docker Compose"
     To use `THUMBNAIL_CACHE_DIR`, add it to the viewer's environment block. See [Environment variables](../reference/environment-variables.md).
 
