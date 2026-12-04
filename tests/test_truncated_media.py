@@ -460,6 +460,26 @@ class TestTheBackupRefusesAShortDownload:
         assert result["file_size"] == len(FULL)
         assert _read(os.path.join(media, str(CHAT), FILE)) == FULL
 
+    async def test_a_telegram_thumbnail_error_keeps_the_backup_download(self, tmp_path):
+        media = str(tmp_path / "media")
+        backup = _backup(AsyncMock(reconcile_media_row=AsyncMock(return_value=None)), media, dedup=False)
+        backup.client.download_media = _writer(FULL)
+        message = _message()
+        path = os.path.join(media, str(CHAT), FILE)
+
+        with (
+            patch("telegram_archive.telegram_backup._cache_telegram_video_thumb", side_effect=OSError) as cache,
+            patch("telegram_archive.telegram_backup._pre_generate_thumbnail") as generate,
+        ):
+            result = await backup._process_media(message, CHAT)
+
+        cache.assert_awaited_once_with(backup.client, message, path, media, "video")
+        generate.assert_called_once_with(path, media)
+        assert result["downloaded"] is True
+        assert (result["file_path"], result["file_size"], result["content_hash"]) == (path, len(FULL), _sha(FULL))
+        assert _read(path) == FULL
+        assert _part_files(media) == []
+
     async def test_a_second_attempt_that_completes_is_stored(self, real_adapter, tmp_path):
         media = str(tmp_path / "media")
         await self._seed_message(real_adapter)
@@ -837,6 +857,25 @@ class TestTheListener:
 
         assert result is not None and result[2] == _sha(FULL)
         assert _read(os.path.join(media, str(CHAT), FILE)) == FULL
+
+    async def test_errors_in_both_thumbnail_hooks_keep_the_listener_download(self, tmp_path):
+        media = str(tmp_path / "media")
+        listener = _listener(media, dedup=False)
+        listener.client.download_media = _writer(FULL)
+        message = _message()
+        path = os.path.join(media, str(CHAT), FILE)
+
+        with (
+            patch("telegram_archive.listener._cache_telegram_video_thumb", side_effect=OSError) as cache,
+            patch("telegram_archive.listener._pre_generate_thumbnail", side_effect=OSError) as generate,
+        ):
+            result = await listener._download_media(message, CHAT)
+
+        cache.assert_awaited_once_with(listener.client, message, path, media, "video")
+        generate.assert_called_once_with(path, media)
+        assert result == (path, FILE, _sha(FULL))
+        assert _read(path) == FULL
+        assert _part_files(media) == []
 
     async def test_an_existing_short_blob_is_downloaded_again(self, tmp_path):
         media = str(tmp_path / "media")

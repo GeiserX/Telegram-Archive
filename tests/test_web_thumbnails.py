@@ -400,6 +400,31 @@ class TestEnsureThumbnail(unittest.IsolatedAsyncioTestCase):
                 self.assertLessEqual(thumb.width, 320)
                 self.assertLessEqual(thumb.height, 320)
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    async def test_a_corrupt_legacy_400_still_falls_back_to_the_video(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            media_root = Path(tmpdir).resolve()
+            folder = "chat1"
+            source = media_root / folder / "clip.mp4"
+            source.parent.mkdir()
+            _moov_last_clip(source, pad=0)
+            legacy = _thumb_path(media_root, 400, folder, source.name)
+            legacy.parent.mkdir(parents=True)
+            legacy.write_bytes(b"invalid WebP")
+
+            result = await ensure_thumbnail(media_root, 320, folder, source.name)
+
+            dest = _thumb_path(media_root, 320, folder, source.name)
+            self.assertEqual(result, (dest, folder))
+            with Image.open(dest) as thumb:
+                thumb.load()
+                self.assertEqual(thumb.format, "WEBP")
+                self.assertLessEqual(max(thumb.size), 320)
+            self.assertEqual(list(dest.parent.iterdir()), [dest])
+            self.assertEqual(legacy.read_bytes(), b"invalid WebP")
+
     async def test_photo_and_video_with_the_same_stem_have_distinct_thumbnails(self):
         from PIL import Image
 
