@@ -88,6 +88,7 @@ invalid_links = true
 invalid_link_anchors = true
 
 [project.theme]
+custom_dir = "overrides"
 language = "en"
 variant = "modern"
 logo = "images/logo.svg"
