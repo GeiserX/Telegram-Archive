@@ -8,9 +8,9 @@ Telegram Archive is free and open source, and one developer maintains it. These 
 
 | What you get | Provider | Good for |
 |---|---|---|
-| 20% off your first plan, code `ZETQINFOOMAB` | [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB) | a Linux server that runs Telegram Archive with Docker |
-| $20 of starter credit | [Railway](https://railway.com?referralCode=QfZlHJ) | running the containers as a managed service, from Git or Docker |
-| 10 GB free, then lifetime or yearly plans | [pCloud](https://partner.pcloud.com/r/159820) | encrypted cloud storage for an off-site copy of the archive, as [Backing up the archive](operations/backup-and-restore.md) describes |
+| Up to 20% off your first plan of 12 months or more, code `ZETQINFOOMAB` | [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB) | a Linux server that runs Telegram Archive with Docker |
+| $20 of credit once you upgrade to a paid plan | [Railway](https://railway.com?referralCode=QfZlHJ) | running the containers as a managed service, from Git or Docker |
+| Up to 10 GB free, then lifetime or yearly plans | [pCloud](https://partner.pcloud.com/r/159820) | cloud storage for an off-site copy of the archive. Encrypt the copy before you upload it, as [Backing up the archive](operations/backup-and-restore.md) describes |
 
 See every affiliate offer and way to support GeiserX on [geiserx.github.io/referrals](https://geiserx.github.io/referrals/).
 
