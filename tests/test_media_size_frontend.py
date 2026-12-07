@@ -341,7 +341,7 @@ console.log(JSON.stringify({
         self.assertIsNone(out["text"])
 
 
-_PLACEHOLDER_PRELUDE = """
+_PLACEHOLDER_PRELUDE = r"""
 const computed = (fn) => ({ get value() { return fn() } })
 const ref = (value) => ({ value })
 const window = { innerWidth: 1280, addEventListener() {} }
@@ -368,6 +368,7 @@ const isLockedAudio = () => false
 const formatBytes = (n) => `${n} B`
 const getMediaDisplayName = (m) => m.file_name
 const sessionWord = { value: 'login' }
+const t = (key, params) => key.replace(/\{(\w+)\}/g, (match, name) => params && params[name] != null ? String(params[name]) : match)
 """
 
 _PLACEHOLDER = (
@@ -458,7 +459,7 @@ class TestMediaFrameTemplate(unittest.TestCase):
             "photo": "<button v-else-if=\"msg.media?.type === 'photo' && !msg.raw_data?.grouped_id\"",
             "gif": "<button v-else-if=\"msg.media?.type === 'animation'\"",
             "video": '<div class="relative group media-frame"',
-            "document": 'aria-label="Open image"',
+            "document": ":aria-label=\"t('Open image')\"",
             "placeholder": '<div v-if="ph.shape !== \'file\'" class="media-placeholder"',
         }
         for name, marker in markers.items():

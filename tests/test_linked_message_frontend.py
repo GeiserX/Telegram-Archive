@@ -219,7 +219,7 @@ const fetch = async () => ({ ok: true, json: async () => ({ success: true, role:
 
 
 # What openInitialView and the link entry close over. EVENTS records the order.
-_INITIAL_VIEW_PRELUDE = """
+_INITIAL_VIEW_PRELUDE = r"""
 const print = console.log
 console.log = () => {}
 let location = new URL('https://archive.example/?chat=target&msg=42&keep=1')
@@ -227,6 +227,7 @@ const history = { state: { tab: 1 }, replaceState(state, _, url) { location = ne
 const EVENTS = []
 const TOASTS = []
 const showToast = (message) => { TOASTS.push(message) }
+const t = (key, params) => key.replace(/\{(\w+)\}/g, (match, name) => params && params[name] != null ? String(params[name]) : match)
 const selectedChat = { value: null }
 const currentNav = { value: { type: 'chatList' } }
 const later = (name) => new Promise((resolve) => setTimeout(() => { EVENTS.push(name); resolve() }, 5))
@@ -504,6 +505,7 @@ const ctx = {
     failVideoStill: () => {},
     openMedia: () => {},
     isJumpTarget,
+    t: key => key,
 }
 """
             + f"const root = mount({json.dumps('<div>' + block + '</div>')}, () => ctx)\n"
@@ -556,6 +558,7 @@ class TestOnlyTheLinkSpeaksForTheLink(unittest.TestCase):
                 "const showToast = () => {}", "const TOASTS = []\nconst showToast = (m) => { TOASTS.push(m) }"
             )
             + """
+const t = (key, params) => key.replace(/\\{(\\w+)\\}/g, (match, name) => params && params[name] != null ? String(params[name]) : match)
 const newestLoadedMessageId = () => 9
 const setupMessagesScrollObserver = () => {}
 const scrollToMessage = async () => false
@@ -581,7 +584,7 @@ PANE_ROWS = [messageRow(4)]
         self.assertEqual(out, {"found": False, "toasts": []})
 
     def test_a_forum_jump_names_a_failure_and_stays_quiet_on_a_missing_message(self) -> None:
-        prelude = """
+        prelude = r"""
 const ref = (value) => ({ value })
 const chats = ref([{ id: 2, ref: 'forumRef', is_forum: true }])
 const resolveChatById = async (chatRef) => chats.value.find((c) => c.ref === chatRef) || null
@@ -594,6 +597,7 @@ const topics = { value: [{ id: 1, title: 'General' }] }
 const nextTick = async () => {}
 const TOASTS = []
 const showToast = (m) => { TOASTS.push(m) }
+const t = (key, params) => key.replace(/\{(\w+)\}/g, (match, name) => params && params[name] != null ? String(params[name]) : match)
 let ANSWER = null
 const fetch = async () => ANSWER
 """
@@ -778,6 +782,7 @@ let galleryReturnState = null
 const GENERAL_TOPIC_ID = 1
 const TOASTS = []
 const showToast = (m) => { TOASTS.push(m) }
+const t = (key, params) => key.replace(/\\{(\\w+)\\}/g, (match, name) => params && params[name] != null ? String(params[name]) : match)
 const stopMessageRefresh = () => {}
 const startMessageRefresh = () => {}
 const resetMessagePagination = () => {}
@@ -1026,7 +1031,7 @@ const chatSearchPanelOn = () => messageFilterOn()
         # The chat header's Back button (phones), compiled and clicked: in a topic
         # it closes the topic through closeTopic, so the topic list shows,
         # anywhere else it leaves the chat through closeChat.
-        start = self.html.index('aria-label="Back" @click="closeChatFromHeader()"')
+        start = self.html.index(''':aria-label="t('Back')" @click="closeChatFromHeader()"''')
         tag = self.html[self.html.rindex("<button", 0, start) : self.html.index(">", start) + 1]
         program = (
             _VUE_RUNTIME
@@ -1044,7 +1049,7 @@ const closeChat = () => CALLS.push('closeChat')
 for (const [name, nav] of [['in a topic', {{ type: 'chat', topicId: 7 }}], ['in a chat', {{ type: 'chat' }}]]) {{
     CALLS.length = 0
     currentNav.value = nav
-    const root = mount({json.dumps("<div>" + tag + "</button></div>")}, () => ({{ closeChatFromHeader }}))
+    const root = mount({json.dumps("<div>" + tag + "</button></div>")}, () => ({{ closeChatFromHeader, t: key => key }}))
     walk(root).find((n) => n.tag === 'button').props.onClick()
     clicks[name] = [...CALLS]
 }}

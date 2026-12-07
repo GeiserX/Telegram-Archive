@@ -1262,8 +1262,8 @@ def _chat_search_results_markup(html: str) -> str:
 def test_tag_scope_buttons_expose_their_pressed_state() -> None:
     html = INDEX_HTML.read_text(encoding="utf-8")
     scope = html.split('class="tag-search-tabs"', 1)[1].split("</div>", 1)[0]
-    assert 'role="group" aria-label="Tag search scope"' in scope
-    assert ':aria-pressed="chatSearchTagTab === t.key' in scope
+    assert 'role="group" :aria-label="t(\'Tag search scope\')"' in scope
+    assert ':aria-pressed="chatSearchTagTab === tab.key' in scope
 
 
 def test_search_result_keys_include_the_chat_reference() -> None:
@@ -1523,7 +1523,8 @@ def test_first_tag_page_failure_offers_a_retry_in_the_same_scope() -> None:
         )
     )
     markup = _chat_search_results_markup(html)
-    assert re.search(r'<button[^>]*@click="loadChatSearchHitsPage\(\)"[^>]*>Retry</button>', markup)
+    assert '@click="loadChatSearchHitsPage()"' in markup
+    assert "{{ t('Retry') }}" in markup
 
 
 def test_first_text_hit_page_failure_retries_the_same_query() -> None:
@@ -1552,7 +1553,8 @@ def test_first_text_hit_page_failure_retries_the_same_query() -> None:
     )
     markup = _chat_search_results_markup(html)
     assert 'v-if="chatSearchHitsError"' in markup
-    assert re.search(r'<button[^>]*@click="loadChatSearchHitsPage\(\)"[^>]*>Retry</button>', markup)
+    assert '@click="loadChatSearchHitsPage()"' in markup
+    assert "{{ t('Retry') }}" in markup
 
 
 def test_loaded_text_hits_are_never_capped_by_a_stale_count() -> None:

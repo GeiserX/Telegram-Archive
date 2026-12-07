@@ -19,7 +19,17 @@ from test_frontend_bootstrap import INDEX_HTML, NODE, _run_setup_program
 
 HTML = INDEX_HTML.read_text(encoding="utf-8")
 
-_PRELUDE = _MOMENT + "\nconst viewerTimezone = { value: 'UTC' }\n"
+_PRELUDE = (
+    _MOMENT
+    + "\nconst viewerTimezone = { value: 'UTC' }\n"
+    + r"""const intlDate = (dateStr, options, fallbackFormat = '') => {
+  const when = moment.utc(dateStr).tz(viewerTimezone.value)
+  return fallbackFormat && when.isValid() ? when.format(fallbackFormat) : ''
+}
+const t = (key, params) => key.replace(/\{(\w+)\}/g, (match, name) => params && params[name] != null ? String(params[name]) : match)
+"""
+)
+
 
 _DECLARATIONS = (
     "const formatStamp = (iso, withZone = false) =>",
