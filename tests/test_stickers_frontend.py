@@ -396,7 +396,7 @@ class TestStickerTemplate(unittest.TestCase):
         self.assertIn(":aria-label=\"t('Play sticker')\"", button)
         self.assertIn('@click.stop="pressSticker($event)"', button)
         self.assertIn(".message-bubble .sticker-play:focus-visible {", HTML)
-        image = self._tag('alt="Sticker"')
+        image = self._tag(":alt=\"t('Sticker')\"")
         self.assertTrue(image.startswith("<img"), image)
 
     def test_the_label_only_stays_as_the_fallback_and_downloads_when_allowed(self) -> None:
@@ -408,7 +408,7 @@ class TestStickerTemplate(unittest.TestCase):
         link = self._tag('class="sticker-fallback ')
         self.assertTrue(link.startswith('<a v-else-if="!noDownload && getMediaUrl(msg)"'), link)
         self.assertIn(':href="mediaDownloadUrl(getMediaUrl(msg))" download', link)
-        self.assertIn(":aria-label=\"stickerLabel(msg) + ', download'\"", link)
+        self.assertIn(":aria-label=\"t('{name}, download', { name: stickerLabel(msg) })\"", link)
 
     def test_a_lottie_error_event_fails_the_sticker_like_a_failed_load(self) -> None:
         start = HTML.index("const mountTgs = (el) => {")

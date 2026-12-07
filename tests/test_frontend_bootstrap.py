@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from test_frontend_audit_fixes import _search_predicates
+from test_frontend_audit_fixes import _search_predicates, with_i18n_stubs
 
 from telegram_archive.message_utils import service_action_type, service_message_text
 
@@ -70,7 +70,7 @@ def _run_setup_program(html: str, declarations: tuple[str, ...], prelude: str, e
     parts = [prelude]
     for declaration in declarations:
         parts.append(_setup_slice(html, declaration))
-    program = "\n".join(parts) + "\n" + epilogue + "\n"
+    program = with_i18n_stubs("\n".join(parts) + "\n" + epilogue + "\n")
     with tempfile.TemporaryDirectory() as tmp:
         script = Path(tmp) / "helpers.js"
         script.write_text(program, encoding="utf-8")
@@ -218,10 +218,10 @@ class TestSenderPresentation(unittest.TestCase):
         """The run-start avatar exposes archived/current names and the numeric ID."""
         self.assertIn('@click="openSenderInfo(msg, $event)"', self.html)
         self.assertIn('role="dialog" aria-modal="true" aria-labelledby="sender-info-title"', self.html)
-        self.assertIn("senderInfoMessage.sender_name ? 'Name when this message was sent'", self.html)
-        self.assertIn("getCurrentSenderName(senderInfoMessage) ? 'Latest known name' : 'Name'", self.html)
+        self.assertIn("senderInfoMessage.sender_name ? t('Name when this message was sent')", self.html)
+        self.assertIn("getCurrentSenderName(senderInfoMessage) ? t('Latest known name') : t('Name')", self.html)
         self.assertIn("hasDifferentCurrentSenderName(senderInfoMessage)", self.html)
-        self.assertIn("senderInfoMessage.sender_id ?? 'Unknown'", self.html)
+        self.assertIn("senderInfoMessage.sender_id ?? t('Unknown')", self.html)
         self.assertIn("event.key === 'Escape'", self.html)
         self.assertIn("event.key !== 'Tab'", self.html)
         self.assertIn("senderInfoDialog.value.querySelectorAll", self.html)
@@ -1139,7 +1139,7 @@ def test_newer_failure_pauses_observer_and_exposes_retry():
     loader_start = html.index("const loadNewerMessages = async () =>")
     loader_body = html[loader_start : html.index("const retryNewerMessages", loader_start)]
     catch_body = loader_body[loader_body.index("} catch (e) {") : loader_body.index("} finally {")]
-    assert "newerLoadError.value = 'Could not load newer messages.'" in catch_body
+    assert "newerLoadError.value = t('Could not load newer messages.')" in catch_body
     assert "hasMoreNewer.value = false" not in catch_body
     assert "requestSeq === newerLoadRequestSeq" in loader_body
     assert "newerLoadError.value = ''" in loader_body
@@ -1224,7 +1224,7 @@ def test_calendar_status_deduplicates_requests_and_fails_open_visibly():
     assert "calendarAvailabilityActiveKey !== cacheKey" in availability_body
     assert "calendarAvailabilityLoading.value = true" in availability_body
     assert "calendarAvailabilityLoading.value = false" in availability_body
-    assert "calendarAvailabilityError.value = 'Could not check which days have messages'" in availability_body
+    assert "calendarAvailabilityError.value = t('Could not check which days have messages')" in availability_body
     assert "disable:" not in html[html.index("flatpickr(datePickerInput.value") : html.index("const closeDatePicker")]
 
 
@@ -3931,12 +3931,15 @@ class TestAudioBubbleMetadataStaysOnOneLine(unittest.TestCase):
         self.assertIn('<span v-if="isCurrentAudioMessage(msg)" class="text-tg-quote whitespace-nowrap">', self.bubble)
         self.assertIn('<span v-else-if="noDownload" class="whitespace-nowrap">', self.bubble)
         # "login" for a viewer account, "link" for a share-link session (sessionWord).
-        self.assertIn("playback off for this {{ sessionWord }}</span>", self.bubble)
+        self.assertIn(
+            "{{ t(sessionWord === 'link' ? 'playback off for this link' : 'playback off for this login') }}</span>",
+            self.bubble,
+        )
 
     def test_the_filename_span_keeps_its_own_protection(self) -> None:
         """``truncate`` implies nowrap; the duration span never had either."""
         self.assertIn(
-            "<div class=\"voice-title truncate\">{{ msg.media?.type === 'voice' ? 'Voice message' : getDocumentDisplayName(msg) }}</div>",
+            "<div class=\"voice-title truncate\">{{ msg.media?.type === 'voice' ? t('Voice message') : getDocumentDisplayName(msg) }}</div>",
             self.bubble,
         )
 
@@ -4805,7 +4808,7 @@ class TestAudioBubbleDownloadKeepsFixedSize(unittest.TestCase):
         # Telegram's file row: a voice note reads "Voice message", a music
         # file its title, over the duration and the size.
         self.assertIn(
-            "<div class=\"voice-title truncate\">{{ msg.media?.type === 'voice' ? 'Voice message' : getDocumentDisplayName(msg) }}</div>",
+            "<div class=\"voice-title truncate\">{{ msg.media?.type === 'voice' ? t('Voice message') : getDocumentDisplayName(msg) }}</div>",
             bubble,
         )
         self.assertIn("{{ formatBytes(msg.media.file_size) }}", bubble)
@@ -5882,7 +5885,7 @@ def test_the_transcribed_label_carries_a_glyph():
     html = INDEX_HTML.read_text(encoding="utf-8")
     start = html.index('<span v-else class="inline-flex items-center gap-1"><svg')
     label = html[start : html.index("</span>", start)]
-    assert label.endswith("transcribed")
+    assert label.endswith("{{ t('Transcribed').toLocaleLowerCase() }}")
     assert '<path d="M14 16h4"/>' in label
 
 

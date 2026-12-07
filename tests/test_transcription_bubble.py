@@ -121,7 +121,7 @@ class TestBubbleMarkup(unittest.TestCase):
         self.assertNotIn("<select", region)
         self.assertNotIn(">Transcript</span>", region)
         self.assertIn('class="transcript-version hit-40"', region)
-        self.assertIn("Version {{ transcriptVersionLabel(msg) }}", region)
+        self.assertIn("{{ t('Version {version}', { version: transcriptVersionLabel(msg) }) }}", region)
         # The transcript's own paragraph direction, so a right-to-left one reads right.
         # The text inside carries none of its own: dir="auto" on the body skips a
         # child with its own dir, and resolved left-to-right for every transcript.

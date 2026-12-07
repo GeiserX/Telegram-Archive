@@ -91,10 +91,42 @@ def _extract_const_arrow_function(html: str, name: str, *, asynchronous: bool) -
     return html[match.start() : closing_brace + 1]
 
 
+# The viewer's t() and plural() in English, for programs that lift helpers
+# out of the template without the real dictionary. A program that declares
+# its own keeps it.
+I18N_STUBS = {
+    "t": (
+        "const t = (key, params) => String(key).replace(/\\{(\\w+)\\}/g, "
+        "(match, name) => params && params[name] != null ? String(params[name]) : match);"
+    ),
+    "plural": (
+        "const plural = (count, one, many) => "
+        "t(Number(count) === 1 ? one : many, { count: Number(count || 0).toLocaleString('en-US') });"
+    ),
+}
+
+
+def with_i18n_stubs(script: str) -> str:
+    """Declare t() and plural() for a program that uses them without its own."""
+    missing = [
+        code
+        for name, code in I18N_STUBS.items()
+        if re.search(rf"\b{name}\(", script) and not re.search(rf"\b(?:const|let|var|function)\s+{name}\b", script)
+    ]
+    if not missing:
+        return script
+    stubs = "\n".join(missing) + "\n"
+    head = '"use strict";\n'
+    if script.startswith(head):
+        return head + stubs + script[len(head) :]
+    return stubs + script
+
+
 def _run_node(script: str) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node executable is not installed")
+    script = with_i18n_stubs(script)
 
     # SECURITY-REVIEW: The executable path is resolved locally and untrusted input is never passed to a shell.
     result = subprocess.run(

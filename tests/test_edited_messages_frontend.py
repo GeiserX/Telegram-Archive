@@ -69,6 +69,7 @@ _TIMELINE_DECLARATIONS = (
     "const versionHistoryShape = (msg, kept) =>",
     "const versionEntries = computed(() =>",
     "const versionMediaKind = (type) =>",
+    "const VERSION_MEDIA_WORDS = {",
     "const versionMediaItems = (list, keyBase, prefix) =>",
     "const getMediaDisplayName = (media) =>",
     "const messageVersionsKey = (msg) =>",
@@ -295,7 +296,7 @@ messageVersionsByMessage.value = {{ '7:{msg["id"]}': {json.dumps(kept)} }}
         self.assertIn(
             '<span class="version-what">{{ entry.what }}<template v-if="entry.gap"> · {{ entry.gap }}</template>', item
         )
-        self.assertIn('<template v-if="entry.formattingOnly"> · formatting only</template>', item)
+        self.assertIn("<template v-if=\"entry.formattingOnly\"> · {{ t('formatting only') }}</template>", item)
         # The card is the bubble's own renderer's output, the only v-html here.
         self.assertIn('<span v-if="entry.html" v-html="entry.html"></span>', item)
         self.assertEqual(item.count("v-html"), 1)
@@ -972,7 +973,7 @@ console.log(JSON.stringify({ hovered, toggled: TOGGLED, closed: !editPeek.value 
         peek = HTML[start : HTML.index("<!-- Lightbox Modal for Images -->", start)]
         self.assertIn('<div id="edit-peek-desc">', peek)
         self.assertIn("{{ editedLabel(editPeek.msg) }}", peek)
-        self.assertIn("See all {{ editPeekVersionCount }} versions", peek)
+        self.assertIn("{{ t('See all {count} versions', { count: editPeekVersionCount }) }}", peek)
         # It never takes focus: the pencil itself opens the history from a keyboard.
         self.assertIn('tabindex="-1" class="edit-peek-all"', peek)
         # Hidden until placed, so it never flashes in a corner.
