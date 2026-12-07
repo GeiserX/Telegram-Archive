@@ -138,9 +138,9 @@ flowchart TB
 - What changed between releases: the [changelog on GitHub](https://github.com/GeiserX/Telegram-Archive/blob/main/docs/CHANGELOG.md). What is planned: the [Roadmap](roadmap/index.md).
 - Terms these pages use: the [Glossary](reference/glossary.md). Scripting against the viewer: the [HTTP API](reference/api.md). Sending a fix: [Development](development.md).
 
-## Support this project
+## Useful tools & discounts
 
-Telegram Archive is free and open source. [Support this project](support.md) lists the ways to help: direct sponsorship, CashPilot, and hosting and storage offers.
+Looking for a server to run the backup and the viewer (up to 20% off a Hostinger VPS for new customers), off-site storage for an encrypted copy of the archive, or companion GeiserX tools? See [Tools & Discounts](tools.md).
 
 ## License
 

@@ -5944,31 +5944,44 @@ class TestArchivedChatsEntry(unittest.TestCase):
         self.assertEqual(out, [False, True, False, False, True])
 
 
-def test_support_page_opens_only_from_the_menu_footer():
-    """Support is a main-menu page like Theme: the footer button is its only way in,
-    and one short referral note in normal-size text comes before every link."""
+def test_tools_page_opens_only_from_the_menu_footer():
+    """Tools & discounts is a main-menu page like Theme: the footer button is its
+    only way in. Support holds only GitHub Sponsors and Buy Me a Coffee, and the
+    affiliate note is one small muted line after every link."""
     html = INDEX_HTML.read_text(encoding="utf-8")
     footer = html[html.index('<div class="menu-footer">') :]
     footer = footer[: footer.index("</div>")]
-    assert "@click=\"openMainMenuPage('support')\"" in footer
-    assert html.count("openMainMenuPage('support')") == 1
-    assert "support: 'Support this project'" in html
+    assert "@click=\"openMainMenuPage('tools')\"" in footer
+    assert ">Tools &amp; discounts</button>" in footer
+    assert html.count("openMainMenuPage('tools')") == 1
+    assert "openMainMenuPage('support')" not in html
+    assert "tools: 'Tools & discounts'" in html
 
-    page = html[html.index("<template v-else-if=\"mainMenuPage === 'support'\">") :]
+    page = html[html.index("<template v-else-if=\"mainMenuPage === 'tools'\">") :]
     page = page[: page.index("</template>")]
-    assert ">Support this project</h2>" in page
-    for url in (
-        "https://github.com/sponsors/geiserx",
+    assert ">Tools &amp; discounts</h2>" in page
+
+    tools = page[page.index('aria-label="Useful tools"') :]
+    tools = tools[: tools.index("</div>")]
+    assert re.findall(r'href="([^"]+)"', tools) == [
+        "https://partner.pcloud.com/r/159820",
+        "https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB",
+        "https://railway.com?referralCode=QfZlHJ",
         "https://github.com/GeiserX/CashPilot",
         "https://geiserx.github.io/referrals/",
-    ):
-        assert f'href="{url}"' in page, url
-    note = page.index("Some links below are referral links")
-    assert note < page.index("<a ")
-    for referral in ("REFERRALCODE=ZETQINFOOMAB", "referralCode=QfZlHJ", "partner.pcloud.com/r/159820"):
-        assert page.index(referral) > note, referral
-    assert "patreon" not in page.lower()
-    assert "<sub>" not in page and "<small>" not in page
+    ]
+
+    support = page[page.index('aria-label="Support"') :]
+    support = support[: support.index("</div>")]
+    assert re.findall(r'href="([^"]+)"', support) == [
+        "https://github.com/sponsors/geiserx",
+        "https://www.buymeacoffee.com/geiser",
+    ]
+
+    note = page.index("Some links above are affiliate links")
+    assert note > page.rindex("<a ")
+    assert '<p class="tg-note text-xs">Some links above are affiliate links' in page
+    assert "support this project" not in page.lower()
     # Every link leaves the viewer in a new tab without handing it the opener.
     links = re.findall(r"<a [^>]*>", page)
     assert len(links) == 7

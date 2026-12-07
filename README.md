@@ -61,21 +61,21 @@ The full documentation is at [geiserx.github.io/Telegram-Archive](https://geiser
 - Operations: [Upgrading](https://geiserx.github.io/Telegram-Archive/operations/upgrading/), [Backing up the archive](https://geiserx.github.io/Telegram-Archive/operations/backup-and-restore/), [Import and maintenance tasks](https://geiserx.github.io/Telegram-Archive/operations/maintenance/), [Monitoring and troubleshooting](https://geiserx.github.io/Telegram-Archive/operations/troubleshooting/)
 - Reference: [Glossary](https://geiserx.github.io/Telegram-Archive/reference/glossary/), [Environment variables](https://geiserx.github.io/Telegram-Archive/reference/environment-variables/), [Command line and Python API](https://geiserx.github.io/Telegram-Archive/reference/cli/), [HTTP API](https://geiserx.github.io/Telegram-Archive/reference/api/)
 - [Development](https://geiserx.github.io/Telegram-Archive/development/) and the [Roadmap](https://geiserx.github.io/Telegram-Archive/roadmap/)
-- [Support this project](https://geiserx.github.io/Telegram-Archive/support/)
+- [Useful tools & discounts](https://geiserx.github.io/Telegram-Archive/tools/)
 
 Release notes are in the [changelog](https://github.com/GeiserX/Telegram-Archive/blob/main/docs/CHANGELOG.md). Open an [issue](https://github.com/GeiserX/Telegram-Archive/issues) for bugs and questions; the [troubleshooting page](https://geiserx.github.io/Telegram-Archive/operations/troubleshooting/#reporting-a-bug) says what to include. Report security problems through the [security policy](https://github.com/GeiserX/Telegram-Archive/blob/main/SECURITY.md), never in a public issue.
 
-## Support this project
+## Useful tools & discounts
 
-Some links below are referral links — using them supports this project at no extra cost to you.
+If you are self-hosting Telegram Archive or keeping an off-site copy of your archive, these tools and discounts pair well with it:
 
-- Up to 20% off your first 12+ month plan (new customers) with the code `ZETQINFOOMAB` on a [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB), a Linux server that runs the Docker images.
-- $20 credit when you sign up through this link and upgrade to a paid plan on [Railway](https://railway.com?referralCode=QfZlHJ), which runs containers from Git or Docker.
-- Up to 10 GB free on [pCloud](https://partner.pcloud.com/r/159820), cloud storage for an off-site copy of the archive. Encrypt the copy before you upload it: it holds the Telegram session files.
+- **[pCloud](https://partner.pcloud.com/r/159820)** — off-site cloud storage for a copy of the archive, up to 10 GB free. Encrypt the copy before you upload it: it holds the Telegram session files.
+- **[Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB)** — a Linux server to run the backup and the viewer with Docker; **up to 20% off** your first 12+ month plan (new customers) with code `ZETQINFOOMAB`.
+- **[Railway](https://railway.com?referralCode=QfZlHJ)** — runs the containers as a managed service from Git or Docker; **$20 credit** when you sign up through this link and upgrade to a paid plan.
+- **[CashPilot](https://github.com/GeiserX/CashPilot)** — another project by the same author: a self-hosted dashboard that puts idle homelab hardware to work.
+- More tools and discounts across GeiserX projects: **[geiserx.github.io/referrals](https://geiserx.github.io/referrals/)**.
 
-Every offer and every other way to help is on [geiserx.github.io/referrals](https://geiserx.github.io/referrals/). [CashPilot](https://github.com/GeiserX/CashPilot) is a self-hosted dashboard that earns passive income on machines you already have. What it earns depends on your country, ISP and hardware. Its sign-up links are referral links that also support these projects.
-
-A star on GitHub helps other people find the project. You can also back the work on [GitHub Sponsors](https://github.com/sponsors/geiserx) or [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).
+<sub>Some links above may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you, which helps keep Telegram Archive maintained. Direct support: [GitHub Sponsors](https://github.com/sponsors/geiserx) · [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).</sub>
 
 ## License
 

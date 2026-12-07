@@ -81,7 +81,7 @@ nav = [
       { Development = "development.md" },
       { Roadmap = "roadmap/index.md" },
     ] },
-  { "Support this project" = "support.md" },
+  { "Tools & Discounts" = "tools.md" },
 ]
 
 [project.validation]
