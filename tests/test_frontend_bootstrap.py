@@ -5946,7 +5946,7 @@ class TestArchivedChatsEntry(unittest.TestCase):
 
 def test_support_page_opens_only_from_the_menu_footer():
     """Support is a main-menu page like Theme: the footer button is its only way in,
-    and the affiliate links come after a normal-size disclosure."""
+    and one short referral note in normal-size text comes before every link."""
     html = INDEX_HTML.read_text(encoding="utf-8")
     footer = html[html.index('<div class="menu-footer">') :]
     footer = footer[: footer.index("</div>")]
@@ -5963,11 +5963,13 @@ def test_support_page_opens_only_from_the_menu_footer():
         "https://geiserx.github.io/referrals/",
     ):
         assert f'href="{url}"' in page, url
-    disclosure = page.index("<strong>Disclosure.</strong>")
-    for affiliate in ("REFERRALCODE=ZETQINFOOMAB", "referralCode=QfZlHJ", "partner.pcloud.com/r/159820"):
-        assert page.index(affiliate) > disclosure, affiliate
+    note = page.index("Some links below are referral links")
+    assert note < page.index("<a ")
+    for referral in ("REFERRALCODE=ZETQINFOOMAB", "referralCode=QfZlHJ", "partner.pcloud.com/r/159820"):
+        assert page.index(referral) > note, referral
+    assert "patreon" not in page.lower()
     assert "<sub>" not in page and "<small>" not in page
     # Every link leaves the viewer in a new tab without handing it the opener.
     links = re.findall(r"<a [^>]*>", page)
-    assert len(links) == 8
+    assert len(links) == 7
     assert all('target="_blank" rel="noopener"' in a for a in links)

@@ -67,15 +67,15 @@ Release notes are in the [changelog](https://github.com/GeiserX/Telegram-Archive
 
 ## Support this project
 
-**Disclosure.** The hosting and storage links below are affiliate links: if you sign up through them, the maintainer earns a commission at no extra cost to you.
+Some links below are referral links — using them supports this project at no extra cost to you.
 
-- Up to 20% off for new customers on a plan of 12 months or more, with the code `ZETQINFOOMAB` on a [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB), a Linux server that runs the Docker images.
-- $20 of credit, when you sign up through this link and upgrade to a paid plan, on [Railway](https://railway.com?referralCode=QfZlHJ), which runs containers from Git or Docker.
+- Up to 20% off your first 12+ month plan with the code `ZETQINFOOMAB` on a [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB), a Linux server that runs the Docker images.
+- $20 credit when you upgrade to a paid plan on [Railway](https://railway.com?referralCode=QfZlHJ), which runs containers from Git or Docker.
 - Up to 10 GB free on [pCloud](https://partner.pcloud.com/r/159820), cloud storage for an off-site copy of the archive. Encrypt the copy before you upload it: it holds the Telegram session files.
 
 Every offer and every other way to help is on [geiserx.github.io/referrals](https://geiserx.github.io/referrals/). [CashPilot](https://github.com/GeiserX/CashPilot) is a self-hosted dashboard that earns passive income on machines you already have. What it earns depends on your country, ISP and hardware. Its sign-up links are referral links that also support these projects.
 
-A star on GitHub helps other people find the project. You can also back the work on [GitHub Sponsors](https://github.com/sponsors/geiserx), [Patreon](https://www.patreon.com/geiser) or [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).
+A star on GitHub helps other people find the project. You can also back the work on [GitHub Sponsors](https://github.com/sponsors/geiserx) or [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).
 
 ## License
 
