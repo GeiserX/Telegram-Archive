@@ -81,7 +81,7 @@ class TestStickerKind(unittest.TestCase):
                 "const stickerLabel = (msg) =>",
                 "const canPlaySticker = (msg) =>",
             ),
-            "",
+            "const t = (key) => key;\n",
             program,
         )
         # A sticker row whose file is a video never becomes an <img> that fails and calls it missing.
@@ -393,7 +393,7 @@ class TestStickerTemplate(unittest.TestCase):
     def test_the_moving_kinds_are_a_named_button_and_a_picture_has_alt_text(self) -> None:
         button = self._tag('class="sticker-box sticker-play"')
         self.assertTrue(button.startswith('<button v-else-if="canPlaySticker(msg)" type="button"'), button)
-        self.assertIn('aria-label="Play sticker"', button)
+        self.assertIn(":aria-label=\"t('Play sticker')\"", button)
         self.assertIn('@click.stop="pressSticker($event)"', button)
         self.assertIn(".message-bubble .sticker-play:focus-visible {", HTML)
         image = self._tag('alt="Sticker"')

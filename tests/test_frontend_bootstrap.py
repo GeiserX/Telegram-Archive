@@ -383,15 +383,18 @@ def test_message_status_badges_show_timestamps_on_hover():
     assert "formatStamp(member.deleted_at)" in deleted
     assert "The archive kept it." in deleted
     edited = _setup_slice(html, "const editedLabel = (msg) =>")
-    assert "earlier ${kept === 1 ? 'version' : 'versions'} kept" in edited
+    assert "t(kept === 1 ? '{count} earlier version kept' : '{count} earlier versions kept', { count: kept })" in edited
     assert "The archive did not see the earlier text" in edited
     # The time's own tooltip carries the full date, the edit and the deletion.
     assert '<span v-else class="order-3" :title="messageTimeTitle(msg)">{{ formatTime(msg.date) }}</span>' in html
     start = html.index("const messageTimeTitle = (msg) =>")
     body = html[start : html.index("\n                }\n", start)]
-    assert "formatMetadataTimestampTitle('Edited', shownEditDate(msg))" in body
-    assert "formatMetadataTimestampTitle('Deletion noticed', msg.deleted_at)" in body
-    assert "earlier ${versions === 1 ? 'version' : 'versions'} kept" in body
+    assert "formatMetadataTimestampTitle(t('Edited'), shownEditDate(msg))" in body
+    assert "formatMetadataTimestampTitle(t('Deletion noticed'), msg.deleted_at)" in body
+    assert (
+        "t(versions === 1 ? '{count} earlier version kept' : '{count} earlier versions kept', { count: versions })"
+        in body
+    )
     assert "const formatMetadataTimestampTitle = (label, dateStr) =>" in html
     assert "`${label} ${formatStamp(dateStr)}`" in html
 
@@ -733,7 +736,7 @@ def test_chat_wallpaper_is_a_theme_token_not_a_per_render_style_read():
     assert "background-color: var(--tg-service-bg);" in html
     assert "color: var(--tg-service-fg);" in html
     assert 'style="background: var(--tg-service-bg); color: var(--tg-service-fg);"' in html
-    assert '<span class="pane-note">Nothing older in the archive</span>' in html
+    assert "{{ t('Nothing older in the archive') }}" in html
     # Nothing may keep the hardcoded fills those tokens replaced.
     assert "background: rgba(0,0,0,0.3)" not in html
     assert "background-color: rgb(var(--tg-sidebar) / 0.85)" not in html
@@ -837,17 +840,17 @@ def test_toast_exists_and_is_wired_into_jump_failure_path():
 
     jump_start = html.index("const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>")
     jump_body = html[jump_start : html.index("watch(showMediaGallery", jump_start)]
-    assert "showToast('Could not load messages around that message')" in jump_body
+    assert "showToast(t('Could not load messages around that message'))" in jump_body
     # HTTP errors and rejected requests share the jump failure handler.
     assert "if (!response.ok) throw" in jump_body
 
     chats_start = html.index("const loadChats = async (append = false) =>")
     chats_body = html[chats_start : html.index("const loadMessages = async () =>", chats_start)]
-    assert "showToast('Failed to load chats')" in chats_body
+    assert "showToast(t('Failed to load chats'))" in chats_body
 
     load_start = html.index("const loadMessages = async () =>")
     load_body = html[load_start : html.index("const searchMessages = async () =>", load_start)]
-    assert "showToast('Failed to load messages')" in load_body
+    assert "showToast(t('Failed to load messages'))" in load_body
 
     refresh_start = html.index("const checkForNewMessages = async () =>")
     refresh_body = html[refresh_start : html.index("const loadMessages = async () =>", refresh_start)]
@@ -855,8 +858,8 @@ def test_toast_exists_and_is_wired_into_jump_failure_path():
 
     date_start = html.index("const jumpToDate = async () =>")
     date_body = html[date_start : html.index("// Admin panel", date_start)]
-    assert "showToast('No messages found for this date')" in date_body
-    assert "showToast('Failed to jump to date. Please try again.')" in date_body
+    assert "showToast(t('No messages found for this date'))" in date_body
+    assert "showToast(t('Failed to jump to date. Please try again.'))" in date_body
     assert "alert(" not in date_body
 
 
@@ -897,7 +900,8 @@ def test_unseen_message_badge_tracks_background_arrivals():
     # Button shows for the badge even before the distance threshold (and always
     # while a detached jump window is pinned), with an aria-label.
     assert 'v-if="showScrollToBottom || unseenMessageCount > 0 || viewingPinnedWindow"' in html
-    assert "new ${unseenMessageCount === 1 ? 'message' : 'messages'}. Scroll to the latest`" in html
+    assert "plural(unseenMessageCount, '{count} new message', '{count} new messages')" in html
+    assert "t('Scroll to the latest messages')" in html
 
 
 def test_reaction_ws_case_patches_message_reactions():
@@ -1047,7 +1051,7 @@ def test_date_picker_uses_viewer_timezone_and_topic_for_date_jump():
 
     picker_start = html.index("const openDatePicker = (initialDate) =>")
     picker_body = html[picker_start : html.index("const closeDatePicker", picker_start)]
-    assert "moment.tz(viewerTimezone.value).format('YYYY-MM-DD')" in picker_body
+    assert "moment.tz(viewerTimezone.value).locale('en').format('YYYY-MM-DD')" in picker_body
     assert "maxDate: viewerToday" in picker_body
     assert "maxDate: 'today'" not in picker_body
 
@@ -1161,8 +1165,8 @@ def test_date_picker_dialog_accessibility_and_mobile_calendar():
     assert 'role="dialog" aria-modal="true" aria-labelledby="date-picker-title"' in html
     assert 'id="date-picker-title"' in html
     # No text field and no Jump button: one click on a day jumps; Cancel closes.
-    assert '<button type="button" @click="closeDatePicker()" class="tg-text-btn">Cancel</button>' in html
-    assert 'aria-label="Date to jump to"' in html
+    assert '<button type="button" @click="closeDatePicker()" class="tg-text-btn">{{ t(\'Cancel\') }}</button>' in html
+    assert ":aria-label=\"t('Date to jump to')\"" in html
     assert "disableMobile: true" in html
     # Open in the dialog under the date field, never a popup over its buttons.
     assert "inline: true," in html
@@ -1233,10 +1237,11 @@ def test_empty_date_nearest_result_warns_before_navigation():
     assert "const selectedDateHadAvailability =" in jump_body
     assert "calendarAvailableDates.value?.has(selectedDateAtStart) === true" in jump_body
     assert (
-        "const messageLocalDate = moment.utc(message.date).tz(viewerTimezone.value).format('YYYY-MM-DD')" in jump_body
+        "const messageLocalDate = moment.utc(message.date).tz(viewerTimezone.value).locale('en').format('YYYY-MM-DD')"
+        in jump_body
     )
     assert "if (!selectedDateHadAvailability && messageLocalDate !== selectedDateAtStart)" in jump_body
-    toast = "showToast(`No messages on ${selectedDateAtStart}; showing nearest message on ${messageLocalDate}.`)"
+    toast = "showToast(t('No messages on {date}; showing nearest message on {nearest}.', {"
     assert toast in jump_body
     response_body = jump_body[jump_body.index("const message = await res.json()") :]
     assert response_body.index(toast) < response_body.index("closeDatePicker(false)")
@@ -2580,8 +2585,9 @@ const scenario = async (track, pages) => {
                 "const audioMessageMediaId = (msg) =>",
             ),
             "cases.map(audioMessageMediaId)",
-            prelude="""
+            prelude=r"""
 const selectedChat = { value: null }
+const t = (key, params) => key.replace(/\{(\w+)\}/g, (match, name) => params && params[name] != null ? String(params[name]) : match);
 const cases = [
     { id: 12, chat_id: -100, media: { type: 'voice' } },
     { id: 12, chat_id: -100, media: {} },
@@ -3955,7 +3961,7 @@ class TestReplyQuoteNamesItsSender(unittest.TestCase):
         # the bubble side's quote colour. The quote shows the name alone, as the
         # Telegram apps do; "Reply to" is said to screen readers only.
         self.assertIn('class="font-semibold text-tg-quote truncate"', block)
-        self.assertIn('<span class="sr-only">Reply to</span>', block)
+        self.assertIn("{{ t('Reply to') }}", block)
         # A solid 3px bar in the quote colour, not a faded 2px one.
         self.assertIn("border-s-[3px] border-tg-quote ", block)
         self.assertNotIn("border-tg-quote/50", block)
@@ -3981,7 +3987,8 @@ class TestReplyQuoteNamesItsSender(unittest.TestCase):
                 "const replyToSnippet = (msg) =>",
             ),
             "cases.map(msg => [replyToLabel(msg), replyToSnippet(msg)])",
-            prelude="""
+            prelude=r"""
+const t = (key, params) => key.replace(/\{(\w+)\}/g, (match, name) => params && params[name] != null ? String(params[name]) : match);
 const cases = [
     { reply_to_msg_id: 1, reply_to_sender_name: 'Ada L', reply_to_text: 'see below', reply_to_media_type: null },
     { reply_to_msg_id: 1, reply_to_sender_name: 'Ada L', reply_to_text: null, reply_to_media_type: 'photo' },
@@ -4273,12 +4280,13 @@ class TestServiceMessageFallback(unittest.TestCase):
             },
             {"id": 1, "date": "2026-07-28 08:00:00", "text": "hi", "raw_data": {}},
         ]
-        prelude = f"""
+        prelude = rf"""
 const sortedMessages = {{ value: {json.dumps(rows)} }}
 const viewerTimezone = {{ value: 'UTC' }}
 // The rows are naive UTC and the zone is UTC, so the real
 // moment.utc(s).tz(z).format('YYYY-MM-DD') is exactly the date prefix.
-const moment = {{ utc: (s) => ({{ tz: () => ({{ format: () => String(s).slice(0, 10) }}) }}) }}
+const moment = {{ utc: (s) => {{ const api = {{ format: () => String(s).slice(0, 10), locale: () => api }}; return {{ tz: () => api }}; }} }}
+const t = (key, params) => key.replace(/\{{(\w+)\}}/g, (match, name) => params && params[name] != null ? String(params[name]) : match);
 """
         verdicts = _run_setup_helpers(
             self.html,
@@ -4331,7 +4339,7 @@ class TestServiceMessageSenderTrigger(unittest.TestCase):
         self.assertEqual(self.html.count('@click="openSenderInfo(msg, $event)"'), 2)
         # A real $event is required: the popup stores event.currentTarget and
         # restores focus to it on close.
-        self.assertIn(':aria-label="`Show sender details for ${view.actor}`"', self.html)
+        self.assertIn(":aria-label=\"t('Show sender details for {name}', { name: view.actor })\"", self.html)
         self.assertIn('<button v-if="view.clickable" type="button"', self.html)
 
     def test_trigger_is_gated_on_sender_id_and_on_the_sender_being_the_subject(self) -> None:
@@ -4627,10 +4635,12 @@ class TestPlaybarDate(unittest.TestCase):
         use the same moment.utc(...).tz(...) form as ``formatTime``.
         """
         body = _setup_slice(self.html, "const formatShortDate = (dateStr) =>")
-        self.assertIn("moment.utc(dateStr).tz(viewerTimezone.value)", body)
-        self.assertNotIn("Date.parse", body)
-        self.assertNotIn("new Date(", body)
-        self.assertNotIn("toLocaleDateString", body)
+        self.assertIn("intlDate(dateStr", body)
+        helper = _setup_slice(self.html, "const intlDate = (dateStr,")
+        self.assertIn("moment.utc(dateStr).tz(viewerTimezone.value)", helper)
+        self.assertNotIn("Date.parse", body + helper)
+        self.assertNotIn("new Date(", body + helper)
+        self.assertNotIn("toLocaleDateString", body + helper)
 
     def test_helper_is_registered_and_used_in_the_playbar(self) -> None:
         self.assertIn("\n                    formatShortDate,\n", self.html)
@@ -4725,7 +4735,7 @@ class TestAudioBubbleDownload(unittest.TestCase):
         bubble = self._audio_bubble()
         self.assertNotIn("hidden sm:flex", bubble)
 
-        speed_start = self.html.index('role="group" aria-label="Playback speed"')
+        speed_start = self.html.index('role="group" :aria-label="t(\'Playback speed\')"')
         speed_body = self.html[speed_start : self.html.index("</div>", self.html.index("</button>", speed_start))]
         self.assertNotIn("download", speed_body)
 
@@ -5091,13 +5101,14 @@ def test_disk_use_has_one_home():
     row derived from total_size_mb claims an exact byte count."""
     html = INDEX_HTML.read_text(encoding="utf-8")
     assert "@click=\"openStatusPanel('disk')\"" in html
-    assert '<span class="tg-row-label">Disk use</span>' in html
+    assert "{{ t('Disk use') }}" in html
     assert 'id="status-disk-title"' in html
-    assert html.count('<span class="tg-row-label">Total on disk</span>') == 1
+    assert html.count("{{ t('Total on disk') }}") == 1
     assert "formatBytesTitle(Math.round(statsData.total_size_mb" not in html
     assert "formatBytesTitle(statusDiskTotal)" not in html
     # The chat's figure sums every media row, downloaded or not: never "on disk".
-    assert 'title="Every media file in this chat, downloaded or not">Media size</span>' in html
+    assert ":title=\"t('Every media file in this chat, downloaded or not')\"" in html
+    assert "{{ t('Media size') }}" in html
 
 
 @unittest.skipIf(NODE is None, "node executable is not installed")
@@ -5189,9 +5200,9 @@ def test_lightbox_controls_are_drawn_for_the_scrim():
     lightbox = _lightbox_block(INDEX_HTML.read_text(encoding="utf-8"))
     assert "text-tg-ink" not in lightbox
     assert lightbox.count("lightbox-control absolute") == 3
-    assert 'aria-label="Close"' in lightbox
-    assert 'aria-label="Download"' in lightbox
-    assert 'aria-label="Show in chat"' in lightbox
+    assert ":aria-label=\"t('Close')\"" in lightbox
+    assert ":aria-label=\"t('Download')\"" in lightbox
+    assert ":aria-label=\"t('Show in chat')\"" in lightbox
 
 
 def test_bubble_type_follows_the_browser_font_size():
@@ -5522,7 +5533,7 @@ def test_archive_figures_use_one_icon_set_not_emoji():
     )
     assert ".info-row" not in html
     assert 'aria-labelledby="info-archive-title"' in html
-    assert ">In the archive</h4>" in html
+    assert "{{ t('In the archive') }}</h4>" in html
 
 
 # ---------------------------------------------------------------------------
@@ -5648,7 +5659,7 @@ def test_search_fields_keep_16px_and_40px_on_a_phone():
     # first ">" outside quotes.
     for match in re.finditer(r"""<input\b(?:[^>"']|"[^"]*"|'[^']*')*>""", html, re.S):
         tag = match.group(0)
-        label = re.search(r'aria-label="([^"]*)"', tag)
+        label = re.search(r"t\('([^']*)'\)", tag) or re.search(r'aria-label="([^"]*)"', tag)
         if label and re.match(r"(Search|Filter)", label.group(1)):
             fields.append((label.group(1), re.search(r'\bclass="([^"]*)"', tag).group(1).split()))
     assert len(fields) >= 3, fields
@@ -5761,15 +5772,15 @@ def test_pictures_open_from_the_keyboard():
     # The single photo and the GIF.
     assert html.count('class="media-open media-frame cursor-pointer hover:opacity-90 transition"') == 2
     assert (
-        ":aria-label=\"isBubbleDeleted(msg) ? 'Open photo, deleted in Telegram' : 'Open photo'\" @click=\"openMedia(msg)\""
+        ":aria-label=\"isBubbleDeleted(msg) ? t('Open photo, deleted in Telegram') : t('Open photo')\" @click=\"openMedia(msg)\""
         in html
     )
     assert (
-        ":aria-label=\"isBubbleDeleted(msg) ? 'Open GIF, deleted in Telegram' : 'Open GIF'\" @click=\"openMedia(msg)\""
+        ":aria-label=\"isBubbleDeleted(msg) ? t('Open GIF, deleted in Telegram') : t('Open GIF')\" @click=\"openMedia(msg)\""
         in html
     )
     assert 'class="media-open media-frame rounded-lg cursor-pointer hover:opacity-90 transition"' in html
-    assert 'aria-label="Open image" @click="openMedia(msg)"' in html
+    assert ':aria-label="t(\'Open image\')" @click="openMedia(msg)"' in html
     assert 'class="media-open aspect-square relative cursor-pointer group overflow-hidden"' in html
     ring = html[html.index(".media-open:focus-visible::after {") :]
     assert "inset 0 0 0 3px rgb(var(--tg-focus))" in ring[: ring.index("}")]
@@ -5878,7 +5889,10 @@ def test_the_transcribed_label_carries_a_glyph():
 def test_hidden_media_names_a_share_link_as_a_link():
     html = INDEX_HTML.read_text(encoding="utf-8")
     assert "const sessionWord = computed(() => (userRole.value === 'token' ? 'link' : 'login'))" in html
-    assert "get hidden() { return `hidden for this ${sessionWord.value}` }," in html
+    assert (
+        "get hidden() { return t(sessionWord.value === 'link' ? 'hidden for this link' : 'hidden for this login') },"
+        in html
+    )
     assert "hidden: 'hidden for this login'" not in html
 
 
@@ -5952,16 +5966,16 @@ def test_tools_page_opens_only_from_the_menu_footer():
     footer = html[html.index('<div class="menu-footer">') :]
     footer = footer[: footer.index("</div>")]
     assert "@click=\"openMainMenuPage('tools')\"" in footer
-    assert ">Tools &amp; discounts</button>" in footer
+    assert "{{ t('Tools & discounts') }}</button>" in footer
     assert html.count("openMainMenuPage('tools')") == 1
     assert "openMainMenuPage('support')" not in html
     assert "tools: 'Tools & discounts'" in html
 
     page = html[html.index("<template v-else-if=\"mainMenuPage === 'tools'\">") :]
     page = page[: page.index("</template>")]
-    assert ">Tools &amp; discounts</h2>" in page
+    assert "{{ t('Tools & discounts') }}</h2>" in page
 
-    tools = page[page.index('aria-label="Useful tools"') :]
+    tools = page[page.index(":aria-label=\"t('Useful tools')\"") :]
     tools = tools[: tools.index("</div>")]
     assert re.findall(r'href="([^"]+)"', tools) == [
         "https://partner.pcloud.com/r/159820",
@@ -5971,7 +5985,7 @@ def test_tools_page_opens_only_from_the_menu_footer():
         "https://geiserx.github.io/referrals/",
     ]
 
-    support = page[page.index('aria-label="Support"') :]
+    support = page[page.index(":aria-label=\"t('Support')\"") :]
     support = support[: support.index("</div>")]
     assert re.findall(r'href="([^"]+)"', support) == [
         "https://github.com/sponsors/geiserx",
@@ -5980,7 +5994,7 @@ def test_tools_page_opens_only_from_the_menu_footer():
 
     note = page.index("Some links above are affiliate links")
     assert note > page.rindex("<a ")
-    assert '<p class="tg-note text-xs">Some links above are affiliate links' in page
+    assert '<p class="tg-note text-xs">{{ t(\'Some links above are affiliate links' in page
     assert "support this project" not in page.lower()
     # Every link leaves the viewer in a new tab without handing it the opener.
     links = re.findall(r"<a [^>]*>", page)

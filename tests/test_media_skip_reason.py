@@ -327,7 +327,7 @@ class TestViewerSurfaces:
         assert "return 'pending'" in which
         body = html[html.index("const mediaPlaceholder = (msg) => {") :]
         body = body[: body.index("\n                }\n")]
-        assert "const reason = MISSING_REASONS[kind]" in body
+        assert "const reason = t(MISSING_REASONS[kind])" in body
         # The size leads the reason when the row knows it: "24 MB · over the download limit".
         assert "`${size} · ${reason}`" in body
         assert "statusData.media.skipped" in html

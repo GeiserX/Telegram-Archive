@@ -30,7 +30,7 @@ HTML = INDEX_HTML.read_text(encoding="utf-8")
 # What the marker and timeline helpers close over.
 _PRELUDE = (
     _MOMENT
-    + """
+    + r"""
 const viewerTimezone = { value: 'UTC' }
 const selectedChat = { value: { id: 7, ref: 'r7' } }
 const ref = (value) => ({ value })
@@ -39,6 +39,9 @@ const versionsMessage = { value: null }
 const messageVersionsByMessage = { value: {} }
 const messageVersionsLoading = { value: {} }
 const messageVersionsErrors = { value: {} }
+const currentLocale = ref('en')
+const bcp47For = (code) => code
+const t = (key, params) => key.replace(/\{(\w+)\}/g, (match, name) => params && params[name] != null ? String(params[name]) : match)
 """
 )
 
@@ -47,6 +50,7 @@ _MARK_DECLARATIONS = (
     "const shownEditDate = (msg) =>",
     "const isEditedMessage = (msg) =>",
     "const editedMoment = (msg) =>",
+    "const intlDate = (dateStr, options, fallbackFormat = '') =>",
     "const editedWhen = (msg) =>",
     "const editedLabel = (msg) =>",
     "const editedHeadText = (msg) =>",
@@ -56,6 +60,7 @@ _TIMELINE_DECLARATIONS = (
     "const WORD_DIFF_CELLS = 40000",
     "const diffTokens = (text, byChar) =>",
     "const diffWords = (before, after) =>",
+    "const intlDate = (dateStr, options, fallbackFormat = '') =>",
     "const versionWhen = (msg, dateStr) =>",
     "const versionGap = (fromStr, toStr) =>",
     "const formattedSlice = (text, entityList, start, end) =>",
@@ -991,7 +996,7 @@ class TestTheEditedOnlyMode(unittest.TestCase):
         menu = menu[: menu.index("<!-- Info panel toggle")]
         item = menu[menu.index('<button v-if="chatEditedCount !== 0" type="button" @click="openEditedOnly"') :]
         item = item[: item.index("</button>")]
-        self.assertIn('<span class="flex-1 text-left">Edited messages</span>', item)
+        self.assertIn("<span class=\"flex-1 text-left\">{{ t('Edited messages') }}</span>", item)
         self.assertIn(
             '<span v-if="chatEditedCount" class="info-action-count">{{ formatCount(chatEditedCount) }}</span>', item
         )
@@ -1018,22 +1023,22 @@ class TestTheEditedOnlyMode(unittest.TestCase):
         ]
         bar = bar[: bar.index("</div>")]
         self.assertIn('class="deleted-filter-chip" aria-pressed="true" @click="closeEditedOnly"', bar)
-        self.assertIn('aria-label="Edited only. Remove this filter"', bar)
-        self.assertIn("<span>Edited only</span>", bar)
+        self.assertIn(":aria-label=\"t('Edited only. Remove this filter')\"", bar)
+        self.assertIn("{{ t('Edited only') }}", bar)
         self.assertIn('class="deleted-filter-x"', bar)
-        self.assertIn("chatEditedCount === 1 ? 'edited message' : 'edited messages'", bar)
+        self.assertIn("plural(chatEditedCount, '{count} edited message', '{count} edited messages')", bar)
         close = _setup_slice(HTML, "const closeChatSearch = async () =>")
         self.assertIn("editedOnly.value = false", close)
         for declaration in ("const selectChat = async (chat, options = {}) =>", "const selectTopic = async ("):
             self.assertIn("editedOnly.value = false", _setup_slice(HTML, declaration), declaration)
         self.assertIn("'No edited messages in this chat'", HTML)
-        self.assertIn("editedOnly ? 'Search edited'", HTML)
+        self.assertIn("editedOnly ? t('Search edited')", HTML)
 
     def test_each_result_offers_the_way_to_the_chat(self) -> None:
         self.assertEqual(
             HTML.count(
                 '<button type="button" class="deleted-hide edited-show" @click.stop="showDeletedInChat(msg)">'
-                "Show in chat</button>"
+                "{{ t('Show in chat') }}</button>"
             ),
             2,
         )

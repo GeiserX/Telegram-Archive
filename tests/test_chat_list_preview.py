@@ -510,7 +510,8 @@ def _words(previews: list) -> list:
     return _run_setup_program(
         HTML,
         _DECLARATIONS,
-        "const getSenderName = () => { throw new Error('a preview has no sender to look up') }\n",
+        "const getSenderName = () => { throw new Error('a preview has no sender to look up') }\n"
+        "const t = (key, params) => key.replace(/\\{(\\w+)\\}/g, (match, name) => params && params[name] != null ? String(params[name]) : match)\n",
         f"console.log(JSON.stringify({json.dumps(previews)}.map(chatPreviewText)))",
     )
 

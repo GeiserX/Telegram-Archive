@@ -66,7 +66,7 @@ def _assert_accessible_toggle(test: unittest.TestCase, block: str) -> None:
     test.assertIn(":aria-expanded=\"isTranscriptExpanded(msg) ? 'true' : 'false'\"", button)
     test.assertIn(':aria-controls="transcriptRegionId(msg)"', button)
     test.assertIn(":aria-busy=\"transcriptStatus(msg) === 'loading' ? 'true' : 'false'\"", button)
-    test.assertIn("'Hide transcript' : 'Show transcript'", button)
+    test.assertIn("t('Hide transcript') : t('Show transcript')", button)
     test.assertIn('class="transcript-loop"', button)
     region = block[block.index(':id="transcriptRegionId(msg)"') :]
     test.assertEqual(block.count(':id="transcriptRegionId(msg)"'), 1)
@@ -91,7 +91,7 @@ class TestBubbleMarkup(unittest.TestCase):
         self.assertIn(":aria-expanded=\"isTranscriptExpanded(msg) ? 'true' : 'false'\"", button)
         self.assertIn(':aria-controls="transcriptRegionId(msg)"', button)
         self.assertIn(":aria-busy=\"transcriptStatus(msg) === 'loading' ? 'true' : 'false'\"", button)
-        self.assertIn("'Hide transcript' : 'Show transcript'", button)
+        self.assertIn("t('Hide transcript') : t('Show transcript')", button)
         # The waveform glyph, a chevron up once the text is open, and a small dot
         # when the transcript failed; aria-expanded carries the state.
         self.assertIn('<svg v-else class="transcript-icon"', button)
@@ -172,7 +172,7 @@ class TestBubbleMarkup(unittest.TestCase):
         html = _html()
         pairs = re.findall(
             r'<p class="transcript-text[^\n]*v-if="selectedTranscript\(msg\)\.text"></p>\n'
-            r' *<p v-else class="transcript-note italic">No speech detected</p>',
+            r" *<p v-else class=\"transcript-note italic\">\{\{ t\('No speech detected'\) \}\}</p>",
             html,
         )
         self.assertEqual(len(pairs), 4)
@@ -200,7 +200,7 @@ class TestBubbleMarkup(unittest.TestCase):
         toggle = _between(html, '<button v-if="transcriptionState.enabled"', "</button>")
         self.assertIn('@click="toggleExpandAllTranscripts"', toggle)
         self.assertIn(":aria-pressed=", toggle)
-        self.assertIn("'Collapse all transcripts' : 'Expand all transcripts'", toggle)
+        self.assertIn("t('Collapse all transcripts') : t('Expand all transcripts')", toggle)
         # Archive status: a "Voice transcripts" row, the engine as a link or the
         # state in words as its value, and how to set one up when none is set.
         self.assertIn('<span v-else class="tg-row-value">{{ transcriptionSettingText }}</span>', html)
@@ -253,7 +253,7 @@ class TestBubbleMarkup(unittest.TestCase):
 # Behaviour, executed under node
 # ============================================================================
 
-PRELUDE = """
+PRELUDE = r"""
 "use strict";
 const assert = require('node:assert/strict');
 const ref = value => ({ value });
@@ -266,6 +266,7 @@ const mediaGalleryItems = ref([]);
 const selectedChat = ref({ ref: 'refA' });
 const toasts = [];
 const showToast = message => toasts.push(message);
+const t = (key, params) => key.replace(/\{(\w+)\}/g, (match, name) => params && params[name] != null ? String(params[name]) : match);
 const requests = [];
 let respond = () => ({ ok: true, json: async () => ({}) });
 const fetch = async (url, init) => { requests.push([url, (init && init.method) || 'GET']); return respond(url, init); };

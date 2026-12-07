@@ -24,7 +24,7 @@ def _status_line(*, listener: bool, in_progress: bool, stats_at: str | None, rol
     helpers = "\n".join(
         _extract_const_arrow_function(html, name, asynchronous=False) for name in ("backupHealthOf", "sidebarStatusNow")
     )
-    script = f"""
+    script = rf"""
 "use strict";
 const moment = {{ utc: iso => ({{ isBefore: other => Date.parse(iso) < other.t, t: Date.parse(iso) }}) }};
 const ref = value => ({{ value }});
@@ -36,6 +36,7 @@ const userRole = ref({json.dumps(role)});
 const statsData = ref({{ backup_in_progress: {json.dumps(in_progress)}, stats_calculated_at: {json.dumps(stats_at)} }});
 const formatStamp = () => 'STAMP';
 const formatAgo = () => 'AGO';
+const t = (key, params) => key.replace(/\{{(\w+)\}}/g, (match, name) => params && params[name] != null ? String(params[name]) : match);
 {helpers}
 const backupHealth = computed(() => backupHealthOf(
     lastBackupTime.value, statsData.value?.backup_in_progress, statsData.value?.stats_calculated_at));
@@ -109,12 +110,13 @@ def _status_problem(listeners: list[dict], *, stats_at: str = FINISHED) -> str:
     start = html.index("const statusProblem = computed(() => {")
     end = html.index("\n                })", start) + len("\n                })")
     data = {"backup": {"last_run": LAST, "in_progress": False}, "stats_calculated_at": stats_at, "listeners": listeners}
-    script = f"""
+    script = rf"""
 "use strict";
 const moment = {{ utc: iso => ({{ isBefore: other => Date.parse(iso) < other.t, t: Date.parse(iso) }}) }};
 const ref = value => ({{ value }});
 const computed = getter => ({{ get value() {{ return getter(); }} }});
 const statusData = ref({json.dumps(data)});
+const t = (key, params) => key.replace(/\{{(\w+)\}}/g, (match, name) => params && params[name] != null ? String(params[name]) : match);
 {helper}
 {html[start:end]}
 console.log(JSON.stringify(statusProblem.value));
