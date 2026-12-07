@@ -5942,3 +5942,32 @@ class TestArchivedChatsEntry(unittest.TestCase):
             prelude,
         )
         self.assertEqual(out, [False, True, False, False, True])
+
+
+def test_support_page_opens_only_from_the_menu_footer():
+    """Support is a main-menu page like Theme: the footer button is its only way in,
+    and the affiliate links come after a normal-size disclosure."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    footer = html[html.index('<div class="menu-footer">') :]
+    footer = footer[: footer.index("</div>")]
+    assert "@click=\"openMainMenuPage('support')\"" in footer
+    assert html.count("openMainMenuPage('support')") == 1
+    assert "support: 'Support this project'" in html
+
+    page = html[html.index("<template v-else-if=\"mainMenuPage === 'support'\">") :]
+    page = page[: page.index("</template>")]
+    assert ">Support this project</h2>" in page
+    for url in (
+        "https://github.com/sponsors/geiserx",
+        "https://github.com/GeiserX/CashPilot",
+        "https://geiserx.github.io/referrals/",
+    ):
+        assert f'href="{url}"' in page, url
+    disclosure = page.index("<strong>Disclosure.</strong>")
+    for affiliate in ("REFERRALCODE=ZETQINFOOMAB", "referralCode=QfZlHJ", "partner.pcloud.com/r/159820"):
+        assert page.index(affiliate) > disclosure, affiliate
+    assert "<sub>" not in page and "<small>" not in page
+    # Every link leaves the viewer in a new tab without handing it the opener.
+    links = re.findall(r"<a [^>]*>", page)
+    assert len(links) == 8
+    assert all('target="_blank" rel="noopener"' in a for a in links)

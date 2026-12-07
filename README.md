@@ -61,8 +61,21 @@ The full documentation is at [geiserx.github.io/Telegram-Archive](https://geiser
 - Operations: [Upgrading](https://geiserx.github.io/Telegram-Archive/operations/upgrading/), [Backing up the archive](https://geiserx.github.io/Telegram-Archive/operations/backup-and-restore/), [Import and maintenance tasks](https://geiserx.github.io/Telegram-Archive/operations/maintenance/), [Monitoring and troubleshooting](https://geiserx.github.io/Telegram-Archive/operations/troubleshooting/)
 - Reference: [Glossary](https://geiserx.github.io/Telegram-Archive/reference/glossary/), [Environment variables](https://geiserx.github.io/Telegram-Archive/reference/environment-variables/), [Command line and Python API](https://geiserx.github.io/Telegram-Archive/reference/cli/), [HTTP API](https://geiserx.github.io/Telegram-Archive/reference/api/)
 - [Development](https://geiserx.github.io/Telegram-Archive/development/) and the [Roadmap](https://geiserx.github.io/Telegram-Archive/roadmap/)
+- [Support this project](https://geiserx.github.io/Telegram-Archive/support/)
 
 Release notes are in the [changelog](https://github.com/GeiserX/Telegram-Archive/blob/main/docs/CHANGELOG.md). Open an [issue](https://github.com/GeiserX/Telegram-Archive/issues) for bugs and questions; the [troubleshooting page](https://geiserx.github.io/Telegram-Archive/operations/troubleshooting/#reporting-a-bug) says what to include. Report security problems through the [security policy](https://github.com/GeiserX/Telegram-Archive/blob/main/SECURITY.md), never in a public issue.
+
+## Support this project
+
+**Disclosure.** The hosting and storage links below are affiliate links: if you sign up through them, the maintainer earns a commission at no extra cost to you.
+
+- 20% off your first plan with the code `ZETQINFOOMAB` on a [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB), a Linux server that runs the Docker images.
+- $20 of starter credit on [Railway](https://railway.com?referralCode=QfZlHJ), which runs containers from Git or Docker.
+- 10 GB free on [pCloud](https://partner.pcloud.com/r/159820), encrypted cloud storage for an off-site copy of the archive.
+
+Every offer and every other way to help is on [geiserx.github.io/referrals](https://geiserx.github.io/referrals/). [CashPilot](https://github.com/GeiserX/CashPilot) is a self-hosted dashboard that earns passive income on machines you already have. What it earns depends on your country, ISP and hardware. Its sign-up links are referral links that also support these projects.
+
+A star on GitHub helps other people find the project. You can also back the work on [GitHub Sponsors](https://github.com/sponsors/geiserx), [Patreon](https://www.patreon.com/geiser) or [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).
 
 ## License
 
