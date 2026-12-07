@@ -25,6 +25,10 @@ _PRELUDE = (
     + """
 const viewerTimezone = { value: 'UTC' }
 const selectedChat = { value: { id: 7, ref: 'r7' } }
+const intlDate = (dateStr, options, fallbackFormat = '') => {
+  const when = moment.utc(dateStr).tz(viewerTimezone.value)
+  return fallbackFormat && when.isValid() ? when.format(fallbackFormat) : ''
+}
 const openRemovedReactions = { value: {} }
 """
 )

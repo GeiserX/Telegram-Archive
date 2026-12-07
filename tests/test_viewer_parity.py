@@ -442,7 +442,7 @@ def test_the_template_lets_the_native_menu_through_and_names_the_full_date() -> 
     assert '@contextmenu.prevent="openMessageMenu' not in html, "openMessageMenu decides when to prevent"
     head = _between(html, '<div class="message-menu-head">', "</div>")
     assert "formatDateTitle(messageMenu.msg.date)" in head, "today's messages showed the time twice"
-    assert 'role="menu" aria-label="Message actions"' in html
+    assert 'role="menu" :aria-label="t(\'Message actions\')"' in html
     assert "[() => messageMenu.value, () => closeMessageMenu()]" in html, "Back closes the menu"
 
 

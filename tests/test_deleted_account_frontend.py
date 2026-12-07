@@ -17,6 +17,7 @@ PRELUDE = """
 "use strict";
 const assert = require('node:assert/strict');
 const isGroupChatType = (type) => type === 'group' || type === 'supergroup';
+const t = key => key;
 """
 
 
@@ -79,20 +80,13 @@ assert.equal(isDeletedSender(null), false);
 def test_templates_show_the_tag_and_expose_the_helpers():
     html = _html()
     # The chat list row: the tag sits after the name, outside the truncated title.
-    assert re.search(
-        r'<span v-if="isKeptDeletedAccount\(chat\)" class="chat-row-sub deleted-account-tag"[^>]*>.*?Deleted account</span>',
-        html,
-    )
+    assert '<span v-if="isKeptDeletedAccount(chat)" class="chat-row-sub deleted-account-tag"' in html
+    assert "{{ t('Deleted account') }}" in html
     # A message-search hit in a deleted contact's chat: the crossed avatar and the same tag.
     assert '<template v-else-if="isDeletedChat(row.chat)">' in html
-    assert re.search(
-        r'<span v-if="isKeptDeletedAccount\(row\.chat\)" class="chat-row-sub deleted-account-tag"[^>]*>.*?Deleted account</span>',
-        html,
-    )
+    assert '<span v-if="isKeptDeletedAccount(row.chat)" class="chat-row-sub deleted-account-tag"' in html
     # A group bubble: the tag follows the sender's name.
-    assert re.search(
-        r'<span v-if="isDeletedSender\(msg\)" class="deleted-account-tag[^"]*"[^>]*>.*?Deleted account</span>', html
-    )
+    assert '<span v-if="isDeletedSender(msg)" class="deleted-account-tag' in html
     # The sender details dialog says it too.
     assert 'v-if="isDeletedSender(senderInfoMessage)"' in html
     for name in ("isDeletedChat", "isKeptDeletedAccount", "isDeletedSender"):

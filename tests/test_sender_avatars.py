@@ -555,7 +555,7 @@ class TestPeerColourContrast(unittest.TestCase):
             rule = html[html.index(selector) + 1 :]
             rule = rule[: rule.index("}")]
             assert "text-decoration: line-through;" in rule, selector
-        assert '<span class="diff-ins text-tg-ink">Underlined</span> was added' in html
+        assert "{{ t('Underlined') }}</span> {{ t('was added') }}" in html
         assert ">Green</span> was added" not in html
 
     def test_a_missing_file_reason_reads_in_a_deleted_bubble(self):

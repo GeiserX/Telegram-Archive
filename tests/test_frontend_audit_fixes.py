@@ -600,7 +600,7 @@ def test_notification_deep_link_resolves_a_chat_outside_the_loaded_page() -> Non
         [
             '"use strict";',
             "const assert = require('node:assert/strict');",
-            """
+            r"""
 const ref = value => ({ value });
 // The sidebar page: 50 non-archived chats, none of them the notification's target.
 // Notifications address chats by their opaque ref (chat ids stay out of URLs).
@@ -619,6 +619,7 @@ const topics = { value: [] };
 const selectTopic = async () => {};
 const nextTick = async () => {};
 const showToast = message => { toasts.push(message); };
+const t = (key, params) => key.replace(/\{(\w+)\}/g, (match, name) => params && params[name] != null ? String(params[name]) : match);
 const console = { error: () => {}, log: () => {} };
 const requested = [];
 const fetch = async url => {
@@ -1809,8 +1810,8 @@ def test_the_gallery_keeps_a_way_to_load_more_on_screen() -> None:
     html = INDEX_HTML.read_text(encoding="utf-8")
     sentinel = html[html.index('ref="mediaGallerySentinel"') :]
     sentinel = sentinel[: sentinel.index("</div>")]
-    assert ">Load more</button>" in sentinel
-    assert "Could not load more. Retry" in sentinel
+    assert ">{{ t('Load more') }}</button>" in sentinel
+    assert "{{ t('Could not load more. Retry') }}" in sentinel
     loader = html[html.index("const loadMediaGallery = async") :]
     loader = loader[: loader.index("const loadMediaCounts")]
     assert "nextTick(loadMoreMediaIfInView)" in loader

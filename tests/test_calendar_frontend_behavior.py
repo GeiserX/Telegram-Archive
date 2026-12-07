@@ -257,7 +257,7 @@ def test_jump_to_date_cancellation_and_latest_intent_win() -> None:
         [
             '"use strict";',
             "const assert = require('node:assert/strict');",
-            """
+            r"""
 const ref = value => ({ value });
 const selectedChat = ref({ id: 99, ref: 'opaque-cal-c' });
 const selectedDate = ref('2026-01-10');
@@ -276,11 +276,14 @@ const handleDatePickerKeydown = () => {};
 const document = { removeEventListener: () => {} };
 const resetCalendarAvailability = () => {};
 const nextTick = async callback => { if (callback) callback(); };
-const moment = {
-    utc: value => ({
-        tz: () => ({ format: () => value.slice(0, 10) }),
-    }),
+const momentSurface = value => {
+    const api = { format: () => value.slice(0, 10), locale: () => api };
+    return api;
 };
+const moment = {
+    utc: value => ({ tz: () => momentSurface(value) }),
+};
+const t = (key, params) => key.replace(/\{(\w+)\}/g, (match, name) => params && params[name] != null ? String(params[name]) : match);
 const deferredFetches = [];
 const fetch = (url, options) => {
     let resolve;

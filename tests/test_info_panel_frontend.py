@@ -46,6 +46,8 @@ const albums = new Map();
 const getAlbumForMessage = msg => albums.get(msg.id) || null;
 const formatBytes = bytes => `${bytes} B`;
 const formatCount = n => Number(n || 0).toLocaleString('en-US');
+const t = key => key;
+const plural = (count, one, many) => (Number(count) === 1 ? one : many).replace('{count}', formatCount(count));
 const isDeletedChat = chat => !!chat.deleted;
 const getMediaUrl = msg => msg.media?.url || '';
 const formatDuration = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;

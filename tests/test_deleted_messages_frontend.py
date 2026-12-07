@@ -37,9 +37,14 @@ const moment = momentBox.moment
 # What the folding helpers close over. ALBUMS maps a grouped_id to its rows.
 _FOLD_PRELUDE = (
     _MOMENT
-    + """
+    + r"""
 const viewerTimezone = { value: 'UTC' }
 const selectedChat = { value: { id: 7, ref: 'r7' } }
+const intlDate = (dateStr, options, fallbackFormat = '') => {
+  const when = moment.utc(dateStr).tz(viewerTimezone.value)
+  return fallbackFormat && when.isValid() ? when.format(fallbackFormat) : ''
+}
+const t = (key, params) => key.replace(/\{(\w+)\}/g, (match, name) => params && params[name] != null ? String(params[name]) : match)
 const messageSearchQuery = { value: '' }
 const messageSearchActive = () => !!messageSearchQuery.value
 const chatSearchHits = { value: [] }
@@ -96,7 +101,7 @@ class TestTheFoldedPill(unittest.TestCase):
         self.assertIn(':title="deletedNoticedTitle(msg)"', pill)
         self.assertIn("{{ deletedKindLabel(msg) }}", pill)
         self.assertIn("{{ deletedStamp(msg) }}", pill)
-        self.assertIn('<span class="deleted-pill-show">Show</span>', pill)
+        self.assertIn("""<span class="deleted-pill-show">{{ t('Show') }}</span>""", pill)
         self.assertIn('<path d="M3 6h18"/>', pill)  # the trash
         # The bubble renders only when the pill does not: the same row, never both.
         after = self.html[self.html.index("</button>", start) + len("</button>") :]
@@ -125,7 +130,7 @@ class TestTheFoldedPill(unittest.TestCase):
         self.assertEqual(
             self.html.count(
                 '<button type="button" class="deleted-hide" aria-expanded="true" '
-                '@click.stop="foldDeletedMessage(msg)">Hide</button>'
+                "@click.stop=\"foldDeletedMessage(msg)\">{{ t('Hide') }}</button>"
             ),
             2,
         )
@@ -133,7 +138,7 @@ class TestTheFoldedPill(unittest.TestCase):
         # In the "Deleted only" list the same place offers the way to the chat.
         self.assertEqual(
             self.html.count(
-                '<button type="button" class="deleted-hide" @click.stop="showDeletedInChat(msg)">Show in chat</button>'
+                '<button type="button" class="deleted-hide" @click.stop="showDeletedInChat(msg)">{{ t(\'Show in chat\') }}</button>'
             ),
             2,
         )
@@ -389,7 +394,7 @@ class TestTheDeletedOnlyMode(unittest.TestCase):
         menu = menu[: menu.index("<!-- Info panel toggle")]
         item = menu[menu.index('<button v-if="chatDeletedCount !== 0" type="button" @click="openDeletedOnly"') :]
         item = item[: item.index("</button>")]
-        self.assertIn('<span class="flex-1 text-left">Deleted messages</span>', item)
+        self.assertIn("""<span class="flex-1 text-left">{{ t('Deleted messages') }}</span>""", item)
         self.assertIn(
             '<span v-if="chatDeletedCount" class="info-action-count">{{ formatCount(chatDeletedCount) }}</span>', item
         )
@@ -412,7 +417,7 @@ class TestTheDeletedOnlyMode(unittest.TestCase):
         bar = self.html[self.html.index('<div v-if="deletedOnly && !showMediaGallery" class="deleted-filter-bar"') :]
         bar = bar[: bar.index("</div>")]
         self.assertIn('aria-pressed="true" @click="closeDeletedOnly"', bar)
-        self.assertIn('aria-label="Deleted only. Remove this filter"', bar)
+        self.assertIn(":aria-label=\"t('Deleted only. Remove this filter')\"", bar)
         self.assertIn('class="deleted-filter-x"', bar)
         # Closing the search, or opening another chat or topic, leaves the mode too.
         close = _setup_slice(self.html, "const closeChatSearch = async () =>")

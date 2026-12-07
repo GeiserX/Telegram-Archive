@@ -1146,6 +1146,7 @@ console.log(JSON.stringify(out))
 const METADATA_ONLY_TYPES = new Set()
 const MEDIA_TYPE_WORDS = {{ video: 'Video', audio: 'Audio', voice: 'Voice message' }}
 const sessionWord = {{ value: 'login' }}
+const t = (key) => key
 const formatBytes = (n) => `${{n}} B`
 const getExtendedMediaChip = () => null
 const isLockedAudio = () => false

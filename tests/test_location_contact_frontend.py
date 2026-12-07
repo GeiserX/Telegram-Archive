@@ -16,9 +16,13 @@ from telegram_archive.message_utils import METADATA_ONLY_MEDIA_TYPES
 
 _PRELUDE = (
     _MOMENT
-    + """
+    + r"""
 const viewerTimezone = { value: 'UTC' }
 const _senderInitialsCache = new Map()
+const ref = value => ({ value });
+const currentLocale = ref('en');
+const bcp47For = code => code;
+const t = (key, params) => key.replace(/\{(\w+)\}/g, (match, name) => params && params[name] != null ? String(params[name]) : match);
 """
 )
 
@@ -29,6 +33,7 @@ _DECLARATIONS = (
     "const isMetadataOnlyMedia = (msg) =>",
     "const cardPoint = (data) =>",
     "const openStreetMapUrl = (point) =>",
+    "const intlDate = (dateStr, options, fallbackFormat = '') =>",
     "const formatCardStamp = (iso, nowMs = Date.now()) =>",
     "const LIVE_LOCATION_FOREVER = ",
     "const locationCard = (msg, nowMs = Date.now()) =>",
@@ -164,12 +169,12 @@ class TestCards(unittest.TestCase):
 
     def test_an_ended_share_says_only_when_it_was_last_seen(self):
         self.assertEqual(self._live("2026-03-02T08:00:00"), ["Last position, updated yesterday at 12:14"])
-        self.assertEqual(self._live("2026-04-20T08:00:00"), ["Last position, updated 1 Mar 2026 at 12:14"])
+        self.assertEqual(self._live("2026-04-20T08:00:00"), ["Last position, updated Mar 1, 2026 at 12:14"])
 
     def test_a_share_until_turned_off(self):
         self.assertEqual(
             self._live("2026-04-20T08:00:00", period=2147483647),
-            ["Last position, updated 1 Mar 2026 at 12:14", "Sharing until turned off"],
+            ["Last position, updated Mar 1, 2026 at 12:14", "Sharing until turned off"],
         )
 
     def test_a_live_card_never_says_live_now(self):
@@ -323,6 +328,7 @@ const mediaMissingReason = (msg) => (msg.mediaLoadFailed ? 'missing' : 'pending'
 const MISSING_REASONS = { missing: 'missing from the archive disk', pending: 'not downloaded yet' }
 const formatBytes = () => ''
 const getMediaDisplayName = (media) => media.file_name
+const t = (key) => key
 """
         out = _run_setup_program(
             html,
@@ -433,10 +439,13 @@ class TestCardMarkupAndColours(unittest.TestCase):
         self.assertIn("transform: translate(-50%, -100%);", pin)
 
     def test_screen_readers_get_a_label_for_every_control(self):
-        self.assertIn(':aria-label="card.url ? `${card.label}. Open on OpenStreetMap` : null"', self.markup)
-        self.assertIn('aria-label="Copy coordinates"', self.markup)
-        self.assertIn(':aria-label="`Call ${card.phone}`"', self.markup)
-        self.assertIn('aria-label="Copy phone number"', self.markup)
+        self.assertIn(
+            """:aria-label="card.url ? `${card.label}. ${t('Open on OpenStreetMap')}` : null\"""",
+            self.markup,
+        )
+        self.assertIn(''':aria-label="t('Copy coordinates')"''', self.markup)
+        self.assertIn(''':aria-label="t('Call {phone}', { phone: card.phone })"''', self.markup)
+        self.assertIn(''':aria-label="t('Copy phone number')"''', self.markup)
         # The pin and the initials disc are decoration: the title and the name say it.
         self.assertIn('<span class="geo-card-pin" aria-hidden="true">', self.markup)
         self.assertIn(
@@ -445,5 +454,5 @@ class TestCardMarkupAndColours(unittest.TestCase):
         )
 
     def test_copy_toasts_say_what_was_copied(self):
-        self.assertIn("copyText(card.coordinates, 'Coordinates copied')", self.markup)
-        self.assertIn("copyText(card.phone, 'Phone copied')", self.markup)
+        self.assertIn("copyText(card.coordinates, t('Coordinates copied'))", self.markup)
+        self.assertIn("copyText(card.phone, t('Phone copied'))", self.markup)

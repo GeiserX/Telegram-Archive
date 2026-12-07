@@ -605,9 +605,9 @@ class TestViewerOpensTheFeedForOneChat(unittest.TestCase):
 
 class TestViewerTemplate(unittest.TestCase):
     def test_the_chat_menu_entry_sits_under_edited_messages(self) -> None:
-        start = HTML.index('<div v-if="chatMenuOpen" role="group" aria-label="More actions"')
+        start = HTML.index('<div v-if="chatMenuOpen" role="group" :aria-label="t(\'More actions\')"')
         menu = HTML[start : HTML.index("toggleExpandAllTranscripts", start)]
-        self.assertIn("What changed in this chat", menu)
+        self.assertIn("{{ t('What changed in this chat') }}", menu)
         self.assertLess(menu.index("openEditedOnly"), menu.index("openChangesFeedForChat('menu')"))
         self.assertLess(menu.index("openChangesFeedForChat('menu')"), menu.index("exportChat()"))
 
@@ -631,4 +631,4 @@ class TestViewerTemplate(unittest.TestCase):
         self.assertIn('@click="widenChangesFeed"', bar)
         self.assertIn('aria-pressed="true"', bar)
         self.assertIn("{{ changesChat.title }}", bar)
-        self.assertIn("if (changesChat.value) return `Nothing changed in this chat ${period.words}`", HTML)
+        self.assertIn("t('Nothing changed in this chat {period}', { period: t(period.words) })", HTML)

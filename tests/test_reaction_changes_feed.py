@@ -204,7 +204,7 @@ class TestTheRoute:
 
 HTML = INDEX_HTML.read_text(encoding="utf-8")
 
-_PRELUDE = """
+_PRELUDE = r"""
 const ref = (value) => ({ value })
 const computed = (fn) => ({ get value() { return fn() } })
 const nextTick = (fn) => Promise.resolve().then(fn)
@@ -252,6 +252,7 @@ const chatMenuButton = ref(null)
 const noDownload = ref(false)
 const formatCount = (n) => String(n)
 const formatReactionEmoji = (emoji) => emoji
+const t = (key, params) => key.replace(/\{(\w+)\}/g, (match, name) => params && params[name] != null ? String(params[name]) : match)
 const settle = () => new Promise(r => setTimeout(r, 0))
 const sinceOf = (url) => new URLSearchParams(url.split('?')[1]).get('since')
 const params = (url) => Object.fromEntries(new URLSearchParams(url.split('?')[1]))
