@@ -6,9 +6,9 @@ Tools and discounts that pair well with Telegram Archive, from a server to run t
 
 | Tool | How it helps | Discount / code |
 |---|---|---|
-| [pCloud](https://partner.pcloud.com/r/159820) | Cloud storage for an off-site copy of the archive. Encrypt the copy before you upload it: it holds the Telegram session files, which give full access to the account. | Up to 10 GB free, then lifetime or yearly plans |
+| [pCloud](https://partner.pcloud.com/r/159820) | Off-site encrypted cloud storage for your Telegram archives. Encrypt the copy before you upload it: it holds the Telegram session files, which give full access to the account. | — |
 | [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB) | A Linux server that runs the backup and the viewer with Docker | **Up to 20% off** your first 12+ month plan (new customers), code `ZETQINFOOMAB` |
-| [Railway](https://railway.com?referralCode=QfZlHJ) | Runs the containers as a managed service, from Git or Docker | **$20 credit** when you sign up through this link and upgrade to a paid plan |
+| [Railway](https://railway.com?referralCode=QfZlHJ) | Runs the containers as a managed service, from Git or Docker | **$20 credit** when you upgrade to a paid plan |
 
 ## Companion projects
 

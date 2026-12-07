@@ -69,9 +69,9 @@ Release notes are in the [changelog](https://github.com/GeiserX/Telegram-Archive
 
 If you are self-hosting Telegram Archive or keeping an off-site copy of your archive, these tools and discounts pair well with it:
 
-- **[pCloud](https://partner.pcloud.com/r/159820)** — off-site cloud storage for a copy of the archive, up to 10 GB free. Encrypt the copy before you upload it: it holds the Telegram session files.
+- **[pCloud](https://partner.pcloud.com/r/159820)** — off-site encrypted cloud storage for your Telegram archives. Encrypt the copy before you upload it: it holds the Telegram session files.
 - **[Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB)** — a Linux server to run the backup and the viewer with Docker; **up to 20% off** your first 12+ month plan (new customers) with code `ZETQINFOOMAB`.
-- **[Railway](https://railway.com?referralCode=QfZlHJ)** — runs the containers as a managed service from Git or Docker; **$20 credit** when you sign up through this link and upgrade to a paid plan.
+- **[Railway](https://railway.com?referralCode=QfZlHJ)** — runs the containers as a managed service from Git or Docker; **$20 credit** when you upgrade to a paid plan.
 - **[CashPilot](https://github.com/GeiserX/CashPilot)** — another project by the same author: a self-hosted dashboard that puts idle homelab hardware to work.
 - More tools and discounts across GeiserX projects: **[geiserx.github.io/referrals](https://geiserx.github.io/referrals/)**.
 
