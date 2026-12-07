@@ -547,7 +547,7 @@
   "Voice": "Voz",
   "Voice message": "Mensaje de voz",
   "Voice messages": "Mensajes de voz",
-  "Voice messages can be transcribed automatically. Point": "Los mensajes de voz se pueden transcribir automáticamente. Apunta",
+  "Voice messages can be transcribed automatically. Point {setting} at an {link} server.": "Los mensajes de voz se pueden transcribir automáticamente. Configura {setting} con la dirección de un servidor {link}.",
   "Voice transcripts": "Transcripciones de voz",
   "Waiting": "En espera",
   "was added": "se añadió",
@@ -605,5 +605,8 @@
   "{minutes} minutes ago": "hace {minutes} minutos",
   "{month}, choose a month or a year": "{month}, elegir un mes o un año",
   "{weekday} at {time}": "{weekday} a las {time}",
-  "{year}, back to the days": "{year}, volver a los días"
+  "{year}, back to the days": "{year}, volver a los días",
+  "Videos and voice messages play in the page, with a link to each file.": "Los vídeos y los mensajes de voz se reproducen en la página, con un enlace a cada archivo.",
+  "Each file is a link, as Telegram Desktop exports it.": "Cada archivo es un enlace, como lo exporta Telegram Desktop.",
+  "matched in its transcript": "coincide en su transcripción"
 }

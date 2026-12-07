@@ -66,7 +66,7 @@ def _assert_accessible_toggle(test: unittest.TestCase, block: str) -> None:
     test.assertIn(":aria-expanded=\"isTranscriptExpanded(msg) ? 'true' : 'false'\"", button)
     test.assertIn(':aria-controls="transcriptRegionId(msg)"', button)
     test.assertIn(":aria-busy=\"transcriptStatus(msg) === 'loading' ? 'true' : 'false'\"", button)
-    test.assertIn("'Hide transcript' : 'Show transcript'", button)
+    test.assertIn("t('Hide transcript') : t('Show transcript')", button)
     test.assertIn('class="transcript-loop"', button)
     region = block[block.index(':id="transcriptRegionId(msg)"') :]
     test.assertEqual(block.count(':id="transcriptRegionId(msg)"'), 1)
@@ -91,7 +91,7 @@ class TestBubbleMarkup(unittest.TestCase):
         self.assertIn(":aria-expanded=\"isTranscriptExpanded(msg) ? 'true' : 'false'\"", button)
         self.assertIn(':aria-controls="transcriptRegionId(msg)"', button)
         self.assertIn(":aria-busy=\"transcriptStatus(msg) === 'loading' ? 'true' : 'false'\"", button)
-        self.assertIn("'Hide transcript' : 'Show transcript'", button)
+        self.assertIn("t('Hide transcript') : t('Show transcript')", button)
         # The waveform glyph, a chevron up once the text is open, and a small dot
         # when the transcript failed; aria-expanded carries the state.
         self.assertIn('<svg v-else class="transcript-icon"', button)
@@ -170,8 +170,13 @@ class TestBubbleMarkup(unittest.TestCase):
     def test_a_done_transcript_with_no_text_says_no_speech_detected(self):
         """Silence comes back as an empty text; the bubble says so in the error states' grey, as the official apps do."""
         html = _html()
-        self.assertEqual(html.count("{{ t('No speech detected') }}"), 4)
-        self.assertEqual(4, html.count('class="transcript-text text-sm'))
+        pairs = re.findall(
+            r'<p class="transcript-text[^\n]*v-if="selectedTranscript\(msg\)\.text"></p>\n'
+            r" *<p v-else class=\"transcript-note italic\">\{\{ t\('No speech detected'\) \}\}</p>",
+            html,
+        )
+        self.assertEqual(len(pairs), 4)
+        self.assertEqual(len(pairs), html.count('class="transcript-text text-sm'))
         # The same 13px time-coloured style as the failed and skipped reasons,
         # never the warning colour.
         self.assertIn('class="transcript-note">{{ transcriptErrorText(msg) }}</p>', html)

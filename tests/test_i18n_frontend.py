@@ -115,6 +115,9 @@ const t = key => key === 'Search' ? 'Buscar' : key;
         + """
 assert.equal(getChatName({ type: 'private', first_name: 'Search' }), 'Search');
 assert.equal(getChatName({ type: 'private', title: 'Search' }), 'Search');
+for (const type of ['group', 'supergroup', 'channel']) {
+  assert.equal(getChatName({ type, title: 'Search' }), 'Search', type);
+}
 """
     )
     _run_node(script)
@@ -226,13 +229,244 @@ const t = key => key === 'Search' ? 'Buscar' : key;
 """
         + _extract_const_arrow_function(html, "getChatName", asynchronous=False)
         + """
-const folder = { title: 'Search' };
-const chat = { title: 'Search' };
-const root = mount('<div><h3>{{ getChatName(chat) }}</h3><span>{{ folder.title }}</span></div>',
-    () => ({ getChatName, folder, chat, t }));
+const folder = { title: 'Search', emoticon: '', chat_count: 2 };
+const person = { type: 'private', first_name: 'Search' };
+const group = { type: 'group', title: 'Search' };
+const template = '<div><h3>{{ getChatName(person) }}</h3><h3>{{ getChatName(group) }}</h3><span>'
+    + FOLDER_LABEL + '</span></div>';
+const root = mount(template, () => ({ getChatName, folder, person, group, t }));
 const texts = walk(root).filter((n) => typeof n.text === 'string' && n.text.trim()).map((n) => n.text.trim());
-console.log(JSON.stringify(texts));
+console.log(JSON.stringify(texts.slice(0, 3)));
+"""
+    )
+    # The folder tab's own label markup, as shipped (emoticon span + title).
+    start = html.index('<span v-if="folder.emoticon"')
+    folder_label = html[start : html.index("{{ folder.title }}", start) + len("{{ folder.title }}")]
+    script = script.replace("FOLDER_LABEL", json.dumps(folder_label))
+    out = json.loads(_run_node_output(script))
+    assert out == ["Search", "Search", "Search"], "a private chat, a group and a folder keep their archived name"
+
+
+def _locale_race_script(html: str, body: str) -> str:
+    return (
+        """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const currentLocale = ref('en');
+let i18nData = {};
+let uiLocaleRequest = 0;
+const uiLanguagesData = [{ code: 'en' }, { code: 'es' }, { code: 'zh-hans' }];
+const I18N_RTL = new Set();
+const bcp47For = code => code || 'en';
+const document = { documentElement: { lang: 'en', dir: 'ltr' } };
+const console = { warn() {} };
+const pending = {};
+const fetch = (url) => new Promise((resolve) => { pending[url.split('/').pop()] = resolve; });
+const answer = (file, ok, data) => pending[file]({ ok, status: ok ? 200 : 404, json: async () => data });
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+"""
+        + _extract_const_arrow_function(html, "applyUiLocale", asynchronous=True)
+        + "\n(async () => {\n"
+        + body
+        + "\n})().catch((error) => { process.stderr.write(String(error.stack) + '\\n'); process.exit(1); });\n"
+    )
+
+
+def test_a_late_dictionary_never_overrides_a_newer_choice() -> None:
+    """A slow fetch (ok or failed) that ends after a newer pick changes nothing."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    _run_node(
+        _locale_race_script(
+            html,
+            """
+// Spanish is slow; English is picked meanwhile.
+const slowSpanish = applyUiLocale('es');
+await applyUiLocale('en');
+answer('es.json', true, { Search: 'Buscar' });
+await slowSpanish;
+assert.equal(currentLocale.value, 'en', 'English stays');
+assert.deepEqual(i18nData, {});
+assert.equal(document.documentElement.lang, 'en');
+
+// Spanish will fail; Simplified Chinese is picked meanwhile and loads first.
+const failingSpanish = applyUiLocale('es');
+const chinese = applyUiLocale('zh-hans');
+answer('zh-hans.json', true, { Search: '搜索' });
+await chinese;
+answer('es.json', false, null);
+await failingSpanish;
+assert.equal(currentLocale.value, 'zh-hans', 'a late failure does not fall back to English');
+assert.deepEqual(i18nData, { Search: '搜索' });
+assert.equal(document.documentElement.lang, 'zh-hans');
+
+// A late success after a newer dictionary loaded.
+const lateSpanish = applyUiLocale('es');
+const chineseAgain = applyUiLocale('zh-hans');
+answer('zh-hans.json', true, { Search: '搜索' });
+await chineseAgain;
+answer('es.json', true, { Search: 'Buscar' });
+await lateSpanish;
+await tick();
+assert.equal(currentLocale.value, 'zh-hans');
+assert.deepEqual(i18nData, { Search: '搜索' });
+""",
+        )
+    )
+
+
+def test_calendar_week_starts_where_the_language_starts_it() -> None:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    _run_node(
+        """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const currentLocale = ref('en');
+const bcp47For = code => code || 'en';
+"""
+        + _extract_const_arrow_function(html, "buildFlatpickrLocale", asynchronous=False)
+        + """
+assert.equal(buildFlatpickrLocale().firstDayOfWeek, 0, 'English starts on Sunday, as before');
+currentLocale.value = 'es';
+assert.equal(buildFlatpickrLocale().firstDayOfWeek, 1, 'Spanish starts on Monday');
+assert.equal(buildFlatpickrLocale().weekdays.longhand[1], 'lunes');
+"""
+    )
+
+
+def test_an_open_calendar_follows_a_language_change() -> None:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    start = html.index("watch(currentLocale, () => {")
+    watcher = html[start : html.index("\n                })", start) + len("\n                })")]
+    _run_node(
+        """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const currentLocale = ref('en');
+let callback = null;
+const watch = (source, fn) => { assert.equal(source, currentLocale); callback = fn; };
+let flatpickrInstance = null;
+const buildFlatpickrLocale = () => ({ code: currentLocale.value });
+"""
+        + watcher
+        + """
+callback();
+const calls = [];
+flatpickrInstance = { set: (key, value) => calls.push([key, value]) };
+currentLocale.value = 'es';
+callback();
+assert.deepEqual(calls, [['locale', { code: 'es' }]]);
+"""
+    )
+
+
+def test_plural_counts_are_grouped() -> None:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    prelude = r"""
+const ref = value => ({ value });
+const currentLocale = ref('en');
+const bcp47For = code => code;
+const t = (key, params) => key.replace(/\{(\w+)\}/g, (match, name) => params && params[name] != null ? String(params[name]) : match);
+"""
+    out = _run_setup_helpers(
+        html,
+        ("const formatCount = (n) =>", "const plural = (count, one, many) =>"),
+        "[plural(12345, '{count} message', '{count} messages'), plural(1, '{count} message', '{count} messages'),"
+        " plural('1', '{count} chat', '{count} chats')]",
+        prelude=prelude,
+    )
+    assert out == ["12,345 messages", "1 message", "1 chat"]
+
+
+def test_a_malformed_dictionary_value_falls_back_to_english() -> None:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    _run_node(
+        """
+"use strict";
+const assert = require("node:assert/strict");
+const ref = value => ({ value });
+const currentLocale = ref('es');
+const i18nData = { 'No results': 42, '{count} results': ['x'], 'Search': null };
+"""
+        + _extract_const_arrow_function(html, "t", asynchronous=False)
+        + """
+assert.equal(t('No results'), 'No results');
+assert.equal(t('{count} results', { count: 3 }), '3 results');
+assert.equal(t('Search'), 'Search');
+assert.equal(t('constructor'), 'constructor', 'an inherited property is not an entry');
+"""
+    )
+
+
+def test_transcription_nudge_is_one_sentence_in_every_language() -> None:
+    from test_linked_message_frontend import _VUE_RUNTIME
+    from test_sidebar_status_frontend import _run_node_output
+
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    key = "Voice messages can be transcribed automatically. Point {setting} at an {link} server."
+    for code in ("en", "es", "zh-hans", "zh-hant"):
+        data = json.loads((I18N_ROOT / f"{code}.json").read_text(encoding="utf-8"))
+        assert "Voice messages can be transcribed automatically. Point" not in data, code
+        assert "{setting}" in data[key] and "{link}" in data[key], code
+    nudge = html[html.index('<div v-if="transcriptNudgeVisible"') :]
+    nudge = nudge[: nudge.index('<button type="button" @click="dismissTranscriptNudge"')]
+    span = nudge[nudge.index('<span class="min-w-0 flex-1">') : nudge.rindex("</span>") + len("</span>")]
+    assert "v-html" not in span
+    es = json.loads(ES.read_text(encoding="utf-8"))
+    script = (
+        _VUE_RUNTIME
+        + "const ES = "
+        + json.dumps(es, ensure_ascii=False)
+        + ";\nconst t = (key) => typeof ES[key] === 'string' ? ES[key] : key;\n"
+        + _extract_const_arrow_function(html, "splitPlaceholders", asynchronous=False)
+        + "\nconst root = mount("
+        + json.dumps(span)
+        + """, () => ({ t, splitPlaceholders }));
+const nodes = walk(root);
+const text = nodes.filter((n) => n.tag !== '#comment' && n.text).map((n) => n.text).join('');
+const tags = nodes.filter((n) => n.tag === 'code' || n.tag === 'a').map((n) => n.tag);
+console.log(JSON.stringify({ text: text.replace(/\\s+/g, ' ').trim(), tags }));
 """
     )
     out = json.loads(_run_node_output(script))
-    assert out == ["Search", "Search"]
+    assert out["text"] == (
+        "Los mensajes de voz se pueden transcribir automáticamente. "
+        "Configura TRANSCRIPTION_URL con la dirección de un servidor akou."
+    )
+    assert out["tags"] == ["code", "a"]
+
+
+def test_interface_strings_go_through_the_dictionary() -> None:
+    """Menu labels, toasts, aria labels and helper text left as bare English."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    for label in (
+        "Copy text",
+        "Copy message link",
+        "Download media",
+        "Go to replied message",
+        "Open forwarded from",
+        "Open edit history",
+        "Sender info",
+        "Message info",
+    ):
+        assert f"label: '{label}'" not in html, label
+        assert f"label: t('{label}')" in html, label
+    for done in ("Message copied", "Username copied", "Telegram ID copied", "Path copied", "Token copied"):
+        assert f", '{done}')" not in html, done
+        assert f", t('{done}'))" in html, done
+    for bare in (
+        "'Opening the file' :",
+        "'Could not open the file' :",
+        "|| 'Could not ask for a transcript'",
+        "exportPlayers ? 'Videos",
+        "|| 'You' }}",
+        "}} at {{",
+        "? 'Hide transcript' : 'Show transcript'",
+        "? 'Search results' :",
+        "? 'Archived Chats' : 'Back'",
+        "</span> · matched in its transcript",
+    ):
+        assert bare not in html, bare
+    assert html.count("t('Hide transcript') : t('Show transcript')") == 6

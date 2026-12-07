@@ -547,7 +547,7 @@
   "Voice": "语音",
   "Voice message": "语音消息",
   "Voice messages": "语音消息",
-  "Voice messages can be transcribed automatically. Point": "语音消息可自动转录。请将",
+  "Voice messages can be transcribed automatically. Point {setting} at an {link} server.": "语音消息可以自动转录。请将 {setting} 指向一个 {link} 服务器。",
   "Voice transcripts": "语音转录",
   "Waiting": "等待中",
   "was added": "已添加",
@@ -605,5 +605,8 @@
   "{minutes} minutes ago": "{minutes} 分钟前",
   "{month}, choose a month or a year": "{month}，选择月份或年份",
   "{weekday} at {time}": "{weekday} {time}",
-  "{year}, back to the days": "{year}，返回日期"
+  "{year}, back to the days": "{year}，返回日期",
+  "Videos and voice messages play in the page, with a link to each file.": "视频和语音消息在页面内播放，并附有每个文件的链接。",
+  "Each file is a link, as Telegram Desktop exports it.": "每个文件都是一个链接，与 Telegram Desktop 的导出方式相同。",
+  "matched in its transcript": "在其转录文本中匹配"
 }

@@ -547,7 +547,7 @@
   "Voice": "Voice",
   "Voice message": "Voice message",
   "Voice messages": "Voice messages",
-  "Voice messages can be transcribed automatically. Point": "Voice messages can be transcribed automatically. Point",
+  "Voice messages can be transcribed automatically. Point {setting} at an {link} server.": "Voice messages can be transcribed automatically. Point {setting} at an {link} server.",
   "Voice transcripts": "Voice transcripts",
   "Waiting": "Waiting",
   "was added": "was added",
@@ -605,5 +605,8 @@
   "{minutes} minutes ago": "{minutes} minutes ago",
   "{month}, choose a month or a year": "{month}, choose a month or a year",
   "{weekday} at {time}": "{weekday} at {time}",
-  "{year}, back to the days": "{year}, back to the days"
+  "{year}, back to the days": "{year}, back to the days",
+  "Videos and voice messages play in the page, with a link to each file.": "Videos and voice messages play in the page, with a link to each file.",
+  "Each file is a link, as Telegram Desktop exports it.": "Each file is a link, as Telegram Desktop exports it.",
+  "matched in its transcript": "matched in its transcript"
 }

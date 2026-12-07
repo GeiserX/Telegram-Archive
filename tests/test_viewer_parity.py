@@ -240,6 +240,7 @@ const copyText = () => {};
 const copyMessageLink = () => {};
 const getMediaUrl = () => null;
 const isVideoMedia = () => false;
+const t = key => key;
 const openMedia = () => {};
 const noDownload = ref(false);
 const mediaDownloadUrl = url => url;

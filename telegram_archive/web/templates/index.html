@@ -7499,7 +7499,7 @@
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
                             </button>
                             <div class="min-w-0 flex-1">
-                                <h3 class="list-back-title truncate">{{ currentNav.filter === 'archived' ? 'Archived Chats' : 'Back' }}</h3>
+                                <h3 class="list-back-title truncate">{{ currentNav.filter === 'archived' ? t('Archived Chats') : t('Back') }}</h3>
                                 <p v-if="currentNav.filter === 'archived' && !searchActive" class="list-back-sub">{{ plural(archivedCount, '{count} chat', '{count} chats') }}</p>
                             </div>
                         </div>
@@ -7565,7 +7565,7 @@
                             <!-- While searching, the list is ONE listbox with two sections, Chats then
                                  Messages: the input's aria-controls/aria-activedescendant point in here. -->
                             <div :role="searchActive ? 'listbox' : null" :id="searchActive ? 'search-results' : null"
-                                :aria-label="searchActive ? 'Search results' : null">
+                                :aria-label="searchActive ? t('Search results') : null">
                             <!-- The Chats section only when a chat title matches: an empty
                                  section would push the message hits down for nothing. -->
                             <div v-if="searchActive && filteredChats.length" role="presentation" class="px-3 pt-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-tg-muted flex justify-between">
@@ -7684,7 +7684,7 @@
                                              row says what it is (a recording) and where the words
                                              were found, so it keeps the two lines of its neighbours. The
                                              search answer carries no excerpt of the transcript. -->
-                                        <template v-if="row.matched_in === 'transcript' && !(row.text || '').trim()"><span class="inline-flex items-center gap-1 align-[-2px] font-medium text-tg-ink"><svg class="w-3.5 h-3.5 text-tg-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10v4"/><path d="M6.5 7v10"/><path d="M10 9.5v5"/><path d="M14 8h7"/><path d="M14 12h7"/><path d="M14 16h4"/></svg>{{ t('Recording') }}</span> · matched in its transcript</template>
+                                        <template v-if="row.matched_in === 'transcript' && !(row.text || '').trim()"><span class="inline-flex items-center gap-1 align-[-2px] font-medium text-tg-ink"><svg class="w-3.5 h-3.5 text-tg-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10v4"/><path d="M6.5 7v10"/><path d="M10 9.5v5"/><path d="M14 8h7"/><path d="M14 12h7"/><path d="M14 16h4"/></svg>{{ t('Recording') }}</span> · {{ t('matched in its transcript') }}</template>
                                         <template v-else><span dir="auto" v-html="searchSnippetHtml(row.text)"></span>
                                         <span v-if="row.matched_in === 'transcript'" class="inline-flex items-center gap-1 ms-1 align-[-2px] text-[13px] font-medium text-tg-muted" :title="t('Matched in the transcript')"><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10v4"/><path d="M6.5 7v10"/><path d="M10 9.5v5"/><path d="M14 8h7"/><path d="M14 12h7"/><path d="M14 16h4"/></svg>transcript</span></template>
                                     </p>
@@ -8154,10 +8154,8 @@
                     <div v-if="transcriptNudgeVisible" role="note" class="archive-bar">
                         <span class="archive-bar-line" aria-hidden="true"></span>
                         <svg class="archive-bar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10v4"/><path d="M6.5 7v10"/><path d="M10 9.5v5"/><path d="M14 8h7"/><path d="M14 12h7"/><path d="M14 16h4"/></svg>
-                        <span class="min-w-0 flex-1">{{ t('Voice messages can be transcribed automatically. Point') }}
-                            <code class="text-[13px]">TRANSCRIPTION_URL</code> at an
-                            <a href="https://github.com/GeiserX/akou" target="_blank" rel="noopener noreferrer"
-                                class="text-tg-accent-soft hover:underline">akou</a> server.</span>
+                        <span class="min-w-0 flex-1"><template v-for="(part, index) in splitPlaceholders(t('Voice messages can be transcribed automatically. Point {setting} at an {link} server.'))" :key="index"><code v-if="part.slot === 'setting'" class="text-[13px]">TRANSCRIPTION_URL</code><a v-else-if="part.slot === 'link'" href="https://github.com/GeiserX/akou" target="_blank" rel="noopener noreferrer"
+                                class="text-tg-accent-soft hover:underline">akou</a><template v-else>{{ part.text }}</template></template></span>
                         <button type="button" @click="dismissTranscriptNudge" :aria-label="t('Dismiss')" :title="t('Dismiss')"
                             class="tg-icon-btn -mr-2">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
@@ -8878,8 +8876,8 @@
                                                         :aria-expanded="isTranscriptExpanded(msg) ? 'true' : 'false'"
                                                         :aria-controls="transcriptRegionId(msg)"
                                                         :aria-busy="transcriptStatus(msg) === 'loading' ? 'true' : 'false'"
-                                                        :aria-label="isTranscriptExpanded(msg) ? 'Hide transcript' : 'Show transcript'"
-                                                        :title="isTranscriptExpanded(msg) ? 'Hide transcript' : 'Show transcript'">
+                                                        :aria-label="isTranscriptExpanded(msg) ? t('Hide transcript') : t('Show transcript')"
+                                                        :title="isTranscriptExpanded(msg) ? t('Hide transcript') : t('Show transcript')">
                                                         <svg v-if="transcriptStatus(msg) === 'loading'" class="transcript-loop" aria-hidden="true"
                                                             viewBox="0 0 32 32" preserveAspectRatio="none">
                                                             <rect x="1" y="1" width="30" height="30" rx="7" ry="7" pathLength="100"/>
@@ -9070,8 +9068,8 @@
                                                     :aria-expanded="isTranscriptExpanded(msg) ? 'true' : 'false'"
                                                     :aria-controls="transcriptRegionId(msg)"
                                                     :aria-busy="transcriptStatus(msg) === 'loading' ? 'true' : 'false'"
-                                                    :aria-label="isTranscriptExpanded(msg) ? 'Hide transcript' : 'Show transcript'"
-                                                    :title="isTranscriptExpanded(msg) ? 'Hide transcript' : 'Show transcript'">
+                                                    :aria-label="isTranscriptExpanded(msg) ? t('Hide transcript') : t('Show transcript')"
+                                                    :title="isTranscriptExpanded(msg) ? t('Hide transcript') : t('Show transcript')">
                                                     <svg v-if="transcriptStatus(msg) === 'loading'" class="transcript-loop" aria-hidden="true"
                                                         viewBox="0 0 32 32" preserveAspectRatio="none">
                                                         <rect x="1" y="1" width="30" height="30" rx="7" ry="7" pathLength="100"/>
@@ -9185,8 +9183,8 @@
                                                     :aria-expanded="isTranscriptExpanded(msg) ? 'true' : 'false'"
                                                     :aria-controls="transcriptRegionId(msg)"
                                                     :aria-busy="transcriptStatus(msg) === 'loading' ? 'true' : 'false'"
-                                                    :aria-label="isTranscriptExpanded(msg) ? 'Hide transcript' : 'Show transcript'"
-                                                    :title="isTranscriptExpanded(msg) ? 'Hide transcript' : 'Show transcript'">
+                                                    :aria-label="isTranscriptExpanded(msg) ? t('Hide transcript') : t('Show transcript')"
+                                                    :title="isTranscriptExpanded(msg) ? t('Hide transcript') : t('Show transcript')">
                                                     <svg v-if="transcriptStatus(msg) === 'loading'" class="transcript-loop" aria-hidden="true"
                                                         viewBox="0 0 32 32" preserveAspectRatio="none">
                                                         <rect x="1" y="1" width="30" height="30" rx="7" ry="7" pathLength="100"/>
@@ -9660,7 +9658,7 @@
                         <div v-if="selectedChat.username" class="tg-fact">
                             <svg class="info-fact-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></svg>
                             <div class="tg-fact-text">
-                                <button type="button" @click="copyText('@' + selectedChat.username, 'Username copied')"
+                                <button type="button" @click="copyText('@' + selectedChat.username, t('Username copied'))"
                                     class="tg-fact-value hit-40 text-left break-all text-tg-accent-soft hover:underline" :title="t('Copy username')">@{{ selectedChat.username }}</button>
                                 <span class="tg-fact-label">{{ t('Username') }}</span>
                             </div>
@@ -9671,7 +9669,7 @@
                                 <span class="tg-fact-value info-id">{{ selectedChat.id }}</span>
                                 <span class="tg-fact-label">{{ t('Telegram ID') }}</span>
                             </div>
-                            <button type="button" @click="copyText(String(selectedChat.id), 'Telegram ID copied')"
+                            <button type="button" @click="copyText(String(selectedChat.id), t('Telegram ID copied'))"
                                 class="tg-icon-btn" :aria-label="t('Copy Telegram ID')" :title="t('Copy Telegram ID')">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>
                             </button>
@@ -9792,7 +9790,7 @@
                             <div class="tg-fact">
                                 <svg class="info-fact-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>
                                 <div class="tg-fact-text">
-                                    <span v-if="isOwnMessage(infoPanelMessage)" class="tg-fact-value">{{ senderAccountLabel(infoPanelMessage) || 'You' }}</span>
+                                    <span v-if="isOwnMessage(infoPanelMessage)" class="tg-fact-value">{{ senderAccountLabel(infoPanelMessage) || t('You') }}</span>
                                     <button v-else type="button" @click="openSenderInfo(infoPanelMessage, $event)"
                                         class="tg-fact-value hit-40 text-left text-tg-accent-soft hover:underline">{{ getSenderName(infoPanelMessage) }}</button>
                                     <span class="tg-fact-label">{{ t('From') }}</span>
@@ -9801,7 +9799,7 @@
                             <div class="tg-fact">
                                 <svg class="info-fact-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>
                                 <div class="tg-fact-text">
-                                    <span class="tg-fact-value">{{ formatDateFull(infoPanelMessage.date) }} at {{ formatTime(infoPanelMessage.date) }}</span>
+                                    <span class="tg-fact-value">{{ t('{date} at {time}', { date: formatDateFull(infoPanelMessage.date), time: formatTime(infoPanelMessage.date) }) }}</span>
                                     <span class="tg-fact-label">{{ t('Sent') }}</span>
                                 </div>
                             </div>
@@ -9906,7 +9904,7 @@
                                     <span class="tg-fact-value text-[13px] leading-[18px] select-all">{{ mediaMsg.media.file_path }}</span>
                                     <span class="tg-fact-label">{{ t('Archive path') }}</span>
                                 </div>
-                                <button type="button" @click="copyText(mediaMsg.media.file_path, 'Path copied')" class="tg-icon-btn" :aria-label="t('Copy the archive path')" :title="t('Copy the archive path')">
+                                <button type="button" @click="copyText(mediaMsg.media.file_path, t('Path copied'))" class="tg-icon-btn" :aria-label="t('Copy the archive path')" :title="t('Copy the archive path')">
                                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>
                                 </button>
                             </div>
@@ -10042,7 +10040,7 @@
                         </div>
                         <div class="tg-row">
                             <span class="tg-row-label" id="export-players-label">{{ t('Play media inside the page') }}
-                                <span class="tg-row-sub">{{ exportPlayers ? 'Videos and voice messages play in the page, with a link to each file.' : 'Each file is a link, as Telegram Desktop exports it.' }}</span>
+                                <span class="tg-row-sub">{{ exportPlayers ? t('Videos and voice messages play in the page, with a link to each file.') : t('Each file is a link, as Telegram Desktop exports it.') }}</span>
                             </span>
                             <button type="button" role="switch" class="tg-switch" aria-labelledby="export-players-label"
                                 :aria-checked="exportPlayers ? 'true' : 'false'"
@@ -10139,7 +10137,7 @@
                             <span class="tg-fact-label">{{ t('Telegram ID') }}</span>
                         </div>
                         <button v-if="senderInfoMessage.sender_id != null" type="button" class="tg-icon-btn -mr-2"
-                            @click="copyText(String(senderInfoMessage.sender_id), 'Telegram ID copied')"
+                            @click="copyText(String(senderInfoMessage.sender_id), t('Telegram ID copied'))"
                             :aria-label="t('Copy Telegram ID')" :title="t('Copy Telegram ID')">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>
                         </button>
@@ -10489,12 +10487,12 @@
                             <div class="flex items-center gap-2 mt-2">
                                 <span class="text-[13px] text-tg-success-fg w-12 shrink-0">{{ t('Token') }}</span>
                                 <code class="flex-1 min-w-0 text-[13px] text-tg-ink break-all select-all">{{ adminNewToken }}</code>
-                                <button type="button" @click="copyText(adminNewToken, 'Token copied')" class="tg-text-btn shrink-0 !text-tg-success-fg">{{ t('Copy') }}</button>
+                                <button type="button" @click="copyText(adminNewToken, t('Token copied'))" class="tg-text-btn shrink-0 !text-tg-success-fg">{{ t('Copy') }}</button>
                             </div>
                             <div class="flex items-center gap-2">
                                 <span class="text-[13px] text-tg-success-fg w-12 shrink-0">{{ t('Link') }}</span>
                                 <code class="flex-1 min-w-0 text-[13px] text-tg-ink break-all select-all">{{ adminNewTokenUrl }}</code>
-                                <button type="button" @click="copyText(adminNewTokenUrl, 'Link copied')" class="tg-text-btn shrink-0 !text-tg-success-fg">{{ t('Copy') }}</button>
+                                <button type="button" @click="copyText(adminNewTokenUrl, t('Link copied'))" class="tg-text-btn shrink-0 !text-tg-success-fg">{{ t('Copy') }}</button>
                             </div>
                             <p class="mt-1 text-[12px] leading-4 text-tg-success-fg">{{ t('The token may appear in server access logs when the link is opened.') }}</p>
                         </div>
@@ -10719,7 +10717,12 @@
             if (available.has(base)) return base
             return null
         }
+        // Each call takes a ticket. A dictionary that arrives after a newer
+        // choice (English and the system language included) is dropped, so a
+        // slow or failed fetch never undoes what the reader picked last.
+        let uiLocaleRequest = 0
         const applyUiLocale = async (code) => {
+            const request = ++uiLocaleRequest
             const available = new Set(uiLanguagesData.map((row) => row.code))
             if (!code || !available.has(code) || code === 'en') {
                 i18nData = {}
@@ -10733,8 +10736,10 @@
                     credentials: 'same-origin',
                     signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined,
                 })
+                if (request !== uiLocaleRequest) return currentLocale.value
                 if (!response.ok) throw new Error(`HTTP ${response.status}`)
                 const data = await response.json()
+                if (request !== uiLocaleRequest) return currentLocale.value
                 if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('not an object')
                 i18nData = data
                 currentLocale.value = code
@@ -10742,6 +10747,7 @@
                 document.documentElement.dir = I18N_RTL.has(code) ? 'rtl' : 'ltr'
                 return code
             } catch (e) {
+                if (request !== uiLocaleRequest) return currentLocale.value
                 console.warn('[i18n] could not load', code, e)
                 i18nData = {}
                 currentLocale.value = 'en'
@@ -10779,10 +10785,29 @@
         }
         const t = (key, params) => {
             if (!key) return ''
-            const value = currentLocale.value === 'en' ? key : (i18nData[key] ?? key)
+            // A missing or malformed entry (not a string) falls back to the English key.
+            const entry = currentLocale.value === 'en' ? key : i18nData[key]
+            const value = typeof entry === 'string' ? entry : String(key)
             if (!params) return value
             return value.replace(/\{(\w+)\}/g, (match, name) =>
                 params[name] == null ? match : String(params[name]))
+        }
+        // A translated sentence that holds markup (a <code>, a link): the
+        // template renders each {name} slot as its own element where the
+        // translation puts it, and the text between as plain text. No
+        // dictionary string ever reaches v-html.
+        const splitPlaceholders = (text) => {
+            const parts = []
+            const pattern = /\{(\w+)\}/g
+            let last = 0
+            let match
+            while ((match = pattern.exec(text)) !== null) {
+                if (match.index > last) parts.push({ text: text.slice(last, match.index) })
+                parts.push({ slot: match[1] })
+                last = pattern.lastIndex
+            }
+            if (last < text.length) parts.push({ text: text.slice(last) })
+            return parts
         }
 
         // Search result navigation, shared by the chat search, the sidebar's
@@ -11380,9 +11405,9 @@
                     try {
                         const response = await fetch(mediaUrl.replace(/^\/media\//, `/media/${action}/`), { method: 'POST' })
                         if (!response.ok) throw new Error(`HTTP ${response.status}`)
-                        showToast(action === 'open' ? 'Opening the file' : 'Showing the folder', 1500)
+                        showToast(action === 'open' ? t('Opening the file') : t('Showing the folder'), 1500)
                     } catch (error) {
-                        showToast(action === 'open' ? 'Could not open the file' : 'Could not show the folder')
+                        showToast(action === 'open' ? t('Could not open the file') : t('Could not show the folder'))
                     }
                 }
 
@@ -13960,8 +13985,9 @@
                 const formatCount = (n) => Number(n || 0).toLocaleString(
                     typeof currentLocale !== 'undefined' && typeof bcp47For === 'function' ? bcp47For(currentLocale.value) : 'en-US'
                 )
+                // The form follows the number; the label shows it grouped ("12,345").
                 const plural = (count, one, many) =>
-                    t(Number(count) === 1 ? one : many, { count })
+                    t(Number(count) === 1 ? one : many, { count: formatCount(count) })
                 // A size as Telegram labels storage: base 1024, B, KB, MB, GB, TB.
                 // Under 10 of a unit one decimal ("1.6 MB"), from 10 up whole
                 // ("24 MB"). The tier is chosen on the ROUNDED figure, so 1023.8 KB
@@ -15318,7 +15344,7 @@
                         storeTranscriptRows(msg, [row, ...transcriptRows(msg).filter(r => r.id !== row.id)])
                     } else {
                         transcriptRequested.delete(key)
-                        showToast(refusal || 'Could not ask for a transcript')
+                        showToast(refusal || t('Could not ask for a transcript'))
                     }
                 }
                 const toggleExpandAllTranscripts = () => {
@@ -20984,12 +21010,12 @@
                     const actions = []
                     if (msg.text) {
                         actions.push({
-                            id: 'copy', label: 'Copy text', icon: MESSAGE_MENU_ICONS.copy,
-                            run: () => copyText(msg.text, 'Message copied'),
+                            id: 'copy', label: t('Copy text'), icon: MESSAGE_MENU_ICONS.copy,
+                            run: () => copyText(msg.text, t('Message copied')),
                         })
                     }
                     actions.push({
-                        id: 'copyLink', label: 'Copy message link', icon: MESSAGE_MENU_ICONS.link,
+                        id: 'copyLink', label: t('Copy message link'), icon: MESSAGE_MENU_ICONS.link,
                         run: () => copyMessageLink(msg),
                     })
                     if (getMediaUrl(msg)) {
@@ -20999,14 +21025,14 @@
                         })
                         if (!noDownload.value) {
                             actions.push({
-                                id: 'download', label: 'Download media', icon: MESSAGE_MENU_ICONS.download,
+                                id: 'download', label: t('Download media'), icon: MESSAGE_MENU_ICONS.download,
                                 run: () => downloadMessageMedia(msg),
                             })
                         }
                     }
                     if (msg.reply_to_msg_id) {
                         actions.push({
-                            id: 'reply', label: 'Go to replied message', icon: MESSAGE_MENU_ICONS.reply,
+                            id: 'reply', label: t('Go to replied message'), icon: MESSAGE_MENU_ICONS.reply,
                             run: () => jumpToReply(msg.reply_to_msg_id),
                         })
                     }
@@ -21014,24 +21040,24 @@
                     // the archive can open.
                     if (getForwardOriginChat(msg)) {
                         actions.push({
-                            id: 'forward', label: 'Open forwarded from', icon: MESSAGE_MENU_ICONS.forward,
+                            id: 'forward', label: t('Open forwarded from'), icon: MESSAGE_MENU_ICONS.forward,
                             run: () => openForwardOrigin(msg),
                         })
                     }
                     if (Number(msg.version_count) > 0) {
                         actions.push({
-                            id: 'versions', label: 'Open edit history', icon: MESSAGE_MENU_ICONS.versions,
+                            id: 'versions', label: t('Open edit history'), icon: MESSAGE_MENU_ICONS.versions,
                             run: () => toggleMessageVersions(msg),
                         })
                     }
                     if (msg.sender_id != null) {
                         actions.push({
-                            id: 'sender', label: 'Sender info', icon: MESSAGE_MENU_ICONS.sender,
+                            id: 'sender', label: t('Sender info'), icon: MESSAGE_MENU_ICONS.sender,
                             run: () => openSenderInfo(msg),
                         })
                     }
                     actions.push({
-                        id: 'info', label: 'Message info', icon: MESSAGE_MENU_ICONS.info,
+                        id: 'info', label: t('Message info'), icon: MESSAGE_MENU_ICONS.info,
                         run: () => openMessageInfo(msg),
                     })
                     return actions
@@ -22413,10 +22439,15 @@
                         try { return new Intl.DateTimeFormat(code, { weekday: style, timeZone: 'UTC' }).format(new Date(Date.UTC(2020, 0, 5 + index))) }
                         catch (e) { return String(index) }
                     }
-                    let firstDay = 1
+                    // Intl gives 1 = Monday ... 7 = Sunday; flatpickr wants 0 = Sunday.
+                    // Current Chromium only has getWeekInfo(); older engines had a
+                    // weekInfo getter; with neither, English keeps Sunday as before.
+                    let firstDay = null
                     try {
-                        firstDay = new Intl.Locale(code).weekInfo?.firstDay ?? 1
+                        const loc = new Intl.Locale(code)
+                        firstDay = (typeof loc.getWeekInfo === 'function' ? loc.getWeekInfo() : loc.weekInfo)?.firstDay ?? null
                     } catch (e) {}
+                    if (!Number.isInteger(firstDay)) firstDay = code === 'en' || code.startsWith('en-') ? 7 : 1
                     return {
                         firstDayOfWeek: firstDay % 7,
                         weekdays: {
@@ -22429,6 +22460,12 @@
                         },
                     }
                 }
+
+                // A language change while the calendar is open: flatpickr's
+                // set('locale') rebuilds the weekday row and redraws the days.
+                watch(currentLocale, () => {
+                    if (flatpickrInstance) flatpickrInstance.set('locale', buildFlatpickrLocale())
+                })
 
                 const openDatePicker = (initialDate) => {
                     if (!selectedChat.value) return
@@ -23933,6 +23970,7 @@
                     openMainMenuPage,
                     mainMenuLabel,
                     t,
+                    splitPlaceholders,
                     currentLocale,
                     uiLanguages,
                     usingSystemLocale,
