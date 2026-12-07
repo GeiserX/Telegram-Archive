@@ -5181,7 +5181,7 @@ class TestFormatBytes(unittest.TestCase):
             ':title="formatBytesTitle(chatStats.total_size_bytes)">{{ formatBytes(chatStats.total_size_bytes ?? (chatStats.total_size_mb || 0) * 1048576) }}',
             html,
         )
-        self.assertIn("`${formatCount(bytes)} bytes`", html)
+        self.assertIn("plural(bytes, '{count} byte', '{count} bytes')", html)
 
 
 # ---------------------------------------------------------------------------

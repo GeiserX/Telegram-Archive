@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from test_frontend_audit_fixes import with_i18n_stubs
 
 INDEX_HTML = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "templates" / "index.html"
 
@@ -46,6 +47,7 @@ def _run_node(script: str) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node executable is not installed")
+    script = with_i18n_stubs(script)
 
     # SECURITY-REVIEW: The executable path is resolved locally and untrusted input is never passed to a shell.
     result = subprocess.run(

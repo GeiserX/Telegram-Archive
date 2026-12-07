@@ -765,7 +765,6 @@
   "less": "less",
   "more": "more",
   "needs attention": "needs attention",
-  "new": "new",
   "no chats": "no chats",
   "none": "none",
   "not downloaded": "not downloaded",
@@ -792,7 +791,14 @@
   "{name}, download": "{name}, download",
   "{quantity} × {months}-month Premium": "{quantity} × {months}-month Premium",
   "{time}. Show message details": "{time}. Show message details",
-  "{type} file": "{type} file",
   "← Migrated from a group": "← Migrated from a group",
-  "← Migrated from {title}": "← Migrated from {title}"
+  "← Migrated from {title}": "← Migrated from {title}",
+  "new change": "new change",
+  "new changes": "new changes",
+  "Reaction taken back": "Reaction taken back",
+  "This track's chat is not in the archive view": "This track's chat is not in the archive view",
+  "The track's topic is no longer in the archive": "The track's topic is no longer in the archive",
+  "Spoiler, activate to reveal": "Spoiler, activate to reveal",
+  "{count} byte": "{count} byte",
+  "{count} bytes": "{count} bytes"
 }

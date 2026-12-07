@@ -765,7 +765,6 @@
   "less": "收合",
   "more": "更多",
   "needs attention": "需要注意",
-  "new": "項新變更",
   "no chats": "無聊天",
   "none": "無",
   "not downloaded": "未下載",
@@ -792,7 +791,14 @@
   "{name}, download": "{name}，下載",
   "{quantity} × {months}-month Premium": "{quantity} × {months} 個月 Premium",
   "{time}. Show message details": "{time}。顯示訊息詳情",
-  "{type} file": "{type} 檔案",
   "← Migrated from a group": "← 從群組遷移而來",
-  "← Migrated from {title}": "← 從 {title} 遷移而來"
+  "← Migrated from {title}": "← 從 {title} 遷移而來",
+  "new change": "項新變更",
+  "new changes": "項新變更",
+  "Reaction taken back": "已收回的反應",
+  "This track's chat is not in the archive view": "此音軌所在的聊天不在封存檢視中",
+  "The track's topic is no longer in the archive": "此音軌所在的話題已不在封存中",
+  "Spoiler, activate to reveal": "劇透內容，啟用以顯示",
+  "{count} byte": "{count} 位元組",
+  "{count} bytes": "{count} 位元組"
 }

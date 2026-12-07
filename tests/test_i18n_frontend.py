@@ -613,3 +613,36 @@ const moment = { utc: (value) => ({ isBefore: () => value === 'past' }) }
         "«Revoked»",
         "«Expired»",
     ]
+
+
+def test_label_tables_have_dictionary_entries() -> None:
+    """The tables code passes through t(key) at run time have an English entry
+    for every label, so a language with the key can translate it."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    en = json.loads(EN.read_text(encoding="utf-8"))
+    tables = (
+        "CHANGE_PILL_WORDS",
+        "CHANGE_KIND_WORDS",
+        "MEDIA_TYPE_WORDS",
+        "CHAT_PREVIEW_WORDS",
+        "DELETED_KIND",
+        "STICKER_REASONS",
+        "VERSION_MEDIA_WORDS",
+        "EXTENDED_MEDIA_CHIP_META",
+        "AUDIT_WORDS",
+        "ADMIN_TABS",
+        "AUDIT_FILTERS",
+        "TRANSCRIPT_REASONS",
+        "ROLE_WORDS",
+        "MAIN_MENU_LABELS",
+    )
+    missing = []
+    for name in tables:
+        start = html.index(f"const {name} = ")
+        body = html[start : html.index("\n                const ", start + 1)]
+        for key, value in re.findall(r"(?:^|[{,\s])(\w+|'\w+'):\s*'([^']+)'", body):
+            if key in ("id", "value", "key") or value.startswith("\\u"):
+                continue
+            if value not in en:
+                missing.append((name, value))
+    assert not missing, missing

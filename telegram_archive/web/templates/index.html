@@ -7151,7 +7151,7 @@
                                     <button type="button" class="tg-row menu-row" @click="closeMainMenu(false); openChangesFeed(true)">
                                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h14"/><path d="M3 10h9"/><path d="M3 15h5"/><circle cx="16.5" cy="16.5" r="5"/><path d="M16.5 14v2.5l1.6 1"/></svg>
                                         <span class="tg-row-label">{{ t('What changed') }}</span>
-                                        <span v-if="changesUnseenCount" class="tg-badge">{{ changesUnseenCount > 99 ? '99+' : changesUnseenCount }}<span class="sr-only"> {{ t('new') }}</span></span>
+                                        <span v-if="changesUnseenCount" class="tg-badge">{{ changesUnseenCount > 99 ? '99+' : changesUnseenCount }}<span class="sr-only"> {{ plural(changesUnseenCount, 'new change', 'new changes') }}</span></span>
                                     </button>
                                     <button v-if="showStatsUI" type="button" class="tg-row menu-row" @click="openMainMenuPage('stats')">
                                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 16v-4"/><path d="M12 16V8"/><path d="M17 16v-7"/></svg>
@@ -9173,7 +9173,7 @@
                                                             {{ getDocumentDisplayName(msg) }}
                                                         </span>
                                                         <span class="text-[10px] text-tg-meta" v-if="msg.media?.type">
-                                                            {{ t('{type} file', { type: msg.media?.type }) }}
+                                                            {{ t(MEDIA_TYPE_WORDS[msg.media?.type] || 'File') }}
                                                         </span>
                                                     </div>
                                                 </a>
@@ -14011,7 +14011,7 @@
                 }
                 // The exact figure, for a tooltip beside formatBytes.
                 const formatBytesTitle = (bytes) =>
-                    Number.isFinite(bytes) ? `${formatCount(bytes)} bytes` : null
+                    Number.isFinite(bytes) ? plural(bytes, '{count} byte', '{count} bytes') : null
                 // How fresh something is: "just now", "5 minutes ago", "today at
                 // 17:42", "yesterday at 09:10", "Mon at 09:10", "Sep 12 at 09:10",
                 // then "Sep 12, 2025" for an older year.
@@ -15232,7 +15232,7 @@
                     const row = selectedTranscript(msg) || {}
                     const rest = [transcriptModel(row), row.language || '', (row.completed_at || '').slice(0, 10)].filter(Boolean)
                     return {
-                        engine: row.engine_name || row.source || 'transcript',
+                        engine: row.engine_name || row.source || t('Transcript'),
                         link: row.source === 'akou' ? AKOU_URL : null,
                         rest,
                     }
@@ -20769,7 +20769,7 @@
                         case 'code': return `<code class="tg-code">${inner}</code>`
                         case 'pre': return `<pre class="tg-pre"><code>${inner}</code></pre>`
                         case 'blockquote': return `<blockquote class="tg-blockquote">${inner}</blockquote>`
-                        case 'spoiler': return `<span class="tg-spoiler" role="button" tabindex="0" aria-label="Spoiler, activate to reveal">${inner}</span>`
+                        case 'spoiler': return `<span class="tg-spoiler" role="button" tabindex="0" aria-label="${escapeHtml(t('Spoiler, activate to reveal')).replace(/"/g, '&quot;')}">${inner}</span>`
                         case 'text_url': {
                             const url = safeEntityUrl(node.url)
                             return url ? `<a href="${escapeUrlForAttr(url)}" target="_blank" rel="noopener noreferrer">${inner}</a>` : inner
@@ -22080,7 +22080,7 @@
                     if (wrongChat || wrongTopic) {
                         const chat = chats.value.find(c => c.id === track.chatId)
                         if (!chat) {
-                            audioError.value = "This track's chat is not in the archive view"
+                            audioError.value = t("This track's chat is not in the archive view")
                             return
                         }
                         await selectChat(chat, { skipInitialLoad: true })
@@ -22100,7 +22100,7 @@
                                 topic = { id: GENERAL_TOPIC_ID, title: 'General' }
                             }
                             if (!topic) {
-                                audioError.value = "The track's topic is no longer in the archive"
+                                audioError.value = t("The track's topic is no longer in the archive")
                                 return
                             }
                             await selectTopic(chat, topic, { skipInitialLoad: true })
