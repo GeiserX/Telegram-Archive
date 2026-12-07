@@ -8,8 +8,8 @@ Some links below are referral links — using them supports this project at no e
 
 | What you get | Provider | Good for |
 |---|---|---|
-| Up to 20% off your first 12+ month plan, code `ZETQINFOOMAB` | [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB) | a Linux server that runs Telegram Archive with Docker |
-| $20 credit when you upgrade to a paid plan | [Railway](https://railway.com?referralCode=QfZlHJ) | running the containers as a managed service, from Git or Docker |
+| Up to 20% off your first 12+ month plan (new customers), code `ZETQINFOOMAB` | [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB) | a Linux server that runs Telegram Archive with Docker |
+| $20 credit when you sign up through this link and upgrade to a paid plan | [Railway](https://railway.com?referralCode=QfZlHJ) | running the containers as a managed service, from Git or Docker |
 | Up to 10 GB free, then lifetime or yearly plans | [pCloud](https://partner.pcloud.com/r/159820) | cloud storage for an off-site copy of the archive. Encrypt the copy before you upload it: it holds the Telegram session files, which give full access to the account |
 
 See all offers and ways to support GeiserX on [geiserx.github.io/referrals](https://geiserx.github.io/referrals/).
