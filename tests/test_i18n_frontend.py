@@ -586,7 +586,7 @@ def test_template_expressions_translate_their_words() -> None:
             values.append(re.sub(r"\$\{.*?\}", "", lit.group(1) or lit.group(2) or ""))
             # A `...${ }` template hides literals of its own inside the ${ }.
             for inner in re.findall(r"\$\{(.*?)\}", lit.group(2) or ""):
-                values += [m.group(1) for m in re.finditer(r"'((?:[^'\\]|\\.)*)'", inner)]
+                values += [a or b for a, b in re.findall(r"'((?:[^'\\]|\\.)*)'|\"((?:[^\"\\]|\\.)*)\"", inner)]
         for value in values:
             if re.search(r"[A-Za-z]{2,}", value) and value not in UNTRANSLATED_TEMPLATE_LITERALS:
                 found.append((offset + region[: match.start()].count("\n") + 1, value))
