@@ -581,8 +581,13 @@ def test_template_expressions_translate_their_words() -> None:
     spans += [m for m in re.finditer(r'\s:(?:aria-label|aria-description|title|placeholder|alt)="([^"]*)"', region)]
     for match in spans:
         code = _strip_translated(match.group(1))
+        values = []
         for lit in literal.finditer(code):
-            value = re.sub(r"\$\{.*?\}", "", lit.group(1) or lit.group(2) or "")
+            values.append(re.sub(r"\$\{.*?\}", "", lit.group(1) or lit.group(2) or ""))
+            # A `...${ }` template hides literals of its own inside the ${ }.
+            for inner in re.findall(r"\$\{(.*?)\}", lit.group(2) or ""):
+                values += [m.group(1) for m in re.finditer(r"'((?:[^'\\]|\\.)*)'", inner)]
+        for value in values:
             if re.search(r"[A-Za-z]{2,}", value) and value not in UNTRANSLATED_TEMPLATE_LITERALS:
                 found.append((offset + region[: match.start()].count("\n") + 1, value))
     assert not found, f"untranslated template literals: {found[:10]}"

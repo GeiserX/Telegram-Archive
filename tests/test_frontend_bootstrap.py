@@ -5821,7 +5821,7 @@ def test_pinned_bar_shows_no_time():
 def test_folder_tabs_carry_no_count_that_reads_as_unread():
     html = INDEX_HTML.read_text(encoding="utf-8")
     assert '<span class="folder-tab-count">{{ folder.chat_count }}</span>' not in html
-    assert ":title=\"`${folder.chat_count} ${folder.chat_count === 1 ? 'chat' : 'chats'}`\"" in html
+    assert ":title=\"plural(folder.chat_count, '{count} chat', '{count} chats')\"" in html
     # An empty Shared Media tab is left out, unless it is the open one, and
     # a count shows only when it is not 0.
     assert "mediaTabs.filter(tab => mediaGalleryCounts.value[tab.id] !== 0 || tab.id === mediaGalleryTab.value)" in html

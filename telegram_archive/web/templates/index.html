@@ -7435,7 +7435,7 @@
                         <button v-for="folder in folders" :key="folder.id" type="button"
                             @click="selectFolder(folder.id)"
                             :aria-pressed="activeTab === 'folder_' + folder.id ? 'true' : 'false'"
-                            :title="`${folder.chat_count} ${folder.chat_count === 1 ? 'chat' : 'chats'}`"
+                            :title="plural(folder.chat_count, '{count} chat', '{count} chats')"
                             class="folder-tab" :class="{ 'is-active': activeTab === 'folder_' + folder.id }">
                             <span v-if="folder.emoticon" class="mr-1" aria-hidden="true">{{ folder.emoticon }}</span>{{ folder.title }}<span class="sr-only">, {{ plural(folder.chat_count, '{count} chat', '{count} chats') }}</span>
                         </button>
@@ -7901,7 +7901,7 @@
                                                             <span class="reaction-emoji" aria-hidden="true" v-html="reactionEmojiHtml(card.emoji, { still: true })"></span>
                                                             <span class="reaction-count" aria-hidden="true">{{ changeReactionText(card) }}</span>
                                                             <span class="sr-only">{{ changeReactionLabel(card) }}</span>
-                                                        </span>{{ t('taken back') }}
+                                                        </span>{{ plural(Number(card.count) || 1, 'reaction taken back', 'reactions taken back') }}
                                                     </span>
                                                     <!-- The transcript controls' own glyph, a waveform turning
                                                          into lines, so the label reads as metadata like the
@@ -8797,7 +8797,7 @@
                                                 <template v-for="albumMsg in getAlbumForMessage(msg)" :key="albumMsg.id">
                                                     <div v-if="mediaUnavailable(albumMsg) || !albumMsg.media?.file_path" class="album-item album-missing" :data-album-message-id="albumMsg.id" role="img"
                                                         :class="{ 'is-attention': mediaMissingReason(albumMsg) === 'missing', 'jump-target': isJumpTarget(albumMsg.id) }"
-                                                        :aria-label="`${albumMsg.media?.type === 'video' ? 'Video' : 'Photo'}. ${mediaMissingWords(albumMsg)}`"
+                                                        :aria-label="`${albumMsg.media?.type === 'video' ? t('Video') : t('Photo')}. ${mediaMissingWords(albumMsg)}`"
                                                         :title="mediaMissingWords(albumMsg)">
                                                         <span class="media-placeholder-disc" aria-hidden="true">
                                                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path v-for="d in MISSING_GLYPHS[mediaMissingReason(albumMsg)]" :key="d" :d="d"/></svg>

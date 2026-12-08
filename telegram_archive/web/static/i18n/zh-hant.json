@@ -771,7 +771,7 @@
   "playback off for this link": "此連結已關閉播放",
   "playback off for this login": "此登入已關閉播放",
   "sent {time}": "傳送於 {time}",
-  "taken back": "已收回",
+  "reaction taken back": "已收回的反應",
   "token {id}": "權杖 {id}",
   "transcript": "轉錄文字",
   "used {count} time": "已使用 {count} 次",
