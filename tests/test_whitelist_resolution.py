@@ -7,10 +7,10 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock
 
-from telethon.errors import ChatIdInvalidError
+from telethon.errors import ChannelPrivateError, ChatIdInvalidError
 from telethon.sessions import SQLiteSession
 from telethon.tl import types
-from telethon.tl.types import Channel, InputPeerUser, User
+from telethon.tl.types import Channel, Chat, InputPeerUser, User
 
 from telegram_archive.message_utils import normalize_configured_chat_ids
 from telegram_archive.telegram_backup import TelegramBackup
@@ -333,6 +333,71 @@ class TestWhitelistResolution(unittest.TestCase):
 
         backed_up = [c.args[0].entity for c in backup._backup_dialog.await_args_list]
         self.assertIn(channel, backed_up)
+        self.assertNotIn(user, backed_up)
+
+    def test_first_pass_does_not_substitute_user_when_configured_channel_is_cached(self):
+        """If the configured channel is cached and fails with an access error, never substitute a user."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            session_path = os.path.join(tmpdir, "test.session")
+            session = SQLiteSession(session_path)
+            session._conn.execute("PRAGMA journal_mode=WAL")
+            user = User(id=123456789, access_hash=111222333, first_name="U")
+            channel = Channel(
+                id=123456789,
+                title="C",
+                photo=types.ChatPhotoEmpty(),
+                date=None,
+                access_hash=444555666,
+            )
+            session.process_entities(
+                types.contacts.ResolvedPeer(peer=types.PeerUser(123456789), chats=[channel], users=[user])
+            )
+            session.save()
+
+            try:
+                backup = _make_backup({-1000123456789}, limit=0, session=session)
+                backup.client.get_entity = AsyncMock(side_effect=ChannelPrivateError(request=None))
+
+                with self.assertLogs("telegram_archive.telegram_backup", level="WARNING"):
+                    self._run(backup.backup_all())
+
+                self.assertEqual(backup.client.get_entity.await_count, 1)
+                self.assertEqual(backup._backup_dialog.await_count, 0)
+            finally:
+                session.close()
+
+    def test_sweep_ambiguous_bare_id_stays_ambiguous_after_exact_match_shrinks_bucket(self):
+        """Channel exact match shrinking a shared bare-id bucket must not let a user match the remaining chat."""
+        channel = Channel(
+            id=123456789,
+            title="C",
+            photo=types.ChatPhotoEmpty(),
+            date=None,
+            access_hash=444555666,
+        )
+        user = User(id=123456789, access_hash=111222333, first_name="U")
+        basic_chat = Chat(
+            id=123456789,
+            title="G",
+            photo=types.ChatPhotoEmpty(),
+            participants_count=2,
+            date=None,
+            version=1,
+        )
+        backup = _make_backup({-1000123456789, -123456789}, limit=1000)
+        backup.client.get_entity = AsyncMock(side_effect=ValueError("Could not find the input entity"))
+        dialogs = [
+            MagicMock(id=-1000123456789, entity=channel),
+            MagicMock(id=123456789, entity=user),
+            MagicMock(id=-123456789, entity=basic_chat),
+        ]
+        backup.client.iter_dialogs = MagicMock(side_effect=lambda **kw: _FakeDialogIter(dialogs))
+
+        self._run(backup.backup_all())
+
+        backed_up = [c.args[0].entity for c in backup._backup_dialog.await_args_list]
+        self.assertIn(channel, backed_up)
+        self.assertIn(basic_chat, backed_up)
         self.assertNotIn(user, backed_up)
 
 

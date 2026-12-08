@@ -993,8 +993,6 @@ class TelegramBackup:
             )
             matches = []
             for marked_id, peer_obj in candidates:
-                if marked_id == cid:
-                    continue
                 try:
                     cached = session.get_input_entity(peer_obj)
                     if inspect.isawaitable(cached):
@@ -1002,6 +1000,8 @@ class TelegramBackup:
                 except Exception:
                     continue
                 if isinstance(cached, (InputPeerUser, InputPeerChat, InputPeerChannel)):
+                    if marked_id == cid:
+                        raise first_err from None
                     matches.append(cached)
             if len(matches) != 1:
                 raise first_err from None
@@ -1478,6 +1478,7 @@ class TelegramBackup:
                     for cid in pending:
                         if isinstance(cid, int):
                             pending_by_bare.setdefault(bare_peer_id(cid), set()).add(cid)
+                    ambiguous_bare_ids = {bare for bare, cids in pending_by_bare.items() if len(cids) > 1}
                     resolved_in_sweep = 0
                     # Only a sweep that ran to completion (iterator exhausted, or
                     # every pending id found) PROVES absence up to `limit`. An
@@ -1507,7 +1508,8 @@ class TelegramBackup:
                                 if dialog.id in pending:
                                     matched = [dialog.id]
                                 elif isinstance(dialog.id, int):
-                                    bare_matches = pending_by_bare.get(bare_peer_id(dialog.id))
+                                    bare = bare_peer_id(dialog.id)
+                                    bare_matches = None if bare in ambiguous_bare_ids else pending_by_bare.get(bare)
                                     if bare_matches and len(bare_matches) == 1:
                                         matched = [m for m in bare_matches if m in pending]
                                 if matched:
