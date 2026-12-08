@@ -6999,6 +6999,12 @@
 
 <body class="bg-tg-header text-tg-ink h-screen overflow-hidden">
     <div id="app" v-cloak class="w-full h-full">
+        <!-- The name of every spoiler in a message. The spans come from v-html
+             and point here with aria-labelledby, so a language change renames
+             them without redrawing the message and hiding a revealed spoiler.
+             `hidden` keeps it out of the reading order; aria-labelledby still
+             reads the name from a hidden element. -->
+        <span id="spoiler-reveal-label" hidden>{{ t('Spoiler, activate to reveal') }}</span>
         <!-- Only the first session check: a sign-in attempt keeps the form mounted. -->
         <div v-if="checkingSession"
             role="status" class="fixed inset-0 grid place-items-center bg-tg-header text-tg-muted">
@@ -7118,7 +7124,7 @@
                         <button @click="openChangesFeed" type="button" class="sidebar-icon-btn"
                             :class="{ 'is-on': showChangesFeed }"
                             :title="t('What changed')" :aria-label="t('What changed')"
-                            :aria-description="changesUnseen ? 'New changes since your last visit' : null">
+                            :aria-description="changesUnseen ? t('New changes since your last visit') : null">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h14"/><path d="M3 10h9"/><path d="M3 15h5"/><circle cx="16.5" cy="16.5" r="5"/><path d="M16.5 14v2.5l1.6 1"/></svg>
                             <span v-if="changesUnseen" class="changes-dot" aria-hidden="true"></span>
                         </button>
@@ -7151,7 +7157,7 @@
                                     <button type="button" class="tg-row menu-row" @click="closeMainMenu(false); openChangesFeed(true)">
                                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h14"/><path d="M3 10h9"/><path d="M3 15h5"/><circle cx="16.5" cy="16.5" r="5"/><path d="M16.5 14v2.5l1.6 1"/></svg>
                                         <span class="tg-row-label">{{ t('What changed') }}</span>
-                                        <span v-if="changesUnseenCount" class="tg-badge">{{ changesUnseenCount > 99 ? '99+' : changesUnseenCount }}<span class="sr-only"> new</span></span>
+                                        <span v-if="changesUnseenCount" class="tg-badge">{{ changesUnseenCount > 99 ? '99+' : changesUnseenCount }}<span class="sr-only"> {{ plural(changesUnseenCount, 'new change', 'new changes') }}</span></span>
                                     </button>
                                     <button v-if="showStatsUI" type="button" class="tg-row menu-row" @click="openMainMenuPage('stats')">
                                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 16v-4"/><path d="M12 16V8"/><path d="M17 16v-7"/></svg>
@@ -7187,7 +7193,7 @@
                                     <button v-if="userRole === 'master'" type="button" class="tg-row menu-row" @click="openStatusPanel()">
                                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/><path d="M3.22 12H9.5l.5-1 2 4.5 2-7 1.5 3.5h5.27"/></svg>
                                         <span class="tg-row-label">{{ t('Archive status') }}</span>
-                                        <span v-if="backupHealth === 'unfinished' || backupHealth === 'never'" class="status-dot bg-tg-warning-fg"><span class="sr-only">, needs attention</span></span>
+                                        <span v-if="backupHealth === 'unfinished' || backupHealth === 'never'" class="status-dot bg-tg-warning-fg"><span class="sr-only">, {{ t('needs attention') }}</span></span>
                                         <svg class="tg-row-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
                                     </button>
                                     <button v-if="userRole === 'master'" type="button" class="tg-row menu-row" @click="closeMainMenu(false); openAdminPanel()">
@@ -7258,7 +7264,7 @@
                                                 :style="{ '--sw-pane': row.theme.swatch.pane, '--sw-in': row.theme.swatch.in, '--sw-out': row.theme.swatch.out }"></span>
                                             <span class="theme-row-label flex-1 min-w-0">
                                                 <span class="block truncate">{{ t(row.theme.label) }}</span>
-                                                <span v-if="row.theme.id === 'system'" class="theme-row-hint text-tg-n400"><span class="md:hidden">{{ t('Now') }} </span>{{ systemIsDark ? 'Telegram Night' : 'Telegram Day' }}</span>
+                                                <span v-if="row.theme.id === 'system'" class="theme-row-hint text-tg-n400"><span class="md:hidden">{{ t('Now') }} </span>{{ t(systemIsDark ? 'Telegram Night' : 'Telegram Day') }}</span>
                                             </span>
                                             <svg v-if="currentTheme === row.theme.id" class="w-4 h-4 shrink-0 text-tg-accent-soft" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
                                         </button>
@@ -7429,9 +7435,9 @@
                         <button v-for="folder in folders" :key="folder.id" type="button"
                             @click="selectFolder(folder.id)"
                             :aria-pressed="activeTab === 'folder_' + folder.id ? 'true' : 'false'"
-                            :title="`${folder.chat_count} ${folder.chat_count === 1 ? 'chat' : 'chats'}`"
+                            :title="plural(folder.chat_count, '{count} chat', '{count} chats')"
                             class="folder-tab" :class="{ 'is-active': activeTab === 'folder_' + folder.id }">
-                            <span v-if="folder.emoticon" class="mr-1" aria-hidden="true">{{ folder.emoticon }}</span>{{ folder.title }}<span class="sr-only">, {{ folder.chat_count }} {{ folder.chat_count === 1 ? 'chat' : 'chats' }}</span>
+                            <span v-if="folder.emoticon" class="mr-1" aria-hidden="true">{{ folder.emoticon }}</span>{{ folder.title }}<span class="sr-only">, {{ plural(folder.chat_count, '{count} chat', '{count} chats') }}</span>
                         </button>
                     </div>
                 </div>
@@ -7506,7 +7512,7 @@
                             <div class="flex-1 min-w-0">
                                 <div class="flex justify-between items-baseline gap-2">
                                     <h3 class="chat-row-title truncate text-tg-ink" dir="auto">
-                                        <span v-if="topic.is_closed" :title="t('Closed')"><svg class="forum-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span class="sr-only">Closed: </span></span>{{ topic.title }}
+                                        <span v-if="topic.is_closed" :title="t('Closed')"><svg class="forum-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span class="sr-only">{{ t('Closed') }}: </span></span>{{ topic.title }}
                                     </h3>
                                     <span class="chat-row-sub chat-row-date text-tg-muted shrink-0" :title="formatDateTitle(topic.last_message_date)">{{ formatDate(topic.last_message_date) }}</span>
                                 </div>
@@ -7545,7 +7551,7 @@
                              empty main list, so the Archived Chats row below must still
                              be reachable; the empty note yields to it. -->
                         <div v-else-if="filteredChats.length === 0 && !chatsError && !searchActive && !showArchivedEntry" class="flex justify-center py-10" role="status">
-                            <span class="pane-note-plain">{{ currentNav.filter === 'archived' ? 'No archived chats' : 'No chats yet' }}</span>
+                            <span class="pane-note-plain">{{ currentNav.filter === 'archived' ? t('No archived chats') : t('No chats yet') }}</span>
                         </div>
                         <template v-else>
                             <!-- The first-run notifications prompt, shaped like a chat row as
@@ -7709,13 +7715,13 @@
                                         <!-- Who said it, as the apps show a group hit; a private chat is the person already.
                                              The name is isolated in <bdi> and the snippet takes its own direction,
                                              so a right-to-left name never flips a left-to-right message, or back. -->
-                                        <span v-if="row.sender_name && row.chat.type !== 'private'" class="font-medium text-tg-ink"><bdi>{{ row.sender_name }}</bdi>: </span><span v-if="row.is_deleted" class="inline-flex items-center gap-1 me-1 align-[-1px] text-xs font-medium text-tg-deleted"><svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>deleted</span><!-- A hit only its transcript matched, with no caption to show: the
+                                        <span v-if="row.sender_name && row.chat.type !== 'private'" class="font-medium text-tg-ink"><bdi>{{ row.sender_name }}</bdi>: </span><span v-if="row.is_deleted" class="inline-flex items-center gap-1 me-1 align-[-1px] text-xs font-medium text-tg-deleted"><svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>{{ t('Deleted').toLocaleLowerCase() }}</span><!-- A hit only its transcript matched, with no caption to show: the
                                              row says what it is (a recording) and where the words
                                              were found, so it keeps the two lines of its neighbours. The
                                              search answer carries no excerpt of the transcript. -->
                                         <template v-if="row.matched_in === 'transcript' && !(row.text || '').trim()"><span class="inline-flex items-center gap-1 align-[-2px] font-medium text-tg-ink"><svg class="w-3.5 h-3.5 text-tg-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10v4"/><path d="M6.5 7v10"/><path d="M10 9.5v5"/><path d="M14 8h7"/><path d="M14 12h7"/><path d="M14 16h4"/></svg>{{ t('Recording') }}</span> · {{ t('matched in its transcript') }}</template>
                                         <template v-else><span dir="auto" v-html="searchSnippetHtml(row.text)"></span>
-                                        <span v-if="row.matched_in === 'transcript'" class="inline-flex items-center gap-1 ms-1 align-[-2px] text-[13px] font-medium text-tg-muted" :title="t('Matched in the transcript')"><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10v4"/><path d="M6.5 7v10"/><path d="M10 9.5v5"/><path d="M14 8h7"/><path d="M14 12h7"/><path d="M14 16h4"/></svg>transcript</span></template>
+                                        <span v-if="row.matched_in === 'transcript'" class="inline-flex items-center gap-1 ms-1 align-[-2px] text-[13px] font-medium text-tg-muted" :title="t('Matched in the transcript')"><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10v4"/><path d="M6.5 7v10"/><path d="M10 9.5v5"/><path d="M14 8h7"/><path d="M14 12h7"/><path d="M14 16h4"/></svg>{{ t('transcript') }}</span></template>
                                     </p>
                                 </div>
                             </div>
@@ -7813,7 +7819,7 @@
                          Its cross widens the feed back to every chat. -->
                     <div v-if="changesChat" class="deleted-filter-bar" role="group" :aria-label="t('Chat filter')">
                         <button type="button" class="deleted-filter-chip changes-chat-chip" aria-pressed="true" @click="widenChangesFeed"
-                            :aria-label="`Only ${changesChat.title}. Show every chat`" :title="t('Show every chat')">
+                            :aria-label="t('Only {chat}. Show every chat', { chat: changesChat.title })" :title="t('Show every chat')">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
                             <bdi class="changes-chat-chip-title">{{ changesChat.title }}</bdi>
                             <svg class="deleted-filter-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
@@ -7865,7 +7871,7 @@
                                             <template v-if="card.kind === 'edited'">
                                                 <div class="reply-quote border-s-[3px] border-tg-quote rounded-md py-1 ps-2 pe-2.5 mb-1.5 text-[13px] leading-[18px] bg-tg-quote-bg">
                                                     <div class="font-semibold text-tg-quote">{{ t('Earlier text') }}</div>
-                                                    <div class="line-clamp-3 whitespace-pre-wrap break-words" dir="auto">{{ card.versions[card.versions.length - 2] || 'No text' }}</div>
+                                                    <div class="line-clamp-3 whitespace-pre-wrap break-words" dir="auto">{{ card.versions[card.versions.length - 2] || t('No text') }}</div>
                                                 </div>
                                             </template>
                                             <!-- No player here: a microphone says what was transcribed,
@@ -7874,20 +7880,20 @@
                                                 <svg class="change-mic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></svg>
                                                 <span class="min-w-0">
                                                     <span class="voice-title block truncate">{{ t('Recording') }}</span>
-                                                    <span class="block text-[13px] leading-[18px] text-tg-meta">Transcript · {{ changeLanguage(card) }}</span>
+                                                    <span class="block text-[13px] leading-[18px] text-tg-meta">{{ t('Transcript') }} · {{ changeLanguage(card) }}</span>
                                                 </span>
                                             </div>
                                             <div class="change-body message-body" dir="auto">
                                                 <span v-if="changeText(card)" class="message-text whitespace-pre-wrap break-words">{{ changeText(card) }}</span>
-                                                <span v-else class="message-text italic text-tg-meta">{{ card.kind === 'transcript' ? 'No speech detected' : 'No text: a picture, a file or a service message' }}</span>
+                                                <span v-else class="message-text italic text-tg-meta">{{ card.kind === 'transcript' ? t('No speech detected') : t('No text: a picture, a file or a service message') }}</span>
                                                 <span class="message-meta" dir="ltr">
-                                                    <span v-if="card.kind === 'deleted'" class="meta-deleted inline-flex items-center gap-1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>deleted</span>
+                                                    <span v-if="card.kind === 'deleted'" class="meta-deleted inline-flex items-center gap-1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>{{ t('Deleted').toLocaleLowerCase() }}</span>
                                                     <button v-else-if="card.kind === 'edited' && card.versions.length > 2" type="button"
                                                         class="meta-edited hit-40 inline-flex items-center gap-1 rounded hover:underline focus:outline-none focus-visible:underline focus-visible:ring-2 focus-visible:ring-tg-focus"
                                                         @click.stop="openChangeCard(card, true)" @keydown.stop>
-                                                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>{{ card.versions.length - 1 }} earlier versions
+                                                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>{{ plural(card.versions.length - 1, '{count} earlier version', '{count} earlier versions') }}
                                                     </button>
-                                                    <span v-else-if="card.kind === 'edited'">edited</span>
+                                                    <span v-else-if="card.kind === 'edited'">{{ t('Edited').toLocaleLowerCase() }}</span>
                                                     <!-- A reaction taken back: the bubble's own dashed chip, the
                                                          emoji and how many went ("2 of 7" for a partial drop). -->
                                                     <span v-else-if="card.kind === 'reaction'" class="inline-flex items-center gap-1.5">
@@ -7895,12 +7901,12 @@
                                                             <span class="reaction-emoji" aria-hidden="true" v-html="reactionEmojiHtml(card.emoji, { still: true })"></span>
                                                             <span class="reaction-count" aria-hidden="true">{{ changeReactionText(card) }}</span>
                                                             <span class="sr-only">{{ changeReactionLabel(card) }}</span>
-                                                        </span>taken back
+                                                        </span>{{ plural(Number(card.count) || 1, 'reaction taken back', 'reactions taken back') }}
                                                     </span>
                                                     <!-- The transcript controls' own glyph, a waveform turning
                                                          into lines, so the label reads as metadata like the
                                                          other two and never runs on from the text. -->
-                                                    <span v-else class="inline-flex items-center gap-1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10v4"/><path d="M6.5 7v10"/><path d="M10 9.5v5"/><path d="M14 8h7"/><path d="M14 12h7"/><path d="M14 16h4"/></svg>transcribed</span>
+                                                    <span v-else class="inline-flex items-center gap-1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10v4"/><path d="M6.5 7v10"/><path d="M10 9.5v5"/><path d="M14 8h7"/><path d="M14 12h7"/><path d="M14 16h4"/></svg>{{ t('Transcribed').toLocaleLowerCase() }}</span>
                                                 </span>
                                                 <button type="button" class="sr-only focus:not-sr-only change-show" @click.stop="openChangeCard(card)">{{ t('Show in chat') }}</button>
                                             </div>
@@ -7913,7 +7919,7 @@
                             <!-- Nothing ticked in the filter: nothing could show, so nothing loads. -->
                             <div v-if="changesNextBefore && changesAnyKind" ref="changesSentinel" class="flex justify-center py-4" role="status">
                                 <span v-if="changesLoadingOlder" class="pane-note text-sm">{{ t('Loading…') }}</span>
-                                <button v-else-if="changesError" type="button" @click="loadMoreChangesByHand" class="pane-note pane-note-btn">{{ changesError }} Retry</button>
+                                <button v-else-if="changesError" type="button" @click="loadMoreChangesByHand" class="pane-note pane-note-btn">{{ changesError }} {{ t('Retry') }}</button>
                                 <!-- Idle: the way forward is always on screen, even where the
                                      automatic load has nothing to react to. -->
                                 <button v-else type="button" @click="loadMoreChangesByHand" class="pane-note pane-note-btn">{{ t('Load older') }}</button>
@@ -8223,8 +8229,8 @@
                              is on the message itself. -->
                         <button type="button" @click.stop="openPinnedView"
                             class="w-10 h-10 md:w-8 md:h-8 shrink-0 flex items-center justify-center rounded-full hover:bg-tg-ink/10 text-tg-accent-soft transition focus:outline-none focus-visible:ring-2 focus-visible:ring-tg-focus"
-                            :title="pinnedMessages.length === 1 ? 'Open pinned message' : `View all ${pinnedMessages.length} pinned messages`"
-                            :aria-label="pinnedMessages.length === 1 ? 'Open pinned message' : `View all ${pinnedMessages.length} pinned messages`">
+                            :title="plural(pinnedMessages.length, 'Open pinned message', 'View all {count} pinned messages')"
+                            :aria-label="plural(pinnedMessages.length, 'Open pinned message', 'View all {count} pinned messages')">
                             <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16" />
                             </svg>
@@ -8317,7 +8323,7 @@
                                                 <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>{{ formatDuration(item.duration) }}
                                             </span>
                                             <span v-if="item.is_deleted" class="media-tile-badge media-tile-deleted">
-                                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg><span class="media-tile-deleted-word">deleted</span>
+                                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg><span class="media-tile-deleted-word">{{ t('Deleted').toLocaleLowerCase() }}</span>
                                             </span>
                                         </span>
                                         <!-- Hover overlay -->
@@ -8362,7 +8368,7 @@
                                             <span class="block text-[13px] leading-[18px] text-tg-muted tabular-nums">{{ [formatBytes(item.file_size), formatMediaDate(item.message_date)].filter(Boolean).join(' · ') }}</span>
                                         </span>
                                         <a v-if="item.media_url && !noDownload" :href="mediaDownloadUrl(item.media_url)" download @click.stop
-                                            class="tg-icon-btn" :aria-label="`Download ${getMediaDisplayName(item)}`" :title="t('Download')">
+                                            class="tg-icon-btn" :aria-label="t('Download {name}', { name: getMediaDisplayName(item) })" :title="t('Download')">
                                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 16v1a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-1"/><path d="m8 12 4 4 4-4"/><path d="M12 4v12"/></svg>
                                         </a>
                                         <button type="button" @click.stop="jumpToMessage(item)" class="tg-icon-btn" :aria-label="t('Show {name} in chat', { name: getMediaDisplayName(item) })" :title="t('Show in chat')">
@@ -8374,7 +8380,7 @@
 
                             <!-- Empty state, in the words of the tab. -->
                             <div v-if="!mediaGalleryLoading && mediaGalleryItems.length === 0" class="flex justify-center py-16" role="status">
-                                <span class="pane-note-plain">{{ mediaGalleryTab === 'photos' ? 'No photos or videos' : mediaGalleryTab === 'voice' ? 'No voice messages' : 'No files' }}</span>
+                                <span class="pane-note-plain">{{ t(mediaGalleryTab === 'photos' ? 'No photos or videos' : mediaGalleryTab === 'voice' ? 'No voice messages' : 'No files') }}</span>
                             </div>
 
                             <!-- More loads as the end comes into view. Idle, the way on
@@ -8423,7 +8429,7 @@
                         </div>
                         <div v-else-if="!loading && !hasMore && sortedMessages.length === 0" role="status"
                             class="m-auto text-center py-8 text-sm">
-                            <span class="pane-note">{{ deletedOnly ? (messageSearchQuery ? 'No deleted messages match this search' : 'No deleted messages in this chat') : editedOnly ? (messageSearchQuery ? 'No edited messages match this search' : 'No edited messages in this chat') : messageSearchQuery ? 'No messages match this search' : 'No messages to show in this chat' }}</span>
+                            <span class="pane-note">{{ t(deletedOnly ? (messageSearchQuery ? 'No deleted messages match this search' : 'No deleted messages in this chat') : editedOnly ? (messageSearchQuery ? 'No edited messages match this search' : 'No edited messages in this chat') : messageSearchQuery ? 'No messages match this search' : 'No messages to show in this chat') }}</span>
                         </div>
 
                         <!-- In flex-col-reverse the first children are the visual bottom (newer edge). -->
@@ -8461,7 +8467,7 @@
                                         <button v-if="view.clickable" type="button"
                                             @click="openSenderInfo(msg, $event)"
                                             :aria-label="t('Show sender details for {name}', { name: view.actor })"
-                                            class="font-semibold hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-current rounded">{{ view.actor }}</button><span v-else-if="view.actor" class="font-semibold">{{ view.actor }}</span>{{ view.tail }}<span v-if="msg.is_deleted" :title="deletedTitle(msg)"> · deleted</span>
+                                            class="font-semibold hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-current rounded">{{ view.actor }}</button><span v-else-if="view.actor" class="font-semibold">{{ view.actor }}</span>{{ view.tail }}<span v-if="msg.is_deleted" :title="deletedTitle(msg)"> · {{ t('Deleted').toLocaleLowerCase() }}</span>
                                     </div>
                                 </template>
                             </div>
@@ -8525,10 +8531,10 @@
                                     <span v-else-if="isRunEnd(index) && privateSpeakerLabel(msg)" class="sr-only">{{ privateSpeakerLabel(msg) }},</span>
                                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
                                     <span class="deleted-pill-what">{{ deletedKindLabel(msg) }}</span>
-                                    <span class="sr-only">, sent {{ formatTime(msg.date) }}</span>
+                                    <span class="sr-only">{{ t(', sent {time}', { time: formatTime(msg.date) }) }}</span>
                                     <template v-if="deletedStamp(msg)">
                                         <span class="deleted-pill-dot" aria-hidden="true">·</span>
-                                        <span class="sr-only">deletion noticed</span>
+                                        <span class="sr-only">{{ t('deletion noticed') }}</span>
                                         <span class="deleted-pill-time">{{ deletedStamp(msg) }}</span>
                                     </template>
                                     <span class="deleted-pill-dot" aria-hidden="true">·</span>
@@ -8635,7 +8641,7 @@
                                         :tabindex="getForwardOriginChat(msg) ? 0 : null"
                                         :class="getForwardOriginChat(msg) ? 'cursor-pointer' : ''"
                                         class="forward-header mb-1 text-[13px] leading-[18px] text-tg-forward rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-tg-focus">
-                                        {{ t('Forwarded from') }} <bdi class="font-semibold" :class="getForwardOriginChat(msg) ? 'forward-origin-link' : ''">{{ getForwardName(msg) || getForwardOriginChat(msg)?.title || 'Forwarded message' }}</bdi>
+                                        {{ t('Forwarded from') }} <bdi class="font-semibold" :class="getForwardOriginChat(msg) ? 'forward-origin-link' : ''">{{ getForwardName(msg) || getForwardOriginChat(msg)?.title || t('Forwarded message') }}</bdi>
                                     </div>
 
                                     <!-- Polls: v6.0.0 - detected by presence of raw_data.poll.
@@ -8791,7 +8797,7 @@
                                                 <template v-for="albumMsg in getAlbumForMessage(msg)" :key="albumMsg.id">
                                                     <div v-if="mediaUnavailable(albumMsg) || !albumMsg.media?.file_path" class="album-item album-missing" :data-album-message-id="albumMsg.id" role="img"
                                                         :class="{ 'is-attention': mediaMissingReason(albumMsg) === 'missing', 'jump-target': isJumpTarget(albumMsg.id) }"
-                                                        :aria-label="`${albumMsg.media?.type === 'video' ? 'Video' : 'Photo'}. ${mediaMissingWords(albumMsg)}`"
+                                                        :aria-label="`${albumMsg.media?.type === 'video' ? t('Video') : t('Photo')}. ${mediaMissingWords(albumMsg)}`"
                                                         :title="mediaMissingWords(albumMsg)">
                                                         <span class="media-placeholder-disc" aria-hidden="true">
                                                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path v-for="d in MISSING_GLYPHS[mediaMissingReason(albumMsg)]" :key="d" :d="d"/></svg>
@@ -8855,7 +8861,7 @@
                                             <div class="flex items-center gap-3">
                                                 <button type="button" @click.stop="playAudioMessage(msg)"
                                                     :disabled="noDownload"
-                                                    :aria-label="(isPlayingAudioMessage(msg) ? 'Pause ' : 'Play ') + getDocumentDisplayName(msg)"
+                                                    :aria-label="t(isPlayingAudioMessage(msg) ? 'Pause {name}' : 'Play {name}', { name: getDocumentDisplayName(msg) })"
                                                     class="audio-play w-11 h-11 shrink-0 rounded-full disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center transition focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-tg-focus">
                                                     <svg v-if="isPlayingAudioMessage(msg)" class="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
                                                         <path d="M6 5h4v14H6zm8 0h4v14h-4z"/>
@@ -8869,7 +8875,7 @@
                                                          every one voice.ogg), so it reads "Voice message"; the
                                                          info panel keeps the file name. A music file keeps its
                                                          title. -->
-                                                    <div class="voice-title truncate">{{ msg.media?.type === 'voice' ? 'Voice message' : getDocumentDisplayName(msg) }}</div>
+                                                    <div class="voice-title truncate">{{ msg.media?.type === 'voice' ? t('Voice message') : getDocumentDisplayName(msg) }}</div>
                                                     <!-- #267: every span in this row needs whitespace-nowrap.
                                                          .message-bubble sets `overflow-wrap: anywhere`, which is
                                                          inherited here and drops the MIN-CONTENT width of a text
@@ -8889,9 +8895,9 @@
                                                         <span v-if="msg.media?.duration" class="whitespace-nowrap">{{ formatDuration(msg.media.duration) }}</span>
                                                         <span v-if="msg.media?.file_size" class="whitespace-nowrap"><span v-if="msg.media?.duration" class="whitespace-nowrap mr-1.5" aria-hidden="true">&middot;</span>{{ formatBytes(msg.media.file_size) }}</span>
                                                         <span v-if="isCurrentAudioMessage(msg)" class="text-tg-quote whitespace-nowrap">
-                                                            {{ audioIsPlaying ? 'Now playing' : 'Paused' }}
+                                                            {{ audioIsPlaying ? t('Now playing') : t('Paused') }}
                                                         </span>
-                                                        <span v-else-if="noDownload" class="whitespace-nowrap"><span v-if="msg.media?.duration" class="whitespace-nowrap mr-1.5" aria-hidden="true">&middot;</span>playback off for this {{ sessionWord }}</span>
+                                                        <span v-else-if="noDownload" class="whitespace-nowrap"><span v-if="msg.media?.duration" class="whitespace-nowrap mr-1.5" aria-hidden="true">&middot;</span>{{ t(sessionWord === 'link' ? 'playback off for this link' : 'playback off for this login') }}</span>
                                                     </div>
                                                 </div>
                                                 <div class="flex items-center gap-2 shrink-0">
@@ -8925,8 +8931,8 @@
                                                         :href="mediaDownloadUrl(getMediaUrl(msg))"
                                                         :download="getDocumentDisplayName(msg)"
                                                         @click.stop
-                                                        :aria-label="'Download ' + getDocumentDisplayName(msg)"
-                                                        :title="'Download ' + getDocumentDisplayName(msg)"
+                                                        :aria-label="t('Download {name}', { name: getDocumentDisplayName(msg) })"
+                                                        :title="t('Download {name}', { name: getDocumentDisplayName(msg) })"
                                                         class="bubble-icon-action hit-40 w-8 h-8 shrink-0 rounded-lg flex items-center justify-center text-tg-quote bg-tg-quote-bg hover:bg-tg-quote/20 transition focus:outline-none focus-visible:ring-2 focus-visible:ring-tg-focus">
                                                         <svg class="w-[18px] h-[18px]" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                                                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
@@ -8951,7 +8957,7 @@
                                                     <p v-else class="transcript-note italic">{{ t('No speech detected') }}</p>
                                                     <button v-if="doneTranscripts(msg).length > 1" type="button" class="transcript-version hit-40"
                                                         @click.stop="nextTranscript(msg)"
-                                                        :aria-label="`Transcript version ${transcriptVersionLabel(msg)}. Show the next one`">Version {{ transcriptVersionLabel(msg) }}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+                                                        :aria-label="t('Transcript version {version}. Show the next one', { version: transcriptVersionLabel(msg) })">{{ t('Version {version}', { version: transcriptVersionLabel(msg) }) }}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
                                                 </div>
                                                 <p v-else-if="transcriptStatus(msg) === 'error'" class="transcript-note">{{ transcriptErrorText(msg) }}</p>
                                             </div>
@@ -8990,8 +8996,8 @@
                                                 <video :key="getMediaUrl(msg)" class="round-video gif-video cursor-pointer"
                                                     loop muted playsinline
                                                     tabindex="0" role="button"
-                                                    :aria-label="roundVideoHint"
-                                                    :title="roundVideoHint"
+                                                    :aria-label="t(roundVideoHint)"
+                                                    :title="t(roundVideoHint)"
                                                     @click="toggleRoundVideoSound($event)"
                                                     @keydown.enter.prevent="toggleRoundVideoSound($event)"
                                                     @keydown.space.prevent="toggleRoundVideoSound($event)"
@@ -9056,7 +9062,7 @@
                                                         <p v-else class="transcript-note italic">{{ t('No speech detected') }}</p>
                                                         <button v-if="doneTranscripts(msg).length > 1" type="button" class="transcript-version hit-40"
                                                             @click.stop="nextTranscript(msg)"
-                                                            :aria-label="`Transcript version ${transcriptVersionLabel(msg)}. Show the next one`">Version {{ transcriptVersionLabel(msg) }}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+                                                            :aria-label="t('Transcript version {version}. Show the next one', { version: transcriptVersionLabel(msg) })">{{ t('Version {version}', { version: transcriptVersionLabel(msg) }) }}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
                                                     </div>
                                                     <p v-else-if="transcriptStatus(msg) === 'error'" class="transcript-note">{{ transcriptErrorText(msg) }}</p>
                                                 </div>
@@ -9118,7 +9124,7 @@
                                                     <p v-else class="transcript-note italic">{{ t('No speech detected') }}</p>
                                                     <button v-if="doneTranscripts(msg).length > 1" type="button" class="transcript-version hit-40"
                                                         @click.stop="nextTranscript(msg)"
-                                                        :aria-label="`Transcript version ${transcriptVersionLabel(msg)}. Show the next one`">Version {{ transcriptVersionLabel(msg) }}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+                                                        :aria-label="t('Transcript version {version}. Show the next one', { version: transcriptVersionLabel(msg) })">{{ t('Version {version}', { version: transcriptVersionLabel(msg) }) }}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
                                                 </div>
                                                 <p v-else-if="transcriptStatus(msg) === 'error'" class="transcript-note">{{ transcriptErrorText(msg) }}</p>
                                             </div>
@@ -9137,7 +9143,7 @@
                                              downloads the file when the login may download. -->
                                         <div v-else-if="msg.media?.type === 'sticker'" class="max-w-[200px]">
                                             <div v-if="stickerKind(msg) === 'image'" class="sticker-box" :style="stickerBoxStyle(msg)">
-                                                <img :src="getMediaUrl(msg)" alt="Sticker" loading="lazy"
+                                                <img :src="getMediaUrl(msg)" :alt="t('Sticker')" loading="lazy"
                                                     class="sticker-media"
                                                     @error="handleImageError($event, msg)">
                                             </div>
@@ -9153,7 +9159,7 @@
                                             </button>
                                             <a v-else-if="!noDownload && getMediaUrl(msg)" :href="mediaDownloadUrl(getMediaUrl(msg))" download @click.stop
                                                 class="sticker-fallback block text-xs text-tg-meta p-2 bg-tg-quote-bg rounded hover:underline"
-                                                :aria-label="stickerLabel(msg) + ', download'">{{ stickerLabel(msg) }}</a>
+                                                :aria-label="t('{name}, download', { name: stickerLabel(msg) })">{{ stickerLabel(msg) }}</a>
                                             <div v-else class="text-xs text-tg-meta p-2 bg-tg-quote-bg rounded">
                                                 {{ stickerLabel(msg) }}
                                             </div>
@@ -9202,7 +9208,7 @@
                                                             {{ getDocumentDisplayName(msg) }}
                                                         </span>
                                                         <span class="text-[10px] text-tg-meta" v-if="msg.media?.type">
-                                                            {{ msg.media?.type }} file
+                                                            {{ t(MEDIA_TYPE_WORDS[msg.media?.type] || 'File') }}
                                                         </span>
                                                     </div>
                                                 </a>
@@ -9233,7 +9239,7 @@
                                                     <p v-else class="transcript-note italic">{{ t('No speech detected') }}</p>
                                                     <button v-if="doneTranscripts(msg).length > 1" type="button" class="transcript-version hit-40"
                                                         @click.stop="nextTranscript(msg)"
-                                                        :aria-label="`Transcript version ${transcriptVersionLabel(msg)}. Show the next one`">Version {{ transcriptVersionLabel(msg) }}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+                                                        :aria-label="t('Transcript version {version}. Show the next one', { version: transcriptVersionLabel(msg) })">{{ t('Version {version}', { version: transcriptVersionLabel(msg) }) }}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
                                                 </div>
                                                 <p v-else-if="transcriptStatus(msg) === 'error'" class="transcript-note">{{ transcriptErrorText(msg) }}</p>
                                             </div>
@@ -9286,7 +9292,7 @@
                                     <span v-if="hasReactionRow(msg)" class="message-reactions">
                                         <span v-for="reaction in (msg.reactions || [])" :key="reaction.emoji"
                                             class="reaction-chip"
-                                            :title="reaction.count > 1 ? `${reaction.count} reactions` : '1 reaction'">
+                                            :title="plural(reaction.count, '{count} reaction', '{count} reactions')">
                                             <span class="reaction-emoji" v-html="reactionEmojiHtml(reaction.emoji)"></span>
                                             <span class="reaction-count">{{ formatCount(reaction.count || 1) }}</span>
                                         </span>
@@ -9358,7 +9364,7 @@
                                         <button v-if="metaOpensInfo" type="button"
                                             @click.stop="openMessageInfo(msg, $event)"
                                             class="meta-info-btn hit-40 order-3"
-                                            :aria-label="`${formatTime(msg.date)}. Show message details`">{{ formatTime(msg.date) }}</button>
+                                            :aria-label="t('{time}. Show message details', { time: formatTime(msg.date) })">{{ formatTime(msg.date) }}</button>
                                         <span v-else class="order-3" :title="messageTimeTitle(msg)">{{ formatTime(msg.date) }}</span>
                                     </span>
                                     </div>
@@ -9584,7 +9590,7 @@
                         </li>
                         <li v-for="entry in versionEntries" :key="entry.key"
                             class="version-item" :class="{ 'is-current': entry.current }">
-                            <p class="version-label"><span v-if="entry.when" class="version-when">{{ entry.when }}</span><span class="version-what">{{ entry.what }}<template v-if="entry.gap"> · {{ entry.gap }}</template><template v-if="entry.formattingOnly"> · formatting only</template><template v-if="entry.parts === null"> · changes not marked, long text</template></span></p>
+                            <p class="version-label"><span v-if="entry.when" class="version-when">{{ entry.when }}</span><span class="version-what">{{ entry.what }}<template v-if="entry.gap"> · {{ entry.gap }}</template><template v-if="entry.formattingOnly"> · {{ t('formatting only') }}</template><template v-if="entry.parts === null"> · {{ t('changes not marked, long text') }}</template></span></p>
                             <!-- The photo or file this version had, when a later edit replaced it,
                                  and on the current entry the one that replaced it. -->
                             <div v-for="media in entry.media" :key="media.key" class="version-media">
@@ -9640,7 +9646,7 @@
                         <component :is="previousAvatars.length && selectedChat.avatar_url ? 'button' : 'div'"
                             :type="previousAvatars.length && selectedChat.avatar_url ? 'button' : null"
                             @click="previousAvatars.length && selectedChat.avatar_url && openAvatarGallery()"
-                            :aria-label="previousAvatars.length && selectedChat.avatar_url ? `Profile photos, 1 of ${previousAvatars.length + 1}` : null"
+                            :aria-label="previousAvatars.length && selectedChat.avatar_url ? t('Profile photos, 1 of {count}', { count: previousAvatars.length + 1 }) : null"
                             class="info-avatar avatar-initials w-24 h-24 rounded-full flex items-center justify-center text-3xl font-bold text-tg-avatar-fg overflow-hidden select-none"
                             :style="{ background: getChatAvatarFill(selectedChat) }">
                             <img v-if="selectedChat.avatar_url" :src="selectedChat.avatar_url" class="w-full h-full object-cover"
@@ -9662,8 +9668,8 @@
                                 <button v-for="(entry, index) in previousAvatars" :key="entry.photo_id" type="button"
                                     @click="openPreviousAvatar(index)"
                                     class="earlier-photo w-11 h-11 rounded-full overflow-hidden shrink-0 bg-tg-n700 flex items-center justify-center text-tg-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-tg-focus"
-                                    :title="`Seen ${formatDateFull(entry.seen_at)}`"
-                                    :aria-label="`Earlier photo, seen ${formatDateFull(entry.seen_at)}`">
+                                    :title="t('Seen {time}', { time: formatDateFull(entry.seen_at) })"
+                                    :aria-label="t('Earlier photo, seen {time}', { time: formatDateFull(entry.seen_at) })">
                                     <img v-if="!avatarThumbFailed[entry.photo_id]" :src="entry.url" class="w-full h-full object-cover" alt="" loading="lazy"
                                         @error="avatarThumbFailed = { ...avatarThumbFailed, [entry.photo_id]: true }">
                                     <svg v-else class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></svg>
@@ -9681,7 +9687,7 @@
                                 <span class="tg-fact-value whitespace-pre-wrap" :class="descriptionExpanded ? '' : 'line-clamp-4'">{{ selectedChat.description }}</span>
                                 <button v-if="descriptionIsLong && !descriptionExpanded" type="button" @click="descriptionExpanded = true"
                                     class="hit-40 text-[15px] text-tg-accent-soft hover:underline">{{ t('Show more') }}</button>
-                                <span class="tg-fact-label">{{ selectedChat.type === 'private' ? 'Bio' : 'Description' }}</span>
+                                <span class="tg-fact-label">{{ selectedChat.type === 'private' ? t('Bio') : t('Description') }}</span>
                             </div>
                         </div>
                         <div v-if="selectedChat.username" class="tg-fact">
@@ -9707,7 +9713,7 @@
                              shown once but held by several accounts says so here. -->
                         <div v-if="multiAccount && chatAccountLabels(selectedChat).length" class="tg-row">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>
-                            <span class="tg-row-label">{{ chatAccountLabels(selectedChat).length === 1 ? 'Account' : 'Accounts' }}</span>
+                            <span class="tg-row-label">{{ chatAccountLabels(selectedChat).length === 1 ? t('Account') : t('Accounts') }}</span>
                             <span class="flex flex-wrap justify-end gap-1 min-w-0">
                                 <span v-for="chip in chatAccountLabels(selectedChat)" :key="chip.id"
                                     class="account-tag" :style="accountTagStyle(chip.id)">{{ chip.label }}</span>
@@ -9799,7 +9805,7 @@
                                 <div class="text-[15px] leading-5 font-medium text-tg-ink break-words">{{ selectedPaneTopic.title }}</div>
                                 <div class="text-[13px] leading-[18px] text-tg-muted tabular-nums">
                                     <template v-if="selectedPaneTopic.is_pinned">{{ t('Pinned') }}</template><template v-if="selectedPaneTopic.is_pinned && selectedPaneTopic.is_closed"> · </template><template v-if="selectedPaneTopic.is_closed">{{ t('Closed') }}</template>
-                                    <template v-if="userRole === 'master' && selectedPaneTopic.id !== 'all'"><template v-if="selectedPaneTopic.is_pinned || selectedPaneTopic.is_closed"> · </template>Topic ID {{ selectedPaneTopic.id }}</template>
+                                    <template v-if="userRole === 'master' && selectedPaneTopic.id !== 'all'"><template v-if="selectedPaneTopic.is_pinned || selectedPaneTopic.is_closed"> · </template>{{ t('Topic ID {id}', { id: selectedPaneTopic.id }) }}</template>
                                 </div>
                             </div>
                         </div>
@@ -9840,8 +9846,8 @@
                                 class="tg-fact w-full text-left" :class="{ 'tg-fact-button': Number(infoPanelMessage.version_count) > 0 }">
                                 <svg class="info-fact-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
                                 <span class="tg-fact-text">
-                                    <span class="tg-fact-value">{{ shownEditDate(infoPanelMessage) ? formatStamp(shownEditDate(infoPanelMessage)) : 'Edited' }}</span>
-                                    <span class="tg-fact-label">{{ t('Edited') }}<template v-if="Number(infoPanelMessage.version_count) > 0"> · {{ infoPanelMessage.version_count }} earlier {{ Number(infoPanelMessage.version_count) === 1 ? 'version' : 'versions' }}</template></span>
+                                    <span class="tg-fact-value">{{ shownEditDate(infoPanelMessage) ? formatStamp(shownEditDate(infoPanelMessage)) : t('Edited') }}</span>
+                                    <span class="tg-fact-label">{{ t('Edited') }}<template v-if="Number(infoPanelMessage.version_count) > 0"> · {{ plural(infoPanelMessage.version_count, '{count} earlier version', '{count} earlier versions') }}</template></span>
                                 </span>
                                 <svg v-if="Number(infoPanelMessage.version_count) > 0" class="tg-row-chevron w-4 h-4 text-tg-muted shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
                             </component>
@@ -9849,7 +9855,7 @@
                             <div v-if="infoPanelMessage.is_deleted" class="tg-fact">
                                 <svg class="info-fact-icon is-deleted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
                                 <div class="tg-fact-text">
-                                    <span class="tg-fact-value">{{ infoPanelMessage.deleted_at ? formatStamp(infoPanelMessage.deleted_at) : 'Date not recorded' }}</span>
+                                    <span class="tg-fact-value">{{ infoPanelMessage.deleted_at ? formatStamp(infoPanelMessage.deleted_at) : t('Date not recorded') }}</span>
                                     <span class="tg-fact-label text-tg-deleted">{{ t('Deleted in Telegram') }}</span>
                                     <span class="tg-fact-label">{{ t('The archive kept this message.') }}</span>
                                 </div>
@@ -9863,15 +9869,15 @@
                                 <svg class="info-fact-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 17 4 12l5-5"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>
                                 <span class="tg-fact-text">
                                     <span class="tg-fact-value truncate">{{ replyToSnippet(infoPanelMessage) }}</span>
-                                    <span class="tg-fact-label">Reply to {{ replyToLabel(infoPanelMessage) }}</span>
+                                    <span class="tg-fact-label">{{ t('Reply to {name}', { name: replyToLabel(infoPanelMessage) }) }}</span>
                                 </span>
                             </button>
                             <div v-if="infoPanelMessage.forward_from_id || getForwardName(infoPanelMessage) || infoPanelMessage.raw_data?.forward_origin" class="tg-fact">
                                 <svg class="info-fact-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 17 5-5-5-5"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/></svg>
                                 <div class="tg-fact-text">
                                     <button v-if="getForwardOriginChat(infoPanelMessage)" type="button" @click="openForwardOrigin(infoPanelMessage)"
-                                        class="tg-fact-value hit-40 text-left text-tg-accent-soft hover:underline">{{ getForwardName(infoPanelMessage) || getForwardOriginChat(infoPanelMessage)?.title || 'Forwarded message' }}</button>
-                                    <span v-else class="tg-fact-value">{{ getForwardName(infoPanelMessage) || 'Forwarded message' }}</span>
+                                        class="tg-fact-value hit-40 text-left text-tg-accent-soft hover:underline">{{ getForwardName(infoPanelMessage) || getForwardOriginChat(infoPanelMessage)?.title || t('Forwarded message') }}</button>
+                                    <span v-else class="tg-fact-value">{{ getForwardName(infoPanelMessage) || t('Forwarded message') }}</span>
                                     <span class="tg-fact-label">{{ t('Forwarded from') }}</span>
                                 </div>
                             </div>
@@ -9909,12 +9915,12 @@
                     <!-- The message's files; an album lists every item. A thumbnail, the
                          name, and one line with the type, length and size. -->
                     <section v-if="infoPanelMedia.length" class="px-2 pb-3">
-                        <h4 class="tg-section-title">{{ infoPanelMedia.length === 1 ? 'File' : infoPanelMedia.length + ' files' }}</h4>
+                        <h4 class="tg-section-title">{{ plural(infoPanelMedia.length, 'File', '{count} files') }}</h4>
                         <div v-for="mediaMsg in infoPanelMedia" :key="mediaMsg.id" class="info-file">
                             <div class="flex items-center gap-3 px-3 py-1.5">
                                 <button type="button" @click.stop="openMedia(mediaMsg)" :disabled="!getMediaUrl(mediaMsg)"
                                     class="w-16 h-16 rounded-lg overflow-hidden bg-tg-n700 text-tg-muted flex items-center justify-center shrink-0 disabled:cursor-default focus:outline-none focus-visible:ring-2 focus-visible:ring-tg-focus"
-                                    :aria-label="getMediaUrl(mediaMsg) ? 'Open ' + (getMediaDisplayName(mediaMsg.media) || 'file') : 'File not available'">
+                                    :aria-label="getMediaUrl(mediaMsg) ? t('Open {name}', { name: getMediaDisplayName(mediaMsg.media) || t('file') }) : t('File not available')">
                                     <img v-if="isImageDocument(mediaMsg) && getMediaUrl(mediaMsg) && !previewHidden(mediaMsg.id)" :src="previewSrc(mediaMsg)" alt=""
                                         class="w-full h-full object-cover" loading="lazy" @error="markPreviewFailed(mediaMsg.id)">
                                     <img v-else-if="isVideoMedia(mediaMsg) && getMediaUrl(mediaMsg) && !videoStillFailed(mediaMsg)" :src="videoStillUrl(mediaMsg)" alt=""
@@ -9922,7 +9928,7 @@
                                     <svg v-else class="w-7 h-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
                                 </button>
                                 <div class="min-w-0 flex-1">
-                                    <div class="text-[15px] leading-5 text-tg-ink break-all">{{ getMediaDisplayName(mediaMsg.media) || 'Unnamed file' }}</div>
+                                    <div class="text-[15px] leading-5 text-tg-ink break-all">{{ getMediaDisplayName(mediaMsg.media) || t('Unnamed file') }}</div>
                                     <div class="mt-0.5 text-[13px] leading-[18px] text-tg-muted">{{ mediaSummaryLine(mediaMsg.media) }}</div>
                                     <div v-if="mediaPlaceholder(mediaMsg)" class="text-[13px] leading-[18px] text-tg-muted">{{ mediaPlaceholder(mediaMsg).line }}</div>
                                 </div>
@@ -10145,13 +10151,13 @@
                         <template v-else>{{ getSenderInitials(senderInfoMessage) }}</template>
                     </div>
                     <h3 id="sender-info-title" class="mt-3 max-w-full text-lg leading-6 font-semibold text-tg-ink break-words">{{ getSenderInfoName(senderInfoMessage) }}</h3>
-                    <p class="mt-0.5 text-[13px] leading-[18px] text-tg-muted">{{ senderInfoMessage.sender_name ? 'Name when this message was sent' : (getCurrentSenderName(senderInfoMessage) ? 'Latest known name' : 'Name') }}</p>
+                    <p class="mt-0.5 text-[13px] leading-[18px] text-tg-muted">{{ senderInfoMessage.sender_name ? t('Name when this message was sent') : (getCurrentSenderName(senderInfoMessage) ? t('Latest known name') : t('Name')) }}</p>
                 </div>
                 <div class="tg-dialog-body mt-2">
                     <div v-if="isDeletedSender(senderInfoMessage)" class="tg-fact">
                         <div class="tg-fact-text">
                             <span class="tg-fact-value">{{ t('Deleted account') }}</span>
-                            <span class="tg-fact-label">Seen deleted {{ formatStamp(senderInfoMessage.sender_account_deleted_at) }}</span>
+                            <span class="tg-fact-label">{{ t('Seen deleted {time}', { time: formatStamp(senderInfoMessage.sender_account_deleted_at) }) }}</span>
                         </div>
                     </div>
                     <div v-if="hasDifferentCurrentSenderName(senderInfoMessage)" class="tg-fact">
@@ -10162,7 +10168,7 @@
                     </div>
                     <div class="tg-fact">
                         <div class="tg-fact-text">
-                            <span class="tg-fact-value tabular-nums">{{ senderInfoMessage.sender_id ?? 'Unknown' }}</span>
+                            <span class="tg-fact-value tabular-nums">{{ senderInfoMessage.sender_id ?? t('Unknown') }}</span>
                             <span class="tg-fact-label">{{ t('Telegram ID') }}</span>
                         </div>
                         <button v-if="senderInfoMessage.sender_id != null" type="button" class="tg-icon-btn -mr-2"
@@ -10210,7 +10216,7 @@
                 </template>
             </div>
             <button v-if="editedCount(editPeek.msg) > 0" type="button" tabindex="-1" class="edit-peek-all"
-                @click.stop="openVersionsFromPeek">See all {{ editPeekVersionCount }} versions</button>
+                @click.stop="openVersionsFromPeek">{{ t('See all {count} versions', { count: editPeekVersionCount }) }}</button>
         </div>
 
         <!-- Lightbox Modal for Images -->
@@ -10252,7 +10258,7 @@
             <!-- Where this picture sits in the chat's media, top centre, level
                  with the controls. -->
             <div v-if="lightboxMedia && lightboxCount > 1" class="lightbox-control lightbox-counter">
-                {{ lightboxIndex + 1 }} of {{ lightboxCount }}
+                {{ t('{current} of {total}', { current: lightboxIndex + 1, total: lightboxCount }) }}
             </div>
             <!-- Profile photos: Telegram's segmented bar over the picture, one
                  2px segment per photo, the one shown opaque. -->
@@ -10302,7 +10308,7 @@
             <!-- Zoom controls, drawn on the scrim. -->
             <div v-if="lightboxCanZoom" class="lightbox-zoom-control" role="group" :aria-label="t('Zoom')">
                 <button type="button" @click.stop="lightboxZoomOut" :aria-label="t('Zoom out')" :title="t('Zoom out')">−</button>
-                <button type="button" @click.stop="resetLightboxZoom" :aria-label="`Reset zoom, ${lightboxZoomLabel}`">{{ lightboxZoomLabel }}</button>
+                <button type="button" @click.stop="resetLightboxZoom" :aria-label="t('Reset zoom, {zoom}', { zoom: lightboxZoomLabel })">{{ lightboxZoomLabel }}</button>
                 <button type="button" @click.stop="lightboxZoomIn" :aria-label="t('Zoom in')" :title="t('Zoom in')">+</button>
             </div>
 
@@ -10333,7 +10339,7 @@
                 <div class="flex items-center gap-2 min-w-0 text-sm tabular-nums">
                     <span class="min-w-0 truncate"><span v-if="lightboxSender(lightboxMedia)" class="font-semibold">{{ lightboxSender(lightboxMedia) }}</span><template v-if="lightboxSender(lightboxMedia) && lightboxMedia.date"> · </template><template v-if="lightboxMedia.isAvatar">{{ lightboxAvatarCaption(lightboxMedia) }}</template><template v-else-if="lightboxMedia.date">{{ formatLightboxDate(lightboxMedia.date) }}</template></span>
                     <span v-if="lightboxMedia.is_deleted" class="lightbox-deleted shrink-0 inline-flex items-center gap-1" :title="deletedTitle(lightboxMedia)">
-                        <span aria-hidden="true">·</span><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>deleted</span>
+                        <span aria-hidden="true">·</span><svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>{{ t('Deleted').toLocaleLowerCase() }}</span>
                 </div>
                 <template v-if="lightboxCaption(lightboxMedia)">
                     <p ref="lightboxCaptionEl" dir="auto" class="lightbox-caption-text mt-1 whitespace-pre-wrap break-words"
@@ -10341,7 +10347,7 @@
                     <!-- One toggle that stays in place, so focus never drops to the page. -->
                     <button v-if="lightboxCaptionClamped || lightboxCaptionOpen" type="button" @click="lightboxCaptionOpen = !lightboxCaptionOpen"
                         :aria-expanded="lightboxCaptionOpen ? 'true' : 'false'"
-                        class="hit-40 mt-0.5 text-sm font-semibold text-tg-on-scrim hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-tg-on-scrim">{{ lightboxCaptionOpen ? 'less' : 'more' }}</button>
+                        class="hit-40 mt-0.5 text-sm font-semibold text-tg-on-scrim hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-tg-on-scrim">{{ lightboxCaptionOpen ? t('less') : t('more') }}</button>
                 </template>
             </div>
         </div>
@@ -10383,13 +10389,13 @@
                         <!-- The form, in place: fields, the chats and accounts the viewer
                              may see, and two switches. -->
                         <form v-else class="admin-form" @submit.prevent="saveViewer">
-                            <h3 class="tg-section-title !mt-1">{{ adminEditingId ? 'Edit viewer' : 'New viewer' }}</h3>
+                            <h3 class="tg-section-title !mt-1">{{ adminEditingId ? t('Edit viewer') : t('New viewer') }}</h3>
                             <p v-if="adminError" class="warning-row rounded-lg mx-3 mb-2" role="alert">{{ adminError }}</p>
                             <div class="grid grid-cols-1 md:grid-cols-2 gap-2 px-3">
                                 <input v-model="adminViewerForm.username" :disabled="!!adminEditingId" :placeholder="t('Username')" autocomplete="off" :aria-label="t('Username')"
                                     class="admin-field" />
                                 <input v-model="adminViewerForm.password" type="password" autocomplete="new-password"
-                                    :placeholder="adminEditingId ? 'New password (empty keeps it)' : 'Password'" :aria-label="t('Password')"
+                                    :placeholder="adminEditingId ? t('New password (empty keeps it)') : t('Password')" :aria-label="t('Password')"
                                     class="admin-field" />
                             </div>
                             <h4 class="tg-section-title">{{ t('Allowed chats') }}</h4>
@@ -10397,7 +10403,7 @@
                                 <div class="admin-checklist-head">
                                     <input v-model="adminChatFilter" type="search" :placeholder="t('Filter chats')" :aria-label="t('Filter chats')"
                                         @keydown.enter.prevent class="admin-field w-full h-10 text-base md:text-[15px]" />
-                                    <span class="shrink-0 text-[13px] text-tg-muted tabular-nums">{{ formatCount(adminViewerForm.allowed_chat_refs.length) }} of {{ formatCount(adminChats.length) }} selected</span>
+                                    <span class="shrink-0 text-[13px] text-tg-muted tabular-nums">{{ t('{current} of {total} selected', { current: formatCount(adminViewerForm.allowed_chat_refs.length), total: formatCount(adminChats.length) }) }}</span>
                                 </div>
                                 <label v-for="chat in adminFilteredChats" :key="chat.ref" class="admin-check-row">
                                     <input type="checkbox" :value="chat.ref" v-model="adminViewerForm.allowed_chat_refs" class="admin-checkbox" />
@@ -10443,7 +10449,7 @@
                             </div>
                             <div class="tg-dialog-actions !px-1">
                                 <button type="button" @click="cancelEdit" class="tg-text-btn">{{ t('Cancel') }}</button>
-                                <button type="submit" class="tg-text-btn">{{ adminEditingId ? 'Save' : 'Create' }}</button>
+                                <button type="submit" class="tg-text-btn">{{ adminEditingId ? t('Save') : t('Create') }}</button>
                             </div>
                         </form>
 
@@ -10454,10 +10460,10 @@
                                 <span class="block truncate text-[15px] leading-5 text-tg-ink">{{ viewer.username }}</span>
                                 <span class="block truncate text-[13px] leading-[18px] text-tg-muted">{{ viewerLine(viewer) }}</span>
                             </span>
-                            <button type="button" @click="editViewer(viewer)" class="tg-icon-btn" :aria-label="`Edit ${viewer.username}`" :title="t('Edit')">
+                            <button type="button" @click="editViewer(viewer)" class="tg-icon-btn" :aria-label="t('Edit {name}', { name: viewer.username })" :title="t('Edit {name}', { name: viewer.username })">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.4 3.6a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
                             </button>
-                            <button type="button" @click="deleteViewer(viewer)" class="tg-icon-btn is-danger" :aria-label="`Delete ${viewer.username}`" :title="t('Delete')">
+                            <button type="button" @click="deleteViewer(viewer)" class="tg-icon-btn is-danger" :aria-label="t('Delete {name}', { name: viewer.username })" :title="t('Delete')">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
                             </button>
                         </div>
@@ -10488,7 +10494,7 @@
                                 <div class="admin-checklist-head">
                                     <input v-model="adminChatFilter" type="search" :placeholder="t('Filter chats')" :aria-label="t('Filter chats')"
                                         @keydown.enter.prevent class="admin-field w-full h-10 text-base md:text-[15px]" />
-                                    <span class="shrink-0 text-[13px] text-tg-muted tabular-nums">{{ formatCount(adminTokenForm.allowed_chat_refs.length) }} of {{ formatCount(adminChats.length) }} selected</span>
+                                    <span class="shrink-0 text-[13px] text-tg-muted tabular-nums">{{ t('{current} of {total} selected', { current: formatCount(adminTokenForm.allowed_chat_refs.length), total: formatCount(adminChats.length) }) }}</span>
                                 </div>
                                 <label v-for="chat in adminFilteredChats" :key="chat.ref" class="admin-check-row">
                                     <input type="checkbox" :value="chat.ref" v-model="adminTokenForm.allowed_chat_refs" class="admin-checkbox" />
@@ -10535,13 +10541,13 @@
                                 <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
                             </span>
                             <span class="min-w-0 flex-1">
-                                <span class="block truncate text-[15px] leading-5 text-tg-ink">{{ token.label || `Token ${token.id}` }}<span v-if="tokenState(token)" class="text-tg-muted"> · {{ tokenState(token) }}</span></span>
+                                <span class="block truncate text-[15px] leading-5 text-tg-ink">{{ token.label || t('Token {id}', { id: token.id }) }}<span v-if="tokenState(token)" class="text-tg-muted"> · {{ tokenState(token) }}</span></span>
                                 <span class="block line-clamp-2 break-words text-[13px] leading-[18px] text-tg-muted">{{ tokenLine(token) }}</span>
                             </span>
-                            <button v-if="!token.is_revoked" type="button" @click="revokeToken(token)" class="tg-icon-btn" :aria-label="`Revoke ${token.label || 'token ' + token.id}`" :title="t('Revoke')">
+                            <button v-if="!token.is_revoked" type="button" @click="revokeToken(token)" class="tg-icon-btn" :aria-label="t('Revoke {name}', { name: token.label || t('token {id}', { id: token.id }) })" :title="t('Revoke')">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/></svg>
                             </button>
-                            <button type="button" @click="deleteToken(token)" class="tg-icon-btn is-danger" :aria-label="`Delete ${token.label || 'token ' + token.id}`" :title="t('Delete')">
+                            <button type="button" @click="deleteToken(token)" class="tg-icon-btn is-danger" :aria-label="t('Delete {name}', { name: token.label || t('token {id}', { id: token.id }) })" :title="t('Delete')">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
                             </button>
                         </div>
@@ -10574,7 +10580,7 @@
                             </span>
                         </div>
                         <p v-if="adminAuditRows.length === 0" class="tg-note text-center py-4">{{ t('Nothing here yet.') }}</p>
-                        <p v-else-if="adminAuditCapped" class="tg-note text-center py-2">The newest {{ AUDIT_LIMIT }} entries.</p>
+                        <p v-else-if="adminAuditCapped" class="tg-note text-center py-2">{{ t('The newest {count} entries.', { count: AUDIT_LIMIT }) }}</p>
                     </div>
 
                     <!-- Sessions: end every login at once, for example after a master password change -->
@@ -10610,7 +10616,7 @@
                     </svg>
                 </button>
                 <button type="button" @click="toggleAudioPlayback()"
-                    :aria-label="audioIsPlaying ? 'Pause audio' : 'Play audio'"
+                    :aria-label="audioIsPlaying ? t('Pause audio') : t('Play audio')"
                     class="w-10 h-10 shrink-0 rounded-full bg-tg-accent-strong hover:bg-tg-accent-hover flex items-center justify-center text-tg-on-accent transition focus:outline-none focus:ring-2 focus:ring-tg-accent-soft">
                     <svg v-if="audioIsPlaying" class="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
                         <path d="M6 5h4v14H6zm8 0h4v14h-4z"/>
@@ -10628,7 +10634,7 @@
 
                 <div class="flex-1 min-w-0">
                     <button type="button" @click="focusAudioTrackMessage()"
-                        :aria-label="'Go to message from ' + audioTrack.sender"
+                        :aria-label="t('Go to message from {name}', { name: audioTrack.sender })"
                         class="block w-full text-left truncate rounded px-1 hover:bg-tg-ink/10 transition focus:outline-none focus:ring-2 focus:ring-tg-accent-soft">
                         <span class="text-sm text-tg-ink">{{ audioTrack.sender }}</span>
                         <span class="text-[11px] text-tg-muted ml-2">
@@ -10648,7 +10654,7 @@
                 <div role="group" :aria-label="t('Playback speed')" class="hidden sm:flex items-center gap-1">
                     <button v-for="rate in audioSpeeds" :key="rate" type="button" @click="setAudioSpeed(rate)"
                         :aria-pressed="currentAudioSpeed === rate"
-                        :aria-label="'Playback speed ' + rate + 'x'"
+                        :aria-label="t('Playback speed {rate}x', { rate })"
                         :class="currentAudioSpeed === rate ? 'bg-tg-accent-strong text-tg-on-accent' : 'text-tg-n300 hover:bg-tg-ink/10'"
                         class="text-[11px] px-2 py-1 rounded transition focus:outline-none focus:ring-2 focus:ring-tg-accent-soft">
                         {{ rate }}x
@@ -10698,7 +10704,7 @@
             @keydown.esc.stop.prevent="closeMessageMenu()"
             @keydown.tab="cycleTabWithin(messageMenuEl, $event)">
             <div class="message-menu-head">
-                <span class="message-menu-title truncate">{{ getSenderName(messageMenu.msg) || 'Message' }}</span>
+                <span class="message-menu-title truncate">{{ getSenderName(messageMenu.msg) || t('Message') }}</span>
                 <span class="message-menu-sub">{{ formatDateTitle(messageMenu.msg.date) }}</span>
             </div>
             <button v-for="action in messageMenuActions" :key="action.id" type="button" role="menuitem"
@@ -11581,7 +11587,7 @@
                     Object.fromEntries(accountList.value.map(a => [a.id, a.label]))
                 )
                 const multiAccount = computed(() => accountList.value.length > 1)
-                const accountLabel = (id) => accountLabels.value[id] || `account ${id}`
+                const accountLabel = (id) => accountLabels.value[id] || t('account {id}', { id })
                 // An account's tag colour: its place in the account list through a
                 // fixed order (blue, green, violet, orange, cyan, pink, then red), so
                 // the first accounts never read as an alarm.
@@ -12276,7 +12282,7 @@
                             }
                             if (res.status === 503) {
                                 const data = await res.json().catch(() => ({}))
-                                chatsError.value = data.detail || 'Database is busy. Please wait and refresh.'
+                                chatsError.value = data.detail || t('Database is busy. Please wait and refresh.')
                                 return
                             }
                             throw new Error('Failed to fetch chats')
@@ -12300,7 +12306,7 @@
                         if (e.message.includes('401') || e.message.includes('Unauthorized')) {
                             isAuthenticated.value = false
                         } else {
-                            chatsError.value = 'Failed to load chats. Please try again.'
+                            chatsError.value = t('Failed to load chats. Please try again.')
                             showToast(t('Failed to load chats'))
                         }
                     } finally {
@@ -12431,7 +12437,7 @@
                         if (generation !== searchGeneration) return
                         // The status only: the query text never reaches the console.
                         console.error('Message search failed:', e?.message || e)
-                        state.error = 'Search failed. Try again.'
+                        state.error = t('Search failed. Try again.')
                         if (!append) {
                             state.results = []
                             state.hasMore = false
@@ -12854,12 +12860,12 @@
                             if (requestSeq !== topicsRequestSeq) return
                             topics.value = data.topics || []
                         } else {
-                            topicsError.value = 'Failed to load topics. Please try again.'
+                            topicsError.value = t('Failed to load topics. Please try again.')
                         }
                     } catch (e) {
                         if (requestSeq !== topicsRequestSeq) return
                         console.error('Failed to load topics:', e)
-                        topicsError.value = 'Failed to load topics. Please try again.'
+                        topicsError.value = t('Failed to load topics. Please try again.')
                     } finally {
                         // A superseded request must not switch off the newer one's spinner.
                         if (requestSeq === topicsRequestSeq) loadingTopics.value = false
@@ -12975,11 +12981,11 @@
                         // as the retry. A first-page failure clears the cards of the
                         // window that was showing before.
                         if (before) {
-                            changesError.value = 'Could not load older changes.'
+                            changesError.value = t('Could not load older changes.')
                         } else {
                             changesFeed.value = []
                             changesNextBefore.value = null
-                            changesError.value = 'Could not load the changes.'
+                            changesError.value = t('Could not load the changes.')
                         }
                     } finally {
                         if (seq === changesRequestSeq) {
@@ -13111,7 +13117,7 @@
                 // chat's menu or info panel; without one it shows every chat. The
                 // sidebar button passes its click event, which is no chat.
                 const openChangesFeed = (fromMenu = false, chat = null, returnFocus = null) => {
-                    setChangesChat(chat && chat.ref ? { ref: chat.ref, title: chat.title || 'Unnamed chat' } : null)
+                    setChangesChat(chat && chat.ref ? { ref: chat.ref, title: chat.title || t('Unnamed chat') } : null)
                     // A chat's own feed is short: it opens on All time.
                     changesSince.value = changesChat.value ? '' : changesFeedPeriod.value
                     if (!changesChat.value) markChangesSeen()
@@ -13312,7 +13318,7 @@
                     const cards = []
                     const edits = new Map()
                     for (const change of changesFeed.value) {
-                        const title = change.chat?.title || 'Unnamed chat'
+                        const title = change.chat?.title || t('Unnamed chat')
                         const who = change.sender_name || title
                         const chatTitle = title
                         if (change.kind !== 'edited') {
@@ -14040,7 +14046,7 @@
                 }
                 // The exact figure, for a tooltip beside formatBytes.
                 const formatBytesTitle = (bytes) =>
-                    Number.isFinite(bytes) ? `${formatCount(bytes)} bytes` : null
+                    Number.isFinite(bytes) ? plural(bytes, '{count} byte', '{count} bytes') : null
                 // How fresh something is: "just now", "5 minutes ago", "today at
                 // 17:42", "yesterday at 09:10", "Mon at 09:10", "Sep 12 at 09:10",
                 // then "Sep 12, 2025" for an older year.
@@ -14527,6 +14533,7 @@
                                         provider_unavailable: 'The single sign-on provider is unavailable, try again shortly.',
                                         unavailable: 'Sign-in is unavailable right now, try again shortly.',
                                     }[ssoError] || 'Single sign-on failed.'
+                                    loginError.value = t(loginError.value)
                                 }
                             }
 
@@ -15071,8 +15078,8 @@
                     // Skip if push is enabled (service worker handles it)
                     if (pushEnabled.value && pushSubscribed.value) return
 
-                    const chatName = chats.value.find(c => c.ref === data.chat_ref)?.title || 'New Message'
-                    const body = data.message?.text?.substring(0, 100) || 'New message received'
+                    const chatName = chats.value.find(c => c.ref === data.chat_ref)?.title || t('New Message')
+                    const body = data.message?.text?.substring(0, 100) || t('New message received')
 
                     new Notification(chatName, {
                         body: body,
@@ -15229,7 +15236,7 @@
                 const transcriptVersionLabel = (msg) => {
                     const done = doneTranscripts(msg)
                     const at = done.indexOf(selectedTranscript(msg))
-                    return `${Math.max(at, 0) + 1} of ${done.length}`
+                    return t('{current} of {total}', { current: Math.max(at, 0) + 1, total: done.length })
                 }
                 const nextTranscript = (msg) => {
                     const done = doneTranscripts(msg)
@@ -15250,7 +15257,7 @@
                     if (!turns.length) return escapeTranscript(row.text || '')
                     return turns.map(turn => {
                         const label = Number.isInteger(turn.speaker)
-                            ? `<span class="text-xs font-bold">Speaker ${turn.speaker}:</span> `
+                            ? `<span class="text-xs font-bold">${escapeTranscript(t('Speaker {n}:', { n: turn.speaker }))}</span> `
                             : ''
                         return label + escapeTranscript(turn.text || '')
                     }).join('\n')
@@ -15260,7 +15267,7 @@
                     const row = selectedTranscript(msg) || {}
                     const rest = [transcriptModel(row), row.language || '', (row.completed_at || '').slice(0, 10)].filter(Boolean)
                     return {
-                        engine: row.engine_name || row.source || 'transcript',
+                        engine: row.engine_name || row.source || t('Transcript'),
                         link: row.source === 'akou' ? AKOU_URL : null,
                         rest,
                     }
@@ -15309,10 +15316,10 @@
                     if (newest?.status === 'done') {
                         transcriptRequested.delete(key)
                         setTranscriptOpen(target, true)
-                        announceTranscript('Transcript ready')
+                        announceTranscript(t('Transcript ready'))
                     } else if (newest && (newest.status === 'failed' || newest.status === 'skipped')) {
                         transcriptRequested.delete(key)
-                        announceTranscript('Transcript not available')
+                        announceTranscript(t('Transcript not available'))
                     }
                 }
                 const transcriptsUrl = (msg) => `/api/chats/${encodeURIComponent(selectedChat.value?.ref || '')}/media/${encodeURIComponent(msg.media.id)}/transcripts`
@@ -15463,8 +15470,8 @@
                 const stickerLabel = (msg) => {
                     const kind = stickerKind(msg)
                     if (kind === 'webm') return t('Video sticker')
-                    if (kind === 'tgs') return 'Animated sticker'
-                    return 'Sticker'
+                    if (kind === 'tgs') return t('Animated sticker')
+                    return t('Sticker')
                 }
 
                 // Which moving kinds this browser can play. A .tgs needs
@@ -16151,11 +16158,11 @@
 
                         if (!res.ok) {
                             if (res.status === 401) {
-                                loginError.value = loginMode.value === 'token' ? 'Invalid or expired token' : 'Invalid username or password'
+                                loginError.value = t(loginMode.value === 'token' ? 'Invalid or expired token' : 'Invalid username or password')
                                 return
                             }
                             if (res.status === 429) {
-                                loginError.value = 'Too many attempts. Try again later.'
+                                loginError.value = t('Too many attempts. Try again later.')
                                 return
                             }
                             throw new Error('Login failed')
@@ -16170,11 +16177,11 @@
                             await openInitialView()
                             await initNotifications()
                         } else {
-                            loginError.value = 'Login failed'
+                            loginError.value = t('Login failed')
                         }
                     } catch (e) {
                         console.error('Login error', e)
-                        loginError.value = 'Unexpected error, please try again'
+                        loginError.value = t('Unexpected error, please try again')
                     } finally {
                         loadingAuth.value = false
                     }
@@ -16707,7 +16714,7 @@
                     const chat = selectedChat.value
                     if (chat?.type !== 'private') return ''
                     if (!isOwnMessage(msg)) return getChatName(chat)
-                    return multiAccount.value && chat.account_id != null ? accountLabel(chat.account_id) : 'You'
+                    return multiAccount.value && chat.account_id != null ? accountLabel(chat.account_id) : t('You')
                 }
 
                 // Group consecutive messages that belong to an album (same grouped_id)
@@ -16986,11 +16993,11 @@
                         const raw = msg.raw_data
                         if (!raw) continue
                         if (raw.migrate_to_id != null) {
-                            return { text: 'This group continues as a supergroup →', chat: archivedChatById(raw.migrate_to_id, 'supergroup') }
+                            return { text: t('This group continues as a supergroup →'), chat: archivedChatById(raw.migrate_to_id, 'supergroup') }
                         }
                         if (raw.migrate_from_id != null) {
                             const title = raw.new_title
-                            return { text: title ? `← Migrated from ${title}` : '← Migrated from a group', chat: archivedChatById(raw.migrate_from_id, 'group') }
+                            return { text: title ? t('← Migrated from {title}', { title }) : t('← Migrated from a group'), chat: archivedChatById(raw.migrate_from_id, 'group') }
                         }
                     }
                     return null
@@ -17419,7 +17426,7 @@
                     } catch (e) {
                         if (requestSeq === newerLoadRequestSeq && chatVersion === myVersion &&
                             selectedChat.value?.ref === chatRef && activeTopicId() === topicId) {
-                            newerLoadError.value = 'Could not load newer messages.'
+                            newerLoadError.value = t('Could not load newer messages.')
                         }
                         console.error('Failed to load newer messages', e)
                     } finally {
@@ -18617,13 +18624,13 @@
                             let detail = ''
                             try { detail = (await resp.json())?.detail || '' } catch (e) { /* not JSON */ }
                             exportError.value = typeof detail === 'string' && detail
-                                ? `The export failed: ${detail}.`
-                                : `The export failed (HTTP ${resp.status}).`
+                                ? t('The export failed: {detail}.', { detail })
+                                : t('The export failed (HTTP {status}).', { status: resp.status })
                             return
                         }
                         controller.abort()
                     } catch (e) {
-                        exportError.value = 'The export failed. Check the connection and try again.'
+                        exportError.value = t('The export failed. Check the connection and try again.')
                         return
                     } finally {
                         exportBusy.value = false
@@ -18877,11 +18884,11 @@
                     if (kind === 'poll' && currentPoll(msg)) return null
                     const data = msg.raw_data?.[kind] || {}
                     let icon = meta.icon
-                    let label = meta.label
+                    let label = t(meta.label)
                     let detail = ''
                     if (kind === 'dice') {
                         if (typeof data.emoticon === 'string' && data.emoticon) icon = data.emoticon
-                        if (Number.isFinite(data.value)) detail = `Rolled ${data.value}`
+                        if (Number.isFinite(data.value)) detail = t('Rolled {value}', { value: data.value })
                     } else if (kind === 'invoice') {
                         if (data.title) label = data.title
                         if (Number.isFinite(data.total_amount) && typeof data.currency === 'string' && data.currency) {
@@ -18890,22 +18897,22 @@
                             detail = data.description || ''
                         }
                     } else if (kind === 'story') {
-                        detail = 'Shared story'
+                        detail = t('Shared story')
                     } else if (kind === 'giveaway') {
                         if (Number.isFinite(data.quantity) && Number.isFinite(data.months)) {
-                            detail = `${data.quantity} \u00D7 ${data.months}-month Premium`
+                            detail = t('{quantity} × {months}-month Premium', { quantity: data.quantity, months: data.months })
                         }
                     } else if (kind === 'giveaway_results') {
                         if (Number.isFinite(data.winners_count)) {
-                            detail = `${data.winners_count} winner${data.winners_count === 1 ? '' : 's'}`
+                            detail = plural(data.winners_count, '{count} winner', '{count} winners')
                         }
                     } else if (kind === 'game') {
                         if (data.title) label = data.title
                         detail = data.description || ''
                     } else if (kind === 'unsupported') {
-                        detail = 'Sent with a newer Telegram feature this archive version cannot decode'
+                        detail = t('Sent with a newer Telegram feature this archive version cannot decode')
                     } else if (kind === 'poll') {
-                        detail = 'Details not archived'
+                        detail = t('Details not archived')
                     }
                     return { icon, label, detail }
                 }
@@ -19539,14 +19546,14 @@
                     const kept = getMessageVersions(msg)
                     const shape = versionHistoryShape(msg, kept)
                     const oldestFirst = [...kept].reverse()
-                    const firstLabel = shape.firstSeenEdited ? 'First seen, already edited' : 'Sent'
+                    const firstLabel = t(shape.firstSeenEdited ? 'First seen, already edited' : 'Sent')
                     const entries = oldestFirst.map((entry, index) => ({
                         key: `${entry.date || ''}:${index}`,
                         date: entry.date || null,
-                        what: entry.media_only ? 'Earlier media'
-                            : shape.truncated ? 'Earlier version'
+                        what: entry.media_only ? t('Earlier media')
+                            : shape.truncated ? t('Earlier version')
                             : index === 0 ? firstLabel
-                                : shape.lowerBound ? 'Edit' : `Edit ${index}`,
+                                : shape.lowerBound ? t('Edit') : t('Edit {count}', { count: index }),
                         text: entry.text || '',
                         entities: Array.isArray(entry.entities) ? entry.entities : null,
                         current: false,
@@ -19560,7 +19567,7 @@
                     entries.push({
                         key: 'current',
                         date: msg.edit_date || null,
-                        what: shape.truncated || shape.lowerBound || !kept.length ? 'Current' : `Edit ${kept.length}, current`,
+                        what: shape.truncated || shape.lowerBound || !kept.length ? t('Current') : t('Edit {count}, current', { count: kept.length }),
                         text: msg.text || '',
                         entities: Array.isArray(currentEntities) ? currentEntities : null,
                         current: true,
@@ -19605,18 +19612,24 @@
                     if (value === 'voice' || value === 'audio') return 'audio'
                     return 'file'
                 }
+                // "Earlier photo", "Current file": one key per prefix and kind, so
+                // each language words the pair its own way.
+                const VERSION_MEDIA_WORDS = {
+                    Earlier: { photo: 'Earlier photo', video: 'Earlier video', audio: 'Earlier audio', file: 'Earlier file' },
+                    Current: { photo: 'Current photo', video: 'Current video', audio: 'Current audio', file: 'Current file' },
+                }
                 const versionMediaItems = (list, keyBase, prefix) => {
                     if (!Array.isArray(list)) return []
                     return list.map((media, index) => {
                         const kind = versionMediaKind(media?.type)
                         const url = media?.url || ''
                         const name = kind === 'file' && media?.file_name ? ` · ${getMediaDisplayName(media)}` : ''
-                        const missing = !url && !media?.no_download ? ' · not downloaded' : ''
+                        const missing = !url && !media?.no_download ? ` · ${t('not downloaded')}` : ''
                         return {
                             key: `${keyBase}:m${index}`,
                             url,
                             thumbUrl: url && kind === 'photo' ? url.replace(/^\/media\//, '/media/thumb/320/') : '',
-                            label: `${prefix} ${kind}${name}${missing}`,
+                            label: `${t(VERSION_MEDIA_WORDS[prefix]?.[kind] || `${prefix} ${kind}`)}${name}${missing}`,
                         }
                     })
                 }
@@ -19674,7 +19687,7 @@
                             }
                             if (res.status === 503) {
                                 if (messageVersionsRequestSeq.value[key] !== requestSeq) return
-                                setMessageVersionsRecord(messageVersionsErrors, key, 'Database temporarily unavailable')
+                                setMessageVersionsRecord(messageVersionsErrors, key, t('Database temporarily unavailable'))
                                 return
                             }
                             throw new Error('Failed to load message versions')
@@ -19685,7 +19698,7 @@
                     } catch (e) {
                         if (messageVersionsRequestSeq.value[key] !== requestSeq) return
                         console.error('Failed to load message versions:', e)
-                        setMessageVersionsRecord(messageVersionsErrors, key, 'Failed to load message versions')
+                        setMessageVersionsRecord(messageVersionsErrors, key, t('Failed to load message versions'))
                     } finally {
                         if (messageVersionsRequestSeq.value[key] === requestSeq) {
                             setMessageVersionsRecord(messageVersionsLoading, key, false)
@@ -19744,14 +19757,14 @@
                 const versionsSubtitle = computed(() => {
                     const msg = versionsMessage.value
                     if (!msg) return ''
-                    const sent = `Sent ${formatDatePill(msg.date)} at ${formatTime(msg.date)}`
+                    const sent = t('Sent {date} at {time}', { date: formatDatePill(msg.date), time: formatTime(msg.date) })
                     const loaded = getMessageVersions(msg)
                     const shape = versionHistoryShape(msg, loaded)
                     if (loaded.length && shape.lowerBound && !shape.truncated) {
-                        return `${sent} · at least ${shape.edits} ${shape.edits === 1 ? 'edit' : 'edits'}`
+                        return `${sent} · ${plural(shape.edits, 'at least {count} edit', 'at least {count} edits')}`
                     }
                     const kept = loaded.length || Number(msg.version_count) || 0
-                    return kept ? `${sent} · ${kept} earlier ${kept === 1 ? 'version' : 'versions'}` : sent
+                    return kept ? `${sent} · ${plural(kept, '{count} earlier version', '{count} earlier versions')}` : sent
                 })
 
                 const reloadMessageVersions = async (msg) => {
@@ -19812,7 +19825,7 @@
                     const when = versionWhen(msg, before.date)
                     const what = kept.length === 1 && kept.length < VERSIONS_LIMIT ? 'sent' : 'edited'
                     return {
-                        label: when ? `Before the last edit · ${what} ${when}` : 'Before the last edit',
+                        label: when ? `${t('Before the last edit')} · ${t(what === 'sent' ? 'sent {time}' : 'edited {time}', { time: when })}` : t('Before the last edit'),
                         text: before.text || '',
                         parts: parts && before.text ? parts.filter(part => part.kind !== 'ins') : null,
                     }
@@ -20006,7 +20019,7 @@
                 // aria-expanded says whether the list is open.
                 const removedReactionsLabel = (msg) => {
                     const count = removedReactionCount(msg)
-                    return count === 1 ? '1 reaction taken back' : `${formatCount(count)} reactions taken back`
+                    return plural(count, '{count} reaction taken back', '{count} reactions taken back')
                 }
                 // The reader opens the list per message, for this session, the way a
                 // deleted message stays open: "chatId:messageId" keys.
@@ -20030,10 +20043,12 @@
                 // that came back adds ", back 11:12" (a date too on a later day).
                 const removedReactionText = (msg, removed) => {
                     const before = removedReactionBefore(removed)
-                    const count = formatCount(Number(removed.count) || 1) + (before ? ` of ${formatCount(before)}` : '')
+                    const count = before
+                        ? t('{current} of {total}', { current: formatCount(Number(removed.count) || 1), total: formatCount(before) })
+                        : formatCount(Number(removed.count) || 1)
                     const stamp = noticedStamp(msg.date, removed.removed_at)
                     const back = removed.back_at ? noticedStamp(removed.removed_at || msg.date, removed.back_at) : ''
-                    const when = [stamp, back ? `back ${back}` : ''].filter(Boolean).join(', ')
+                    const when = [stamp, back ? t('back {time}', { time: back }) : ''].filter(Boolean).join(', ')
                     return when ? `${count} · ${when}` : count
                 }
                 // Its tooltip and spoken name: "😮 1, taken back. The archive noticed
@@ -20042,10 +20057,10 @@
                 const removedReactionTitle = (removed) => {
                     const count = Number(removed.count) || 1
                     const before = removedReactionBefore(removed)
-                    const amount = formatCount(count) + (before ? ` of ${formatCount(before)}` : '')
-                    const noticed = removed.removed_at ? ` The archive noticed on ${formatStamp(removed.removed_at)}.` : ''
-                    const back = removed.back_at ? ` It came back on ${formatStamp(removed.back_at)}.` : ''
-                    return `${formatReactionEmoji(removed.emoji)} ${amount}, taken back.${noticed}${back}`
+                    const amount = before ? t('{current} of {total}', { current: formatCount(count), total: formatCount(before) }) : formatCount(count)
+                    const noticed = removed.removed_at ? ' ' + t('The archive noticed on {time}.', { time: formatStamp(removed.removed_at) }) : ''
+                    const back = removed.back_at ? ' ' + t('It came back on {time}.', { time: formatStamp(removed.back_at) }) : ''
+                    return `${t('{emoji} {amount}, taken back.', { emoji: formatReactionEmoji(removed.emoji), amount })}${noticed}${back}`
                 }
                 // A live reaction frame carries the new live set, read the way the
                 // server reads its history. An emoji whose count fell is a new drop,
@@ -20474,11 +20489,11 @@
                     if (restoreFocus) nextTick(() => { if (trigger?.isConnected) trigger.focus() })
                 }
                 const lightboxLabel = (media) => {
-                    if (!media) return 'Media viewer'
-                    if (media.isAvatar) return 'Profile photo'
-                    const kind = isLightboxVideo(media) ? 'Video' : 'Photo'
+                    if (!media) return t('Media viewer')
+                    if (media.isAvatar) return t('Profile photo')
+                    const kind = t(isLightboxVideo(media) ? 'Video' : 'Photo')
                     const sender = lightboxSender(media)
-                    return sender ? `${kind} from ${sender}` : kind
+                    return sender ? t('{kind} from {name}', { kind, name: sender }) : kind
                 }
 
                 const lightboxPrev = () => {
@@ -20662,8 +20677,8 @@
                 // an earlier one.
                 const lightboxAvatarCaption = (media) => {
                     if (!media?.isAvatar) return ''
-                    if (media.avatarCurrent) return 'Current photo'
-                    return media.date ? `Earlier photo · seen ${formatDateFull(media.date)}` : 'Earlier photo'
+                    if (media.avatarCurrent) return t('Current photo')
+                    return media.date ? t('Earlier photo · seen {time}', { time: formatDateFull(media.date) }) : t('Earlier photo')
                 }
                 const lightboxSender = (media) => {
                     if (!media || media.isAvatar) return ''
@@ -20789,7 +20804,7 @@
                         case 'code': return `<code class="tg-code">${inner}</code>`
                         case 'pre': return `<pre class="tg-pre"><code>${inner}</code></pre>`
                         case 'blockquote': return `<blockquote class="tg-blockquote">${inner}</blockquote>`
-                        case 'spoiler': return `<span class="tg-spoiler" role="button" tabindex="0" aria-label="Spoiler, activate to reveal">${inner}</span>`
+                        case 'spoiler': return `<span class="tg-spoiler" role="button" tabindex="0" aria-labelledby="spoiler-reveal-label">${inner}</span>`
                         case 'text_url': {
                             const url = safeEntityUrl(node.url)
                             return url ? `<a href="${escapeUrlForAttr(url)}" target="_blank" rel="noopener noreferrer">${inner}</a>` : inner
@@ -21362,8 +21377,8 @@
                 })
 
                 const audioStatusMessage = computed(() => {
-                    if (audioBlocked.value) return 'Playback was blocked by the browser — press play to start.'
-                    if (audioAutoAdvanceHalted.value) return 'Several files failed to load — auto-advance stopped.'
+                    if (audioBlocked.value) return t('Playback was blocked by the browser — press play to start.')
+                    if (audioAutoAdvanceHalted.value) return t('Several files failed to load — auto-advance stopped.')
                     if (audioError.value) return audioError.value
                     return ''
                 })
@@ -21383,7 +21398,7 @@
                         return
                     }
                     navigator.mediaSession.metadata = new MediaMetadata({
-                        title: track.sender || 'Audio message',
+                        title: track.sender || t('Audio message'),
                         artist: track.chatName || '',
                     })
                 }
@@ -21391,7 +21406,7 @@
                 const handleAudioLoadFailure = () => {
                     audioConsecutiveFailures += 1
                     audioIsPlaying.value = false
-                    audioError.value = 'This audio could not be played.'
+                    audioError.value = t('This audio could not be played.')
                     if (audioConsecutiveFailures >= AUDIO_MAX_FAILURES) {
                         // Stop walking the queue: with a broken media path every advance
                         // is another failed request across the whole chat.
@@ -21870,7 +21885,7 @@
                         // Paging failure is not end-of-queue and never touches the
                         // playback failure counter.
                         if (e?.name === 'AbortError') return 'aborted'
-                        audioError.value = 'Could not load more audio. Try again.'
+                        audioError.value = t('Could not load more audio. Try again.')
                         return 'error'
                     } finally {
                         if (fetchToken === audioQueueFetchSeq) audioQueueFetching = false
@@ -21900,7 +21915,7 @@
                         // set so a later press retries, and surface it — while never
                         // touching the playback failure counter (paging ≠ playback).
                         if (e?.name === 'AbortError') return 'aborted'
-                        audioError.value = 'Could not load older audio. Try again.'
+                        audioError.value = t('Could not load older audio. Try again.')
                         return 'error'
                     } finally {
                         if (fetchToken === audioQueueFetchSeq) audioQueueFetching = false
@@ -22100,7 +22115,7 @@
                     if (wrongChat || wrongTopic) {
                         const chat = chats.value.find(c => c.id === track.chatId)
                         if (!chat) {
-                            audioError.value = "This track's chat is not in the archive view"
+                            audioError.value = t("This track's chat is not in the archive view")
                             return
                         }
                         await selectChat(chat, { skipInitialLoad: true })
@@ -22120,7 +22135,7 @@
                                 topic = { id: GENERAL_TOPIC_ID, title: 'General' }
                             }
                             if (!topic) {
-                                audioError.value = "The track's topic is no longer in the archive"
+                                audioError.value = t("The track's topic is no longer in the archive")
                                 return
                             }
                             await selectTopic(chat, topic, { skipInitialLoad: true })
@@ -22278,7 +22293,7 @@
                             calendarAvailabilityActiveKey !== cacheKey) return
                         // Availability is advisory: an endpoint failure must leave every day selectable.
                         calendarAvailableDates.value = null
-                        calendarAvailabilityError.value = 'Could not check which days have messages'
+                        calendarAvailabilityError.value = t('Could not check which days have messages')
                         redrawCalendar()
                         console.warn('[Calendar] Date availability unavailable', e)
                     } finally {
@@ -22732,7 +22747,7 @@
                 // bare id for an account that no longer exists, so a stale grant still
                 // shows what it grants instead of vanishing.
                 const grantAccountLabels = (ids) =>
-                    (ids && ids.length) ? ids.map(accountLabel).join(', ') : 'none'
+                    (ids && ids.length) ? ids.map(accountLabel).join(', ') : t('none')
                 const adminEditingId = ref(null)
                 const adminError = ref('')
                 const adminActiveTab = ref('viewers')
@@ -22826,25 +22841,25 @@
                 const viewerLine = (viewer) => {
                     const parts = []
                     const refs = viewer.allowed_chat_refs
-                    if (refs && refs.length) parts.push(`${formatCount(refs.length)} ${refs.length === 1 ? 'chat' : 'chats'}`)
-                    else if (refs) parts.push('no chats')
-                    else parts.push('every chat')
+                    if (refs && refs.length) parts.push(plural(refs.length, '{count} chat', '{count} chats'))
+                    else if (refs) parts.push(t('no chats'))
+                    else parts.push(t('every chat'))
                     if (viewer.allowed_accounts) parts.push(grantAccountLabels(viewer.allowed_accounts))
-                    if (viewer.no_download) parts.push('downloads off')
-                    if (!viewer.is_active) parts.push('inactive')
+                    if (viewer.no_download) parts.push(t('downloads off'))
+                    if (!viewer.is_active) parts.push(t('inactive'))
                     return parts.join(' · ')
                 }
                 const tokenExpired = (token) => !!token.expires_at && moment.utc(token.expires_at).isBefore(moment.utc())
-                const tokenState = (token) => token.is_revoked ? 'Revoked' : (tokenExpired(token) ? 'Expired' : '')
+                const tokenState = (token) => token.is_revoked ? t('Revoked') : (tokenExpired(token) ? t('Expired') : '')
                 // "2 chats · used 5 times · last used yesterday · expires Oct 12"
                 const tokenLine = (token) => {
                     const refs = token.allowed_chat_refs || []
                     const uses = Number(token.use_count) || 0
-                    const parts = [`${formatCount(refs.length)} ${refs.length === 1 ? 'chat' : 'chats'}`]
-                    parts.push(uses ? `used ${formatCount(uses)} ${uses === 1 ? 'time' : 'times'}` : 'not used yet')
-                    if (token.last_used_at) parts.push(`last used ${formatAgo(token.last_used_at)}`)
-                    if (token.expires_at) parts.push(`${tokenExpired(token) ? 'expired' : 'expires'} ${formatShortDate(token.expires_at)}`)
-                    if (token.no_download) parts.push('downloads off')
+                    const parts = [plural(refs.length, '{count} chat', '{count} chats')]
+                    parts.push(uses ? plural(uses, 'used {count} time', 'used {count} times') : t('not used yet'))
+                    if (token.last_used_at) parts.push(t('last used {time}', { time: formatAgo(token.last_used_at) }))
+                    if (token.expires_at) parts.push(t(tokenExpired(token) ? 'expired {date}' : 'expires {date}', { date: formatShortDate(token.expires_at) }))
+                    if (token.no_download) parts.push(t('downloads off'))
                     return parts.join(' · ')
                 }
                 // The audit log in words. A filter reloads it (loadAdminAudit).
@@ -22989,7 +23004,7 @@
                         }
                         if (!res.ok) {
                             const err = await res.json()
-                            adminError.value = err.detail || 'Failed to save'
+                            adminError.value = err.detail || t('Failed to save')
                             return
                         }
                         adminViewerForm.value = emptyViewerForm()
@@ -22997,7 +23012,7 @@
                         adminEditingId.value = null
                         adminFormOpen.value = false
                         await loadAdminViewers()
-                    } catch (e) { adminError.value = 'Network error' }
+                    } catch (e) { adminError.value = t('Network error') }
                 }
 
                 const editViewer = (viewer) => {
@@ -23018,14 +23033,14 @@
                 }
 
                 const deleteViewer = async (viewer) => {
-                    const sure = await askConfirm({ title: 'Delete viewer', body: `Delete viewer ${viewer.username}? Their sessions end.`, action: 'Delete' })
+                    const sure = await askConfirm({ title: t('Delete viewer'), body: t('Delete viewer {name}? Their sessions end.', { name: viewer.username }), action: t('Delete') })
                     if (!sure) return
                     try {
                         await fetch(`/api/admin/viewers/${encodeURIComponent(viewer.id)}`, {
                             method: 'DELETE', credentials: 'include'
                         })
                         await loadAdminViewers()
-                    } catch (e) { adminError.value = 'Failed to delete' }
+                    } catch (e) { adminError.value = t('Failed to delete') }
                 }
 
                 const cancelEdit = () => {
@@ -23049,7 +23064,7 @@
                     adminNewToken.value = ''
                     const chatRefs = adminTokenForm.value.allowed_chat_refs
                     if (!chatRefs || chatRefs.length === 0) {
-                        adminTokenError.value = 'Select at least one chat'
+                        adminTokenError.value = t('Select at least one chat')
                         return
                     }
                     // Convert local datetime to UTC ISO for consistent expiry handling
@@ -23071,7 +23086,7 @@
                         })
                         if (!res.ok) {
                             const err = await res.json()
-                            adminTokenError.value = err.detail || 'Failed to create token'
+                            adminTokenError.value = err.detail || t('Failed to create token')
                             return
                         }
                         const data = await res.json()
@@ -23079,11 +23094,11 @@
                         adminTokenForm.value = { label: '', allowed_chat_refs: [], no_download: false, expires_at: '' }
                         adminTokenFormOpen.value = false
                         await loadAdminTokens()
-                    } catch (e) { adminTokenError.value = 'Network error' }
+                    } catch (e) { adminTokenError.value = t('Network error') }
                 }
 
                 const revokeToken = async (token) => {
-                    const sure = await askConfirm({ title: 'Revoke share token', body: `Revoke ${token.label || 'token ' + token.id}? The link stops working; the token stays in the list.`, action: 'Revoke' })
+                    const sure = await askConfirm({ title: t('Revoke share token'), body: t('Revoke {name}? The link stops working; the token stays in the list.', { name: token.label || t('token {id}', { id: token.id }) }), action: t('Revoke') })
                     if (!sure) return
                     try {
                         await fetch(`/api/admin/tokens/${encodeURIComponent(token.id)}`, {
@@ -23096,7 +23111,7 @@
                 }
 
                 const deleteToken = async (token) => {
-                    const sure = await askConfirm({ title: 'Delete share token', body: `Delete ${token.label || 'token ' + token.id} for good? The link stops working.`, action: 'Delete' })
+                    const sure = await askConfirm({ title: t('Delete share token'), body: t('Delete {name} for good? The link stops working.', { name: token.label || t('token {id}', { id: token.id }) }), action: t('Delete') })
                     if (!sure) return
                     try {
                         await fetch(`/api/admin/tokens/${encodeURIComponent(token.id)}`, {
@@ -23112,9 +23127,9 @@
                 const adminSessionsMessage = ref('')
                 const endAllSessions = async (keepCurrent) => {
                     const question = keepCurrent
-                        ? 'End every other session? Everyone else, including your other browsers, has to log in again.'
-                        : 'End every session, including this one? Everyone, you included, has to log in again.'
-                    const sure = await askConfirm({ title: keepCurrent ? 'End all but this one' : 'End every session', body: question, action: 'End sessions' })
+                        ? t('End every other session? Everyone else, including your other browsers, has to log in again.')
+                        : t('End every session, including this one? Everyone, you included, has to log in again.')
+                    const sure = await askConfirm({ title: t(keepCurrent ? 'End all but this one' : 'End every session'), body: question, action: t('End sessions') })
                     if (!sure) return
                     adminSessionsError.value = ''
                     adminSessionsMessage.value = ''
@@ -23124,7 +23139,7 @@
                         })
                         if (!res.ok) {
                             const err = await res.json().catch(() => ({}))
-                            adminSessionsError.value = err.detail || 'Failed to end sessions'
+                            adminSessionsError.value = err.detail || t('Failed to end sessions')
                             return
                         }
                         const data = await res.json()
@@ -23144,9 +23159,9 @@
                             showAdminPanel.value = false
                             return
                         }
-                        adminSessionsMessage.value = `Ended ${data.ended} session(s).`
+                        adminSessionsMessage.value = plural(data.ended, 'Ended {count} session.', 'Ended {count} sessions.')
                         await loadAdminAudit()
-                    } catch (e) { adminSessionsError.value = 'Network error' }
+                    } catch (e) { adminSessionsError.value = t('Network error') }
                 }
 
                 // ---- App Back / browser history ---------------------------------

@@ -147,7 +147,7 @@ class TestViewerRendersRoundVideos:
         handler, so the toggle was mouse-only."""
         block = html[html.index('class="round-video gif-video cursor-pointer"') :][:700]
         assert 'tabindex="0"' in block
-        assert ':aria-label="roundVideoHint"' in block
+        assert ':aria-label="t(roundVideoHint)"' in block
         assert "@keydown.enter.prevent" in block
         assert "@keydown.space.prevent" in block
 

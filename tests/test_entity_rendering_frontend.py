@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from test_frontend_audit_fixes import with_i18n_stubs
 
 INDEX_HTML = Path(__file__).resolve().parents[1] / "telegram_archive" / "web" / "templates" / "index.html"
 
@@ -46,6 +47,7 @@ def _run_node(script: str) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node executable is not installed")
+    script = with_i18n_stubs(script)
 
     # SECURITY-REVIEW: The executable path is resolved locally and untrusted input is never passed to a shell.
     result = subprocess.run(
@@ -106,6 +108,10 @@ const html = R('el secreto grande', [{type: 'spoiler', offset: 3, length: 14}])
 assert.equal((html.match(/tg-spoiler/g) || []).length, 1, html)
 assert.ok(html.includes('role="button"'), html)
 assert.ok(!html.includes('tg-spoiler-revealed'), html)
+// Its name lives in one element of the template, so the v-html string never
+// changes with the language and a revealed spoiler stays revealed.
+assert.ok(html.includes('aria-labelledby="spoiler-reveal-label"'), html)
+assert.ok(!html.includes('aria-label='), html)
 """
     )
 
@@ -177,6 +183,12 @@ const pre = R('x = 1', [{type: 'pre', offset: 0, length: 5, language: 'py'}])
 assert.equal(pre, '<pre class="tg-pre"><code>x = 1</code></pre>')
 """
     )
+
+
+def test_spoiler_name_is_hidden_from_reading_order() -> None:
+    """The shared spoiler name is read only through aria-labelledby, never on its own."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    assert '<span id="spoiler-reveal-label" hidden>' in html
 
 
 def test_spoiler_reveal_does_not_hijack_revealed_links() -> None:

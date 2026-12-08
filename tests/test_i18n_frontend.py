@@ -472,6 +472,200 @@ def test_interface_strings_go_through_the_dictionary() -> None:
     assert html.count("t('Hide transcript') : t('Show transcript')") == 6
 
 
+# Words the app template may show as they are: names that stay the same in
+# every language, symbols and units. Archived text (messages, names, titles)
+# never appears as a literal in the template, so it is not listed.
+UNTRANSLATED_TEMPLATE_TEXT = {
+    "Sergio Fernández",
+    "TRANSCRIPTION_URL",
+    "akou",
+    "MB",
+    # Brand names and the hub address on the Tools & discounts page.
+    "pCloud",
+    "Hostinger VPS",
+    "Railway",
+    "CashPilot",
+    "geiserx.github.io/referrals",
+    "GitHub Sponsors",
+    "Buy Me a Coffee",
+}
+UNTRANSLATED_TEMPLATE_LITERALS = {"PostgreSQL", "SQLite", "99+"}
+
+
+def _app_template() -> tuple[str, int]:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    start = html.index('<div id="app"')
+    end = html.index("<script", start)
+    region = re.sub(r"<!--.*?-->", lambda m: "\n" * m.group(0).count("\n"), html[start:end], flags=re.S)
+    return region, html[:start].count("\n")
+
+
+def _without_expressions(region: str) -> str:
+    """The template with every {{ }} blanked, so a > inside one is no tag."""
+    return re.sub(r"\{\{.*?\}\}", lambda m: " " + "\n" * m.group(0).count("\n"), region, flags=re.S)
+
+
+def _blank_translated_calls(code: str) -> str:
+    """Blank every t( ... ) call, nested parentheses and all: its literals are keys."""
+    out = []
+    index = 0
+    for match in re.finditer(r"\bt\(", code):
+        if match.start() < index:
+            continue
+        out.append(code[index : match.start()])
+        depth = 0
+        quote = ""
+        at = match.end() - 1
+        while at < len(code):
+            char = code[at]
+            if quote:
+                if char == "\\":
+                    at += 1
+                elif char == quote:
+                    quote = ""
+            elif char in "'`":
+                quote = char
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            at += 1
+        out.append("t()")
+        index = at + 1
+    out.append(code[index:])
+    return "".join(out)
+
+
+def _strip_translated(code: str) -> str:
+    """Drop the literals t(), tr() and plural() already translate."""
+    code = re.sub(r"\b(?:t|tr)\(\s*'(?:[^'\\]|\\.)*'", "t(", code)
+    code = re.sub(r"\bplural\(([^,]+),\s*'(?:[^'\\]|\\.)*',\s*'(?:[^'\\]|\\.)*'", "plural(", code)
+    code = _blank_translated_calls(code)
+    # A literal compared with === or !== is a value, never shown.
+    code = re.sub(r"(?:===|!==)\s*'[^']*'", "=== x", code)
+    code = re.sub(r"'[^']*'\s*(?:===|!==)", "x ===", code)
+    # snapshotNote(msg, 'poll'): an argument naming a kind of state.
+    code = re.sub(r"\b(snapshotNote|snapshotTitle)\(msg, '[a-z]+'\)", r"\1(msg)", code)
+    return code
+
+
+def test_template_text_goes_through_t() -> None:
+    """Every word the app template shows between tags, and every plain
+    aria-label, title, placeholder or alt, goes through t(). A word typed
+    straight into the markup stays English in every language."""
+    region, offset = _app_template()
+    found = []
+    for match in re.finditer(r">([^<>]+)<", _without_expressions(region)):
+        text = re.sub(r"\{\{.*?\}\}", " ", match.group(1), flags=re.S)
+        text = re.sub(r"&\w+;", " ", text)
+        words = " ".join(text.split())
+        if re.search(r"[A-Za-z]{2,}", words) and words not in UNTRANSLATED_TEMPLATE_TEXT:
+            found.append((offset + region[: match.start()].count("\n") + 1, words))
+    for match in re.finditer(
+        r'\s(aria-label|aria-description|title|placeholder|alt)="([^"]*[A-Za-z]{2,}[^"]*)"', region
+    ):
+        found.append((offset + region[: match.start()].count("\n") + 1, f"{match.group(1)}={match.group(2)}"))
+    assert not found, f"untranslated template text: {found[:10]}"
+
+
+def test_template_expressions_translate_their_words() -> None:
+    """A string literal inside {{ }} or a bound label (:aria-label, :title,
+    :placeholder, :alt, :aria-description) is shown to the reader, so it must
+    sit inside t() or plural()."""
+    region, offset = _app_template()
+    literal = re.compile(r"'((?:[^'\\]|\\.)*)'|`([^`]*)`")
+    found = []
+    spans = [m for m in re.finditer(r"\{\{(.*?)\}\}", region, re.S)]
+    spans += [m for m in re.finditer(r'\s:(?:aria-label|aria-description|title|placeholder|alt)="([^"]*)"', region)]
+    for match in spans:
+        code = _strip_translated(match.group(1))
+        values = []
+        for lit in literal.finditer(code):
+            values.append(re.sub(r"\$\{.*?\}", "", lit.group(1) or lit.group(2) or ""))
+            # A `...${ }` template hides literals of its own inside the ${ }.
+            for inner in re.findall(r"\$\{(.*?)\}", lit.group(2) or ""):
+                values += [a or b for a, b in re.findall(r"'((?:[^'\\]|\\.)*)'|\"((?:[^\"\\]|\\.)*)\"", inner)]
+        for value in values:
+            if re.search(r"[A-Za-z]{2,}", value) and value not in UNTRANSLATED_TEMPLATE_LITERALS:
+                found.append((offset + region[: match.start()].count("\n") + 1, value))
+    assert not found, f"untranslated template literals: {found[:10]}"
+
+
+def test_admin_lines_translate_every_word() -> None:
+    """The viewer and share-token summaries in Admin settings build their
+    words in code: each piece goes through t() or plural()."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    prelude = """
+const marked = (key, params) => '«' + String(key).replace(/\\{(\\w+)\\}/g, (m, n) => params && params[n] != null ? String(params[n]) : m) + '»'
+const t = marked
+const plural = (count, one, many) => t(Number(count) === 1 ? one : many, { count: String(count) })
+const formatCount = (n) => String(n)
+const formatAgo = () => 'AGO'
+const formatShortDate = () => 'DATE'
+const grantAccountLabels = () => 'ACCOUNTS'
+const moment = { utc: (value) => ({ isBefore: () => value === 'past' }) }
+"""
+    out = _run_setup_helpers(
+        html,
+        (
+            "const viewerLine = (viewer) =>",
+            "const tokenExpired = (token) =>",
+            "const tokenState = (token) =>",
+            "const tokenLine = (token) =>",
+        ),
+        "[viewerLine({ allowed_chat_refs: ['a', 'b'], no_download: true, is_active: false }),"
+        " viewerLine({ allowed_chat_refs: [], is_active: true }), viewerLine({ is_active: true }),"
+        " tokenLine({ allowed_chat_refs: ['a'], use_count: 3, last_used_at: 'x', expires_at: 'past', no_download: true }),"
+        " tokenLine({ allowed_chat_refs: [], use_count: 0 }),"
+        " tokenState({ is_revoked: true }), tokenState({ expires_at: 'past' })]",
+        prelude,
+    )
+    assert out == [
+        "«2 chats» · «downloads off» · «inactive»",
+        "«no chats»",
+        "«every chat»",
+        "«1 chat» · «used 3 times» · «last used AGO» · «expired DATE» · «downloads off»",
+        "«0 chats» · «not used yet»",
+        "«Revoked»",
+        "«Expired»",
+    ]
+
+
+def test_label_tables_have_dictionary_entries() -> None:
+    """The tables code passes through t(key) at run time have an English entry
+    for every label, so a language with the key can translate it."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    en = json.loads(EN.read_text(encoding="utf-8"))
+    tables = (
+        "CHANGE_PILL_WORDS",
+        "CHANGE_KIND_WORDS",
+        "MEDIA_TYPE_WORDS",
+        "CHAT_PREVIEW_WORDS",
+        "DELETED_KIND",
+        "STICKER_REASONS",
+        "VERSION_MEDIA_WORDS",
+        "EXTENDED_MEDIA_CHIP_META",
+        "AUDIT_WORDS",
+        "ADMIN_TABS",
+        "AUDIT_FILTERS",
+        "TRANSCRIPT_REASONS",
+        "ROLE_WORDS",
+        "MAIN_MENU_LABELS",
+    )
+    missing = []
+    for name in tables:
+        start = html.index(f"const {name} = ")
+        body = html[start : html.index("\n                const ", start + 1)]
+        for key, value in re.findall(r"(?:^|[{,\s])(\w+|'\w+'):\s*'([^']+)'", body):
+            if key in ("id", "value", "key") or value.startswith("\\u"):
+                continue
+            if value not in en:
+                missing.append((name, value))
+    assert not missing, missing
+
+
 def test_tools_page_text_is_translated_and_links_stay_exact() -> None:
     """Every word on the Tools & discounts page goes through t(); only brand names
     stay as written. The Hostinger code is a parameter, so no dictionary can

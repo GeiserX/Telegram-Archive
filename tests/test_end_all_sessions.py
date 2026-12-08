@@ -684,7 +684,7 @@ assert.deepEqual(removedKeys, []);
 assert.equal(calls[0].url, '/api/admin/sessions/end-all?keep_current=true');
 assert.equal(isAuthenticated.value, true);
 assert.equal(showAdminPanel.value, true);
-assert.equal(adminSessionsMessage.value, 'Ended 2 session(s).');
+assert.equal(adminSessionsMessage.value, 'Ended 2 sessions.');
 assert.equal(auditLoads, 1);
 """
         )
@@ -701,7 +701,7 @@ await endAllSessions(false);
 assert.equal(unsubscribes, 0);
 assert.deepEqual(removedKeys, []);
 assert.equal(isAuthenticated.value, true);
-assert.equal(adminSessionsMessage.value, 'Ended 3 session(s).');
+assert.equal(adminSessionsMessage.value, 'Ended 3 sessions.');
 """
         )
     )
