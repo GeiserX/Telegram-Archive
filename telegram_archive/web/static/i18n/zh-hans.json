@@ -458,7 +458,6 @@
   "Skipped by settings": "因设置而跳过",
   "skipped by the media filter": "已被媒体筛选跳过",
   "Slate": "Slate",
-  "Sponsor": "赞助",
   "State": "状态",
   "Statistics": "统计",
   "Statistics have not been calculated yet. They update once a day.": "统计尚未计算。它们每天更新一次。",
@@ -608,5 +607,17 @@
   "{year}, back to the days": "{year}，返回日期",
   "Videos and voice messages play in the page, with a link to each file.": "视频和语音消息在页面内播放，并附有每个文件的链接。",
   "Each file is a link, as Telegram Desktop exports it.": "每个文件都是一个链接，与 Telegram Desktop 的导出方式相同。",
-  "matched in its transcript": "在其转录文本中匹配"
+  "matched in its transcript": "在其转录文本中匹配",
+  "Tools & discounts": "工具与优惠",
+  "If you run Telegram Archive yourself, these tools and discounts pair well with it.": "如果你自行部署 Telegram Archive，这些工具和优惠会很实用。",
+  "Useful tools": "实用工具",
+  "Support": "支持作者",
+  "Off-site encrypted cloud storage for your Telegram archives. Encrypt the copy before you upload it: it holds the session files.": "异地加密云存储，用来保存你的 Telegram 存档。上传前请先加密副本：其中包含会话文件。",
+  "A Linux server to run the backup and the viewer with Docker. Up to 20% off your first 12+ month plan (new customers), code {code}.": "一台 Linux 服务器，用 Docker 运行备份和查看器。新客户首个 12 个月及以上的套餐最高可省 20%，优惠码 {code}。",
+  "Runs the containers as a managed service. $20 credit when you upgrade to a paid plan.": "以托管服务的方式运行容器。升级到付费套餐时可获得 20 美元额度。",
+  "Another project by the same author: a self-hosted dashboard that puts idle homelab hardware to work.": "同一作者的另一个项目：一个自托管的仪表板，让家庭实验室里闲置的硬件发挥作用。",
+  "More tools and discounts": "更多工具与优惠",
+  "Monthly or one-time support": "按月或一次性支持",
+  "A one-time thank you": "一次性的感谢",
+  "Some links above are affiliate links: if you use them, the author may earn a small commission at no extra cost to you.": "上面的部分链接是推广链接：如果你通过它们购买，作者可能会获得少量佣金，你无需额外付费。"
 }
