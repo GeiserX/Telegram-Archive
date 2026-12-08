@@ -1543,17 +1543,27 @@ def extract_reactions(message_reactions: object) -> list[dict[str, object]] | No
     return out
 
 
+def bare_peer_id(chat_id: int) -> int:
+    """Return the unmarked positive Telegram peer id for any marked or unmarked id."""
+    if chat_id >= 0:
+        return chat_id
+    neg = -chat_id
+    if neg > 1000000000000:
+        return neg - 1000000000000
+    return neg
+
+
 def normalize_configured_chat_ids(configured: set[int], existing_ids: set[int]) -> tuple[set[int], int, int]:
-    """Auto-correct filter ids missing the -100 supergroup/channel prefix.
+    """Auto-correct filter ids whose peer-type prefix disagrees with the archive.
 
     The viewer's ``_normalize_display_chat_ids`` established the contract for
-    this exact user mistake (a chat id copied from Telegram Web or the viewer
-    without the marked prefix): an entry present in ``existing_ids`` is kept;
-    a positive entry absent as-is whose ``-100…`` marked form IS archived is
-    rewritten to the marked form; everything else is kept untouched (the chat
-    may simply not be archived yet). Returns
-    ``(normalized, corrected_count, unresolved_count)``. Callers log counts
-    only — never the ids (PII rule).
+    this user mistake (e.g. a channel id missing ``-100``, a DM user id
+    prefixed with ``-`` or ``-100``, or a basic group missing ``-``): an entry
+    present in ``existing_ids`` is kept; an absent entry whose bare peer id
+    matches exactly ONE marked form in ``existing_ids`` is rewritten to that
+    canonical form; ambiguous collisions and unarchived ids are kept untouched.
+    Returns ``(normalized, corrected_count, unresolved_count)``. Callers log
+    counts only — never the ids (PII rule).
     """
     normalized: set[int] = set()
     corrected = 0
@@ -1562,11 +1572,14 @@ def normalize_configured_chat_ids(configured: set[int], existing_ids: set[int]) 
         if chat_id in existing_ids:
             normalized.add(chat_id)
             continue
-        if chat_id > 0:
-            marked_id = -1000000000000 - chat_id
-            if marked_id in existing_ids:
+        bare = bare_peer_id(chat_id)
+        if bare > 0:
+            matches = [
+                cand for cand in (bare, -bare, -1000000000000 - bare) if cand != chat_id and cand in existing_ids
+            ]
+            if len(matches) == 1:
                 corrected += 1
-                normalized.add(marked_id)
+                normalized.add(matches[0])
                 continue
         unresolved += 1
         normalized.add(chat_id)

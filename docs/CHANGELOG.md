@@ -6,6 +6,9 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
 ## [Unreleased]
 
+### Fixed
+- **Whitelist mode stops re-scanning dialogs on every restart.** Filter ID normalization now corrects any unambiguous peer-prefix mismatch against archived chats (such as a user ID prefixed with `-` or `-100`, or a group/channel with the wrong prefix). Direct whitelist lookups fall back to an unambiguous Telethon session lookup across alternate peer forms when a negative ID misses exact cache matching, and the bounded dialog scan matches unique bare peer IDs and best-effort commits the Telethon session afterward so warmed access hashes can survive restarts. Per-chat first-pass misses that the fallback resolves now log at `DEBUG` instead of `WARNING`, while summary warnings still log for chats that remain unresolvable or when the dialog scan is disabled.
+
 ## [9.14.0] - 2026-12-08
 
 The viewer interface now comes in Spanish, Simplified Chinese and Traditional Chinese, and video thumbnails come from Telegram itself when it has one. No database migration is needed.
