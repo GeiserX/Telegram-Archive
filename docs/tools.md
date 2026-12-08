@@ -9,6 +9,7 @@ Tools and discounts that pair well with Telegram Archive, from a server to run t
 | [pCloud](https://partner.pcloud.com/r/159820) | Off-site encrypted cloud storage for your Telegram archives. Encrypt the copy before you upload it: it holds the Telegram session files, which give full access to the account. | — |
 | [Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB) | A Linux server that runs the backup and the viewer with Docker | **Up to 20% off** your first 12+ month plan (new customers), code `ZETQINFOOMAB` |
 | [Railway](https://railway.com?referralCode=QfZlHJ) | Runs the containers as a managed service, from Git or Docker. A Railway volume attaches to one service, so the backup and the viewer cannot share `/data` there the way they do with Docker Compose. | **$20 credit** when you upgrade to a paid plan |
+| [Unraid](https://unraid.net/pricing?via=b4de8c) | NAS and Docker/VM OS to run the backup and the viewer on your own home server; both install from the Community Applications tab, as in [Run on Unraid](getting-started/unraid.md) | — |
 
 ## Companion projects
 

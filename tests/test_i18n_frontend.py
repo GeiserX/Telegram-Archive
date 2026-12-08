@@ -484,6 +484,7 @@ UNTRANSLATED_TEMPLATE_TEXT = {
     "pCloud",
     "Hostinger VPS",
     "Railway",
+    "Unraid",
     "CashPilot",
     "geiserx.github.io/referrals",
     "GitHub Sponsors",
@@ -682,6 +683,7 @@ def test_tools_page_text_is_translated_and_links_stay_exact() -> None:
         "Hostinger",
         "VPS",
         "Railway",
+        "Unraid",
         "CashPilot",
         "GitHub",
         "Sponsors",
@@ -701,6 +703,7 @@ def test_tools_page_text_is_translated_and_links_stay_exact() -> None:
     assert "REFERRALCODE=ZETQINFOOMAB" in page
     assert "railway.com?referralCode=QfZlHJ" in page
     assert "partner.pcloud.com/r/159820" in page
+    assert "unraid.net/pricing?via=b4de8c" in page
 
     en = json.loads(EN.read_text(encoding="utf-8"))
     for code in ("es", "zh-hans", "zh-hant"):
