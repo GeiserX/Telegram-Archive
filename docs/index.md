@@ -138,6 +138,10 @@ flowchart TB
 - What changed between releases: the [changelog on GitHub](https://github.com/GeiserX/Telegram-Archive/blob/main/docs/CHANGELOG.md). What is planned: the [Roadmap](roadmap/index.md).
 - Terms these pages use: the [Glossary](reference/glossary.md). Scripting against the viewer: the [HTTP API](reference/api.md). Sending a fix: [Development](development.md).
 
+## Useful tools & discounts
+
+Looking for a server to run the backup and the viewer (up to 20% off a Hostinger VPS for new customers), off-site storage for an encrypted copy of the archive, or companion GeiserX tools? See [Tools & Discounts](tools.md).
+
 ## License
 
 Telegram Archive is released under the [GPL-3.0-or-later](https://github.com/GeiserX/Telegram-Archive/blob/main/LICENSE) license. It is built on [Telethon](https://github.com/LonamiWebs/Telethon).

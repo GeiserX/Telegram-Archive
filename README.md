@@ -61,8 +61,21 @@ The full documentation is at [geiserx.github.io/Telegram-Archive](https://geiser
 - Operations: [Upgrading](https://geiserx.github.io/Telegram-Archive/operations/upgrading/), [Backing up the archive](https://geiserx.github.io/Telegram-Archive/operations/backup-and-restore/), [Import and maintenance tasks](https://geiserx.github.io/Telegram-Archive/operations/maintenance/), [Monitoring and troubleshooting](https://geiserx.github.io/Telegram-Archive/operations/troubleshooting/)
 - Reference: [Glossary](https://geiserx.github.io/Telegram-Archive/reference/glossary/), [Environment variables](https://geiserx.github.io/Telegram-Archive/reference/environment-variables/), [Command line and Python API](https://geiserx.github.io/Telegram-Archive/reference/cli/), [HTTP API](https://geiserx.github.io/Telegram-Archive/reference/api/)
 - [Development](https://geiserx.github.io/Telegram-Archive/development/) and the [Roadmap](https://geiserx.github.io/Telegram-Archive/roadmap/)
+- [Useful tools & discounts](https://geiserx.github.io/Telegram-Archive/tools/)
 
 Release notes are in the [changelog](https://github.com/GeiserX/Telegram-Archive/blob/main/docs/CHANGELOG.md). Open an [issue](https://github.com/GeiserX/Telegram-Archive/issues) for bugs and questions; the [troubleshooting page](https://geiserx.github.io/Telegram-Archive/operations/troubleshooting/#reporting-a-bug) says what to include. Report security problems through the [security policy](https://github.com/GeiserX/Telegram-Archive/blob/main/SECURITY.md), never in a public issue.
+
+## Useful tools & discounts
+
+If you are self-hosting Telegram Archive or keeping an off-site copy of your archive, these tools and discounts pair well with it:
+
+- **[pCloud](https://partner.pcloud.com/r/159820)** — off-site encrypted cloud storage for your Telegram archives. Encrypt the copy before you upload it: it holds the Telegram session files.
+- **[Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB)** — a Linux server to run the backup and the viewer with Docker; **up to 20% off** your first 12+ month plan (new customers) with code `ZETQINFOOMAB`.
+- **[Railway](https://railway.com?referralCode=QfZlHJ)** — runs the containers as a managed service from Git or Docker; **$20 credit** when you upgrade to a paid plan.
+- **[CashPilot](https://github.com/GeiserX/CashPilot)** — another project by the same author: a self-hosted dashboard that puts idle homelab hardware to work.
+- More tools and discounts across GeiserX projects: **[geiserx.github.io/referrals](https://geiserx.github.io/referrals/)**.
+
+<sub>Some links above may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you, which helps keep Telegram Archive maintained. Direct support: [GitHub Sponsors](https://github.com/sponsors/geiserx) · [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).</sub>
 
 ## License
 

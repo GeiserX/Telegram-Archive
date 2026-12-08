@@ -7206,8 +7206,37 @@
                                     </button>
                                     <div class="menu-footer">
                                         {{ t('Made with ❤️ by') }} <a href="https://geiser.cloud" target="_blank" rel="noopener" class="text-tg-accent-soft hover:underline">Sergio Fernández</a>
-                                        <span aria-hidden="true"> · </span><a href="https://github.com/sponsors/GeiserX" target="_blank" rel="noopener" class="text-tg-accent-soft hover:underline">{{ t('Sponsor') }}</a>
+                                        <span aria-hidden="true"> · </span><button type="button" class="menu-row text-tg-accent-soft hover:underline" @click="openMainMenuPage('tools')">{{ t('Tools & discounts') }}</button>
                                     </div>
+                                </template>
+
+                                <!-- Tools & discounts: only opens from the menu footer, never on
+                                     its own. Links open in a new tab; nothing is loaded from them
+                                     until someone clicks. Support holds only GitHub Sponsors and Buy
+                                     Me a Coffee. The affiliate note is one small muted line at the
+                                     bottom. -->
+                                <template v-else-if="mainMenuPage === 'tools'">
+                                    <div class="menu-page-head">
+                                        <button type="button" class="tg-icon-btn menu-row" @click="openMainMenuPage('main')" :aria-label="t('Back to the menu')">
+                                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                                        </button>
+                                        <h2 class="menu-page-title">{{ t('Tools & discounts') }}</h2>
+                                    </div>
+                                    <p class="tg-note">{{ t('If you run Telegram Archive yourself, these tools and discounts pair well with it.') }}</p>
+                                    <h3 class="tg-section-title">{{ t('Useful tools') }}</h3>
+                                    <div role="group" :aria-label="t('Useful tools')">
+                                        <a href="https://partner.pcloud.com/r/159820" target="_blank" rel="noopener" class="tg-row menu-row"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg><span class="tg-row-label">pCloud<span class="tg-row-sub">{{ t('Off-site encrypted cloud storage for your Telegram archives. Encrypt the copy before you upload it: it holds the session files.') }}</span></span><svg class="tg-row-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
+                                        <a href="https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB" target="_blank" rel="noopener" class="tg-row menu-row"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><path d="M6 6h.01"/><path d="M6 18h.01"/></svg><span class="tg-row-label">Hostinger VPS<span class="tg-row-sub">{{ t('A Linux server to run the backup and the viewer with Docker. Up to 20% off your first 12+ month plan (new customers), code {code}.', { code: 'ZETQINFOOMAB' }) }}</span></span><svg class="tg-row-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
+                                        <a href="https://railway.com?referralCode=QfZlHJ" target="_blank" rel="noopener" class="tg-row menu-row"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v8"/><path d="m4.93 10.93 1.41 1.41"/><path d="M2 18h2"/><path d="M20 18h2"/><path d="m19.07 10.93-1.41 1.41"/><path d="M22 22H2"/><path d="M16 18a4 4 0 0 0-8 0"/></svg><span class="tg-row-label">Railway<span class="tg-row-sub">{{ t('Runs the containers as a managed service. $20 credit when you upgrade to a paid plan.') }}</span></span><svg class="tg-row-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
+                                        <a href="https://github.com/GeiserX/CashPilot" target="_blank" rel="noopener" class="tg-row menu-row"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M18.09 10.37A6 6 0 1 1 10.34 18"/><path d="M7 6h1v4"/></svg><span class="tg-row-label">CashPilot<span class="tg-row-sub">{{ t('Another project by the same author: a self-hosted dashboard that puts idle homelab hardware to work.') }}</span></span><svg class="tg-row-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
+                                        <a href="https://geiserx.github.io/referrals/" target="_blank" rel="noopener" class="tg-row menu-row"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6h13"/><path d="M8 12h13"/><path d="M8 18h13"/><path d="M3 6h.01"/><path d="M3 12h.01"/><path d="M3 18h.01"/></svg><span class="tg-row-label">{{ t('More tools and discounts') }}<span class="tg-row-sub">geiserx.github.io/referrals</span></span><svg class="tg-row-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
+                                    </div>
+                                    <h3 class="tg-section-title">{{ t('Support') }}</h3>
+                                    <div role="group" :aria-label="t('Support')">
+                                        <a href="https://github.com/sponsors/geiserx" target="_blank" rel="noopener" class="tg-row menu-row"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg><span class="tg-row-label">GitHub Sponsors<span class="tg-row-sub">{{ t('Monthly or one-time support') }}</span></span><svg class="tg-row-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
+                                        <a href="https://www.buymeacoffee.com/geiser" target="_blank" rel="noopener" class="tg-row menu-row"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 8h1a4 4 0 1 1 0 8h-1"/><path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z"/><path d="M6 2v2"/><path d="M10 2v2"/><path d="M14 2v2"/></svg><span class="tg-row-label">Buy Me a Coffee<span class="tg-row-sub">{{ t('A one-time thank you') }}</span></span><svg class="tg-row-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
+                                    </div>
+                                    <p class="tg-note text-xs">{{ t('Some links above are affiliate links: if you use them, the author may earn a small commission at no extra cost to you.') }}</p>
                                 </template>
 
                                 <!-- Theme: "Match system" first, then the palettes. The check
@@ -13725,8 +13754,8 @@
                     backup_in_progress: false
                 })
                 // The main menu (the three lines in the sidebar bar): its page is
-                // 'main', or one of the pages it opens in place, 'theme', 'stats' or
-                // 'status'.
+                // 'main', or one of the pages it opens in place, 'theme', 'language', 'stats',
+                // 'status' or 'tools'.
                 const mainMenuOpen = ref(false)
                 const mainMenuPage = ref('main')
                 const mainMenuButton = ref(null)
@@ -13908,7 +13937,7 @@
                     // database size from the status.
                     if (page === 'stats' && userRole.value === 'master' && !statusData.value && !statusLoading.value) loadStatusData()
                 }
-                const MAIN_MENU_LABELS = { main: 'Main menu', theme: 'Theme', language: 'Language', stats: 'Statistics', status: 'Archive status' }
+                const MAIN_MENU_LABELS = { main: 'Main menu', theme: 'Theme', language: 'Language', stats: 'Statistics', status: 'Archive status', tools: 'Tools & discounts' }
                 const mainMenuLabel = computed(() => typeof t === 'function' ? t(MAIN_MENU_LABELS[mainMenuPage.value] || 'Main menu') : (MAIN_MENU_LABELS[mainMenuPage.value] || 'Main menu'))
                 // The menu's header: an initials disc for the signed-in name, and the
                 // role in words.

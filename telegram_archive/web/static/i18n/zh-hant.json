@@ -458,7 +458,6 @@
   "Skipped by settings": "因設定而略過",
   "skipped by the media filter": "已被媒體篩選跳過",
   "Slate": "Slate",
-  "Sponsor": "贊助",
   "State": "狀態",
   "Statistics": "統計",
   "Statistics have not been calculated yet. They update once a day.": "統計尚未計算。它們每天更新一次。",
@@ -800,5 +799,17 @@
   "The track's topic is no longer in the archive": "此音軌所在的話題已不在封存中",
   "Spoiler, activate to reveal": "劇透內容，啟用以顯示",
   "{count} byte": "{count} 位元組",
-  "{count} bytes": "{count} 位元組"
+  "{count} bytes": "{count} 位元組",
+  "Tools & discounts": "工具與優惠",
+  "If you run Telegram Archive yourself, these tools and discounts pair well with it.": "如果你自行架設 Telegram Archive，這些工具和優惠會很實用。",
+  "Useful tools": "實用工具",
+  "Support": "支持作者",
+  "Off-site encrypted cloud storage for your Telegram archives. Encrypt the copy before you upload it: it holds the session files.": "異地加密雲端儲存，用來保存你的 Telegram 封存。上傳前請先加密副本：其中包含工作階段檔案。",
+  "A Linux server to run the backup and the viewer with Docker. Up to 20% off your first 12+ month plan (new customers), code {code}.": "一台 Linux 伺服器，用 Docker 執行備份和檢視器。新客戶首個 12 個月以上的方案最高可省 20%，優惠碼 {code}。",
+  "Runs the containers as a managed service. $20 credit when you upgrade to a paid plan.": "以託管服務的方式執行容器。升級到付費方案時可獲得 20 美元額度。",
+  "Another project by the same author: a self-hosted dashboard that puts idle homelab hardware to work.": "同一作者的另一個專案：一個自架的儀表板，讓家用實驗室裡閒置的硬體發揮作用。",
+  "More tools and discounts": "更多工具與優惠",
+  "Monthly or one-time support": "按月或一次性支持",
+  "A one-time thank you": "一次性的感謝",
+  "Some links above are affiliate links: if you use them, the author may earn a small commission at no extra cost to you.": "上面的部分連結是推廣連結：如果你透過它們購買，作者可能會獲得少量佣金，你無需額外付費。"
 }

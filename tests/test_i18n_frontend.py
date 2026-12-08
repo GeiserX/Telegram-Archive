@@ -475,7 +475,20 @@ def test_interface_strings_go_through_the_dictionary() -> None:
 # Words the app template may show as they are: names that stay the same in
 # every language, symbols and units. Archived text (messages, names, titles)
 # never appears as a literal in the template, so it is not listed.
-UNTRANSLATED_TEMPLATE_TEXT = {"Sergio Fernández", "TRANSCRIPTION_URL", "akou", "MB"}
+UNTRANSLATED_TEMPLATE_TEXT = {
+    "Sergio Fernández",
+    "TRANSCRIPTION_URL",
+    "akou",
+    "MB",
+    # Brand names and the hub address on the Tools & discounts page.
+    "pCloud",
+    "Hostinger VPS",
+    "Railway",
+    "CashPilot",
+    "geiserx.github.io/referrals",
+    "GitHub Sponsors",
+    "Buy Me a Coffee",
+}
 UNTRANSLATED_TEMPLATE_LITERALS = {"PostgreSQL", "SQLite", "99+"}
 
 
@@ -646,3 +659,51 @@ def test_label_tables_have_dictionary_entries() -> None:
             if value not in en:
                 missing.append((name, value))
     assert not missing, missing
+
+
+def test_tools_page_text_is_translated_and_links_stay_exact() -> None:
+    """Every word on the Tools & discounts page goes through t(); only brand names
+    stay as written. The Hostinger code is a parameter, so no dictionary can
+    change it, and the affiliate links keep their referral codes."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    page = html[html.index("<template v-else-if=\"mainMenuPage === 'tools'\">") :]
+    page = page[: page.index("</template>")]
+    visible = re.sub(r"<!--.*?-->", " ", page, flags=re.S)
+    visible = re.sub(r"\{\{.*?\}\}", " ", visible, flags=re.S)
+    visible = re.sub(r"<[^>]+>", " ", visible)
+    words = set(visible.split())
+    assert words <= {
+        "pCloud",
+        "Hostinger",
+        "VPS",
+        "Railway",
+        "CashPilot",
+        "GitHub",
+        "Sponsors",
+        "Buy",
+        "Me",
+        "a",
+        "Coffee",
+        "geiserx.github.io/referrals",
+    }, sorted(words)
+    assert not re.search(r'\saria-label="[^"]', page)
+
+    keys = re.findall(r"\bt\('([^']+)'", page)
+    assert len(keys) >= 12
+    hostinger = next(key for key in keys if key.startswith("A Linux server"))
+    assert "{code}" in hostinger and "ZETQINFOOMAB" not in hostinger
+    assert "{ code: 'ZETQINFOOMAB' }" in page
+    assert "REFERRALCODE=ZETQINFOOMAB" in page
+    assert "railway.com?referralCode=QfZlHJ" in page
+    assert "partner.pcloud.com/r/159820" in page
+
+    en = json.loads(EN.read_text(encoding="utf-8"))
+    for code in ("es", "zh-hans", "zh-hant"):
+        data = json.loads((I18N_ROOT / f"{code}.json").read_text(encoding="utf-8"))
+        for key in keys:
+            assert key in en, key
+            assert data.get(key) and data[key] != key, f"{code}: {key!r} is not translated"
+        assert "{code}" in data[hostinger]
+    es = json.loads(ES.read_text(encoding="utf-8"))
+    assert es["Tools & discounts"] == "Herramientas y descuentos"
+    assert es["Useful tools"] == "Herramientas útiles"

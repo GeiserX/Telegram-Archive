@@ -5959,3 +5959,47 @@ class TestArchivedChatsEntry(unittest.TestCase):
             prelude,
         )
         self.assertEqual(out, [False, True, False, False, True])
+
+
+def test_tools_page_opens_only_from_the_menu_footer():
+    """Tools & discounts is a main-menu page like Theme: the footer button is its
+    only way in. Support holds only GitHub Sponsors and Buy Me a Coffee, and the
+    affiliate note is one small muted line after every link."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    footer = html[html.index('<div class="menu-footer">') :]
+    footer = footer[: footer.index("</div>")]
+    assert "@click=\"openMainMenuPage('tools')\"" in footer
+    assert "{{ t('Tools & discounts') }}</button>" in footer
+    assert html.count("openMainMenuPage('tools')") == 1
+    assert "openMainMenuPage('support')" not in html
+    assert "tools: 'Tools & discounts'" in html
+
+    page = html[html.index("<template v-else-if=\"mainMenuPage === 'tools'\">") :]
+    page = page[: page.index("</template>")]
+    assert "{{ t('Tools & discounts') }}</h2>" in page
+
+    tools = page[page.index(":aria-label=\"t('Useful tools')\"") :]
+    tools = tools[: tools.index("</div>")]
+    assert re.findall(r'href="([^"]+)"', tools) == [
+        "https://partner.pcloud.com/r/159820",
+        "https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB",
+        "https://railway.com?referralCode=QfZlHJ",
+        "https://github.com/GeiserX/CashPilot",
+        "https://geiserx.github.io/referrals/",
+    ]
+
+    support = page[page.index(":aria-label=\"t('Support')\"") :]
+    support = support[: support.index("</div>")]
+    assert re.findall(r'href="([^"]+)"', support) == [
+        "https://github.com/sponsors/geiserx",
+        "https://www.buymeacoffee.com/geiser",
+    ]
+
+    note = page.index("Some links above are affiliate links")
+    assert note > page.rindex("<a ")
+    assert '<p class="tg-note text-xs">{{ t(\'Some links above are affiliate links' in page
+    assert "support this project" not in page.lower()
+    # Every link leaves the viewer in a new tab without handing it the opener.
+    links = re.findall(r"<a [^>]*>", page)
+    assert len(links) == 7
+    assert all('target="_blank" rel="noopener"' in a for a in links)
