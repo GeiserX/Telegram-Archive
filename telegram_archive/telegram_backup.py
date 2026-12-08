@@ -42,6 +42,7 @@ from telethon.tl.types import (
     MessageActionChatMigrateTo,
     PeerChannel,
     PeerChat,
+    PeerUser,
     PhotoSizeProgressive,
     User,
 )
@@ -961,15 +962,16 @@ class TelegramBackup:
         return self.config.follow_chat_migrations and chat_id in self._followed_migration_ids
 
     async def _resolve_whitelist_entity(self, cid: int):
-        """Resolve a configured whitelist id, falling back to an unmarked session lookup.
+        """Resolve a configured whitelist id, falling back to an unambiguous session lookup.
 
         Telethon's SQLiteSession.get_input_entity sets ``exact=True`` for any
         negative integer (``memory.py``), so a mis-marked negative id (e.g.
         ``-100<user_id>`` or ``-<user_id>`` for a DM, or ``-<channel_id>`` for
         a channel) misses the on-disk ``entities`` table even when the peer's
-        access_hash is already cached under its canonical marked id. Looking up
-        the bare positive id in ``session.get_input_entity`` uses ``exact=False``
-        (checking user, chat, and channel forms with zero network calls).
+        access_hash is already cached under its canonical marked id. Check each
+        alternate canonical peer form individually (``exact=True`` via ``Peer*``
+        objects, zero network calls) and accept a match only when exactly one
+        candidate is cached so ambiguous bare-id collisions stay unresolved.
         """
         try:
             return await call_with_flood_retry(self.client.get_entity, cid)
@@ -980,15 +982,30 @@ class TelegramBackup:
             session = getattr(self.client, "session", None)
             if bare <= 0 or bare == cid or session is None or not hasattr(session, "get_input_entity"):
                 raise
-            try:
-                cached = session.get_input_entity(bare)
-                if inspect.isawaitable(cached):
-                    cached = await cached
-            except Exception:
+            # Use PeerUser(bare) for the positive user id (so MemorySession
+            # sets exact=True instead of scanning all three forms) and negative
+            # marked ints for chat/channel (PeerChat would short-circuit via
+            # utils.get_input_peer without checking the session table).
+            candidates = (
+                (bare, PeerUser(bare)),
+                (-bare, -bare),
+                (-1000000000000 - bare, -1000000000000 - bare),
+            )
+            matches = []
+            for marked_id, peer_obj in candidates:
+                if marked_id == cid:
+                    continue
+                try:
+                    cached = session.get_input_entity(peer_obj)
+                    if inspect.isawaitable(cached):
+                        cached = await cached
+                except Exception:
+                    continue
+                if isinstance(cached, (InputPeerUser, InputPeerChat, InputPeerChannel)):
+                    matches.append(cached)
+            if len(matches) != 1:
                 raise first_err from None
-            if not isinstance(cached, (InputPeerUser, InputPeerChat, InputPeerChannel)):
-                raise first_err from None
-            return await call_with_flood_retry(self.client.get_entity, cached)
+            return await call_with_flood_retry(self.client.get_entity, matches[0])
 
     async def _load_whitelist_unresolved(self) -> tuple[int, set[int]]:
         """Load whitelist ids that already failed the #234 dialog-scan fallback.
@@ -1491,7 +1508,7 @@ class TelegramBackup:
                                     matched = [dialog.id]
                                 elif isinstance(dialog.id, int):
                                     bare_matches = pending_by_bare.get(bare_peer_id(dialog.id))
-                                    if bare_matches:
+                                    if bare_matches and len(bare_matches) == 1:
                                         matched = [m for m in bare_matches if m in pending]
                                 if matched:
                                     # The dialog already carries the entity

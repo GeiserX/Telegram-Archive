@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 from telethon.errors import ChatIdInvalidError
 from telethon.sessions import SQLiteSession
 from telethon.tl import types
-from telethon.tl.types import InputPeerUser, User
+from telethon.tl.types import Channel, InputPeerUser, User
 
 from telegram_archive.message_utils import normalize_configured_chat_ids
 from telegram_archive.telegram_backup import TelegramBackup
@@ -275,6 +275,65 @@ class TestWhitelistResolution(unittest.TestCase):
         self.assertEqual(len(warnings), 1)
         self.assertIn("dialog scan disabled", warnings[0])
         self.assertNotIn("987654321", warnings[0])
+
+    def test_first_pass_rejects_ambiguous_session_cache_collision(self):
+        """If two peer types share a bare id in SQLiteSession, never guess."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            session_path = os.path.join(tmpdir, "test.session")
+            session = SQLiteSession(session_path)
+            session._conn.execute("PRAGMA journal_mode=WAL")
+            user = User(id=123456789, access_hash=111222333, first_name="U")
+            channel = Channel(
+                id=123456789,
+                title="C",
+                photo=types.ChatPhotoEmpty(),
+                date=None,
+                access_hash=444555666,
+            )
+            session.process_entities(
+                types.contacts.ResolvedPeer(peer=types.PeerUser(123456789), chats=[channel], users=[user])
+            )
+            session.save()
+
+            try:
+                backup = _make_backup({-123456789}, limit=0, session=session)
+                backup.client.get_entity = AsyncMock(side_effect=ChatIdInvalidError(request=None))
+
+                with self.assertLogs("telegram_archive.telegram_backup", level="WARNING") as cm:
+                    self._run(backup.backup_all())
+
+                # Exact lookup failed and ambiguity guard kept it unresolved (only 1 get_entity call).
+                self.assertEqual(backup.client.get_entity.await_count, 1)
+                self.assertEqual(backup._backup_dialog.await_count, 0)
+                warnings = [r.getMessage() for r in cm.records if r.levelname == "WARNING"]
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("dialog scan disabled", warnings[0])
+            finally:
+                session.close()
+
+    def test_sweep_leaves_ambiguous_bare_id_bucket_for_exact_match(self):
+        """When two pending ids share a bare id, a user dialog must not swallow the channel."""
+        user = User(id=123456789, access_hash=111222333, first_name="U")
+        channel = Channel(
+            id=123456789,
+            title="C",
+            photo=types.ChatPhotoEmpty(),
+            date=None,
+            access_hash=444555666,
+        )
+        backup = _make_backup({-123456789, -1000123456789}, limit=1000)
+        backup.client.get_entity = AsyncMock(side_effect=ValueError("Could not find the input entity"))
+        dialogs = [
+            MagicMock(id=123456789, entity=user),
+            MagicMock(id=-1000123456789, entity=channel),
+        ]
+        backup.client.iter_dialogs = MagicMock(side_effect=lambda **kw: _FakeDialogIter(dialogs))
+
+        self._run(backup.backup_all())
+
+        backed_up = [c.args[0].entity for c in backup._backup_dialog.await_args_list]
+        self.assertIn(channel, backed_up)
+        self.assertNotIn(user, backed_up)
 
 
 if __name__ == "__main__":

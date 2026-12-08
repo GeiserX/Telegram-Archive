@@ -7,7 +7,7 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 ## [Unreleased]
 
 ### Fixed
-- **Whitelist mode stops re-scanning dialogs on every restart.** Filter ID normalization now corrects any unambiguous peer-prefix mismatch against archived chats (such as a user ID prefixed with `-` or `-100`, or a group/channel with the wrong prefix), direct whitelist lookups fall back to an unmarked Telethon session lookup when a negative ID misses exact cache matching, the bounded dialog scan matches pending IDs by bare peer ID and commits the Telethon session afterward so warmed access hashes survive restarts, and first-pass misses that the fallback resolves no longer emit per-chat `WARNING` lines (a single warning still logs when chats remain unresolvable or when the dialog scan is disabled).
+- **Whitelist mode stops re-scanning dialogs on every restart.** Filter ID normalization now corrects any unambiguous peer-prefix mismatch against archived chats (such as a user ID prefixed with `-` or `-100`, or a group/channel with the wrong prefix). Direct whitelist lookups fall back to an unambiguous Telethon session lookup across alternate peer forms when a negative ID misses exact cache matching, and the bounded dialog scan matches unique bare peer IDs and best-effort commits the Telethon session afterward so warmed access hashes can survive restarts. Per-chat first-pass misses that the fallback resolves now log at `DEBUG` instead of `WARNING`, while summary warnings still log for chats that remain unresolvable or when the dialog scan is disabled.
 
 ## [9.14.0] - 2026-12-08
 
