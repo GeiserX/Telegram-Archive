@@ -72,6 +72,7 @@ If you are self-hosting Telegram Archive or keeping an off-site copy of your arc
 - **[pCloud](https://partner.pcloud.com/r/159820)** — off-site encrypted cloud storage for your Telegram archives. Encrypt the copy before you upload it: it holds the Telegram session files.
 - **[Hostinger VPS](https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB)** — a Linux server to run the backup and the viewer with Docker; **up to 20% off** your first 12+ month plan (new customers) with code `ZETQINFOOMAB`.
 - **[Railway](https://railway.com?referralCode=QfZlHJ)** — runs the containers as a managed service from Git or Docker; **$20 credit** when you upgrade to a paid plan.
+- **[Unraid](https://unraid.net/pricing?via=b4de8c)** — NAS and Docker/VM OS to run the backup and the viewer on your own home server; both install from the Community Applications tab, as in [Run on Unraid](https://geiserx.github.io/Telegram-Archive/getting-started/unraid/).
 - **[CashPilot](https://github.com/GeiserX/CashPilot)** — another project by the same author: a self-hosted dashboard that puts idle homelab hardware to work.
 - More tools and discounts across GeiserX projects: **[geiserx.github.io/referrals](https://geiserx.github.io/referrals/)**.
 

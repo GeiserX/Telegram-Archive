@@ -807,6 +807,7 @@
   "Off-site encrypted cloud storage for your Telegram archives. Encrypt the copy before you upload it: it holds the session files.": "Almacenamiento cifrado en la nube, fuera de tu servidor, para tus archivos de Telegram. Cifra la copia antes de subirla: contiene los archivos de sesión.",
   "A Linux server to run the backup and the viewer with Docker. Up to 20% off your first 12+ month plan (new customers), code {code}.": "Un servidor Linux para ejecutar la copia de seguridad y el visor con Docker. Hasta un 20 % de descuento en tu primer plan de 12 meses o más (clientes nuevos), código {code}.",
   "Runs the containers as a managed service. $20 credit when you upgrade to a paid plan.": "Ejecuta los contenedores como servicio gestionado. 20 $ de crédito cuando pasas a un plan de pago.",
+  "NAS and Docker/VM OS to run the backup and the viewer on your own home server. Both install from the Community Applications tab.": "Sistema para NAS con Docker y máquinas virtuales, para ejecutar la copia de seguridad y el visor en tu propio servidor doméstico. Ambos se instalan desde la pestaña Community Applications.",
   "Another project by the same author: a self-hosted dashboard that puts idle homelab hardware to work.": "Otro proyecto del mismo autor: un panel autoalojado que pone a trabajar el hardware ocioso de tu homelab.",
   "More tools and discounts": "Más herramientas y descuentos",
   "Monthly or one-time support": "Apoyo mensual o puntual",

@@ -5984,6 +5984,7 @@ def test_tools_page_opens_only_from_the_menu_footer():
         "https://partner.pcloud.com/r/159820",
         "https://www.hostinger.com/vps-hosting?REFERRALCODE=ZETQINFOOMAB",
         "https://railway.com?referralCode=QfZlHJ",
+        "https://unraid.net/pricing?via=b4de8c",
         "https://github.com/GeiserX/CashPilot",
         "https://geiserx.github.io/referrals/",
     ]
@@ -6001,5 +6002,5 @@ def test_tools_page_opens_only_from_the_menu_footer():
     assert "support this project" not in page.lower()
     # Every link leaves the viewer in a new tab without handing it the opener.
     links = re.findall(r"<a [^>]*>", page)
-    assert len(links) == 7
+    assert len(links) == 8
     assert all('target="_blank" rel="noopener"' in a for a in links)
