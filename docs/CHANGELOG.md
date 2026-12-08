@@ -6,6 +6,20 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
 ## [Unreleased]
 
+## [9.14.0] - 2026-12-08
+
+The viewer interface now comes in Spanish, Simplified Chinese and Traditional Chinese, and video thumbnails come from Telegram itself when it has one. No database migration is needed.
+
+### Added
+- **The viewer speaks your language.** The main menu has a **Language** picker with reviewed Spanish, Simplified Chinese and Traditional Chinese. The first visit follows the browser's language, the choice is remembered, and **System language** goes back to the browser default. Dates and numbers follow the language. English fills in any missing entry. The archive itself is never translated: messages, transcripts, chat and folder names, sender names, file names and search snippets stay as stored. A follow-up moved the remaining interface words through the dictionaries: search badges, folder counts, What changed cards, empty notes, errors, sign-in errors, admin summaries, confirm dialogs and screen reader text. Thanks to @alkaid-ops. (#663, #669)
+- **Tools & discounts.** The menu footer opens a page with tools that help someone who runs the archive (off-site storage, a VPS, a managed host), with their discounts, and the direct support links. The README and the docs site have the same section. (#666)
+
+### Changed
+- **One 320 px thumbnail size for photos and videos.** After a video download, the backup and listener store Telegram's own thumbnail and fall back to an `ffmpeg` frame. Cached 400 px video stills move to the 320 px cache when their file name is unambiguous, HTML exports reuse them, and the old `/media/thumb/200` and `/400` URLs stay as aliases. Thanks to @alkaid-ops. (#659)
+- The docs site counts visits with a self-hosted Umami instance that sets no cookies. (#660)
+- The README shows the OwnDataClub member badge. (#662)
+- Updated dependencies: filelock 4.3.0, fastapi 0.165.1, uvicorn 0.55.0 and zensical 0.1.5. (#664, #667)
+
 ## [9.13.0] - 2026-12-04
 
 Search now shows how many messages match and lets you step through them or open a results list. The viewer also gains a message menu, a tablet layout, and picture zoom. No database migration is needed.
