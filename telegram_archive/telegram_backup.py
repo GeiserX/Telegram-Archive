@@ -33,7 +33,10 @@ from telethon.tl.types import (
     Channel,
     Chat,
     InputDocumentFileLocation,
+    InputPeerChannel,
+    InputPeerChat,
     InputPeerSelf,
+    InputPeerUser,
     Message,
     MessageActionChannelMigrateFrom,
     MessageActionChatMigrateTo,
@@ -70,6 +73,7 @@ from .message_utils import (
     _photo_size_bytes,
     _text_with_entities_to_string,
     account_deleted,
+    bare_peer_id,
     broken_shared_link_target,
     build_media_filename,
     chat_title_for_log,
@@ -956,6 +960,36 @@ class TelegramBackup:
         """True if ``chat_id`` was adopted via FOLLOW_CHAT_MIGRATIONS (#228)."""
         return self.config.follow_chat_migrations and chat_id in self._followed_migration_ids
 
+    async def _resolve_whitelist_entity(self, cid: int):
+        """Resolve a configured whitelist id, falling back to an unmarked session lookup.
+
+        Telethon's SQLiteSession.get_input_entity sets ``exact=True`` for any
+        negative integer (``memory.py``), so a mis-marked negative id (e.g.
+        ``-100<user_id>`` or ``-<user_id>`` for a DM, or ``-<channel_id>`` for
+        a channel) misses the on-disk ``entities`` table even when the peer's
+        access_hash is already cached under its canonical marked id. Looking up
+        the bare positive id in ``session.get_input_entity`` uses ``exact=False``
+        (checking user, chat, and channel forms with zero network calls).
+        """
+        try:
+            return await call_with_flood_retry(self.client.get_entity, cid)
+        except Exception as first_err:
+            if not isinstance(cid, int) or cid >= 0:
+                raise
+            bare = bare_peer_id(cid)
+            session = getattr(self.client, "session", None)
+            if bare <= 0 or bare == cid or session is None or not hasattr(session, "get_input_entity"):
+                raise
+            try:
+                cached = session.get_input_entity(bare)
+                if inspect.isawaitable(cached):
+                    cached = await cached
+            except Exception:
+                raise first_err from None
+            if not isinstance(cached, (InputPeerUser, InputPeerChat, InputPeerChannel)):
+                raise first_err from None
+            return await call_with_flood_retry(self.client.get_entity, cached)
+
     async def _load_whitelist_unresolved(self) -> tuple[int, set[int]]:
         """Load whitelist ids that already failed the #234 dialog-scan fallback.
 
@@ -1335,7 +1369,7 @@ class TelegramBackup:
                 if corrected:
                     logger.warning(
                         f"Capture filters: auto-corrected {corrected} id entr{'y' if corrected == 1 else 'ies'} "
-                        "to marked (channel/supergroup) format"
+                        "to canonical peer format"
                     )
                 if unresolved:
                     logger.info(
@@ -1379,17 +1413,23 @@ class TelegramBackup:
                         self.entity = entity
                         self.date = datetime.now()
 
+                all_whitelist_ids = self.config.chat_ids | followed_to_fetch
+                limit = getattr(self.config, "whitelist_resolve_dialog_limit", 0)
+                scan_enabled = isinstance(limit, int) and limit > 0
+
                 unresolved: set[int] = set()
-                for cid in self.config.chat_ids | followed_to_fetch:
+                for cid in all_whitelist_ids:
                     try:
-                        entity = await call_with_flood_retry(self.client.get_entity, cid)
+                        entity = await self._resolve_whitelist_entity(cid)
                         filtered_dialogs.append(SimpleDialog(entity))
                         seen_chat_ids.add(cid)
                         logger.info("  → Fetched chat")
                     except Exception as e:
                         # Type only: Telethon's peer-resolution ValueError spells the id out
                         # ("Could not find the input entity for PeerUser(user_id=...)").
-                        logger.warning(f"  → Could not fetch chat: {e.__class__.__name__}")
+                        # Keep per-id first-pass misses at DEBUG; the fallback or
+                        # scan-disabled branch below emits a single summary line.
+                        logger.debug("  → Could not fetch chat on first pass: %s", e.__class__.__name__)
                         unresolved.add(cid)
 
                 # Fallback for unresolved entries (#234): a bare positive user id
@@ -1402,8 +1442,7 @@ class TelegramBackup:
                 # runs never get here), isinstance before any comparison
                 # (MagicMock ordering comparisons raise TypeError). Strictly
                 # best-effort: nothing below may escape the whitelist branch.
-                limit = getattr(self.config, "whitelist_resolve_dialog_limit", 0)
-                if isinstance(limit, int) and limit > 0:
+                if scan_enabled:
                     proof_limit, known_failed = await self._load_whitelist_unresolved()
                     if limit > proof_limit:
                         # The stored ids' absence was only proven under a smaller
@@ -1411,13 +1450,17 @@ class TelegramBackup:
                         # suppression here is what makes the warning's "raise
                         # WHITELIST_RESOLVE_DIALOG_LIMIT" advice actually work.
                         known_failed = set()
-                if unresolved and isinstance(limit, int) and limit > 0:
+                if unresolved and scan_enabled:
                     # Only NEW failures justify a scan — ids that already failed
                     # a COMPLETED scan at this bound must not re-trigger one
                     # every run. The running sweep still matches ALL unresolved
                     # ids, incl. known-failed ones: that extra coverage is free.
                     to_sweep = unresolved - known_failed
                     pending = set(unresolved)
+                    pending_by_bare: dict[int, set[int]] = {}
+                    for cid in pending:
+                        if isinstance(cid, int):
+                            pending_by_bare.setdefault(bare_peer_id(cid), set()).add(cid)
                     resolved_in_sweep = 0
                     # Only a sweep that ran to completion (iterator exhausted, or
                     # every pending id found) PROVES absence up to `limit`. An
@@ -1431,7 +1474,7 @@ class TelegramBackup:
                             "Whitelist: %d of %d configured chat(s) unresolved; "
                             "scanning up to %d dialogs to warm the entity cache (#234)",
                             len(unresolved),
-                            len(self.config.chat_ids | followed_to_fetch),
+                            len(all_whitelist_ids),
                             limit,
                         )
 
@@ -1443,14 +1486,28 @@ class TelegramBackup:
                             # archived (#234). Do NOT reuse _get_dialogs() here:
                             # it pins folder=0/folder=1.
                             async for dialog in self.client.iter_dialogs(limit=limit):
+                                matched: list[int] = []
                                 if dialog.id in pending:
+                                    matched = [dialog.id]
+                                elif isinstance(dialog.id, int):
+                                    bare_matches = pending_by_bare.get(bare_peer_id(dialog.id))
+                                    if bare_matches:
+                                        matched = [m for m in bare_matches if m in pending]
+                                if matched:
                                     # The dialog already carries the entity
                                     # get_entity would return — grab it directly
                                     # and skip a second API call.
                                     filtered_dialogs.append(SimpleDialog(dialog.entity))
                                     seen_chat_ids.add(dialog.id)
-                                    pending.discard(dialog.id)
-                                    resolved_in_sweep += 1
+                                    for mcid in matched:
+                                        pending.discard(mcid)
+                                        if isinstance(mcid, int):
+                                            bucket = pending_by_bare.get(bare_peer_id(mcid))
+                                            if bucket is not None:
+                                                bucket.discard(mcid)
+                                                if not bucket:
+                                                    pending_by_bare.pop(bare_peer_id(mcid), None)
+                                    resolved_in_sweep += len(matched)
                                     if not pending:
                                         sweep_completed = True
                                         break
@@ -1476,6 +1533,19 @@ class TelegramBackup:
                                 type(e).__name__,
                                 resolved_in_sweep,
                             )
+                        finally:
+                            # Telethon's SQLiteSession.process_entities() writes
+                            # seen entities without committing (sqlite.py:302-321);
+                            # flush now so warmed access hashes survive a restart.
+                            session = getattr(self.client, "session", None)
+                            save_fn = getattr(session, "save", None)
+                            if callable(save_fn):
+                                try:
+                                    saved = save_fn()
+                                    if inspect.isawaitable(saved):
+                                        await saved
+                                except Exception as e:
+                                    logger.debug("Whitelist resolve: session.save() skipped (%s)", type(e).__name__)
 
                     # Cheap per-id retry — even when the sweep was suppressed:
                     # the scan (or any other traffic, e.g. the listener caching
@@ -1486,7 +1556,7 @@ class TelegramBackup:
                     resolved_in_retry = 0
                     for cid in sorted(pending):
                         try:
-                            entity = await call_with_flood_retry(self.client.get_entity, cid)
+                            entity = await self._resolve_whitelist_entity(cid)
                             filtered_dialogs.append(SimpleDialog(entity))
                             seen_chat_ids.add(cid)
                             resolved_in_retry += 1
@@ -1527,7 +1597,19 @@ class TelegramBackup:
                             len(still_failed_config),
                             limit,
                         )
-                elif isinstance(limit, int) and limit > 0 and known_failed:
+                    still_failed_followed = still_failed - self.config.chat_ids
+                    if still_failed_followed:
+                        logger.warning(
+                            "Whitelist: %d followed chat(s) remain unresolvable and were skipped this run",
+                            len(still_failed_followed),
+                        )
+                elif unresolved:
+                    logger.warning(
+                        "Whitelist: %d of %d configured chat(s) could not be fetched (dialog scan disabled)",
+                        len(unresolved),
+                        len(all_whitelist_ids),
+                    )
+                elif scan_enabled and known_failed:
                     # Everything resolved in the direct pass — clear stale
                     # suppressions so an id that later goes cache-cold again
                     # (e.g. after a session reset) gets a fresh scan instead of
