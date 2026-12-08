@@ -6999,6 +6999,10 @@
 
 <body class="bg-tg-header text-tg-ink h-screen overflow-hidden">
     <div id="app" v-cloak class="w-full h-full">
+        <!-- The name of every spoiler in a message. The spans come from v-html
+             and point here with aria-labelledby, so a language change renames
+             them without redrawing the message and hiding a revealed spoiler. -->
+        <span id="spoiler-reveal-label" class="sr-only">{{ t('Spoiler, activate to reveal') }}</span>
         <!-- Only the first session check: a sign-in attempt keeps the form mounted. -->
         <div v-if="checkingSession"
             role="status" class="fixed inset-0 grid place-items-center bg-tg-header text-tg-muted">
@@ -20769,7 +20773,7 @@
                         case 'code': return `<code class="tg-code">${inner}</code>`
                         case 'pre': return `<pre class="tg-pre"><code>${inner}</code></pre>`
                         case 'blockquote': return `<blockquote class="tg-blockquote">${inner}</blockquote>`
-                        case 'spoiler': return `<span class="tg-spoiler" role="button" tabindex="0" aria-label="${escapeHtml(t('Spoiler, activate to reveal')).replace(/"/g, '&quot;')}">${inner}</span>`
+                        case 'spoiler': return `<span class="tg-spoiler" role="button" tabindex="0" aria-labelledby="spoiler-reveal-label">${inner}</span>`
                         case 'text_url': {
                             const url = safeEntityUrl(node.url)
                             return url ? `<a href="${escapeUrlForAttr(url)}" target="_blank" rel="noopener noreferrer">${inner}</a>` : inner

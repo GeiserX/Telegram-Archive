@@ -108,6 +108,10 @@ const html = R('el secreto grande', [{type: 'spoiler', offset: 3, length: 14}])
 assert.equal((html.match(/tg-spoiler/g) || []).length, 1, html)
 assert.ok(html.includes('role="button"'), html)
 assert.ok(!html.includes('tg-spoiler-revealed'), html)
+// Its name lives in one element of the template, so the v-html string never
+// changes with the language and a revealed spoiler stays revealed.
+assert.ok(html.includes('aria-labelledby="spoiler-reveal-label"'), html)
+assert.ok(!html.includes('aria-label='), html)
 """
     )
 
