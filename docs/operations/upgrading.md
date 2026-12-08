@@ -75,7 +75,7 @@ Every release needs the routine upgrade. This table lists the extra steps, newes
 
 | Release | What to do |
 |---------|------------|
-| 9.14.0 | Follow the routine upgrade. No database migration is needed. Video thumbnails move to one 320 px cache; existing 400 px stills move over on their own, and the old `/media/thumb/200` and `/400` URLs keep working. |
+| 9.14.0 | Follow the routine upgrade. No database migration is needed. Video thumbnails use one 320 px cache; the viewer makes 320 px copies of existing 400 px stills on demand and keeps the old files, and the old `/media/thumb/200` and `/400` URLs keep working. |
 | 9.13.0 | Follow the routine upgrade. No database migration is needed. |
 | 9.12.0 | Nothing to change. No migration; the release changes the viewer only. An installed app reads the manifest's new `id` and `scope` after one reload. |
 | 9.11.0 | Nothing to change. No migration; the release changes the viewer only. |
