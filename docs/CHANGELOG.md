@@ -8,13 +8,13 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
 ## [9.14.1] - 2026-12-08
 
-In whitelist mode, the backup no longer scans every dialog again on each restart. No database migration is needed.
+In whitelist mode, a `CHAT_IDS` entry with the wrong peer prefix no longer makes the backup scan every dialog again on each restart. No database migration is needed.
 
 ### Fixed
-- **Whitelist mode stops re-scanning dialogs on every restart.** The backup now corrects a chat ID with the wrong peer prefix when exactly one archived chat matches it. Examples are a user ID with a `-` or `-100` prefix, or a group or channel with the wrong prefix. If a negative ID has no exact match in the cache, the whitelist lookup tries the other peer forms in the Telethon session. It uses a result only when the result is unambiguous. The bounded dialog scan matches unique bare peer IDs. After the scan, the backup tries to save the Telethon session, so the access hashes it learned can survive a restart. A first-pass miss that the fallback resolves now logs at `DEBUG` in place of `WARNING`. The summary warning still logs for a chat that stays unresolvable, and when the dialog scan is off. (#672)
+- **Whitelist mode stops re-scanning dialogs on every restart.** The backup now corrects a chat ID with the wrong peer prefix when exactly one archived chat matches it. Examples are a user ID with a `-` or `-100` prefix, or a group or channel with the wrong prefix. If a negative ID has no exact match in the cache, the whitelist lookup tries the other peer forms in the Telethon session. It uses a result only when the result is unambiguous. The bounded dialog scan matches unique bare peer IDs. After the scan, the backup tries to save the Telethon session, so the access hashes it learned can survive a restart. After a completed scan, a `CHAT_IDS` entry that stays unresolvable is still saved and skipped on later runs. An unresolvable followed-migration ID is never saved, so it can still start a scan on the next run. A first-pass miss that the fallback resolves now logs at `DEBUG` in place of `WARNING`. The summary warning still logs for a chat that stays unresolvable, and when the dialog scan is off. (#672)
 
 ### Changed
-- The README, the docs site and the viewer's Tools & discounts page list Unraid, with a link to [Run on Unraid](getting-started/unraid.md). (#671)
+- The README, the docs site and the viewer's Tools & discounts page list Unraid. The README and the docs site also link to [Run on Unraid](getting-started/unraid.md). (#671)
 
 ## [9.14.0] - 2026-12-08
 
