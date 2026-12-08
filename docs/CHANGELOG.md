@@ -6,8 +6,15 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
 ## [Unreleased]
 
+## [9.14.1] - 2026-12-08
+
+In whitelist mode, a `CHAT_IDS` entry with the wrong peer prefix no longer makes the backup scan every dialog again on each restart. No database migration is needed.
+
 ### Fixed
-- **Whitelist mode stops re-scanning dialogs on every restart.** Filter ID normalization now corrects any unambiguous peer-prefix mismatch against archived chats (such as a user ID prefixed with `-` or `-100`, or a group/channel with the wrong prefix). Direct whitelist lookups fall back to an unambiguous Telethon session lookup across alternate peer forms when a negative ID misses exact cache matching, and the bounded dialog scan matches unique bare peer IDs and best-effort commits the Telethon session afterward so warmed access hashes can survive restarts. Per-chat first-pass misses that the fallback resolves now log at `DEBUG` instead of `WARNING`, while summary warnings still log for chats that remain unresolvable or when the dialog scan is disabled.
+- **Whitelist mode stops re-scanning dialogs on every restart.** The backup now corrects a chat ID with the wrong peer prefix when exactly one archived chat matches it. Examples are a user ID with a `-` or `-100` prefix, or a group or channel with the wrong prefix. If a negative ID has no exact match in the cache, the whitelist lookup tries the other peer forms in the Telethon session. It uses a result only when the result is unambiguous. The bounded dialog scan matches unique bare peer IDs. After the scan, the backup tries to save the Telethon session, so the access hashes it learned can survive a restart. After a completed scan, a `CHAT_IDS` entry that stays unresolvable is still saved and skipped on later runs. An unresolvable followed-migration ID is never saved, so it can still start a scan on the next run. A first-pass miss that the fallback resolves now logs at `DEBUG` in place of `WARNING`. The summary warning still logs for a chat that stays unresolvable, and when the dialog scan is off. (#672)
+
+### Changed
+- The README, the docs site and the viewer's Tools & discounts page list Unraid. The README and the docs site also link to [Run on Unraid](getting-started/unraid.md). (#671)
 
 ## [9.14.0] - 2026-12-08
 
