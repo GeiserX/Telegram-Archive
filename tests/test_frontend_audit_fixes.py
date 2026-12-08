@@ -116,9 +116,11 @@ def with_i18n_stubs(script: str) -> str:
     if not missing:
         return script
     stubs = "\n".join(missing) + "\n"
-    head = '"use strict";\n'
-    if script.startswith(head):
-        return head + stubs + script[len(head) :]
+    # After a "use strict" prologue, even one led by blank lines: stubs
+    # before it would turn strict mode off.
+    head = re.match(r"\s*([\'\"])use strict\1;?[ \t]*\n?", script)
+    if head:
+        return script[: head.end()] + stubs + script[head.end() :]
     return stubs + script
 
 
@@ -1847,3 +1849,13 @@ def test_the_gallery_keeps_a_way_to_load_more_on_screen() -> None:
     loader = html[html.index("const loadMediaGallery = async") :]
     loader = loader[: loader.index("const loadMediaCounts")]
     assert "nextTick(loadMoreMediaIfInView)" in loader
+
+
+def test_i18n_stubs_keep_strict_mode() -> None:
+    """The stubs go after a "use strict" prologue, blank lines before it or not."""
+    for script in ('"use strict";\nx = t("a")', '\n  "use strict";\nx = t("a")', "'use strict'\nx = t('a')"):
+        out = with_i18n_stubs(script)
+        assert out.lstrip().startswith(("'use strict'", '"use strict"')), out
+        assert "const t = " in out
+    assert with_i18n_stubs("x = t('a')").startswith("const t = ")
+    assert with_i18n_stubs("const t = (k) => k; t('a')") == "const t = (k) => k; t('a')"
