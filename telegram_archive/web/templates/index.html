@@ -7001,8 +7001,10 @@
     <div id="app" v-cloak class="w-full h-full">
         <!-- The name of every spoiler in a message. The spans come from v-html
              and point here with aria-labelledby, so a language change renames
-             them without redrawing the message and hiding a revealed spoiler. -->
-        <span id="spoiler-reveal-label" class="sr-only">{{ t('Spoiler, activate to reveal') }}</span>
+             them without redrawing the message and hiding a revealed spoiler.
+             `hidden` keeps it out of the reading order; aria-labelledby still
+             reads the name from a hidden element. -->
+        <span id="spoiler-reveal-label" hidden>{{ t('Spoiler, activate to reveal') }}</span>
         <!-- Only the first session check: a sign-in attempt keeps the form mounted. -->
         <div v-if="checkingSession"
             role="status" class="fixed inset-0 grid place-items-center bg-tg-header text-tg-muted">

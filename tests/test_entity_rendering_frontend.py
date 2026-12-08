@@ -185,6 +185,12 @@ assert.equal(pre, '<pre class="tg-pre"><code>x = 1</code></pre>')
     )
 
 
+def test_spoiler_name_is_hidden_from_reading_order() -> None:
+    """The shared spoiler name is read only through aria-labelledby, never on its own."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    assert '<span id="spoiler-reveal-label" hidden>' in html
+
+
 def test_spoiler_reveal_does_not_hijack_revealed_links() -> None:
     """Concealed: first activation reveals and suppresses navigation. Revealed:
     the span stops intercepting so url/text_url/tag links inside work."""
