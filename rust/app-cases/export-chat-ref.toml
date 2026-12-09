@@ -1,0 +1,5 @@
+bin.name = "telegram-archive"
+args = ["export-chat", "--chat", "KH3eIwKrs3tHSMlfdM7lSQ", "--format", "json", "-o", "news-ref.json"]
+env.add.BACKUP_PATH = "/home/hsy/project/nas/telegram-archive/tmp/align-data/backups"
+status.code = 0
+fs.sandbox = true

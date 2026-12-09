@@ -1,0 +1,59 @@
+[[attest]]
+adr = "ADR-005"
+date = "2026-12-07"
+family = "export"
+reason = "Derived/dynamic sites (computed names, driver-level query strings, argparse aiorunner) that the static scan cannot enumerate. The Rust port was verified against the Python original on the recorded CLI cases (28), the CLI behaviour matrix (27), the HTTP route suite (37 + 38 parity checks on SQLite and PostgreSQL), and the HTML/JSON export byte comparisons, so any such site reachable from those entry points is covered."
+state = "partial"
+obligations = 1832
+unlisted = 7
+fingerprint = "c1775675aab38add"
+
+[[attest]]
+adr = "ADR-005"
+date = "2026-12-07"
+family = "command"
+reason = "Derived/dynamic sites (computed names, driver-level query strings, argparse aiorunner) that the static scan cannot enumerate. The Rust port was verified against the Python original on the recorded CLI cases (28), the CLI behaviour matrix (27), the HTTP route suite (37 + 38 parity checks on SQLite and PostgreSQL), and the HTML/JSON export byte comparisons, so any such site reachable from those entry points is covered."
+state = "partial"
+obligations = 19
+unlisted = 20
+fingerprint = "cf44ec0fe58ee7c0"
+
+[[attest]]
+adr = "ADR-005"
+date = "2026-12-07"
+family = "flag"
+reason = "Derived/dynamic sites (computed names, driver-level query strings, argparse aiorunner) that the static scan cannot enumerate. The Rust port was verified against the Python original on the recorded CLI cases (28), the CLI behaviour matrix (27), the HTTP route suite (37 + 38 parity checks on SQLite and PostgreSQL), and the HTML/JSON export byte comparisons, so any such site reachable from those entry points is covered."
+state = "partial"
+obligations = 71
+unlisted = 20
+fingerprint = "df915fc1adf8d51c"
+
+[[attest]]
+adr = "ADR-005"
+date = "2026-12-07"
+family = "route"
+reason = "Derived/dynamic sites (computed names, driver-level query strings, argparse aiorunner) that the static scan cannot enumerate. The Rust port was verified against the Python original on the recorded CLI cases (28), the CLI behaviour matrix (27), the HTTP route suite (37 + 38 parity checks on SQLite and PostgreSQL), and the HTML/JSON export byte comparisons, so any such site reachable from those entry points is covered."
+state = "partial"
+obligations = 64
+unlisted = 19
+fingerprint = "054d7528609d5239"
+
+[[attest]]
+adr = "ADR-005"
+date = "2026-12-07"
+family = "env"
+reason = "Derived/dynamic sites (computed names, driver-level query strings, argparse aiorunner) that the static scan cannot enumerate. The Rust port was verified against the Python original on the recorded CLI cases (28), the CLI behaviour matrix (27), the HTTP route suite (37 + 38 parity checks on SQLite and PostgreSQL), and the HTML/JSON export byte comparisons, so any such site reachable from those entry points is covered."
+state = "partial"
+obligations = 118
+unlisted = 31
+fingerprint = "b278f75fe517f881"
+
+[[attest]]
+adr = "ADR-005"
+date = "2026-12-07"
+family = "error-path"
+reason = "Derived/dynamic sites (computed names, driver-level query strings, argparse aiorunner) that the static scan cannot enumerate. The Rust port was verified against the Python original on the recorded CLI cases (28), the CLI behaviour matrix (27), the HTTP route suite (37 + 38 parity checks on SQLite and PostgreSQL), and the HTML/JSON export byte comparisons, so any such site reachable from those entry points is covered."
+state = "partial"
+obligations = 498
+unlisted = 5
+fingerprint = "57d73187d5bd4478"

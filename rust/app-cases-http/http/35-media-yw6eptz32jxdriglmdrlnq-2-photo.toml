@@ -1,0 +1,23 @@
+[request]
+method = "GET"
+path = "/media/yw6ePtz32jxDRiGlmDrLNQ/2_photo"
+
+[request.headers]
+Cookie = "viewer_auth=align-session-token-0123456789abcdef"
+
+[response]
+status = 200
+binary = true
+optional_headers = []
+
+[response.headers]
+accept-ranges = "bytes"
+cache-control = "private, no-cache"
+content-security-policy = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self'"
+content-type = "image/jpeg"
+etag = "[..]"
+last-modified = "[..]"
+referrer-policy = "strict-origin-when-cross-origin"
+vary = "Origin"
+x-content-type-options = "nosniff"
+x-frame-options = "SAMEORIGIN"

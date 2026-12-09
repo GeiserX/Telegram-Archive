@@ -1,0 +1,18 @@
+[request]
+method = "GET"
+path = "/api/chats/yw6ePtz32jxDRiGlmDrLNQ/avatars"
+
+[request.headers]
+Cookie = "viewer_auth=align-session-token-0123456789abcdef"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+content-security-policy = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self'"
+content-type = "application/json"
+referrer-policy = "strict-origin-when-cross-origin"
+vary = "Origin"
+x-content-type-options = "nosniff"
+x-frame-options = "SAMEORIGIN"

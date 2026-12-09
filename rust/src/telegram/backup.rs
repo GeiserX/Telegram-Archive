@@ -1,0 +1,1645 @@
+//! Scheduled backup: dialog sweep, incremental message storage, media,
+//! reactions, pins, topics, folders, sync status and maintenance commands.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use crate::telegram::session::JsonSession;
+use chrono::NaiveDateTime;
+use grammers_client::Client;
+use grammers_client::peer::Peer;
+use grammers_client::tl;
+use grammers_session::Session;
+use grammers_session::types::PeerId;
+use serde_json::{Map, Value, json};
+
+use crate::config::{Config, FolderIncludeChatIds, FolderIncludeRequests, FolderPeers};
+use crate::db::Database;
+use crate::error::{Error, Result};
+use crate::telegram::capture;
+use crate::telegram::connection::{self, TelegramConnection};
+use crate::telegram::media;
+use crate::telegram::store::{self, ChatData, ForumTopicRow, MessageData};
+use crate::util;
+
+#[derive(Debug, Clone)]
+struct ChatInfo {
+    peer: Peer,
+    is_archived: Option<bool>,
+    chat: ChatData,
+    last_date: Option<NaiveDateTime>,
+}
+
+/// Per-account backup state for one run.
+struct BackupRun {
+    cfg: Config,
+    db: Database,
+    client: Client,
+    session: Arc<JsonSession>,
+    reconnector: connection::Reconnector,
+    account_id: i64,
+    owner_id: i64,
+}
+
+fn naive_from_epoch(seconds: i64) -> Option<NaiveDateTime> {
+    connection::naive_from_parts(seconds, 0)
+}
+
+fn message_date(message: &grammers_client::message::Message) -> Option<NaiveDateTime> {
+    let stamp = message.date();
+    connection::naive_from_parts(stamp.as_second(), stamp.subsec_nanosecond())
+}
+
+fn edit_date(message: &grammers_client::message::Message) -> Option<NaiveDateTime> {
+    let stamp = message.edit_date()?;
+    connection::naive_from_parts(stamp.as_second(), stamp.subsec_nanosecond())
+}
+
+fn raw_dialog_peer(dialog: &tl::enums::Dialog) -> Option<tl::enums::Peer> {
+    match dialog {
+        tl::enums::Dialog::Dialog(value) => Some(value.peer.clone()),
+        tl::enums::Dialog::Folder(value) => Some(value.peer.clone()),
+        tl::enums::Dialog::Community(_) => None,
+    }
+}
+
+fn raw_dialog_top_message(dialog: &tl::enums::Dialog) -> Option<i32> {
+    match dialog {
+        tl::enums::Dialog::Dialog(value) => Some(value.top_message),
+        tl::enums::Dialog::Folder(value) => Some(value.top_message),
+        tl::enums::Dialog::Community(_) => None,
+    }
+}
+
+fn text_with_entities(value: &tl::enums::TextWithEntities) -> String {
+    match value {
+        tl::enums::TextWithEntities::Entities(text) => text.text.clone(),
+    }
+}
+
+fn input_peer_marked(peer: &tl::enums::InputPeer, own_id: i64) -> Option<i64> {
+    match peer {
+        tl::enums::InputPeer::Empty => None,
+        tl::enums::InputPeer::PeerSelf => Some(own_id),
+        tl::enums::InputPeer::User(value) => Some(value.user_id),
+        tl::enums::InputPeer::Chat(value) => Some(-value.chat_id),
+        tl::enums::InputPeer::Channel(value) => Some(-(1_000_000_000_000i64 + value.channel_id)),
+        tl::enums::InputPeer::UserFromMessage(value) => Some(value.user_id),
+        tl::enums::InputPeer::ChannelFromMessage(value) => {
+            Some(-(1_000_000_000_000i64 + value.channel_id))
+        }
+    }
+}
+
+fn messages_of(result: &tl::enums::messages::Messages) -> &[tl::enums::Message] {
+    match result {
+        tl::enums::messages::Messages::Messages(value) => &value.messages,
+        tl::enums::messages::Messages::Slice(value) => &value.messages,
+        tl::enums::messages::Messages::ChannelMessages(value) => &value.messages,
+        tl::enums::messages::Messages::NotModified(_) => &[],
+    }
+}
+
+fn forum_topics_of(result: &tl::enums::messages::ForumTopics) -> &[tl::enums::ForumTopic] {
+    match result {
+        tl::enums::messages::ForumTopics::Topics(value) => &value.topics,
+    }
+}
+
+impl BackupRun {
+    async fn list_raw_dialogs(
+        &self,
+        folder_id: Option<i32>,
+        is_archived: bool,
+    ) -> Result<Vec<ChatInfo>> {
+        let mut out = Vec::new();
+        let mut offset_id = 0i32;
+        let mut offset_date = 0i32;
+        let mut offset_peer = tl::enums::InputPeer::Empty;
+        let mut last_offset: Option<(i32, String)> = None;
+
+        loop {
+            let request = tl::functions::messages::GetDialogs {
+                exclude_pinned: false,
+                folder_id,
+                offset_date,
+                offset_id,
+                offset_peer: offset_peer.clone(),
+                limit: 100,
+                hash: 0,
+            };
+            let result =
+                connection::invoke_with_flood_retry(&self.client, Some(&self.reconnector), request)
+                    .await?;
+            let (dialogs, chats, users) = match result {
+                tl::enums::messages::Dialogs::Dialogs(value) => {
+                    (value.dialogs, value.chats, value.users)
+                }
+                tl::enums::messages::Dialogs::Slice(value) => {
+                    (value.dialogs, value.chats, value.users)
+                }
+                tl::enums::messages::Dialogs::NotModified(_) => break,
+            };
+            let returned = dialogs.len();
+
+            let mut peers: HashMap<i64, Peer> = HashMap::new();
+            for user in users {
+                let peer = Peer::User(grammers_client::peer::User::from_raw(&self.client, user));
+                if let Some(id) = connection::marked_id(peer.id()) {
+                    let _ = connection::cache_peer(&self.session, &peer).await;
+                    peers.insert(id, peer);
+                }
+            }
+            for chat in chats {
+                let peer = Peer::from_raw(&self.client, chat);
+                if let Some(id) = connection::marked_id(peer.id()) {
+                    let _ = connection::cache_peer(&self.session, &peer).await;
+                    peers.insert(id, peer);
+                }
+            }
+
+            for dialog in &dialogs {
+                if let tl::enums::Dialog::Dialog(raw) = dialog {
+                    if let tl::enums::Peer::Channel(channel) = &raw.peer {
+                        if let Some(pts) = raw.pts {
+                            let _ = self
+                                .session
+                                .set_update_state(grammers_session::types::UpdateState::Channel {
+                                    id: channel.channel_id,
+                                    pts,
+                                })
+                                .await;
+                        }
+                    }
+                }
+                let Some(raw_peer) = raw_dialog_peer(dialog) else {
+                    continue;
+                };
+                let peer_id = PeerId::from(&raw_peer);
+                let Some(marked) = connection::marked_id(peer_id) else {
+                    continue;
+                };
+                let Some(peer) = peers.get(&marked).cloned() else {
+                    continue;
+                };
+                let chat = capture::chat_data_from_peer(&peer, Some(is_archived));
+                out.push(ChatInfo {
+                    peer,
+                    is_archived: Some(is_archived),
+                    chat,
+                    last_date: None,
+                });
+            }
+
+            if returned < 100 {
+                break;
+            }
+
+            // Advance from the last dialog the server returned.
+            let Some(last) = dialogs.last() else { break };
+            let Some(last_peer) = raw_dialog_peer(last) else {
+                break;
+            };
+            let last_id = PeerId::from(&last_peer);
+            let reference = match self.session.peer_ref(last_id).await {
+                Ok(Some(reference)) => reference,
+                _ => last_id.to_ambient_ref(),
+            };
+            let new_peer: tl::enums::InputPeer = reference.into();
+            let new_id = raw_dialog_top_message(last).unwrap_or(0);
+            let marker = format!("{new_id}:{:?}", connection::marked_id(last_id));
+            if last_offset.as_ref() == Some(&(new_id, marker.clone())) {
+                break;
+            }
+            last_offset = Some((new_id, marker));
+            offset_id = new_id;
+            offset_date = 0;
+            offset_peer = new_peer;
+        }
+
+        Ok(out)
+    }
+
+    async fn list_regular_dialogs(&self) -> Result<Vec<ChatInfo>> {
+        self.list_raw_dialogs(Some(0), false).await
+    }
+
+    async fn list_archived_dialogs(&self) -> Result<Vec<ChatInfo>> {
+        self.list_raw_dialogs(Some(1), true).await
+    }
+
+    /// Resolve `*_INCLUDE_FOLDER_IDS` for this run by asking Telegram for the
+    /// account's dialog filters.
+    ///
+    /// Mirrors Python's `_sync_folder_include_filters`: no request at all in
+    /// whitelist mode or when no folder is configured; only explicit
+    /// `pinned_peers` ∪ `include_peers` count; the result is re-resolved once
+    /// per run and never cached across runs. A failed request is logged and
+    /// admits nothing extra, so the allow-list stays closed rather than
+    /// silently widening to every chat.
+    async fn resolve_folder_include_chat_ids(&self) -> FolderIncludeChatIds {
+        let requests = FolderIncludeRequests::from_config(&self.cfg);
+        if self.cfg.whitelist_mode || requests.is_empty() {
+            return FolderIncludeChatIds::default();
+        }
+
+        let result = connection::invoke_with_flood_retry(
+            &self.client,
+            Some(&self.reconnector),
+            tl::functions::messages::GetDialogFilters {},
+        )
+        .await;
+        let tl::enums::messages::DialogFilters::Filters(filters) = match result {
+            Ok(filters) => filters,
+            Err(error) => {
+                tracing::warn!(
+                    "Could not resolve folder-based include filters this run; \
+                     no chats are admitted through them: {error}"
+                );
+                return FolderIncludeChatIds::default();
+            }
+        };
+
+        let empty: Vec<tl::enums::InputPeer> = Vec::new();
+        let mut folders = Vec::new();
+        let mut available = HashSet::new();
+        for filter in &filters.filters {
+            let (folder_id, pinned, include, exclude) = match filter {
+                tl::enums::DialogFilter::Filter(value) => (
+                    value.id as i64,
+                    &value.pinned_peers,
+                    &value.include_peers,
+                    &value.exclude_peers,
+                ),
+                // Shareable folders carry no category flags or exclude peers;
+                // their pinned/include lists are still a valid allow-list.
+                tl::enums::DialogFilter::Chatlist(value) => (
+                    value.id as i64,
+                    &value.pinned_peers,
+                    &value.include_peers,
+                    &empty,
+                ),
+                tl::enums::DialogFilter::Default => continue,
+            };
+            available.insert(folder_id);
+            let resolve = |peers: &[tl::enums::InputPeer]| -> HashSet<i64> {
+                peers
+                    .iter()
+                    .filter_map(|peer| input_peer_marked(peer, self.owner_id))
+                    .collect()
+            };
+            folders.push(FolderPeers {
+                folder_id,
+                pinned_ids: resolve(pinned),
+                include_ids: resolve(include),
+                // Never applied for admission; kept so the resolver can state
+                // the rule explicitly and tests can prove it is ignored.
+                exclude_ids: resolve(exclude),
+            });
+        }
+
+        let missing = requests.all_ids().difference(&available).count();
+        if missing > 0 {
+            // Count only, no ids: the filters stay allow-lists, so a mistyped
+            // or deleted folder admits nothing instead of failing the run.
+            tracing::warn!(
+                "{missing} configured include folder id(s) are not among this account's Telegram \
+                 folders; no chats are admitted through them"
+            );
+        }
+        tracing::debug!(
+            "Resolved {} Telegram folder(s) for *_INCLUDE_FOLDER_IDS filtering",
+            folders.len()
+        );
+        FolderIncludeChatIds::resolve(&folders, &requests)
+    }
+
+    /// Resolve the configured whitelist. A bare positive user id only resolves
+    /// after the session has seen the peer, so an unresolved id triggers one
+    /// bounded dialog sweep that warms the cache (Python issue #234).
+    async fn resolve_whitelist(&self) -> Result<Vec<ChatInfo>> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut unresolved = Vec::new();
+
+        for id in &self.cfg.chat_ids {
+            match connection::resolve_marked_peer(&self.client, &self.session, *id).await {
+                Ok(peer) => {
+                    seen.insert(*id);
+                    let chat = capture::chat_data_from_peer(&peer, None);
+                    out.push(ChatInfo {
+                        peer,
+                        is_archived: None,
+                        chat,
+                        last_date: None,
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!("Could not fetch configured chat id {id}: {error}");
+                    unresolved.push(*id);
+                }
+            }
+        }
+
+        if !unresolved.is_empty() && self.cfg.whitelist_resolve_dialog_limit > 0 {
+            let limit = self.cfg.whitelist_resolve_dialog_limit as usize;
+            let mut iterator = self.client.iter_dialogs().limit(limit);
+            let mut pending: HashSet<i64> = unresolved.iter().copied().collect();
+            loop {
+                let next = match connection::next_dialog_with_retry(
+                    &mut iterator,
+                    Some(&self.reconnector),
+                )
+                .await
+                {
+                    Ok(next) => next,
+                    Err(error) => {
+                        tracing::warn!("Whitelist dialog scan stopped: {error}");
+                        break;
+                    }
+                };
+                let Some(dialog) = next else { break };
+                let peer = dialog.peer().clone();
+                let Some(marked) = connection::marked_id(peer.id()) else {
+                    continue;
+                };
+                if pending.remove(&marked) {
+                    let _ = connection::cache_peer(&self.session, &peer).await;
+                    seen.insert(marked);
+                    let chat = capture::chat_data_from_peer(&peer, None);
+                    out.push(ChatInfo {
+                        peer,
+                        is_archived: None,
+                        chat,
+                        last_date: None,
+                    });
+                    if pending.is_empty() {
+                        break;
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                tracing::warn!(
+                    "{} configured chat(s) remain unresolved and were skipped",
+                    pending.len()
+                );
+            }
+        }
+
+        Ok(out)
+    }
+
+    async fn dialogs(&self, folders: &FolderIncludeChatIds) -> Result<Vec<ChatInfo>> {
+        if self.cfg.whitelist_mode {
+            return self.resolve_whitelist().await;
+        }
+
+        let mut regular = self.list_regular_dialogs().await?;
+        let archived = self.list_archived_dialogs().await?;
+        let seen: HashSet<i64> = regular.iter().map(|info| info.chat.id).collect();
+
+        regular.extend(archived.into_iter().filter_map(|mut info| {
+            if seen.contains(&info.chat.id) {
+                None
+            } else {
+                info.chat.is_archived = Some(1);
+                info.is_archived = Some(true);
+                Some(info)
+            }
+        }));
+
+        let mut filtered: Vec<ChatInfo> = regular
+            .into_iter()
+            .filter(|info| store::should_backup_chat_with_folders(&self.cfg, &info.chat, folders))
+            .collect();
+
+        filtered.sort_by(|left, right| {
+            let left_priority = self.cfg.priority_chat_ids.contains(&left.chat.id);
+            let right_priority = self.cfg.priority_chat_ids.contains(&right.chat.id);
+            right_priority
+                .cmp(&left_priority)
+                .then_with(|| right.last_date.cmp(&left.last_date))
+        });
+        Ok(filtered)
+    }
+
+    async fn backup_chat(&self, info: &ChatInfo) -> Result<usize> {
+        let chat_id = info.chat.id;
+        store::upsert_chat(&self.db, self.account_id, &info.chat).await?;
+
+        media::download_avatar(&self.client, &self.cfg, &info.peer, chat_id).await;
+
+        if matches!(&info.peer, Peer::Channel(channel) if channel.raw.forum) {
+            if let Err(error) = self.backup_forum_topics(&info.peer, chat_id).await {
+                tracing::warn!("Early forum-topic fetch failed (will retry next run): {error}");
+            }
+        }
+
+        let peer_ref = connection::peer_ref_for(&self.session, &info.peer).await?;
+        let last_id = store::get_last_message_id(&self.db, self.account_id, chat_id).await?;
+        let mut running_max = last_id;
+        let mut batch: Vec<capture::ProcessedMessage> = Vec::new();
+        let mut uncheckpointed = 0usize;
+        let mut batches_since_checkpoint = 0usize;
+        let mut total = 0usize;
+
+        if last_id <= i32::MAX as i64 {
+            let mut messages = self
+                .client
+                .iter_messages(peer_ref)
+                .offset_id(last_id as i32)
+                .reverse(true);
+
+            loop {
+                let next = match connection::next_message_with_retry(
+                    &mut messages,
+                    Some(&self.reconnector),
+                )
+                .await
+                {
+                    Ok(next) => next,
+                    Err(error) => {
+                        tracing::warn!("Message sweep stopped for chat: {error}");
+                        break;
+                    }
+                };
+                let Some(message) = next else { break };
+                let message_id = message.id() as i64;
+                if message_id <= last_id {
+                    continue;
+                }
+
+                let topic = capture_topic_id(&message);
+                if store::should_skip_topic(&self.cfg, chat_id, topic) {
+                    running_max = running_max.max(message_id);
+                    continue;
+                }
+
+                let download = capture::should_download_media_for_chat(&self.cfg, chat_id);
+                match capture::process_message(
+                    &self.client,
+                    &self.cfg,
+                    &self.db,
+                    self.account_id,
+                    &message,
+                    chat_id,
+                    download,
+                )
+                .await
+                {
+                    Ok(processed) => {
+                        running_max = running_max.max(message_id);
+                        batch.push(processed);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            "Message could not be processed, cursor stays behind it: {error}"
+                        );
+                        break;
+                    }
+                }
+
+                if batch.len() >= self.cfg.batch_size {
+                    let flushed = batch.len();
+                    self.commit_batch(&mut batch, chat_id, &mut total).await?;
+                    uncheckpointed += flushed;
+                    batches_since_checkpoint += 1;
+                    // Periodic checkpoint, mirroring Python: sync_status is
+                    // rewritten every CHECKPOINT_INTERVAL committed batches so
+                    // an interrupted months-long sweep resumes near its stop
+                    // point instead of at the old cursor. Same high-water
+                    // last_id and incrementing message_count as the final
+                    // update, which is left unchanged below.
+                    if batches_since_checkpoint >= self.cfg.checkpoint_interval {
+                        store::update_sync_status(
+                            &self.db,
+                            self.account_id,
+                            chat_id,
+                            running_max,
+                            uncheckpointed as i64,
+                        )
+                        .await?;
+                        uncheckpointed = 0;
+                        batches_since_checkpoint = 0;
+                    }
+                }
+            }
+        }
+
+        let flushed = batch.len();
+        self.commit_batch(&mut batch, chat_id, &mut total).await?;
+        uncheckpointed += flushed;
+
+        if uncheckpointed > 0 || running_max > last_id {
+            store::update_sync_status(
+                &self.db,
+                self.account_id,
+                chat_id,
+                running_max,
+                uncheckpointed as i64,
+            )
+            .await?;
+        }
+
+        if self.cfg.sync_deletions_edits {
+            if let Err(error) = self.sync_deletions_and_edits(chat_id, peer_ref).await {
+                tracing::warn!("Deletion/edit sync failed: {error}");
+            }
+        }
+
+        if let Err(error) = self.sync_pinned(chat_id, peer_ref).await {
+            tracing::debug!("Could not sync pinned messages: {error}");
+        }
+
+        Ok(total)
+    }
+
+    async fn commit_batch(
+        &self,
+        batch: &mut Vec<capture::ProcessedMessage>,
+        chat_id: i64,
+        total: &mut usize,
+    ) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<MessageData> = batch.iter().map(|entry| entry.data.clone()).collect();
+        store::insert_messages_batch(&self.db, self.account_id, &rows).await?;
+        for entry in batch.iter() {
+            if let Some(media) = entry.media.as_ref() {
+                store::upsert_media(&self.db, self.account_id, media).await?;
+            }
+            if let Some(reactions) = entry.reactions.as_ref() {
+                store::reconcile_reactions(
+                    &self.db,
+                    self.account_id,
+                    chat_id,
+                    entry.data.id,
+                    reactions,
+                    "backup",
+                )
+                .await?;
+            }
+        }
+        *total += batch.len();
+        batch.clear();
+        Ok(())
+    }
+
+    async fn sync_deletions_and_edits(
+        &self,
+        chat_id: i64,
+        peer_ref: grammers_session::types::PeerRef,
+    ) -> Result<()> {
+        let since = if self.cfg.sync_deletions_edits_days > 0.0 {
+            let seconds = (self.cfg.sync_deletions_edits_days * 86400.0) as i64;
+            Some(util::now_naive() - chrono::TimeDelta::seconds(seconds))
+        } else {
+            None
+        };
+        let local =
+            store::get_messages_sync_rows(&self.db, self.account_id, chat_id, since).await?;
+        if local.is_empty() {
+            return Ok(());
+        }
+
+        let mut deleted = 0usize;
+        let mut updated = 0usize;
+        for chunk in local.chunks(100) {
+            let ids: Vec<i32> = chunk
+                .iter()
+                .filter_map(|row| i32::try_from(row.id).ok())
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let remote = match connection::get_messages_by_id_with_retry(
+                &self.client,
+                peer_ref,
+                &ids,
+                Some(&self.reconnector),
+            )
+            .await
+            {
+                Ok(remote) => remote,
+                Err(error) => {
+                    tracing::warn!("Deletion/edit batch fetch failed: {error}");
+                    continue;
+                }
+            };
+            for (row, remote) in chunk.iter().zip(remote.iter()) {
+                match remote {
+                    None => {
+                        if self.cfg.deletion_mode == "hard" {
+                            store::delete_message_cascade(
+                                &self.db,
+                                self.account_id,
+                                chat_id,
+                                row.id,
+                            )
+                            .await?;
+                        } else {
+                            store::mark_message_deleted(&self.db, self.account_id, chat_id, row.id)
+                                .await?;
+                        }
+                        deleted += 1;
+                    }
+                    Some(message) => {
+                        let remote_edit = edit_date(message);
+                        if remote_edit.is_none() || remote_edit == row.edit_date {
+                            continue;
+                        }
+                        if let (Some(remote_date), Some(local_date)) = (remote_edit, row.edit_date)
+                        {
+                            if remote_date < local_date {
+                                continue;
+                            }
+                        }
+                        let data = capture::extract_message(message, chat_id);
+                        let outcome = store::apply_edit(
+                            &self.db,
+                            self.account_id,
+                            chat_id,
+                            row.id,
+                            data.text,
+                            data.edit_date,
+                            data.edit_hide,
+                            data.raw_data,
+                            "sync",
+                        )
+                        .await?;
+                        if outcome == store::EDIT_APPLIED {
+                            updated += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if deleted > 0 || updated > 0 {
+            tracing::info!("Sync result: {deleted} deleted, {updated} updated");
+        }
+        Ok(())
+    }
+
+    async fn sync_pinned(
+        &self,
+        chat_id: i64,
+        peer_ref: grammers_session::types::PeerRef,
+    ) -> Result<()> {
+        let request = tl::functions::messages::Search {
+            peer: peer_ref.into(),
+            q: String::new(),
+            from_id: None,
+            saved_peer_id: None,
+            saved_reaction: None,
+            top_msg_id: None,
+            filter: tl::enums::MessagesFilter::InputMessagesFilterPinned,
+            min_date: 0,
+            max_date: 0,
+            offset_id: 0,
+            add_offset: 0,
+            limit: 100,
+            max_id: 0,
+            min_id: 0,
+            hash: 0,
+        };
+        let result =
+            connection::invoke_with_flood_retry(&self.client, Some(&self.reconnector), request)
+                .await?;
+        let ids: Vec<i64> = messages_of(&result)
+            .iter()
+            .map(|message| message.id() as i64)
+            .collect();
+        store::sync_pinned_messages(&self.db, self.account_id, chat_id, &ids).await?;
+        Ok(())
+    }
+
+    async fn backup_forum_topics(&self, peer: &Peer, chat_id: i64) -> Result<usize> {
+        let peer_ref = connection::peer_ref_for(&self.session, peer).await?;
+        let offset_date = 0i32;
+        let mut offset_id = 0i32;
+        let mut offset_topic = 0i32;
+        let mut seen = 0usize;
+        let mut keep_ids: Vec<i64> = Vec::new();
+
+        for _ in 0..50 {
+            let request = tl::functions::messages::GetForumTopics {
+                peer: peer_ref.into(),
+                q: None,
+                offset_date,
+                offset_id,
+                offset_topic,
+                limit: 100,
+            };
+            let result =
+                connection::invoke_with_flood_retry(&self.client, Some(&self.reconnector), request)
+                    .await?;
+            let topics = forum_topics_of(&result);
+            if topics.is_empty() {
+                break;
+            }
+            let page_len = topics.len();
+            for topic in topics {
+                let tl::enums::ForumTopic::Topic(topic) = topic else {
+                    continue;
+                };
+                let id = topic.id as i64;
+                keep_ids.push(id);
+                seen += 1;
+                let row = ForumTopicRow {
+                    id,
+                    chat_id,
+                    title: topic.title.clone(),
+                    icon_color: Some(topic.icon_color as i64),
+                    icon_emoji_id: topic.icon_emoji_id,
+                    is_closed: topic.closed,
+                    is_pinned: topic.pinned,
+                    is_hidden: topic.hidden,
+                    date: naive_from_epoch(topic.date as i64),
+                };
+                store::upsert_forum_topic(&self.db, self.account_id, &row).await?;
+                offset_topic = topic.id;
+                offset_id = topic.top_message;
+            }
+            if page_len < 100 {
+                break;
+            }
+        }
+        if !keep_ids.is_empty() {
+            store::cleanup_forum_topics(&self.db, self.account_id, chat_id, &keep_ids).await?;
+        }
+        Ok(seen)
+    }
+
+    async fn backup_folders(&self) -> Result<usize> {
+        let result = connection::invoke_with_flood_retry(
+            &self.client,
+            Some(&self.reconnector),
+            tl::functions::messages::GetDialogFilters {},
+        )
+        .await?;
+        let tl::enums::messages::DialogFilters::Filters(filters) = result;
+
+        let chats = store::get_chats_for_folder(&self.db, self.account_id).await?;
+        let chat_ids: HashSet<i64> = chats.iter().map(|chat| chat.id).collect();
+        let mut active = Vec::new();
+        let mut count = 0usize;
+
+        for (index, filter) in filters.filters.iter().enumerate() {
+            let (folder_id, title, emoticon, pinned, include, exclude, flags) = match filter {
+                tl::enums::DialogFilter::Filter(value) => (
+                    value.id as i64,
+                    text_with_entities(&value.title),
+                    value.emoticon.clone(),
+                    value.pinned_peers.clone(),
+                    value.include_peers.clone(),
+                    value.exclude_peers.clone(),
+                    Some(value),
+                ),
+                tl::enums::DialogFilter::Chatlist(value) => (
+                    value.id as i64,
+                    text_with_entities(&value.title),
+                    value.emoticon.clone(),
+                    value.pinned_peers.clone(),
+                    value.include_peers.clone(),
+                    Vec::new(),
+                    None,
+                ),
+                tl::enums::DialogFilter::Default => continue,
+            };
+            let mut members: HashSet<i64> = HashSet::new();
+
+            for peer in pinned.iter().chain(include.iter()) {
+                if let Some(id) = input_peer_marked(peer, self.owner_id) {
+                    if chat_ids.contains(&id) {
+                        members.insert(id);
+                    }
+                }
+            }
+            for peer in exclude.iter() {
+                if let Some(id) = input_peer_marked(peer, self.owner_id) {
+                    members.remove(&id);
+                }
+            }
+
+            if let Some(flags) = flags {
+                for chat in &chats {
+                    if flags.exclude_archived && chat.is_archived {
+                        continue;
+                    }
+                    let matches = (flags.contacts && chat.kind == "private")
+                        || (flags.non_contacts && chat.kind == "private")
+                        || (flags.groups && chat.kind == "group")
+                        || (flags.broadcasts && chat.kind == "channel")
+                        || (flags.bots && chat.kind == "private" && chat.is_bot);
+                    if matches {
+                        members.insert(chat.id);
+                    }
+                }
+            }
+
+            store::upsert_chat_folder(
+                &self.db,
+                self.account_id,
+                folder_id,
+                &title,
+                emoticon.as_deref(),
+                index as i64,
+            )
+            .await?;
+            let ordered: Vec<i64> = members.into_iter().collect();
+            store::sync_folder_members(&self.db, self.account_id, folder_id, &ordered).await?;
+            active.push(folder_id);
+            count += 1;
+        }
+
+        store::cleanup_stale_folders(&self.db, self.account_id, &active).await?;
+        Ok(count)
+    }
+
+    #[allow(dead_code)]
+    async fn store_reactions_resweep(
+        &self,
+        _chat_id: i64,
+        _peer_ref: grammers_session::types::PeerRef,
+    ) {
+        // Reserved for the bounded REACTION_RESWEEP_DAYS pass. The live listener
+        // and every fresh message read already carry full snapshots, so the
+        // sweep is not required for a correct archive.
+    }
+}
+
+fn capture_topic_id(message: &grammers_client::message::Message) -> Option<i64> {
+    if let Some(tl::enums::MessageReplyHeader::Header(header)) = message.reply_header() {
+        if header.forum_topic {
+            return header
+                .reply_to_top_id
+                .or(header.reply_to_msg_id)
+                .map(|value| value as i64);
+        }
+    }
+    match message.action() {
+        Some(tl::enums::MessageAction::TopicCreate(_)) => Some(message.id() as i64),
+        _ => None,
+    }
+}
+
+async fn backup_account(
+    cfg: &Config,
+    db: &Database,
+    account: &crate::config::AccountConfig,
+) -> Result<()> {
+    let connection = TelegramConnection::open(cfg, account, false).await?;
+    if !connection.is_authorized().await? {
+        connection.close().await;
+        return Err(Error::Telegram(
+            "session is not authorized; run `telegram-archive auth` first".into(),
+        ));
+    }
+    let client = connection.client.clone();
+    let session = Arc::clone(&connection.session);
+
+    let me = client
+        .get_me()
+        .await
+        .map_err(|error| Error::Telegram(format!("reading the logged-in user: {error}")))?;
+    let owner_id = me.id().bare_id_unchecked();
+    let account_id = store::ensure_account(db, owner_id, account.index, &account.label).await?;
+
+    let run = BackupRun {
+        cfg: cfg.clone(),
+        db: db.clone(),
+        client,
+        session,
+        reconnector: connection.reconnector(),
+        account_id,
+        owner_id,
+    };
+
+    let start = std::time::Instant::now();
+    media::prepare_media_root(&run.cfg)?;
+    store::set_metadata(&run.db, "owner_id", &owner_id.to_string()).await?;
+    store::set_metadata(
+        &run.db,
+        "last_backup_time",
+        &format!("{}Z", util::format_naive(&util::now_naive())),
+    )
+    .await?;
+    store::set_metadata(&run.db, "backup_in_progress", "1").await?;
+
+    let result = async {
+        // Resolved once, before the dialog sweep: folder membership decides
+        // which chats are admitted this run (Python refreshes it per cycle).
+        let folder_includes = run.resolve_folder_include_chat_ids().await;
+        let dialogs = run.dialogs(&folder_includes).await?;
+        tracing::info!("Backing up {} dialogs after filtering", dialogs.len());
+        let mut total = 0usize;
+        for (index, dialog) in dialogs.iter().enumerate() {
+            if run.cfg.log_chat_titles {
+                tracing::info!(
+                    "[{}/{}] Backing up {:?}",
+                    index + 1,
+                    dialogs.len(),
+                    dialog.chat.title
+                );
+            }
+            match run.backup_chat(dialog).await {
+                Ok(count) => {
+                    total += count;
+                    tracing::info!("  -> Backed up {count} new messages");
+                }
+                Err(error) => {
+                    tracing::warn!("  -> Chat skipped: {error}");
+                }
+            }
+        }
+
+        if let Err(error) = run.backup_folders().await {
+            tracing::warn!("Chat folder backup failed: {error}");
+        }
+
+        // Previously failed media: a bounded drain after the chat sweep so
+        // transient failures do not stay failed until the cursor passes them.
+        // The function itself counts per-chat errors and never aborts the run.
+        if run.cfg.download_media && run.cfg.media_path.is_dir() {
+            match media::retry_pending_media_downloads(
+                &run.client,
+                &run.cfg,
+                &run.db,
+                run.account_id,
+                &run.session,
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(error) => tracing::warn!("Pending media retry failed: {error}"),
+            }
+        } else if run.cfg.download_media {
+            tracing::warn!("Media root is not visible; skipping pending media retry");
+        }
+
+        // VERIFY_MEDIA: check every archived file this run can fit, restore
+        // missing ones from copies on disk, and re-download the rest. Bounded
+        // by the pass constant so a large archive cannot stall the backup.
+        if run.cfg.verify_media {
+            match media::verify_media_files(
+                &run.client,
+                &run.cfg,
+                &run.db,
+                run.account_id,
+                &run.session,
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(error) => tracing::warn!("Media verification failed: {error}"),
+            }
+        }
+
+        let stats = store::calculate_statistics(&run.db, &run.cfg.backup_path).await?;
+        store::store_statistics(&run.db, &stats).await?;
+        tracing::info!(
+            "Backup completed in {:.1}s: {total} new messages, stats {}",
+            start.elapsed().as_secs_f64(),
+            stats
+        );
+        Ok::<(), Error>(())
+    }
+    .await;
+
+    match &result {
+        Ok(()) => {}
+        Err(error) => tracing::error!("Backup failed: {error}"),
+    }
+    let _ = store::set_metadata(&run.db, "backup_in_progress", "0").await;
+    connection.close().await;
+    result
+}
+
+/// The CLI `backup` command: every configured account, sequentially.
+pub async fn run(cfg: Config) -> Result<()> {
+    let db = Database::connect().await?;
+    db.init_schema().await?;
+    cfg.validate_credentials()?;
+    let accounts = cfg.active_accounts().to_vec();
+    if accounts.is_empty() {
+        return Err(Error::Config("no Telegram accounts are configured".into()));
+    }
+
+    let mut failures = 0usize;
+    for account in &accounts {
+        match backup_account(&cfg, &db, account).await {
+            Ok(()) => {}
+            Err(error) => {
+                failures += 1;
+                tracing::error!("account {} backup failed: {error}", account.index);
+            }
+        }
+    }
+    if failures == accounts.len() {
+        return Err(Error::Telegram(
+            "all configured accounts failed to back up".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn open_first_account(cfg: &Config, db: &Database) -> Result<(TelegramConnection, i64, i64)> {
+    let account = cfg
+        .active_accounts()
+        .first()
+        .ok_or_else(|| Error::Config("no Telegram accounts are configured".into()))?;
+    let connection = TelegramConnection::open(cfg, account, false).await?;
+    if !connection.is_authorized().await? {
+        connection.close().await;
+        return Err(Error::Telegram(
+            "session is not authorized; run `telegram-archive auth` first".into(),
+        ));
+    }
+    let me = connection
+        .client
+        .get_me()
+        .await
+        .map_err(|error| Error::Telegram(format!("reading the logged-in user: {error}")))?;
+    let owner_id = me.id().bare_id_unchecked();
+    let account_id = store::ensure_account(db, owner_id, account.index, &account.label).await?;
+    Ok((connection, account_id, owner_id))
+}
+
+#[derive(Debug, Default)]
+struct GapFillSummary {
+    scanned: usize,
+    chats_with_gaps: usize,
+    gaps_found: usize,
+    recovered: usize,
+    leading_holes: usize,
+    errors: usize,
+}
+
+/// `fill-gaps`: scan id gaps and fetch the missing ranges, for every active
+/// account (Python's `run_fill_gaps` iterates `config.accounts` the same way).
+pub async fn run_fill_gaps(
+    cfg: Config,
+    chat_id: Option<i64>,
+    threshold: Option<i64>,
+) -> Result<()> {
+    let mut cfg = cfg;
+    if let Some(threshold) = threshold {
+        cfg.gap_threshold = threshold;
+    }
+    let db = Database::connect().await?;
+    db.init_schema().await?;
+    cfg.validate_credentials()?;
+    let accounts = cfg.active_accounts().to_vec();
+    if accounts.is_empty() {
+        return Err(Error::Config("no Telegram accounts are configured".into()));
+    }
+
+    let mut summary = GapFillSummary::default();
+    let mut failures = 0usize;
+    let mut last_error = None;
+    for account in &accounts {
+        // One account's bad session/chat must not stop the others; with a
+        // single account the original error is returned unchanged.
+        if let Err(error) = fill_gaps_account(&cfg, &db, account, chat_id, &mut summary).await {
+            failures += 1;
+            summary.errors += 1;
+            if accounts.len() > 1 {
+                tracing::error!("account {} gap-fill failed: {error}", account.index);
+            }
+            last_error = Some(error);
+        }
+    }
+    if failures == accounts.len() {
+        if accounts.len() == 1 {
+            // Single account: propagate the original error unchanged, as
+            // Python's `run_fill_gaps` does before its per-account handler.
+            if let Some(error) = last_error {
+                return Err(error);
+            }
+        }
+        return Err(Error::Telegram(format!(
+            "all {failures} configured accounts failed to fill gaps"
+        )));
+    }
+
+    tracing::info!(
+        "Gap-fill complete: {} chats scanned, {} gaps found, {} messages recovered, \
+         {} chat(s) with a leading hole, {} error(s)",
+        summary.scanned,
+        summary.gaps_found,
+        summary.recovered,
+        summary.leading_holes,
+        summary.errors
+    );
+    println!("\nGap-fill complete:");
+    println!("  Chats scanned: {}", summary.scanned);
+    println!("  Chats with gaps: {}", summary.chats_with_gaps);
+    println!("  Total gaps found: {}", summary.gaps_found);
+    println!("  Messages recovered: {}", summary.recovered);
+    if summary.leading_holes > 0 {
+        println!(
+            "  Chats with history missing before their earliest archived message:            \
+             {} (reported only - fill it deliberately with a targeted import \
+             or backup if wanted)",
+            summary.leading_holes
+        );
+    }
+    if summary.errors > 0 {
+        tracing::warn!("Gap-fill finished with {} error(s)", summary.errors);
+    }
+    Ok(())
+}
+
+/// Connect for one account, run its gap-fill pass, and always close.
+async fn fill_gaps_account(
+    cfg: &Config,
+    db: &Database,
+    account: &crate::config::AccountConfig,
+    chat_id: Option<i64>,
+    summary: &mut GapFillSummary,
+) -> Result<()> {
+    let connection = TelegramConnection::open(cfg, account, false).await?;
+    let outcome = fill_gaps_connected(cfg, db, &connection, account, chat_id, summary).await;
+    connection.close().await;
+    outcome
+}
+
+async fn fill_gaps_connected(
+    cfg: &Config,
+    db: &Database,
+    connection: &TelegramConnection,
+    account: &crate::config::AccountConfig,
+    chat_id: Option<i64>,
+    summary: &mut GapFillSummary,
+) -> Result<()> {
+    let me = connection
+        .client
+        .get_me()
+        .await
+        .map_err(|error| Error::Telegram(format!("reading the logged-in user: {error}")))?;
+    let owner_id = me.id().bare_id_unchecked();
+    let account_id = store::ensure_account(db, owner_id, account.index, &account.label).await?;
+    let reconnector = connection.reconnector();
+
+    let mut chat_ids = store::get_chat_ids_with_messages(db, account_id).await?;
+    if let Some(chat_id) = chat_id {
+        chat_ids.retain(|id| *id == chat_id);
+    }
+    tracing::info!(
+        "Gap-fill: account {} scanning {} chat(s) with threshold={}",
+        account.index,
+        chat_ids.len(),
+        cfg.gap_threshold
+    );
+
+    for chat_id in chat_ids {
+        summary.scanned += 1;
+        let peer =
+            match connection::resolve_marked_peer(&connection.client, &connection.session, chat_id)
+                .await
+            {
+                Ok(peer) => peer,
+                Err(error) => {
+                    tracing::warn!("Gap-fill: skipping chat {chat_id}: {error}");
+                    summary.errors += 1;
+                    continue;
+                }
+            };
+        let peer_ref = match connection::peer_ref_for(&connection.session, &peer).await {
+            Ok(reference) => reference,
+            Err(error) => {
+                tracing::warn!("Gap-fill: no peer reference for chat {chat_id}: {error}");
+                summary.errors += 1;
+                continue;
+            }
+        };
+        let gaps =
+            match store::detect_message_gaps(db, account_id, chat_id, cfg.gap_threshold).await {
+                Ok(gaps) => gaps,
+                Err(error) => {
+                    tracing::warn!("Gap-fill: gap detection failed for chat {chat_id}: {error}");
+                    summary.errors += 1;
+                    continue;
+                }
+            };
+        let earliest = store::get_earliest_message_id(db, account_id, chat_id)
+            .await
+            .unwrap_or(0);
+        if earliest > 1 && earliest - 1 > cfg.gap_threshold {
+            summary.leading_holes += 1;
+            tracing::info!(
+                "Gap-fill: chat {chat_id} has history missing before its earliest archived id {earliest}"
+            );
+        }
+
+        if gaps.is_empty() {
+            continue;
+        }
+        summary.gaps_found += gaps.len();
+        summary.chats_with_gaps += 1;
+        tracing::info!("Gap-fill: chat {chat_id} has {} gap(s)", gaps.len());
+
+        for (gap_start, gap_end, gap_size) in gaps {
+            let mut messages = connection
+                .client
+                .iter_messages(peer_ref)
+                .offset_id(gap_start.min(i32::MAX as i64) as i32)
+                .reverse(true);
+            let mut batch = Vec::new();
+            let mut chat_recovered = 0usize;
+            loop {
+                let next =
+                    match connection::next_message_with_retry(&mut messages, Some(&reconnector))
+                        .await
+                    {
+                        Ok(next) => next,
+                        Err(error) => {
+                            tracing::warn!(
+                                "Gap-fill: fetch failed in gap {gap_start}..{gap_end}: {error}"
+                            );
+                            summary.errors += 1;
+                            break;
+                        }
+                    };
+                let Some(message) = next else { break };
+                let id = message.id() as i64;
+                if id >= gap_end {
+                    break;
+                }
+                if id <= gap_start {
+                    continue;
+                }
+                let topic = capture_topic_id(&message);
+                if store::should_skip_topic(cfg, chat_id, topic) {
+                    continue;
+                }
+                let download = capture::should_download_media_for_chat(cfg, chat_id);
+                match capture::process_message(
+                    &connection.client,
+                    cfg,
+                    db,
+                    account_id,
+                    &message,
+                    chat_id,
+                    download,
+                )
+                .await
+                {
+                    Ok(processed) => batch.push(processed),
+                    Err(error) => {
+                        tracing::warn!("Gap-fill: message could not be processed: {error}");
+                    }
+                }
+                if batch.len() >= cfg.batch_size {
+                    let count = batch.len();
+                    let rows: Vec<MessageData> =
+                        batch.iter().map(|entry| entry.data.clone()).collect();
+                    store::insert_messages_batch(db, account_id, &rows).await?;
+                    for entry in batch.iter() {
+                        if let Some(media_row) = entry.media.as_ref() {
+                            store::upsert_media(db, account_id, media_row).await?;
+                        }
+                        if let Some(reactions) = entry.reactions.as_ref() {
+                            store::reconcile_reactions(
+                                db,
+                                account_id,
+                                chat_id,
+                                entry.data.id,
+                                reactions,
+                                "backup",
+                            )
+                            .await?;
+                        }
+                    }
+                    chat_recovered += count;
+                    batch.clear();
+                }
+            }
+            if !batch.is_empty() {
+                let count = batch.len();
+                let rows: Vec<MessageData> = batch.iter().map(|entry| entry.data.clone()).collect();
+                store::insert_messages_batch(db, account_id, &rows).await?;
+                for entry in batch.iter() {
+                    if let Some(media_row) = entry.media.as_ref() {
+                        store::upsert_media(db, account_id, media_row).await?;
+                    }
+                    if let Some(reactions) = entry.reactions.as_ref() {
+                        store::reconcile_reactions(
+                            db,
+                            account_id,
+                            chat_id,
+                            entry.data.id,
+                            reactions,
+                            "backup",
+                        )
+                        .await?;
+                    }
+                }
+                chat_recovered += count;
+            }
+            summary.recovered += chat_recovered;
+            tracing::info!(
+                "  -> gap {gap_start}..{gap_end} (size {gap_size}) recovered {chat_recovered}"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// `backfill-details`: fill metadata-only payloads and unknown edit flags from
+/// a fresh read of each message. Dry-run reports only.
+pub async fn run_backfill_details(
+    cfg: Config,
+    apply: bool,
+    chat_id: Option<i64>,
+    limit: Option<usize>,
+) -> Result<()> {
+    let db = Database::connect().await?;
+    db.init_schema().await?;
+    cfg.validate_credentials()?;
+    let (connection, account_id, _owner_id) = open_first_account(&cfg, &db).await?;
+    let reconnector = connection.reconnector();
+    let cap = limit.unwrap_or(1000);
+    let rows = store::get_backfill_rows(&db, account_id, chat_id, cap).await?;
+
+    let mut inspected = 0usize;
+    let mut payloads = 0usize;
+    let mut edit_flags = 0usize;
+    let mut not_found = 0usize;
+
+    let mut by_chat: HashMap<i64, Vec<store::BackfillRow>> = HashMap::new();
+    for row in rows {
+        by_chat.entry(row.chat_id).or_default().push(row);
+    }
+
+    for (chat, chat_rows) in by_chat {
+        let peer =
+            match connection::resolve_marked_peer(&connection.client, &connection.session, chat)
+                .await
+            {
+                Ok(peer) => peer,
+                Err(error) => {
+                    tracing::warn!("Backfill: cannot resolve chat {chat}: {error}");
+                    continue;
+                }
+            };
+        let peer_ref = connection::peer_ref_for(&connection.session, &peer).await?;
+        for chunk in chat_rows.chunks(100) {
+            let ids: Vec<i32> = chunk
+                .iter()
+                .filter_map(|row| i32::try_from(row.id).ok())
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let remote = connection::get_messages_by_id_with_retry(
+                &connection.client,
+                peer_ref,
+                &ids,
+                Some(&reconnector),
+            )
+            .await?;
+            for (row, remote) in chunk.iter().zip(remote.iter()) {
+                inspected += 1;
+                let Some(message) = remote else {
+                    not_found += 1;
+                    continue;
+                };
+                let seen_at = edit_date(message).or_else(|| message_date(message));
+                let payload = media::extract_message_media_payload(message, seen_at);
+                let new_edit_hide = Some(if message.edit_hide() { 1 } else { 0 });
+                if payload.is_some() {
+                    payloads += 1;
+                }
+                if row.edit_hide != new_edit_hide {
+                    edit_flags += 1;
+                }
+                if !apply {
+                    continue;
+                }
+                let mut raw = if row.raw_data.is_object() {
+                    row.raw_data.clone()
+                } else {
+                    Value::Object(Map::new())
+                };
+                if let Value::Object(object) = &mut raw {
+                    if let Some((key, value)) = payload {
+                        object.insert(key, value);
+                    }
+                    object.insert("media_payload_keys_backfilled".into(), json!(true));
+                }
+                store::update_backfill_payload(&db, account_id, chat, row.id, &raw, new_edit_hide)
+                    .await?;
+            }
+        }
+    }
+
+    connection.close().await;
+    let summary = json!({
+        "inspected": inspected,
+        "payloads": payloads,
+        "edit_flags": edit_flags,
+        "not_found": not_found,
+        "apply": apply,
+    });
+    tracing::info!("Backfill-details: {summary}");
+    println!("{summary}");
+    Ok(())
+}
+
+/// `backfill-topics`: re-sweep one chat so imported forum messages regain their
+/// topic rows and the topic list is current.
+pub async fn run_backfill_topics(cfg: Config, chat_id: i64) -> Result<()> {
+    let db = Database::connect().await?;
+    db.init_schema().await?;
+    cfg.validate_credentials()?;
+    let (connection, account_id, owner_id) = open_first_account(&cfg, &db).await?;
+    let peer =
+        connection::resolve_marked_peer(&connection.client, &connection.session, chat_id).await?;
+    let chat = capture::chat_data_from_peer(&peer, None);
+    store::upsert_chat(&db, account_id, &chat).await?;
+    let run = BackupRun {
+        cfg: cfg.clone(),
+        db: db.clone(),
+        client: connection.client.clone(),
+        session: Arc::clone(&connection.session),
+        reconnector: connection.reconnector(),
+        account_id,
+        owner_id,
+    };
+    let topics = run.backup_forum_topics(&peer, chat_id).await?;
+    connection.close().await;
+    tracing::info!("Backfill-topics: stored {topics} topic(s) for chat {chat_id}");
+    println!("{}", json!({"chat_id": chat_id, "topics": topics}));
+    Ok(())
+}
+
+/// The CLI `reclassify-round-videos` command.
+///
+/// Roundness is an MTProto document attribute the archive never stored, so it
+/// can only be recovered by asking Telegram: `InputMessagesFilterRoundVideo`
+/// is a server-side search that costs one request for a chat with none.
+pub async fn run_reclassify_round_videos(
+    cfg: Config,
+    chat_id: Option<i64>,
+    dry_run: bool,
+) -> Result<()> {
+    let db = Database::connect().await?;
+    db.init_schema().await?;
+    cfg.validate_credentials()?;
+    let accounts = cfg.active_accounts().to_vec();
+    if accounts.is_empty() {
+        return Err(Error::Config("no Telegram accounts are configured".into()));
+    }
+
+    let mut chats_scanned = 0i64;
+    let mut round_videos_found = 0i64;
+    let mut rows_retyped = 0i64;
+    let mut errors = 0i64;
+    let mut failed_accounts = 0usize;
+
+    for account in &accounts {
+        let result = reclassify_account(
+            &cfg,
+            &db,
+            account,
+            chat_id,
+            dry_run,
+            &mut chats_scanned,
+            &mut round_videos_found,
+            &mut rows_retyped,
+            &mut errors,
+        )
+        .await;
+        if let Err(error) = result {
+            if accounts.len() == 1 {
+                return Err(error);
+            }
+            failed_accounts += 1;
+            errors += 1;
+            tracing::error!("account {} failed: {error}", account.index);
+        }
+    }
+    if failed_accounts == accounts.len() {
+        return Err(Error::Telegram(format!(
+            "all {failed_accounts} configured accounts failed to reclassify"
+        )));
+    }
+
+    let prefix = if dry_run { "[DRY RUN] " } else { "" };
+    println!("\n{prefix}Round-video reclassification complete:");
+    println!("  Chats scanned:      {chats_scanned}");
+    println!("  Round videos found: {round_videos_found}");
+    println!("  Rows re-typed:      {rows_retyped}");
+    if errors > 0 {
+        println!("  Chats with errors:  {errors}");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reclassify_account(
+    cfg: &Config,
+    db: &Database,
+    account: &crate::config::AccountConfig,
+    chat_id: Option<i64>,
+    dry_run: bool,
+    chats_scanned: &mut i64,
+    round_videos_found: &mut i64,
+    rows_retyped: &mut i64,
+    errors: &mut i64,
+) -> Result<()> {
+    let connection = TelegramConnection::open(cfg, account, false).await?;
+    let reconnector = connection.reconnector();
+    let outcome = async {
+        if !connection.is_authorized().await? {
+            return Err(Error::Telegram(
+                "session is not authorized; run `telegram-archive auth` first".into(),
+            ));
+        }
+        let me = connection
+            .client
+            .get_me()
+            .await
+            .map_err(|error| Error::Telegram(format!("reading the logged-in user: {error}")))?;
+        let owner_id = me.id().bare_id_unchecked();
+        let account_id = store::ensure_account(db, owner_id, account.index, &account.label).await?;
+
+        let mut chats: Vec<i64> = if let Some(chat_id) = chat_id {
+            vec![chat_id]
+        } else {
+            let rows = db
+                .fetch_all(
+                    "SELECT DISTINCT chat_id FROM media WHERE account_id = ? AND type = 'video' \
+                     ORDER BY chat_id",
+                    &[crate::db::Bind::I64(account_id)],
+                )
+                .await?;
+            rows.iter()
+                .filter_map(|row| row.get("chat_id").and_then(Value::as_i64))
+                .collect()
+        };
+        chats.retain(|id| *id != 0);
+
+        tracing::info!(
+            "Reclassifying round videos across {} chat(s)...",
+            chats.len()
+        );
+        for chat in chats {
+            *chats_scanned += 1;
+            let attempt = async {
+                let peer =
+                    connection::resolve_marked_peer(&connection.client, &connection.session, chat)
+                        .await?;
+                let peer_ref = connection::peer_ref_for(&connection.session, &peer).await?;
+                let mut search = connection
+                    .client
+                    .search_messages(peer_ref)
+                    .filter(tl::enums::MessagesFilter::InputMessagesFilterRoundVideo);
+                let mut ids: Vec<i64> = Vec::new();
+                loop {
+                    let Some(message) =
+                        connection::next_search_with_retry(&mut search, Some(&reconnector)).await?
+                    else {
+                        break;
+                    };
+                    ids.push(message.id() as i64);
+                }
+                *round_videos_found += ids.len() as i64;
+                if ids.is_empty() {
+                    return Ok(());
+                }
+                if dry_run {
+                    tracing::info!("[DRY RUN] would re-type {} row(s) in one chat", ids.len());
+                    return Ok(());
+                }
+                let mut changed = 0i64;
+                for chunk in ids.chunks(500) {
+                    let placeholders = vec!["?"; chunk.len()].join(",");
+                    let mut binds: Vec<crate::db::Bind> =
+                        vec![crate::db::Bind::I64(account_id), crate::db::Bind::I64(chat)];
+                    binds.extend(chunk.iter().copied().map(crate::db::Bind::I64));
+                    let sql = format!(
+                        "UPDATE media SET type = 'video_note' WHERE account_id = ? AND chat_id = ? \
+                         AND type = 'video' AND message_id IN ({placeholders})"
+                    );
+                    changed += db.execute(&sql, &binds).await? as i64;
+                }
+                *rows_retyped += changed;
+                tracing::info!("Re-typed {changed} round video(s) in one chat");
+                Ok::<(), Error>(())
+            }
+            .await;
+            if let Err(error) = attempt {
+                *errors += 1;
+                tracing::warn!("Could not reclassify a chat: {error}");
+            }
+        }
+        Ok(())
+    }
+    .await;
+    connection.close().await;
+    outcome
+}

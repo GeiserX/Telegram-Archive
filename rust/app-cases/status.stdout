@@ -1,0 +1,8 @@
+Archive status: UNHEALTHY
+  Last backup started:  never
+  Statistics updated:   [..]
+  Listener, account 1: not running
+  Media files:          2 downloaded, 0 pending, 0 exhausted, 0 skipped
+  Database:             sqlite, 436.0 KB
+Problems:
+  - no backup has run yet

@@ -1,0 +1,87 @@
+usage: telegram-archive [-h] [--data-dir PATH] <command> ...
+
+Telegram Archive - Automated Telegram Backup
+
+positional arguments:
+  <command>             Command to execute
+    auth                Authenticate with Telegram (interactive)
+    backup              Run backup once
+    schedule            Run scheduled backups (default for Docker)
+    export              Export messages to JSON
+    export-chat         Export one chat as JSON or as HTML pages in a ZIP, the
+                        same file the viewer's Export chat downloads
+    stats               Show backup statistics
+    status              Show whether the archive is healthy (exit code 1 if
+                        not)
+    check-media         Find media files that are missing or behind a broken
+                        link, and repair them with --repair
+    list-chats          List all backed up chats
+    import              Import Telegram Desktop chat export
+    fill-gaps           Detect and fill message gaps from failed backups
+    backfill-topics     Re-sweep one chat so imported forum messages regain
+                        their topic
+    migrate             Create or upgrade the database schema (alembic upgrade
+                        head)
+    merge               Merge another archive's accounts into this archive
+    reclassify-round-videos
+                        Re-type archived round videos ('video notes') captured
+                        before 8.5.0
+    backfill-details    Fill from Telegram what older releases did not keep:
+                        old locations, contacts, polls and edit flags
+
+options:
+  -h, --help            show this help message and exit
+  --data-dir PATH       Base data directory (default: /data). Sets BACKUP_PATH
+                        to PATH/backups
+
+GETTING STARTED:
+
+  1. First time setup (authenticate with Telegram):
+     telegram-archive auth
+     telegram-archive auth --qr      # When the code never arrives
+
+  2. Installed with pip? Create the database schema, and again after upgrades
+     (the Docker image does this itself on start):
+     telegram-archive migrate
+
+  3. Run backup:
+     telegram-archive backup       # One-time manual backup
+     telegram-archive schedule     # Continuous scheduled backups (recommended)
+
+  4. View and export data:
+     telegram-archive list-chats   # List all backed up chats
+     telegram-archive stats        # Show backup statistics
+     telegram-archive status       # Is the archive healthy? (exit code 1 if not)
+     telegram-archive check-media  # Any media file missing? (--repair fixes them)
+     telegram-archive export -o file.json  # Export to JSON
+     telegram-archive export-chat --chat @name --format html --media photo,video  # One chat, as the viewer exports it
+
+  5. Import Telegram Desktop exports:
+     telegram-archive import -p /path/to/export              # JSON (full account export)
+     telegram-archive import -p /path/to/export -c -1001234567890 --merge
+     telegram-archive import -p /path/to/chat_folder -c 123  # HTML (per-chat export)
+
+LOCAL DEVELOPMENT:
+
+  Use --data-dir to specify an alternative data location (default: /data):
+    telegram-archive --data-dir ./data list-chats
+    telegram-archive --data-dir ~/telegram-data backup
+
+  Or use the Python module directly:
+    python -m telegram_archive --data-dir ./data list-chats
+
+DOCKER USAGE:
+
+  Authentication (first time only):
+    docker run -it --rm --env-file .env \
+      -v ./data:/data \
+      drumsergio/telegram-archive:<version> \
+      python -m telegram_archive auth
+
+  Start scheduled backups:
+    docker run -d --env-file .env \
+      -v ./data:/data \
+      drumsergio/telegram-archive:<version> \
+      python -m telegram_archive schedule
+
+For more information, visit: https://github.com/GeiserX/Telegram-Archive

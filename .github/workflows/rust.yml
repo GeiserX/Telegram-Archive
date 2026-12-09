@@ -1,0 +1,168 @@
+name: Rust
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - 'rust/**'
+      - 'Dockerfile.rust'
+      - 'telegram_archive/web/**'
+      - '.github/workflows/rust.yml'
+  pull_request:
+    branches: [main, master]
+    paths:
+      - 'rust/**'
+      - 'Dockerfile.rust'
+      - 'telegram_archive/web/**'
+      - '.github/workflows/rust.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Rust (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    # Optional backend for the PostgreSQL parity script. The script drives
+    # PostgreSQL through `docker exec` (PG_CONTAINER) and needs the local
+    # `tmp/ta-venv` and the uncommitted align fixture, so the step that uses
+    # this service skips with a notice when those are absent.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: telegram
+          POSTGRES_PASSWORD: ci-not-a-secret
+          POSTGRES_DB: telegram_archive_ci
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U telegram -d telegram_archive_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '10'
+      RUST_BACKTRACE: '1'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # The Dockerfile pins rust:1.97-bookworm. Keep the CI compiler on the
+      # same release so clippy/rustfmt results match the builder.
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.1
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Check formatting
+        working-directory: rust
+        run: cargo fmt --check
+
+      - name: Run clippy
+        working-directory: rust
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run library tests
+        working-directory: rust
+        run: cargo test --lib
+
+      - name: Build release binary
+        working-directory: rust
+        run: cargo build --release
+
+      - name: Install rust-anything
+        run: npm install --global rust-anything@5.2.0
+
+      # The recorded cases under rust/app-cases embed the recording host's
+      # absolute fixture path. That align fixture lives under tmp/ and is not
+      # committed, so a clean checkout can run only the two cases that do not
+      # touch it. The full 28-case replay runs on a host that has the fixture.
+      - name: Replay recorded CLI cases
+        run: |
+          set -euo pipefail
+          ALIGN_FIXTURE=/home/hsy/project/nas/telegram-archive/tmp/align-data/backups
+          MERGE_FIXTURE=/home/hsy/project/nas/telegram-archive/tmp/import-py/telegram_backup.db
+          if [ -d "$ALIGN_FIXTURE" ] && [ -f "$MERGE_FIXTURE" ]; then
+            rust-anything app replay . --build rust/target/release/telegram-archive
+          else
+            echo "::notice title=Rust CLI replay::The full 28-case replay needs the uncommitted fixtures at $ALIGN_FIXTURE and $MERGE_FIXTURE; running the two fixture-free help cases only."
+            rust-anything app replay . --build rust/target/release/telegram-archive --case help-no-args
+            rust-anything app replay . --build rust/target/release/telegram-archive --case help-flag
+          fi
+
+      # tmp/http-replay is a local working copy created by
+      # rust/scripts/http-replay.sh; it is not committed. Skip cleanly when it
+      # is absent, and also when its align fixture or debug binary is missing.
+      - name: Replay recorded HTTP cases
+        run: |
+          set -euo pipefail
+          if [ ! -d tmp/http-replay/rust/app-cases ]; then
+            echo "::notice title=Rust HTTP replay::tmp/http-replay is not committed; skipping the HTTP replay."
+            exit 0
+          fi
+          if [ ! -d tmp/align-data/backups ]; then
+            echo "::notice title=Rust HTTP replay::tmp/align-data/backups is required by the HTTP cases; skipping."
+            exit 0
+          fi
+          cargo build --manifest-path rust/Cargo.toml
+          rust-anything app replay tmp/http-replay --build rust/scripts/replay-viewer.sh
+
+      # pg-parity.sh takes PG_CONTAINER (it runs `docker exec ... psql`) and
+      # PG_PORT, but it also needs the Python viewer venv and the align
+      # fixture. Run it only when every prerequisite exists; otherwise print a
+      # notice and keep the job green. A real parity failure still fails.
+      - name: PostgreSQL parity (optional)
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+          PG_PORT: '55432'
+          PG_USER: telegram
+          PG_PASSWORD: ci-not-a-secret
+          PYTHON: tmp/ta-venv/bin/python
+        run: |
+          set -euo pipefail
+          if [ -z "${PG_CONTAINER:-}" ]; then
+            echo "::notice title=PostgreSQL parity::the postgres service container is unavailable; skipping."
+            exit 0
+          fi
+          if ! command -v docker >/dev/null 2>&1; then
+            echo "::notice title=PostgreSQL parity::the docker CLI is unavailable; skipping."
+            exit 0
+          fi
+          if [ ! -x "$PYTHON" ]; then
+            echo "::notice title=PostgreSQL parity::no Python venv at $PYTHON; skipping (pg-parity.sh needs both the Python and Rust viewers)."
+            exit 0
+          fi
+          if ! "$PYTHON" -c 'import uvicorn, telegram_archive' >/dev/null 2>&1; then
+            echo "::notice title=PostgreSQL parity::$PYTHON cannot import uvicorn and telegram_archive; skipping."
+            exit 0
+          fi
+          if [ ! -f tmp/align-data/backups/telegram_backup.db ]; then
+            echo "::notice title=PostgreSQL parity::the uncommitted align fixture is missing; skipping."
+            exit 0
+          fi
+          bash rust/scripts/pg-parity.sh

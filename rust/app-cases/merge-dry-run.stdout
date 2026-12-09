@@ -1,0 +1,29 @@
+[DRY RUN] Merge plan, nothing written:
+  Source account 1 -> target account 2
+  Rows per table:
+    accounts: 1
+    users: 2
+    custom_emoji: 0
+    chats: 1
+    chat_folders: 0
+    messages: 3
+    forum_topics: 0
+    sync_status: 1
+    chat_folder_members: 0
+    media: 0
+    message_versions: 0
+    media_versions: 0
+    message_snapshots: 0
+    reactions: 0
+    reaction_history: 0
+    avatar_history: 0
+    media_transcripts: 0
+    metadata: 1
+  Media files copied: 0
+  Shared files copied: 0
+  Links created: 0
+  Already in the target: 0
+  Missing in the source folder: 0
+  Avatar files copied: 0 (already there: 0, target's own kept: 0)
+  Custom emoji files copied: 0 (already there: 0)
+  Size: 0.0 MB

@@ -1,0 +1,10 @@
+[..] - telegram_archive.config - INFO - Configuration loaded successfully
+[..] - telegram_archive.config - INFO - TRANSCRIPTION enabled - server: no server configured (set TRANSCRIPTION_URL), provider: auto, preset: auto, types: voice
+[..] - telegram_archive.config - INFO - YouTube link-preview videos are not downloaded (existing ones are kept (YOUTUBE_VIDEOS_DELETE_EXISTING=true deletes them))
+[..] - telegram_archive.db.base - INFO - Initializing database: sqlite+aiosqlite:////home/hsy/project/nas/telegram-archive/tmp/align-data/backups/telegram_backup.db
+[..] - telegram_archive.db.base - INFO - Existing schema found - leaving it to Alembic, no tables created
+[..] - telegram_archive.db.base - INFO - Database initialized successfully (SQLite)
+[..] - telegram_archive.telegram_import - INFO - Reading [CWD]/export/result.json...
+[..] - telegram_archive.telegram_import - INFO - Importing chat (type: personal_chat)
+[..] - telegram_archive.telegram_import - INFO - Would import 3 messages and 0 media files
+[..] - telegram_archive.db.base - INFO - Database connections closed

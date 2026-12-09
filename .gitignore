@@ -81,3 +81,6 @@ site/
 .beads/*.db
 .beads/.beads-credential-key
 .beads/.local_version
+
+# Local migration scratch space (Rust port working files)
+tmp/

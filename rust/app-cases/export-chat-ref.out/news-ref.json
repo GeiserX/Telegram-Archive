@@ -1,0 +1,7 @@
+{
+  "chat": {"id": 3003, "ref": "KH3eIwKrs3tHSMlfdM7lSQ", "type": "channel", "title": "Alignment News", "username": "alignnews"},
+  "messages": [
+    {"id": 1, "date": "[..]", "sender": {"name": "Unknown", "username": null}, "text": "Channel post one.", "is_outgoing": false, "reply_to": null, "is_deleted": false, "deleted_at": null, "edit_date": null, "edit_hide": null, "media": [], "versions": [], "reaction_history": [], "snapshots": []},
+    {"id": 2, "date": "[..]", "sender": {"name": "Unknown", "username": null}, "text": "Channel post two with https://example.org link", "is_outgoing": false, "reply_to": null, "is_deleted": false, "deleted_at": null, "edit_date": null, "edit_hide": null, "media": [], "versions": [], "reaction_history": [], "snapshots": []}
+  ]
+}
