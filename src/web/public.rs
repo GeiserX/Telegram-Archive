@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::config::Config;
-use crate::db::{Backend, Bind};
+use crate::db::{Backend, Bind, Database};
 use crate::web::auth::{AuthUser, MasterUser};
 use crate::web::media_routes;
 use crate::web::state::{AppState, ChatContext, ChatScope, UserContext};
@@ -1273,6 +1273,60 @@ fn global_search_side_sqls(
     backend: Backend,
 ) -> Vec<(String, Vec<Bind>)> {
     let (where_sql, where_binds) = global_search_scope_where(scope);
+    // SQLite's planner otherwise starts from `idx_messages_topic` when the
+    // scope adds a `c.id IN (...)` predicate and tests the FTS subquery for
+    // every message in the visible chats: 78 ms for a 0-hit search on the
+    // 115k production copy. `CROSS JOIN` pins the virtual table as the outer
+    // loop (the same shape the in-chat search uses), so an empty hit set never
+    // touches `messages`. The transcript side gets the same treatment.
+    // Unrestricted search keeps the original plan, which is already optimal
+    // for a dense archive-wide hit set and does not scan a chat index first.
+    let restricted = scope.ids.is_some() || scope.accounts.is_some() || scope.refs.is_some();
+    if backend == Backend::Sqlite && restricted {
+        if let Some(word_query) = fts_match_query(search) {
+            let fts_bind = Bind::text(word_query);
+            let mut message_binds = vec![fts_bind.clone()];
+            message_binds.extend(where_binds.clone());
+            let mut sides = vec![(
+                format!(
+                    "SELECT m.account_id AS account_id, m.chat_id AS chat_id, m.id AS id, \
+                            m.date AS date, 0 AS via_transcript \
+                     FROM (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?) AS f \
+                     CROSS JOIN messages m \
+                     JOIN chats c ON c.account_id = m.account_id AND c.id = m.chat_id\
+                     {GLOBAL_SEARCH_FOLDABLE} \
+                     WHERE m.rowid = f.rowid AND {where_sql}"
+                ),
+                message_binds,
+            )];
+            if with_transcripts {
+                let mut transcript_binds = vec![fts_bind];
+                transcript_binds.extend(where_binds);
+                sides.push((
+                    format!(
+                        "SELECT m.account_id, m.chat_id, m.id, m.date, 1 AS via_transcript \
+                         FROM (SELECT rowid FROM media_transcripts_fts \
+                               WHERE media_transcripts_fts MATCH ?) AS f \
+                         CROSS JOIN media_transcripts mt \
+                         JOIN (SELECT account_id, id AS media_id, chat_id, message_id FROM media \
+                               UNION ALL \
+                               SELECT account_id, media_id, chat_id, message_id FROM media_versions) mo \
+                           ON mo.account_id = mt.account_id AND mo.media_id = mt.media_id \
+                         JOIN messages m ON m.account_id = mo.account_id AND m.chat_id = mo.chat_id \
+                           AND m.id = mo.message_id \
+                         JOIN chats c ON c.account_id = m.account_id AND c.id = m.chat_id\
+                         {GLOBAL_SEARCH_FOLDABLE} \
+                         WHERE mt.id = f.rowid AND {where_sql}"
+                    ),
+                    transcript_binds,
+                ));
+            }
+            return sides;
+        }
+    }
+    // PostgreSQL (and the defensive wordless LIKE fallback): the planner has
+    // the statistics to choose the bounded plan itself, so keep the original
+    // indexed predicate and bind order.
     let (message_predicate, message_bind) = global_message_side_predicate(search, backend);
     let mut message_binds = where_binds.clone();
     message_binds.extend(message_bind);
@@ -5346,6 +5400,20 @@ fn listener_states_from(metadata: &HashMap<String, String>, account_ids: &[i64])
 }
 
 async fn visible_media_bytes(state: &AppState, pairs: &HashSet<(i64, i64)>) -> anyhow::Result<i64> {
+    visible_media_bytes_for_db(&state.db, pairs).await
+}
+
+/// Exact distinct-media bytes for the given `(account, chat)` pairs.
+///
+/// The calculation is unchanged: one blob per `(content_hash, file_name)`,
+/// with unhashed rows counted individually. A restricted `/api/stats`
+/// request computes it once per `stats_calculated_at` snapshot and the
+/// in-memory memo serves later requests; the first request for a new snapshot
+/// or pair set still calls this exact function.
+pub(crate) async fn visible_media_bytes_for_db(
+    db: &Database,
+    pairs: &HashSet<(i64, i64)>,
+) -> anyhow::Result<i64> {
     if pairs.is_empty() {
         return Ok(0);
     }
@@ -5359,7 +5427,7 @@ async fn visible_media_bytes(state: &AppState, pairs: &HashSet<(i64, i64)>) -> a
         "SELECT account_id, chat_id, content_hash, file_name, COALESCE(file_size, 0) AS file_size \
          FROM media WHERE downloaded = 1 AND chat_id IN ({placeholders})"
     );
-    let rows = state.db.fetch_all(&sql, &binds).await?;
+    let rows = db.fetch_all(&sql, &binds).await?;
     let mut blobs: HashMap<(String, Option<String>), i64> = HashMap::new();
     let mut unhashed = 0i64;
     for row in rows {
@@ -5408,6 +5476,74 @@ fn scoped_chat_counts(
         counts.insert(pair, count);
     }
     counts
+}
+
+/// Exact distinct-media bytes memoised per `stats_calculated_at` snapshot.
+///
+/// The first restricted request for a pair set pays one exact aggregation;
+/// later requests in the same snapshot reuse the value. A scheduler or manual
+/// stats refresh changes `stats_calculated_at`, which invalidates the memo on
+/// the next lookup. If the memo has no value (or the snapshot has no
+/// timestamp), the route falls back to one live exact aggregation; it never
+/// serves a value from an older snapshot.
+async fn visible_media_bytes_cached(
+    state: &AppState,
+    snapshot: Option<&str>,
+    pairs: &HashSet<(i64, i64)>,
+) -> anyhow::Result<i64> {
+    let sorted = snapshot.map(|_| {
+        let mut sorted: Vec<(i64, i64)> = pairs.iter().copied().collect();
+        sorted.sort_unstable();
+        sorted
+    });
+    if let (Some(snapshot), Some(sorted)) = (snapshot, sorted.as_deref()) {
+        if let Some(value) = state.stats_media_cache.lock().await.get(snapshot, sorted) {
+            return Ok(value);
+        }
+    }
+    let value = visible_media_bytes(state, pairs).await?;
+    if let (Some(snapshot), Some(sorted)) = (snapshot, sorted) {
+        state
+            .stats_media_cache
+            .lock()
+            .await
+            .put(snapshot, sorted, value);
+    }
+    Ok(value)
+}
+
+async fn warm_stats_media_cache(state: &AppState) {
+    if state.cfg.display_chat_ids.is_empty() {
+        return;
+    }
+    let Some(snapshot) = get_metadata(state, "stats_calculated_at").await else {
+        return;
+    };
+    let Ok(Some(pairs)) = visible_chat_pairs(state, &UserContext::master("stats-cache")).await
+    else {
+        return;
+    };
+    let _ = visible_media_bytes_cached(state, Some(&snapshot), &pairs).await;
+}
+
+/// Background prewarm for the display-restricted stats snapshot.
+///
+/// The hourly scheduler changes `stats_calculated_at`; checking the metadata
+/// once every 30 s lets the next `/api/stats` request hit the memo instead of
+/// paying the one live aggregation after a refresh. The memo itself is still
+/// keyed by the snapshot timestamp and never answers from an older one.
+pub(crate) async fn stats_cache_warmer(state: AppState) {
+    if state.cfg.display_chat_ids.is_empty() {
+        return;
+    }
+    let mut shutdown = state.shutdown.subscribe();
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = ticker.tick() => warm_stats_media_cache(&state).await,
+        }
+    }
 }
 
 pub async fn stats(State(state): State<AppState>, AuthUser(user): AuthUser) -> ApiResult {
@@ -5486,9 +5622,10 @@ pub async fn stats(State(state): State<AppState>, AuthUser(user): AuthUser) -> A
                     "media_files".to_string(),
                     json!(per_media_counts.values().sum::<i64>()),
                 );
-                let visible_bytes = visible_media_bytes(&state, pairs)
-                    .await
-                    .map_err(internal_error)?;
+                let visible_bytes =
+                    visible_media_bytes_cached(&state, calculated_at.as_deref(), pairs)
+                        .await
+                        .map_err(internal_error)?;
                 let mut visible_mb =
                     (visible_bytes as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0;
                 if let Some(archive_mb) = object.get("total_size_mb").and_then(Value::as_f64) {
@@ -6864,7 +7001,12 @@ mod tests {
 
     #[test]
     fn global_search_sides_union_message_and_transcript_keys() {
-        let scope = ChatScope::default();
+        // Restricted scope: the planner needs the FTS-outer shape or it scans
+        // every message in the visible chats for a 0-hit query.
+        let scope = ChatScope {
+            ids: Some(HashSet::from([1_i64])),
+            ..ChatScope::default()
+        };
         let sides = global_search_side_sqls("benchmark", &scope, true, Backend::Sqlite);
         assert_eq!(sides.len(), 2);
         assert!(sides[0].0.contains("messages_fts"));
@@ -6872,11 +7014,26 @@ mod tests {
         // The transcript side is a separate key set, never an OR in the
         // message predicate.
         assert!(!sides[0].0.contains("media_transcripts"));
-        // Both sides carry the materialised fold guard and predicate.
+        // Both sides pin the FTS virtual table as the outer loop, then carry
+        // the materialised fold guard and predicate.
+        assert!(sides[0].0.contains("CROSS JOIN messages m"));
+        assert!(sides[1].0.contains("CROSS JOIN media_transcripts mt"));
         assert!(sides[0].0.contains("foldable.any_fold"));
         assert!(sides[1].0.contains("foldable.any_fold"));
         assert!(sides[0].0.contains("lower_copy"));
         assert!(sides[1].0.contains("lower_copy"));
+    }
+
+    #[test]
+    fn global_search_sides_keep_the_original_plan_when_unrestricted() {
+        let scope = ChatScope::default();
+        let sides = global_search_side_sqls("benchmark", &scope, true, Backend::Sqlite);
+        assert!(!sides[0].0.contains("CROSS JOIN messages m"));
+        assert!(
+            sides[0]
+                .0
+                .contains("m.rowid IN (SELECT rowid FROM messages_fts")
+        );
     }
 
     #[test]

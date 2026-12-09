@@ -31,6 +31,7 @@ pub async fn run_server(cfg: Config, host: &str, port: u16) -> Result<()> {
     db.init_schema().await?;
     let state = AppState::new(cfg, db);
     let listen_task = realtime::spawn_postgres_listener(state.clone());
+    tokio::spawn(public::stats_cache_warmer(state.clone()));
     let app = build_router(state.clone());
     let listener = TcpListener::bind((host, port)).await?;
     tracing::info!("Viewer listening on http://{host}:{port}");

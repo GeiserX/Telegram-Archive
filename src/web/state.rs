@@ -167,6 +167,52 @@ pub struct PushManager {
     pub contact: String,
 }
 
+/// Exact distinct-media bytes for the restricted viewer pair sets, keyed by
+/// the `stats_calculated_at` snapshot they were computed for.
+///
+/// `/api/stats` already derives chats/messages/media counts from that hourly
+/// snapshot. This memo lets the media byte total use the same snapshot without
+/// rescanning every downloaded media row on each request. A new
+/// `stats_calculated_at` (manual refresh or the scheduler) clears the memo;
+/// a pair set that does not match any stored entry falls back to one live
+/// exact aggregation and is then memoised.
+#[derive(Default)]
+pub struct StatsMediaCache {
+    snapshot: Option<String>,
+    entries: Vec<(Vec<(i64, i64)>, i64)>,
+}
+
+impl StatsMediaCache {
+    pub fn get(&self, snapshot: &str, pairs: &[(i64, i64)]) -> Option<i64> {
+        if self.snapshot.as_deref() != Some(snapshot) {
+            return None;
+        }
+        self.entries
+            .iter()
+            .find(|(entry, _)| entry.as_slice() == pairs)
+            .map(|(_, value)| *value)
+    }
+
+    pub fn put(&mut self, snapshot: &str, pairs: Vec<(i64, i64)>, value: i64) {
+        if self.snapshot.as_deref() != Some(snapshot) {
+            self.snapshot = Some(snapshot.to_string());
+            self.entries.clear();
+        }
+        if let Some((_, stored)) = self
+            .entries
+            .iter_mut()
+            .find(|(entry, _)| entry.as_slice() == pairs.as_slice())
+        {
+            *stored = value;
+            return;
+        }
+        if self.entries.len() >= 64 {
+            self.entries.remove(0);
+        }
+        self.entries.push((pairs, value));
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: Arc<Config>,
@@ -188,6 +234,8 @@ pub struct AppState {
     pub push: PushManager,
     pub started_at: f64,
     pub changes_cursor_key: Arc<RwLock<Option<[u8; 32]>>>,
+    /// Restricted `/api/stats` media bytes, memoised per stats snapshot.
+    pub stats_media_cache: Arc<Mutex<StatsMediaCache>>,
 }
 
 impl AppState {
@@ -228,6 +276,7 @@ impl AppState {
             },
             started_at: Utc::now().timestamp_micros() as f64 / 1_000_000.0,
             changes_cursor_key: Arc::new(RwLock::new(None)),
+            stats_media_cache: Arc::new(Mutex::new(StatsMediaCache::default())),
         }
     }
 
@@ -779,6 +828,19 @@ pub fn secure_cookies(headers: &HeaderMap) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stats_media_cache_is_keyed_by_snapshot_and_pair_set() {
+        let mut cache = StatsMediaCache::default();
+        cache.put("snapshot-a", vec![(1, 2)], 100);
+        assert_eq!(cache.get("snapshot-a", &[(1, 2)]), Some(100));
+        assert_eq!(cache.get("snapshot-a", &[(1, 3)]), None);
+        // A new stats_calculated_at invalidates every older pair set.
+        assert_eq!(cache.get("snapshot-b", &[(1, 2)]), None);
+        cache.put("snapshot-b", vec![(1, 2)], 200);
+        assert_eq!(cache.get("snapshot-b", &[(1, 2)]), Some(200));
+        assert_eq!(cache.get("snapshot-a", &[(1, 2)]), None);
+    }
 
     #[test]
     fn rollback_tombstone_does_not_restrict_the_null_new_column() {
