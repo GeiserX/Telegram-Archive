@@ -452,6 +452,9 @@ pub(crate) async fn mask_unentitled_sender_accounts(
     user: &UserContext,
     rows: &mut [Value],
 ) {
+    if rows.is_empty() {
+        return;
+    }
     let Ok(visible) = sender_accounts_visible_to(state, user).await else {
         return;
     };
@@ -550,6 +553,24 @@ fn newest_avatar_file(dir: &Path, names: &[String]) -> Option<String> {
     newest.map(|(name, _)| name)
 }
 
+fn cached_avatar_path_from(
+    dir: &Path,
+    folder: &str,
+    listing: &HashMap<i64, Vec<String>>,
+    chat_id: i64,
+    photo_id: Option<i64>,
+) -> Option<String> {
+    let candidates = listing.get(&chat_id);
+    if let (Some(photo_id), Some(candidates)) = (photo_id, candidates) {
+        let wanted = format!("{chat_id}_{photo_id}.jpg");
+        if candidates.iter().any(|name| name == &wanted) && dir.join(&wanted).is_file() {
+            return Some(format!("avatars/{folder}/{wanted}"));
+        }
+    }
+    let name = newest_avatar_file(dir, candidates.map(Vec::as_slice).unwrap_or(&[]))?;
+    Some(format!("avatars/{folder}/{name}"))
+}
+
 pub(crate) fn cached_avatar_path(
     state: &AppState,
     chat_id: i64,
@@ -559,15 +580,68 @@ pub(crate) fn cached_avatar_path(
     let folder = avatar_folder(chat_type);
     let dir = avatar_dir(state, chat_type);
     let listing = avatar_candidates(&dir);
-    let candidates = listing.get(&chat_id);
-    if let (Some(photo_id), Some(candidates)) = (photo_id, candidates) {
-        let wanted = format!("{chat_id}_{photo_id}.jpg");
-        if candidates.iter().any(|name| name == &wanted) && dir.join(&wanted).is_file() {
-            return Some(format!("avatars/{folder}/{wanted}"));
+    cached_avatar_path_from(&dir, folder, &listing, chat_id, photo_id)
+}
+
+/// Request-scoped memo of avatar directory listings and resolved paths.
+///
+/// A page of search results normally shares one or two chats, so listing the
+/// same `media/avatars/{users,chats}` directory and stat-ing the same avatar
+/// files once per row repeated the same filesystem work up to `limit` times.
+/// The cache lives for one response only: no cross-request state can go stale.
+#[derive(Default)]
+struct AvatarPathCache {
+    listings: HashMap<PathBuf, HashMap<i64, Vec<String>>>,
+    resolved: HashMap<(i64, &'static str, Option<i64>), Option<String>>,
+}
+
+impl AvatarPathCache {
+    fn cached_path(
+        &mut self,
+        state: &AppState,
+        chat_id: i64,
+        chat_type: &str,
+        photo_id: Option<i64>,
+    ) -> Option<String> {
+        let folder = avatar_folder(chat_type);
+        if let Some(path) = self.resolved.get(&(chat_id, folder, photo_id)) {
+            return path.clone();
         }
+        let dir = avatar_dir(state, chat_type);
+        let path = {
+            let listing = self
+                .listings
+                .entry(dir.clone())
+                .or_insert_with(|| avatar_candidates(&dir));
+            cached_avatar_path_from(&dir, folder, listing, chat_id, photo_id)
+        };
+        self.resolved
+            .insert((chat_id, folder, photo_id), path.clone());
+        path
     }
-    let name = newest_avatar_file(&dir, candidates.map(Vec::as_slice).unwrap_or(&[]))?;
-    Some(format!("avatars/{folder}/{name}"))
+}
+
+fn chat_avatar_url_cached(
+    state: &AppState,
+    cache: &mut AvatarPathCache,
+    chat_id: Option<i64>,
+    chat_type: Option<&str>,
+    reference: Option<&str>,
+    photo_id: Option<i64>,
+    seen_removed: bool,
+) -> Option<String> {
+    if seen_removed {
+        return None;
+    }
+    let chat_id = chat_id?;
+    let reference = reference.filter(|r| !r.is_empty())?;
+    cache.cached_path(
+        state,
+        chat_id,
+        chat_type.unwrap_or(PRIVATE_CHAT_TYPE),
+        photo_id,
+    )?;
+    Some(format!("/media/avatar/{reference}"))
 }
 
 pub(crate) fn exact_avatar_path(
@@ -604,6 +678,56 @@ pub(crate) async fn avatar_seen_removed(state: &AppState, chat_id: i64, account_
         .unwrap_or(false)
 }
 
+/// Batch form of [`avatar_seen_removed`] for a page of search results.
+///
+/// One query answers every distinct `(account_id, chat_id)` pair; a page of
+/// results usually shares one chat, so this replaces up to `limit` primary
+/// key lookups with one statement. A pair with no history row is absent from
+/// the map, which the caller treats as "not removed" exactly like the single
+/// query does.
+async fn avatar_seen_removed_pairs(
+    state: &AppState,
+    pairs: &[(i64, i64)],
+) -> HashMap<(i64, i64), bool> {
+    let mut seen = HashMap::new();
+    if pairs.is_empty() {
+        return seen;
+    }
+    let values =
+        vec!["SELECT CAST(? AS BIGINT), CAST(? AS BIGINT)"; pairs.len()].join(" UNION ALL ");
+    let sql = format!(
+        "WITH want(account_id, chat_id) AS ({values}) \
+         SELECT account_id, chat_id, photo_id FROM ( \
+           SELECT a.account_id, a.chat_id, a.photo_id, \
+                  ROW_NUMBER() OVER (PARTITION BY a.account_id, a.chat_id \
+                                     ORDER BY a.seen_at DESC, a.id DESC) AS rn \
+           FROM want w JOIN avatar_history a \
+             ON a.account_id = w.account_id AND a.chat_id = w.chat_id \
+         ) AS latest WHERE rn = 1"
+    );
+    let mut binds = Vec::with_capacity(pairs.len() * 2);
+    for (account_id, chat_id) in pairs {
+        binds.push(Bind::I64(*account_id));
+        binds.push(Bind::I64(*chat_id));
+    }
+    let Ok(rows) = state.db.fetch_all(&sql, &binds).await else {
+        return seen;
+    };
+    for row in rows {
+        let Some(account_id) = value_i64(&row, "account_id") else {
+            continue;
+        };
+        let Some(chat_id) = value_i64(&row, "chat_id") else {
+            continue;
+        };
+        seen.insert(
+            (account_id, chat_id),
+            row.get("photo_id").map(Value::is_null).unwrap_or(false),
+        );
+    }
+    seen
+}
+
 pub(crate) fn chat_avatar_url(
     state: &AppState,
     chat_id: Option<i64>,
@@ -612,19 +736,16 @@ pub(crate) fn chat_avatar_url(
     photo_id: Option<i64>,
     seen_removed: bool,
 ) -> Option<String> {
-    if seen_removed {
-        return None;
-    }
-    let chat_id = chat_id?;
-    let reference = reference.filter(|r| !r.is_empty())?;
-    let path = cached_avatar_path(
+    let mut cache = AvatarPathCache::default();
+    chat_avatar_url_cached(
         state,
+        &mut cache,
         chat_id,
-        chat_type.unwrap_or(PRIVATE_CHAT_TYPE),
+        chat_type,
+        reference,
         photo_id,
-    )?;
-    let _ = path;
-    Some(format!("/media/avatar/{reference}"))
+        seen_removed,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1105,46 +1226,38 @@ fn global_transcript_side_predicate(search: &str, backend: Backend) -> (String, 
     )
 }
 
-/// Whether folding can drop any row at all in this archive.
+/// One materialised row that answers "can this archive fold anything?" inside
+/// the same statement as the hit set.
 ///
 /// The fold predicate's `NOT EXISTS` has a per-hit cost. When no chat has a
 /// lower-account non-private copy, the predicate is true for every chat and
-/// can be skipped without changing the hit set. Any database error keeps the
-/// predicate (the conservative, old behavior).
-async fn fold_changes_any_hit(state: &AppState) -> bool {
-    match state
-        .db
-        .fetch_one(
-            "SELECT 1 FROM chats c WHERE EXISTS (\
-               SELECT 1 FROM chats lower_copy WHERE lower_copy.id = c.id \
-                 AND lower_copy.account_id < c.account_id AND lower_copy.type <> 'private'\
-             ) LIMIT 1",
-            &[],
-        )
-        .await
-    {
-        Ok(row) => row.is_some(),
-        Err(_) => true,
-    }
-}
+/// can be skipped without changing the hit set. The old route probed that fact
+/// with a separate `SELECT` before it could build the hit SQL; the probe is
+/// now an uncorrelated `CROSS JOIN` row, so SQLite evaluates it once per side
+/// statement and the count/page still start immediately. The materialised
+/// one-row subquery also keeps the query plan identical whether or not the
+/// archive can fold: an archive that can fold pays the real per-hit predicate,
+/// one that cannot pays only the cheap `any_fold = 0` short-circuit.
+const GLOBAL_SEARCH_FOLDABLE: &str = " CROSS JOIN (SELECT CASE WHEN EXISTS (\
+       SELECT 1 FROM chats fold_probe WHERE EXISTS (\
+         SELECT 1 FROM chats lower_copy WHERE lower_copy.id = fold_probe.id \
+           AND lower_copy.account_id < fold_probe.account_id AND lower_copy.type <> 'private'\
+       )\
+     ) THEN 1 ELSE 0 END AS any_fold) AS foldable";
 
-/// Scope + folding predicates shared by both key sides of a global search.
+/// Scope + folding predicate shared by both key sides of a global search.
 ///
 /// `fold_predicate` already carries the scope re-applied to the lower account
 /// copy; the leading `1=1` form keeps its ` AND ...` fragments composable.
-/// `apply_fold` is false only when the archive provably has no foldable copy
-/// (`fold_changes_any_hit`), where the predicate is a tautology.
-fn global_search_scope_where(scope: &ChatScope, apply_fold: bool) -> (String, Vec<Bind>) {
+fn global_search_scope_where(scope: &ChatScope) -> (String, Vec<Bind>) {
     let (predicates, mut binds) = scope.sql_predicates("c");
     let mut where_sql = String::from("1=1");
     if !predicates.is_empty() {
         where_sql.push_str(&predicates);
     }
-    if apply_fold {
-        let (fold, mut fold_binds) = fold_predicate(scope, "c");
-        where_sql.push_str(&format!(" AND {fold}"));
-        binds.append(&mut fold_binds);
-    }
+    let (fold, mut fold_binds) = fold_predicate(scope, "c");
+    where_sql.push_str(&format!(" AND (foldable.any_fold = 0 OR {fold})"));
+    binds.append(&mut fold_binds);
     (where_sql, binds)
 }
 
@@ -1158,9 +1271,8 @@ fn global_search_side_sqls(
     scope: &ChatScope,
     with_transcripts: bool,
     backend: Backend,
-    apply_fold: bool,
 ) -> Vec<(String, Vec<Bind>)> {
-    let (where_sql, where_binds) = global_search_scope_where(scope, apply_fold);
+    let (where_sql, where_binds) = global_search_scope_where(scope);
     let (message_predicate, message_bind) = global_message_side_predicate(search, backend);
     let mut message_binds = where_binds.clone();
     message_binds.extend(message_bind);
@@ -1169,7 +1281,7 @@ fn global_search_side_sqls(
             "SELECT m.account_id AS account_id, m.chat_id AS chat_id, m.id AS id, m.date AS date, \
              0 AS via_transcript \
              FROM messages m \
-             JOIN chats c ON c.account_id = m.account_id AND c.id = m.chat_id \
+             JOIN chats c ON c.account_id = m.account_id AND c.id = m.chat_id{GLOBAL_SEARCH_FOLDABLE} \
              WHERE {where_sql} AND {message_predicate}"
         ),
         message_binds,
@@ -1189,13 +1301,33 @@ fn global_search_side_sqls(
                    ON mo.account_id = mt.account_id AND mo.media_id = mt.media_id \
                  JOIN messages m ON m.account_id = mo.account_id AND m.chat_id = mo.chat_id \
                    AND m.id = mo.message_id \
-                 JOIN chats c ON c.account_id = m.account_id AND c.id = m.chat_id \
+                 JOIN chats c ON c.account_id = m.account_id AND c.id = m.chat_id{GLOBAL_SEARCH_FOLDABLE} \
                  WHERE {where_sql} AND {transcript_predicate}"
             ),
             transcript_binds,
         ));
     }
     sides
+}
+
+fn flatten_side_sqls(sides: Vec<(String, Vec<Bind>)>) -> (Vec<String>, Vec<Bind>) {
+    let mut sqls = Vec::with_capacity(sides.len());
+    let mut binds = Vec::new();
+    for (sql, mut side_binds) in sides {
+        sqls.push(sql);
+        binds.append(&mut side_binds);
+    }
+    (sqls, binds)
+}
+
+fn global_search_page_sql(side_sqls: &[String]) -> String {
+    format!(
+        "SELECT account_id, chat_id, id, date, MIN(via_transcript) AS via_transcript \
+         FROM ({}) AS hits \
+         GROUP BY account_id, chat_id, id, date \
+         ORDER BY date DESC, account_id DESC, chat_id DESC, id DESC LIMIT ? OFFSET ?",
+        side_sqls.join(" UNION ALL ")
+    )
 }
 
 /// Python `GLOBAL_SEARCH_DENSE_HITS`: the hit count is capped at 10,000.
@@ -3400,51 +3532,58 @@ pub async fn search_messages(
         .into_response());
     }
     let scope = user.scope(&state.cfg);
-    // Folding's correlated `NOT EXISTS` is skipped when the archive has no
-    // lower-account copy a fold could ever drop; with one it stays exactly as
-    // the old query had it.
-    let apply_fold = fold_changes_any_hit(&state).await;
+    let counting = offset == 0;
     // Stage A: only hit keys. The message-text side and the transcript side are
     // UNIONed key sets (never an OR into one predicate), scoped and folded
     // inside the hit set exactly like Python's `_global_search_side_keys`.
-    let sides =
-        global_search_side_sqls(&q, &scope, !user.no_download, state.db.backend, apply_fold);
-    let mut side_sqls: Vec<String> = Vec::with_capacity(sides.len());
-    let mut side_binds: Vec<Bind> = Vec::new();
-    for (side_sql, side_bind) in sides {
-        side_sqls.push(side_sql);
-        side_binds.extend(side_bind);
-    }
+    let (side_sqls, side_binds) = flatten_side_sqls(global_search_side_sqls(
+        &q,
+        &scope,
+        !user.no_download,
+        state.db.backend,
+    ));
     // Python `GLOBAL_SEARCH_DENSE_HITS = 10_000`: each side stops at the cap,
     // distinct keys are unioned, and the union stops at the cap again.
     let count_sql = global_search_count_sql(&side_sqls);
-    let page_sql = format!(
-        "SELECT account_id, chat_id, id, date, MIN(via_transcript) AS via_transcript \
-         FROM ({}) AS hits \
-         GROUP BY account_id, chat_id, id, date \
-         ORDER BY date DESC, account_id DESC, chat_id DESC, id DESC LIMIT ? OFFSET ?",
-        side_sqls.join(" UNION ALL ")
-    );
+    // Later pages answer no total (Python skips the count too). One extra key
+    // answers `has_more`, which is equivalent to the capped-total comparison
+    // while `offset + limit + 1 <= 10_000` (the route caps offset at 5_000 and
+    // limit at 100, so that bound always holds).
+    let page_limit = if counting { limit } else { limit + 1 };
+    let page_sql = global_search_page_sql(&side_sqls);
     let mut page_binds = side_binds.clone();
-    page_binds.push(Bind::I64(limit));
+    page_binds.push(Bind::I64(page_limit));
     page_binds.push(Bind::I64(offset));
-    // The count and the page read the same immutable fixture/key set; run them
-    // concurrently on two pool connections. The old route ran them in order,
-    // so each statement's snapshot guarantee is the same as before.
-    let (count_row, page_rows) = tokio::join!(
-        state.db.fetch_one(&count_sql, &side_binds),
-        state.db.fetch_all(&page_sql, &page_binds)
-    );
-    let total = count_row
-        .map_err(internal_error)?
-        .and_then(|row| value_i64(&row, "total"))
-        .unwrap_or(0);
-    let keys = page_rows.map_err(internal_error)?;
+    let (total, page_rows) = if counting {
+        // The count and the page read the same immutable fixture/key set; run
+        // them concurrently on two pool connections. Each statement's snapshot
+        // guarantee is the same as the old ordered pair.
+        let (count_row, page_rows) = tokio::join!(
+            state.db.fetch_one(&count_sql, &side_binds),
+            state.db.fetch_all(&page_sql, &page_binds)
+        );
+        let total = count_row
+            .map_err(internal_error)?
+            .and_then(|row| value_i64(&row, "total"))
+            .unwrap_or(0);
+        (total, page_rows.map_err(internal_error)?)
+    } else {
+        let page_rows = state
+            .db
+            .fetch_all(&page_sql, &page_binds)
+            .await
+            .map_err(internal_error)?;
+        (0, page_rows)
+    };
+    // `page_limit` may include the sentinel row that answers `has_more`; it
+    // never enters Stage B or the JSON response.
+    let saw_extra = page_rows.len() > limit as usize;
+    let keys: Vec<Value> = page_rows.into_iter().take(limit as usize).collect();
     // Stage B: only the page's keys are joined to the display rows. Nothing
     // else from the hit set is ever joined; only this page's rows are ordered
     // again, by the same key the old one-step query ordered by.
-    let rows = if keys.is_empty() {
-        Vec::new()
+    let (rows, owners) = if keys.is_empty() {
+        (Vec::new(), HashMap::new())
     } else {
         let values = vec!["(?, ?, ?, ?)"; keys.len()].join(", ");
         let sql = format!(
@@ -3471,13 +3610,25 @@ pub async fn search_messages(
             binds.push(Bind::I64(value_i64(key, "id").unwrap_or(0)));
             binds.push(Bind::I64(value_i64(key, "via_transcript").unwrap_or(1)));
         }
-        state
-            .db
-            .fetch_all(&sql, &binds)
-            .await
-            .map_err(internal_error)?
+        // The owner map does not depend on the page rows, so it shares a
+        // round trip with Stage B instead of following it.
+        let (rows, owners) =
+            tokio::join!(state.db.fetch_all(&sql, &binds), account_owner_ids(&state));
+        (rows.map_err(internal_error)?, owners.unwrap_or_default())
     };
-    let owners = account_owner_ids(&state).await.unwrap_or_default();
+    // One avatar-history query for the whole page instead of one per result.
+    let mut seen_pairs: HashSet<(i64, i64)> = HashSet::new();
+    for row in &rows {
+        if value_i64(row, "chat_avatar_photo_id").is_none() {
+            seen_pairs.insert((
+                value_i64(row, "account_id").unwrap_or(1),
+                value_i64(row, "chat_id").unwrap_or(0),
+            ));
+        }
+    }
+    let seen_removed =
+        avatar_seen_removed_pairs(&state, &seen_pairs.into_iter().collect::<Vec<_>>()).await;
+    let mut avatar_cache = AvatarPathCache::default();
     let mut results = Vec::new();
     for row in &rows {
         let matched_in = if value_i64(row, "via_transcript").unwrap_or(1) == 0 {
@@ -3488,18 +3639,19 @@ pub async fn search_messages(
         let chat_photo_id = value_i64(row, "chat_avatar_photo_id");
         let account_id = value_i64(row, "account_id").unwrap_or(1);
         let chat_id = value_i64(row, "chat_id").unwrap_or(0);
-        let seen_removed = if chat_photo_id.is_none() {
-            avatar_seen_removed(&state, chat_id, account_id).await
-        } else {
-            false
-        };
-        let avatar_url = chat_avatar_url(
+        let seen_removed_here = chat_photo_id.is_none()
+            && seen_removed
+                .get(&(account_id, chat_id))
+                .copied()
+                .unwrap_or(false);
+        let avatar_url = chat_avatar_url_cached(
             &state,
+            &mut avatar_cache,
             Some(chat_id),
             value_str(row, "chat_type"),
             value_str(row, "chat_ref"),
             chat_photo_id,
-            seen_removed,
+            seen_removed_here,
         );
         let sender_account_id = value_i64(row, "sender_id").and_then(|id| owners.get(&id).copied());
         results.push(json!({
@@ -3526,12 +3678,16 @@ pub async fn search_messages(
     }
     mask_unentitled_sender_accounts(&state, &user, &mut results).await;
     let shown = results.len() as i64;
-    let counting = offset == 0;
+    let has_more = if counting {
+        offset + shown < total
+    } else {
+        saw_extra
+    };
     Ok(Json(json!({
         "query": q,
         "limit": limit,
         "offset": offset,
-        "has_more": offset + shown < total,
+        "has_more": has_more,
         "indexed": true,
         "total": if counting { json!(total) } else { Value::Null },
         "total_capped": if counting { json!(total >= 10000) } else { Value::Null },
@@ -5018,6 +5174,47 @@ async fn get_metadata(state: &AppState, key: &str) -> Option<String> {
         })
 }
 
+/// One statement for the whole tiny `metadata` table and the account ids.
+///
+/// `/api/stats` used to spend eight to ten separate pool round trips reading a
+/// handful of point keys (plus one per listener key per account). On the
+/// production archive those were individual SQLite page reads; batching them
+/// removes the fixed round-trip cost without caching anything: every request
+/// still reads the current rows.
+async fn metadata_snapshot(state: &AppState) -> (HashMap<String, String>, Vec<i64>) {
+    let sql = "SELECT 'metadata' AS kind, m.\"key\" AS key, m.value AS value FROM metadata m \
+               UNION ALL \
+               SELECT 'account' AS kind, CAST(a.id AS TEXT) AS key, NULL AS value FROM accounts a";
+    let rows = match state.db.fetch_all(sql, &[]).await {
+        Ok(rows) => rows,
+        // Match the old failure behavior: per-key lookups answered None and
+        // listener_states fell back to account 1.
+        Err(_) => return (HashMap::new(), vec![1]),
+    };
+    let mut metadata = HashMap::new();
+    let mut accounts = Vec::new();
+    for row in rows {
+        match value_str(&row, "kind") {
+            Some("metadata") => {
+                if let (Some(key), Some(value)) = (value_str(&row, "key"), value_str(&row, "value"))
+                {
+                    metadata.insert(key.to_string(), value.to_string());
+                }
+            }
+            Some("account") => {
+                if let Some(id) = value_str(&row, "key").and_then(|value| value.parse::<i64>().ok())
+                {
+                    accounts.push(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    accounts.sort_unstable();
+    accounts.dedup();
+    (metadata, accounts)
+}
+
 async fn get_app_setting(state: &AppState, key: &str) -> Option<String> {
     state
         .db
@@ -5101,6 +5298,53 @@ async fn listener_states(state: &AppState) -> Vec<Value> {
     states
 }
 
+/// Same listener projection, answered from the [`metadata_snapshot`] map.
+fn listener_states_from(metadata: &HashMap<String, String>, account_ids: &[i64]) -> Vec<Value> {
+    let now = crate::util::now_naive();
+    let mut states = Vec::new();
+    for account_id in account_ids {
+        let since = metadata
+            .get(&account_metadata_key("listener_active_since", *account_id))
+            .cloned();
+        let heartbeat = metadata
+            .get(&account_metadata_key("listener_heartbeat", *account_id))
+            .cloned();
+        let last_update = metadata
+            .get(&account_metadata_key("listener_last_update", *account_id))
+            .cloned();
+        let blocked = metadata
+            .get(&account_metadata_key(
+                "listener_deletions_blocked",
+                *account_id,
+            ))
+            .cloned();
+        let last_rate_limit = metadata
+            .get(&account_metadata_key(
+                "listener_last_rate_limit",
+                *account_id,
+            ))
+            .cloned();
+        let active = since
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .and(heartbeat.as_deref())
+            .and_then(parse_metadata_time)
+            .map(|beat| beat >= now - chrono::Duration::seconds(LISTENER_HEARTBEAT_MAX_AGE_SECONDS))
+            .unwrap_or(false);
+        states.push(json!({
+            "account_id": *account_id,
+            "active": active,
+            "active_since": since.filter(|value| !value.is_empty()),
+            "last_update_at": last_update.filter(|value| !value.is_empty()),
+            "deletions_blocked": blocked
+                .filter(|value| !value.is_empty() && value.chars().all(|ch| ch.is_ascii_digit()))
+                .and_then(|value| value.parse::<i64>().ok()),
+            "last_rate_limit_at": last_rate_limit.filter(|value| !value.is_empty()),
+        }));
+    }
+    states
+}
+
 async fn visible_media_bytes(state: &AppState, pairs: &HashSet<(i64, i64)>) -> anyhow::Result<i64> {
     if pairs.is_empty() {
         return Ok(0);
@@ -5167,9 +5411,16 @@ fn scoped_chat_counts(
 }
 
 pub async fn stats(State(state): State<AppState>, AuthUser(user): AuthUser) -> ApiResult {
-    let cached = get_metadata(&state, "cached_stats").await;
-    let calculated_at = get_metadata(&state, "stats_calculated_at").await;
-    let last_backup = get_metadata(&state, "last_backup_time").await;
+    // The metadata snapshot and the visible-chat set do not depend on each
+    // other; share one round trip. For the master the pair query returns
+    // without touching the database.
+    let (snapshot, pairs) =
+        tokio::join!(metadata_snapshot(&state), visible_chat_pairs(&state, &user));
+    let (metadata, account_ids) = snapshot;
+    let pairs = pairs.map_err(internal_error)?;
+    let cached = metadata.get("cached_stats").cloned();
+    let calculated_at = metadata.get("stats_calculated_at").cloned();
+    let last_backup = metadata.get("last_backup_time").cloned();
     let mut stats = match cached.as_deref() {
         Some(text) => match serde_json::from_str::<Value>(text) {
             Ok(Value::Object(map)) => Value::Object(map),
@@ -5205,9 +5456,6 @@ pub async fn stats(State(state): State<AppState>, AuthUser(user): AuthUser) -> A
             );
         }
     }
-    let pairs = visible_chat_pairs(&state, &user)
-        .await
-        .map_err(internal_error)?;
     if let Some(pairs) = &pairs {
         let cached_value: Value = cached
             .as_deref()
@@ -5254,14 +5502,14 @@ pub async fn stats(State(state): State<AppState>, AuthUser(user): AuthUser) -> A
             }
         }
     }
-    let listeners = listener_states(&state).await;
+    let listeners = listener_states_from(&metadata, &account_ids);
     let active_since = listeners
         .iter()
         .filter(|value| value_bool(value, "active"))
         .filter_map(|value| value_str(value, "active_since").map(ToString::to_string))
         .min();
-    let backup_in_progress = get_metadata(&state, "backup_in_progress")
-        .await
+    let backup_in_progress = metadata
+        .get("backup_in_progress")
         .map(|value| value == "1")
         .unwrap_or(false);
     if let Some(object) = stats.as_object_mut() {
@@ -6617,14 +6865,16 @@ mod tests {
     #[test]
     fn global_search_sides_union_message_and_transcript_keys() {
         let scope = ChatScope::default();
-        let sides = global_search_side_sqls("benchmark", &scope, true, Backend::Sqlite, true);
+        let sides = global_search_side_sqls("benchmark", &scope, true, Backend::Sqlite);
         assert_eq!(sides.len(), 2);
         assert!(sides[0].0.contains("messages_fts"));
         assert!(sides[1].0.contains("media_transcripts_fts"));
         // The transcript side is a separate key set, never an OR in the
         // message predicate.
         assert!(!sides[0].0.contains("media_transcripts"));
-        // Both sides carry the fold predicate.
+        // Both sides carry the materialised fold guard and predicate.
+        assert!(sides[0].0.contains("foldable.any_fold"));
+        assert!(sides[1].0.contains("foldable.any_fold"));
         assert!(sides[0].0.contains("lower_copy"));
         assert!(sides[1].0.contains("lower_copy"));
     }
@@ -6632,7 +6882,7 @@ mod tests {
     #[test]
     fn global_search_sides_drop_transcripts_for_no_download() {
         let scope = ChatScope::default();
-        let sides = global_search_side_sqls("lighthouse", &scope, false, Backend::Sqlite, true);
+        let sides = global_search_side_sqls("lighthouse", &scope, false, Backend::Sqlite);
         assert_eq!(sides.len(), 1);
         assert!(sides[0].0.contains("messages_fts"));
         assert!(!sides[0].0.contains("media_transcripts"));
@@ -6640,26 +6890,23 @@ mod tests {
     }
 
     #[test]
-    fn global_search_sides_can_skip_a_tautological_fold() {
+    fn global_search_sides_guard_the_fold_in_the_same_statement() {
         let scope = ChatScope {
             accounts: Some(HashSet::from([1_i64])),
             ..ChatScope::default()
         };
-        let with_fold = global_search_side_sqls("benchmark", &scope, false, Backend::Sqlite, true);
-        let without_fold =
-            global_search_side_sqls("benchmark", &scope, false, Backend::Sqlite, false);
-        assert!(with_fold[0].0.contains("lower_copy"));
-        assert!(!without_fold[0].0.contains("lower_copy"));
+        let sides = global_search_side_sqls("benchmark", &scope, false, Backend::Sqlite);
+        assert!(sides[0].0.contains("foldable.any_fold"));
+        assert!(sides[0].0.contains("lower_copy"));
         // One bind for the outer chat scope, one for the lower-copy scope, one
-        // for the FTS query. Skipping the fold drops the lower-copy bind.
-        assert_eq!(with_fold[0].1.len(), 3);
-        assert_eq!(without_fold[0].1.len(), 2);
+        // for the FTS query. The fold guard itself has no bind.
+        assert_eq!(sides[0].1.len(), 3);
     }
 
     #[test]
     fn global_search_sides_carry_the_python_via_transcript_marker() {
         let scope = ChatScope::default();
-        let sides = global_search_side_sqls("benchmark", &scope, true, Backend::Sqlite, true);
+        let sides = global_search_side_sqls("benchmark", &scope, true, Backend::Sqlite);
         assert_eq!(sides.len(), 2);
         assert!(sides[0].0.contains("0 AS via_transcript"));
         assert!(sides[1].0.contains("1 AS via_transcript"));
