@@ -122,6 +122,18 @@ pub fn build_router(state: AppState) -> Router {
             get(media_routes::serve_media),
         )
         .route(
+            "/media/{chat_ref}/{media_key}/download-status",
+            get(media_routes::media_download_status),
+        )
+        .route(
+            "/media/{chat_ref}/{media_key}/download",
+            post(media_routes::request_media_download),
+        )
+        .route(
+            "/api/chats/{chat_ref}/media/download-status",
+            get(media_routes::media_download_statuses),
+        )
+        .route(
             "/media/open/{chat_ref}/{media_key}",
             post(media_routes::open_media_file),
         )

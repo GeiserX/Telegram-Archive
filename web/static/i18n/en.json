@@ -811,5 +811,19 @@
   "Playback position": "Playback position",
   "Volume": "Volume",
   "Unable to play": "Unable to play",
-  "The file is missing or its format is not supported.": "The file is missing or its format is not supported."
+  "The file is missing or its format is not supported.": "The file is missing or its format is not supported.",
+  "Tap to download": "Tap to download",
+  "Stop downloading": "Stop downloading",
+  "Queued": "Queued",
+  "Waiting for backup": "Waiting for backup",
+  "Downloading": "Downloading",
+  "Download failed": "Download failed",
+  "Download again": "Download again",
+  "Download anyway": "Download anyway",
+  "Download anyway?": "Download anyway?",
+  "Size unknown": "Size unknown",
+  "This media is over the download limit. Download anyway?": "This media is over the download limit. Download anyway?",
+  "Download request failed": "Download request failed",
+  "Download queued": "Download queued",
+  "Waiting for space": "Waiting for space"
 }

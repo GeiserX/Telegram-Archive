@@ -978,6 +978,13 @@ pub fn reset_media_capacity_guard() {
     MEDIA_CAPACITY_PAUSED.store(false, Ordering::Relaxed);
 }
 
+/// Clear only the per-run pause latch so the next capacity check can see a
+/// recovered disk. The byte counter and warning latch stay: the run budget is
+/// not reset. The idle request worker calls this between lock-held batches.
+pub fn reset_media_capacity_pause() {
+    MEDIA_CAPACITY_PAUSED.store(false, Ordering::Relaxed);
+}
+
 /// Bytes still available on the filesystem holding `path`.
 #[cfg(unix)]
 fn available_disk_bytes(path: &Path) -> Option<u64> {

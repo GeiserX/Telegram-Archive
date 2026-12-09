@@ -15,8 +15,9 @@ use grammers_session::types::PeerId;
 use serde_json::{Map, Value, json};
 
 use crate::config::{Config, FolderIncludeChatIds, FolderIncludeRequests, FolderPeers};
-use crate::db::Database;
+use crate::db::{Bind, Database};
 use crate::error::{Error, Result};
+use crate::media_requests::{self, MediaDownloadRequest};
 use crate::telegram::capture;
 use crate::telegram::connection::{self, TelegramConnection};
 use crate::telegram::media;
@@ -579,6 +580,9 @@ impl BackupRun {
                     .await?;
                     batch_media = 0;
                     batch_started = Instant::now();
+                    // Explicit viewer requests first, then the interval-gated
+                    // pending drain, both after the batch checkpoint.
+                    self.run_requested_media_for_chat(chat_id).await;
                     self.maybe_drain_pending_media(&mut last_pending_drain)
                         .await;
                 }
@@ -633,6 +637,10 @@ impl BackupRun {
                     .await?;
                     batch_media = 0;
                     batch_started = Instant::now();
+                    // A viewer request for this chat waits no longer than one
+                    // safe batch/checkpoint window. Run it before the normal
+                    // pending drain so an explicit request keeps its priority.
+                    self.run_requested_media_for_chat(chat_id).await;
                     self.maybe_drain_pending_media(&mut last_pending_drain)
                         .await;
                 }
@@ -642,6 +650,7 @@ impl BackupRun {
         let flushed = batch.len();
         self.commit_batch(&mut batch, chat_id, &mut total).await?;
         uncheckpointed += flushed;
+        self.run_requested_media_for_chat(chat_id).await;
 
         if uncheckpointed > 0 || running_max > last_id {
             store::update_sync_status(
@@ -756,6 +765,77 @@ impl BackupRun {
         {
             Ok(_) => {}
             Err(error) => tracing::warn!("Pending media retry failed: {error}"),
+        }
+    }
+
+    /// Insert one chat's explicit viewer requests at a batch boundary.
+    ///
+    /// The check is one primary-key prefix lookup, so a chat with no requests
+    /// costs no Telegram work and no extra client. A request for this chat is
+    /// downloaded with the same client the sweep is already using. The call
+    /// sites run it immediately after a safe batch checkpoint (and before the
+    /// interval-gated pending drain), so it cannot move the message cursor or
+    /// leave a media row unknown to pending.
+    async fn run_requested_media_for_chat(&self, chat_id: i64) {
+        if !self.cfg.download_media {
+            return;
+        }
+        match media_requests::has_queued_for_chat(&self.db, self.account_id, chat_id).await {
+            Ok(true) => {
+                match process_media_requests_for_account(
+                    &self.cfg,
+                    &self.db,
+                    &self.client,
+                    &self.session,
+                    self.account_id,
+                    MEDIA_REQUEST_CHAT_LIMIT,
+                    Some(chat_id),
+                )
+                .await
+                {
+                    Ok(summary) if summary.processed > 0 => {
+                        tracing::info!(
+                            "Requested media inserted at a batch boundary: {} processed",
+                            summary.processed
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!("Requested media insertion failed: {error}");
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(error) => tracing::warn!("Could not check requested media: {error}"),
+        }
+    }
+
+    /// One bounded explicit-request pass for the whole account, run at safe
+    /// pass boundaries before the ordinary pending drain.
+    async fn run_requested_media_pass(&self, limit: usize) {
+        if !(self.cfg.download_media && self.cfg.media_path.is_dir()) {
+            return;
+        }
+        match process_media_requests_for_account(
+            &self.cfg,
+            &self.db,
+            &self.client,
+            &self.session,
+            self.account_id,
+            limit,
+            None,
+        )
+        .await
+        {
+            Ok(summary) if summary.processed > 0 => {
+                tracing::info!(
+                    "Requested media pass: {} processed, {} downloaded",
+                    summary.processed,
+                    summary.downloaded
+                );
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!("Requested media pass failed: {error}"),
         }
     }
 
@@ -1089,6 +1169,424 @@ fn capture_topic_id(message: &grammers_client::message::Message) -> Option<i64> 
     }
 }
 
+// ---------------------------------------------------------------------------
+// Explicit viewer download requests
+// ---------------------------------------------------------------------------
+
+const MEDIA_REQUEST_PASS_LIMIT: usize = 10;
+const MEDIA_REQUEST_CHAT_LIMIT: usize = 4;
+const MEDIA_REQUEST_WORKER_BATCH: usize = 3;
+const MEDIA_REQUEST_FETCH_BATCH: usize = 100;
+
+/// The per-request configuration: only an explicit oversize confirmation
+/// overrides the size cap. Type/chat filters, the 512 MiB reserve and the
+/// per-run 64 GiB budget stay exactly as the operator configured them.
+fn download_cfg_for_request(cfg: &Config, force: bool) -> Config {
+    let mut selected = cfg.clone();
+    if force {
+        selected.max_media_size_mb = 0;
+    }
+    selected
+}
+
+#[derive(Debug, Default)]
+struct MediaRequestSummary {
+    processed: usize,
+    downloaded: usize,
+    failed: usize,
+    paused: usize,
+}
+
+async fn mark_media_request_failed(db: &Database, key: &str, error: &str) {
+    let short = util::truncate_chars(error, 300);
+    if let Err(error) =
+        media_requests::set_request_state(db, key, media_requests::STATE_ERROR, Some(&short)).await
+    {
+        tracing::warn!("Could not write a media request error: {error}");
+    }
+}
+
+/// Write the metadata the backup resolved from Telegram onto the pending `media`
+/// row **before** the first byte is fetched. The viewer needs `file_name` and
+/// `file_size` to build and stat `<target>.part`; `file_path` deliberately stays
+/// untouched until the download really succeeded.
+async fn write_request_media_metadata(
+    db: &Database,
+    account_id: i64,
+    chat_id: i64,
+    message_id: i64,
+    media_type: &str,
+    info: &media::MediaInfo,
+    filename: &str,
+) -> Result<()> {
+    // Archives written by Python use `{account}_{chat}_{message}_{type}` while
+    // the Rust downloader writes `{chat}_{message}_{type}`; update whichever
+    // row this account already has, and never invent an id here.
+    let chat_prefixed = format!("{chat_id}_{message_id}_{media_type}");
+    let account_prefixed = format!("{account_id}_{chat_id}_{message_id}_{media_type}");
+    db.execute(
+        "UPDATE media SET \
+           file_name = COALESCE(file_name, ?), \
+           file_size = COALESCE(file_size, ?), \
+           mime_type = COALESCE(mime_type, ?), \
+           width = COALESCE(width, ?), \
+           height = COALESCE(height, ?), \
+           duration = COALESCE(duration, ?), \
+           telegram_file_id = COALESCE(telegram_file_id, ?) \
+         WHERE account_id = ? AND id IN (?, ?)",
+        &[
+            Bind::text(filename),
+            Bind::opt_i64(info.file_size),
+            Bind::opt_text(info.mime_type.clone()),
+            Bind::opt_i64(info.width),
+            Bind::opt_i64(info.height),
+            Bind::opt_i64(info.duration),
+            Bind::opt_text(info.telegram_file_id.clone()),
+            Bind::I64(account_id),
+            Bind::text(&chat_prefixed),
+            Bind::text(&account_prefixed),
+        ],
+    )
+    .await?;
+    // An explicit request gets one fresh attempt even after the normal cap;
+    // the request's own rate limit and the queue bound prevent a hot loop.
+    db.execute(
+        "UPDATE media SET download_attempts = 0 WHERE account_id = ? AND id IN (?, ?)",
+        &[
+            Bind::I64(account_id),
+            Bind::text(&chat_prefixed),
+            Bind::text(&account_prefixed),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Consume queued viewer requests for one account with the given client.
+///
+/// The caller owns the `backup_lock` (or is already inside a scheduled pass),
+/// so this never opens a second Telegram session. Requests are processed chat
+/// by chat, newest first; a failure is stored on the request row and never
+/// aborts the pass. `chat_id` restricts the work for a batch-boundary insertion.
+async fn process_media_requests_for_account(
+    cfg: &Config,
+    db: &Database,
+    client: &Client,
+    session: &JsonSession,
+    account_id: i64,
+    limit: usize,
+    chat_id: Option<i64>,
+) -> Result<MediaRequestSummary> {
+    let requests = media_requests::queued_requests(db, account_id, limit, chat_id).await?;
+    let mut summary = MediaRequestSummary::default();
+    if requests.is_empty() {
+        return Ok(summary);
+    }
+
+    let mut grouped: std::collections::BTreeMap<i64, Vec<(String, MediaDownloadRequest)>> =
+        std::collections::BTreeMap::new();
+    for (key, request) in requests {
+        grouped
+            .entry(request.chat_id)
+            .or_default()
+            .push((key, request));
+    }
+
+    for (chat_id, entries) in grouped {
+        // Explicit requests never override the operator's chat/type filters;
+        // they only override the ordinary pending ordering and size/attempt
+        // caps after a per-item confirmation.
+        if cfg.skip_media_chat_ids.contains(&chat_id) {
+            for (key, _) in &entries {
+                mark_media_request_failed(db, key, "Downloads are disabled for this chat").await;
+            }
+            summary.failed += entries.len();
+            continue;
+        }
+        let peer = match connection::resolve_marked_peer(client, session, chat_id).await {
+            Ok(peer) => peer,
+            Err(error) => {
+                tracing::warn!("Media request: cannot access chat: {error}");
+                for (key, _) in &entries {
+                    mark_media_request_failed(db, key, "Chat is not accessible").await;
+                }
+                summary.failed += entries.len();
+                continue;
+            }
+        };
+        let peer_ref = match connection::peer_ref_for(session, &peer).await {
+            Ok(reference) => reference,
+            Err(error) => {
+                tracing::warn!("Media request: cannot address chat: {error}");
+                for (key, _) in &entries {
+                    mark_media_request_failed(db, key, "Chat is not addressable").await;
+                }
+                summary.failed += entries.len();
+                continue;
+            }
+        };
+
+        let mut valid = Vec::new();
+        for (key, request) in entries {
+            match i32::try_from(request.message_id) {
+                Ok(message_id) => valid.push((message_id, key, request)),
+                Err(_) => {
+                    mark_media_request_failed(db, &key, "Message id is outside Telegram's range")
+                        .await;
+                    summary.failed += 1;
+                }
+            }
+        }
+        if valid.is_empty() {
+            continue;
+        }
+
+        let ids: Vec<i32> = valid.iter().map(|(id, _, _)| *id).collect();
+        let timeout =
+            std::time::Duration::from_secs(cfg.media_refresh_timeout_seconds.clamp(1, 3600) as u64);
+        let mut by_id: HashMap<i32, grammers_client::message::Message> = HashMap::new();
+        let mut fetch_failed: HashSet<i32> = HashSet::new();
+        for chunk in ids.chunks(MEDIA_REQUEST_FETCH_BATCH) {
+            match connection::get_messages_by_id_with_retry_timeout(
+                client, peer_ref, chunk, timeout,
+            )
+            .await
+            {
+                Ok(messages) => {
+                    for message in messages.into_iter().flatten() {
+                        by_id.insert(message.id(), message);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!("Media request: cannot fetch messages: {error}");
+                    fetch_failed.extend(chunk.iter().copied());
+                }
+            }
+        }
+
+        for (message_id, key, request) in valid {
+            summary.processed += 1;
+            if fetch_failed.contains(&message_id) {
+                mark_media_request_failed(db, &key, "The message could not be fetched").await;
+                summary.failed += 1;
+                continue;
+            }
+            let Some(message) = by_id.get(&message_id).cloned() else {
+                mark_media_request_failed(db, &key, "The message no longer exists").await;
+                summary.failed += 1;
+                continue;
+            };
+            let Some(media) = message.media() else {
+                mark_media_request_failed(db, &key, "The message has no media").await;
+                summary.failed += 1;
+                continue;
+            };
+            let Some(info) = media::describe(&media) else {
+                mark_media_request_failed(db, &key, "The media could not be described").await;
+                summary.failed += 1;
+                continue;
+            };
+            if info.metadata_only || info.kind != request.media_type {
+                mark_media_request_failed(db, &key, "The media changed since the request").await;
+                summary.failed += 1;
+                continue;
+            }
+            if info.youtube_video && !cfg.download_youtube_videos {
+                mark_media_request_failed(db, &key, "YouTube downloads are disabled").await;
+                summary.failed += 1;
+                continue;
+            }
+
+            let filename = media::filename_for(&info, cfg, message_id as i64);
+            if let Err(error) = write_request_media_metadata(
+                db,
+                account_id,
+                chat_id,
+                message_id as i64,
+                &request.media_type,
+                &info,
+                &filename,
+            )
+            .await
+            {
+                tracing::warn!("Media request: cannot store metadata: {error}");
+                mark_media_request_failed(db, &key, "Could not prepare the media row").await;
+                summary.failed += 1;
+                continue;
+            }
+            if let Err(error) =
+                media_requests::set_request_state(db, &key, media_requests::STATE_DOWNLOADING, None)
+                    .await
+            {
+                tracing::warn!("Media request: cannot mark downloading: {error}");
+            }
+
+            let download_cfg = download_cfg_for_request(cfg, request.force);
+            // Do not even enter the download on a latched capacity pause: a
+            // request stays queued (not error) and is retried after the next
+            // run/worker batch clears the pause and re-checks the disk.
+            if media::media_capacity_paused(&download_cfg) {
+                if let Err(error) =
+                    media_requests::set_request_state(db, &key, media_requests::STATE_QUEUED, None)
+                        .await
+                {
+                    tracing::warn!("Media request: cannot requeue on capacity pause: {error}");
+                }
+                summary.paused += 1;
+                continue;
+            }
+            // The chat's resolved reference is the one the refresh request needs
+            // for a channel; a message may not carry its own access hash.
+            let download_peer = Some(peer_ref);
+            match media::download_for_message_with_peer(
+                client,
+                &download_cfg,
+                db,
+                account_id,
+                chat_id,
+                message_id as i64,
+                &media,
+                &info,
+                download_peer,
+            )
+            .await
+            {
+                Some(row) if row.downloaded => {
+                    match store::upsert_media(db, account_id, &row).await {
+                        Ok(()) => {
+                            if let Err(error) = media_requests::delete_request(db, &key).await {
+                                tracing::warn!(
+                                    "Media request: could not clear a done request: {error}"
+                                );
+                            }
+                            summary.downloaded += 1;
+                            tracing::info!(
+                                "Media request fulfilled: chat={chat_id} message={message_id}"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                "Media request: could not store the downloaded row: {error}"
+                            );
+                            mark_media_request_failed(db, &key, "The download could not be stored")
+                                .await;
+                            summary.failed += 1;
+                        }
+                    }
+                }
+                Some(row) => {
+                    if !row.downloaded
+                        && row.skip_reason.is_none()
+                        && media::media_capacity_paused(&download_cfg)
+                    {
+                        // The guard latched while this file was starting; leave
+                        // the request queued for the next capacity-checked batch.
+                        if let Err(error) = store::upsert_media(db, account_id, &row).await {
+                            tracing::warn!("Media request: could not store the held row: {error}");
+                        }
+                        if let Err(error) = media_requests::set_request_state(
+                            db,
+                            &key,
+                            media_requests::STATE_QUEUED,
+                            None,
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                "Media request: cannot requeue after capacity pause: {error}"
+                            );
+                        }
+                        summary.paused += 1;
+                        continue;
+                    }
+                    let reason = row
+                        .skip_reason
+                        .as_deref()
+                        .unwrap_or("the download did not complete");
+                    if let Err(error) = store::upsert_media(db, account_id, &row).await {
+                        tracing::warn!("Media request: could not store the failed row: {error}");
+                    }
+                    mark_media_request_failed(db, &key, reason).await;
+                    summary.failed += 1;
+                }
+                None => {
+                    mark_media_request_failed(db, &key, "Downloads are disabled for this media")
+                        .await;
+                    summary.failed += 1;
+                }
+            }
+        }
+    }
+
+    if summary.processed > 0 {
+        tracing::info!(
+            "Media requests: {} processed, {} downloaded, {} failed, {} paused for capacity",
+            summary.processed,
+            summary.downloaded,
+            summary.failed,
+            summary.paused
+        );
+    }
+    Ok(summary)
+}
+
+/// Idle scheduler hook: one Telegram connection, a bounded batch, then close.
+///
+/// The scheduler holds `backup_lock` around this call, so it can never run
+/// beside a scheduled pass or a listener that owns the session.
+pub async fn run_media_request_worker(cfg: &Config, db: &Database) -> Result<usize> {
+    if !cfg.download_media {
+        return Ok(0);
+    }
+    // A lock-held worker batch is its own capacity evaluation: clear the
+    // previous run's pause latch so a recovered disk can start work, while the
+    // per-run byte counter (MEDIA_RUN_BUDGET_GB) stays untouched.
+    media::reset_media_capacity_pause();
+    let accounts = cfg.active_accounts();
+    if accounts.is_empty() {
+        return Ok(0);
+    }
+    let mut processed = 0usize;
+    for account in accounts {
+        let connection = TelegramConnection::open(cfg, account, false).await?;
+        if !connection.is_authorized().await? {
+            connection.close().await;
+            continue;
+        }
+        let me = match connection.client.get_me().await {
+            Ok(me) => me,
+            Err(error) => {
+                tracing::warn!("Media request worker: cannot read the logged-in user: {error}");
+                connection.close().await;
+                continue;
+            }
+        };
+        let owner_id = me.id().bare_id_unchecked();
+        let account_id = store::ensure_account(db, owner_id, account.index, &account.label).await?;
+        if media_requests::count_queued(db, account_id).await? == 0 {
+            connection.close().await;
+            continue;
+        }
+        let session = Arc::clone(&connection.session);
+        match process_media_requests_for_account(
+            cfg,
+            db,
+            &connection.client,
+            &session,
+            account_id,
+            MEDIA_REQUEST_WORKER_BATCH,
+            None,
+        )
+        .await
+        {
+            Ok(summary) => processed += summary.processed,
+            Err(error) => tracing::warn!("Media request worker: {error}"),
+        }
+        connection.close().await;
+    }
+    Ok(processed)
+}
+
 async fn backup_account(
     cfg: &Config,
     db: &Database,
@@ -1131,6 +1629,10 @@ async fn backup_account(
     )
     .await?;
     store::set_metadata(&run.db, "backup_in_progress", "1").await?;
+    // Explicit viewer requests first: they are a bounded, user-confirmed set
+    // and must not wait behind the ordinary pending backlog. This is still a
+    // start-of-pass boundary; the run's capacity guard is already reset.
+    run.run_requested_media_pass(MEDIA_REQUEST_PASS_LIMIT).await;
     // Give existing partial files (including rows below the cursor) a bounded
     // slot before a long sweep can starve them. The interval drains below keep
     // this going without waiting for the whole sweep to finish.
@@ -1176,6 +1678,10 @@ async fn backup_account(
         if let Err(error) = run.backup_folders().await {
             tracing::warn!("Chat folder backup failed: {error}");
         }
+
+        // Explicit viewer requests first: they are the user's priority, and a
+        // success clears the row from the ordinary pending drain below.
+        run.run_requested_media_pass(MEDIA_REQUEST_PASS_LIMIT).await;
 
         // Previously failed media: a bounded drain after the chat sweep so
         // transient failures do not stay failed until the cursor passes them.
@@ -1247,7 +1753,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     }
 
     let mut failures = 0usize;
-    // The 64 GiB media budget and 2 TiB disk reserve are per backup round, so
+    // The 64 GiB media budget and 512 MiB disk reserve are per backup round, so
     // both reset here rather than once per account.
     media::reset_media_capacity_guard();
     for account in &accounts {
@@ -1870,6 +2376,48 @@ async fn reclassify_account(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn memory_db() -> Database {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        sqlx::query(
+            "CREATE TABLE media ( \
+               account_id INTEGER NOT NULL, id TEXT NOT NULL, message_id INTEGER NOT NULL, \
+               chat_id INTEGER NOT NULL, type TEXT NOT NULL, file_name TEXT, file_path TEXT, \
+               file_size INTEGER, mime_type TEXT, width INTEGER, height INTEGER, duration INTEGER, \
+               content_hash TEXT, downloaded INTEGER NOT NULL, download_attempts INTEGER, \
+               skip_reason TEXT, download_date DATETIME, telegram_file_id TEXT, \
+               PRIMARY KEY (account_id, id) \
+             )",
+        )
+        .execute(&pool)
+        .await
+        .expect("media schema");
+        Database {
+            sqlite: Some(pool),
+            postgres: None,
+            backend: crate::db::Backend::Sqlite,
+        }
+    }
+
+    fn info() -> media::MediaInfo {
+        media::MediaInfo {
+            kind: "video".into(),
+            telegram_file_id: Some("424242".into()),
+            original_name: Some("clip.mp4".into()),
+            mime_type: Some("video/mp4".into()),
+            file_size: Some(223_592_510),
+            width: Some(1280),
+            height: Some(720),
+            duration: Some(216),
+            metadata_only: false,
+            youtube_video: false,
+        }
+    }
 
     #[test]
     fn full_batch_flushes_before_partial_threshold_checks() {
@@ -1917,5 +2465,77 @@ mod tests {
         assert!(!album_boundary(None, None, 2));
         // An empty batch has no album to close.
         assert!(!album_boundary(Some(1), Some(2), 0));
+    }
+
+    #[tokio::test]
+    async fn request_metadata_is_written_without_a_file_path_and_resets_attempts() {
+        let db = memory_db().await;
+        db.execute(
+            "INSERT INTO media (account_id, id, message_id, chat_id, type, file_name, file_path, \
+             file_size, mime_type, width, height, duration, downloaded, download_attempts) \
+             VALUES (1, '1_-100_7_video', 7, -100, 'video', NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 5)",
+            &[],
+        )
+        .await
+        .expect("pending row");
+
+        write_request_media_metadata(&db, 1, -100, 7, "video", &info(), "424242_clip.mp4")
+            .await
+            .expect("metadata write");
+
+        let row = db
+            .fetch_one(
+                "SELECT file_name, file_size, mime_type, width, height, duration, \
+                        telegram_file_id, file_path, downloaded, download_attempts \
+                 FROM media WHERE account_id = 1 AND id = '1_-100_7_video'",
+                &[],
+            )
+            .await
+            .expect("read row")
+            .expect("row");
+        assert_eq!(
+            row.get("file_name").and_then(Value::as_str),
+            Some("424242_clip.mp4")
+        );
+        assert_eq!(
+            row.get("file_size").and_then(Value::as_i64),
+            Some(223_592_510)
+        );
+        assert_eq!(
+            row.get("mime_type").and_then(Value::as_str),
+            Some("video/mp4")
+        );
+        assert_eq!(row.get("width").and_then(Value::as_i64), Some(1280));
+        assert_eq!(row.get("height").and_then(Value::as_i64), Some(720));
+        assert_eq!(row.get("duration").and_then(Value::as_i64), Some(216));
+        assert_eq!(
+            row.get("telegram_file_id").and_then(Value::as_str),
+            Some("424242")
+        );
+        // The viewer must never see a URL until the bytes really exist.
+        assert!(row.get("file_path").map(Value::is_null).unwrap_or(true));
+        assert_eq!(row.get("downloaded").and_then(Value::as_i64), Some(0));
+        assert_eq!(
+            row.get("download_attempts").and_then(Value::as_i64),
+            Some(0)
+        );
+
+        // A second pass keeps the first resolved name; COALESCE is the same
+        // contract upsert_media uses for an existing pending row.
+        write_request_media_metadata(&db, 1, -100, 7, "video", &info(), "other_name.mp4")
+            .await
+            .expect("second metadata write");
+        let row = db
+            .fetch_one(
+                "SELECT file_name FROM media WHERE account_id = 1 AND id = '1_-100_7_video'",
+                &[],
+            )
+            .await
+            .expect("read row")
+            .expect("row");
+        assert_eq!(
+            row.get("file_name").and_then(Value::as_str),
+            Some("424242_clip.mp4")
+        );
     }
 }

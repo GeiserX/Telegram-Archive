@@ -40,6 +40,7 @@ hmac = "0.12"
 http = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 jsonwebtoken = "9"
+libc = "0.2"
 mime_guess = "2"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 percent-encoding = "2"
@@ -57,7 +58,6 @@ subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-libc = "0.2"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["fs", "compression-gzip", "compression-br", "trace", "catch-panic", "set-header", "cors"] }
 tracing = "0.1"

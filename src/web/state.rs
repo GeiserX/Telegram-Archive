@@ -226,6 +226,9 @@ pub struct AppState {
     pub sessions: Arc<RwLock<HashMap<String, SessionData>>>,
     pub login_attempts: Arc<Mutex<HashMap<String, Vec<f64>>>>,
     pub transcript_asks: Arc<Mutex<HashMap<String, Vec<f64>>>>,
+    /// Per-client timestamps of `POST .../download`. Kept in memory like the
+    /// login and transcript windows; a restart starts a fresh allowance.
+    pub media_request_attempts: Arc<Mutex<HashMap<String, Vec<f64>>>>,
     pub ws: broadcast::Sender<WsEvent>,
     /// Signalled when `run_server` is shutting down so background workers
     /// (the PostgreSQL LISTEN consumer) can close their connection cleanly.
@@ -258,6 +261,7 @@ impl AppState {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             login_attempts: Arc::new(Mutex::new(HashMap::new())),
             transcript_asks: Arc::new(Mutex::new(HashMap::new())),
+            media_request_attempts: Arc::new(Mutex::new(HashMap::new())),
             ws,
             shutdown,
             http: reqwest::Client::builder()

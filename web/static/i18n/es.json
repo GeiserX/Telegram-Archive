@@ -811,5 +811,19 @@
   "Playback position": "Posición de reproducción",
   "Volume": "Volumen",
   "Unable to play": "No se puede reproducir",
-  "The file is missing or its format is not supported.": "El archivo falta o su formato no es compatible."
+  "The file is missing or its format is not supported.": "El archivo falta o su formato no es compatible.",
+  "Tap to download": "Toca para descargar",
+  "Stop downloading": "Detener la descarga",
+  "Queued": "En cola",
+  "Waiting for backup": "Esperando la copia de seguridad",
+  "Downloading": "Descargando",
+  "Download failed": "Error de descarga",
+  "Download again": "Descargar de nuevo",
+  "Download anyway": "Descargar de todos modos",
+  "Download anyway?": "¿Descargar de todos modos?",
+  "Size unknown": "Tamaño desconocido",
+  "This media is over the download limit. Download anyway?": "Este archivo supera el límite de descarga. ¿Descargarlo de todos modos?",
+  "Download request failed": "No se pudo solicitar la descarga",
+  "Download queued": "Descarga en cola",
+  "Waiting for space": "Esperando espacio"
 }

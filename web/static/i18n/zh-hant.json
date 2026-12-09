@@ -811,5 +811,19 @@
   "Playback position": "播放進度",
   "Volume": "音量",
   "Unable to play": "無法播放",
-  "The file is missing or its format is not supported.": "檔案缺失或格式不受支援。"
+  "The file is missing or its format is not supported.": "檔案缺失或格式不受支援。",
+  "Tap to download": "點擊下載",
+  "Stop downloading": "停止下載",
+  "Queued": "已排隊",
+  "Waiting for backup": "等待備份",
+  "Downloading": "正在下載",
+  "Download failed": "下載失敗",
+  "Download again": "重新下載",
+  "Download anyway": "仍然下載",
+  "Download anyway?": "仍然下載？",
+  "Size unknown": "大小未知",
+  "This media is over the download limit. Download anyway?": "此媒體超過下載大小限制，仍要下載嗎？",
+  "Download request failed": "下載請求失敗",
+  "Download queued": "已加入下載佇列",
+  "Waiting for space": "等待磁碟空間"
 }

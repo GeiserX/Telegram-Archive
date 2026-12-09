@@ -90,6 +90,13 @@ async fn schedule_inner(cfg: Config) -> anyhow::Result<()> {
     // itself (`crate::telegram::notify`), so transcript updates reach viewers.
     let transcription_task =
         tokio::spawn(transcription_drain_loop(cfg.clone(), shutdown_rx.clone()));
+    // On-demand media requests: a short idle poll that only opens Telegram
+    // when the shared queue has work and the `backup_lock` is free.
+    let media_request_task = tokio::spawn(media_request_worker_loop(
+        cfg.clone(),
+        backup_lock.clone(),
+        shutdown_rx.clone(),
+    ));
 
     // Startup backup, cancellable by a signal.
     tracing::info!("Running initial backup on startup...");
@@ -168,6 +175,14 @@ async fn schedule_inner(cfg: Config) -> anyhow::Result<()> {
         transcription.abort();
         let _ = transcription.await;
     }
+    let mut media_requests = media_request_task;
+    if tokio::time::timeout(std::time::Duration::from_secs(5), &mut media_requests)
+        .await
+        .is_err()
+    {
+        media_requests.abort();
+        let _ = media_requests.await;
+    }
     let mut heartbeat = heartbeat_task;
     if tokio::time::timeout(std::time::Duration::from_secs(5), &mut heartbeat)
         .await
@@ -245,6 +260,63 @@ async fn run_backup_job(cfg: Config, lock: Arc<Mutex<()>>) {
         return;
     }
     run_post_backup_gap_fill(&cfg).await;
+}
+
+/// How often the idle worker checks the shared request queue. The queue is a
+/// single cheap database read; Telegram is only opened when it has work.
+const MEDIA_REQUEST_WORKER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(7);
+
+/// Idle consumer for viewer `POST .../download` requests.
+///
+/// It must hold the same `backup_lock` as the initial/scheduled pass, because
+/// one Telegram session may only have one client. While a pass is running the
+/// lock is taken and this loop does nothing; that pass consumes the queue at
+/// its batch boundaries and before the pending drain.
+async fn media_request_worker_loop(
+    cfg: Config,
+    lock: Arc<Mutex<()>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut db: Option<Database> = None;
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = tokio::time::sleep(MEDIA_REQUEST_WORKER_INTERVAL) => {}
+        }
+        if db.is_none() {
+            match Database::connect().await {
+                Ok(database) => {
+                    if let Err(error) = database.init_schema().await {
+                        tracing::warn!("Media request worker: schema init failed ({error})");
+                        continue;
+                    }
+                    db = Some(database);
+                }
+                Err(error) => {
+                    tracing::warn!("Media request worker: database not available ({error})");
+                    continue;
+                }
+            }
+        }
+        let Some(database) = db.as_ref() else {
+            continue;
+        };
+        match crate::media_requests::count_queued_all(database).await {
+            Ok(0) | Err(_) => continue,
+            Ok(_) => {}
+        }
+        let Ok(_guard) = lock.try_lock() else {
+            continue;
+        };
+        match crate::telegram::backup::run_media_request_worker(&cfg, database).await {
+            Ok(0) => {}
+            Ok(count) => tracing::info!("Media request worker processed {count} request(s)"),
+            Err(error) => tracing::warn!("Media request worker failed: {error}"),
+        }
+        if let Err(error) = crate::media_requests::prune_old_errors(database, 24 * 7).await {
+            tracing::debug!("Media request worker: pruning old errors failed: {error}");
+        }
+    }
 }
 
 /// Python's `_sweep_account`/`_initial_backup` run gap-fill right after each

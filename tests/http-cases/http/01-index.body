@@ -6511,6 +6511,118 @@
             width: 22px;
             height: 22px;
         }
+        /* The download action on a pending medium, aligned with Telegram
+           Android: a filled 48dp disc for a picture/video and a 44dp disc on a
+           file row. The media itself still draws the reason (size, queued,
+           progress) underneath; the disc only owns the action. */
+        .media-placeholder {
+            position: relative;
+        }
+        .media-download-button {
+            position: relative;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+            width: 48px;
+            height: 48px;
+            padding: 0;
+            border: 0;
+            border-radius: 9999px;
+            background: rgb(var(--tg-accent-strong));
+            color: rgb(var(--tg-on-accent));
+            cursor: pointer;
+            transition: filter 120ms ease, transform 120ms ease;
+        }
+        .media-download-button.is-file {
+            width: 44px;
+            height: 44px;
+        }
+        .media-download-button:hover:not(:disabled) {
+            filter: brightness(1.08);
+        }
+        .media-download-button:active:not(:disabled) {
+            transform: scale(0.96);
+        }
+        .media-download-button:disabled {
+            cursor: default;
+        }
+        .media-download-button:focus-visible {
+            outline: 2px solid rgb(var(--tg-focus));
+            outline-offset: 2px;
+        }
+        .media-download-button svg {
+            width: 22px;
+            height: 22px;
+        }
+        .media-download-button.is-file svg {
+            width: 20px;
+            height: 20px;
+        }
+        .media-download-button.is-waiting {
+            background: transparent;
+            color: rgb(var(--tg-meta));
+            border: 1.5px solid rgb(var(--tg-meta) / 0.65);
+        }
+        .media-download-button.is-progress {
+            background: transparent;
+            color: rgb(var(--tg-ink));
+            border: 1.5px solid rgb(var(--tg-meta) / 0.45);
+        }
+        .media-download-button.is-attention {
+            background: rgb(var(--tg-warning));
+            color: rgb(var(--tg-warning-bg));
+        }
+        .media-download-ring {
+            position: absolute;
+            inset: -1px;
+            border-radius: 9999px;
+            background: conic-gradient(rgb(var(--tg-accent-soft)) var(--download-progress, 0%), transparent 0);
+            -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 4px), #000 calc(100% - 4px));
+            mask: radial-gradient(farthest-side, transparent calc(100% - 4px), #000 calc(100% - 4px));
+        }
+        .media-download-percent {
+            position: absolute;
+            inset: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 11px;
+            line-height: 1;
+            font-weight: 700;
+            font-variant-numeric: tabular-nums;
+            pointer-events: none;
+        }
+        /* Android's 24dp corner mark on a video. Decorative: the main 48dp
+           disc carries the action and the aria label. */
+        .media-video-badge {
+            position: absolute;
+            top: 8px;
+            left: 8px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            width: 24px;
+            height: 24px;
+            border-radius: 9999px;
+            background: rgb(var(--tg-scrim) / 0.55);
+            color: rgb(var(--tg-on-scrim));
+            pointer-events: none;
+        }
+        .media-video-badge svg {
+            width: 14px;
+            height: 14px;
+        }
+        .album-missing:disabled {
+            cursor: default;
+        }
+        .album-missing .media-download-button.is-album {
+            width: 44px;
+            height: 44px;
+        }
+        .media-download-line {
+            min-height: 18px;
+        }
         /* One picture of an album that is not on disk: its tile keeps its
            place, tinted, with the disc in the middle. */
         .album-missing {
@@ -9098,13 +9210,26 @@
                                     <template v-for="ph in [mediaPlaceholder(msg)]" :key="'placeholder'">
                                     <div v-if="ph" class="media-block" :class="{ 'is-edge': ph.shape === 'picture' }">
                                         <div v-if="ph.shape !== 'file'" class="media-placeholder" :class="['is-' + ph.shape, { 'is-attention': ph.kind === 'missing', 'media-frame': ph.shape === 'picture', 'is-compact': ph.shape === 'picture' && mediaFrameCompact(msg, index) }]"
-                                            :style="ph.shape === 'picture' ? mediaFrameStyle(msg, index) : null" role="img" :aria-label="`${ph.type}. ${ph.detail || ph.line}`" :title="ph.detail ? `${ph.type}. ${ph.detail}` : null">
-                                            <span class="media-placeholder-disc" aria-hidden="true">
+                                            :style="ph.shape === 'picture' ? mediaFrameStyle(msg, index) : null" :role="ph.canDownload ? 'group' : 'img'" :aria-label="`${ph.type}. ${ph.detail || ph.line}`" :title="ph.detail ? `${ph.type}. ${ph.detail}` : null">
+                                            <button v-if="ph.canDownload" type="button" class="media-download-button"
+                                                :class="downloadStateClass(msg)"
+                                                :disabled="!ph.actionEnabled" @click.stop="activateMediaDownload(msg)"
+                                                :aria-label="ph.actionLabel" :title="ph.actionLabel">
+                                                <span v-if="ph.state === 'downloading'" class="media-download-ring" :style="{ '--download-progress': (ph.percent || 0) + '%' }" aria-hidden="true"></span>
+                                                <span v-if="ph.state === 'downloading' && ph.percent != null" class="media-download-percent" aria-hidden="true">{{ ph.percentText }}</span>
+                                                <svg v-else-if="ph.state === 'queued'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z"/><path d="M12 6v6l4 2"/></svg>
+                                                <svg v-else-if="ph.state === 'error'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path v-for="d in MISSING_GLYPHS.missing" :key="d" :d="d"/></svg>
+                                                <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12m0 0-4-4m4 4 4-4M4 20h16"/></svg>
+                                            </button>
+                                            <span v-else class="media-placeholder-disc" aria-hidden="true">
                                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path v-for="d in MISSING_GLYPHS[ph.kind]" :key="d" :d="d"/></svg>
                                             </span>
-                                            <span class="media-placeholder-text" aria-hidden="true">
+                                            <span v-if="ph.videoBadge && !mediaFrameCompact(msg, index)" class="media-video-badge" aria-hidden="true">
+                                                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+                                            </span>
+                                            <span class="media-placeholder-text" :aria-hidden="ph.canDownload ? null : 'true'">
                                                 <span class="block">{{ ph.type }}</span>
-                                                <span class="block">{{ ph.shape === 'picture' && mediaFrameCompact(msg, index) ? ph.why : ph.line }}</span>
+                                                <span class="block media-download-line">{{ ph.shape === 'picture' && mediaFrameCompact(msg, index) ? ph.why : ph.line }}</span>
                                             </span>
                                         </div>
                                         <div v-else class="media-placeholder-file" :class="{ 'is-attention': ph.kind === 'missing' }">
@@ -9113,24 +9238,47 @@
                                             </span>
                                             <span class="min-w-0 flex-1">
                                                 <span class="voice-title block truncate" dir="auto">{{ ph.title }}</span>
-                                                <span class="media-placeholder-reason block truncate text-[13px] leading-[18px] text-tg-meta">{{ ph.line }}</span>
+                                                <span class="media-placeholder-reason block truncate text-[13px] leading-[18px] text-tg-meta media-download-line">{{ ph.line }}</span>
                                             </span>
+                                            <button v-if="ph.canDownload" type="button" class="media-download-button is-file"
+                                                :class="downloadStateClass(msg)"
+                                                :disabled="!ph.actionEnabled" @click.stop="activateMediaDownload(msg)"
+                                                :aria-label="ph.actionLabel" :title="ph.actionLabel">
+                                                <span v-if="ph.state === 'downloading'" class="media-download-ring" :style="{ '--download-progress': (ph.percent || 0) + '%' }" aria-hidden="true"></span>
+                                                <span v-if="ph.state === 'downloading' && ph.percent != null" class="media-download-percent" aria-hidden="true">{{ ph.percentText }}</span>
+                                                <svg v-else-if="ph.state === 'queued'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z"/><path d="M12 6v6l4 2"/></svg>
+                                                <svg v-else-if="ph.state === 'error'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path v-for="d in MISSING_GLYPHS.missing" :key="d" :d="d"/></svg>
+                                                <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12m0 0-4-4m4 4 4-4M4 20h16"/></svg>
+                                            </button>
                                         </div>
                                     </div>
                                     </template>
-                                    <div v-if="(msg.media?.file_path && !mediaUnavailable(msg) && !isMetadataOnlyMedia(msg)) || isFirstInAlbum(msg, index) || isLockedAudio(msg)" class="media-block space-y-1" :class="{ 'is-edge': isEdgeMedia(msg) || isFirstInAlbum(msg, index) }">
+                                    <div v-if="(mediaReady(msg.media) && !mediaUnavailable(msg) && !isMetadataOnlyMedia(msg)) || isFirstInAlbum(msg, index) || isLockedAudio(msg)" class="media-block space-y-1" :class="{ 'is-edge': isEdgeMedia(msg) || isFirstInAlbum(msg, index) }">
                                         <!-- Album Grid (multiple photos/videos grouped together) -->
                                         <div v-if="isFirstInAlbum(msg, index)" class="album-grid" :style="albumGridStyle(getAlbumForMessage(msg))">
                                             <div class="album-grid-layer" :style="albumLayerStyle(getAlbumForMessage(msg))">
                                                 <template v-for="albumMsg in getAlbumForMessage(msg)" :key="albumMsg.id">
-                                                    <div v-if="mediaUnavailable(albumMsg) || !albumMsg.media?.file_path" class="album-item album-missing" :style="albumItemStyle(albumMsg)" :data-album-message-id="albumMsg.id" role="img"
+                                                    <button v-if="mediaUnavailable(albumMsg) || !mediaReady(albumMsg.media)" type="button" class="album-item album-missing" :style="albumItemStyle(albumMsg)" :data-album-message-id="albumMsg.id"
                                                         :class="{ 'is-attention': mediaMissingReason(albumMsg) === 'missing', 'jump-target': isJumpTarget(albumMsg.id) }"
-                                                        :aria-label="`${albumMsg.media?.type === 'video' ? t('Video') : t('Photo')}. ${mediaMissingWords(albumMsg)}`"
+                                                        :disabled="!downloadInfoFor(albumMsg).actionEnabled"
+                                                        @click.stop="activateMediaDownload(albumMsg)"
+                                                        :aria-label="`${albumMsg.media?.type === 'video' ? t('Video') : t('Photo')}. ${mediaMissingWords(albumMsg)}. ${downloadInfoFor(albumMsg).actionLabel}`"
                                                         :title="mediaMissingWords(albumMsg)">
-                                                        <span class="media-placeholder-disc" aria-hidden="true">
+                                                        <span v-if="downloadInfoFor(albumMsg).canDownload" class="media-download-button is-album"
+                                                            :class="downloadStateClass(albumMsg)" aria-hidden="true">
+                                                            <span v-if="downloadInfoFor(albumMsg).state === 'downloading'" class="media-download-ring" :style="{ '--download-progress': (downloadInfoFor(albumMsg).percent || 0) + '%' }"></span>
+                                                            <span v-if="downloadInfoFor(albumMsg).state === 'downloading' && downloadInfoFor(albumMsg).percent != null" class="media-download-percent">{{ downloadInfoFor(albumMsg).percentText }}</span>
+                                                            <svg v-else-if="downloadInfoFor(albumMsg).state === 'queued'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z"/><path d="M12 6v6l4 2"/></svg>
+                                                            <svg v-else-if="downloadInfoFor(albumMsg).state === 'error'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path v-for="d in MISSING_GLYPHS.missing" :key="d" :d="d"/></svg>
+                                                            <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12m0 0-4-4m4 4 4-4M4 20h16"/></svg>
+                                                        </span>
+                                                        <span v-else class="media-placeholder-disc" aria-hidden="true">
                                                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path v-for="d in MISSING_GLYPHS[mediaMissingReason(albumMsg)]" :key="d" :d="d"/></svg>
                                                         </span>
-                                                    </div>
+                                                        <span v-if="albumMsg.media?.type === 'video'" class="media-video-badge" aria-hidden="true">
+                                                            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+                                                        </span>
+                                                    </button>
                                                     <button type="button" class="album-item media-open overflow-hidden cursor-pointer hover:opacity-90 transition" :style="albumItemStyle(albumMsg)"
                                                         v-else
                                                         :aria-label="(albumMsg.media?.type === 'video' ? t('Play video') : t('Open photo')) + (albumMsg.is_deleted ? t(', deleted in Telegram') : '')"
@@ -12811,7 +12959,7 @@
                 // Get all viewable media messages (photos, videos, animations) for lightbox navigation
                 const mediaMessages = computed(() => {
                     return messages.value.filter(m =>
-                        m.media?.file_path && (
+                        mediaReady(m.media) && (
                             m.media?.type === 'photo' ||
                             m.media?.type === 'video' ||
                             m.media?.type === 'animation' ||
@@ -15190,6 +15338,12 @@
                     // Initialization is far enough along to act on notification clicks:
                     // replay any click that arrived while the app was still loading.
                     await flushPendingNotificationClick()
+
+                    // Pending media updates at 2 s: one batched status request per
+                    // visible chat, never one per bubble, and only when the page is
+                    // visible. The message list renders from the current rows and
+                    // is never held by the poll.
+                    startDownloadStatusPolling()
 
                     // Mark secondary initialization complete
                     finishInitialization()
@@ -17735,7 +17889,7 @@
                 // text and keeps the padding.
                 const EDGE_MEDIA_TYPES = ['photo', 'video', 'animation']
                 const isEdgeMedia = (msg) => {
-                    if (!msg.media?.file_path || mediaUnavailable(msg)) return false
+                    if (!mediaReady(msg.media) || mediaUnavailable(msg)) return false
                     return EDGE_MEDIA_TYPES.includes(msg.media.type)
                 }
 
@@ -17754,7 +17908,7 @@
                     if (!isMediaOnlyMessage(msg, index)) return ''
                     // A sticker or round video the archive does not have keeps a frame
                     // around its placeholder: a bare tint on the wallpaper reads as nothing.
-                    if (FRAMELESS_MEDIA_TYPES.includes(msg.media.type) && msg.media.file_path) return 'bubble-media-only bubble-frameless'
+                    if (FRAMELESS_MEDIA_TYPES.includes(msg.media.type) && mediaReady(msg.media)) return 'bubble-media-only bubble-frameless'
                     return 'bubble-media-only'
                 }
 
@@ -17768,7 +17922,7 @@
                 // thing in the bubble: its time rides the transcript's last line
                 // (.meta-on-transcript). Only a bare time fits the room kept there.
                 const metaRidesTranscript = (msg) => {
-                    if (!msg.media?.file_path || !isAudioFile(msg)) return false
+                    if (!mediaReady(msg.media) || !isAudioFile(msg)) return false
                     if (!hasTranscriptButton(msg) || !showTranscriptText(msg)) return false
                     if (msg.text || currentPreview(msg) || currentPoll(msg) || hasReactionRow(msg)) return false
                     if (isBubbleDeleted(msg) || isEditedMessage(msg)) return false
@@ -17776,7 +17930,7 @@
                     return !(isOwnMessage(msg) && bubbleAccountLabel(msg))
                 }
                 const isCompactAudioBubble = (msg) => {
-                    if (!msg.media?.file_path || !isAudioFile(msg)) return false
+                    if (!mediaReady(msg.media) || !isAudioFile(msg)) return false
                     if (msg.text || currentPreview(msg) || hasReactionRow(msg)) return false
                     if (msg.is_deleted || isEditedMessage(msg)) return false
                     if (hasTranscriptButton(msg) && (showTranscriptText(msg) || transcriptStatus(msg) === 'error')) return false
@@ -17798,7 +17952,7 @@
                     // A picture the archive does not have stands in its place: the
                     // same frame, the time as a pill over its corner.
                     const albumPicture = !!msg.raw_data?.grouped_id && isAlbumPicture(msg)
-                    if (!msg.media?.file_path && !albumPicture && !['picture', 'sticker'].includes(mediaPlaceholder(msg)?.shape)) return false
+                    if (!mediaReady(msg.media) && !albumPicture && !['picture', 'sticker'].includes(mediaPlaceholder(msg)?.shape)) return false
                     if (!VISUAL_MEDIA_TYPES.includes(msg.media.type)) return false
                     if (!rendersAsPicture(msg)) return false
                     if (msg.reply_to_msg_id || currentPreview(msg)) return false
@@ -21123,6 +21277,10 @@
                 // be on disk, cut short, so nothing fetches them: the
                 // placeholder shows at once, for audio rows too.
                 const mediaUnavailable = (msg) => !!msg.mediaLoadFailed || msg.media?.downloaded === false
+                // A row can be shown from the archive path (normal downloaded media)
+                // or from a status response's URL after an on-demand download
+                // completes; both are ready. file_path stays display-only data.
+                const mediaReady = (media) => !!(media?.file_path || media?.url)
                 const isLockedAudio = (msg) => !!msg.media?.no_download && !msg.media?.file_path && isAudioFile(msg)
                 // Why the archive does not show a file, with the glyph that says it:
                 // a download arrow over a bar for over the limit, a clock for not yet,
@@ -21154,7 +21312,7 @@
                 // downloaded yet" with the clock.
                 const mediaMissingReason = (msg) => {
                     const media = msg.media || {}
-                    if (media.file_path && msg.mediaLoadFailed && media.downloaded !== false) return 'missing'
+                    if (mediaReady(media) && msg.mediaLoadFailed && media.downloaded !== false) return 'missing'
                     if (media.skip_reason === 'oversize') return 'oversize'
                     if (media.skip_reason === 'filtered') return 'filtered'
                     if (media.no_download) return 'hidden'
@@ -21165,13 +21323,268 @@
                     return words.charAt(0).toUpperCase() + words.slice(1)
                 }
                 const MISSING_GLYPHS = {
-                    // A weight: too heavy to fetch. Never an arrow, which would read as
-                    // "download", and nothing here downloads.
+                    // A weight: too heavy to fetch. The action beside it is a
+                    // deliberate "Download anyway", never a default pass.
                     oversize: ['M12 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6z', 'M6.5 8a2 2 0 0 0-1.9 1.46L2.1 18.5A2 2 0 0 0 4 21h16a2 2 0 0 0 1.93-2.54L19.4 9.5A2 2 0 0 0 17.48 8z'],
                     pending: ['M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z', 'M12 6v6l4 2'],
                     filtered: ['M3 5h18l-7 8.5V19l-4 2v-7.5z'],
                     hidden: ['M10.73 5.08A10.74 10.74 0 0 1 21.94 11.65a1 1 0 0 1 0 .7 10.75 10.75 0 0 1-1.44 2.49', 'M14.08 14.16a3 3 0 0 1-4.24-4.24', 'M17.48 17.5a10.75 10.75 0 0 1-15.42-5.15 1 1 0 0 1 0-.7 10.75 10.75 0 0 1 4.45-5.14', 'm2 2 20 20'],
                     missing: ['M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z', 'M12 9v4', 'M12 17h.01'],
+                }
+
+                // On-demand media download state. The status route reports the
+                // authoritative state (queued/downloading/error/done/idle); this
+                // map only caches what the poller last saw, keyed by the media
+                // key the bubble already carries. The list never blocks on it:
+                // a missing entry simply draws the Tap to download state.
+                const mediaDownloadStatuses = ref({})
+                // The server keys are `message_type`, not chat-scoped: the same
+                // key can exist in another chat. Drop the cache when the open
+                // chat changes so an old chat's progress can never paint a new
+                // chat's bubble before its first poll.
+                watch(selectedChat, () => { mediaDownloadStatuses.value = {} })
+                const downloadStatusFor = (msg) => mediaDownloadStatuses.value[msg?.media?.id] || null
+                const downloadStateFor = (msg) => downloadStatusFor(msg)?.state || 'idle'
+                const downloadPercent = (msg) => {
+                    const percent = downloadStatusFor(msg)?.percent
+                    return Number.isFinite(percent) ? Math.round(percent) : null
+                }
+                const downloadSizeText = (msg) => {
+                    const media = msg?.media || {}
+                    const status = downloadStatusFor(msg)
+                    const total = Number(media.file_size) > 0 ? Number(media.file_size) : Number(status?.total)
+                    return total > 0 ? formatBytes(total) : t('Size unknown')
+                }
+                // Android's rule: a picture or video gets a 48dp disc, a file
+                // row 44dp, and a video a 24dp mark. The state also drives the
+                // second line: size · Tap to download/Queued/progress/failed.
+                const downloadInfoFor = (msg) => {
+                    const media = msg?.media || {}
+                    const status = downloadStatusFor(msg)
+                    const state = status?.state || 'idle'
+                    const reason = mediaMissingReason(msg)
+                    const canDownload = !noDownload.value && !!media.id &&
+                        media.type !== 'sticker' && media.type !== 'webpage' &&
+                        !METADATA_ONLY_TYPES.has(media.type) &&
+                        !['filtered', 'hidden', 'missing'].includes(reason)
+                    const actionEnabled = canDownload && state !== 'queued' && state !== 'downloading' && state !== 'waiting_space'
+                    const percent = downloadPercent(msg)
+                    const percentText = percent != null ? `${percent}%` : ''
+                    const size = downloadSizeText(msg)
+                    const oversize = reason === 'oversize'
+                    let line
+                    let shortLine
+                    let actionLabel
+                    if (state === 'queued') {
+                        line = `${size} · ${t(status?.stale ? 'Waiting for backup' : 'Queued')}`
+                        shortLine = t(status?.stale ? 'Waiting for backup' : 'Queued')
+                        actionLabel = shortLine
+                    } else if (state === 'downloading') {
+                        const loaded = Number(status?.available)
+                        const total = Number(status?.total) > 0 ? Number(status.total) : Number(media.file_size)
+                        const detail = Number.isFinite(loaded) && total > 0
+                            ? `${formatBytes(loaded)} / ${formatBytes(total)}`
+                            : t('Downloading')
+                        line = `${size} · ${percent != null ? `${percent}%` : t('Downloading')}`
+                        shortLine = percent != null ? percentText : t('Downloading')
+                        actionLabel = detail
+                    } else if (state === 'waiting_space') {
+                        // The backup guard's reserve is below the floor: a new
+                        // request would only queue work the backup must refuse.
+                        line = `${size} · ${t('Waiting for space')}`
+                        shortLine = t('Waiting for space')
+                        actionLabel = shortLine
+                    } else if (state === 'error') {
+                        line = `${size} · ${t('Download failed')}`
+                        shortLine = t('Download failed')
+                        actionLabel = t('Download again')
+                    } else if (state === 'done') {
+                        line = size
+                        shortLine = t('Downloaded')
+                        actionLabel = t('Downloaded')
+                    } else {
+                        line = oversize
+                            ? `${size} · ${t('Too large')} · ${t('Download anyway')}`
+                            : `${size} · ${t('Tap to download')}`
+                        shortLine = t(oversize ? 'Download anyway' : 'Tap to download')
+                        actionLabel = shortLine
+                    }
+                    return {
+                        canDownload,
+                        actionEnabled,
+                        state,
+                        percent,
+                        percentText,
+                        line,
+                        // The compact picture box has room for one short line;
+                        // size still leads when it is known.
+                        why: size !== t('Size unknown') ? `${size} · ${shortLine}` : shortLine,
+                        actionLabel,
+                        videoBadge: canDownload && media.type === 'video',
+                    }
+                }
+                const downloadStateClass = (msg) => {
+                    const state = downloadStateFor(msg)
+                    return state === 'queued' || state === 'waiting_space'
+                        ? 'is-waiting'
+                        : state === 'downloading'
+                            ? 'is-progress'
+                            : state === 'error' ? 'is-attention' : ''
+                }
+                const downloadRingStyle = (msg) => ({
+                    '--download-progress': `${downloadPercent(msg) ?? 0}%`,
+                })
+                const sendMediaDownloadRequest = (msg, confirmOversize) => {
+                    const chat = selectedChat.value
+                    const key = msg?.media?.id
+                    if (!chat?.ref || !key) return Promise.resolve(null)
+                    const suffix = confirmOversize ? '?confirm=oversize' : ''
+                    return fetch(`/media/${encodeURIComponent(chat.ref)}/${encodeURIComponent(key)}/download${suffix}`, {
+                        method: 'POST',
+                        credentials: 'include',
+                    })
+                }
+                const activateMediaDownload = async (msg) => {
+                    const info = downloadInfoFor(msg)
+                    if (!info.actionEnabled) return
+                    let confirmOversize = mediaMissingReason(msg) === 'oversize'
+                    if (confirmOversize) {
+                        const ok = await askConfirm({
+                            title: t('Download anyway?'),
+                            body: t('This media is over the download limit. Download anyway?'),
+                            action: t('Download anyway'),
+                            // A confirmation, not a destructive action: it does
+                            // not take anything away, it spends disk and bandwidth.
+                            danger: false,
+                        })
+                        if (!ok) return
+                    }
+                    try {
+                        let res = await sendMediaDownloadRequest(msg, confirmOversize)
+                        let errorBody = null
+                        if (res?.status === 409 && !confirmOversize) {
+                            errorBody = await res.json().catch(() => null)
+                            if (errorBody?.code === 'oversize_confirm') {
+                                const ok = await askConfirm({
+                                    title: t('Download anyway?'),
+                                    body: t('This media is over the download limit. Download anyway?'),
+                                    action: t('Download anyway'),
+                                    danger: false,
+                                })
+                                if (!ok) return
+                                confirmOversize = true
+                                errorBody = null
+                                res = await sendMediaDownloadRequest(msg, true)
+                            }
+                        }
+                        if (!res?.ok) {
+                            if (!errorBody) errorBody = await res?.json().catch(() => null)
+                            if (errorBody?.code === 'disk_space' || errorBody?.state === 'waiting_space') {
+                                // The disk guard refused the request: keep the
+                                // button disabled until a later poll sees room.
+                                mediaDownloadStatuses.value = {
+                                    ...mediaDownloadStatuses.value,
+                                    [msg.media.id]: { ...(downloadStatusFor(msg) || {}), state: 'waiting_space', requested: false, space_ok: false },
+                                }
+                                showToast(t('Waiting for space'))
+                                return
+                            }
+                            showToast(t('Download request failed'))
+                            return
+                        }
+                        const key = msg.media.id
+                        mediaDownloadStatuses.value = {
+                            ...mediaDownloadStatuses.value,
+                            [key]: { ...(downloadStatusFor(msg) || {}), state: 'queued', requested: true },
+                        }
+                        showToast(t('Download queued'), 2000)
+                        pollDownloadStatuses()
+                    } catch (e) {
+                        // The URL carries a message id (PII): log the event, not the URL.
+                        console.error('Failed to request media download')
+                        showToast(t('Download request failed'))
+                    }
+                }
+                const patchDownloadedMedia = (key, status) => {
+                    if (!status?.url) return false
+                    let patched = false
+                    for (const msg of messages.value) {
+                        const media = msg?.media
+                        if (!media || media.id !== key) continue
+                        media.downloaded = true
+                        media.url = status.url
+                        if (status.file_name) media.file_name = status.file_name
+                        if (Number(status.total) > 0) media.file_size = Number(status.total)
+                        msg.mediaLoadFailed = false
+                        patched = true
+                    }
+                    if (patched) mediaRevision.value++
+                    return patched
+                }
+                const noteDownloadedMetadata = (key, status) => {
+                    for (const msg of messages.value) {
+                        const media = msg?.media
+                        if (!media || media.id !== key) continue
+                        if (!(Number(media.file_size) > 0) && Number(status?.total) > 0) media.file_size = Number(status.total)
+                        if (!media.file_name && status?.file_name) media.file_name = status.file_name
+                    }
+                }
+                let downloadPollTimer = null
+                let downloadPollBusy = false
+                const pollDownloadStatuses = async () => {
+                    if (downloadPollBusy || noDownload.value || document.hidden) return
+                    const chat = selectedChat.value
+                    if (!chat?.ref) return
+                    const keys = []
+                    const seen = new Set()
+                    for (const msg of messages.value) {
+                        const media = msg?.media
+                        if (!media?.id || media.downloaded !== false || media.no_download) continue
+                        if (METADATA_ONLY_TYPES.has(media.type)) continue
+                        if (seen.has(media.id)) continue
+                        seen.add(media.id)
+                        keys.push(media.id)
+                        if (keys.length >= 100) break
+                    }
+                    if (!keys.length) return
+                    downloadPollBusy = true
+                    try {
+                        const res = await fetch(`/api/chats/${encodeURIComponent(chat.ref)}/media/download-status?keys=${encodeURIComponent(keys.join(','))}`, { credentials: 'include' })
+                        if (!res.ok) return
+                        const data = await res.json().catch(() => null)
+                        const items = data?.items && typeof data.items === 'object' ? data.items : {}
+                        const next = { ...mediaDownloadStatuses.value }
+                        let changed = false
+                        for (const [key, status] of Object.entries(items)) {
+                            if (!status || typeof status !== 'object') continue
+                            if (status.state === 'done') {
+                                if (patchDownloadedMedia(key, status)) {
+                                    if (key in next) { delete next[key]; changed = true }
+                                }
+                                continue
+                            }
+                            // Keep an idle prefix only when it has bytes to show;
+                            // an idle row with no .part is the plain button state.
+                            if (status.state === 'idle' && !(Number(status.available) > 0)) {
+                                if (key in next) { delete next[key]; changed = true }
+                                continue
+                            }
+                            noteDownloadedMetadata(key, status)
+                            next[key] = status
+                            changed = true
+                        }
+                        if (changed) mediaDownloadStatuses.value = next
+                    } catch (e) {
+                        // Polling is background work; a temporary failure keeps the
+                        // last known state and retries next tick.
+                    } finally {
+                        downloadPollBusy = false
+                    }
+                }
+                const startDownloadStatusPolling = () => {
+                    if (downloadPollTimer) return
+                    downloadPollTimer = setInterval(pollDownloadStatuses, 2000)
+                    pollDownloadStatuses()
                 }
                 // A picture, a clip or a GIF takes Telegram Desktop's box
                 // (chat.style, history_view_photo.cpp): its size scaled down to fit
@@ -21329,27 +21742,47 @@
                     // A location, a contact, a poll: no file, whatever an older
                     // release left in file_path. The card draws it instead.
                     if (METADATA_ONLY_TYPES.has(media.type)) return null
-                    const missing = !!media.file_path && mediaUnavailable(msg)
-                    if (media.file_path && !missing) return null
-                    if (!media.file_path && getExtendedMediaChip(msg)) return null
+                    const ready = mediaReady(media)
+                    const missing = ready && mediaUnavailable(msg)
+                    if (ready && !missing) return null
+                    if (!ready && getExtendedMediaChip(msg)) return null
                     // An album's pictures draw their own tiles (album-missing), the
                     // first one included, so the archived siblings still show.
                     if (msg.raw_data?.grouped_id && (media.type === 'photo' || media.type === 'video')) return null
                     if (isLockedAudio(msg)) return null
                     const kind = mediaMissingReason(msg)
+                    const download = downloadInfoFor(msg)
                     const reason = t(MISSING_REASONS[kind])
                     const size = Number(media.file_size) > 0 ? formatBytes(media.file_size) : ''
-                    const why = reason.charAt(0).toUpperCase() + reason.slice(1)
-                    const line = size ? `${size} · ${reason}` : why
+                    let why = reason.charAt(0).toUpperCase() + reason.slice(1)
+                    let line = size ? `${size} · ${reason}` : why
+                    if (download.canDownload) {
+                        // The action replaces the passive reason: size · Tap to
+                        // download / Queued / percent / Download failed.
+                        line = download.line
+                        why = download.why
+                    }
                     const audio = media.type === 'voice' || media.type === 'audio' || (media.mime_type || '').startsWith('audio/')
                     const type = audio && media.type === 'document' ? t('Audio') : t(MEDIA_TYPE_WORDS[media.type] || 'File')
+                    const action = {
+                        canDownload: download.canDownload,
+                        actionEnabled: download.actionEnabled,
+                        state: download.state,
+                        percent: download.percent,
+                        percentText: download.percentText,
+                        actionLabel: download.actionLabel,
+                        videoBadge: download.videoBadge,
+                        line,
+                        why,
+                        style: null,
+                    }
                     if (media.type === 'video_note') {
-                        return { shape: 'round', kind, type, line, style: null }
+                        return { ...action, shape: 'round', kind, type }
                     }
                     // A sticker is small and has no bubble: its stand-in is a quiet
                     // 140px square with the ring, the type and the reason in a word.
                     if (media.type === 'sticker') {
-                        return { shape: 'sticker', kind, type, line: t(STICKER_REASONS[kind]), detail: line, style: null }
+                        return { ...action, shape: 'sticker', kind, type, line: t(STICKER_REASONS[kind]), detail: line }
                     }
                     // A picture's stand-in takes the box the picture would take
                     // (mediaFrame, bound in the template). It is not computed here:
@@ -21358,10 +21791,10 @@
                     // The compact one says the reason alone (why), so it fits beside
                     // the ring in the smallest box.
                     if (['photo', 'video', 'animation'].includes(media.type)) {
-                        return { shape: 'picture', kind, type, line, why, style: null }
+                        return { ...action, shape: 'picture', kind, type }
                     }
                     const title = media.type === 'document' && media.file_name ? getMediaDisplayName(media) : type
-                    return { shape: 'file', kind, type, title, line, style: null }
+                    return { ...action, shape: 'file', kind, type, title }
                 }
 
                 const handleMediaError = (event, msg) => {
@@ -24821,6 +25254,16 @@
                     messageTimeTitle,
                     isBubbleDeleted,
                     mediaPlaceholder,
+                    mediaReady,
+                    downloadInfoFor,
+                    downloadStateFor,
+                    downloadStatusFor,
+                    downloadStateClass,
+                    downloadRingStyle,
+                    activateMediaDownload,
+                    pollDownloadStatuses,
+                    startDownloadStatusPolling,
+                    mediaDownloadStatuses,
                     mediaFrame,
                     mediaFrameStyle,
                     mediaFrameCompact,

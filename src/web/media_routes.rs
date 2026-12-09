@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::db::Bind;
+use crate::media_requests::{self, MediaDownloadRequest};
 use crate::web::auth::{AuthUser, MasterUser};
 use crate::web::public::{
     self, cached_avatar_path, exact_avatar_path, media_display_filename, media_relative_path,
@@ -32,6 +33,13 @@ const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "avi", "mov", "webm", "m4v", "
 const TRANSCRIPT_OPEN_STATUSES: &[&str] = &["queued", "running"];
 const TRANSCRIPT_ASK_WINDOW_SECONDS: f64 = 600.0;
 const TRANSCRIPT_ASK_WAIT_WINDOW_HOURS: i64 = 24;
+const DOWNLOAD_STATUS_CACHE_CONTROL: &str = "no-store";
+const DOWNLOAD_STATUS_MAX_KEYS: usize = 100;
+const MEDIA_REQUEST_RATE_LIMIT: usize = 10;
+const MEDIA_REQUEST_RATE_WINDOW_SECONDS: f64 = 60.0;
+/// A `.part` is considered live while its mtime is this fresh; older bytes are
+/// shown as an idle/resumable prefix, not as an active download.
+const PART_ACTIVE_WINDOW_SECONDS: u64 = 120;
 
 fn internal_error(_error: anyhow::Error) -> Response {
     json_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
@@ -74,7 +82,8 @@ async fn entitled_media_row(
             .db
             .fetch_one(
                 "SELECT account_id, media_id AS id, message_id, chat_id, type, file_path, \
-                        file_name, file_size, mime_type, width, height, duration, downloaded \
+                        file_name, file_size, mime_type, width, height, duration, downloaded, \
+                        skip_reason \
                  FROM media_versions WHERE account_id = ? AND chat_id = ? AND message_id = ? \
                  ORDER BY id ASC LIMIT 1 OFFSET ?",
                 &[
@@ -105,8 +114,9 @@ async fn entitled_media_row(
         .db
         .fetch_one(
             "SELECT account_id, id, message_id, chat_id, type, file_path, file_name, file_size, \
-                    mime_type, width, height, duration, downloaded \
-             FROM media WHERE account_id = ? AND id IN (?, ?) LIMIT 1",
+                    mime_type, width, height, duration, downloaded, skip_reason \
+             FROM media WHERE account_id = ? AND id IN (?, ?) \
+             ORDER BY downloaded DESC, id ASC LIMIT 1",
             &[
                 Bind::I64(chat.account_id),
                 Bind::text(&canonical_id),
@@ -127,7 +137,7 @@ async fn entitled_media_row(
         .db
         .fetch_one(
             "SELECT account_id, id, message_id, chat_id, type, file_path, file_name, file_size, \
-                    mime_type, width, height, duration, downloaded \
+                    mime_type, width, height, duration, downloaded, skip_reason \
              FROM media WHERE account_id = ? AND chat_id = ? AND message_id = ? AND type = ? \
              ORDER BY downloaded DESC, id ASC LIMIT 1",
             &[
@@ -811,6 +821,556 @@ pub async fn serve_media(
         &extra,
     )
     .await)
+}
+
+// ---------------------------------------------------------------------------
+// On-demand download status and requests
+// ---------------------------------------------------------------------------
+
+/// The deterministic `<target>.part` path for a not-yet-downloaded row.
+///
+/// The viewer only ever stats this path. It never creates, truncates, renames
+/// or removes it; the backup owns every write. `file_path` is preferred when a
+/// row already has one (a row marked to download again keeps its old target),
+/// otherwise the filename the backup wrote before starting is used. A name
+/// with a path separator is refused so a stored value cannot escape the media
+/// root.
+fn target_part_path(root: &Path, row: &Value) -> Option<PathBuf> {
+    let target = if let Some(relative) = public::value_str(row, "file_path")
+        .filter(|value| !value.is_empty())
+        .and_then(|value| media_relative_path(value, root))
+    {
+        root.join(relative_checked(&relative)?)
+    } else {
+        let chat_id = public::value_i64(row, "chat_id")?;
+        let file_name = public::value_str(row, "file_name").filter(|value| !value.is_empty())?;
+        if file_name.contains('/')
+            || file_name.contains('\\')
+            || file_name == "."
+            || file_name == ".."
+            || file_name.contains('\0')
+        {
+            return None;
+        }
+        root.join(chat_id.to_string()).join(file_name)
+    };
+    let mut part = target.into_os_string();
+    part.push(".part");
+    Some(PathBuf::from(part))
+}
+
+fn relative_checked(relative: &str) -> Option<&str> {
+    if relative.is_empty()
+        || relative.starts_with('/')
+        || relative.contains('\\')
+        || relative
+            .split('/')
+            .any(|part| part == ".." || part.is_empty())
+    {
+        return None;
+    }
+    Some(relative)
+}
+
+/// `(length, stale)` of a `.part`; `None` when it does not exist or is not a
+/// regular file. Stale means its mtime is older than the active window.
+async fn part_snapshot(path: Option<PathBuf>) -> (Option<u64>, bool) {
+    let Some(path) = path else {
+        return (None, false);
+    };
+    let Ok(metadata) = tokio::fs::metadata(&path).await else {
+        return (None, false);
+    };
+    if !metadata.is_file() {
+        return (None, false);
+    }
+    let age = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
+        .map(|age| age.as_secs())
+        .unwrap_or(0);
+    (Some(metadata.len()), age > PART_ACTIVE_WINDOW_SECONDS)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct DownloadStatus {
+    state: String,
+    total: Option<i64>,
+    available: Option<u64>,
+    percent: Option<f64>,
+    error: Option<String>,
+    file_name: Option<String>,
+    skip_reason: Option<String>,
+    indeterminate: bool,
+    requested: bool,
+    stale: bool,
+    requested_at: Option<String>,
+    space_ok: bool,
+    url: Option<String>,
+}
+
+impl DownloadStatus {
+    fn into_json(self) -> Value {
+        json!({
+            "state": self.state,
+            "total": self.total,
+            "available": self.available,
+            "percent": self.percent,
+            "error": self.error,
+            "file_name": self.file_name,
+            "skip_reason": self.skip_reason,
+            "indeterminate": self.indeterminate,
+            "requested": self.requested,
+            "stale": self.stale,
+            "requested_at": self.requested_at,
+            "space_ok": self.space_ok,
+            "url": self.url,
+        })
+    }
+}
+
+/// Pure status decision shared by the single and batch routes.
+fn build_download_status(
+    row: &Value,
+    request: Option<&MediaDownloadRequest>,
+    available: Option<u64>,
+    part_stale: bool,
+    space_ok: bool,
+    chat_ref: &str,
+    media_key: &str,
+) -> DownloadStatus {
+    let downloaded = public::value_bool(row, "downloaded");
+    let total = public::value_i64(row, "file_size")
+        .filter(|value| *value > 0)
+        .or_else(|| request.and_then(|request| request.file_size))
+        .filter(|value| *value > 0);
+    let file_name = public::value_str(row, "file_name")
+        .map(str::to_string)
+        .or_else(|| request.and_then(|request| request.file_name.clone()));
+    let skip_reason = public::value_str(row, "skip_reason").map(str::to_string);
+    let requested = request.is_some();
+    let request_state = request.map(|request| request.state.as_str()).unwrap_or("");
+    let live = available.is_some() && !part_stale;
+
+    let base_state = if downloaded {
+        "done".to_string()
+    } else if request_state == media_requests::STATE_ERROR {
+        "error".to_string()
+    } else if request_state == media_requests::STATE_DONE {
+        "done".to_string()
+    } else if available.is_some() {
+        if available.unwrap_or(0) > 0
+            && (request_state == media_requests::STATE_DOWNLOADING || live)
+        {
+            "downloading".to_string()
+        } else if request_state == media_requests::STATE_QUEUED {
+            "queued".to_string()
+        } else {
+            "idle".to_string()
+        }
+    } else if request_state == media_requests::STATE_DOWNLOADING {
+        "downloading".to_string()
+    } else if request_state == media_requests::STATE_QUEUED {
+        "queued".to_string()
+    } else {
+        "idle".to_string()
+    };
+    // The reserve is a gate on *starting* work, not on a file already
+    // downloading or on a failure the reader must still see.
+    let state = if !space_ok && matches!(base_state.as_str(), "queued" | "idle") {
+        media_requests::STATE_WAITING_SPACE.to_string()
+    } else {
+        base_state
+    };
+
+    let percent = match (total, available) {
+        (Some(total), Some(available)) if total > 0 => {
+            let percent = (available as f64 / total as f64 * 1000.0).round() / 10.0;
+            Some(percent.clamp(0.0, 100.0))
+        }
+        _ => None,
+    };
+    let url = if downloaded {
+        public::value_str(row, "file_path")
+            .filter(|value| !value.is_empty())
+            .map(|_| {
+                public::current_media_url(
+                    chat_ref,
+                    media_key,
+                    public::value_str(row, "id"),
+                    "/media/",
+                )
+            })
+    } else {
+        None
+    };
+
+    DownloadStatus {
+        state,
+        total,
+        available,
+        percent,
+        error: request.and_then(|request| request.error.clone()),
+        file_name,
+        skip_reason,
+        indeterminate: total.is_none(),
+        requested,
+        stale: part_stale && available.is_some(),
+        requested_at: request.and_then(|request| request.requested_at.clone()),
+        space_ok,
+        url,
+    }
+}
+
+async fn download_status_value(
+    state: &AppState,
+    chat_ref: &str,
+    media_key: &str,
+    row: &Value,
+) -> Value {
+    let request = match (
+        public::value_i64(row, "account_id"),
+        public::value_i64(row, "chat_id"),
+        public::value_i64(row, "message_id"),
+        public::value_str(row, "type"),
+    ) {
+        (Some(account_id), Some(chat_id), Some(message_id), Some(media_type)) => {
+            let key = media_requests::request_key(account_id, chat_id, message_id, media_type);
+            media_requests::read_request(&state.db, &key)
+                .await
+                .ok()
+                .flatten()
+        }
+        _ => None,
+    };
+    let part = target_part_path(&state.cfg.media_path, row);
+    let (available, stale) = part_snapshot(part).await;
+    let space = media_requests::MediaSpaceGuard::from_config(&state.cfg);
+    build_download_status(
+        row,
+        request.as_ref(),
+        available,
+        stale,
+        space.has_space(),
+        chat_ref,
+        media_key,
+    )
+    .into_json()
+}
+
+/// A request that needs the explicit "Download anyway" confirmation. A
+/// historical `skip_reason = oversize` is honoured even when the size cap is
+/// now unlimited, so those rows are never released by a batch action.
+fn is_oversize_request(row: &Value, max_bytes: i64) -> bool {
+    public::value_str(row, "skip_reason") == Some("oversize")
+        || public::value_i64(row, "file_size")
+            .map(|size| max_bytes > 0 && size > max_bytes)
+            .unwrap_or(false)
+}
+
+fn status_response(value: Value) -> Response {
+    status_response_with(StatusCode::OK, value)
+}
+
+fn status_response_with(status: StatusCode, value: Value) -> Response {
+    let mut response = (status, Json(value)).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(DOWNLOAD_STATUS_CACHE_CONTROL),
+    );
+    response
+}
+
+pub async fn media_download_status(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    AxumPath((chat_ref, media_key)): AxumPath<(String, String)>,
+) -> ApiResult {
+    if user.no_download {
+        return Err(forbidden("Downloads disabled for this account"));
+    }
+    let chat = state
+        .resolve_chat(&chat_ref, &user)
+        .await
+        .ok_or_else(|| missing("Chat not found"))?;
+    let row = entitled_media_row(&state, &chat, &media_key, true).await?;
+    let value = download_status_value(&state, &chat.reference, &media_key, &row).await;
+    Ok(status_response(value))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DownloadStatusQuery {
+    pub keys: Option<String>,
+}
+
+/// Parse the comma-separated media keys of the batch poller. Duplicates are
+/// removed; malformed and versioned keys are skipped (versions are archived
+/// files, never a download target).
+fn parse_status_keys(text: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut keys = Vec::new();
+    for part in text.split(',') {
+        let key = part.trim();
+        if key.is_empty() || seen.contains(key) {
+            continue;
+        }
+        let Some((message_id, media_type)) = parse_media_key(key) else {
+            continue;
+        };
+        if message_id <= 0 || media_version_number(&media_type).is_some() {
+            continue;
+        }
+        if keys.len() >= DOWNLOAD_STATUS_MAX_KEYS {
+            break;
+        }
+        seen.insert(key.to_string());
+        keys.push(key.to_string());
+    }
+    keys
+}
+
+pub async fn media_download_statuses(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    AxumPath(chat_ref): AxumPath<String>,
+    Query(query): Query<DownloadStatusQuery>,
+) -> ApiResult {
+    if user.no_download {
+        return Err(forbidden("Downloads disabled for this account"));
+    }
+    let chat = state
+        .resolve_chat(&chat_ref, &user)
+        .await
+        .ok_or_else(|| missing("Chat not found"))?;
+    let keys = parse_status_keys(query.keys.as_deref().unwrap_or(""));
+    if keys.is_empty() {
+        return Ok(status_response(json!({"items": {}})));
+    }
+
+    let wanted: Vec<(i64, String)> = keys.iter().filter_map(|key| parse_media_key(key)).collect();
+    let message_ids: Vec<i64> = wanted.iter().map(|(message_id, _)| *message_id).collect();
+    let placeholders = vec!["?"; message_ids.len()].join(",");
+    let sql = format!(
+        "SELECT account_id, id, message_id, chat_id, type, file_path, file_name, file_size, \
+                mime_type, downloaded, skip_reason \
+         FROM media WHERE account_id = ? AND chat_id = ? AND message_id IN ({placeholders}) \
+         ORDER BY message_id ASC, downloaded DESC, id ASC"
+    );
+    let mut binds = vec![Bind::I64(chat.account_id), Bind::I64(chat.chat_id)];
+    binds.extend(message_ids.iter().copied().map(Bind::I64));
+    let rows = state
+        .db
+        .fetch_all(&sql, &binds)
+        .await
+        .map_err(internal_error)?;
+    let mut by_key: HashMap<(i64, String), Value> = HashMap::new();
+    for row in rows {
+        let Some(message_id) = public::value_i64(&row, "message_id") else {
+            continue;
+        };
+        let Some(media_type) = public::value_str(&row, "type").map(str::to_string) else {
+            continue;
+        };
+        by_key.entry((message_id, media_type)).or_insert(row);
+    }
+
+    let request_keys: Vec<String> = wanted
+        .iter()
+        .filter_map(|(message_id, media_type)| {
+            by_key.get(&(*message_id, media_type.clone())).map(|_| {
+                media_requests::request_key(chat.account_id, chat.chat_id, *message_id, media_type)
+            })
+        })
+        .collect();
+    let requests = media_requests::read_requests(&state.db, &request_keys)
+        .await
+        .unwrap_or_default();
+
+    let space = media_requests::MediaSpaceGuard::from_config(&state.cfg);
+    let mut items = Map::new();
+    for key in &keys {
+        let Some((message_id, media_type)) = parse_media_key(key) else {
+            continue;
+        };
+        let Some(row) = by_key.get(&(message_id, media_type.clone())) else {
+            continue;
+        };
+        let request_key =
+            media_requests::request_key(chat.account_id, chat.chat_id, message_id, &media_type);
+        let request = requests.get(&request_key);
+        let part = target_part_path(&state.cfg.media_path, row);
+        let (available, stale) = part_snapshot(part).await;
+        let status = build_download_status(
+            row,
+            request,
+            available,
+            stale,
+            space.has_space(),
+            &chat.reference,
+            key,
+        );
+        items.insert(key.clone(), status.into_json());
+    }
+    Ok(status_response(
+        json!({ "items": items, "space": space.into_json() }),
+    ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DownloadRequestQuery {
+    /// `oversize` acknowledges the "over the download limit" confirmation.
+    pub confirm: Option<String>,
+}
+
+async fn media_request_rate_limited(state: &AppState, user: &UserContext) -> Option<i64> {
+    let now = crate::util::epoch_now();
+    let mut attempts = state.media_request_attempts.lock().await;
+    let entry = attempts
+        .entry(format!("user:{}", user.username))
+        .or_default();
+    entry.retain(|stamp| now - *stamp < MEDIA_REQUEST_RATE_WINDOW_SECONDS);
+    if entry.len() >= MEDIA_REQUEST_RATE_LIMIT {
+        let retry = (MEDIA_REQUEST_RATE_WINDOW_SECONDS - (now - entry[0]).max(0.0)) as i64;
+        return Some(retry.max(1));
+    }
+    entry.push(now);
+    None
+}
+
+pub async fn request_media_download(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    AxumPath((chat_ref, media_key)): AxumPath<(String, String)>,
+    Query(query): Query<DownloadRequestQuery>,
+) -> ApiResult {
+    if user.no_download {
+        return Err(forbidden("Downloads disabled for this account"));
+    }
+    if !state.cfg.download_media {
+        return Err(conflict("Downloads are disabled"));
+    }
+    let chat = state
+        .resolve_chat(&chat_ref, &user)
+        .await
+        .ok_or_else(|| missing("Chat not found"))?;
+    let row = entitled_media_row(&state, &chat, &media_key, true).await?;
+    let Some(message_id) = public::value_i64(&row, "message_id") else {
+        return Err(missing("File not found"));
+    };
+    let Some(media_type) = public::value_str(&row, "type").map(str::to_string) else {
+        return Err(missing("File not found"));
+    };
+    if crate::telegram::media::METADATA_ONLY.contains(&media_type.as_str()) {
+        return Err(conflict("Media type cannot be downloaded"));
+    }
+    if public::value_bool(&row, "downloaded") {
+        return Ok(status_response(json!({"state": "done"})));
+    }
+
+    let max_bytes = state.cfg.max_media_size_bytes();
+    let oversize = is_oversize_request(&row, max_bytes);
+    if oversize && query.confirm.as_deref() != Some("oversize") {
+        let mut response = (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "code": "oversize_confirm",
+                "detail": "This media is over the download limit. Confirm to download anyway.",
+                "skip_reason": "oversize",
+            })),
+        )
+            .into_response();
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(DOWNLOAD_STATUS_CACHE_CONTROL),
+        );
+        return Ok(response);
+    }
+
+    let key = media_requests::request_key(chat.account_id, chat.chat_id, message_id, &media_type);
+    let existing = media_requests::read_request(&state.db, &key)
+        .await
+        .map_err(internal_error)?;
+    if existing
+        .as_ref()
+        .map(|request| request.state == media_requests::STATE_DOWNLOADING)
+        .unwrap_or(false)
+    {
+        return Ok(status_response(json!({
+            "state": "downloading",
+            "key": key,
+        })));
+    }
+    // The backup guard's hard floor. A request row must not be written while
+    // the media volume is under it, or the queue would bypass the guard.
+    let space = media_requests::MediaSpaceGuard::from_config(&state.cfg);
+    if !space.has_space() {
+        return Ok(status_response_with(
+            StatusCode::CONFLICT,
+            json!({
+                "code": "disk_space",
+                "state": media_requests::STATE_WAITING_SPACE,
+                "detail": "The archive is waiting for free disk space.",
+                "space_ok": false,
+                "free_bytes": space.free_bytes,
+                "reserve_bytes": space.reserve_bytes,
+                "run_budget_bytes": space.run_budget_bytes,
+            }),
+        ));
+    }
+    if let Some(retry) = media_request_rate_limited(&state, &user).await {
+        let mut response = json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many download requests. Try again shortly.",
+        );
+        if let Ok(value) = HeaderValue::from_str(&retry.to_string()) {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        return Ok(response);
+    }
+
+    let queued = media_requests::count_requests(&state.db, chat.account_id)
+        .await
+        .map_err(internal_error)?;
+    if existing.is_none() && queued >= media_requests::MAX_REQUESTS_PER_ACCOUNT {
+        return Err(json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "The download queue for this account is full. Try again later.",
+        ));
+    }
+
+    let request = MediaDownloadRequest {
+        v: 1,
+        state: media_requests::STATE_QUEUED.to_string(),
+        account_id: chat.account_id,
+        chat_id: chat.chat_id,
+        message_id,
+        media_type,
+        file_size: public::value_i64(&row, "file_size").filter(|value| *value > 0),
+        file_name: public::value_str(&row, "file_name").map(str::to_string),
+        requested_at: Some(crate::util::format_naive(&crate::util::now_naive())),
+        requested_by: Some(user.username.clone()),
+        error: None,
+        force: oversize && query.confirm.as_deref() == Some("oversize"),
+    };
+    media_requests::upsert_request(&state.db, &request)
+        .await
+        .map_err(internal_error)?;
+    tracing::info!(
+        "Media download requested by {}: chat={} message={} type={}",
+        user.username,
+        chat.chat_id,
+        message_id,
+        request.media_type
+    );
+    Ok(status_response_with(
+        StatusCode::ACCEPTED,
+        json!({
+            "state": media_requests::STATE_QUEUED,
+            "key": key,
+            "requested_at": request.requested_at,
+        }),
+    ))
 }
 
 fn shell_quote(value: &str) -> String {
@@ -1631,6 +2191,180 @@ mod tests {
         assert_eq!(parse_range("bytes=100-", 100), None);
         assert_eq!(parse_range("bytes=-0", 100), None);
         assert_eq!(parse_range("bytes=0-1,4-5", 100), None);
+    }
+
+    fn request(state: &str) -> MediaDownloadRequest {
+        MediaDownloadRequest {
+            v: 1,
+            state: state.to_string(),
+            account_id: 1,
+            chat_id: -100,
+            message_id: 7,
+            media_type: "video".into(),
+            file_size: None,
+            file_name: None,
+            requested_at: Some("2026-12-09T19:10:00".into()),
+            requested_by: Some("tester".into()),
+            error: None,
+            force: false,
+        }
+    }
+
+    fn pending_row(file_size: Option<i64>, file_name: Option<&str>) -> Value {
+        json!({
+            "id": "1_7_video",
+            "account_id": 1,
+            "chat_id": -100,
+            "message_id": 7,
+            "type": "video",
+            "file_path": null,
+            "file_name": file_name,
+            "file_size": file_size,
+            "downloaded": false,
+            "skip_reason": null,
+        })
+    }
+
+    #[test]
+    fn idle_status_never_fakes_progress_when_the_total_is_unknown() {
+        let row = pending_row(None, None);
+        let status = build_download_status(&row, None, None, false, true, "ref", "7_video");
+        assert_eq!(status.state, "idle");
+        assert!(status.total.is_none());
+        assert!(status.available.is_none());
+        assert!(status.percent.is_none());
+        assert!(status.indeterminate);
+        assert!(!status.requested);
+    }
+
+    #[test]
+    fn queued_status_is_indeterminate_until_the_backup_writes_file_name() {
+        let row = pending_row(Some(100), None);
+        let queued = request(media_requests::STATE_QUEUED);
+        let status =
+            build_download_status(&row, Some(&queued), None, false, true, "ref", "7_video");
+        assert_eq!(status.state, "queued");
+        assert_eq!(status.total, Some(100));
+        assert!(status.available.is_none());
+        assert!(status.percent.is_none());
+        assert!(status.requested);
+        // Total is known, so this is not indeterminate: the size line can show 100 B.
+        assert!(!status.indeterminate);
+    }
+
+    #[test]
+    fn a_live_part_is_downloading_with_percent_and_caps_at_one_hundred() {
+        let row = pending_row(Some(100), Some("clip.mp4"));
+        let status = build_download_status(&row, None, Some(37), false, true, "ref", "7_video");
+        assert_eq!(status.state, "downloading");
+        assert_eq!(status.available, Some(37));
+        assert_eq!(status.percent, Some(37.0));
+        assert!(!status.stale);
+
+        let status = build_download_status(&row, None, Some(120), false, true, "ref", "7_video");
+        assert_eq!(status.percent, Some(100.0));
+    }
+
+    #[test]
+    fn an_old_part_is_idle_resumable_not_an_active_download() {
+        let row = pending_row(Some(100), Some("clip.mp4"));
+        let status = build_download_status(&row, None, Some(37), true, true, "ref", "7_video");
+        assert_eq!(status.state, "idle");
+        assert!(status.stale);
+        assert_eq!(status.percent, Some(37.0));
+    }
+
+    #[test]
+    fn error_and_done_states_carry_error_and_url_only_when_true() {
+        let row = pending_row(Some(100), Some("clip.mp4"));
+        let mut failed = request(media_requests::STATE_ERROR);
+        failed.error = Some("Telegram returned Gone".into());
+        let status =
+            build_download_status(&row, Some(&failed), Some(10), true, true, "ref", "7_video");
+        assert_eq!(status.state, "error");
+        assert_eq!(status.error.as_deref(), Some("Telegram returned Gone"));
+
+        let mut done_row = row;
+        done_row["downloaded"] = json!(true);
+        done_row["file_path"] = json!("/data/-100/clip.mp4");
+        let status = build_download_status(&done_row, None, None, false, true, "ref", "7_video");
+        assert_eq!(status.state, "done");
+        assert_eq!(status.url.as_deref(), Some("/media/ref/7_video"));
+    }
+
+    #[test]
+    fn oversize_needs_an_explicit_request_even_without_a_current_cap() {
+        let mut row = pending_row(Some(500), Some("clip.mp4"));
+        row["skip_reason"] = json!("oversize");
+        // A historical skip is not released just because MAX_MEDIA_SIZE_MB is 0 now.
+        assert!(is_oversize_request(&row, i64::MAX));
+        row["skip_reason"] = Value::Null;
+        assert!(!is_oversize_request(&row, i64::MAX));
+        // A current cap catches rows whose old skip_reason is missing.
+        assert!(is_oversize_request(&row, 400));
+        assert!(!is_oversize_request(&row, 0));
+        assert!(!is_oversize_request(&row, 500));
+    }
+
+    #[test]
+    fn low_disk_turns_idle_and_queued_into_waiting_space_but_keeps_active_and_error() {
+        let row = pending_row(Some(100), Some("clip.mp4"));
+        let idle = build_download_status(&row, None, None, false, false, "ref", "7_video");
+        assert_eq!(idle.state, "waiting_space");
+        assert!(!idle.space_ok);
+
+        let queued = request(media_requests::STATE_QUEUED);
+        let status =
+            build_download_status(&row, Some(&queued), None, false, false, "ref", "7_video");
+        assert_eq!(status.state, "waiting_space");
+
+        // Bytes already on disk keep the active state; the guard only gates
+        // new work, not a download the backup has already started.
+        let active = build_download_status(&row, None, Some(37), false, false, "ref", "7_video");
+        assert_eq!(active.state, "downloading");
+
+        // A failure stays visible so the reader can retry once space returns.
+        let mut failed = request(media_requests::STATE_ERROR);
+        failed.error = Some("boom".into());
+        let error =
+            build_download_status(&row, Some(&failed), None, false, false, "ref", "7_video");
+        assert_eq!(error.state, "error");
+    }
+
+    #[test]
+    fn part_path_uses_file_name_and_refuses_escapes() {
+        let root = Path::new("/data/media");
+        let row = json!({"chat_id": -100, "file_name": "clip.mp4"});
+        assert_eq!(
+            target_part_path(root, &row),
+            Some(PathBuf::from("/data/media/-100/clip.mp4.part"))
+        );
+        for name in ["../escape.mp4", "sub/clip.mp4", "sub\\clip.mp4"] {
+            let row = json!({"chat_id": -100, "file_name": name});
+            assert_eq!(target_part_path(root, &row), None, "{name}");
+        }
+        let row = json!({"file_path": "/data/media/-100/done.mp4"});
+        assert_eq!(
+            target_part_path(root, &row),
+            Some(PathBuf::from("/data/media/-100/done.mp4.part"))
+        );
+        let row = json!({"file_path": "/data/media/-100/../escape.mp4"});
+        assert_eq!(target_part_path(root, &row), None);
+    }
+
+    #[test]
+    fn status_key_parser_dedupes_and_skips_versions_and_garbage() {
+        let keys = parse_status_keys("7_video, 7_video, bad, 8_v2, 9_photo, 10_video_note, ,");
+        assert_eq!(
+            keys,
+            vec![
+                "7_video".to_string(),
+                "9_photo".to_string(),
+                "10_video_note".to_string()
+            ]
+        );
+        assert!(parse_status_keys("").is_empty());
+        assert!(parse_status_keys("0_photo").is_empty());
     }
 
     #[tokio::test]

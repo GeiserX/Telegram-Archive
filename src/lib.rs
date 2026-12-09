@@ -14,6 +14,7 @@ pub mod error;
 pub mod export;
 pub mod import;
 pub mod media;
+pub mod media_requests;
 pub mod message_utils;
 pub mod scheduler;
 pub mod status;
