@@ -590,6 +590,15 @@ the Python reference docs.
 | `FLOOD_WAIT_LOG_THRESHOLD` | `10` | Do not log a first history FloodWait shorter than this. | Keep `10`; use `0` while debugging. |
 | `DOWNLOAD_TIMEOUT_SECONDS` | `3600` | Limit for one download attempt; `0` disables it. Time spent waiting out a FloodWait counts toward the limit. | Keep it above `MEDIA_FLOOD_SLEEP_THRESHOLD`; use `7200` for very large files. |
 | `MEDIA_MAX_DOWNLOAD_ATTEMPTS` | `5` | Failed attempts before a row is exhausted. | Keep `5`; raise to `8` before a flaky backfill. Set the same value on the viewer service if you want its pending/exhausted split to match. |
+| `CHECKPOINT_MAX_SECONDS` | `300` | Commit a partial batch and write `sync_status` after this long, so a media-heavy first batch cannot hide progress for hours. `0` disables the time bound. | Keep `300`; lower it to `60` while diagnosing a long sweep. |
+| `CHECKPOINT_MAX_MEDIA_MB` | `512` | Commit a partial batch after this many completed media bytes. `0` disables the byte bound. | Keep `512`; partial commits are idempotent upserts. |
+| `PENDING_MEDIA_DRAIN_BEFORE_SWEEP` | `true` | Run one bounded pending drain before the dialog sweep so rows below the cursor are not starved. | Keep `true`. |
+| `PENDING_MEDIA_DRAIN_INTERVAL_SECONDS` | `3600` | Run the same bounded drain at batch/album checkpoints every this many seconds. `0` restores "only after the whole sweep". | Keep `3600`; lower it if a partial `.part` must finish sooner. |
+| `PENDING_MEDIA_DRAIN_BATCH_LIMIT` | `10` | Rows one automatic in-sweep drain may touch. | Keep it small; the drain runs inline with the sweep. |
+| `PENDING_MEDIA_DRAIN_MAX_SECONDS` | `300` | Wall-clock budget for one pending drain; `0` is unbounded. | Keep `300` so a drain cannot monopolise the sweep. |
+| `MEDIA_DISK_RESERVE_MB` | `512` | Pause media downloads when the media filesystem has less than this many MiB free; message sync continues and rows stay pending. `0` disables. | Keep at least 512 MiB and never less than the largest expected file. |
+| `MEDIA_RUN_BUDGET_GB` | `64` | Stop starting new media downloads after this many GiB in one backup run. `0` is unlimited. | 64 GiB bounds one run; raise only after checking free space and throughput. |
+| `MEDIA_ALLOW_OVERSIZE` | `false` | Allow the pending-drain reconciliation to clear historical `oversize` reasons when the size cap no longer applies. Off by default: those rows can total hundreds of GB. It is also gated on the release fitting above `MEDIA_DISK_RESERVE_MB`. | Leave off until the disk/backlog decision is made; set `true` only after increasing free space. |
 | `MEDIA_REFRESH_MAX_ATTEMPTS` | `3` (Rust clamps `1..=10`) | Attempts to refresh an expired file reference. | Keep `3`; stay inside the clamp. |
 | `MEDIA_REFRESH_TIMEOUT_SECONDS` | `120` (Rust clamps `1..=3600`) | Timeout for one reference refresh. | Keep `120`. |
 | `MASS_OPERATION_THRESHOLD` | `10` | Deletions allowed per chat per window before the listener blocks them. | Keep the safety default; do not raise without a reason. |
@@ -605,6 +614,15 @@ MEDIA_FLOOD_SLEEP_THRESHOLD=120
 DIALOG_FLOOD_SLEEP_THRESHOLD=60
 DOWNLOAD_TIMEOUT_SECONDS=7200
 MEDIA_MAX_DOWNLOAD_ATTEMPTS=5
+CHECKPOINT_MAX_SECONDS=300
+CHECKPOINT_MAX_MEDIA_MB=512
+PENDING_MEDIA_DRAIN_BEFORE_SWEEP=true
+PENDING_MEDIA_DRAIN_INTERVAL_SECONDS=3600
+PENDING_MEDIA_DRAIN_BATCH_LIMIT=10
+PENDING_MEDIA_DRAIN_MAX_SECONDS=300
+MEDIA_DISK_RESERVE_MB=512
+MEDIA_RUN_BUDGET_GB=64
+MEDIA_ALLOW_OVERSIZE=false
 MAX_FLOOD_RETRIES=5
 MAX_FLOOD_WAIT_SECONDS=3600
 BACKOFF_MIN_SECONDS=2.0

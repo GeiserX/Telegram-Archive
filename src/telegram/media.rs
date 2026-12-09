@@ -8,7 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use chrono::NaiveDateTime;
 use grammers_client::client::DownloadIter;
@@ -729,6 +730,7 @@ fn failed_row(
         skip_reason: None,
         download_date: None,
         telegram_file_id: info.telegram_file_id.clone(),
+        freshly_downloaded: false,
     }
 }
 
@@ -755,6 +757,7 @@ fn metadata_row(chat_id: i64, message_id: i64, info: &MediaInfo, skip: Option<&s
         skip_reason: skip.map(str::to_string),
         download_date: None,
         telegram_file_id: info.telegram_file_id.clone(),
+        freshly_downloaded: false,
     }
 }
 
@@ -901,9 +904,177 @@ fn attempts_exhausted(previous: i64, max: i64) -> bool {
     max <= 0 || previous >= max
 }
 
-/// Charge one failed run: the persisted counter is `previous + 1`.
-fn attempts_after_failure(previous: i64) -> i64 {
-    previous.max(0).saturating_add(1)
+/// Charge one failed run only when that run made no progress.
+///
+/// A run that wrote at least one byte advanced the part; charging the lifetime
+/// attempt cap for it would abandon a 63 %/94 % part after five transient
+/// proxy failures while a future run could still finish it. A run that added
+/// nothing is a genuinely consumed attempt and counts as before.
+fn attempts_after_failure(previous: i64, made_progress: bool) -> i64 {
+    if made_progress {
+        previous.max(0)
+    } else {
+        previous.max(0).saturating_add(1)
+    }
+}
+
+/// Whether the part grew during this run.
+fn part_grew_since(part: &Path, start_bytes: u64) -> bool {
+    part_len(part).unwrap_or(0) > start_bytes
+}
+
+/// Why media downloads stopped for this run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaCapacityStop {
+    /// The media filesystem would drop below `MEDIA_DISK_RESERVE_MB`.
+    DiskReserve,
+    /// `MEDIA_RUN_BUDGET_GB` is spent.
+    RunBudget,
+}
+
+impl MediaCapacityStop {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::DiskReserve => "free disk reserve reached",
+            Self::RunBudget => "per-run media byte budget spent",
+        }
+    }
+}
+
+/// Pure capacity decision, separate from global run state for testability.
+///
+/// `next_bytes` is the declared (or remaining) size of the file about to start;
+/// `free_bytes=None` means the platform could not report it, in which case only
+/// the byte budget applies. A non-positive `run_cap` disables the budget.
+pub fn media_capacity_stop(
+    free_bytes: Option<u64>,
+    reserve_bytes: u64,
+    run_bytes: u64,
+    run_cap: u64,
+    next_bytes: u64,
+) -> Option<MediaCapacityStop> {
+    if run_cap > 0 && run_bytes >= run_cap {
+        return Some(MediaCapacityStop::RunBudget);
+    }
+    if let Some(free) = free_bytes {
+        if free < reserve_bytes.saturating_add(next_bytes) {
+            return Some(MediaCapacityStop::DiskReserve);
+        }
+    }
+    if run_cap > 0 && run_bytes.saturating_add(next_bytes) > run_cap {
+        return Some(MediaCapacityStop::RunBudget);
+    }
+    None
+}
+
+static MEDIA_RUN_BYTES: AtomicU64 = AtomicU64::new(0);
+static MEDIA_CAPACITY_WARNING_LOGGED: AtomicBool = AtomicBool::new(false);
+static MEDIA_CAPACITY_PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Reset the per-run media budget and warning latch at the start of a backup.
+pub fn reset_media_capacity_guard() {
+    MEDIA_RUN_BYTES.store(0, Ordering::Relaxed);
+    MEDIA_CAPACITY_WARNING_LOGGED.store(false, Ordering::Relaxed);
+    MEDIA_CAPACITY_PAUSED.store(false, Ordering::Relaxed);
+}
+
+/// Bytes still available on the filesystem holding `path`.
+#[cfg(unix)]
+fn available_disk_bytes(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `statvfs` only fills the provided struct; the path is a valid
+    // NUL-terminated C string that outlives the call.
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::statvfs(c_path.as_ptr(), &mut stats) } == 0;
+    if !ok {
+        return None;
+    }
+    let bytes = (stats.f_bavail as u128).saturating_mul(stats.f_frsize as u128);
+    Some(u64::try_from(bytes).unwrap_or(u64::MAX))
+}
+
+#[cfg(not(unix))]
+fn available_disk_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// Check the capacity guard before starting one media download.
+///
+/// Once tripped the guard stays latched for this run so the sweep can continue
+/// inserting message/media rows without probing the filesystem per file. The
+/// rows stay pending with the attempt counter untouched, so a later run with
+/// free space retries them.
+fn media_capacity_allows(cfg: &Config, next_bytes: u64) -> bool {
+    if MEDIA_CAPACITY_PAUSED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let free = available_disk_bytes(&cfg.media_path);
+    let run_bytes = MEDIA_RUN_BYTES.load(Ordering::Relaxed);
+    let stop = media_capacity_stop(
+        free,
+        cfg.media_disk_reserve_bytes(),
+        run_bytes,
+        cfg.media_run_budget_bytes(),
+        next_bytes,
+    );
+    let Some(stop) = stop else {
+        return true;
+    };
+    MEDIA_CAPACITY_PAUSED.store(true, Ordering::Relaxed);
+    if !MEDIA_CAPACITY_WARNING_LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            "Media downloads paused for this run ({}): free={free:?} reserve={} \
+             run_bytes={run_bytes} run_cap={} next={next_bytes}; message sync continues \
+             and media rows stay pending",
+            stop.describe(),
+            cfg.media_disk_reserve_bytes(),
+            cfg.media_run_budget_bytes(),
+        );
+    }
+    false
+}
+
+/// Whether the capacity policy authorizes releasing historical `oversize`
+/// reasons so those rows can become pending again.
+///
+/// Off by default via `MEDIA_ALLOW_OVERSIZE`. Even when enabled, the whole
+/// released set must fit above the free-space reserve; otherwise the reasons
+/// stay in place and the caller logs a deferral instead of starting an
+/// open-ended 863 GB download.
+pub fn oversize_release_allowed(
+    enabled: bool,
+    oversize_bytes: u64,
+    free_bytes: Option<u64>,
+    reserve_bytes: u64,
+) -> bool {
+    if !enabled {
+        return false;
+    }
+    if oversize_bytes == 0 {
+        return true;
+    }
+    let Some(free) = free_bytes else {
+        return false;
+    };
+    let Some(headroom) = free.checked_sub(reserve_bytes) else {
+        return false;
+    };
+    oversize_bytes <= headroom
+}
+
+/// Whether the run is already paused (used before selecting pending rows).
+pub fn media_capacity_paused(cfg: &Config) -> bool {
+    !media_capacity_allows(cfg, 0)
+}
+
+/// Account the bytes of a finalized media file against the run budget.
+pub fn record_media_download(bytes: i64) {
+    if bytes > 0 {
+        MEDIA_RUN_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
 }
 
 /// `DOWNLOAD_TIMEOUT_SECONDS`, where non-positive disables the bound.
@@ -1327,6 +1498,7 @@ pub async fn download_for_message_with_peer(
                 skip_reason: None,
                 download_date: Some(util::now_naive()),
                 telegram_file_id: info.telegram_file_id.clone(),
+                freshly_downloaded: false,
             });
         }
     }
@@ -1345,12 +1517,40 @@ pub async fn download_for_message_with_peer(
     let part_complete =
         plan_part(part_len(&part), info.file_size, DOWNLOAD_CHUNK_SIZE) == PartPlan::Complete;
     if !part_complete && attempts_exhausted(previous_attempts, cfg.max_media_download_attempts) {
-        tracing::warn!(
-            "Media download skipped ({}) after {previous_attempts} failed attempt(s) \
-             (MEDIA_MAX_DOWNLOAD_ATTEMPTS={}); leaving it as-is",
-            info.kind,
-            cfg.max_media_download_attempts
-        );
+        let held = part_len(&part).unwrap_or(0);
+        if held > 0 {
+            tracing::warn!(
+                "Media download skipped ({}) after {previous_attempts} failed attempt(s) \
+                 (MEDIA_MAX_DOWNLOAD_ATTEMPTS={}), but its .part still holds {held} byte(s); \
+                 not deleting it — review the row or raise MEDIA_MAX_DOWNLOAD_ATTEMPTS",
+                info.kind,
+                cfg.max_media_download_attempts
+            );
+        } else {
+            tracing::warn!(
+                "Media download skipped ({}) after {previous_attempts} failed attempt(s) \
+                 (MEDIA_MAX_DOWNLOAD_ATTEMPTS={}); leaving it as-is",
+                info.kind,
+                cfg.max_media_download_attempts
+            );
+        }
+        return Some(failed_row(
+            chat_id,
+            message_id,
+            info,
+            Some(filename),
+            previous_attempts,
+        ));
+    }
+
+    let next_bytes = info
+        .file_size
+        .and_then(|size| u64::try_from(size).ok())
+        .unwrap_or(0)
+        .saturating_sub(part_len(&part).unwrap_or(0));
+    if !media_capacity_allows(cfg, next_bytes) {
+        // Capacity pause is a run-level condition, not a failed attempt: keep
+        // the counter and the part, and let the next run retry.
         return Some(failed_row(
             chat_id,
             message_id,
@@ -1367,7 +1567,7 @@ pub async fn download_for_message_with_peer(
             message_id,
             info,
             Some(filename),
-            attempts_after_failure(previous_attempts),
+            attempts_after_failure(previous_attempts, false),
         ));
     }
 
@@ -1381,12 +1581,13 @@ pub async fn download_for_message_with_peer(
                 message_id,
                 info,
                 Some(filename),
-                attempts_after_failure(previous_attempts),
+                attempts_after_failure(previous_attempts, false),
             ));
         }
     };
 
     let max_attempts = media_refresh_max_attempts();
+    let start_part_bytes = part_len(&part).unwrap_or(0);
     let mut attempt = 1u32;
     let mut current_info = info.clone();
     // Once the parallel path reports itself unusable for this file, the rest of
@@ -1491,7 +1692,10 @@ pub async fn download_for_message_with_peer(
                     message_id,
                     info,
                     Some(filename),
-                    attempts_after_failure(previous_attempts),
+                    attempts_after_failure(
+                        previous_attempts,
+                        part_grew_since(&part, start_part_bytes),
+                    ),
                 ));
             }
             Err(TransferFailure::Timeout(reason)) => {
@@ -1513,7 +1717,10 @@ pub async fn download_for_message_with_peer(
                     message_id,
                     info,
                     Some(filename),
-                    attempts_after_failure(previous_attempts),
+                    attempts_after_failure(
+                        previous_attempts,
+                        part_grew_since(&part, start_part_bytes),
+                    ),
                 ));
             }
         }
@@ -1530,7 +1737,7 @@ pub async fn download_for_message_with_peer(
                 message_id,
                 info,
                 Some(filename),
-                attempts_after_failure(previous_attempts),
+                attempts_after_failure(previous_attempts, part_grew_since(&part, start_part_bytes)),
             ));
         }
         tracing::warn!(
@@ -1564,7 +1771,7 @@ pub async fn download_for_message_with_peer(
                         message_id,
                         info,
                         Some(filename),
-                        attempts_after_failure(previous_attempts),
+                        attempts_after_failure(previous_attempts, false),
                     ));
                 }
                 RefreshOutcome::Failed => {
@@ -1613,7 +1820,7 @@ pub async fn download_for_message_with_peer(
                         message_id,
                         info,
                         Some(filename),
-                        attempts_after_failure(previous_attempts),
+                        attempts_after_failure(previous_attempts, true),
                     ));
                 }
             }
@@ -1645,7 +1852,7 @@ pub async fn download_for_message_with_peer(
                 message_id,
                 info,
                 Some(filename),
-                attempts_after_failure(previous_attempts),
+                attempts_after_failure(previous_attempts, true),
             ));
         }
         let _ = std::fs::remove_file(&part);
@@ -1656,6 +1863,7 @@ pub async fn download_for_message_with_peer(
         .ok()
         .or(info.file_size);
     let content_hash = content_hash.or_else(|| hash_file(&final_path));
+    record_media_download(file_size.unwrap_or(0));
 
     Some(MediaRow {
         id: media_id(chat_id, message_id, &info.kind),
@@ -1675,6 +1883,7 @@ pub async fn download_for_message_with_peer(
         skip_reason: None,
         download_date: Some(util::now_naive()),
         telegram_file_id: info.telegram_file_id.clone(),
+        freshly_downloaded: true,
     })
 }
 
@@ -1719,9 +1928,218 @@ impl MediaRetryFilters {
     }
 }
 
+/// Counts of one skip-reason reconciliation, named like Python's result dict.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SkipReasonCounts {
+    pub oversize: u64,
+    pub filtered: u64,
+    pub cleared: u64,
+    /// Historical oversize rows were left alone because the capacity policy
+    /// did not authorize releasing them (`MEDIA_ALLOW_OVERSIZE` off or
+    /// the release would exceed the free-space reserve).
+    pub oversize_deferred: bool,
+}
+
+impl SkipReasonCounts {
+    fn changed(self) -> bool {
+        self.oversize != 0 || self.filtered != 0 || self.cleared != 0
+    }
+}
+
+/// `type NOT IN (...)` for the metadata-only kinds, pushing their binds.
+fn metadata_only_exclusion(binds: &mut Vec<Bind>) -> String {
+    let mut sql = String::from("type NOT IN (");
+    push_placeholders(&mut sql, METADATA_ONLY.len());
+    sql.push(')');
+    for kind in METADATA_ONLY {
+        binds.push(Bind::text(*kind));
+    }
+    sql
+}
+
+/// SQL mirror of the positive media whitelist (Python's `allowed` list).
+///
+/// `None` means the current settings have no type/document-MIME restriction,
+/// so every row is allowed. The returned predicate includes the
+/// "document with neither MIME nor name is kept for the live message check"
+/// arm exactly like [`pending_media_filter`].
+fn media_filter_allows_sql(filters: &MediaRetryFilters, binds: &mut Vec<Bind>) -> Option<String> {
+    let mut clauses: Vec<String> = Vec::new();
+    if !filters.media_types.is_empty() {
+        let mut sql = String::from("type IN (");
+        push_placeholders(&mut sql, filters.media_types.len());
+        sql.push(')');
+        clauses.push(sql);
+        for kind in &filters.media_types {
+            binds.push(Bind::text(kind.clone()));
+        }
+    }
+    if !filters.document_mime_types.is_empty() {
+        let mut sql =
+            String::from("(type <> 'document' OR (mime_type IS NULL AND file_name IS NULL)");
+        for mime in &filters.document_mime_types {
+            sql.push_str(" OR lower(mime_type) = ?");
+            binds.push(Bind::text(mime.clone()));
+            sql.push_str(" OR lower(mime_type) LIKE ? ESCAPE '\\'");
+            binds.push(Bind::text(format!("{}%;%", escape_like(mime))));
+        }
+        for extension in &filters.document_mime_extensions {
+            sql.push_str(" OR lower(file_name) LIKE ? ESCAPE '\\'");
+            binds.push(Bind::text(format!("%{}", escape_like(extension))));
+        }
+        sql.push(')');
+        clauses.push(sql);
+    }
+    if clauses.is_empty() {
+        None
+    } else {
+        Some(clauses.join(" AND "))
+    }
+}
+
+/// The clear predicate for `filtered`: the row the current settings now fetch.
+///
+/// `None` means no filtered reason can still hold, so every filtered row is
+/// cleared (Python builds no "gone" condition when the whitelist is empty).
+fn media_filter_allows_after_clear_sql(
+    filters: &MediaRetryFilters,
+    binds: &mut Vec<Bind>,
+) -> Option<String> {
+    let mut clauses: Vec<String> = Vec::new();
+    if let Some(allowed) = media_filter_allows_sql(filters, binds) {
+        clauses.push(allowed);
+    }
+    if !filters.skip_chats.is_empty() {
+        let mut chats: Vec<i64> = filters.skip_chats.iter().copied().collect();
+        chats.sort_unstable();
+        let mut sql = String::from("chat_id NOT IN (");
+        push_placeholders(&mut sql, chats.len());
+        sql.push(')');
+        clauses.push(sql);
+        for chat_id in chats {
+            binds.push(Bind::I64(chat_id));
+        }
+    }
+    if clauses.is_empty() {
+        None
+    } else {
+        Some(clauses.join(" AND "))
+    }
+}
+
+/// The mark predicate for `filtered`: the row the current settings exclude.
+fn media_filter_still_filtered_sql(
+    filters: &MediaRetryFilters,
+    binds: &mut Vec<Bind>,
+) -> Option<String> {
+    let mut clauses: Vec<String> = Vec::new();
+    if let Some(allowed) = media_filter_allows_sql(filters, binds) {
+        clauses.push(format!("NOT ({allowed})"));
+    }
+    if !filters.skip_chats.is_empty() {
+        let mut chats: Vec<i64> = filters.skip_chats.iter().copied().collect();
+        chats.sort_unstable();
+        let mut sql = String::from("chat_id IN (");
+        push_placeholders(&mut sql, chats.len());
+        sql.push(')');
+        clauses.push(sql);
+        for chat_id in chats {
+            binds.push(Bind::I64(chat_id));
+        }
+    }
+    if clauses.is_empty() {
+        None
+    } else {
+        Some(clauses.join(" OR "))
+    }
+}
+
+/// Re-derive `skip_reason` for every not-downloaded row from the live settings.
+///
+/// Port of Python `reconcile_media_skip_reasons` (`adapter.py:6504-6575`):
+/// four account-scoped, idempotent UPDATEs. The clears run before the marks so
+/// a row whose reason no longer holds is re-classified in the same pass, then
+/// rows still over the current size cap / outside the media whitelist (or in
+/// `SKIP_MEDIA_CHAT_IDS`) receive the reason again. A downloaded row is never
+/// skipped. Metadata-only rows are out of scope on both sides.
+///
+/// This never fetches media: it only keeps the pending drain's eligibility
+/// predicate in sync with the operator's current settings.
+async fn reconcile_media_skip_reasons(
+    db: &Database,
+    account_id: i64,
+    filters: &MediaRetryFilters,
+    clear_oversize: bool,
+) -> Result<SkipReasonCounts> {
+    let mut counts = SkipReasonCounts {
+        oversize_deferred: !clear_oversize,
+        ..SkipReasonCounts::default()
+    };
+
+    // Clear rows the current (possibly unlimited) cap now permits. A size of
+    // zero means "no cap" in `Config::max_media_size_bytes`, represented here
+    // as i64::MAX, so `file_size > ?` can never match and every historic
+    // oversize row would become pending again. Bulk release is opt-in and
+    // capacity-gated, so there is no one-click 863 GB download by default.
+    if clear_oversize {
+        let mut binds = vec![Bind::I64(account_id)];
+        let metadata = metadata_only_exclusion(&mut binds);
+        binds.push(Bind::I64(filters.max_size_bytes));
+        let sql = format!(
+            "UPDATE media SET skip_reason = NULL \
+             WHERE account_id = ? AND {metadata} AND skip_reason = 'oversize' \
+               AND (downloaded = 1 OR file_size IS NULL OR file_size <= ?)"
+        );
+        counts.cleared += db.execute(&sql, &binds).await?;
+    }
+
+    // Clear rows the current whitelist now permits. `None` means there is no
+    // whitelist at all, so no filtered reason can still hold.
+    let mut binds = vec![Bind::I64(account_id)];
+    let metadata = metadata_only_exclusion(&mut binds);
+    let sql = match media_filter_allows_after_clear_sql(filters, &mut binds) {
+        Some(allowed) => format!(
+            "UPDATE media SET skip_reason = NULL \
+             WHERE account_id = ? AND {metadata} AND skip_reason = 'filtered' \
+               AND (downloaded = 1 OR ({allowed}))"
+        ),
+        None => format!(
+            "UPDATE media SET skip_reason = NULL \
+             WHERE account_id = ? AND {metadata} AND skip_reason = 'filtered'"
+        ),
+    };
+    counts.cleared += db.execute(&sql, &binds).await?;
+
+    // Classify rows that were never judged (written before migration 030, or
+    // skipped under a previous cap) with the reason the current settings still
+    // apply. Rows that no longer qualify were cleared above and stay pending.
+    let mut binds = vec![Bind::I64(account_id)];
+    let metadata = metadata_only_exclusion(&mut binds);
+    binds.push(Bind::I64(filters.max_size_bytes));
+    let sql = format!(
+        "UPDATE media SET skip_reason = 'oversize' \
+         WHERE account_id = ? AND {metadata} AND downloaded = 0 \
+           AND skip_reason IS NULL AND file_size > ?"
+    );
+    counts.oversize = db.execute(&sql, &binds).await?;
+
+    let mut binds = vec![Bind::I64(account_id)];
+    let metadata = metadata_only_exclusion(&mut binds);
+    if let Some(still_filtered) = media_filter_still_filtered_sql(filters, &mut binds) {
+        let sql = format!(
+            "UPDATE media SET skip_reason = 'filtered' \
+             WHERE account_id = ? AND {metadata} AND downloaded = 0 \
+               AND skip_reason IS NULL AND ({still_filtered})"
+        );
+        counts.filtered = db.execute(&sql, &binds).await?;
+    }
+
+    Ok(counts)
+}
+
 /// One drain pass is bounded; Python's `get_pending_media_downloads` default
 /// limit is 1000, and this build uses the same bound.
-const PENDING_MEDIA_DRAIN_LIMIT: usize = 1000;
+pub const PENDING_MEDIA_DRAIN_LIMIT: usize = 1000;
 /// Telegram accepts a bounded id list per `getMessages` request.
 const PENDING_MEDIA_FETCH_BATCH: usize = 100;
 
@@ -1763,6 +2181,7 @@ fn pending_media_allowed(filters: &MediaRetryFilters, record: &PendingMediaRecor
 }
 
 /// Apply the exact predicate and the pass boundary before grouping.
+#[cfg(test)]
 fn bounded_pending_records(
     filters: &MediaRetryFilters,
     records: Vec<PendingMediaRecord>,
@@ -1773,6 +2192,73 @@ fn bounded_pending_records(
         .filter(|record| pending_media_allowed(filters, record))
         .take(limit)
         .collect()
+}
+
+/// Existing `.part` bytes for a pending row, when the DB name lets us locate it.
+///
+/// The advertised path is the same `media/<chat>/<file_name>` layout the
+/// downloader writes; rows without a stored name cannot be matched here and
+/// are treated as fresh. This is a preference heuristic only: the live message
+/// still decides the final target and the row is charged the same either way.
+fn pending_part_bytes(media_path: &Path, record: &PendingMediaRecord) -> u64 {
+    let Some(name) = record.file_name.as_deref() else {
+        return 0;
+    };
+    let target = media_path.join(record.chat_id.to_string()).join(name);
+    part_len(&part_path(&target)).unwrap_or(0)
+}
+
+/// Prefer rows already holding a resumable `.part`, longest prefix first.
+///
+/// `select_pending_media` orders retried rows before fresh ones, but a
+/// pre-existing partial can still share the boundary with fresh rows; this
+/// pass makes the 63 %/94 % partials the first work of an in-sweep drain.
+fn prioritized_pending_records(
+    media_path: &Path,
+    filters: &MediaRetryFilters,
+    records: Vec<PendingMediaRecord>,
+    limit: usize,
+) -> Vec<PendingMediaRecord> {
+    let mut started: Vec<(u64, PendingMediaRecord)> = Vec::new();
+    let mut fresh: Vec<PendingMediaRecord> = Vec::new();
+    for record in records {
+        if !pending_media_allowed(filters, &record) {
+            continue;
+        }
+        let bytes = pending_part_bytes(media_path, &record);
+        if bytes > 0 {
+            started.push((bytes, record));
+        } else {
+            fresh.push(record);
+        }
+    }
+    started.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+    started
+        .into_iter()
+        .map(|(_, record)| record)
+        .chain(fresh)
+        .take(limit)
+        .collect()
+}
+
+/// Whether an automatic pending drain is due at this checkpoint.
+///
+/// `elapsed_seconds=None` means no drain has run in this sweep yet, so the
+/// before-sweep slot owns the first one. A non-positive interval keeps the
+/// historical "only after the sweep" behavior.
+pub(super) fn pending_drain_due(elapsed_seconds: Option<u64>, interval_seconds: i64) -> bool {
+    if interval_seconds <= 0 {
+        return false;
+    }
+    match elapsed_seconds {
+        Some(seconds) => seconds >= interval_seconds as u64,
+        None => true,
+    }
+}
+
+/// Whether one pending drain has used its wall-clock budget.
+pub(super) fn pending_drain_time_exhausted(elapsed: Duration, budget_seconds: i64) -> bool {
+    budget_seconds > 0 && elapsed >= Duration::from_secs(budget_seconds as u64)
 }
 
 /// Group in stable selection order so each chat is fetched with one request.
@@ -1883,7 +2369,8 @@ async fn select_pending_media(
     let sql = format!(
         "SELECT id, message_id, chat_id, type, mime_type, file_name, file_size, \
          download_attempts, skip_reason FROM media {where_clause} \
-         ORDER BY COALESCE(download_attempts, 0) ASC, id ASC LIMIT ?"
+         ORDER BY CASE WHEN COALESCE(download_attempts, 0) > 0 THEN 0 ELSE 1 END, \
+         COALESCE(download_attempts, 0) ASC, id ASC LIMIT ?"
     );
     binds.push(Bind::I64(limit as i64));
     let rows = db.fetch_all(&sql, &binds).await?;
@@ -1901,6 +2388,19 @@ async fn count_pending_media(
     let (where_clause, binds) = pending_media_filter(filters, account_id);
     let sql = format!("SELECT count(*) AS total FROM media {where_clause}");
     Ok(db.scalar_i64(&sql, &binds).await?)
+}
+
+/// Total declared bytes of historical `oversize` rows, for release gating.
+async fn sum_oversize_bytes(db: &Database, account_id: i64) -> Result<u64> {
+    let mut binds = vec![Bind::I64(account_id)];
+    let metadata = metadata_only_exclusion(&mut binds);
+    let sql = format!(
+        "SELECT COALESCE(SUM(file_size), 0) AS total FROM media \
+         WHERE account_id = ? AND {metadata} AND downloaded = 0 \
+           AND skip_reason = 'oversize'"
+    );
+    let total = db.scalar_i64(&sql, &binds).await?;
+    Ok(u64::try_from(total).unwrap_or(0))
 }
 
 /// Rows the drain can never pick up again because they hit the attempt cap.
@@ -1960,8 +2460,53 @@ pub async fn retry_pending_media_downloads(
     db: &Database,
     account_id: i64,
     session: &JsonSession,
+    limit: usize,
 ) -> Result<PendingDrainSummary> {
+    let limit = limit.clamp(1, PENDING_MEDIA_DRAIN_LIMIT);
     let filters = MediaRetryFilters::from_config(cfg);
+    // Match Python: classify the operator's own skip decisions against the
+    // live settings before selecting pending rows. A failure here must not
+    // abort the drain; today's reasons are still usable.
+    let oversize_bytes = match sum_oversize_bytes(db, account_id).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!("Could not total historical oversize media: {error}");
+            0
+        }
+    };
+    let clear_oversize = oversize_release_allowed(
+        cfg.media_allow_oversize,
+        oversize_bytes,
+        available_disk_bytes(&cfg.media_path),
+        cfg.media_disk_reserve_bytes(),
+    );
+    match reconcile_media_skip_reasons(db, account_id, &filters, clear_oversize).await {
+        Ok(counts) if counts.changed() => {
+            tracing::info!(
+                "Media skip reasons: {} over the size cap, {} outside the media filter, \
+                 {} cleared",
+                counts.oversize,
+                counts.filtered,
+                counts.cleared
+            );
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!("Could not reconcile media skip reasons: {error}"),
+    }
+    if !clear_oversize {
+        if cfg.media_allow_oversize {
+            tracing::warn!(
+                "Historical oversize media not released: {oversize_bytes} bytes would not \
+                 fit above the {} byte free-space reserve",
+                cfg.media_disk_reserve_bytes()
+            );
+        } else if oversize_bytes > 0 {
+            tracing::info!(
+                "Historical oversize media kept skipped: {oversize_bytes} bytes \
+                 (MEDIA_ALLOW_OVERSIZE=false; capacity/release decision pending)"
+            );
+        }
+    }
     let capped = match count_capped_pending_media(db, account_id, filters.max_attempts).await {
         Ok(count) => count,
         Err(error) => {
@@ -1982,27 +2527,33 @@ pub async fn retry_pending_media_downloads(
         );
     }
 
-    let selected =
-        select_pending_media(db, account_id, &filters, PENDING_MEDIA_DRAIN_LIMIT).await?;
-    let selected = bounded_pending_records(&filters, selected, PENDING_MEDIA_DRAIN_LIMIT);
+    if media_capacity_paused(cfg) {
+        tracing::info!("Pending media retry paused by the capacity guard");
+        return Ok(summary);
+    }
+
+    let fetch_limit = limit.saturating_mul(8).min(PENDING_MEDIA_DRAIN_LIMIT);
+    let selected = select_pending_media(db, account_id, &filters, fetch_limit).await?;
+    let selected = prioritized_pending_records(&cfg.media_path, &filters, selected, limit);
     summary.selected = selected.len();
     if selected.is_empty() {
         return Ok(summary);
     }
 
-    if selected.len() == PENDING_MEDIA_DRAIN_LIMIT {
+    if selected.len() == limit {
         if let Ok(total) = count_pending_media(db, account_id, &filters).await {
-            if total > PENDING_MEDIA_DRAIN_LIMIT as i64 {
-                tracing::info!(
-                    "media retry: processing {} of {total} pending",
-                    PENDING_MEDIA_DRAIN_LIMIT
-                );
+            if total > limit as i64 {
+                tracing::info!("media retry: processing {} of {total} pending", limit);
             }
         }
     }
     tracing::info!("Retrying {} pending media downloads...", summary.selected);
 
-    for (chat_id, records) in group_pending_by_chat(selected) {
+    let drain_started = Instant::now();
+    'drain: for (chat_id, records) in group_pending_by_chat(selected) {
+        if media_capacity_paused(cfg) {
+            break 'drain;
+        }
         let peer = match connection::resolve_marked_peer(client, session, chat_id).await {
             Ok(peer) => peer,
             Err(error) => {
@@ -2058,6 +2609,21 @@ pub async fn retry_pending_media_downloads(
         }
 
         for (message_id, record) in valid {
+            if pending_drain_time_exhausted(
+                drain_started.elapsed(),
+                cfg.pending_media_drain_max_seconds,
+            ) {
+                tracing::info!(
+                    "Pending media drain paused after {:.1}s (PENDING_MEDIA_DRAIN_MAX_SECONDS={}); \
+                     remaining rows stay pending",
+                    drain_started.elapsed().as_secs_f64(),
+                    cfg.pending_media_drain_max_seconds
+                );
+                break 'drain;
+            }
+            if media_capacity_paused(cfg) {
+                break 'drain;
+            }
             if fetch_failed.contains(&message_id) {
                 summary.failed += 1;
                 continue;
@@ -2801,8 +3367,10 @@ pub fn prepare_media_root(cfg: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::Backend;
     use grammers_client::sender::RpcError;
     use grammers_session::types::PeerAuth;
+    use sqlx::sqlite::SqlitePoolOptions;
 
     fn rpc_error(name: &str, code: i32) -> InvocationError {
         InvocationError::Rpc(RpcError {
@@ -2996,10 +3564,113 @@ mod tests {
         assert!(attempts_exhausted(0, 0));
         assert!(attempts_exhausted(0, -1));
 
-        assert_eq!(attempts_after_failure(0), 1);
-        assert_eq!(attempts_after_failure(4), 5);
-        assert_eq!(attempts_after_failure(-3), 1);
-        assert_eq!(attempts_after_failure(i64::MAX), i64::MAX);
+        assert_eq!(attempts_after_failure(0, false), 1);
+        assert_eq!(attempts_after_failure(4, false), 5);
+        assert_eq!(attempts_after_failure(-3, false), 1);
+        assert_eq!(attempts_after_failure(i64::MAX, false), i64::MAX);
+        // A run that advanced the part is progress, not a consumed attempt.
+        assert_eq!(attempts_after_failure(0, true), 0);
+        assert_eq!(attempts_after_failure(4, true), 4);
+        assert_eq!(attempts_after_failure(-3, true), 0);
+        assert_eq!(attempts_after_failure(i64::MAX, true), i64::MAX);
+    }
+
+    #[test]
+    fn part_growth_is_measured_in_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = dir.path().join("x.part");
+        std::fs::write(&part, vec![0u8; 10]).expect("write");
+        assert!(!part_grew_since(&part, 10));
+        assert!(part_grew_since(&part, 9));
+        assert!(!part_grew_since(&dir.path().join("missing"), 0));
+        std::fs::write(&part, vec![0u8; 11]).expect("grow");
+        assert!(part_grew_since(&part, 10));
+    }
+
+    #[test]
+    fn capacity_guard_stops_at_the_disk_reserve_or_run_budget() {
+        // Reserve boundary: free == reserve is already below the safety floor
+        // unless nothing is about to be downloaded.
+        assert_eq!(
+            media_capacity_stop(Some(100), 101, 0, 0, 0),
+            Some(MediaCapacityStop::DiskReserve)
+        );
+        assert_eq!(media_capacity_stop(Some(101), 101, 0, 0, 0), None);
+        // The next file must fit above the reserve.
+        assert_eq!(media_capacity_stop(Some(200), 100, 0, 0, 100), None);
+        assert_eq!(
+            media_capacity_stop(Some(199), 100, 0, 0, 100),
+            Some(MediaCapacityStop::DiskReserve)
+        );
+        assert_eq!(
+            media_capacity_stop(Some(90), 100, 0, 0, 0),
+            Some(MediaCapacityStop::DiskReserve)
+        );
+        // An unknown platform free size leaves only the byte budget.
+        assert_eq!(media_capacity_stop(None, 100, 0, 0, 100), None);
+
+        // Per-run budget: reaching the cap stops before the next file.
+        assert_eq!(media_capacity_stop(Some(u64::MAX), 0, 99, 100, 1), None);
+        assert_eq!(
+            media_capacity_stop(Some(u64::MAX), 0, 99, 100, 2),
+            Some(MediaCapacityStop::RunBudget)
+        );
+        assert_eq!(
+            media_capacity_stop(Some(u64::MAX), 0, 100, 100, 0),
+            Some(MediaCapacityStop::RunBudget)
+        );
+        // A zero cap disables the budget even with huge counters.
+        assert_eq!(media_capacity_stop(Some(u64::MAX), 0, 500, 0, 0), None);
+    }
+
+    #[test]
+    fn refresh_progress_is_not_charged_as_a_failed_attempt() {
+        // A refreshable retry that advanced the part is not a dead attempt:
+        // the lifetime counter is preserved, so a 63 %/94 % partial is not
+        // abandoned after five transient runs.
+        assert_eq!(attempts_after_failure(4, true), 4);
+        assert_eq!(attempts_after_failure(0, true), 0);
+        // A run that wrote nothing is a consumed attempt.
+        assert_eq!(attempts_after_failure(4, false), 5);
+    }
+
+    #[test]
+    fn the_default_512_mib_reserve_and_64_gib_budget_boundaries_hold() {
+        const MIB: u64 = 1024 * 1024;
+        const RESERVE: u64 = 512 * MIB;
+        // Below / exactly at / above the default reserve.
+        assert_eq!(
+            media_capacity_stop(Some(RESERVE - 1), RESERVE, 0, 0, 0),
+            Some(MediaCapacityStop::DiskReserve)
+        );
+        assert_eq!(media_capacity_stop(Some(RESERVE), RESERVE, 0, 0, 0), None);
+        assert_eq!(
+            media_capacity_stop(Some(RESERVE + 1), RESERVE, 0, 0, 0),
+            None
+        );
+        // The next file must fit above the reserve.
+        assert_eq!(
+            media_capacity_stop(Some(RESERVE + 1023), RESERVE, 0, 0, 1024),
+            Some(MediaCapacityStop::DiskReserve)
+        );
+        assert_eq!(
+            media_capacity_stop(Some(RESERVE + 1024), RESERVE, 0, 0, 1024),
+            None
+        );
+
+        const BUDGET: u64 = 64 * 1024 * MIB;
+        assert_eq!(
+            media_capacity_stop(Some(u64::MAX), 0, BUDGET - 1, BUDGET, 2),
+            Some(MediaCapacityStop::RunBudget)
+        );
+        assert_eq!(
+            media_capacity_stop(Some(u64::MAX), 0, BUDGET - 1, BUDGET, 1),
+            None
+        );
+        assert_eq!(
+            media_capacity_stop(Some(u64::MAX), 0, BUDGET, BUDGET, 0),
+            Some(MediaCapacityStop::RunBudget)
+        );
     }
 
     #[test]
@@ -3191,6 +3862,541 @@ mod tests {
                 .map(|row| row.id.as_str())
                 .collect::<Vec<_>>(),
             vec!["3"]
+        );
+    }
+
+    #[test]
+    fn automatic_pending_drain_respects_the_interval_and_time_budget() {
+        assert!(!pending_drain_due(Some(59), 60));
+        assert!(pending_drain_due(Some(60), 60));
+        assert!(pending_drain_due(None, 60));
+        // A non-positive interval keeps the old "end of sweep only" behavior.
+        assert!(!pending_drain_due(Some(3600), 0));
+
+        assert!(!pending_drain_time_exhausted(Duration::from_secs(59), 60));
+        assert!(pending_drain_time_exhausted(Duration::from_secs(60), 60));
+        assert!(!pending_drain_time_exhausted(Duration::from_secs(600), 0));
+        assert!(!pending_drain_time_exhausted(Duration::ZERO, 1));
+    }
+
+    #[test]
+    fn pending_selection_prioritizes_existing_parts_longest_first() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("1")).expect("chat dir");
+        std::fs::write(root.join("1").join("short.mp4.part"), vec![0u8; 5]).expect("part");
+        std::fs::write(root.join("1").join("long.mp4.part"), vec![0u8; 9]).expect("part");
+        std::fs::write(root.join("1").join("empty.mp4.part"), Vec::<u8>::new()).expect("part");
+
+        let filters = retry_filters();
+        let mut short = pending_record("short", 1, "video", 0);
+        short.file_name = Some("short.mp4".to_string());
+        let mut long = pending_record("long", 1, "video", 0);
+        long.file_name = Some("long.mp4".to_string());
+        let mut empty = pending_record("empty", 1, "video", 0);
+        empty.file_name = Some("empty.mp4".to_string());
+        let mut fresh = pending_record("fresh", 1, "video", 0);
+        fresh.file_name = Some("fresh.mp4".to_string());
+        let mut unnamed = pending_record("unnamed", 1, "video", 0);
+        unnamed.file_name = None;
+
+        let selected = prioritized_pending_records(
+            root,
+            &filters,
+            vec![short, long, empty, fresh, unnamed],
+            10,
+        );
+        assert_eq!(
+            selected
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["long", "short", "empty", "fresh", "unnamed"]
+        );
+        // The limit is applied after the priority ordering.
+        let bounded = prioritized_pending_records(
+            root,
+            &filters,
+            vec![pending_record("fresh", 1, "video", 0), {
+                let mut part = pending_record("part", 1, "video", 0);
+                part.file_name = Some("long.mp4".to_string());
+                part
+            }],
+            1,
+        );
+        assert_eq!(bounded[0].id, "part");
+    }
+
+    async fn memory_media_db() -> Database {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("sqlite memory");
+        sqlx::query(
+            "CREATE TABLE media (\
+             id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, \
+             type TEXT NOT NULL, downloaded INTEGER NOT NULL, file_size INTEGER, \
+             mime_type TEXT, file_name TEXT, skip_reason TEXT)",
+        )
+        .execute(&pool)
+        .await
+        .expect("media schema");
+        Database {
+            sqlite: Some(pool),
+            postgres: None,
+            backend: Backend::Sqlite,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_media(
+        db: &Database,
+        id: &str,
+        chat_id: i64,
+        kind: &str,
+        mime: Option<&str>,
+        name: Option<&str>,
+        size: Option<i64>,
+        downloaded: i64,
+        skip: Option<&str>,
+    ) {
+        db.execute(
+            "INSERT INTO media \
+             (id, account_id, chat_id, type, mime_type, file_name, file_size, downloaded, skip_reason) \
+             VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?)",
+            &[
+                Bind::text(id),
+                Bind::I64(chat_id),
+                Bind::text(kind),
+                Bind::opt_text(mime),
+                Bind::opt_text(name),
+                Bind::opt_i64(size),
+                Bind::I64(downloaded),
+                Bind::opt_text(skip),
+            ],
+        )
+        .await
+        .expect("insert media");
+    }
+
+    async fn skip_reason_of(db: &Database, id: &str) -> Option<String> {
+        let row = db
+            .fetch_one(
+                "SELECT skip_reason FROM media WHERE id = ?",
+                &[Bind::text(id)],
+            )
+            .await
+            .expect("query skip reason")
+            .expect("media row");
+        json_str(&row, "skip_reason")
+    }
+
+    fn reconcile_filters(max_size_bytes: i64) -> MediaRetryFilters {
+        MediaRetryFilters {
+            max_attempts: 5,
+            max_size_bytes,
+            skip_chats: HashSet::new(),
+            media_types: BTreeSet::new(),
+            document_mime_types: BTreeSet::new(),
+            document_mime_extensions: BTreeSet::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_clears_historical_oversize_when_the_cap_is_unlimited() {
+        let db = memory_media_db().await;
+        insert_media(
+            &db,
+            "big",
+            1,
+            "video",
+            None,
+            None,
+            Some(2_060_914_774),
+            0,
+            Some("oversize"),
+        )
+        .await;
+        insert_media(
+            &db,
+            "small",
+            1,
+            "photo",
+            None,
+            None,
+            Some(1),
+            0,
+            Some("oversize"),
+        )
+        .await;
+        insert_media(
+            &db,
+            "filtered",
+            1,
+            "video",
+            None,
+            None,
+            Some(10),
+            0,
+            Some("filtered"),
+        )
+        .await;
+        insert_media(
+            &db,
+            "done",
+            1,
+            "video",
+            None,
+            None,
+            Some(500),
+            1,
+            Some("oversize"),
+        )
+        .await;
+        // Metadata-only rows are outside the classification.
+        insert_media(
+            &db,
+            "contact",
+            1,
+            "contact",
+            None,
+            None,
+            Some(0),
+            0,
+            Some("oversize"),
+        )
+        .await;
+
+        let filters = reconcile_filters(i64::MAX); // MAX_MEDIA_SIZE_MB=0
+        let counts = reconcile_media_skip_reasons(&db, 1, &filters, true)
+            .await
+            .expect("reconcile");
+        assert_eq!(counts.cleared, 4);
+        assert_eq!(counts.oversize, 0);
+        assert_eq!(counts.filtered, 0);
+        assert!(!counts.oversize_deferred);
+        for id in ["big", "small", "filtered", "done"] {
+            assert_eq!(skip_reason_of(&db, id).await, None, "{id} should clear");
+        }
+        assert_eq!(
+            skip_reason_of(&db, "contact").await.as_deref(),
+            Some("oversize"),
+            "metadata-only rows must not be rewritten"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_does_not_release_oversize_without_capacity_opt_in() {
+        let db = memory_media_db().await;
+        insert_media(
+            &db,
+            "big",
+            1,
+            "video",
+            None,
+            None,
+            Some(2_060_914_774),
+            0,
+            Some("oversize"),
+        )
+        .await;
+        insert_media(
+            &db,
+            "filtered",
+            1,
+            "photo",
+            None,
+            None,
+            Some(10),
+            0,
+            Some("filtered"),
+        )
+        .await;
+
+        // Default policy: historical oversize is deferred, not cleared.
+        let filters = reconcile_filters(i64::MAX);
+        let counts = reconcile_media_skip_reasons(&db, 1, &filters, false)
+            .await
+            .expect("reconcile");
+        assert!(counts.oversize_deferred);
+        assert_eq!(counts.cleared, 1); // filtered still reconciles
+        assert_eq!(
+            skip_reason_of(&db, "big").await.as_deref(),
+            Some("oversize")
+        );
+        assert_eq!(skip_reason_of(&db, "filtered").await, None);
+
+        // The pure policy is the other half of the gate.
+        assert!(!oversize_release_allowed(
+            false,
+            2_060_914_774,
+            Some(u64::MAX),
+            0
+        ));
+        assert!(!oversize_release_allowed(
+            true,
+            2_060_914_774,
+            Some(1_000),
+            10
+        ));
+        assert!(oversize_release_allowed(
+            true,
+            2_060_914_774,
+            Some(u64::MAX),
+            0
+        ));
+    }
+
+    #[tokio::test]
+    async fn reconcile_keeps_true_oversize_and_filtered_rows_but_clears_relaxed_ones() {
+        const MAX: i64 = 100 * 1024 * 1024;
+        let db = memory_media_db().await;
+        insert_media(
+            &db,
+            "under_cap",
+            1,
+            "video",
+            None,
+            None,
+            Some(50 * 1024 * 1024),
+            0,
+            Some("oversize"),
+        )
+        .await;
+        insert_media(
+            &db,
+            "over_cap",
+            1,
+            "video",
+            None,
+            None,
+            Some(150 * 1024 * 1024),
+            0,
+            Some("oversize"),
+        )
+        .await;
+        insert_media(
+            &db,
+            "now_allowed",
+            1,
+            "video",
+            None,
+            None,
+            Some(10),
+            0,
+            Some("filtered"),
+        )
+        .await;
+        insert_media(
+            &db,
+            "still_filtered",
+            1,
+            "photo",
+            None,
+            None,
+            Some(10),
+            0,
+            Some("filtered"),
+        )
+        .await;
+        insert_media(
+            &db,
+            "skipped_chat",
+            -100,
+            "video",
+            None,
+            None,
+            Some(10),
+            0,
+            Some("filtered"),
+        )
+        .await;
+        insert_media(
+            &db,
+            "done_over",
+            1,
+            "video",
+            None,
+            None,
+            Some(150 * 1024 * 1024),
+            1,
+            Some("oversize"),
+        )
+        .await;
+        // Unjudged rows (written before migration 030 / a previous cap).
+        insert_media(
+            &db,
+            "unjudged_big",
+            1,
+            "video",
+            None,
+            None,
+            Some(150 * 1024 * 1024),
+            0,
+            None,
+        )
+        .await;
+        insert_media(
+            &db,
+            "unjudged_photo",
+            1,
+            "photo",
+            None,
+            None,
+            Some(10),
+            0,
+            None,
+        )
+        .await;
+        insert_media(
+            &db,
+            "unjudged_video",
+            1,
+            "video",
+            None,
+            None,
+            Some(10),
+            0,
+            None,
+        )
+        .await;
+        insert_media(&db, "contact", 1, "contact", None, None, Some(0), 0, None).await;
+
+        let mut filters = reconcile_filters(MAX);
+        filters.media_types = BTreeSet::from(["video".to_string()]);
+        filters.skip_chats = HashSet::from([-100]);
+        let counts = reconcile_media_skip_reasons(&db, 1, &filters, true)
+            .await
+            .expect("reconcile");
+        assert_eq!(counts.cleared, 3); // under_cap, now_allowed, done_over
+        assert_eq!(counts.oversize, 1); // unjudged_big
+        assert_eq!(counts.filtered, 1); // unjudged_photo
+
+        assert_eq!(skip_reason_of(&db, "under_cap").await, None);
+        assert_eq!(
+            skip_reason_of(&db, "over_cap").await.as_deref(),
+            Some("oversize")
+        );
+        assert_eq!(skip_reason_of(&db, "now_allowed").await, None);
+        assert_eq!(
+            skip_reason_of(&db, "still_filtered").await.as_deref(),
+            Some("filtered")
+        );
+        assert_eq!(
+            skip_reason_of(&db, "skipped_chat").await.as_deref(),
+            Some("filtered")
+        );
+        assert_eq!(skip_reason_of(&db, "done_over").await, None);
+        assert_eq!(
+            skip_reason_of(&db, "unjudged_big").await.as_deref(),
+            Some("oversize")
+        );
+        assert_eq!(
+            skip_reason_of(&db, "unjudged_photo").await.as_deref(),
+            Some("filtered")
+        );
+        assert_eq!(skip_reason_of(&db, "unjudged_video").await, None);
+        assert_eq!(skip_reason_of(&db, "contact").await, None);
+
+        // Idempotent: a second pass changes nothing and clears nothing.
+        let again = reconcile_media_skip_reasons(&db, 1, &filters, true)
+            .await
+            .expect("second reconcile");
+        assert_eq!(again, SkipReasonCounts::default());
+        assert_eq!(
+            skip_reason_of(&db, "over_cap").await.as_deref(),
+            Some("oversize")
+        );
+        assert_eq!(
+            skip_reason_of(&db, "unjudged_photo").await.as_deref(),
+            Some("filtered")
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_document_mime_filter_keeps_only_judgeable_and_matching_rows() {
+        let db = memory_media_db().await;
+        insert_media(
+            &db,
+            "pdf",
+            1,
+            "document",
+            Some("application/pdf"),
+            Some("a.pdf"),
+            Some(10),
+            0,
+            Some("filtered"),
+        )
+        .await;
+        insert_media(
+            &db,
+            "txt",
+            1,
+            "document",
+            Some("text/plain"),
+            Some("a.txt"),
+            Some(10),
+            0,
+            Some("filtered"),
+        )
+        .await;
+        insert_media(
+            &db,
+            "unknown",
+            1,
+            "document",
+            None,
+            None,
+            Some(10),
+            0,
+            Some("filtered"),
+        )
+        .await;
+        insert_media(
+            &db,
+            "photo",
+            1,
+            "photo",
+            None,
+            None,
+            Some(10),
+            0,
+            Some("filtered"),
+        )
+        .await;
+        insert_media(
+            &db,
+            "unjudged_txt",
+            1,
+            "document",
+            Some("text/plain"),
+            Some("b.txt"),
+            Some(10),
+            0,
+            None,
+        )
+        .await;
+
+        let mut filters = reconcile_filters(i64::MAX);
+        filters.document_mime_types = BTreeSet::from(["application/pdf".to_string()]);
+        filters.document_mime_extensions = BTreeSet::from([".pdf".to_string()]);
+        let counts = reconcile_media_skip_reasons(&db, 1, &filters, true)
+            .await
+            .expect("reconcile");
+
+        assert_eq!(counts.cleared, 3); // pdf, unknown, photo
+        assert_eq!(counts.filtered, 1); // unjudged_txt
+        assert_eq!(skip_reason_of(&db, "pdf").await, None);
+        assert_eq!(
+            skip_reason_of(&db, "txt").await.as_deref(),
+            Some("filtered")
+        );
+        assert_eq!(skip_reason_of(&db, "unknown").await, None);
+        assert_eq!(skip_reason_of(&db, "photo").await, None);
+        assert_eq!(
+            skip_reason_of(&db, "unjudged_txt").await.as_deref(),
+            Some("filtered")
         );
     }
 

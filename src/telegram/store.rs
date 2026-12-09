@@ -108,6 +108,9 @@ pub struct MediaRow {
     pub skip_reason: Option<String>,
     pub download_date: Option<NaiveDateTime>,
     pub telegram_file_id: Option<String>,
+    /// This run wrote the bytes (not a reused target), used by batch progress
+    /// accounting. Not a database column.
+    pub freshly_downloaded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

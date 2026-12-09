@@ -1074,6 +1074,7 @@ pub async fn run_with_connection(
         account.index,
         session_file_path(&account).display()
     );
+    crate::telegram::media::reset_media_capacity_guard();
     let result = run.run().await;
     connection.close().await;
     result
