@@ -6,19 +6,35 @@
 # from web/.
 FROM rust:1.97-bookworm AS builder
 
+# Optional sparse registry mirror for networks where crates.io is unreachable.
+# Leave empty for the default crates.io registry.
+ARG CARGO_REGISTRY=
+
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 # `html_export.rs` embeds web/static/export/style.css at compile time.
 COPY web ./web
-RUN cargo build --release --locked --bin telegram-archive
+RUN if [ -n "$CARGO_REGISTRY" ]; then \
+      mkdir -p "$CARGO_HOME" && \
+      printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "sparse+%s"\n' "$CARGO_REGISTRY" > "$CARGO_HOME/config.toml"; \
+    fi \
+    && cargo build --release --locked --bin telegram-archive
 
 FROM debian:bookworm-slim
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    ffmpeg \
-    media-types \
+# Optional Debian mirror for networks where deb.debian.org is blocked.
+ARG DEBIAN_MIRROR=https://deb.debian.org/debian
+ARG DEBIAN_SECURITY_MIRROR=https://deb.debian.org/debian-security
+
+RUN sed -i \
+      -e "s#http://deb.debian.org/debian-security#${DEBIAN_SECURITY_MIRROR}#g" \
+      -e "s#http://deb.debian.org/debian#${DEBIAN_MIRROR}#g" \
+      /etc/apt/sources.list.d/debian.sources \
+    && apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      ffmpeg \
+      media-types \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd -m -u 1000 -s /usr/sbin/nologin telegram \
