@@ -12,22 +12,20 @@
 # Database files (should be mounted as volume)
 *.db
 *.db-journal
+*.sqlite
+*.sqlite3
 
 # Backup data (should be mounted as volume)
 backups/
 data/
 
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-venv/
-ENV/
-env/
+# Build output and local fixtures
+target/
+tmp/
+.worktrees/
+tests/browser/node_modules/
 
 # Documentation
-README.md
 *.md
 
 # IDE

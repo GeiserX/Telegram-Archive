@@ -12,30 +12,25 @@ Thank you for considering contributing to Telegram-Archive!
    cd Telegram-Archive
    ```
 
-3. Install dependencies:
+3. Install the Rust toolchain (1.97 or newer):
 
    ```bash
-   # uv creates .venv and installs the locked dependency set (Python 3.14)
-   uv sync --locked --extra dev
+   rustup toolchain install 1.97.1
+   rustup component add rustfmt clippy
    ```
 
-4. Set up pre-commit hooks:
-
-   ```bash
-   pre-commit install
-   ```
-
-5. Copy the environment file:
+4. Copy the environment file:
 
    ```bash
    cp .env.example .env
    # Edit .env with your Telegram API credentials (for backup testing only)
    ```
 
-6. Run tests:
+5. Build and test:
 
    ```bash
-   python -m pytest tests/ -v
+   cargo build
+   cargo test --lib
    ```
 
 ## Development Workflow
@@ -68,60 +63,63 @@ Examples:
 
 1. Create a feature branch from `main` (the default branch)
 2. Make your changes
-3. Run tests: `python -m pytest tests/ -v`
-4. Run linting: `ruff check .`
-5. Run formatting: `ruff format --check .`
+3. Run tests: `cargo test --lib`
+4. Run linting: `cargo clippy --all-targets -- -D warnings`
+5. Check formatting: `cargo fmt --check`
 6. Submit a PR with a clear description using the PR template
 
 ## Code Style
 
-- Follow PEP 8 guidelines (enforced by Ruff)
-- Use type hints for function signatures
-- Prefer f-strings for string formatting
-- Write self-documenting code; add comments only for complex logic
+- Follow standard Rust style (enforced by `rustfmt`)
+- Prefer clear ownership and error propagation with `anyhow`/`thiserror`
 - Keep functions focused and testable
+- Add comments only for complex logic or ported behaviour that is not obvious
 
-### Linting and Formatting
-
-We use [Ruff](https://docs.astral.sh/ruff/) for both linting and formatting:
+### Formatting and Linting
 
 ```bash
-# Check for lint issues
-ruff check .
-
-# Auto-fix lint issues
-ruff check --fix .
-
 # Check formatting
-ruff format --check .
+cargo fmt --check
 
 # Auto-format
-ruff format .
+cargo fmt
+
+# Check for lint issues
+cargo clippy --all-targets -- -D warnings
 ```
 
 ## Data Consistency Rules
 
 When modifying database code, verify:
 
-- All `chat_id` values use marked format (via `_get_marked_id()`)
-- All datetime values pass through `_strip_tz()` before DB operations
-- INSERT and UPDATE operations handle the same fields identically
-- Tests exist in `tests/test_db_adapter.py` for data type handling
+- Datetime values are naive UTC and serialize without a `Z` suffix
+- All SQL uses portable `?` placeholders bound through `crate::db::Bind`
+  (PostgreSQL rewrites them to `$n`)
+- Media filenames keep the gated `sanitize_media_filename` /
+  `build_media_filename` behavior recorded in
+  `docs/rust/historical/message-utils-rs`
+- The schema is frozen at Alembic revision `044`; do not change
+  `src/db/sql/schema.*.sql` without a migration plan
 
-See the [AGENTS.md](AGENTS.md) for detailed consistency rules.
+See [docs/rust/RULES.md](docs/rust/RULES.md) for the port rules.
 
 ## Testing
 
 ```bash
-# Run all tests
-python -m pytest tests/ -v
+# Run all library tests
+cargo test --lib
 
-# Run with coverage
-python -m pytest tests/ --cov=telegram_archive --cov-report=term-missing
+# Run the integration tests
+cargo test
 
-# Run a specific test file
-python -m pytest tests/test_db_adapter.py -v
+# Build the release binary used by the browser smoke test
+cargo build --release --bin telegram-archive
+node tests/browser/smoke.mjs
 ```
+
+Recorded CLI/HTTP replay evidence lives under `tests/app-cases/` and
+`tests/http-cases/`; the scripts that need the historical Python viewer are
+non-executable archives under `docs/rust/historical/`.
 
 ### When to Add Tests
 
@@ -133,23 +131,20 @@ python -m pytest tests/test_db_adapter.py -v
 ## Project Structure
 
 ```
-telegram_archive/       # The package (PyPI: telegram-archive)
-├── __init__.py         # Version and the lazy Python API
-├── __main__.py         # Entry point
-├── alembic.ini         # Migrations config: alembic -c telegram_archive/alembic.ini ...
-├── alembic/            # env.py and versions/, shipped in the wheel
-├── config.py           # Environment variable handling
-├── telegram_backup.py  # Core backup logic
-├── realtime.py         # WebSocket real-time updates
-├── db/
-│   ├── adapter.py      # Database operations (SQLAlchemy async)
-│   ├── models.py       # SQLAlchemy models
-│   └── session.py      # Database session management
-└── web/
-    ├── main.py         # FastAPI application
-    ├── static/         # CSS, JS, images
-    └── templates/      # Jinja2 templates
-src/                    # Old package name, kept for Docker compose files; not in the wheel
+Cargo.toml / Cargo.lock   Rust crate (package telegram-archive)
+src/                     Rust implementation
+├── main.rs / cli.rs      Entry point and command parsing
+├── config.rs             Environment variable handling
+├── db/                   Adapter, schema and SQL snapshots
+├── telegram/             grammers client, backup and listener
+├── web/                  Axum viewer routes
+└── html_export.rs        One-chat HTML export (embeds web/static/export)
+tests/                   Rust integration tests and replay evidence
+web/                     templates/ and static/ viewer assets
+tests/browser/           Playwright smoke tests
+scripts/                 Operational shell/SQL helpers
+docs/rust/               Rust notes, operations and history
+docs/                    Original product documentation (Markdown)
 ```
 
 ## Reporting Bugs
