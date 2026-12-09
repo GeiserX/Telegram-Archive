@@ -259,3 +259,30 @@ Measured after merge:
 Final Docker image build is still a networking/host step; the root Dockerfile
 is standalone Rust + Debian and must be built on a host with apt/crates.io
 access. Do not deploy this branch image until it is built and smoke-tested.
+
+## Final local staging image (2026-12-09)
+
+Built from the flattened branch with mirror overrides for this network:
+
+```bash
+docker build --network host \
+  --build-arg DEBIAN_MIRROR=http://mirrors.ustc.edu.cn/debian \
+  --build-arg DEBIAN_SECURITY_MIRROR=http://mirrors.ustc.edu.cn/debian-security \
+  --build-arg CARGO_REGISTRY=https://rsproxy.cn/index/ \
+  -t telegram-archive-rust:9.13.0-rust8-test .
+```
+
+| Check | Result |
+|---|---|
+| image | `telegram-archive-rust:9.13.0-rust8-test` (`b78d38b1efd2`) |
+| binary | `/usr/local/bin/telegram-archive` `8a740da1…`, reports `9.13.0` |
+| Python | `command -v python3` → **NO_PYTHON** |
+| ffmpeg | `/usr/bin/ffmpeg` present; `media-types` installed |
+| `/app/web/templates/index.html` | 1,509,144 bytes |
+| container health | `{"status":"ok","database":"connected"}` |
+| `GET /` | 1,509,079 bytes |
+| gzip `/` | 435,324 bytes, `content-encoding: gzip` |
+| photo Range | **206**, 100 bytes |
+| idle container RSS | ~14.3 MiB |
+
+Image was built and tested locally only; **not pushed, not loaded to NAS, not deployed**. The default Dockerfile still uses upstream Debian/crates.io; the mirror build args are optional for restricted networks.
