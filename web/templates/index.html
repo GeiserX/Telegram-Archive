@@ -2761,8 +2761,8 @@
             pointer-events: none;
         }
         .lightbox-video-center-btn {
-            width: 76px;
-            height: 76px;
+            width: 64px;
+            height: 64px;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -10805,16 +10805,19 @@
                     @canplay="onLightboxVideoCanPlay"
                     @error="onLightboxVideoError"></video>
 
-                <!-- The big centred control, as on Android: play when paused,
-                     pause while playing with the bars up; it hides with the bars
-                     and while a spinner or error covers it. -->
+                <!-- The big centred control: only the play button, and only
+                     while paused (or blocked/ended). Android's PhotoViewer
+                     draws a pause glyph over the picture while the bars are up;
+                     that large disc covers the video, so this viewer never
+                     draws one during playback. Pausing stays on the bottom bar
+                     and on a single tap on the clip. It also hides with the
+                     bars and while a spinner or error covers it. -->
                 <div class="lightbox-video-center" :class="{ 'is-hidden': lightboxVideoCenterHidden }"
                     :inert="lightboxVideoCenterHidden" :aria-hidden="lightboxVideoCenterHidden ? 'true' : null">
                     <button type="button" class="lightbox-video-center-btn"
-                        :aria-label="lightboxVideoPlaying ? t('Pause') : t('Play')"
+                        :aria-label="t('Play')"
                         @click.stop="toggleLightboxVideoPlayback">
-                        <svg v-if="lightboxVideoPlaying" class="w-8 h-8" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
-                        <svg v-else class="w-8 h-8 ml-1" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+                        <svg class="w-7 h-7 ml-1" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
                     </button>
                 </div>
 
@@ -12938,9 +12941,16 @@
                         : `${String(minutes).padStart(2, '0')}:${rest}`
                 }
                 const lightboxVideoCenterHidden = computed(() =>
-                    lightboxVideoError.value || lightboxVideoLoading.value ||
-                    (lightboxVideoPlaying.value && !lightboxVideoControlsVisible.value)
+                    lightboxVideoPlaying.value || lightboxVideoError.value ||
+                    lightboxVideoLoading.value || !lightboxVideoControlsVisible.value
                 )
+                // The button is `inert` while hidden, but a click that starts
+                // playback must not leave keyboard focus on an invisible control.
+                watch(lightboxVideoCenterHidden, (hidden) => {
+                    if (!hidden) return
+                    const active = document.activeElement
+                    if (active?.closest?.('.lightbox-video-center')) lightboxVideoStage.value?.focus()
+                })
                 const lightboxVideoPlayedPct = computed(() => {
                     const duration = lightboxVideoDuration.value
                     return duration > 0 ? Math.min(100, (lightboxVideoCurrent.value / duration) * 100) : 0

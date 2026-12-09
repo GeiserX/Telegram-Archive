@@ -127,3 +127,23 @@ These are classified as expected and do **not** fail the run:
   media element cancelling a range request after the bytes arrived.
 
 Anything else is printed as `[UNEXPECTED]` and fails the run.
+
+## Video centre-control regression
+
+`player-center.mjs` covers the lightbox video's centre play button: it must be
+hidden and inert while a clip plays (the Android pause disc is intentionally not
+drawn over the picture), appear on pause/end, resume from the centre and the
+bottom bar, leave focus nowhere invisible, and never flash during a double-tap
+seek. It also checks the 390×844 layout: the 64 px play disc sits clear of the
+caption and the bottom controls. It needs a fixture with a >15 s video and a
+≤15 s video; point it at a private viewer:
+
+```bash
+PLAYER_URL=http://127.0.0.1:8942 \
+PLAYER_SHOTS=$PWD/tmp/player-shots \
+node tests/browser/player-center.mjs
+```
+
+Variables: `PLAYER_URL`, `PLAYER_CHAT`, `PLAYER_MSG` (120 s clip),
+`PLAYER_SHORT` (5 s clip), `PLAYER_SHOTS` (optional screenshot directory),
+`PLAYER_TIMEOUT`. Expected output: `PLAYER CENTRE: OK 90/90`.

@@ -4,7 +4,8 @@
   "type": "module",
   "description": "Playwright browser smoke test for the Rust viewer and the existing Vue frontend",
   "scripts": {
-    "smoke": "node smoke.mjs"
+    "smoke": "node smoke.mjs",
+    "player-center": "node player-center.mjs"
   },
   "dependencies": {
     "playwright": "1.63.0"
