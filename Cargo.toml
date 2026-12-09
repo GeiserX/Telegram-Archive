@@ -57,6 +57,7 @@ subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
+libc = "0.2"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["fs", "compression-gzip", "compression-br", "trace", "catch-panic", "set-header", "cors"] }
 tracing = "0.1"

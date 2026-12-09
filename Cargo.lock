@@ -4708,6 +4708,7 @@ dependencies = [
  "http 1.6.0",
  "image",
  "jsonwebtoken",
+ "libc",
  "mime_guess",
  "pbkdf2 0.12.2",
  "percent-encoding",

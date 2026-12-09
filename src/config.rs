@@ -90,6 +90,33 @@ pub struct Config {
 
     pub batch_size: usize,
     pub checkpoint_interval: usize,
+    /// Force a partial-batch commit after this many seconds even when fewer
+    /// than `BATCH_SIZE` messages accumulated. `0` disables the time bound.
+    pub checkpoint_max_seconds: i64,
+    /// Force a partial-batch commit after this many media bytes completed in
+    /// the current batch. `0` disables the byte bound.
+    pub checkpoint_max_media_mb: i64,
+    /// Run one bounded pending-media drain before the dialog sweep and at
+    /// batch/album boundaries, instead of only after the whole sweep.
+    pub pending_media_drain_before_sweep: bool,
+    /// Minimum seconds between two automatic pending drains. `0` keeps the
+    /// drain at the end of the sweep only.
+    pub pending_media_drain_interval_seconds: i64,
+    /// Maximum rows one automatic (in-sweep) pending drain may touch.
+    pub pending_media_drain_batch_limit: usize,
+    /// Wall-clock budget for one pending drain. `0` means unbounded.
+    pub pending_media_drain_max_seconds: i64,
+    /// Pause media downloads when the media filesystem has less than this
+    /// many MiB available. `0` disables the reserve check. Default 512 MiB.
+    pub media_disk_reserve_mb: i64,
+    /// Stop media downloads after this many GiB in one backup run. `0`
+    /// means no per-run cap. Default 64 GiB.
+    pub media_run_budget_gb: i64,
+    /// Allow `reconcile_media_skip_reasons` to clear historical `oversize`
+    /// reasons when the size cap no longer explains them. Off by default:
+    /// 4,400 such rows are ~863 GB and the audit asks for an explicit
+    /// capacity decision before they become pending again.
+    pub media_allow_oversize: bool,
 
     pub chat_ids: HashSet<i64>,
     pub whitelist_mode: bool,
@@ -631,6 +658,24 @@ impl Config {
 
             batch_size: util::env_int("BATCH_SIZE", 100).max(1) as usize,
             checkpoint_interval: util::env_int("CHECKPOINT_INTERVAL", 1).max(1) as usize,
+            checkpoint_max_seconds: util::env_int("CHECKPOINT_MAX_SECONDS", 300).max(0),
+            checkpoint_max_media_mb: util::env_int("CHECKPOINT_MAX_MEDIA_MB", 512).max(0),
+            pending_media_drain_before_sweep: util::env_bool(
+                "PENDING_MEDIA_DRAIN_BEFORE_SWEEP",
+                true,
+            ),
+            pending_media_drain_interval_seconds: util::env_int(
+                "PENDING_MEDIA_DRAIN_INTERVAL_SECONDS",
+                3600,
+            )
+            .max(0),
+            pending_media_drain_batch_limit: util::env_int("PENDING_MEDIA_DRAIN_BATCH_LIMIT", 10)
+                .clamp(1, 1000) as usize,
+            pending_media_drain_max_seconds: util::env_int("PENDING_MEDIA_DRAIN_MAX_SECONDS", 300)
+                .max(0),
+            media_disk_reserve_mb: util::env_int("MEDIA_DISK_RESERVE_MB", 512).max(0),
+            media_run_budget_gb: util::env_int("MEDIA_RUN_BUDGET_GB", 64).max(0),
+            media_allow_oversize: util::env_bool("MEDIA_ALLOW_OVERSIZE", false),
 
             chat_ids,
             whitelist_mode,
@@ -845,6 +890,28 @@ impl Config {
             i64::MAX
         } else {
             self.max_media_size_mb * 1024 * 1024
+        }
+    }
+
+    /// The disk reserve the media path must keep, in bytes.
+    pub fn media_disk_reserve_bytes(&self) -> u64 {
+        if self.media_disk_reserve_mb <= 0 {
+            0
+        } else {
+            u64::try_from(self.media_disk_reserve_mb)
+                .unwrap_or(0)
+                .saturating_mul(1024 * 1024)
+        }
+    }
+
+    /// The per-run media byte budget; `0` means no cap.
+    pub fn media_run_budget_bytes(&self) -> u64 {
+        if self.media_run_budget_gb <= 0 {
+            0
+        } else {
+            u64::try_from(self.media_run_budget_gb)
+                .unwrap_or(0)
+                .saturating_mul(1024 * 1024 * 1024)
         }
     }
 

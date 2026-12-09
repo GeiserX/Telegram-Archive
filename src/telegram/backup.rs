@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::telegram::session::JsonSession;
 use chrono::NaiveDateTime;
@@ -28,6 +29,82 @@ struct ChatInfo {
     is_archived: Option<bool>,
     chat: ChatData,
     last_date: Option<NaiveDateTime>,
+}
+
+/// Why the in-memory batch was committed before `BATCH_SIZE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchFlushReason {
+    /// The configured message count was reached.
+    Full,
+    /// The next message belongs to a different album.
+    AlbumBoundary,
+    /// `CHECKPOINT_MAX_SECONDS` elapsed with a partial batch.
+    Elapsed,
+    /// `CHECKPOINT_MAX_MEDIA_MB` of completed media accumulated.
+    MediaBytes,
+}
+
+impl BatchFlushReason {
+    fn is_partial(self) -> bool {
+        !matches!(self, Self::Full)
+    }
+}
+
+/// Decide whether to commit a partial batch for visibility.
+///
+/// A full batch keeps its existing `CHECKPOINT_INTERVAL` behavior; a partial
+/// flush is a deliberate progress checkpoint and is written immediately.
+fn batch_flush_reason(
+    processed: usize,
+    batch_size: usize,
+    elapsed: Duration,
+    media_bytes: i64,
+    max_seconds: i64,
+    max_media_mb: i64,
+) -> Option<BatchFlushReason> {
+    if processed == 0 {
+        return None;
+    }
+    if processed >= batch_size {
+        return Some(BatchFlushReason::Full);
+    }
+    if max_seconds > 0 && elapsed >= Duration::from_secs(max_seconds as u64) {
+        return Some(BatchFlushReason::Elapsed);
+    }
+    if max_media_mb > 0 {
+        let limit = i128::from(max_media_mb) * 1024 * 1024;
+        if i128::from(media_bytes.max(0)) >= limit {
+            return Some(BatchFlushReason::MediaBytes);
+        }
+    }
+    None
+}
+
+/// True when the next message starts a different album than the buffered one.
+///
+/// A `None` previous group is not a boundary (single messages and the first
+/// album both just accumulate); a `Some` previous group followed by any
+/// different group (including `None`) closes the previous album.
+fn album_boundary(previous: Option<i64>, current: Option<i64>, buffered: usize) -> bool {
+    buffered > 0 && previous.is_some() && previous != current
+}
+
+/// Completed media bytes of one processed message.
+fn processed_media_bytes(entry: &capture::ProcessedMessage) -> i64 {
+    entry
+        .media
+        .as_ref()
+        .filter(|media| media.downloaded && media.freshly_downloaded)
+        .and_then(|media| media.file_size)
+        .unwrap_or(0)
+        .max(0)
+}
+
+/// Completed media bytes in one batch, used by the byte-based flush threshold.
+fn batch_media_bytes(batch: &[capture::ProcessedMessage]) -> i64 {
+    batch.iter().fold(0i64, |total, entry| {
+        total.saturating_add(processed_media_bytes(entry))
+    })
 }
 
 /// Per-account backup state for one run.
@@ -442,6 +519,16 @@ impl BackupRun {
         let mut uncheckpointed = 0usize;
         let mut batches_since_checkpoint = 0usize;
         let mut total = 0usize;
+        let mut batch_started = Instant::now();
+        let mut batch_media = 0i64;
+        let mut last_grouped_id: Option<i64> = None;
+        // The before-sweep drain owns the first slot; this just keeps the next
+        // automatic drain from firing immediately after it.
+        let mut last_pending_drain: Option<Instant> = if self.cfg.pending_media_drain_before_sweep {
+            Some(Instant::now())
+        } else {
+            None
+        };
 
         if last_id <= i32::MAX as i64 {
             let mut messages = self
@@ -475,6 +562,27 @@ impl BackupRun {
                     continue;
                 }
 
+                // Commit the previous album before starting the next one so an
+                // album never spans this visibility boundary. This still runs
+                // before any network work for the current message.
+                let grouped_id = message.grouped_id();
+                if album_boundary(last_grouped_id, grouped_id, batch.len()) {
+                    self.flush_and_checkpoint(
+                        &mut batch,
+                        chat_id,
+                        &mut total,
+                        &mut uncheckpointed,
+                        &mut batches_since_checkpoint,
+                        running_max,
+                        BatchFlushReason::AlbumBoundary,
+                    )
+                    .await?;
+                    batch_media = 0;
+                    batch_started = Instant::now();
+                    self.maybe_drain_pending_media(&mut last_pending_drain)
+                        .await;
+                }
+
                 let download = capture::should_download_media_for_chat(&self.cfg, chat_id);
                 match capture::process_message(
                     &self.client,
@@ -488,7 +596,13 @@ impl BackupRun {
                 .await
                 {
                     Ok(processed) => {
+                        if batch.is_empty() {
+                            batch_started = Instant::now();
+                            batch_media = 0;
+                        }
                         running_max = running_max.max(message_id);
+                        last_grouped_id = grouped_id;
+                        batch_media = batch_media.saturating_add(processed_media_bytes(&processed));
                         batch.push(processed);
                     }
                     Err(error) => {
@@ -499,29 +613,28 @@ impl BackupRun {
                     }
                 }
 
-                if batch.len() >= self.cfg.batch_size {
-                    let flushed = batch.len();
-                    self.commit_batch(&mut batch, chat_id, &mut total).await?;
-                    uncheckpointed += flushed;
-                    batches_since_checkpoint += 1;
-                    // Periodic checkpoint, mirroring Python: sync_status is
-                    // rewritten every CHECKPOINT_INTERVAL committed batches so
-                    // an interrupted months-long sweep resumes near its stop
-                    // point instead of at the old cursor. Same high-water
-                    // last_id and incrementing message_count as the final
-                    // update, which is left unchanged below.
-                    if batches_since_checkpoint >= self.cfg.checkpoint_interval {
-                        store::update_sync_status(
-                            &self.db,
-                            self.account_id,
-                            chat_id,
-                            running_max,
-                            uncheckpointed as i64,
-                        )
-                        .await?;
-                        uncheckpointed = 0;
-                        batches_since_checkpoint = 0;
-                    }
+                if let Some(reason) = batch_flush_reason(
+                    batch.len(),
+                    self.cfg.batch_size,
+                    batch_started.elapsed(),
+                    batch_media,
+                    self.cfg.checkpoint_max_seconds,
+                    self.cfg.checkpoint_max_media_mb,
+                ) {
+                    self.flush_and_checkpoint(
+                        &mut batch,
+                        chat_id,
+                        &mut total,
+                        &mut uncheckpointed,
+                        &mut batches_since_checkpoint,
+                        running_max,
+                        reason,
+                    )
+                    .await?;
+                    batch_media = 0;
+                    batch_started = Instant::now();
+                    self.maybe_drain_pending_media(&mut last_pending_drain)
+                        .await;
                 }
             }
         }
@@ -552,6 +665,98 @@ impl BackupRun {
         }
 
         Ok(total)
+    }
+
+    /// Commit the current batch and, for a partial flush, write the sync
+    /// checkpoint immediately so operators see progress.
+    #[allow(clippy::too_many_arguments)]
+    async fn flush_and_checkpoint(
+        &self,
+        batch: &mut Vec<capture::ProcessedMessage>,
+        chat_id: i64,
+        total: &mut usize,
+        uncheckpointed: &mut usize,
+        batches_since_checkpoint: &mut usize,
+        running_max: i64,
+        reason: BatchFlushReason,
+    ) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let flushed = batch.len();
+        let media_bytes = batch_media_bytes(batch);
+        self.commit_batch(batch, chat_id, total).await?;
+        *uncheckpointed += flushed;
+        if reason.is_partial() {
+            // A partial flush exists specifically because waiting for the
+            // full batch would hide progress for hours. Force the checkpoint
+            // regardless of CHECKPOINT_INTERVAL; message rows are upserts and
+            // the cursor is monotonic, so a later rescan is safe.
+            store::update_sync_status(
+                &self.db,
+                self.account_id,
+                chat_id,
+                running_max,
+                *uncheckpointed as i64,
+            )
+            .await?;
+            *uncheckpointed = 0;
+            *batches_since_checkpoint = 0;
+            tracing::info!(
+                "Batch checkpoint: {flushed} message(s), {media_bytes} media byte(s) ({reason:?})"
+            );
+        } else {
+            *batches_since_checkpoint += 1;
+            // Periodic checkpoint, mirroring Python: sync_status is rewritten
+            // every CHECKPOINT_INTERVAL committed batches so an interrupted
+            // months-long sweep resumes near its stop point instead of at the
+            // old cursor. Same high-water last_id and incrementing
+            // message_count as the final update, left unchanged below.
+            if *batches_since_checkpoint >= self.cfg.checkpoint_interval {
+                store::update_sync_status(
+                    &self.db,
+                    self.account_id,
+                    chat_id,
+                    running_max,
+                    *uncheckpointed as i64,
+                )
+                .await?;
+                *uncheckpointed = 0;
+                *batches_since_checkpoint = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run one bounded pending drain when the interval has elapsed.
+    async fn maybe_drain_pending_media(&self, last_run: &mut Option<Instant>) {
+        if !(self.cfg.download_media && self.cfg.media_path.is_dir()) {
+            return;
+        }
+        let elapsed = last_run.map(|instant| instant.elapsed().as_secs());
+        if !media::pending_drain_due(elapsed, self.cfg.pending_media_drain_interval_seconds) {
+            return;
+        }
+        self.run_pending_media_drain(self.cfg.pending_media_drain_batch_limit)
+            .await;
+        *last_run = Some(Instant::now());
+    }
+
+    /// One pending drain; bounded by the configured row and time budgets.
+    async fn run_pending_media_drain(&self, limit: usize) {
+        match media::retry_pending_media_downloads(
+            &self.client,
+            &self.cfg,
+            &self.db,
+            self.account_id,
+            &self.session,
+            limit,
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(error) => tracing::warn!("Pending media retry failed: {error}"),
+        }
     }
 
     async fn commit_batch(
@@ -926,6 +1131,20 @@ async fn backup_account(
     )
     .await?;
     store::set_metadata(&run.db, "backup_in_progress", "1").await?;
+    // Give existing partial files (including rows below the cursor) a bounded
+    // slot before a long sweep can starve them. The interval drains below keep
+    // this going without waiting for the whole sweep to finish.
+    if run.cfg.download_media
+        && run.cfg.media_path.is_dir()
+        && run.cfg.pending_media_drain_before_sweep
+    {
+        tracing::info!(
+            "Running bounded pending media drain before the sweep (limit {})...",
+            run.cfg.pending_media_drain_batch_limit
+        );
+        run.run_pending_media_drain(run.cfg.pending_media_drain_batch_limit)
+            .await;
+    }
 
     let result = async {
         // Resolved once, before the dialog sweep: folder membership decides
@@ -968,6 +1187,7 @@ async fn backup_account(
                 &run.db,
                 run.account_id,
                 &run.session,
+                media::PENDING_MEDIA_DRAIN_LIMIT,
             )
             .await
             {
@@ -1027,6 +1247,9 @@ pub async fn run(cfg: Config) -> Result<()> {
     }
 
     let mut failures = 0usize;
+    // The 64 GiB media budget and 2 TiB disk reserve are per backup round, so
+    // both reset here rather than once per account.
+    media::reset_media_capacity_guard();
     for account in &accounts {
         match backup_account(&cfg, &db, account).await {
             Ok(()) => {}
@@ -1642,4 +1865,57 @@ async fn reclassify_account(
     .await;
     connection.close().await;
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_batch_flushes_before_partial_threshold_checks() {
+        assert_eq!(
+            batch_flush_reason(100, 100, Duration::ZERO, 0, 300, 512),
+            Some(BatchFlushReason::Full)
+        );
+        assert_eq!(batch_flush_reason(0, 100, Duration::ZERO, 0, 1, 1), None);
+    }
+
+    #[test]
+    fn a_partial_batch_flushes_on_time_or_media_bytes() {
+        assert_eq!(
+            batch_flush_reason(1, 100, Duration::from_secs(59), 0, 60, 0),
+            None
+        );
+        assert_eq!(
+            batch_flush_reason(1, 100, Duration::from_secs(60), 0, 60, 0),
+            Some(BatchFlushReason::Elapsed)
+        );
+
+        const MB: i64 = 1024 * 1024;
+        assert_eq!(
+            batch_flush_reason(1, 100, Duration::ZERO, MB - 1, 0, 1),
+            None
+        );
+        assert_eq!(
+            batch_flush_reason(1, 100, Duration::ZERO, MB, 0, 1),
+            Some(BatchFlushReason::MediaBytes)
+        );
+        // Zero disables each bound; only the full-batch rule remains.
+        assert_eq!(
+            batch_flush_reason(1, 100, Duration::from_secs(3600), MB, 0, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn album_boundary_closes_only_when_a_previous_group_changes() {
+        assert!(!album_boundary(Some(1), Some(1), 2));
+        assert!(album_boundary(Some(1), Some(2), 2));
+        assert!(album_boundary(Some(1), None, 2));
+        // The first album and standalone messages just accumulate.
+        assert!(!album_boundary(None, Some(2), 2));
+        assert!(!album_boundary(None, None, 2));
+        // An empty batch has no album to close.
+        assert!(!album_boundary(Some(1), Some(2), 0));
+    }
 }
