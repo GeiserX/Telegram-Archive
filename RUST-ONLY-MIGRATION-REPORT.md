@@ -226,3 +226,36 @@ Important when merging:
   harmless, but should be updated when a new image registry target exists.
 - No commit was made to `main`, no push, no deployment, no NAS image load, no
   database or production container change.
+
+## Performance merge (2026-12-09)
+
+The performance agent's final viewer changes were merged into the flattened
+branch after the migration commit:
+
+- `src/web/public.rs` — two-stage chat search, merged stats scan, cached index
+  render and pre-gzip; includes the final `Compression::fast` and `q=` parser
+  fixes and the new tests.
+- `src/web/state.rs`, `src/web/media_routes.rs`, `Cargo.toml`, `Cargo.lock`
+  were already present from the migration checkpoint (they matched the final
+  performance source).
+- `scripts/replay-viewer.sh` now honours `RUST_BIN` so replay can run from a
+  private target directory.
+- `tests/http-cases/http/01-index.body` regenerated from the flattened
+  `web/templates/index.html`: **1,509,079 bytes**.
+- `src/html_export.rs` and `src/util.rs` keep the flattened `web/` /
+  `/app/web` paths from the Rust-only branch.
+
+Measured after merge:
+
+| Check | Result |
+|---|---|
+| `cargo test --lib` | **123 passed** |
+| browser smoke | **10/10** |
+| `GET /` | **1,509,079 bytes** |
+| `GET /` with gzip | **435,324 bytes**, `content-encoding: gzip` |
+| HTTP replay | **35/37**; remaining two are fixture drift: `10-api-status.database.size_bytes` (438272 recorded vs 446464 current, audit rows grew the DB) and `18-api-admin-audit.logs` (recorded empty, fixture has 9 login audit rows). The pre-deletion 37/37 remains historical evidence. |
+| CLI replay | **28/28** (from the Rust-only validation before this merge) |
+
+Final Docker image build is still a networking/host step; the root Dockerfile
+is standalone Rust + Debian and must be built on a host with apt/crates.io
+access. Do not deploy this branch image until it is built and smoke-tested.

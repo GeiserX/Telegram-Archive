@@ -2696,7 +2696,7 @@ pub(crate) fn render_index_html(cfg: &Config) -> Option<bytes::Bytes> {
 
 pub(crate) fn gzip_index_html(html: &[u8]) -> Option<bytes::Bytes> {
     use std::io::Write;
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(html).ok()?;
     let compressed = encoder.finish().ok()?;
     Some(bytes::Bytes::from(compressed))
@@ -2708,8 +2708,17 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         .and_then(|value| value.to_str().ok())
         .map(|value| {
             value.split(',').any(|part| {
-                let name = part.split(';').next().unwrap_or("").trim();
-                name.eq_ignore_ascii_case("gzip") || name == "*"
+                let mut pieces = part.split(';');
+                let name = pieces.next().unwrap_or("").trim();
+                if !(name.eq_ignore_ascii_case("gzip") || name == "*") {
+                    return false;
+                }
+                !pieces.any(|piece| {
+                    let piece = piece.trim();
+                    piece
+                        .strip_prefix("q=")
+                        .is_some_and(|q| q.trim().parse::<f64>().map(|q| q <= 0.0).unwrap_or(false))
+                })
             })
         })
         .unwrap_or(false)
@@ -6702,5 +6711,47 @@ mod tests {
         let one = global_search_count_sql(&sides[..1]);
         assert_eq!(one.matches("LIMIT 10000").count(), 1);
         assert!(!one.contains("UNION"));
+    }
+
+    #[test]
+    fn accepts_gzip_only_when_the_client_does() {
+        let mut headers = HeaderMap::new();
+        assert!(!accepts_gzip(&headers));
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+        assert!(!accepts_gzip(&headers));
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br, gzip;q=0"),
+        );
+        assert!(!accepts_gzip(&headers));
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br;q=1, gzip;q=0.5"),
+        );
+        assert!(accepts_gzip(&headers));
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("*"));
+        assert!(accepts_gzip(&headers));
+    }
+
+    #[test]
+    fn sqlite_chat_search_pins_fts_as_the_outer_loop() {
+        let filter_binds = vec![Bind::I64(7), Bind::I64(8)];
+        let sides = chat_search_side_sqls(
+            "benchmark",
+            "m.chat_id = ? AND m.account_id = ?",
+            &filter_binds,
+            true,
+            Backend::Sqlite,
+        );
+        assert_eq!(sides.len(), 2);
+        assert!(sides[0].0.contains("CROSS JOIN messages m"));
+        assert!(sides[0].0.contains("messages_fts MATCH"));
+        assert!(sides[1].0.contains("CROSS JOIN media_transcripts mt"));
+        // One FTS bind plus the two shared filter binds, in SQL text order.
+        assert_eq!(sides[0].1.len(), 3);
+        assert_eq!(sides[1].1.len(), 3);
     }
 }
