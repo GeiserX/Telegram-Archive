@@ -19789,17 +19789,16 @@
                         !!messagesContainer.value &&
                         messagesContainer.value.scrollTop < -STICK_TO_BOTTOM_PX
 
-                    const doScroll = () => {
-                        if (messagesContainer.value) {
-                            // The immediate call is a genuine "go to latest". The
-                            // delayed retries only chase media that grew after the
-                            // first snap; if the reader has already scrolled up,
-                            // those retries must not pull the pane back to the
-                            // bottom (e.g. scrolling within 300 ms of opening).
-                            if (!immediate && movedAwayFromBottom()) return
-                            // With flex-col-reverse: scrollTop=0 is the bottom (newest messages)
-                            messagesContainer.value.scrollTop = 0
-                        }
+                    // A non-immediate scrollToBottom() is a genuine request too: the
+                    // FIRST synchronous snap must always run (returning from search,
+                    // a jump back to live, auto-refresh near the bottom). ONLY the
+                    // later retries that chase media growth are guarded, so an
+                    // opening-snap retry cannot pull back a reader who scrolled up.
+                    const doScroll = (retry = false) => {
+                        if (!messagesContainer.value) return
+                        if (retry && movedAwayFromBottom()) return
+                        // With flex-col-reverse: scrollTop=0 is the bottom (newest messages)
+                        messagesContainer.value.scrollTop = 0
                     }
 
                     // Prime mobile scroll: briefly nudge scrollTop so the browser
@@ -19807,11 +19806,11 @@
                     const primeMobileScroll = () => {
                         if (!messagesContainer.value) return
                         const el = messagesContainer.value
-                        if (!immediate && movedAwayFromBottom()) return
+                        if (movedAwayFromBottom()) return
                         if (el.scrollHeight > el.clientHeight) {
                             el.scrollTop = -1
                             requestAnimationFrame(() => {
-                                if (el && (immediate || !movedAwayFromBottom())) el.scrollTop = 0
+                                if (el && !movedAwayFromBottom()) el.scrollTop = 0
                             })
                         }
                     }
@@ -19821,9 +19820,9 @@
                     } else {
                         // Multiple scroll attempts to handle dynamic content (images loading)
                         doScroll()
-                        requestAnimationFrame(doScroll)
-                        setTimeout(doScroll, 100)
-                        setTimeout(() => { doScroll(); primeMobileScroll(); }, 300)
+                        requestAnimationFrame(() => doScroll(true))
+                        setTimeout(() => doScroll(true), 100)
+                        setTimeout(() => { doScroll(true); primeMobileScroll(); }, 300)
                     }
                 }
 
