@@ -244,12 +244,28 @@ async function runDesktop(browser) {
   await page.waitForTimeout(250);
   let shown = await state(page);
   check('V1', 'mouse move brings the bars back', shown.controlsHidden === false && shown.topHidden === false);
-  // Tapping a visible clip pauses (the existing web regression).
+  // Android V8: an outside-disc tap only toggles the bars; it never pauses.
+  await page.mouse.move(200, 420);
+  await page.waitForTimeout(250);
   await page.mouse.click(200, 420);
   await page.waitForTimeout(450);
+  const tapped = await state(page);
+  check('V2', 'a clip tap outside the disc never pauses', tapped.paused === false, tapped.paused);
+  check('V2', 'an outside-disc tap toggles the bars', tapped.controlsHidden === true, tapped.controlsHidden);
+  // While playing the centre disc is hidden, so even a centre tap only toggles
+  // the bars, exactly like VideoPlayer.onSingleTapConfirmed.
+  await page.mouse.move(640, 400);
+  await page.waitForTimeout(250);
+  await page.mouse.click(640, 400);
+  await page.waitForTimeout(450);
+  const centreTap = await state(page);
+  check('V2', 'a centre tap while playing never pauses', centreTap.paused === false, centreTap.paused);
+  // Pause from the keyboard; the centre disc appears and the bars stay.
+  await page.locator('.lightbox-video-stage').focus();
+  await page.keyboard.press('k');
+  await page.waitForTimeout(350);
   const paused = await state(page);
-  check('V2', 'single click outside the centre pauses', paused.paused === true, paused.paused);
-  check('V2', 'pause shows the centre play', paused.centerHidden === false);
+  check('V2', 'pause shows the centre play', paused.paused === true && paused.centerHidden === false, [paused.paused, paused.centerHidden]);
   await page.waitForTimeout(3300);
   const pausedLong = await state(page);
   check('V2', 'paused bars stay after 3 s', pausedLong.controlsHidden === false && pausedLong.topHidden === false);

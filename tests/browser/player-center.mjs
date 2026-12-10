@@ -151,11 +151,12 @@ async function runDesktop(browser) {
   check('desktop: controls are visible right after opening', playing.controlsHidden === false, playing.controlsHidden);
   await screenshot(page, 'after-desktop-playing.png');
 
-  // A single click on the clip pauses it; the centre play button then appears.
-  await page.mouse.click(200, 420);
+  // Android V8: a clip tap only toggles the bars; the bottom bar pauses and
+  // then the centre play button appears.
+  await page.locator('.lightbox-video-btn[aria-label="Pause"]').click();
   await page.waitForTimeout(420);
   const paused = await videoState(page);
-  check('desktop: single clip click pauses', paused.paused === true, paused.paused);
+  check('desktop: bottom pause pauses the clip', paused.paused === true, paused.paused);
   await waitForCenter(page, false);
   await page.waitForTimeout(250);
   const shown = await videoState(page);
@@ -272,7 +273,7 @@ async function runDesktop(browser) {
   check('desktop: centre stays hidden while playing with controls back', hover.centerHidden === true, hover.centerHidden);
 
   // Paused: controls never auto-hide, and the play button stays.
-  await page.mouse.click(200, 420);
+  await page.locator('.lightbox-video-btn[aria-label="Pause"]').click();
   await page.waitForTimeout(420);
   await waitForCenter(page, false);
   const pausedStable = await videoState(page);
@@ -325,11 +326,11 @@ async function runMobile(browser) {
   const midX = Math.round(videoRect.x + videoRect.w / 2);
   const midY = Math.round(videoRect.y + videoRect.h / 2);
 
-  await page.touchscreen.tap(midX, midY);
+  await page.locator('.lightbox-video-btn[aria-label="Pause"]').tap();
   await page.waitForTimeout(420);
   await waitForCenter(page, false);
   const paused = await videoState(page);
-  check('mobile: single tap pauses', paused.paused === true, paused.paused);
+  check('mobile: bottom pause pauses', paused.paused === true, paused.paused);
   check('mobile: centre play appears after tap pause', paused.centerHidden === false, paused.centerHidden);
   check('mobile: centre play is 64 px', paused.centerWidth === 64, paused.centerWidth);
   check('mobile: centre play does not overlap the bottom bar', !paused.controlsRect || paused.centerRect.bottom < paused.controlsRect.top, { center: paused.centerRect, controls: paused.controlsRect });
@@ -362,13 +363,14 @@ async function runMobile(browser) {
   check('mobile: right double tap keeps centre hidden', mobileRight.centerHidden === true, mobileRight.centerHidden);
   check('mobile: double tap does not page-zoom', mobileRight.zoom === 1, mobileRight.zoom);
 
-  // Auto-hide on touch playback: tap the clip to pause, tap the centre play
-  // to resume, then the bars hide after ~3 s; the centre stays hidden.
-  await page.touchscreen.tap(Math.round(videoRect.x + videoRect.w / 2), midY);
+  // Auto-hide on touch playback: a clip tap only toggles the bars; keyboard
+  // pause shows the centre, then the centre play resumes and the bars hide.
+  await page.locator('.lightbox-video-stage').focus();
+  await page.keyboard.press('k');
   await page.waitForTimeout(420);
   await waitForCenter(page, false);
   const tapPaused = await videoState(page);
-  check('mobile: single tap after the double tap pauses', tapPaused.paused === true, tapPaused.paused);
+  check('mobile: keyboard pause shows the centre', tapPaused.paused === true, tapPaused.paused);
   check('mobile: centre play appears on that pause', tapPaused.centerHidden === false, tapPaused.centerHidden);
   await page.touchscreen.tap(Math.round(buttonRect.x), Math.round(buttonRect.y));
   await page.waitForTimeout(420);

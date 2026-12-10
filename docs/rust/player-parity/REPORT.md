@@ -36,7 +36,7 @@ pointer patches. The player now has:
 - the Desktop keyboard map Space/K/J/L/←/→/M/F/Esc/Alt+Enter/0–9, with a
   context guard.
 
-**Final browser suite: `PLAYER PARITY: OK 143/143`.** All four existing
+**Final browser suite: `PLAYER PARITY: OK 145/145`.** All four existing
 player/download/smoke/http regressions remain green (see §6).
 
 ## 2. Sources and method
@@ -124,9 +124,11 @@ transform never scales them.
 
 ### 3.4 Playback (`P1`–`P16`)
 
-- Autoplay with a blocked-play hint and centre Play; pause/resume from center,
-  bar and clip; waiting spinner; `playing` clears it; error card with Retry;
-  ended -> centre Play and replay from 0; paused seeks stay paused.
+- Autoplay with a blocked-play hint and centre Play; pause/resume from the
+  visible centre disc, the bar and Space/K; a clip tap only toggles the bars
+  and never pauses a playing clip (Android `onSingleTapConfirmed`); waiting
+  spinner; `playing` clears it; error card with Retry; ended -> centre Play
+  and replay from 0; paused seeks stay paused.
 - Mute + volume survive clip changes; mobile hides the volume slider but keeps
   the mute button. Fullscreen uses the stage's Fullscreen API and keeps the
   custom bottom layer; `webkitEnterFullscreen` remains the iOS fallback.
@@ -170,7 +172,7 @@ and acceptance text are in SPEC; this table maps rows to the browser run.
 | X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15, X16 | **platform limit / decision** as marked in SPEC | no fake controls; share = OS share/copy; one file = no quality; no subtitle sidecars; browser PiP; orientation left to OS; no saved positions; Android rewind omitted |
 
 Browser assertions are grouped by the same IDs printed in the run
-(`[L5]`, `[V1]`, `[G10]`, `[P10]`, …). The count is 143 because each SPEC row
+(`[L5]`, `[V1]`, `[G10]`, `[P10]`, …). The count is 145 because each SPEC row
 can have more than one assertion (e.g. layout, no-overlap and 44 px checks).
 
 ## 5. Images and links
@@ -205,10 +207,10 @@ not the main worktree):
 | `cargo fmt --check` | PASS |
 | `cargo clippy --all-targets -- -D warnings` | PASS |
 | `cargo test --lib` | **158 passed; 0 failed** |
-| `tests/browser/player-parity.mjs` (new) | **143/143 PASS** |
+| `tests/browser/player-parity.mjs` (new) | **145/145 PASS** |
 | `tests/browser/player-center.mjs` | **90/90 PASS** |
 | `tests/browser/video-zoom.mjs` | **76/76 PASS** |
-| `tmp/player-doubletap/test-doubletap.js` (existing 51) | **51/51 PASS** |
+| `tmp/player-doubletap/test-doubletap.js` (existing 51 + 1 tap-parity) | **52/52 PASS** |
 | download UX test (private fixture) | **9/9 PASS** |
 | `tests/browser/smoke.mjs` | **10/10 PASS** |
 | HTTP replay with updated body | **37/37 PASS** |
@@ -216,9 +218,9 @@ not the main worktree):
 
 Real `/` response and fixture:
 
-- template `web/templates/index.html`: **1,582,924 bytes**
-- real viewer `GET /` response: **1,582,859 bytes**
-- `tests/http-cases/http/01-index.body`: **1,582,859 bytes** (captured from the
+- template `web/templates/index.html`: **1,584,082 bytes**
+- real viewer `GET /` response: **1,584,017 bytes**
+- `tests/http-cases/http/01-index.body`: **1,584,017 bytes** (captured from the
   final viewer, not hand-edited); the 65-byte difference is the three
   serve-time placeholders (empty themes + media-open JSON), as before.
 
@@ -231,7 +233,8 @@ drives pointer/touch/keyboard/fullscreen/PiP with Playwright 1.63.0 Chromium
 - 3.3 s auto-hide, mouse restore, paused 3.3 s persistence, seek hold
   persistence, menu hold, Escape menu close;
 - hidden-bar clip tap (pointer already stationary) shows chrome without
-  pausing, then seek/zoom guards, 3×, pan, clamp, long-press 2×, speed 1.5/2/1,
+  pausing; outside-disc and playing-centre taps never pause; paused centre
+  disc toggles playback, then seek/zoom guards, 3×, pan, clamp, long-press 2×, speed 1.5/2/1,
   loop 120 s/5 s, PiP supported/unsupported, fullscreen F/Alt+Enter/Esc,
   waiting spinner, end/replay;
 - K/Space/J/L/M/F/Esc/0/5/arrows/input guard;
@@ -376,7 +379,7 @@ README.
 - Rebase/merge surface is template/i18n/docs/tests only; no Rust conflict
   expected. If another branch changes the template or i18n key set, resolve by
   keeping this player layer and re-capture the HTTP body.
-- The commit includes the SPEC, report, screenshots and the 143-check suite.
+- The commit includes the SPEC, report, screenshots and the 145-check suite.
   `01-index.body` is from the final viewer response, so HTTP replay remains a
   true snapshot test.
 - Not deployed, not pushed, no production data touched.
