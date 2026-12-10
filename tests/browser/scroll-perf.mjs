@@ -30,6 +30,7 @@
 //   SCROLL_CPU_PROFILE     default 0; 1 profiles round 1 through CDP
 //   SCROLL_OPEN_SAMPLE_MS  default 1200; open-probe ends this long after first row
 //   SCROLL_OPEN_TARGET_ROWS default 140 (display only; the curve records rows)
+//   SCROLL_DISABLE_RIC     default 0; 1 removes requestIdleCallback to test the setTimeout fallback
 //   VIEWER_USERNAME / VIEWER_PASSWORD  default admin / testpass
 //
 // Exit code 0 when the probe collected every round; it prints a Markdown
@@ -55,6 +56,7 @@ const WHEEL_INTERVAL = Number(process.env.SCROLL_WHEEL_INTERVAL || 180);
 const LABEL = process.env.SCROLL_LABEL || 'run';
 const OUT_DIR = resolve(process.env.SCROLL_OUT || resolve(ROOT, 'tmp/scroll-perf'));
 const CPU_PROFILE = (process.env.SCROLL_CPU_PROFILE ?? '0') !== '0';
+const DISABLE_RIC = (process.env.SCROLL_DISABLE_RIC ?? '0') !== '0';
 const OPEN_SAMPLE_MS = Number(process.env.SCROLL_OPEN_SAMPLE_MS || 1200);
 const OPEN_TARGET_ROWS = Number(process.env.SCROLL_OPEN_TARGET_ROWS || 140);
 const EXTRA_CSS = process.env.SCROLL_EXTRA_CSS || '';
@@ -796,6 +798,12 @@ async function main() {
   const viewer = await startViewerIfNeeded();
   const browser = await chromium.launch({ headless: true });
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  if (DISABLE_RIC) {
+    await page.addInitScript(() => {
+      try { delete window.requestIdleCallback; } catch (e) { window.requestIdleCallback = undefined; }
+      try { delete window.cancelIdleCallback; } catch (e) { window.cancelIdleCallback = undefined; }
+    });
+  }
   page.on('pageerror', (e) => console.error('[pageerror]', e.message));
   page.on('console', (m) => {
     if (m.type() === 'error') console.error('[console.error]', m.text().slice(0, 300));

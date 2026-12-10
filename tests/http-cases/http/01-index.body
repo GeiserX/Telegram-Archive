@@ -12752,16 +12752,27 @@
                 const INITIAL_PREFETCH_CHUNK = 50
                 let initialPrefetchSeq = 0
                 let initialPrefetchTimer = null
+                let initialPrefetchViaIdle = false
                 let initialPrefetching = false
                 const cancelInitialWindowPrefetch = () => {
                     initialPrefetchSeq++
                     initialPrefetching = false
                     if (initialPrefetchTimer != null) {
-                        try {
-                            if (typeof cancelIdleCallback === 'function') cancelIdleCallback(initialPrefetchTimer)
-                        } catch (e) { /* not an idle handle */ }
-                        clearTimeout(initialPrefetchTimer)
+                        // The idle and timeout handle spaces are separate: passing
+                        // an idle handle to clearTimeout (or vice versa) can cancel
+                        // an unrelated browser timer. Cancel only via the API that
+                        // created the handle.
+                        if (initialPrefetchViaIdle) {
+                            try {
+                                if (typeof cancelIdleCallback === 'function') {
+                                    cancelIdleCallback(initialPrefetchTimer)
+                                }
+                            } catch (e) { /* callback will still see a stale seq */ }
+                        } else {
+                            clearTimeout(initialPrefetchTimer)
+                        }
                         initialPrefetchTimer = null
+                        initialPrefetchViaIdle = false
                     }
                 }
 
@@ -18665,11 +18676,14 @@
                     const seq = initialPrefetchSeq
                     const run = () => {
                         initialPrefetchTimer = null
+                        initialPrefetchViaIdle = false
                         void prefetchTimelineWindow(version, seq)
                     }
                     if (typeof requestIdleCallback === 'function') {
+                        initialPrefetchViaIdle = true
                         initialPrefetchTimer = requestIdleCallback(run, { timeout: 400 })
                     } else {
+                        initialPrefetchViaIdle = false
                         initialPrefetchTimer = setTimeout(run, 150)
                     }
                 }
@@ -19554,6 +19568,7 @@
                 const chatSearchInput = ref(null)
                 const chatSearchButton = ref(null)
                 const openChatSearch = async () => {
+                    cancelInitialWindowPrefetch()
                     chatSearchOpen.value = true
                     chatSearchListOpen.value = false
                     await nextTick()
@@ -19573,6 +19588,9 @@
                     }
                     await nextTick()
                     chatSearchButton.value?.focus()
+                    // Re-arm the first-window fill if the timeline is still the
+                    // normal one; filtered/deleted views reload it themselves.
+                    scheduleInitialWindowPrefetch()
                 }
                 // An empty field folds back to its icon when focus leaves the search
                 // (the field and its close button); one holding a query stays open, so
@@ -19767,8 +19785,18 @@
                 const scrollToBottom = (immediate = false) => {
                     if (!messagesContainer.value) return
 
+                    const movedAwayFromBottom = () =>
+                        !!messagesContainer.value &&
+                        messagesContainer.value.scrollTop < -STICK_TO_BOTTOM_PX
+
                     const doScroll = () => {
                         if (messagesContainer.value) {
+                            // The immediate call is a genuine "go to latest". The
+                            // delayed retries only chase media that grew after the
+                            // first snap; if the reader has already scrolled up,
+                            // those retries must not pull the pane back to the
+                            // bottom (e.g. scrolling within 300 ms of opening).
+                            if (!immediate && movedAwayFromBottom()) return
                             // With flex-col-reverse: scrollTop=0 is the bottom (newest messages)
                             messagesContainer.value.scrollTop = 0
                         }
@@ -19779,10 +19807,11 @@
                     const primeMobileScroll = () => {
                         if (!messagesContainer.value) return
                         const el = messagesContainer.value
+                        if (!immediate && movedAwayFromBottom()) return
                         if (el.scrollHeight > el.clientHeight) {
                             el.scrollTop = -1
                             requestAnimationFrame(() => {
-                                if (el) el.scrollTop = 0
+                                if (el && (immediate || !movedAwayFromBottom())) el.scrollTop = 0
                             })
                         }
                     }

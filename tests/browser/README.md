@@ -189,7 +189,8 @@ Variables: `SCROLL_URL`, `SCROLL_BINARY`, `SCROLL_CHAT_TITLE` (default
 `Profile Chat 1`), `SCROLL_ROUNDS`, `SCROLL_WHEELS`, `SCROLL_WHEEL_PX`,
 `SCROLL_WHEEL_INTERVAL`, `SCROLL_LABEL`, `SCROLL_OUT`, `SCROLL_CPU_PROFILE`,
 `SCROLL_OPEN_SAMPLE_MS` (default 1200), `SCROLL_OPEN_TARGET_ROWS` (default
-140), `SCROLL_MIN_ROWS`. See `docs/rust/viewer-scroll/REPORT.md` for the
+140), `SCROLL_DISABLE_RIC` (1 tests the setTimeout fallback),
+`SCROLL_MIN_ROWS`. See `docs/rust/viewer-scroll/REPORT.md` for the
 measured baseline, B1/B2 A/B and the acceptance targets.
 
 ## Full Telegram player parity
