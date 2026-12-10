@@ -115,11 +115,17 @@ async function screenshot(page, name) {
 }
 
 async function zoomTo(page, scale, timeout = 5000) {
+  // Wait for the computed transform too: the .22 s CSS transition must finish
+  // before measuring the picture size or the next zoom origin.
   await waitFor(page, (expected) => {
     const v = document.querySelector('.lightbox-video-stage video');
-    return !!v && v.style.transform === `scale(${expected})`;
+    if (!v || v.style.transform !== `scale(${expected})`) return false;
+    const matrix = getComputedStyle(v).transform;
+    if (expected === 1) return matrix === 'none' || matrix === 'matrix(1, 0, 0, 1, 0, 0)';
+    const values = (matrix.match(/matrix\(([^)]+)\)/) || [])[1];
+    return !!values && Math.abs(parseFloat(values.split(',')[0]) - expected) < 0.01;
   }, timeout, scale);
-  await page.waitForTimeout(260);
+  await page.waitForTimeout(120);
 }
 
 function assertScale(s, scale, label) {

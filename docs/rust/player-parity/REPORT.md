@@ -36,7 +36,7 @@ pointer patches. The player now has:
 - the Desktop keyboard map Space/K/J/L/←/→/M/F/Esc/Alt+Enter/0–9, with a
   context guard.
 
-**Final browser suite: `PLAYER PARITY: OK 145/145`.** All four existing
+**Final browser suite: `PLAYER PARITY: OK 147/147`.** All four existing
 player/download/smoke/http regressions remain green (see §6).
 
 ## 2. Sources and method
@@ -126,7 +126,11 @@ transform never scales them.
 
 - Autoplay with a blocked-play hint and centre Play; pause/resume from the
   visible centre disc, the bar and Space/K; a clip tap only toggles the bars
-  and never pauses a playing clip (Android `onSingleTapConfirmed`); waiting
+  and never pauses a playing clip (Android `onSingleTapConfirmed`). The tap
+  action reads the visibility captured at pointerdown, so the synthetic
+  `mousemove` a touch browser emits after a tap cannot turn a hidden-bar
+  reveal into a hide; video zoom origins use the untransformed layout box so
+  a tap during the reset animation cannot shift them. Waiting
   spinner; `playing` clears it; error card with Retry; ended -> centre Play
   and replay from 0; paused seeks stay paused.
 - Mute + volume survive clip changes; mobile hides the volume slider but keeps
@@ -172,7 +176,7 @@ and acceptance text are in SPEC; this table maps rows to the browser run.
 | X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15, X16 | **platform limit / decision** as marked in SPEC | no fake controls; share = OS share/copy; one file = no quality; no subtitle sidecars; browser PiP; orientation left to OS; no saved positions; Android rewind omitted |
 
 Browser assertions are grouped by the same IDs printed in the run
-(`[L5]`, `[V1]`, `[G10]`, `[P10]`, …). The count is 145 because each SPEC row
+(`[L5]`, `[V1]`, `[G10]`, `[P10]`, …). The count is 147 because each SPEC row
 can have more than one assertion (e.g. layout, no-overlap and 44 px checks).
 
 ## 5. Images and links
@@ -207,7 +211,7 @@ not the main worktree):
 | `cargo fmt --check` | PASS |
 | `cargo clippy --all-targets -- -D warnings` | PASS |
 | `cargo test --lib` | **158 passed; 0 failed** |
-| `tests/browser/player-parity.mjs` (new) | **145/145 PASS** |
+| `tests/browser/player-parity.mjs` (new) | **147/147 PASS** |
 | `tests/browser/player-center.mjs` | **90/90 PASS** |
 | `tests/browser/video-zoom.mjs` | **76/76 PASS** |
 | `tmp/player-doubletap/test-doubletap.js` (existing 51 + 1 tap-parity) | **52/52 PASS** |
@@ -218,9 +222,9 @@ not the main worktree):
 
 Real `/` response and fixture:
 
-- template `web/templates/index.html`: **1,584,082 bytes**
-- real viewer `GET /` response: **1,584,017 bytes**
-- `tests/http-cases/http/01-index.body`: **1,584,017 bytes** (captured from the
+- template `web/templates/index.html`: **1,585,459 bytes**
+- real viewer `GET /` response: **1,585,394 bytes**
+- `tests/http-cases/http/01-index.body`: **1,585,394 bytes** (captured from the
   final viewer, not hand-edited); the 65-byte difference is the three
   serve-time placeholders (empty themes + media-open JSON), as before.
 
@@ -379,7 +383,7 @@ README.
 - Rebase/merge surface is template/i18n/docs/tests only; no Rust conflict
   expected. If another branch changes the template or i18n key set, resolve by
   keeping this player layer and re-capture the HTTP body.
-- The commit includes the SPEC, report, screenshots and the 145-check suite.
+- The commit includes the SPEC, report, screenshots and the 147-check suite.
   `01-index.body` is from the final viewer response, so HTTP replay remains a
   true snapshot test.
 - Not deployed, not pushed, no production data touched.
