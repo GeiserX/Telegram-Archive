@@ -517,9 +517,11 @@ throttled usually shows a growing pending count and `.part` files whose mtimes
 stop moving. `FLOOD_PREMIUM_WAIT` is Telegram's normal free-account download
 throttle; it is not a bug. The Rust build absorbs it in place (single flood
 budget) and the parallel path gives each chunk to its own sender connection.
-Do not raise everything at once: A/B `PARALLEL_DOWNLOAD_CONNECTIONS` 2 vs 4
-first, and check that completed `.part` files keep growing (`Batch checkpoint`
-lines and `status --json`).
+Do not raise everything at once: the 2026-12-10 A/B in
+`docs/rust/backup-speed/REPORT.md` showed 2 vs 4 dedicated senders both at
+~0.187 MB/s, and Python 9.11 measured 0.183–0.194 MB/s on the same account/proxy.
+That is an external Telegram-path limit, not a reason to add connections. Keep
+2, or temporarily set `PARALLEL_DOWNLOAD_ENABLED=false` to reduce flood noise.
 
 ## Known ignored or divergent environment variables
 

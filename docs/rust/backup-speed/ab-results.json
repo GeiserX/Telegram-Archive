@@ -1,0 +1,110 @@
+{
+  "date_utc": "2026-12-10",
+  "account": {
+    "premium": false,
+    "restricted": false,
+    "note": "get_me() from a private session copy while production backup was stopped"
+  },
+  "environment": {
+    "proxy": "socks5://192.168.31.10:7891",
+    "telegram_image": "localhost/drumsergio/telegram-archive:9.11.0",
+    "telethon": "1.46.0",
+    "rust": "rust15 (2 independent sender connection(s))",
+    "production_env": {
+      "PARALLEL_DOWNLOAD_ENABLED": "true",
+      "PARALLEL_DOWNLOAD_CONNECTIONS": "2",
+      "PARALLEL_DOWNLOAD_PART_SIZE_KB": "512",
+      "PARALLEL_DOWNLOAD_MIN_SIZE_MB": "20",
+      "MEDIA_FLOOD_SLEEP_THRESHOLD": "60"
+    }
+  },
+  "runs": [
+    {
+      "mode": "rust_parallel_2",
+      "source": "user production A/B rust15",
+      "seconds": 600,
+      "bytes": 112000000,
+      "mb_per_s": 0.187,
+      "floods": 68
+    },
+    {
+      "mode": "rust_parallel_4",
+      "source": "user production A/B rust15",
+      "seconds": 600,
+      "bytes": 112000000,
+      "mb_per_s": 0.187,
+      "floods": 121
+    },
+    {
+      "mode": "python_parallel_2_512k",
+      "source": "docs/rust/backup-speed harness, private session",
+      "seconds": 600.02,
+      "bytes": 116391936,
+      "mb_per_s": 0.194,
+      "requests": 224,
+      "floods": 74
+    },
+    {
+      "mode": "python_single_default_256k",
+      "source": "docs/rust/backup-speed harness, private session",
+      "seconds": 600.0,
+      "bytes": 109576192,
+      "mb_per_s": 0.1826,
+      "requests": 419,
+      "floods": 4
+    },
+    {
+      "mode": "python_parallel_4_512k",
+      "source": "docs/rust/backup-speed harness, private session",
+      "seconds": 300.01,
+      "bytes": 89128960,
+      "mb_per_s": 0.2971,
+      "requests": 174,
+      "floods": 64,
+      "note": "first 4 min about 0.20 MB/s; last 20 s burst 15.7 MB with no new floods"
+    },
+    {
+      "mode": "rust_private_2_idle_first_5m",
+      "source": "current branch private binary/DB",
+      "seconds": 300,
+      "bytes": 115343360,
+      "mb_per_s": 0.384,
+      "floods": 0
+    },
+    {
+      "mode": "rust_private_2_second_5m",
+      "source": "current branch private binary/DB",
+      "seconds": 300,
+      "bytes": 37748736,
+      "mb_per_s": 0.126,
+      "floods": 0
+    },
+    {
+      "mode": "rust_production_after_restart",
+      "source": "docker exec /proc/net/dev + .part",
+      "seconds": 300,
+      "rx_bytes": 19233600,
+      "mb_per_s": 0.0641,
+      "floods": 0,
+      "note": "0 read errors in this window"
+    }
+  ],
+  "proxy_control": {
+    "proof_ovh_socks5_7891_mb_per_s": 1.24,
+    "proof_ovh_socks5_7893_mb_per_s": 1.09,
+    "proof_ovh_direct_mb_per_s": 0.132,
+    "telegram_direct_tcp": "blocked"
+  },
+  "python_db_check": {
+    "2026-12-01_rows": 1278,
+    "2026-12-01_bytes": 212050179951,
+    "mtime_same_day_rows": 1278,
+    "note": "download_date matches file mtime by day, so the historical bytes are not bookkeeping-only"
+  },
+  "safety": {
+    "production_backup_stopped_utc": "2026-12-10T10:52:00Z",
+    "production_backup_restored_utc": "2026-12-10T11:45:08Z",
+    "private_session_deleted": true,
+    "production_db_modified": false
+  }
+}
