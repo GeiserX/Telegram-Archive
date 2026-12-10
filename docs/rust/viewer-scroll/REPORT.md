@@ -437,3 +437,14 @@ click→首行、首行后 0/100/300/1000 ms 的 `rows/scrollHeight/thumb`、
 - 若必须“首帧即最终滚动条”，可回退到 B1：首屏 `limit=MESSAGE_WINDOW_LIMIT`，
   但要接受打开 long task 178 ms（本 fixture）和更大的生产风险。回滚 B2 只需
   移除 `scheduleInitialWindowPrefetch` 调用与相关函数；或 revert 本轮 commit。
+
+## 10. B2 生产验证（viewer rust20，2026-12-11）
+
+- 镜像 `telegram-archive-rust:9.13.0-rust20`（`397fa9c51eb8`）；仅 viewer 切 rust20，backup 保持 rust15；compose 备份 `compose.yaml.rust20-pre.bak`；生产 `/` = **1,602,628 B**，viewer ERROR 0。
+- 真实 116k 聊天（BJ核心仓，相册密集）：
+  - 首行 1,209 ms；首行后滚动条采样：+24 ms 8 行/4,012 px/thumb 0.186；+253 ms 12 行/6,370/0.117；+358 ms 21 行/10,622/0.070；此后稳定。
+  - **在首行后约 358 ms 达到最终滚动条长度**，只发生一次 thumb 0.186→0.070 的收缩；没有 Tailwind style rebuild（观察期 0 次）。
+  - 稳定后 40 次向上滚轮：p50 16.7 ms、p95 **17.7 ms**、max **85.6 ms**、long task 5 个/总 303 ms/最大 **80 ms**；无 >150 ms。
+  - 该聊天是相册密集聊天，140 条 raw messages 只渲染 **21 个 `.message-row`**（大量相册合并）；scrollHeight/thumb 才是滚动条指标，不能用行数代替。
+- 取舍：B2 有一次约 0.3 s 的可见 thumb 收缩，但不再在向上翻页过程中增长；B1 可做到首行即 140 行、零收缩，但本 fixture 打开 long task 178 ms，生产相册聊天风险更高。因此保留 B2。
+- 证据：本轮生产采样为 `tmp/prod-perf/scroll-b2-prod.json`（初版采样未等到稳定点）；稳定点数据见本节。后续若要让首帧零收缩，走 B1 并重新测生产打开长任务。
