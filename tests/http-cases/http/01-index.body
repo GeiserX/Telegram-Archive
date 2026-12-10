@@ -13236,6 +13236,10 @@
                 let lightboxLastTap = null
                 let lightboxTapDown = null
                 let lightboxTapSuppressedUntil = 0
+                // Captured at pointerdown: mobile browsers synthesise a
+                // mousemove after a tap, which would otherwise show the bars
+                // before the click and make the click hide them again.
+                let lightboxTapStartedHidden = false
                 // Android's canDoubleTap also refuses a double tap within 500 ms
                 // of the clip being set (lastPhotoSetTime).
                 let lightboxVideoReadyAt = 0
@@ -22408,14 +22412,23 @@
                         return
                     }
                     const video = lightboxVideo.value
-                    if (!video) return
-                    const rect = video.getBoundingClientRect()
-                    if (rect.width > 0) {
-                        const pct = ((clientX - rect.left) / rect.width) * 100
+                    const stage = lightboxVideoStage.value
+                    if (!video || !stage) return
+                    // The layout box is centred in the stage. Using offsetWidth
+                    // instead of the transformed getBoundingClientRect keeps a
+                    // tap made during the reset animation from picking up the
+                    // shrinking scale and shifting the new zoom origin.
+                    const width = video.offsetWidth
+                    const height = video.offsetHeight
+                    const stageRect = stage.getBoundingClientRect()
+                    const left = stageRect.left + (stageRect.width - width) / 2
+                    const top = stageRect.top + (stageRect.height - height) / 2
+                    if (width > 0) {
+                        const pct = ((clientX - left) / width) * 100
                         lightboxVideoZoomOriginX.value = Math.max(0, Math.min(100, pct))
                     }
-                    if (rect.height > 0) {
-                        const pct = ((clientY - rect.top) / rect.height) * 100
+                    if (height > 0) {
+                        const pct = ((clientY - top) / height) * 100
                         lightboxVideoZoomOriginY.value = Math.max(0, Math.min(100, pct))
                     }
                     lightboxVideoZoom.value = LIGHTBOX_DOUBLE_TAP_ZOOM
@@ -22609,6 +22622,7 @@
                         cancelLightboxTap()
                         return
                     }
+                    lightboxTapStartedHidden = !lightboxVideoControlsVisible.value
                     lightboxTapDown = { t: performance.now(), x: event.clientX, y: event.clientY }
                 }
                 // One arbiter for the clip and the bare scrim. A single tap is
@@ -22676,6 +22690,13 @@
                 }
                 const onLightboxVideoClick = (event) => {
                     handleLightboxTap(event, 'video', () => {
+                        // A tap that started with the bars down always brings
+                        // them back, even if the browser's synthetic hover
+                        // already revealed them before the click.
+                        if (lightboxTapStartedHidden) {
+                            showLightboxVideoControls()
+                            return
+                        }
                         if (lightboxVideoMenuOpen.value) {
                             lightboxVideoMenuOpen.value = false
                             showLightboxVideoControls()

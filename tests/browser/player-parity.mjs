@@ -678,6 +678,15 @@ async function runMobile(browser) {
   });
   const midX = Math.round(rect.x + rect.w / 2);
   const midY = Math.round(rect.y + rect.h / 2);
+  // V8 on touch: the synthetic mousemove after a tap must not turn the
+  // hidden-bar reveal into a hide; the tap shows the chrome, never pauses.
+  await page.waitForTimeout(3400);
+  const mobileIdle = await state(page);
+  check('V8', 'mobile bars auto-hide after 3 s', mobileIdle.controlsHidden === true, mobileIdle.controlsHidden);
+  await page.touchscreen.tap(midX, midY);
+  await page.waitForTimeout(450);
+  const mobileHiddenTap = await state(page);
+  check('V8', 'mobile hidden tap shows the bars without pausing', mobileHiddenTap.controlsHidden === false && mobileHiddenTap.paused === false, [mobileHiddenTap.controlsHidden, mobileHiddenTap.paused]);
   await page.touchscreen.tap(midX, midY);
   await page.waitForTimeout(80);
   await page.touchscreen.tap(midX, midY);
