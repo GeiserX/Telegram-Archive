@@ -169,11 +169,13 @@ Expected output: `VIDEO DOUBLE TAP ZOOM: OK 76/76`.
 ## Chat scroll performance
 
 `scroll-perf.mjs` drives the real chat timeline in Chromium (1280×800): login,
-open a chat, then 3 rounds of 40 upward wheel steps (900 px every 180 ms). It
-reports rAF frame p50/p95/max, Event Timing long tasks, `/messages` resource
-time/payload, DOM rows, window trims, element-anchor drift, window continuity,
-and (with `SCROLL_CPU_PROFILE=1`) CDP CPU hotspots. Results go to
-`tmp/scroll-perf/`.
+open a chat, then 3 rounds of 40 upward wheel steps (900 px every 180 ms). Before
+the wheel phase it also probes **open**: click-to-first-row time, row count /
+`scrollHeight` / thumb ratio at first row and +100/+300/+1000 ms, the first
+full-window moment, and open long tasks. The wheel phase reports rAF frame
+p50/p95/max, Event Timing long tasks, `/messages` resource time/payload, DOM
+rows, window trims, element-anchor drift, window continuity, and (with
+`SCROLL_CPU_PROFILE=1`) CDP CPU hotspots. Results go to `tmp/scroll-perf/`.
 
 ```bash
 BACKUP_PATH=$PWD/tmp/ta-data/backups \
@@ -186,8 +188,10 @@ node tests/browser/scroll-perf.mjs
 Variables: `SCROLL_URL`, `SCROLL_BINARY`, `SCROLL_CHAT_TITLE` (default
 `Profile Chat 1`), `SCROLL_ROUNDS`, `SCROLL_WHEELS`, `SCROLL_WHEEL_PX`,
 `SCROLL_WHEEL_INTERVAL`, `SCROLL_LABEL`, `SCROLL_OUT`, `SCROLL_CPU_PROFILE`,
-`SCROLL_MIN_ROWS`. See `docs/rust/viewer-scroll/REPORT.md` for the measured
-baseline and the acceptance targets.
+`SCROLL_OPEN_SAMPLE_MS` (default 1200), `SCROLL_OPEN_TARGET_ROWS` (default
+140), `SCROLL_DISABLE_RIC` (1 tests the setTimeout fallback),
+`SCROLL_MIN_ROWS`. See `docs/rust/viewer-scroll/REPORT.md` for the
+measured baseline, B1/B2 A/B and the acceptance targets.
 
 ## Full Telegram player parity
 

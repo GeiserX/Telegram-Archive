@@ -28,6 +28,9 @@
 //   SCROLL_LABEL           default "run" (used in the output file name)
 //   SCROLL_OUT             output directory, default <repo>/tmp/scroll-perf
 //   SCROLL_CPU_PROFILE     default 0; 1 profiles round 1 through CDP
+//   SCROLL_OPEN_SAMPLE_MS  default 1200; open-probe ends this long after first row
+//   SCROLL_OPEN_TARGET_ROWS default 140 (display only; the curve records rows)
+//   SCROLL_DISABLE_RIC     default 0; 1 removes requestIdleCallback to test the setTimeout fallback
 //   VIEWER_USERNAME / VIEWER_PASSWORD  default admin / testpass
 //
 // Exit code 0 when the probe collected every round; it prints a Markdown
@@ -53,6 +56,9 @@ const WHEEL_INTERVAL = Number(process.env.SCROLL_WHEEL_INTERVAL || 180);
 const LABEL = process.env.SCROLL_LABEL || 'run';
 const OUT_DIR = resolve(process.env.SCROLL_OUT || resolve(ROOT, 'tmp/scroll-perf'));
 const CPU_PROFILE = (process.env.SCROLL_CPU_PROFILE ?? '0') !== '0';
+const DISABLE_RIC = (process.env.SCROLL_DISABLE_RIC ?? '0') !== '0';
+const OPEN_SAMPLE_MS = Number(process.env.SCROLL_OPEN_SAMPLE_MS || 1200);
+const OPEN_TARGET_ROWS = Number(process.env.SCROLL_OPEN_TARGET_ROWS || 140);
 const EXTRA_CSS = process.env.SCROLL_EXTRA_CSS || '';
 const MANAGE_VIEWER = (process.env.SCROLL_MANAGE_VIEWER ?? '1') !== '0';
 const USERNAME = process.env.VIEWER_USERNAME || 'admin';
@@ -156,7 +162,109 @@ async function openChat(page) {
   await rows.first().waitFor({ state: 'visible', timeout: TIMEOUT });
   const target = page.locator('.chat-row', { hasText: CHAT_TITLE }).first();
   await target.waitFor({ state: 'visible', timeout: TIMEOUT });
+
+  // Open probe: long tasks and scrollHeight from the click until the first
+  // rows have settled. This is the A/B signal for "scrollbar already final?"
+  await page.evaluate(() => {
+    const w = window;
+    w.__openProbe = { clickAt: null, firstRowAt: null, samples: [], longtasks: [], trace: [] };
+    w.__openProbeSample = (label) => {
+      const c = document.querySelector('.messages-scroll');
+      const sample = {
+        label,
+        t: performance.now(),
+        rows: document.querySelectorAll('.message-row').length,
+        scrollHeight: c?.scrollHeight ?? 0,
+        clientHeight: c?.clientHeight ?? 0,
+        scrollTop: c?.scrollTop ?? 0,
+        thumb: c && c.scrollHeight ? c.clientHeight / c.scrollHeight : null,
+      };
+      w.__openProbe.samples.push(sample);
+      return sample;
+    };
+    const observer = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        w.__openProbe.longtasks.push({ start: entry.startTime, duration: entry.duration, name: entry.name });
+      }
+    });
+    observer.observe({ type: 'longtask', buffered: false });
+    w.__openProbeObserver = observer;
+  });
+  const clickAt = await page.evaluate(() => {
+    window.__openProbe.clickAt = performance.now();
+    return window.__openProbe.clickAt;
+  });
   await target.click();
+  await page.waitForFunction(
+    () => document.querySelectorAll('.message-row').length > 0,
+    null,
+    { timeout: TIMEOUT },
+  );
+  const first = await page.evaluate(() => {
+    const sample = window.__openProbeSample('firstRow');
+    window.__openProbe.firstRowAt = sample.t;
+    const container = document.querySelector('.messages-scroll');
+    if (container) {
+      window.__openProbe.trace.push({
+        label: 'firstRow', t: sample.t, rows: sample.rows,
+        scrollHeight: sample.scrollHeight, thumb: sample.thumb,
+      });
+      let lastRows = sample.rows;
+      const traceObserver = new MutationObserver(() => {
+        const rows = document.querySelectorAll('.message-row').length;
+        if (rows === lastRows) return;
+        lastRows = rows;
+        window.__openProbe.trace.push({
+          label: 'rowsChanged',
+          t: performance.now(),
+          rows,
+          scrollHeight: container.scrollHeight,
+          thumb: container.scrollHeight ? container.clientHeight / container.scrollHeight : null,
+        });
+      });
+      traceObserver.observe(container, { childList: true, subtree: true });
+      window.__openProbeTraceObserver = traceObserver;
+    }
+    return sample;
+  });
+  for (const delay of [100, 300, 1000]) {
+    const wait = first.t + delay - Number(await page.evaluate(() => performance.now()));
+    if (wait > 0) await sleep(wait);
+    await page.evaluate((label) => window.__openProbeSample(label), `+${delay}ms`);
+  }
+  const settle = Math.max(0, first.t + OPEN_SAMPLE_MS - Number(await page.evaluate(() => performance.now())));
+  if (settle > 0) await sleep(settle);
+  const open = await page.evaluate(() => {
+    window.__openProbeObserver?.disconnect();
+    window.__openProbeTraceObserver?.disconnect();
+    const p = window.__openProbe;
+    const click = p.clickAt;
+    const longtasks = p.longtasks.filter((e) => e.start >= click);
+    return {
+      clickAt: click,
+      firstRowAt: p.firstRowAt,
+      samples: p.samples,
+      trace: p.trace,
+      longTasks: {
+        count: longtasks.length,
+        total: longtasks.reduce((a, e) => a + e.duration, 0),
+        max: longtasks.length ? Math.max(...longtasks.map((e) => e.duration)) : 0,
+        entries: longtasks.map((e) => ({ start: e.start - click, duration: e.duration })),
+      },
+    };
+  });
+  open.firstRowMs = open.firstRowAt - open.clickAt;
+  const firstFull = open.trace.find((s) => s.rows >= OPEN_TARGET_ROWS);
+  open.full = firstFull || null;
+  open.fullAfterFirstMs = firstFull ? firstFull.t - open.firstRowAt : null;
+  open.firstRowHeight = open.samples.find((s) => s.label === 'firstRow')?.scrollHeight ?? null;
+  const byLabel = Object.fromEntries(open.samples.map((s) => [s.label, s]));
+  open.at = {
+    firstRow: byLabel.firstRow || null,
+    '100': byLabel['+100ms'] || null,
+    '300': byLabel['+300ms'] || null,
+    '1000': byLabel['+1000ms'] || null,
+  };
   await page.locator('.message-bubble').first().waitFor({ state: 'visible', timeout: TIMEOUT });
   await page.waitForFunction(
     () => document.querySelectorAll('.message-row').length >= 40,
@@ -164,6 +272,7 @@ async function openChat(page) {
     { timeout: TIMEOUT },
   );
   await sleep(800);
+  return open;
 }
 
 // In-page collectors. They are installed once per page; a round resets their
@@ -378,6 +487,33 @@ function summarizeRound(round) {
     anchorViolations: drifts.filter((d) => d > 2).length,
     tailwindUpdates: round.tailwind.updates,
     tailwindMs: round.tailwind.totalDuration,
+    openFirstRowMs: round.open.firstRowMs,
+    openRowsFirst: round.open.at.firstRow?.rows ?? null,
+    openRows100: round.open.at['100']?.rows ?? null,
+    openRows300: round.open.at['300']?.rows ?? null,
+    openRows1000: round.open.at['1000']?.rows ?? null,
+    openHeightFirst: round.open.at.firstRow?.scrollHeight ?? null,
+    openHeight100: round.open.at['100']?.scrollHeight ?? null,
+    openHeight300: round.open.at['300']?.scrollHeight ?? null,
+    openHeight1000: round.open.at['1000']?.scrollHeight ?? null,
+    openThumbFirst: round.open.at.firstRow?.thumb ?? null,
+    openThumb100: round.open.at['100']?.thumb ?? null,
+    openThumb300: round.open.at['300']?.thumb ?? null,
+    openThumb1000: round.open.at['1000']?.thumb ?? null,
+    openLongTasks: round.open.longTasks.count,
+    openLongTaskTotal: round.open.longTasks.total,
+    openLongTaskMax: round.open.longTasks.max,
+    openFullAfterFirstMs: round.open.fullAfterFirstMs,
+    openFullHeight: round.open.full?.scrollHeight ?? null,
+    openFirstRowHeight: round.open.firstRowHeight,
+    openScrollJumpPx: round.open.full && round.open.firstRowHeight != null
+      ? round.open.full.scrollHeight - round.open.firstRowHeight : null,
+    wheelRowsMin: round.wheel.rowsMin,
+    wheelRowsMax: round.wheel.rowsMax,
+    wheelHeightMin: round.wheel.scrollHeightMin,
+    wheelHeightMax: round.wheel.scrollHeightMax,
+    wheelThumbMin: round.wheel.thumbMin,
+    wheelThumbMax: round.wheel.thumbMax,
     layoutMs: round.metrics?.layoutMs ?? null,
     styleMs: round.metrics?.styleMs ?? null,
     scriptMs: round.metrics?.scriptMs ?? null,
@@ -403,6 +539,13 @@ function aggregate(summaries) {
     'rowsFinal', 'continuityGaps', 'oldestId', 'trims', 'trimRemovedRows', 'anchorMaxDrift', 'anchorViolations',
     'tailwindUpdates', 'tailwindMs',
     'layoutMs', 'styleMs', 'scriptMs', 'taskMs', 'layouts', 'styleRecalcs',
+    'openFirstRowMs', 'openRowsFirst', 'openRows100', 'openRows300', 'openRows1000',
+    'openHeightFirst', 'openHeight100', 'openHeight300', 'openHeight1000',
+    'openThumbFirst', 'openThumb100', 'openThumb300', 'openThumb1000',
+    'openLongTasks', 'openLongTaskTotal', 'openLongTaskMax',
+    'openFullAfterFirstMs', 'openFullHeight', 'openFirstRowHeight', 'openScrollJumpPx',
+    'wheelRowsMin', 'wheelRowsMax', 'wheelHeightMin', 'wheelHeightMax',
+    'wheelThumbMin', 'wheelThumbMax',
   ];
   const out = {};
   for (const key of keys) out[key] = median(summaries.map((s) => s[key]));
@@ -416,7 +559,7 @@ function fmt(value, digits = 1) {
 
 async function runRound(page, roundNo) {
   await loginIfNeeded(page);
-  await openChat(page);
+  const open = await openChat(page);
   await applyExtraCss(page);
   await installCollectors(page);
 
@@ -607,7 +750,15 @@ async function runRound(page, roundNo) {
     entries: collected.tw,
   };
 
-  const round = { round: roundNo, frames, longTasks, messages, dom: dofv, anchor, tailwind, metrics, rowGroups: collected.rowGroups };
+  const wheelSamples = samples.filter((s) => s.scrollHeightAfter > 0 && s.rowsAfter > 0);
+  const wheelRowsMin = wheelSamples.length ? Math.min(...wheelSamples.map((s) => s.rowsAfter)) : null;
+  const wheelRowsMax = wheelSamples.length ? Math.max(...wheelSamples.map((s) => s.rowsAfter)) : null;
+  const wheelHeightMin = wheelSamples.length ? Math.min(...wheelSamples.map((s) => s.scrollHeightAfter)) : null;
+  const wheelHeightMax = wheelSamples.length ? Math.max(...wheelSamples.map((s) => s.scrollHeightAfter)) : null;
+  const wheelThumbMin = wheelSamples.length ? Math.min(...wheelSamples.map((s) => (s.clientHeightAfter || 1) / s.scrollHeightAfter)) : null;
+  const wheelThumbMax = wheelSamples.length ? Math.max(...wheelSamples.map((s) => (s.clientHeightAfter || 1) / s.scrollHeightAfter)) : null;
+  const round = { round: roundNo, open, frames, longTasks, messages, dom: dofv, anchor, tailwind, metrics, rowGroups: collected.rowGroups,
+    wheel: { rowsMin: wheelRowsMin, rowsMax: wheelRowsMax, scrollHeightMin: wheelHeightMin, scrollHeightMax: wheelHeightMax, thumbMin: wheelThumbMin, thumbMax: wheelThumbMax } };
   round.summary = summarizeRound(round);
   return round;
 }
@@ -647,6 +798,12 @@ async function main() {
   const viewer = await startViewerIfNeeded();
   const browser = await chromium.launch({ headless: true });
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  if (DISABLE_RIC) {
+    await page.addInitScript(() => {
+      try { delete window.requestIdleCallback; } catch (e) { window.requestIdleCallback = undefined; }
+      try { delete window.cancelIdleCallback; } catch (e) { window.cancelIdleCallback = undefined; }
+    });
+  }
   page.on('pageerror', (e) => console.error('[pageerror]', e.message));
   page.on('console', (m) => {
     if (m.type() === 'error') console.error('[console.error]', m.text().slice(0, 300));
@@ -683,6 +840,27 @@ async function main() {
   console.log(`| metric | ${summaries.map((s) => `R${s.round}`).join(' | ')} | median |`);
   console.log(`| --- | ${summaries.map(() => '---:').join(' | ')} | ---: |`);
   const rowsToPrint = [
+    ['open first row (ms)', 'openFirstRowMs'],
+    ['open rows @first', 'openRowsFirst'],
+    ['open rows @100ms', 'openRows100'],
+    ['open rows @300ms', 'openRows300'],
+    ['open rows @1000ms', 'openRows1000'],
+    ['open scrollHeight @first', 'openHeightFirst'],
+    ['open scrollHeight @100ms', 'openHeight100'],
+    ['open scrollHeight @300ms', 'openHeight300'],
+    ['open scrollHeight @1000ms', 'openHeight1000'],
+    ['open 140 rows after first row (ms)', 'openFullAfterFirstMs'],
+    ['open height first / full', 'openFirstRowHeight'],
+    ['open height full', 'openFullHeight'],
+    ['open height jump (px)', 'openScrollJumpPx'],
+    ['open long tasks', 'openLongTasks'],
+    ['open long task max (ms)', 'openLongTaskMax'],
+    ['wheel rows min/max', 'wheelRowsMin'],
+    ['wheel rows max', 'wheelRowsMax'],
+    ['wheel scrollHeight min', 'wheelHeightMin'],
+    ['wheel scrollHeight max', 'wheelHeightMax'],
+    ['wheel thumb min', 'wheelThumbMin'],
+    ['wheel thumb max', 'wheelThumbMax'],
     ['frame p50 (ms)', 'frameP50'],
     ['frame p95 (ms)', 'frameP95'],
     ['frame max (ms)', 'frameMax'],
