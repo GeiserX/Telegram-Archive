@@ -165,3 +165,31 @@ node tests/browser/video-zoom.mjs
 ```
 
 Expected output: `VIDEO DOUBLE TAP ZOOM: OK 76/76`.
+
+## Full Telegram player parity
+
+`player-parity.mjs` is the acceptance suite for
+`docs/rust/player-parity/SPEC.md`: top/bottom action bars, 3 s auto-hide and
+pause/menu/seek persistence, ±10 s double taps and the 3×/pan/long-press
+gestures, speed/loop/PiP/fullscreen, error/retry, end/replay, the full keyboard
+map, GIFs, photo gestures, swipes/down-close, and the 390×844 touch layout. It
+uses the private video fixture with a >15 s clip, a ≤15 s clip, an animation
+and a missing/broken source:
+
+```bash
+ALLOW_ANONYMOUS_VIEWER=true \
+BACKUP_PATH=/tmp/opencode/player-parity/video/backups \
+TA_ASSETS_DIR="$PWD/web" \
+target/debug/telegram-archive viewer --host 127.0.0.1 --port 8947
+
+PARITY_URL=http://127.0.0.1:8947 \
+PARITY_SHOTS=$PWD/tmp/player-shots \
+node tests/browser/player-parity.mjs
+```
+
+Variables: `PARITY_URL`, `PARITY_CHAT`, `PARITY_MSG`, `PARITY_SHORT`,
+`PARITY_ERROR`, `PARITY_GIF`, `PARITY_PHOTO`, `PARITY_SHOTS`,
+`PARITY_TIMEOUT`. Expected output: `PLAYER PARITY: OK 143/143`. The fixture
+also needs the prepared animation/broken-file rows described in
+`docs/rust/player-parity/REPORT.md`; those live only in the private test copy,
+not in the repo.
