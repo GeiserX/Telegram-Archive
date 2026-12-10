@@ -147,3 +147,21 @@ node tests/browser/player-center.mjs
 Variables: `PLAYER_URL`, `PLAYER_CHAT`, `PLAYER_MSG` (120 s clip),
 `PLAYER_SHORT` (5 s clip), `PLAYER_SHOTS` (optional screenshot directory),
 `PLAYER_TIMEOUT`. Expected output: `PLAYER CENTRE: OK 90/90`.
+
+## Video double-tap zoom regression
+
+`video-zoom.mjs` covers Android PhotoViewer's double-tap fallback: the left and
+right thirds seek when a seek applies; the middle third, a short clip, the last
+10 s or hidden controls zoom the `<video>` to 3× around the tapped point; the
+next such double tap returns to 1×. The transform is on the video only, so the
+controls, centre play button, caption and arrows stay unscaled. It also checks
+that pictures still double-tap zoom to 3× and that closing/switching media resets
+the video zoom. Needs the same private video fixture as `player-center.mjs`:
+
+```bash
+PLAYER_URL=http://127.0.0.1:8943 \
+PLAYER_SHOTS=$PWD/tmp/player-shots \
+node tests/browser/video-zoom.mjs
+```
+
+Expected output: `VIDEO DOUBLE TAP ZOOM: OK 76/76`.

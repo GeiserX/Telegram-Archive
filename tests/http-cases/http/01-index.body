@@ -2702,6 +2702,7 @@
             align-items: center;
             justify-content: center;
             outline: none;
+            overflow: hidden;
             /* The stage spans the scrim but must not sit on top of the close,
                download and prev/next buttons. The clip and its controls opt
                back into hit testing individually. */
@@ -2727,6 +2728,8 @@
             max-width: 100vw;
             object-fit: contain;
             background: #000;
+            transform-origin: center center;
+            transition: transform .22s cubic-bezier(.2, .8, .2, 1);
         }
         @media (min-width: 640px) {
             .lightbox-video { max-width: 90vw; }
@@ -10791,6 +10794,7 @@
                 <video ref="lightboxVideo"
                     :src="getMediaUrl(lightboxMedia)"
                     class="lightbox-video"
+                    :style="lightboxVideoStyle"
                     playsinline preload="metadata" autoplay
                     @click.stop="onLightboxVideoClick"
                     @loadedmetadata="onLightboxVideoLoadedMetadata"
@@ -12913,6 +12917,12 @@
                 const lightboxVideoAutoplayBlocked = ref(false)
                 const lightboxVideoFullscreen = ref(false)
                 const lightboxVideoSeekToast = ref(null)
+                // Android PhotoViewer.onDoubleTap zooms to animateTo(3.0f).
+                // The transform lives on the <video> only, so the controls,
+                // caption and arrows keep their own normal, unscaled layout.
+                const lightboxVideoZoom = ref(1)
+                const lightboxVideoZoomOriginX = ref(50)
+                const lightboxVideoZoomOriginY = ref(50)
                 let lightboxVideoHideTimer = null
                 let lightboxVideoSeekToastTimer = null
                 // Android's GestureDetector waits its 300 ms double-tap
@@ -12920,6 +12930,9 @@
                 // an edge can cancel the first tap's action and seek instead.
                 const LIGHTBOX_DOUBLE_TAP_MS = 300
                 const LIGHTBOX_DOUBLE_TAP_SLOP = 100
+                // Android's PhotoViewer.onDoubleTap zoom step (animateTo(3.0f)),
+                // shared by pictures and videos so a double tap reads the same.
+                const LIGHTBOX_DOUBLE_TAP_ZOOM = 3
                 let lightboxTapTimer = null
                 let lightboxLastTap = null
                 let lightboxTapDown = null
@@ -12944,6 +12957,10 @@
                     lightboxVideoPlaying.value || lightboxVideoError.value ||
                     lightboxVideoLoading.value || !lightboxVideoControlsVisible.value
                 )
+                const lightboxVideoStyle = computed(() => ({
+                    transform: `scale(${lightboxVideoZoom.value})`,
+                    transformOrigin: `${lightboxVideoZoomOriginX.value}% ${lightboxVideoZoomOriginY.value}%`,
+                }))
                 // The button is `inert` while hidden, but a click that starts
                 // playback must not leave keyboard focus on an invisible control.
                 watch(lightboxVideoCenterHidden, (hidden) => {
@@ -21953,6 +21970,34 @@
                         lightboxVideoSeekToast.value = null
                     }, 700)
                 }
+                const resetLightboxVideoZoom = () => {
+                    lightboxVideoZoom.value = 1
+                    lightboxVideoZoomOriginX.value = 50
+                    lightboxVideoZoomOriginY.value = 50
+                }
+                // Android PhotoViewer.onDoubleTap falls through to the photo
+                // zoom branch when the video seek branch did not apply: a
+                // double tap on the middle third (or a short clip, the last
+                // 10 s, hidden bars) zooms to 3x around the tapped point; the
+                // next such double tap returns to 1x. The video keeps playing.
+                const toggleLightboxVideoZoom = (clientX, clientY) => {
+                    if (lightboxVideoZoom.value > 1) {
+                        resetLightboxVideoZoom()
+                        return
+                    }
+                    const video = lightboxVideo.value
+                    if (!video) return
+                    const rect = video.getBoundingClientRect()
+                    if (rect.width > 0) {
+                        const pct = ((clientX - rect.left) / rect.width) * 100
+                        lightboxVideoZoomOriginX.value = Math.max(0, Math.min(100, pct))
+                    }
+                    if (rect.height > 0) {
+                        const pct = ((clientY - rect.top) / rect.height) * 100
+                        lightboxVideoZoomOriginY.value = Math.max(0, Math.min(100, pct))
+                    }
+                    lightboxVideoZoom.value = LIGHTBOX_DOUBLE_TAP_ZOOM
+                }
                 const cancelLightboxTap = () => {
                     if (lightboxTapTimer) {
                         clearTimeout(lightboxTapTimer)
@@ -21963,28 +22008,31 @@
                 // Android PhotoViewer.canDoubleTapSeekVideo + onDoubleTap:
                 // only clips longer than 15 s; left third = -10 s; right third
                 // = +10 s; a forward seek only while more than 10 s remain; a
-                // backward seek within the first second is refused. The tap
-                // zones are thirds of the viewer width, not thirds of the
-                // letterboxed clip, and only visible controls can seek.
+                // backward seek that would pass the first second is refused
+                // without falling through to zoom (the official branch returns
+                // true after consuming that tap). The tap zones are thirds of
+                // the viewer width, not thirds of the letterboxed clip, and
+                // only visible controls can seek. `zoom` is the official fall
+                // through for the middle third / guards / hidden bars.
                 const seekLightboxVideoOnDoubleTap = (clientX) => {
                     const video = lightboxVideo.value
                     const width = lightboxDialog.value?.clientWidth || window.innerWidth || 0
-                    if (!video || !width || lightboxVideoError.value) return false
-                    if (!lightboxVideoControlsVisible.value) return false
-                    if (performance.now() - lightboxVideoReadyAt < 500) return false
+                    if (!video || !width || lightboxVideoError.value) return 'ignore'
+                    if (!lightboxVideoControlsVisible.value) return 'zoom'
+                    if (performance.now() - lightboxVideoReadyAt < 500) return 'ignore'
                     const duration = Number.isFinite(video.duration) ? video.duration : 0
                     const current = Number.isFinite(video.currentTime) ? video.currentTime : 0
-                    if (duration <= 15 || current > duration + 0.001) return false
+                    if (duration <= 15 || current > duration + 0.001) return 'zoom'
                     const third = Math.floor(width / 3)
                     const forward = clientX >= third * 2
                     const backward = clientX < third
-                    if (!forward && !backward) return false
-                    if (forward && duration - current <= 10) return false
-                    if (!forward && current < 1) return false
+                    if (!forward && !backward) return 'zoom'
+                    if (forward && duration - current <= 10) return 'zoom'
+                    if (!forward && current < 1) return 'ignore'
                     video.currentTime = Math.max(0, Math.min(duration, current + (forward ? 10 : -10)))
                     syncLightboxVideoState()
                     showLightboxVideoSeekToast(forward)
-                    return true
+                    return 'seek'
                 }
                 const ignoreLightboxTapTarget = (target) => !!target?.closest?.(
                     '.lightbox-video-controls, .lightbox-video-center, .lightbox-video-error, .lightbox-video-seek-toast, button, a, input, textarea, select')
@@ -22028,12 +22076,13 @@
                         now - previous.t <= LIGHTBOX_DOUBLE_TAP_MS &&
                         Math.hypot(event.clientX - previous.x, event.clientY - previous.y) <= LIGHTBOX_DOUBLE_TAP_SLOP) {
                         cancelLightboxTap()
-                        const seeked = seekLightboxVideoOnDoubleTap(previous.x)
+                        const seek = seekLightboxVideoOnDoubleTap(previous.x)
                         event.preventDefault?.()
-                        if (seeked) return
-                        // Middle third, a clip <= 15 s, hidden controls or the
-                        // last 10 s: Android's onDoubleTap does not seek, and
-                        // the pending single tap must not fire either.
+                        if (seek === 'seek' || seek === 'ignore') return
+                        // Android's onDoubleTap reached the zoom branch: middle
+                        // third, a clip <= 15 s, hidden controls or the last
+                        // 10 s. The pending single tap must not fire either.
+                        toggleLightboxVideoZoom(previous.x, previous.y)
                         return
                     }
                     if (lightboxTapTimer) clearTimeout(lightboxTapTimer)
@@ -22168,6 +22217,7 @@
                     lightboxVideoHovering.value = false
                     lightboxVideoAutoplayBlocked.value = false
                     lightboxVideoFullscreen.value = false
+                    resetLightboxVideoZoom()
                 }
                 const stopLightboxVideoPlayback = () => {
                     clearLightboxVideoHideTimer()
@@ -22290,7 +22340,7 @@
                 const toggleLightboxZoom = () => {
                     if (!lightboxCanZoom.value) return
                     if (lightboxZoom.value > 1) resetLightboxZoom()
-                    else setLightboxZoom(2)
+                    else setLightboxZoom(LIGHTBOX_DOUBLE_TAP_ZOOM)
                 }
                 const onLightboxWheel = (event) => {
                     if (!lightboxCanZoom.value) return
@@ -25521,6 +25571,8 @@
                     lightboxBackdropClick,
                     onLightboxVideoControlsEnter,
                     onLightboxVideoControlsLeave,
+                    lightboxVideoStyle,
+                    lightboxVideoZoom,
                     lightboxZoom,
                     lightboxZoomLabel,
                     lightboxImageStyle,
