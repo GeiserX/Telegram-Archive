@@ -26,7 +26,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use crate::config::Config;
 use crate::db::{Bind, Database, json_i64, json_str};
 use crate::error::{Error, Result};
-use crate::telegram::connection;
+use crate::telegram::connection::{self, DownloadPool};
 use crate::telegram::parallel;
 use crate::telegram::session::JsonSession;
 use crate::telegram::store::{self, MediaRow};
@@ -1427,7 +1427,7 @@ async fn refresh_message_media(
 /// YouTube link-preview video the operator did not ask for). Download failures
 /// still return a row with `downloaded = false` so the next run retries it.
 pub async fn download_for_message(
-    client: &Client,
+    downloads: &DownloadPool,
     cfg: &Config,
     db: &Database,
     account_id: i64,
@@ -1437,7 +1437,7 @@ pub async fn download_for_message(
     info: &MediaInfo,
 ) -> Option<MediaRow> {
     download_for_message_with_peer(
-        client, cfg, db, account_id, chat_id, message_id, media, info, None,
+        downloads, cfg, db, account_id, chat_id, message_id, media, info, None,
     )
     .await
 }
@@ -1449,7 +1449,7 @@ pub async fn download_for_message(
 /// pass `message.peer_ref()`; without it the refresh falls back to an ambient
 /// reference, which only works for users and basic groups.
 pub async fn download_for_message_with_peer(
-    client: &Client,
+    downloads: &DownloadPool,
     cfg: &Config,
     db: &Database,
     account_id: i64,
@@ -1611,8 +1611,8 @@ pub async fn download_for_message_with_peer(
 
         let failure: Option<String>;
         let mut refreshable = false;
-        let use_parallel =
-            parallel_allowed && parallel::should_parallelize(cfg, &download, &current_info);
+        let use_parallel = parallel_allowed
+            && parallel::should_parallelize(cfg, downloads, &download, &current_info);
         let keep = match plan {
             PartPlan::Restart => 0,
             PartPlan::Resume { keep, .. } => keep,
@@ -1622,7 +1622,7 @@ pub async fn download_for_message_with_peer(
         let outcome = match (use_parallel, declared.filter(|value| *value > 0)) {
             (true, Some(declared_size)) => {
                 parallel::transfer_to_part(
-                    client,
+                    downloads,
                     cfg,
                     &download,
                     &part,
@@ -1635,7 +1635,7 @@ pub async fn download_for_message_with_peer(
             }
             _ => {
                 transfer_to_part(
-                    client,
+                    downloads.primary(),
                     cfg,
                     &download,
                     &part,
@@ -1753,7 +1753,7 @@ pub async fn download_for_message_with_peer(
             part_len(&part).unwrap_or(0),
         );
         if refreshable {
-            match refresh_message_media(client, peer, chat_id, message_id).await {
+            match refresh_message_media(downloads.primary(), peer, chat_id, message_id).await {
                 RefreshOutcome::Fresh(media, fresh_info) => {
                     // A refresh that returns a different file must not resume
                     // the old file's bytes.
@@ -2463,6 +2463,7 @@ async fn charge_permanent_pending_failure(
 /// upserted. Per-chat failures are counted and logged, never propagated.
 pub async fn retry_pending_media_downloads(
     client: &Client,
+    downloads: &DownloadPool,
     cfg: &Config,
     db: &Database,
     account_id: i64,
@@ -2662,7 +2663,7 @@ pub async fn retry_pending_media_downloads(
 
             let peer = message.peer_ref().await.ok().flatten();
             match download_for_message_with_peer(
-                client,
+                downloads,
                 cfg,
                 db,
                 account_id,
@@ -3032,6 +3033,7 @@ async fn mark_verify_failure(
 /// through the normal resumable path. Counts are logged without ids or paths.
 pub async fn verify_media_files(
     client: &Client,
+    pool: &DownloadPool,
     cfg: &Config,
     db: &Database,
     account_id: i64,
@@ -3219,7 +3221,7 @@ pub async fn verify_media_files(
             };
             let peer = message.peer_ref().await.ok().flatten();
             let row = download_for_message_with_peer(
-                client,
+                pool,
                 cfg,
                 db,
                 account_id,

@@ -22,7 +22,7 @@ use crate::config::Config;
 use crate::db::{Bind, Database};
 use crate::error::{Error, Result};
 use crate::telegram::capture;
-use crate::telegram::connection::{self, TelegramConnection};
+use crate::telegram::connection::{self, DownloadPool, TelegramConnection};
 use crate::telegram::event_webhook::WebhookSender;
 use crate::telegram::media;
 use crate::telegram::notify::{self, NotificationType};
@@ -69,6 +69,7 @@ struct ListenerRun {
     cfg: Config,
     db: Database,
     client: Client,
+    downloads: DownloadPool,
     reconnector: connection::Reconnector,
     #[allow(dead_code)]
     session: Arc<JsonSession>,
@@ -274,7 +275,7 @@ impl ListenerRun {
         let download = self.cfg.listen_new_messages_media
             && capture::should_download_media_for_chat(&self.cfg, chat_id);
         let processed = match capture::process_message(
-            &self.client,
+            &self.downloads,
             &self.cfg,
             &self.db,
             self.account_id,
@@ -1035,6 +1036,7 @@ pub async fn run_with_connection(
     let client = connection.client.clone();
     let reconnector = connection.reconnector();
     let session = Arc::clone(&connection.session);
+    let downloads = connection.download_pool(&cfg)?;
     let updates = connection
         .updates
         .take()
@@ -1053,6 +1055,7 @@ pub async fn run_with_connection(
         cfg: cfg.clone(),
         db,
         client,
+        downloads,
         reconnector,
         session,
         updates: Some(updates),

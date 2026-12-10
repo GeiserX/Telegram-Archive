@@ -5,7 +5,6 @@
 //! and the live listener therefore store identical row shapes.
 
 use chrono::NaiveDateTime;
-use grammers_client::Client;
 use grammers_client::message::Message as TgMessage;
 use grammers_client::peer::{Peer, User};
 use grammers_client::tl;
@@ -14,7 +13,7 @@ use serde_json::{Map, Value, json};
 use crate::config::Config;
 use crate::db::Database;
 use crate::error::Result;
-use crate::telegram::connection::{marked_id, naive_from_parts};
+use crate::telegram::connection::{DownloadPool, marked_id, naive_from_parts};
 use crate::telegram::media;
 use crate::telegram::store::{self, ChatData, MediaRow, MessageData, ReactionEntry, UserData};
 use crate::util;
@@ -534,7 +533,7 @@ pub async fn persist_sender(db: &Database, message: &TgMessage) -> Result<()> {
 
 /// Persist a message (and, when allowed, its media). Used by both capture lanes.
 pub async fn process_message(
-    client: &Client,
+    downloads: &DownloadPool,
     cfg: &Config,
     db: &Database,
     account_id: i64,
@@ -556,7 +555,7 @@ pub async fn process_message(
                 // cached on the message, so this costs no request.
                 let peer = message.peer_ref().await.ok().flatten();
                 media_row = media::download_for_message_with_peer(
-                    client,
+                    downloads,
                     cfg,
                     db,
                     account_id,

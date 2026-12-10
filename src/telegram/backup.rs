@@ -113,6 +113,7 @@ struct BackupRun {
     cfg: Config,
     db: Database,
     client: Client,
+    downloads: connection::DownloadPool,
     session: Arc<JsonSession>,
     reconnector: connection::Reconnector,
     account_id: i64,
@@ -589,7 +590,7 @@ impl BackupRun {
 
                 let download = capture::should_download_media_for_chat(&self.cfg, chat_id);
                 match capture::process_message(
-                    &self.client,
+                    &self.downloads,
                     &self.cfg,
                     &self.db,
                     self.account_id,
@@ -755,6 +756,7 @@ impl BackupRun {
     async fn run_pending_media_drain(&self, limit: usize) {
         match media::retry_pending_media_downloads(
             &self.client,
+            &self.downloads,
             &self.cfg,
             &self.db,
             self.account_id,
@@ -786,6 +788,7 @@ impl BackupRun {
                     &self.cfg,
                     &self.db,
                     &self.client,
+                    &self.downloads,
                     &self.session,
                     self.account_id,
                     MEDIA_REQUEST_CHAT_LIMIT,
@@ -821,6 +824,7 @@ impl BackupRun {
             &self.cfg,
             &self.db,
             &self.client,
+            &self.downloads,
             &self.session,
             self.account_id,
             limit,
@@ -1327,6 +1331,7 @@ async fn process_media_requests_for_account(
     cfg: &Config,
     db: &Database,
     client: &Client,
+    downloads: &connection::DownloadPool,
     session: &JsonSession,
     account_id: i64,
     limit: usize,
@@ -1514,7 +1519,7 @@ async fn process_media_requests_for_account(
             // for a channel; a message may not carry its own access hash.
             let download_peer = Some(peer_ref);
             match media::download_for_message_with_peer(
-                client,
+                downloads,
                 &download_cfg,
                 db,
                 account_id,
@@ -1661,10 +1666,12 @@ pub async fn run_media_request_worker(cfg: &Config, db: &Database) -> Result<usi
             continue;
         }
         let session = Arc::clone(&connection.session);
+        let downloads = connection.download_pool(cfg)?;
         match process_media_requests_for_account(
             cfg,
             db,
             &connection.client,
+            &downloads,
             &session,
             account_id,
             MEDIA_REQUEST_WORKER_BATCH,
@@ -1694,6 +1701,7 @@ async fn backup_account(
         ));
     }
     let client = connection.client.clone();
+    let downloads = connection.download_pool(cfg)?;
     let session = Arc::clone(&connection.session);
 
     let me = client
@@ -1707,6 +1715,7 @@ async fn backup_account(
         cfg: cfg.clone(),
         db: db.clone(),
         client,
+        downloads,
         session,
         reconnector: connection.reconnector(),
         account_id,
@@ -1792,6 +1801,7 @@ async fn backup_account(
         if run.cfg.download_media && run.cfg.media_path.is_dir() {
             match media::retry_pending_media_downloads(
                 &run.client,
+                &run.downloads,
                 &run.cfg,
                 &run.db,
                 run.account_id,
@@ -1813,6 +1823,7 @@ async fn backup_account(
         if run.cfg.verify_media {
             match media::verify_media_files(
                 &run.client,
+                &run.downloads,
                 &run.cfg,
                 &run.db,
                 run.account_id,
@@ -2013,6 +2024,7 @@ async fn fill_gaps_connected(
     let owner_id = me.id().bare_id_unchecked();
     let account_id = store::ensure_account(db, owner_id, account.index, &account.label).await?;
     let reconnector = connection.reconnector();
+    let downloads = connection.download_pool(cfg)?;
 
     let mut chat_ids = store::get_chat_ids_with_messages(db, account_id).await?;
     if let Some(chat_id) = chat_id {
@@ -2108,13 +2120,7 @@ async fn fill_gaps_connected(
                 }
                 let download = capture::should_download_media_for_chat(cfg, chat_id);
                 match capture::process_message(
-                    &connection.client,
-                    cfg,
-                    db,
-                    account_id,
-                    &message,
-                    chat_id,
-                    download,
+                    &downloads, cfg, db, account_id, &message, chat_id, download,
                 )
                 .await
                 {
@@ -2292,10 +2298,12 @@ pub async fn run_backfill_topics(cfg: Config, chat_id: i64) -> Result<()> {
         connection::resolve_marked_peer(&connection.client, &connection.session, chat_id).await?;
     let chat = capture::chat_data_from_peer(&peer, None);
     store::upsert_chat(&db, account_id, &chat).await?;
+    let downloads = connection.download_pool(&cfg)?;
     let run = BackupRun {
         cfg: cfg.clone(),
         db: db.clone(),
         client: connection.client.clone(),
+        downloads,
         session: Arc::clone(&connection.session),
         reconnector: connection.reconnector(),
         account_id,

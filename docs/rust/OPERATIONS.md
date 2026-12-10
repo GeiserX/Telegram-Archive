@@ -511,11 +511,15 @@ file, mount the same path or run the probe in the backup container.
 
 ### Rate-limit symptoms
 
-Look for `FloodWait`, `FLOOD_WAIT`, `rate limit`, and repeated
+Look for `FloodWait`, `FLOOD_WAIT`, `FLOOD_PREMIUM_WAIT`, `rate limit`, and repeated
 `last_rate_limit_at` values in `status --json`. A media backfill that is being
 throttled usually shows a growing pending count and `.part` files whose mtimes
-stop moving. Do not respond by enabling parallel downloads; that knob is
-ignored in this build.
+stop moving. `FLOOD_PREMIUM_WAIT` is Telegram's normal free-account download
+throttle; it is not a bug. The Rust build absorbs it in place (single flood
+budget) and the parallel path gives each chunk to its own sender connection.
+Do not raise everything at once: A/B `PARALLEL_DOWNLOAD_CONNECTIONS` 2 vs 4
+first, and check that completed `.part` files keep growing (`Batch checkpoint`
+lines and `status --json`).
 
 ## Known ignored or divergent environment variables
 
@@ -527,7 +531,7 @@ silent or divergent and are marked as such.
 
 | Variable | What happens when set | Operator action |
 | --- | --- | --- |
-| `PARALLEL_DOWNLOAD_ENABLED=true` | Warning; downloads stay single-stream. `PARALLEL_DOWNLOAD_MIN_SIZE_MB`, `_CONNECTIONS`, `_PART_SIZE_KB` are parsed but inert; no warning unless `_ENABLED` is true. | Leave off. Do not tune the sub-knobs. |
+| `PARALLEL_DOWNLOAD_ENABLED=true` | Implemented. Files ≥ `PARALLEL_DOWNLOAD_MIN_SIZE_MB` use `PARALLEL_DOWNLOAD_CONNECTIONS` dedicated sender connections (2..8, one `upload.getFile` each), `PARALLEL_DOWNLOAD_PART_SIZE_KB` chunks. Default OFF. | Enable only when media throughput is the bottleneck; A/B connections 2 vs 4. Keep flood thresholds at their defaults. |
 | `FOLLOW_CHAT_MIGRATIONS=true` | Warning; a group→supergroup migration keeps the old id, so capture of the migrated chat stops. | Add the new id to the filters or keep the Python image. |
 | `EXCLUDE_DELETE_EXISTING=true` | Warning; rows and media of excluded chats are kept. | Delete the data manually if required. |
 | `REACTION_RESWEEP_DAYS` > 0, `REACTION_RESWEEP_MAX_PER_CHAT` ≠ 500, `REACTION_RESWEEP_BATCH_DELAY_SECONDS` ≠ 2.0 | Warning per non-default value; reactions are not re-swept. Listener updates still apply. | Do not rely on the sweep; keep the defaults or use Python. |
@@ -630,6 +634,8 @@ BACKOFF_MAX_SECONDS=300.0
 FLOOD_WAIT_LOG_THRESHOLD=10
 ```
 
-Do not enable `PARALLEL_DOWNLOAD_ENABLED`; this build ignores it. If waits keep
-growing, reduce the number of chats processed per run (`BATCH_SIZE`) or stop
-the backfill for a while rather than raising every retry knob at once.
+`PARALLEL_DOWNLOAD_ENABLED` is implemented; its default remains OFF. When a
+backfill is flood-bound, verify with the A/B in
+`docs/rust/backup-speed/REPORT.md` before changing connections, and do not raise
+every retry knob at once. If waits keep growing after the A/B, reduce the
+number of chats processed per run (`BATCH_SIZE`) or pause the backfill instead.

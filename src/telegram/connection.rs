@@ -264,6 +264,140 @@ fn account_credentials(cfg: &Config, account: &AccountConfig) -> Result<(i32, St
     Ok((api_id, api_hash))
 }
 
+/// The SOCKS5 URL grammers should use, matching the Python deployment.
+fn proxy_url(cfg: &Config) -> Result<Option<String>> {
+    match &cfg.telegram_proxy {
+        Some(proxy) if proxy.kind == "socks5" => {
+            let mut auth = String::new();
+            if let Some(username) = proxy.username.as_deref().filter(|v| !v.is_empty()) {
+                auth.push_str(&urlencoding::encode(username));
+                if let Some(password) = proxy.password.as_deref().filter(|v| !v.is_empty()) {
+                    auth.push(':');
+                    auth.push_str(&urlencoding::encode(password));
+                }
+                auth.push('@');
+            }
+            Ok(Some(format!(
+                "socks5://{auth}{}:{}",
+                proxy.addr, proxy.port
+            )))
+        }
+        Some(proxy) => Err(Error::Config(format!(
+            "TELEGRAM_PROXY_TYPE={} is not supported by this client; only 'socks5' is. \
+             Unset the proxy or provide a SOCKS5 one",
+            proxy.kind
+        ))),
+        None => Ok(None),
+    }
+}
+
+fn connection_params(cfg: &Config, proxy_url: Option<String>) -> Result<ConnectionParams> {
+    Ok(ConnectionParams {
+        device_model: cfg.telegram_device_model.clone(),
+        system_version: "Linux".to_string(),
+        app_version: crate::VERSION.to_string(),
+        updates_channel_capacity: std::num::NonZeroUsize::new(256)
+            .ok_or_else(|| Error::Other(anyhow::anyhow!("invalid update capacity")))?,
+        proxy_url,
+        ..Default::default()
+    })
+}
+
+/// Start one independent grammers sender pool over its own TCP connection.
+fn spawn_sender_pool(
+    session: Arc<JsonSession>,
+    api_id: i32,
+    params: ConnectionParams,
+) -> (
+    Client,
+    SenderPoolFatHandle,
+    JoinHandle<()>,
+    mpsc::Receiver<UpdatesLike>,
+) {
+    let pool = SenderPool::with_configuration(session, api_id, params);
+    let SenderPool {
+        runner,
+        handle,
+        updates,
+    } = pool;
+    let client = Client::new(handle.clone());
+    let runner = tokio::spawn(runner.run());
+    (client, handle, runner, updates)
+}
+
+/// Dedicated clients used by the chunked media downloader.
+///
+/// grammers' `SenderPool` keeps exactly one TCP connection per datacenter and
+/// multiplexes all requests over it. Python's #183 downloader instead creates
+/// `PARALLEL_DOWNLOAD_CONNECTIONS` independent `MTProtoSender`s, each with its
+/// own socket and one `upload.getFile` at a time. This pool reproduces that
+/// transport shape: every worker is a separate `SenderPool` sharing the same
+/// account session, so production gets N real TCP streams, not N in-flight
+/// requests on one stream.
+pub struct DownloadPool {
+    primary: Client,
+    workers: Vec<Client>,
+    extras: Vec<ExtraSenderPool>,
+}
+
+struct ExtraSenderPool {
+    handle: SenderPoolFatHandle,
+    runner: JoinHandle<()>,
+}
+
+/// `PARALLEL_DOWNLOAD_CONNECTIONS` real TCP senders, or zero when disabled.
+fn download_pool_size(enabled: bool, configured: i64) -> usize {
+    if !enabled {
+        return 0;
+    }
+    usize::try_from(configured.clamp(2, 8)).unwrap_or(0)
+}
+
+pub(crate) fn configured_download_connections(cfg: &Config) -> usize {
+    download_pool_size(
+        cfg.parallel_download_enabled,
+        cfg.parallel_download_connections,
+    )
+}
+
+impl DownloadPool {
+    /// A pool with no dedicated workers; single-stream download stays on
+    /// [`Self::primary`], exactly as before this transport change.
+    pub fn single(primary: Client) -> Self {
+        Self {
+            primary,
+            workers: Vec::new(),
+            extras: Vec::new(),
+        }
+    }
+
+    /// The control client. Message refreshes and other non-download calls stay
+    /// on this connection so a worker's flood sleep cannot stall them.
+    pub fn primary(&self) -> &Client {
+        &self.primary
+    }
+
+    /// Dedicated media senders, one request each.
+    pub fn workers(&self) -> &[Client] {
+        &self.workers
+    }
+
+    pub fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+}
+
+impl Drop for DownloadPool {
+    fn drop(&mut self) {
+        // Closing the handle makes the runner exit; abort is the bounded
+        // fallback so a wedged socket cannot keep the process alive.
+        for extra in &self.extras {
+            extra.handle.quit();
+            extra.runner.abort();
+        }
+    }
+}
+
 /// A connected grammers client plus the session it uses.
 pub struct TelegramConnection {
     pub client: Client,
@@ -271,6 +405,7 @@ pub struct TelegramConnection {
     pub handle: SenderPoolFatHandle,
     /// Present only when the caller asked for real-time updates.
     pub updates: Option<mpsc::Receiver<UpdatesLike>>,
+    api_id: i32,
     runner: JoinHandle<()>,
 }
 
@@ -282,32 +417,7 @@ impl TelegramConnection {
     pub async fn open(cfg: &Config, account: &AccountConfig, want_updates: bool) -> Result<Self> {
         install_flood_settings(cfg);
         let (api_id, _api_hash) = account_credentials(cfg, account)?;
-
-        // grammers connects through a SOCKS5 proxy via a single URL. MTProxy is
-        // a different protocol it does not speak, so refuse it by name instead
-        // of silently connecting directly.
-        let proxy_url = match &cfg.telegram_proxy {
-            Some(proxy) if proxy.kind == "socks5" => {
-                let mut auth = String::new();
-                if let Some(username) = proxy.username.as_deref().filter(|v| !v.is_empty()) {
-                    auth.push_str(&urlencoding::encode(username));
-                    if let Some(password) = proxy.password.as_deref().filter(|v| !v.is_empty()) {
-                        auth.push(':');
-                        auth.push_str(&urlencoding::encode(password));
-                    }
-                    auth.push('@');
-                }
-                Some(format!("socks5://{auth}{}:{}", proxy.addr, proxy.port))
-            }
-            Some(proxy) => {
-                return Err(Error::Config(format!(
-                    "TELEGRAM_PROXY_TYPE={} is not supported by this client; only 'socks5' is. \
-                     Unset the proxy or provide a SOCKS5 one",
-                    proxy.kind
-                )));
-            }
-            None => None,
-        };
+        let proxy_url = proxy_url(cfg)?;
 
         let path = prepare_json_session(account).await?;
 
@@ -318,24 +428,9 @@ impl TelegramConnection {
             ))
         })?);
 
-        let params = ConnectionParams {
-            device_model: cfg.telegram_device_model.clone(),
-            system_version: "Linux".to_string(),
-            app_version: crate::VERSION.to_string(),
-            updates_channel_capacity: std::num::NonZeroUsize::new(256)
-                .ok_or_else(|| Error::Other(anyhow::anyhow!("invalid update capacity")))?,
-            proxy_url,
-            ..Default::default()
-        };
-
-        let pool = SenderPool::with_configuration(Arc::clone(&session), api_id, params);
-        let SenderPool {
-            runner,
-            handle,
-            updates,
-        } = pool;
-        let client = Client::new(handle.clone());
-        let runner = tokio::spawn(runner.run());
+        let params = connection_params(cfg, proxy_url)?;
+        let (client, handle, runner, updates) =
+            spawn_sender_pool(Arc::clone(&session), api_id, params);
 
         tracing::info!("Using grammers session file: {}", path.display());
 
@@ -344,7 +439,40 @@ impl TelegramConnection {
             session,
             handle,
             updates: if want_updates { Some(updates) } else { None },
+            api_id,
             runner,
+        })
+    }
+
+    /// Build the dedicated media download senders for this connection.
+    ///
+    /// Opening a `SenderPool` only spawns its runner; the TCP socket is created
+    /// on the first request, so a process that never downloads media pays no
+    /// connection cost. Mirrors Python's `ParallelDownloader._build_senders`,
+    /// but keeps the senders for the whole run instead of reconnecting per file.
+    pub fn download_pool(&self, cfg: &Config) -> Result<DownloadPool> {
+        let configured = configured_download_connections(cfg);
+        let proxy = proxy_url(cfg)?;
+        let mut workers = Vec::with_capacity(configured);
+        let mut extras = Vec::with_capacity(configured);
+        for _ in 0..configured {
+            let params = connection_params(cfg, proxy.clone())?;
+            let (client, handle, runner, _updates) =
+                spawn_sender_pool(Arc::clone(&self.session), self.api_id, params);
+            workers.push(client);
+            extras.push(ExtraSenderPool { handle, runner });
+        }
+        if configured > 0 {
+            tracing::info!(
+                "Media download transport: {} independent sender connection(s), \
+                 one upload.getFile request each",
+                configured
+            );
+        }
+        Ok(DownloadPool {
+            primary: self.client.clone(),
+            workers,
+            extras,
         })
     }
 
@@ -1200,5 +1328,19 @@ mod tests {
         let mut retries = 4;
         note_progress(&mut retries);
         assert_eq!(retries, 0);
+    }
+
+    #[test]
+    fn download_pool_uses_one_real_sender_per_configured_connection() {
+        // Disabled means no dedicated sender at all; single-stream stays primary.
+        assert_eq!(download_pool_size(false, 4), 0);
+        assert_eq!(download_pool_size(false, 0), 0);
+        // Enabled uses the configured count, matching Python #183 senders.
+        assert_eq!(download_pool_size(true, 2), 2);
+        assert_eq!(download_pool_size(true, 4), 4);
+        assert_eq!(download_pool_size(true, 8), 8);
+        // Defensive clamp: never >8 (Telegram's connection cliff) or <2.
+        assert_eq!(download_pool_size(true, 1), 2);
+        assert_eq!(download_pool_size(true, 99), 8);
     }
 }

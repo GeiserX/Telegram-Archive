@@ -1085,8 +1085,8 @@ impl Config {
     fn log_unsupported_warnings(&self) {
         if self.parallel_download_enabled {
             tracing::info!(
-                "PARALLEL_DOWNLOAD enabled - files >= {}MB use {} concurrent chunks, {}KB chunks \
-                 (peak mem ~{}KB/file)",
+                "PARALLEL_DOWNLOAD enabled - files >= {}MB use {} independent sender \
+                 connection(s), {}KB chunks, one request per connection (peak mem ~{}KB/file)",
                 self.parallel_download_min_size_mb,
                 self.parallel_download_connections,
                 self.parallel_download_part_size_kb,

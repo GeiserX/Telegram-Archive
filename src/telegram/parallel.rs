@@ -1,15 +1,21 @@
-//! Single-file chunked concurrent media downloads (T2 route A).
+//! Single-file chunked concurrent media downloads.
 //!
-//! grammers' `SenderPool` keeps one TCP sender per datacenter but a sender
-//! multiplexes many in-flight requests (each with its own `msg_id`), and
-//! `Client::iter_download` supports `chunk_size` + `skip_chunks`. That is the
-//! same model grammers' own `download_media_concurrent` uses for files above
-//! 10 MiB. This module turns it into a safe transfer primitive:
+//! Python #183 creates `PARALLEL_DOWNLOAD_CONNECTIONS` independent MTProto
+//! senders and gives each one `upload.getFile` at a time. This module uses the
+//! same transport shape via [`DownloadPool`]: every worker is its own grammers
+//! `SenderPool`/TCP connection sharing the account session, and a worker has at
+//! most one chunk in flight. The earlier implementation put N requests in
+//! flight on grammers' single per-DC sender instead; production measured
+//! `FLOOD_PREMIUM_WAIT` every ~2.5 requests and a single connection's worth of
+//! throughput, while Python's two senders sustained ~2.7x more bytes.
 //!
-//! - at most `PARALLEL_DOWNLOAD_CONNECTIONS` chunk requests are in flight;
+//! Safety invariants:
+//!
+//! - at most one chunk per worker and `PARALLEL_DOWNLOAD_CONNECTIONS` requests
+//!   in flight;
 //! - the same budget also covers out-of-order completed chunks, and the next
-//!   request may not run ahead of `written + connections * part_size`, so even
-//!   a stalled head chunk peaks at `(connections - 1) * part_size` resident
+//!   request may not run ahead of `written + workers * part_size`, so even
+//!   a stalled head chunk peaks at `(workers - 1) * part_size` resident
 //!   bytes instead of buffering the rest of the file;
 //! - every request is 4 KiB aligned, <= 512 KiB and does not cross a 1 MiB
 //!   boundary (`PARALLEL_DOWNLOAD_PART_SIZE_KB`, default 512);
@@ -21,12 +27,6 @@
 //!   here);
 //! - a file is only accepted when the written bytes cover `[0, declared)`
 //!   exactly; the final file never appears half-written.
-//!
-//! This is *not* Python #183's several independent TCP senders: grammers 0.12
-//! exposes no way to add a second connection to an existing `Client`/`SenderPool`
-//! without a session or pool handle, which this card's file ownership does not
-//! allow us to plumb through. The shared-sender pipeline is the upstream
-//! supported equivalent (see `tmp/t2/research.md`).
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -43,6 +43,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::config::Config;
 
+use super::connection::DownloadPool;
 use super::media::{
     FloodDecision, MediaInfo, TransferFailure, attempt_timeout, flood_decision, flood_resume_delay,
     should_refresh,
@@ -73,24 +74,59 @@ fn valid_part_size(part_size: i64) -> bool {
         && ONE_MB % part_size == 0
 }
 
-/// `PARALLEL_DOWNLOAD_CONNECTIONS` re-clamped defensively (config already clamps).
-fn connections(cfg: &Config) -> usize {
-    cfg.parallel_download_connections.clamp(2, 8) as usize
+/// Number of real senders available for this file. The pool is built from
+/// `PARALLEL_DOWNLOAD_CONNECTIONS`; a structural config failure leaves fewer.
+fn connections(pool: &DownloadPool) -> usize {
+    pool.worker_count().clamp(0, 8)
 }
 
-fn min_size_bytes(cfg: &Config) -> i64 {
-    cfg.parallel_download_min_size_mb
-        .saturating_mul(1024 * 1024)
+/// Whether this file should use the chunked path. Requires at least two
+/// dedicated senders: one request on one TCP is just the old single stream.
+pub(super) fn should_parallelize(
+    cfg: &Config,
+    pool: &DownloadPool,
+    media: &Media,
+    info: &MediaInfo,
+) -> bool {
+    if !cfg.parallel_download_enabled || PROBE_DISABLED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(file_size) = info.file_size.filter(|value| *value > 0) else {
+        return false;
+    };
+    if file_size < min_size_bytes(cfg) {
+        return false;
+    }
+    let workers = connections(pool);
+    let probe_ok = probe_with(
+        &PROBE_DISABLED,
+        cfg.parallel_download_part_size_kb,
+        i64::try_from(workers).unwrap_or(0),
+    );
+    if !gate(true, probe_ok, file_size, min_size_bytes(cfg)) {
+        return false;
+    }
+    // `iter_download` starts from a raw location; without one the single stream
+    // would fail too, but it is not a reason to latch the whole run.
+    if media.to_raw_input_location().is_none() {
+        return false;
+    }
+    // `skip_chunks` takes i32; a file that large is far outside MAX_MEDIA_SIZE_MB.
+    let part_size = part_size_bytes(cfg);
+    if part_size <= 0 || file_size / part_size > i64::from(i32::MAX) {
+        return false;
+    }
+    true
 }
 
-/// The pure `_should_parallelize` decision: enabled AND probe AND size threshold.
-fn gate(enabled: bool, probe_ok: bool, file_size: i64, min_size: i64) -> bool {
-    enabled && probe_ok && file_size >= min_size
-}
-
-/// Pure structural capability check: part size constraints + usable concurrency.
-fn probe_usable(part_size_kb: i64, connections: i64) -> bool {
-    valid_part_size(part_size_kb.saturating_mul(1024)) && (2..=8).contains(&connections)
+/// Round-robin worker for a chunk. With at most `workers` chunks in flight this
+/// gives every sender exactly one request, the Python #183 shape.
+fn worker_index(offset: u64, part_size: u64, workers: usize) -> usize {
+    if workers == 0 || part_size == 0 {
+        return 0;
+    }
+    let index = (offset / part_size) as usize;
+    index % workers
 }
 
 /// Probe with an injectable latch, so tests can cover the "one failure disables
@@ -111,49 +147,20 @@ fn probe_with(state: &AtomicBool, part_size_kb: i64, connections: i64) -> bool {
     usable
 }
 
-/// Structural capability probe, cached for the process.
-///
-/// This deliberately checks only compile-time/configuration facts: part size
-/// constraints and a usable concurrency count. A per-file miss (no raw location,
-/// no declared size) is not latched, because it says nothing about the next file.
-fn probe(cfg: &Config) -> bool {
-    probe_with(
-        &PROBE_DISABLED,
-        cfg.parallel_download_part_size_kb,
-        cfg.parallel_download_connections,
-    )
+/// `PARALLEL_DOWNLOAD_MIN_SIZE_MB` in bytes.
+fn min_size_bytes(cfg: &Config) -> i64 {
+    cfg.parallel_download_min_size_mb
+        .saturating_mul(1024 * 1024)
 }
 
-/// Whether this file should use the parallel chunked path.
-///
-/// Mirrors Python `_should_parallelize`: disabled by default, gated by a size
-/// threshold, then a one-time capability probe. A failed probe warns once and
-/// disables the path, never retries it in a loop.
-pub(super) fn should_parallelize(cfg: &Config, media: &Media, info: &MediaInfo) -> bool {
-    if !cfg.parallel_download_enabled || PROBE_DISABLED.load(Ordering::Relaxed) {
-        return false;
-    }
-    let Some(file_size) = info.file_size.filter(|value| *value > 0) else {
-        return false;
-    };
-    if file_size < min_size_bytes(cfg) {
-        return false;
-    }
-    let probe_ok = probe(cfg);
-    if !gate(true, probe_ok, file_size, min_size_bytes(cfg)) {
-        return false;
-    }
-    // `iter_download` starts from a raw location; without one the single stream
-    // would fail too, but it is not a reason to latch the whole run.
-    if media.to_raw_input_location().is_none() {
-        return false;
-    }
-    // `skip_chunks` takes i32; a file that large is far outside MAX_MEDIA_SIZE_MB.
-    let part_size = part_size_bytes(cfg);
-    if part_size <= 0 || file_size / part_size > i64::from(i32::MAX) {
-        return false;
-    }
-    true
+/// The pure `_should_parallelize` decision: enabled AND probe AND size threshold.
+fn gate(enabled: bool, probe_ok: bool, file_size: i64, min_size: i64) -> bool {
+    enabled && probe_ok && file_size >= min_size
+}
+
+/// Pure structural capability check: part size constraints + usable concurrency.
+fn probe_usable(part_size_kb: i64, connections: i64) -> bool {
+    valid_part_size(part_size_kb.saturating_mul(1024)) && (2..=8).contains(&connections)
 }
 
 /// One exact slice of the file. `offset` is `part_size` aligned.
@@ -315,7 +322,7 @@ async fn write_chunk_at(
 /// Only complete chunks are written, and only in contiguous order, so an error
 /// leaves `part` at a valid prefix instead of a file with holes.
 pub(super) async fn transfer_to_part(
-    client: &Client,
+    downloads: &DownloadPool,
     cfg: &Config,
     media: &Media,
     part: &Path,
@@ -348,7 +355,13 @@ pub(super) async fn transfer_to_part(
             "part prefix {keep} is not aligned to part size {part_size}"
         )));
     }
-    let connections = connections(cfg);
+    let connections = connections(downloads);
+    if connections < 2 || downloads.workers().len() < connections {
+        return Err(TransferFailure::Unavailable(format!(
+            "parallel download needs at least 2 real sender connections, got {}",
+            downloads.workers().len()
+        )));
+    }
     let timeout = attempt_timeout(cfg.download_timeout_seconds);
     let threshold = cfg.media_flood_sleep_threshold;
     let max_wait = cfg.max_flood_wait_seconds;
@@ -391,7 +404,12 @@ pub(super) async fn transfer_to_part(
         {
             let chunk = planned[next_chunk];
             next_chunk += 1;
-            let client = client.clone();
+            let slot = worker_index(chunk.offset, part_size, connections);
+            let client = downloads.workers().get(slot).cloned().ok_or_else(|| {
+                TransferFailure::Fatal(format!(
+                    "no media sender for chunk slot {slot}/{connections}"
+                ))
+            })?;
             let media = media.clone();
             window.push(Box::pin(async move {
                 (
@@ -493,6 +511,8 @@ pub(super) async fn transfer_to_part(
                 let _ = file.flush().await;
                 return Err(if should_refresh(&error) {
                     TransferFailure::Refresh(reason)
+                } else if sender_unavailable(&error) {
+                    TransferFailure::Unavailable(format!("sender connection unavailable: {reason}"))
                 } else {
                     TransferFailure::Fatal(reason)
                 });
@@ -519,6 +539,24 @@ pub(super) async fn transfer_to_part(
 fn grammers_rpc_flood_seconds(error: &InvocationError) -> Option<u64> {
     let rpc = crate::telegram::connection::rpc_error_in_chain(error)?;
     crate::telegram::connection::flood_wait_seconds(&InvocationError::Rpc(rpc.clone()))
+}
+
+/// A dedicated sender that cannot even carry a request (dead socket, dropped
+/// pool, unknown DC, transport limit). Falling back to the primary single
+/// stream is the safe response, matching Python's `ParallelDownloadUnavailable`.
+fn sender_unavailable(error: &InvocationError) -> bool {
+    // grammers sometimes wraps an RPC error inside `Io`; let refresh/FLOOD
+    // classification inspect that inner error instead of dropping the sender.
+    if crate::telegram::connection::rpc_error_in_chain(error).is_some() {
+        return false;
+    }
+    matches!(
+        error,
+        InvocationError::Io(_)
+            | InvocationError::Dropped(_)
+            | InvocationError::InvalidDc
+            | InvocationError::Transport(_)
+    )
 }
 
 #[cfg(test)]
@@ -574,6 +612,108 @@ mod tests {
         let resumed = [Chunk { offset: 8, len: 4 }];
         assert!(verify_coverage(&resumed, 12, 8));
         assert!(!verify_coverage(&resumed, 12, 0));
+    }
+
+    #[test]
+    fn first_window_maps_each_chunk_to_a_distinct_real_sender() {
+        let part = 512 * 1024u64;
+        for workers in 2..=8usize {
+            let slots: Vec<usize> = (0..workers)
+                .map(|i| worker_index(i as u64 * part, part, workers))
+                .collect();
+            let mut sorted = slots.clone();
+            sorted.sort_unstable();
+            assert_eq!(
+                sorted,
+                (0..workers).collect::<Vec<_>>(),
+                "workers={workers} slots={slots:?}"
+            );
+            // A resumed transfer keeps the same static owner per chunk.
+            assert_eq!(worker_index(workers as u64 * part, part, workers), 0);
+        }
+    }
+
+    #[test]
+    fn worker_index_is_stable_for_partial_last_chunk_and_zero_guards() {
+        let part = 256 * 1024u64;
+        assert_eq!(worker_index(0, part, 4), 0);
+        assert_eq!(worker_index(part, part, 4), 1);
+        assert_eq!(worker_index(7 * part, part, 3), 1);
+        assert_eq!(worker_index(7 * part + 123, part, 3), 1);
+        assert_eq!(worker_index(123, 0, 4), 0);
+        assert_eq!(worker_index(123, part, 0), 0);
+    }
+
+    #[test]
+    fn synthetic_run_never_puts_two_chunks_on_one_sender() {
+        // Deterministic scheduler simulation: 40 chunks, 4 real senders, with a
+        // deliberately slow head chunk so followers complete and buffer out of
+        // order. Every scheduling step must keep at most one chunk per sender.
+        let workers = 4usize;
+        let part = 512 * 1024u64;
+        let file_size = 40 * part;
+        let plan = chunk_plan(file_size, part, 0);
+        let mut window: Vec<usize> = Vec::new();
+        let mut pending: Vec<usize> = Vec::new();
+        let mut written = 0u64;
+        let mut next = 0usize;
+        let mut ticks = 0usize;
+
+        loop {
+            while next < plan.len()
+                && can_schedule(
+                    window.len(),
+                    pending.len(),
+                    workers,
+                    plan[next].offset,
+                    written,
+                    part,
+                )
+            {
+                let mut slots: Vec<usize> = window
+                    .iter()
+                    .chain(pending.iter())
+                    .map(|index| worker_index(plan[*index].offset, part, workers))
+                    .collect();
+                slots.push(worker_index(plan[next].offset, part, workers));
+                slots.sort_unstable();
+                let unique = {
+                    let mut copy = slots.clone();
+                    copy.dedup();
+                    copy.len()
+                };
+                assert_eq!(unique, slots.len(), "two chunks on one sender: {slots:?}");
+                window.push(next);
+                next += 1;
+            }
+
+            if window.is_empty() && pending.is_empty() {
+                break;
+            }
+
+            // Complete a follower first (worst case for the head), otherwise
+            // complete the contiguous head and drain whatever is ready.
+            let position = if window.len() > 1 { 1 } else { 0 };
+            let index = window.remove(position);
+            if plan[index].offset == written {
+                written += plan[index].len as u64;
+                while let Some(position) = pending
+                    .iter()
+                    .position(|candidate| plan[*candidate].offset == written)
+                {
+                    let candidate = pending.remove(position);
+                    written += plan[candidate].len as u64;
+                }
+            } else {
+                pending.push(index);
+            }
+
+            ticks += 1;
+            assert!(ticks < 10_000, "scheduler did not converge");
+        }
+
+        assert_eq!(written, file_size);
+        assert_eq!(next, plan.len());
     }
 
     #[test]
@@ -698,6 +838,24 @@ mod tests {
             grammers_rpc_flood_seconds(&InvocationError::Io(std::io::Error::other("reset"))),
             None
         );
+    }
+
+    #[test]
+    fn dead_sender_falls_back_instead_of_masking_a_refresh_error() {
+        use grammers_client::sender::RpcError;
+
+        let io = InvocationError::Io(std::io::Error::other("connection reset"));
+        assert!(sender_unavailable(&io));
+        assert!(sender_unavailable(&InvocationError::Dropped("pool gone")));
+        assert!(sender_unavailable(&InvocationError::InvalidDc));
+        assert!(!sender_unavailable(&InvocationError::Io(
+            std::io::Error::other(InvocationError::Rpc(RpcError {
+                code: 400,
+                name: "FILE_REFERENCE_EXPIRED".to_string(),
+                value: None,
+                caused_by: None,
+            }))
+        )));
     }
 
     #[tokio::test]
