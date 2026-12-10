@@ -13220,6 +13220,10 @@
                 // an edge can cancel the first tap's action and seek instead.
                 const LIGHTBOX_DOUBLE_TAP_MS = 300
                 const LIGHTBOX_DOUBLE_TAP_SLOP = 100
+                // Android PhotoViewer.onSingleTapConfirmed toggles playback only
+                // inside the 100 dp central progress disc, and only while that
+                // disc is visible (paused, ended, first frame, blocked).
+                const LIGHTBOX_CENTRE_TAP_SIZE = 100
                 // Android's PhotoViewer.onDoubleTap zoom step (animateTo(3.0f)),
                 // shared by pictures and videos so a double tap reads the same.
                 const LIGHTBOX_DOUBLE_TAP_ZOOM = 3
@@ -22654,14 +22658,24 @@
                         singleAction?.()
                     }, LIGHTBOX_DOUBLE_TAP_MS)
                 }
+                // Android PhotoViewer.onSingleTapConfirmed: a tap inside the
+                // central 100 dp progress disc toggles play/pause, but only
+                // while the disc is drawn (paused, ended, first frame or
+                // blocked). Every other single tap toggles the bars, including
+                // while a clip is playing; it never pauses a playing clip.
+                const lightboxVideoCentreTap = (event) => {
+                    if (!event || lightboxVideoCenterHidden.value) return false
+                    const stage = lightboxVideoStage.value
+                    if (!stage) return false
+                    const rect = stage.getBoundingClientRect()
+                    const half = LIGHTBOX_CENTRE_TAP_SIZE / 2
+                    const centerX = rect.left + rect.width / 2
+                    const centerY = rect.top + rect.height / 2
+                    return Math.abs(event.clientX - centerX) <= half &&
+                        Math.abs(event.clientY - centerY) <= half
+                }
                 const onLightboxVideoClick = (event) => {
                     handleLightboxTap(event, 'video', () => {
-                        // With the bars down the first tap only brings them back,
-                        // as in the official viewer; a second tap then pauses.
-                        if (!lightboxVideoControlsVisible.value) {
-                            showLightboxVideoControls()
-                            return
-                        }
                         if (lightboxVideoMenuOpen.value) {
                             lightboxVideoMenuOpen.value = false
                             showLightboxVideoControls()
@@ -22671,7 +22685,11 @@
                             toggleLightboxVideoControls()
                             return
                         }
-                        toggleLightboxVideoPlayback()
+                        if (lightboxVideoCentreTap(event)) {
+                            toggleLightboxVideoPlayback()
+                            return
+                        }
+                        toggleLightboxVideoControls()
                     })
                 }
                 const onLightboxVideoSeekStart = () => {
