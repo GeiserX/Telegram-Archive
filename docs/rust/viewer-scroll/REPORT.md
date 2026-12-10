@@ -288,4 +288,24 @@ download fixture 重置：清空 `media_request:*` 行；`1001:1` 保持 queued�
   `v-memo`，拆成单一元素/组件需要完整依赖数组；漏项会 stale（编辑、删除、
   反应、媒体完成、选择态等）。140 行已满足 P0/P1，暂不引入该风险。
 - content-visibility / 虚拟列表：按审计结论未作为主方案；没有半成品代码入库。
-- 生产容器 A/B、真实 116k 聊天复测：受“不碰生产”的约束未执行。
+- [x] 生产容器 A/B、真实 116k 聊天复测：viewer rust19 已完成，见 §8。
+
+## 8. 生产验证（viewer rust19，2026-12-11）
+
+- 镜像 `telegram-archive-rust:9.13.0-rust19`（`49ffc18e2422`，569MB）；仅 viewer 从 rust18 切 rust19，backup 保持 rust15；compose 备份 `compose.yaml.rust19-pre.bak`。
+- 生产 `/` = **1,592,632 B**，health ok，viewer ERROR/panic 0。
+- 同一真实聊天（BJ核心仓，116k 消息）与 rust18 基线相同的 40 次滚轮脚本，两轮：
+
+| 指标 | rust18 基线 | rust19 R1 | rust19 R2 | rust19 中位 |
+| --- | ---: | ---: | ---: | ---: |
+| 帧 p95 | 87.3 ms | 28.1 ms | 27.9 ms | **28.0 ms** |
+| 帧 max | 657.2 ms | 102.5 ms | 105.3 ms | **103.9 ms** |
+| long task 数 | 26 | 10 | 10 | **10** |
+| long task 总时长 | 6263 ms | 585 ms | 569 ms | **577 ms** |
+| long task 最大 | 648 ms | 84 ms | 83 ms | **83.5 ms** |
+| 最终 DOM 行 | 398 | 140 | 140 | **140** |
+
+结论：生产 600 ms 级停顿消失；P0（无 >150ms long task）通过。帧 max 中位
+103.9 ms 是单个帧略高于 100 ms 的 P1 余量边缘，long task 本身仍 ≤84 ms；
+若要把 max 压到 100 ms 以下，需要继续拆行渲染或再评估窗口 120，当前不再
+为几毫秒牺牲阅读缓冲。后端 `/messages` 不变。
