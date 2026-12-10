@@ -2,7 +2,7 @@
 
 - 分支：`download-ux`
 - worktree：`/home/hsy/.local/share/opencode/worktree/95311e/download-ux`
-- rebase 前基线：`rust-only-v1@cd1f5cd`；当前已 rebase 到 `rust-only-v1@0791067`（round3 `043f2fb` + backup-fix `0791067`）。原提交 `20aecf7`，rebase 后提交见分支 HEAD。
+- 基线：`rust-only-v1@cd1f5cd` → `0791067`（round3 + backup-fix）→ `df3f267`（player-ui）。生产缺陷修复提交见分支 HEAD。
 - 日期：2026-12-10
 - 范围：viewer 前端、`src/web/media_routes.rs`、`src/web/state.rs`、`src/telegram/backup.rs`、`src/scheduler.rs`、新模块 `src/media_requests.rs`；`src/telegram/media.rs` 仅新增 `reset_media_capacity_pause()`。未改 `src/web/public.rs`，未改 schema/Alembic，未部署，未 push，未触碰生产 DB/媒体。
 
@@ -13,7 +13,7 @@
 | P0 按钮 / 大小 / 状态 / 进度 / 轮询 / i18n | **完成** | 图片/视频 48px、文件 44px、视频角标 24px；移动端 390×844 实测 48px 可点；四语言。 |
 | P0 只读状态路由 | **完成** | 单条 + 批量；`stat(.part)`；无 `file_name` 时 `indeterminate`，不伪造进度；只读，不写 `.part`/不 rename/不 delete。 |
 | P1 点击请求 `/download` | **完成（viewer 侧）** | `202` 幂等入队；每请求一行 `app_settings`；10/分钟/用户；100/账号；`oversize` 逐条二次确认；磁盘 guard。 |
-| P1 backup 消费 | **代码完成，真实 Telegram 未在本分支验证** | 请求消费接在 backup-fix 的安全边界：album/batch `flush_and_checkpoint` 之后、interval pending drain 之前，以及每轮 sweep 前/后 pending drain 之前；scheduler 空闲 worker（7s、`backup_lock`）只清 pause latch、不清 run budget。开下前补元数据、不提前写 `file_path`；成功删请求、失败写 error；容量 pause 时请求回到 queued。受“不要下载真实 Telegram 媒体”约束，live 下载链路需 staging 一次验证。 |
+| P1 backup 消费 | **代码完成，真实 Telegram 未在本分支验证** | **启动顺序固定**：每轮 `backup_account` 先处理最多 4 个显式请求（`startup_media_steps` 单测），再跑 `Running bounded pending media drain before the sweep`；album/batch `flush_and_checkpoint` 之后、interval pending drain 之前继续插队；sweep 后 pending drain 之前再处理最多 10 个。scheduler 空闲 worker（7s、`backup_lock`）只清 pause latch、不清 run budget。开下前补元数据、不提前写 `file_path`；成功删请求、失败写 error；容量 pause 时请求回到 queued。受“不要下载真实 Telegram 媒体”约束，live 下载链路需 staging 一次验证。 |
 | P2 边下边播 | **未做** | 按要求不做增长 `.part` Range/流式播放。 |
 | 一键下载全部 / 自动放行 4,400 oversize | **未做，也刻意不做** | 只能逐条确认；没有批量请求入口。 |
 
@@ -73,6 +73,7 @@
 - `src/scheduler.rs`
   - 新增 7s 空闲 worker；先查共享队列，只有存在 queued 且 `backup_lock` 可用时才开 Telegram 连接；处理 3 个/轮后关闭。
   - 每个 worker batch 只清 `MEDIA_CAPACITY_PAUSED` latch（`reset_media_capacity_pause`），**不重置** `MEDIA_RUN_BYTES`，所以 64 GiB run budget 仍由 backup-fix 的 guard 执行。
+  - 生产缺陷修：`startup_media_steps` 强制 Requests 在 PendingDrain 之前；pre-sweep request pass 限制 4 个；`process_media_requests_for_account` 在 guard 已 latch 时不发 Telegram 调用，只把请求留 queued；日志 `Processing {n} media request(s) before pending drain`，每个文件记录 done/error/paused 结果。
   - 与 initial/scheduled pass 共用 `backup_lock`，不会并发开 session；与 album/batch checkpoint 的请求插入互斥串行。
 - `src/media_requests.rs`
   - 请求 key/JSON 解析、`queued` SQL 过滤（避免旧 error 行在 limit 前饿死 queued）、`count`/`prune_old_errors`、`MediaSpaceGuard`。
@@ -96,7 +97,7 @@
 
 - `cargo fmt --check`：通过。
 - `cargo clippy --all-targets -- -D warnings`：通过。
-- `cargo test --lib`：**155 passed**（round3 125 + backup-fix 13 + download-ux 17；无下降）。
+- `cargo test --lib`：**158 passed**（round3 125 + backup-fix 13 + download-ux 20；无下降）。
 - 新增覆盖：
   - request key 往返/负 chat/`video_note`；JSON 无 `file_path`；upsert 幂等；account/chat 过滤；旧 error 行不饿死 queued；error 清理。
   - 512 MiB guard：等于底线等待、低于等待、+1 字节恢复、`None` fail-open、reserve=0 关闭；`run_budget_bytes`。
@@ -126,7 +127,7 @@
 
 ### 6.3 HTTP replay
 
-- 重新抓取真实 `/` 响应到 `tests/http-cases/http/01-index.body`：**1,536,134 bytes**（模板 1,536,199，差 65 个配置占位符）；rebase 后重抓仍一致。
+- 真实 `/` 响应 `tests/http-cases/http/01-index.body`：**1,536,609 bytes**（模板 1,536,674，差 65 个配置占位符；player-ui 合入后重抓，df3f267 自带 fixture 已一致）。
 - `rust-anything app replay . --build scripts/replay-viewer.sh`：**37/37 passed, 0 failures**（无新增 fixture 漂移；本地未复现“已知 2 个”漂移）。
 - 未改 `src/web/public.rs` 搜索/index；只更新 index body 与模板产物。
 
@@ -141,7 +142,7 @@
 7. **无完成通知**：仅 2s 轮询；未新增 `MediaDownloaded` WS 事件。
 8. **`statvfs` 仅 Unix**：非 Unix/路径不可读时 `free_bytes=None` 且 guard fail-open；Docker/Linux 生产路径正常。`f_bavail` 是普通用户可用空间，符合 viewer uid=1000。
 9. **`.part` 归属**：状态只按 DB `file_name`/`file_path` 推导；孤儿/错名 `.part` 不会误报（找不到就 `available=null`）。
-10. **rebase/merge 冲突面**：rebase 到 `0791067` 时只有 `src/telegram/backup.rs` 内容冲突；已保留 backup-fix 的 `flush_and_checkpoint`/`maybe_drain_pending_media`/`run_pending_media_drain` 与 download-ux 的请求插入/消费，并把消费点放在安全 checkpoint/pending 边界。`src/telegram/media.rs` 仅新增 `reset_media_capacity_pause()`；`src/web/public.rs` 未改，round3 搜索/缓存保留。无 Alembic/schema 变更。
+10. **rebase/merge 冲突面**：`0791067` 时只有 `src/telegram/backup.rs` 内容冲突；已保留 backup-fix 的 `flush_and_checkpoint`/`maybe_drain_pending_media`/`run_pending_media_drain` 与 download-ux 的请求插入/消费。再次 rebase 到 `df3f267`（player-ui）时无冲突，player-ui 的模板/上传下载 UX 保留。`src/telegram/media.rs` 仅新增 `reset_media_capacity_pause()`；`src/web/public.rs` 未改，round3 搜索/缓存保留。无 Alembic/schema 变更。
 11. **部署开关**：`DOWNLOAD_MEDIA=true` 才能 POST；guard 默认 512 MiB。若 staging 磁盘 <512 MiB，按钮会显示 Waiting for space——这是预期，不是 bug。
 
 ## 8. 复现命令
@@ -163,14 +164,14 @@ target/debug/telegram-archive viewer --host 127.0.0.1 --port 8949
 rust-anything app replay . --build scripts/replay-viewer.sh
 ```
 
-## 9. Rebase 说明
+## 9. Rebase 与生产缺陷修复
 
-- 起点：`download-ux@20aecf7`（基于 `rust-only-v1@cd1f5cd`）。
-- 目标：`rust-only-v1@0791067`（`043f2fb` round3 + backup-fix `0791067`）。
-- 唯一内容冲突：`src/telegram/backup.rs`。解决方式：保留 backup-fix 的容量 guard、`BatchFlushReason`/`flush_and_checkpoint`、`maybe_drain_pending_media`、`run_pending_media_drain`；把 `run_requested_media_for_chat` 插在每次 `flush_and_checkpoint` 之后、interval pending drain 之前，并保留 sweep 前/后的 `run_requested_media_pass`。
-- `src/telegram/media.rs` 仅新增 `reset_media_capacity_pause()`；`src/config.rs`、`src/web/public.rs`、round3 stats/index cache 未覆写。
-- `Cargo.toml` 保留 `libc`；`Cargo.lock` 由 backup-fix 已含 libc，无需新增版本。
-- 验证：fmt/clippy 通过；`cargo test --lib` 155 passed；HTTP replay 37/37；smoke 10/10；其后再 commit。
+- 起点：`download-ux@20aecf7`（基于 `cd1f5cd`）。
+- 第一次 rebase：`rust-only-v1@0791067`（round3 + backup-fix）；唯一内容冲突 `src/telegram/backup.rs`，保留两者。
+- 第二次 rebase：`rust-only-v1@df3f267`（player-ui）；`df3f267` 已在本分支历史之上，fast-forward，无冲突；player-ui 模板/上传下载 UX 保留。
+- 生产缺陷：`backup_account` 的请求处理曾晚于 pre-sweep pending drain，导致 66 KB 请求在长 drain/FloodWait 期间等待。修复为 `startup_media_steps` 固定顺序：`Requests`（最多 4）→ `PendingDrain`；并保留 batch/album checkpoint 插队。
+- 新增日志：`Processing {n} media request(s) before pending drain`，每个请求 `Media request done/error/paused for capacity`；容量已 latch 时不发 Telegram 调用，请求保持 queued。
+- 验证：fmt/clippy 通过；`cargo test --lib` **158 passed**；HTTP replay 37/37；smoke 10/10；body 1,536,609/模板 1,536,674。
 
 ## 10. 参考
 

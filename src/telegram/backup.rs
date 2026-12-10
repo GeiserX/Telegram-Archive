@@ -790,6 +790,7 @@ impl BackupRun {
                     self.account_id,
                     MEDIA_REQUEST_CHAT_LIMIT,
                     Some(chat_id),
+                    None,
                 )
                 .await
                 {
@@ -824,6 +825,7 @@ impl BackupRun {
             self.account_id,
             limit,
             None,
+            Some("before pending drain"),
         )
         .await
         {
@@ -1174,9 +1176,37 @@ fn capture_topic_id(message: &grammers_client::message::Message) -> Option<i64> 
 // ---------------------------------------------------------------------------
 
 const MEDIA_REQUEST_PASS_LIMIT: usize = 10;
+/// The start-of-pass batch. Explicit requests run before the ordinary
+/// pre-sweep pending drain, and four files are enough to make the user's click
+/// visible without letting a large queue delay message sync indefinitely.
+const MEDIA_REQUEST_PRE_DRAIN_LIMIT: usize = 4;
 const MEDIA_REQUEST_CHAT_LIMIT: usize = 4;
 const MEDIA_REQUEST_WORKER_BATCH: usize = 3;
 const MEDIA_REQUEST_FETCH_BATCH: usize = 100;
+
+/// The only startup ordering allowed: explicit requests first, then the
+/// ordinary pre-sweep pending drain. Factored out so the order is unit-tested
+/// rather than inferred from async call sites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupMediaStep {
+    Requests,
+    PendingDrain,
+}
+
+fn startup_media_steps(
+    download_media: bool,
+    media_dir: bool,
+    pending_before_sweep: bool,
+) -> Vec<StartupMediaStep> {
+    if !(download_media && media_dir) {
+        return Vec::new();
+    }
+    let mut steps = vec![StartupMediaStep::Requests];
+    if pending_before_sweep {
+        steps.push(StartupMediaStep::PendingDrain);
+    }
+    steps
+}
 
 /// The per-request configuration: only an explicit oversize confirmation
 /// overrides the size cap. Type/chat filters, the 512 MiB reserve and the
@@ -1197,8 +1227,33 @@ struct MediaRequestSummary {
     paused: usize,
 }
 
+/// What to do with a `download_for_message_with_peer` result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaRequestOutcome {
+    Downloaded,
+    Paused,
+    Failed,
+}
+
+/// A capacity-paused download is not a failure: the guard intentionally left
+/// the row untouched and the request must go back to queued, not error.
+fn media_request_outcome(
+    downloaded: bool,
+    skip_reason: Option<&str>,
+    capacity_paused: bool,
+) -> MediaRequestOutcome {
+    if downloaded {
+        MediaRequestOutcome::Downloaded
+    } else if skip_reason.is_none() && capacity_paused {
+        MediaRequestOutcome::Paused
+    } else {
+        MediaRequestOutcome::Failed
+    }
+}
+
 async fn mark_media_request_failed(db: &Database, key: &str, error: &str) {
     let short = util::truncate_chars(error, 300);
+    tracing::warn!("Media request error: {short}");
     if let Err(error) =
         media_requests::set_request_state(db, key, media_requests::STATE_ERROR, Some(&short)).await
     {
@@ -1276,11 +1331,28 @@ async fn process_media_requests_for_account(
     account_id: i64,
     limit: usize,
     chat_id: Option<i64>,
+    log_phase: Option<&str>,
 ) -> Result<MediaRequestSummary> {
     let requests = media_requests::queued_requests(db, account_id, limit, chat_id).await?;
     let mut summary = MediaRequestSummary::default();
     if requests.is_empty() {
         return Ok(summary);
+    }
+    if let Some(phase) = log_phase {
+        tracing::info!("Processing {} media request(s) {}", requests.len(), phase);
+    }
+    // A latched guard is a run-level condition: do not spend Telegram calls
+    // describing four files only to hold each one. They stay queued for the
+    // next capacity-checked batch.
+    if media::media_capacity_paused(cfg) {
+        tracing::info!(
+            "Media request pass paused by capacity guard; {} request(s) stay queued",
+            requests.len()
+        );
+        return Ok(MediaRequestSummary {
+            paused: requests.len(),
+            ..MediaRequestSummary::default()
+        });
     }
 
     let mut grouped: std::collections::BTreeMap<i64, Vec<(String, MediaDownloadRequest)>> =
@@ -1433,6 +1505,9 @@ async fn process_media_requests_for_account(
                     tracing::warn!("Media request: cannot requeue on capacity pause: {error}");
                 }
                 summary.paused += 1;
+                tracing::info!(
+                    "Media request paused for capacity: chat={chat_id} message={message_id}"
+                );
                 continue;
             }
             // The chat's resolved reference is the one the refresh request needs
@@ -1451,63 +1526,81 @@ async fn process_media_requests_for_account(
             )
             .await
             {
-                Some(row) if row.downloaded => {
-                    match store::upsert_media(db, account_id, &row).await {
-                        Ok(()) => {
-                            if let Err(error) = media_requests::delete_request(db, &key).await {
+                Some(row) => {
+                    let outcome = media_request_outcome(
+                        row.downloaded,
+                        row.skip_reason.as_deref(),
+                        media::media_capacity_paused(&download_cfg),
+                    );
+                    match outcome {
+                        MediaRequestOutcome::Downloaded => {
+                            match store::upsert_media(db, account_id, &row).await {
+                                Ok(()) => {
+                                    if let Err(error) =
+                                        media_requests::delete_request(db, &key).await
+                                    {
+                                        tracing::warn!(
+                                            "Media request: could not clear a done request: {error}"
+                                        );
+                                    }
+                                    summary.downloaded += 1;
+                                    tracing::info!(
+                                        "Media request done: chat={chat_id} message={message_id}"
+                                    );
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        "Media request: could not store the downloaded row: {error}"
+                                    );
+                                    mark_media_request_failed(
+                                        db,
+                                        &key,
+                                        "The download could not be stored",
+                                    )
+                                    .await;
+                                    summary.failed += 1;
+                                }
+                            }
+                        }
+                        MediaRequestOutcome::Paused => {
+                            // The guard latched while this file was starting; leave
+                            // the request queued for the next capacity-checked batch.
+                            if let Err(error) = store::upsert_media(db, account_id, &row).await {
                                 tracing::warn!(
-                                    "Media request: could not clear a done request: {error}"
+                                    "Media request: could not store the held row: {error}"
                                 );
                             }
-                            summary.downloaded += 1;
+                            if let Err(error) = media_requests::set_request_state(
+                                db,
+                                &key,
+                                media_requests::STATE_QUEUED,
+                                None,
+                            )
+                            .await
+                            {
+                                tracing::warn!(
+                                    "Media request: cannot requeue after capacity pause: {error}"
+                                );
+                            }
+                            summary.paused += 1;
                             tracing::info!(
-                                "Media request fulfilled: chat={chat_id} message={message_id}"
+                                "Media request paused for capacity: chat={chat_id} message={message_id}"
                             );
                         }
-                        Err(error) => {
-                            tracing::warn!(
-                                "Media request: could not store the downloaded row: {error}"
-                            );
-                            mark_media_request_failed(db, &key, "The download could not be stored")
-                                .await;
+                        MediaRequestOutcome::Failed => {
+                            let reason = row
+                                .skip_reason
+                                .as_deref()
+                                .unwrap_or("the download did not complete");
+                            if let Err(error) = store::upsert_media(db, account_id, &row).await {
+                                tracing::warn!(
+                                    "Media request: could not store the failed row: {error}"
+                                );
+                            }
+                            mark_media_request_failed(db, &key, reason).await;
                             summary.failed += 1;
                         }
                     }
-                }
-                Some(row) => {
-                    if !row.downloaded
-                        && row.skip_reason.is_none()
-                        && media::media_capacity_paused(&download_cfg)
-                    {
-                        // The guard latched while this file was starting; leave
-                        // the request queued for the next capacity-checked batch.
-                        if let Err(error) = store::upsert_media(db, account_id, &row).await {
-                            tracing::warn!("Media request: could not store the held row: {error}");
-                        }
-                        if let Err(error) = media_requests::set_request_state(
-                            db,
-                            &key,
-                            media_requests::STATE_QUEUED,
-                            None,
-                        )
-                        .await
-                        {
-                            tracing::warn!(
-                                "Media request: cannot requeue after capacity pause: {error}"
-                            );
-                        }
-                        summary.paused += 1;
-                        continue;
-                    }
-                    let reason = row
-                        .skip_reason
-                        .as_deref()
-                        .unwrap_or("the download did not complete");
-                    if let Err(error) = store::upsert_media(db, account_id, &row).await {
-                        tracing::warn!("Media request: could not store the failed row: {error}");
-                    }
-                    mark_media_request_failed(db, &key, reason).await;
-                    summary.failed += 1;
                 }
                 None => {
                     mark_media_request_failed(db, &key, "Downloads are disabled for this media")
@@ -1576,6 +1669,7 @@ pub async fn run_media_request_worker(cfg: &Config, db: &Database) -> Result<usi
             account_id,
             MEDIA_REQUEST_WORKER_BATCH,
             None,
+            None,
         )
         .await
         {
@@ -1629,23 +1723,32 @@ async fn backup_account(
     )
     .await?;
     store::set_metadata(&run.db, "backup_in_progress", "1").await?;
-    // Explicit viewer requests first: they are a bounded, user-confirmed set
-    // and must not wait behind the ordinary pending backlog. This is still a
-    // start-of-pass boundary; the run's capacity guard is already reset.
-    run.run_requested_media_pass(MEDIA_REQUEST_PASS_LIMIT).await;
-    // Give existing partial files (including rows below the cursor) a bounded
-    // slot before a long sweep can starve them. The interval drains below keep
-    // this going without waiting for the whole sweep to finish.
-    if run.cfg.download_media
-        && run.cfg.media_path.is_dir()
-        && run.cfg.pending_media_drain_before_sweep
-    {
-        tracing::info!(
-            "Running bounded pending media drain before the sweep (limit {})...",
-            run.cfg.pending_media_drain_batch_limit
-        );
-        run.run_pending_media_drain(run.cfg.pending_media_drain_batch_limit)
-            .await;
+    // The startup order is fixed and unit-tested: explicit requests first, then
+    // the ordinary pre-sweep pending drain. This is still a start-of-pass
+    // boundary; backup::run has reset the capacity guard for this round.
+    for step in startup_media_steps(
+        run.cfg.download_media,
+        run.cfg.media_path.is_dir(),
+        run.cfg.pending_media_drain_before_sweep,
+    ) {
+        match step {
+            StartupMediaStep::Requests => {
+                run.run_requested_media_pass(MEDIA_REQUEST_PRE_DRAIN_LIMIT)
+                    .await;
+            }
+            StartupMediaStep::PendingDrain => {
+                // Existing partial files (including rows below the cursor) get
+                // a bounded slot before a long sweep can starve them. The
+                // interval drains below keep this going without waiting for the
+                // whole sweep to finish.
+                tracing::info!(
+                    "Running bounded pending media drain before the sweep (limit {})...",
+                    run.cfg.pending_media_drain_batch_limit
+                );
+                run.run_pending_media_drain(run.cfg.pending_media_drain_batch_limit)
+                    .await;
+            }
+        }
     }
 
     let result = async {
@@ -2397,6 +2500,13 @@ mod tests {
         .execute(&pool)
         .await
         .expect("media schema");
+        sqlx::query(
+            "CREATE TABLE app_settings (\"key\" TEXT PRIMARY KEY, value TEXT NOT NULL, \
+             updated_at DATETIME NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("app_settings schema");
         Database {
             sqlite: Some(pool),
             postgres: None,
@@ -2465,6 +2575,84 @@ mod tests {
         assert!(!album_boundary(None, None, 2));
         // An empty batch has no album to close.
         assert!(!album_boundary(Some(1), Some(2), 0));
+    }
+
+    #[test]
+    fn startup_media_steps_always_process_requests_before_the_pending_drain() {
+        assert_eq!(
+            startup_media_steps(true, true, true),
+            vec![StartupMediaStep::Requests, StartupMediaStep::PendingDrain]
+        );
+        // A disabled pre-sweep drain still leaves explicit requests first.
+        assert_eq!(
+            startup_media_steps(true, true, false),
+            vec![StartupMediaStep::Requests]
+        );
+        // No media work at all: neither step runs.
+        assert!(startup_media_steps(false, true, true).is_empty());
+        assert!(startup_media_steps(true, false, true).is_empty());
+    }
+
+    #[test]
+    fn capacity_pause_requeues_a_held_request_but_real_failure_does_not() {
+        // download_for_message_with_peer returns a non-downloaded row with no
+        // skip_reason when the capacity guard latched: that is not an error.
+        assert_eq!(
+            media_request_outcome(false, None, true),
+            MediaRequestOutcome::Paused
+        );
+        // Same shape without the latch is a real failure.
+        assert_eq!(
+            media_request_outcome(false, None, false),
+            MediaRequestOutcome::Failed
+        );
+        // An operator/filter skip stays a failure even if a guard was latched.
+        assert_eq!(
+            media_request_outcome(false, Some("filtered"), true),
+            MediaRequestOutcome::Failed
+        );
+        assert_eq!(
+            media_request_outcome(false, Some("oversize"), true),
+            MediaRequestOutcome::Failed
+        );
+        assert_eq!(
+            media_request_outcome(true, None, true),
+            MediaRequestOutcome::Downloaded
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_request_is_selected_for_the_step_before_the_pending_drain() {
+        let db = memory_db().await;
+        let request = MediaDownloadRequest {
+            v: 1,
+            state: media_requests::STATE_QUEUED.into(),
+            account_id: 1,
+            chat_id: -1001332262318,
+            message_id: 118914,
+            media_type: "photo".into(),
+            file_size: Some(66_000),
+            file_name: Some("clip.jpg".into()),
+            requested_at: Some("2026-12-10T00:00:00".into()),
+            requested_by: Some("admin".into()),
+            error: None,
+            force: false,
+        };
+        media_requests::upsert_request(&db, &request)
+            .await
+            .expect("queue request");
+        let selected = media_requests::queued_requests(&db, 1, MEDIA_REQUEST_PRE_DRAIN_LIMIT, None)
+            .await
+            .expect("queued selection");
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].1.message_id, 118914);
+        assert_eq!(selected[0].1.state, media_requests::STATE_QUEUED);
+        // The plan that runs in backup_account starts with Requests, so this
+        // row is consumed before the ordinary pre-sweep pending drain.
+        assert_eq!(
+            startup_media_steps(true, true, true),
+            vec![StartupMediaStep::Requests, StartupMediaStep::PendingDrain]
+        );
     }
 
     #[tokio::test]
