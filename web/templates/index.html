@@ -12748,6 +12748,22 @@
                 // keeps a similarly bounded slice (~120 rows); this viewer
                 // keeps a little more and relies on the same refetch path.
                 const MESSAGE_WINDOW_LIMIT = 140
+                // B2 prefetch state: one bounded, cancellable fill after first paint.
+                const INITIAL_PREFETCH_CHUNK = 50
+                let initialPrefetchSeq = 0
+                let initialPrefetchTimer = null
+                let initialPrefetching = false
+                const cancelInitialWindowPrefetch = () => {
+                    initialPrefetchSeq++
+                    initialPrefetching = false
+                    if (initialPrefetchTimer != null) {
+                        try {
+                            if (typeof cancelIdleCallback === 'function') cancelIdleCallback(initialPrefetchTimer)
+                        } catch (e) { /* not an idle handle */ }
+                        clearTimeout(initialPrefetchTimer)
+                        initialPrefetchTimer = null
+                    }
+                }
 
                 // Parse each row's date once (moment.utc, ~14x the cost of Date parsing) and cache
                 // by row object: the comparator runs O(n log n) times per sort, and sorts run on
@@ -12900,6 +12916,7 @@
                 }
 
                 const resetMessagePagination = () => {
+                    cancelInitialWindowPrefetch()
                     page.value = 0
                     hasMore.value = true
                     // The search counter is not timeline state: a reply jump, the
@@ -14740,6 +14757,7 @@
                     // Invalidate any in-flight loads from previous chat/topic
                     const myVersion = ++chatVersion
                     stopMessageRefresh()
+                    cancelInitialWindowPrefetch()
                     loading.value = false
 
                     // Push topic chat view onto nav stack
@@ -14769,6 +14787,7 @@
 
                         scrollToBottom()
                         setupMessagesScrollObserver()
+                        scheduleInitialWindowPrefetch()
                         startMessageRefresh()
                     } else {
                         if (chatVersion !== myVersion) return
@@ -14822,7 +14841,8 @@
                     messagesScrollObserver = new IntersectionObserver(
                         (entries) => {
                             // When sentinel becomes visible, load more messages
-                            if (!entries[0].isIntersecting || !hasMore.value || loading.value) return
+                            if (!entries[0].isIntersecting || !hasMore.value || loading.value ||
+                                initialPrefetching) return
                             const wait = SCROLL_LOAD_THROTTLE_MS - (performance.now() - lastScrollLoadAt)
                             if (wait > 0) {
                                 // One trailing timer, never a chain: the loading gate
@@ -18588,12 +18608,14 @@
 
                 // Open the "Pinned Messages Only" view
                 const openPinnedView = () => {
+                    cancelInitialWindowPrefetch()
                     showPinnedOnly.value = true
                 }
 
                 // Close the "Pinned Messages Only" view, return to normal
                 const closePinnedView = () => {
                     showPinnedOnly.value = false
+                    scheduleInitialWindowPrefetch()
                 }
 
                 const loadChatStats = async (chatRef) => {
@@ -18627,6 +18649,98 @@
                     loadChatStats(selectedChat.value.ref)
                 }
 
+                // B2: fill the bounded timeline window after first paint, during
+                // idle time. The first page remains 50 rows (fast open); two 50/40
+                // chunks append OLDER history, never touching the live tail, so the
+                // newest 50 stay in the pane. Each chunk is rendered in its own task
+                // (the rAF+setTimeout gap) to keep the initial mount off the 150 ms
+                // long-task line. The whole path is version/single-flight guarded:
+                // a chat switch cancels the timer or makes the response disposable.
+                const scheduleInitialWindowPrefetch = () => {
+                    cancelInitialWindowPrefetch()
+                    if (!selectedChat.value || !hasMore.value || messageFilterOn() ||
+                        showPinnedOnly.value || loading.value ||
+                        messages.value.length >= MESSAGE_WINDOW_LIMIT) return
+                    const version = chatVersion
+                    const seq = initialPrefetchSeq
+                    const run = () => {
+                        initialPrefetchTimer = null
+                        void prefetchTimelineWindow(version, seq)
+                    }
+                    if (typeof requestIdleCallback === 'function') {
+                        initialPrefetchTimer = requestIdleCallback(run, { timeout: 400 })
+                    } else {
+                        initialPrefetchTimer = setTimeout(run, 150)
+                    }
+                }
+                const prefetchTimelineWindow = async (version, seq) => {
+                    if (chatVersion !== version || seq !== initialPrefetchSeq) return
+                    if (!selectedChat.value || messageFilterOn() || showPinnedOnly.value ||
+                        !hasMore.value || loading.value) return
+                    // One flight: the sentinel observer is gated on this flag, while
+                    // search/jump/pinned entries cancel it, so a real user action
+                    // never waits for the fill. The first page stays interactive.
+                    initialPrefetching = true
+                    try {
+                        while (messages.value.length < MESSAGE_WINDOW_LIMIT && hasMore.value) {
+                            if (chatVersion !== version || seq !== initialPrefetchSeq) return
+                            if (!selectedChat.value || messageFilterOn() || showPinnedOnly.value) return
+                            const take = Math.min(INITIAL_PREFETCH_CHUNK,
+                                MESSAGE_WINDOW_LIMIT - messages.value.length)
+                            const topicId = activeTopicId()
+                            const cursor = oldestMessageCursor || messageCursor(oldestMessageFrom(messages.value))
+                            if (!cursor?.date) break
+                            // The cursor row is inclusive in the current API, so ask
+                            // for one extra and drop that row before appending. Asking
+                            // only for `take` would return the boundary itself, add 0
+                            // rows, and leave the window permanently one row short.
+                            const pageLimit = take + 1
+                            let url = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?limit=${pageLimit}` +
+                                `&before_date=${encodeURIComponent(cursor.date)}`
+                            if (cursor.id != null) url += `&before_id=${cursor.id}`
+                            if (topicId != null) url += `&topic_id=${topicId}`
+                            const res = await fetch(url, { credentials: 'include' })
+                            if (chatVersion !== version || seq !== initialPrefetchSeq) return
+                            if (!res.ok) {
+                                if (res.status === 401) isAuthenticated.value = false
+                                return
+                            }
+                            const data = await res.json()
+                            if (chatVersion !== version || seq !== initialPrefetchSeq) return
+                            if (!selectedChat.value || messageFilterOn() || showPinnedOnly.value) return
+                            if (!Array.isArray(data) || data.length === 0) {
+                                hasMore.value = false
+                                break
+                            }
+                            if (data.length < pageLimit) hasMore.value = false
+                            const cursorKey = messageIdKey(oldestMessageFrom(messages.value))
+                            const fresh = data
+                                .filter(m => messageIdKey(m) !== cursorKey)
+                                .slice(0, take)
+                            if (fresh.length === 0) break
+                            updateOldestMessageCursor(fresh)
+                            if (upsertMessages(fresh) === 0) break
+                            await nextTick()
+                            if (messages.value.length >= MESSAGE_WINDOW_LIMIT) break
+                            // Paint the new chunk, then return to idle before the next.
+                            await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)))
+                        }
+                        if (messages.value.length > MESSAGE_WINDOW_LIMIT) trimMessageWindow('oldest')
+                    } catch (e) {
+                        // A failed prefetch never affects the first page; scrolling
+                        // back up simply retries through the normal sentinel path.
+                        console.warn('[Prefetch] initial timeline window failed', e)
+                    } finally {
+                        if (seq === initialPrefetchSeq) initialPrefetching = false
+                        if (chatVersion === version && seq === initialPrefetchSeq) {
+                            await nextTick()
+                            if (messagesScrollObserver && loadMoreSentinel.value) {
+                                messagesScrollObserver.observe(loadMoreSentinel.value)
+                            }
+                        }
+                    }
+                }
+
                 const selectChat = async (chat, options = {}) => {
                     noteViewPick()
                     // v6.2.0: If forum chat, open topics list instead
@@ -18638,6 +18752,7 @@
                     // Invalidate any in-flight loads from previous chat
                     const myVersion = ++chatVersion
                     stopMessageRefresh()
+                    cancelInitialWindowPrefetch()
                     loading.value = false  // Reset gate so loadMessages can proceed
 
                     selectedChat.value = chat
@@ -18664,6 +18779,8 @@
                         scrollToBottom()
                         // Setup observer for auto-loading older messages
                         setupMessagesScrollObserver()
+                        // Fill the bounded window during idle without delaying first paint.
+                        scheduleInitialWindowPrefetch()
                         // Start auto-refresh for new messages
                         startMessageRefresh()
                     } else {
@@ -18799,11 +18916,18 @@
                 }
 
                 const loadMessages = async () => {
+                    // Any real page load (search, jump, user scroll) supersedes the
+                    // idle fill, pending or in flight; its response is discarded by
+                    // the seq guard. A prefetch never calls loadMessages itself.
+                    cancelInitialWindowPrefetch()
                     if (loading.value || !hasMore.value || !selectedChat.value) return
 
                     const myVersion = chatVersion
                     loading.value = true
                     try {
+                        // First paint stays the cheap 50-row page; the normal/topic
+                        // timeline then prefetches the rest of the bounded window
+                        // during idle time (B2). Search/pinned/jump views keep 50.
                         const limit = 50
                         let url = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?limit=${limit}`
 
@@ -19244,6 +19368,7 @@
                     setupMessagesScrollObserver()
                     startMessageRefresh()
                     scrollToBottom()
+                    scheduleInitialWindowPrefetch()
                 }
 
                 const searchMessages = async () => {

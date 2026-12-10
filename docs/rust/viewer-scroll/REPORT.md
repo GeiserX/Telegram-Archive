@@ -253,7 +253,7 @@ CSS 需要穷举模板所有状态类，漏项会造成某些状态无样式；�
 | HTTP replay | **37/37 PASS** |
 
 HTTP replay：从最终私有 viewer 的 `/` 重新抓取
-`tests/http-cases/http/01-index.body`（1,592,632 B；模板 1,592,697 B，差 65 B
+`tests/http-cases/http/01-index.body`（1,600,804 B；模板 1,600,869 B，差 65 B
 仍为三个 serve-time 占位符），随后 `scripts/http-replay.sh` 37/37。replay 的
 fresh files 快照按要求复制到 `tests/http-cases/http/files`（gitignored，不提交）。
 
@@ -309,3 +309,101 @@ download fixture 重置：清空 `media_request:*` 行；`1001:1` 保持 queued�
 103.9 ms 是单个帧略高于 100 ms 的 P1 余量边缘，long task 本身仍 ≤84 ms；
 若要把 max 压到 100 ms 以下，需要继续拆行渲染或再评估窗口 120，当前不再
 为几毫秒牺牲阅读缓冲。后端 `/messages` 不变。
+
+
+## 9. B 方案：首屏滚动条稳定（B1/B2 A/B，2026-12-11 追加）
+
+用户反馈 rust19 打开聊天时滚动条只有 50 行，向上滑一段后才变成最终 140 行。
+本轮把 `scroll-perf.mjs` 扩展出一个 **open probe**：从点击聊天开始，
+`PerformanceObserver('longtask')` + 首行后的逐帧/变更 trace，记录
+click→首行、首行后 0/100/300/1000 ms 的 `rows/scrollHeight/thumb`、
+首个 140 行时刻、打开 long task；滚轮阶段继续记录每步后的
+`rows/scrollHeight/thumb`。三个变体各 3 轮：
+
+| 指标 | 当前 rust19（首屏 50，窗口随滚动增长） | B1 首屏直接 140 | B2 首屏 50 + 空闲填到 140 |
+| --- | ---: | ---: | ---: |
+| click→第一行（中位） | 352.2 ms | 393.1 ms | **332.2 ms** |
+| 首行后达到 140 行 | 不在首屏（滚轮后才到） | **0 ms（首行即 140）** | **143.8 ms**（3 轮 137–197） |
+| 打开阶段 long task 最大 | 112 ms | **178 ms** | **111 ms** |
+| rows @首行/100/300/1000 ms | 50/50/50/50 | 140/140/140/140 | 50/140/140/140（R3 的 +100 为 100） |
+| scrollHeight @首行/100/300/1000 ms | 3874/3874/3874/3874 | 10734/10734/10734/10734 | 3874/10734/10734/10734（R3 的 +100 为 7664） |
+| 首行→满窗口的长度跳变 | 滚轮中 3874→10620 | **0 px** | **6860 px，一次**（50→100→140 两个 batch） |
+| thumb @首行 | 0.179 → 滚轮中 0.179→0.065 | 0.069→0.065 | 0.193→0.091→0.065 |
+| 滚轮阶段 rows min/max | 50 / 140 | **140 / 140** | **140 / 140** |
+| 滚轮阶段 scrollHeight | 3874 → 10620 | 10601–10905 | 10601–10905 |
+| 滚轮阶段 thumb | 0.179→0.065 | 0.0637–0.0656 | 0.0637–0.0656 |
+| 滚轮 p95 / max | 16.8 / 83.3 ms | 16.8 / 83.4 ms | **16.8 / 83.3 ms** |
+| 滚轮 long task max | 88 ms | 85 ms | **84 ms** |
+| 锚点漂移 max | 0 px | 0 px | 0 px |
+| 滚轮阶段 `/messages` p50 | 8.3 ms | 8.5 ms | **9.3 ms** |
+
+> 滚轮阶段 B1/B2 的 `scrollHeight` 有 304 px（2.8%）的起伏，是因为窗口向前
+> 滑动时换成了一组高度不同的消息（行数始终是 140），不是像 50→140 那样
+> 单调增长；thumb 比例始终在 0.0637–0.0656 之间。
+
+**选择 B2，理由：**
+
+- B1 确实做到“首行即最终滚动条”，首行只比 B2 慢 60.9 ms（<100–150 ms 的
+  优先阈值），但它把 140 行的**首次 mount** 压进一个打开 long task：
+  **178 ms（R1 213）**，超过验收的“无 >150 ms long task”；生产 116k 聊天
+  风险更大。
+- B2 首行比当前 rust19 还快 20.0 ms（332.2 vs 352.2，同机器同 fixture，
+  首屏仍是 50 行，预取在首帧之后才开始）；打开 long task 中位 **111 ms**，
+  3 轮最大 137 ms，低于 150。
+- B2 的滚动条在一个明确短窗口内到最终值：首行后 **137–197 ms**（中位
+  144 ms），只发生一次 6860 px 的高度跳变（50→100→140）。此后 40 次滚轮
+  行数恒 140、thumb 0.064–0.066、滚动指标与 B1 相同。
+- B2 没有用“更大初始页”或“减少消息”；仍是 50 的首屏 + 90 条空闲预取，
+  完整 500 条历史可翻到（oldest id=1、continuity gaps=0）。
+
+### 9.1 B2 实现细节
+
+- 首屏保持 `limit=50`；`selectChat`/`selectTopic` 在 `scrollToBottom` +
+  `setupMessagesScrollObserver` 之后调用 `scheduleInitialWindowPrefetch()`。
+  搜索/置顶/跳转/`options.skipInitialLoad` 路径不调度（或由 reset 取消）。
+- `requestIdleCallback(run, {timeout:400})`；无 rIC 时 `setTimeout(run, 150)`。
+  首屏第一帧不受影响。
+- 首次预取 50 条、第二次 40 条，合计 140；**只追加更旧的消息**，不动最新
+  50 条，所以底部实时视图和 `newest=500` 保持。
+- 每个 chunk 后 `await nextTick()`，再 `requestAnimationFrame` +
+  `setTimeout(0)` 让出一个绘制帧，再取下一 chunk；两段渲染不会合并成一个
+  180 ms 级 mount 任务。
+- 当前 `/messages` 的 cursor 行是**包含在结果里的**（`before_id=362` 会返回
+  362 本身）。预取请求因此取 `take + 1`，过滤掉当前 cursor 行再追加；
+  否则边界行会重复，窗口永远差一行，并出现反复 `limit=1` 的循环（本轮早
+  期 B2 实现实际踩到过，248 个重复请求）。
+- 单飞/可取消：`initialPrefetchSeq` + `chatVersion`；每次 await 后检查
+  `selectedChat`、`messageFilterOn()`、`showPinnedOnly`。独立
+  `initialPrefetching` 门只挡 sentinel observer，不占用全局 `loading`，
+  所以搜索/跳转/置顶不会被预取阻塞；`resetMessagePagination`、切换
+  chat/topic、打开置顶、任何 `loadMessages` 都会 cancel（in-flight 响应
+  由 seq 丢弃）。
+- 失败/401：预取静默返回，首屏不受影响；用户正常向上滚时仍走原 sentinel
+  路径。
+- 聊天切换测试（人为把预取响应延迟 500 ms 后立即切 Profile Chat 2）：
+  最终仍是新聊天 140 行、无旧聊天 `First1` 行，旧响应被丢弃。
+- 向下回 live tail：40 次向下滚轮后 `newest=500、scrollTop=0、rows=140、
+  gaps=0`。
+
+### 9.2 B2 回归（最终模板）
+
+| 门禁 | 结果 |
+| --- | --- |
+| `cargo fmt --check` / clippy `-D warnings` | PASS |
+| `cargo test --lib` | **163 passed** |
+| player-parity / player-center / video-zoom | **147/147 / 90/90 / 76/76** |
+| double-tap（复制脚本仅改端口，逻辑未改） | **52/52** |
+| download UX（重置 fixture + 跑前 touch `.part`） | **9/9** |
+| smoke | **10/10** |
+| HTTP replay（重抓 `01-index.body` = 1,600,804 B） | **37/37** |
+
+### 9.3 风险 / 回滚
+
+- B2 的用户若在 ~200 ms 内立刻向上滚，预取被取消，滚动条会走普通
+  50→100→140 的增长路径（功能正常，只是失去 B2 的首屏稳定）。这是
+  “首屏快”与“预取立即填满”的取舍。
+- 预取失败/慢网络时，滚动条停在当前行数，向上滚由 sentinel 正常补齐；
+  不会出现空白或 toast。
+- 若必须“首帧即最终滚动条”，可回退到 B1：首屏 `limit=MESSAGE_WINDOW_LIMIT`，
+  但要接受打开 long task 178 ms（本 fixture）和更大的生产风险。回滚 B2 只需
+  移除 `scheduleInitialWindowPrefetch` 调用与相关函数；或 revert 本轮 commit。
