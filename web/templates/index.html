@@ -2523,6 +2523,187 @@
         .lightbox-control {
             top: max(12px, env(safe-area-inset-top, 0px));
         }
+        /* Telegram's top action bar: one 56px strip, a dark gradient behind
+           white text, the back/close disc on the left, the title and date, and
+           the actions on the right. The grade keeps the clip readable when the
+           bar floats over a tall video. */
+        .lightbox-topbar {
+            position: absolute;
+            top: 0;
+            left: 0;
+            right: 0;
+            z-index: 80;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            min-height: calc(56px + env(safe-area-inset-top, 0px));
+            padding: env(safe-area-inset-top, 0px) max(8px, env(safe-area-inset-right, 0px)) 0 max(8px, env(safe-area-inset-left, 0px));
+            color: #fff;
+            background: linear-gradient(to bottom, rgb(0 0 0 / .82), rgb(0 0 0 / .5) 60%, rgb(0 0 0 / 0));
+            pointer-events: none;
+            transition: opacity .2s ease, transform .2s ease;
+        }
+        .lightbox-topbar > * { pointer-events: auto; }
+        .lightbox-topbar.is-hidden {
+            opacity: 0;
+            transform: translateY(-8px);
+            pointer-events: none;
+        }
+        .lightbox-topbar-btn,
+        .lightbox-topbar-action {
+            flex: 0 0 auto;
+            width: 44px;
+            height: 44px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border-radius: 50%;
+            color: #fff;
+            background: rgb(0 0 0 / .28);
+            transition: background .15s ease;
+        }
+        .lightbox-topbar-btn:hover,
+        .lightbox-topbar-action:hover,
+        .lightbox-topbar-btn:focus-visible,
+        .lightbox-topbar-action:focus-visible {
+            background: rgb(255 255 255 / .18);
+            outline: none;
+        }
+        .lightbox-topbar-title {
+            flex: 1 1 auto;
+            min-width: 0;
+            padding-left: 2px;
+        }
+        .lightbox-topbar-title h2 {
+            margin: 0;
+            font-size: 16px;
+            font-weight: 600;
+            line-height: 20px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .lightbox-topbar-title p {
+            margin: 1px 0 0;
+            font-size: 12px;
+            line-height: 16px;
+            color: rgb(255 255 255 / .72);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .lightbox-topbar-actions {
+            flex: 0 0 auto;
+            display: flex;
+            align-items: center;
+            gap: 4px;
+        }
+        /* The more menu is anchored under the action that opened it. It stays
+           inside the top chrome, so closing the chrome closes the menu too. */
+        .lightbox-video-menu {
+            position: absolute;
+            top: calc(56px + env(safe-area-inset-top, 0px));
+            right: max(8px, env(safe-area-inset-right, 0px));
+            z-index: 82;
+            width: min(240px, calc(100vw - 16px));
+            padding: 8px;
+            border-radius: 14px;
+            color: #fff;
+            background: rgb(23 23 23 / .96);
+            box-shadow: 0 12px 40px rgb(0 0 0 / .5);
+            -webkit-backdrop-filter: blur(14px);
+            backdrop-filter: blur(14px);
+            pointer-events: auto;
+        }
+        .lightbox-video-menu h3 {
+            margin: 4px 8px 6px;
+            font-size: 11px;
+            font-weight: 600;
+            letter-spacing: .06em;
+            text-transform: uppercase;
+            color: rgb(255 255 255 / .58);
+        }
+        .lightbox-video-menu-speeds {
+            display: grid;
+            grid-template-columns: repeat(5, 1fr);
+            gap: 4px;
+            margin-bottom: 6px;
+        }
+        .lightbox-video-menu-speed {
+            min-height: 40px;
+            border-radius: 9px;
+            font-size: 13px;
+            font-weight: 600;
+            color: rgb(255 255 255 / .9);
+            background: rgb(255 255 255 / .08);
+        }
+        .lightbox-video-menu-speed:hover,
+        .lightbox-video-menu-speed:focus-visible {
+            background: rgb(255 255 255 / .18);
+            outline: none;
+        }
+        .lightbox-video-menu-speed.is-active {
+            color: #73b4ec;
+            background: rgb(115 180 236 / .15);
+        }
+        .lightbox-video-menu-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            width: 100%;
+            min-height: 44px;
+            padding: 0 10px;
+            border-radius: 9px;
+            font-size: 14px;
+            color: #fff;
+        }
+        .lightbox-video-menu-row:hover,
+        .lightbox-video-menu-row:focus-visible {
+            background: rgb(255 255 255 / .12);
+            outline: none;
+        }
+        .lightbox-video-menu-row.is-on { color: #73b4ec; }
+        .lightbox-video-menu-check {
+            width: 18px;
+            height: 18px;
+            flex: 0 0 auto;
+            border-radius: 50%;
+            border: 1.5px solid rgb(255 255 255 / .38);
+        }
+        .lightbox-video-menu-row.is-on .lightbox-video-menu-check {
+            border-color: #73b4ec;
+            background: #73b4ec;
+            box-shadow: inset 0 0 0 3px rgb(23 23 23);
+        }
+        /* "1.5×" badge while a held clip is briefly double speed. */
+        .lightbox-video-boost {
+            position: absolute;
+            top: calc(64px + env(safe-area-inset-top, 0px));
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 75;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            padding: 6px 14px;
+            border-radius: 999px;
+            color: #fff;
+            font-size: 13px;
+            font-weight: 700;
+            font-variant-numeric: tabular-nums;
+            background: rgb(0 0 0 / .55);
+            -webkit-backdrop-filter: blur(8px);
+            backdrop-filter: blur(8px);
+            pointer-events: none;
+        }
+        .lightbox-caption.is-hidden,
+        .lightbox-zoom-control.is-hidden,
+        .lightbox-arrow.is-hidden,
+        .lightbox-segments.is-hidden {
+            opacity: 0;
+            visibility: hidden;
+            pointer-events: none;
+        }
         /* The same in every palette: a near-black blurred scrim, so the page
            behind is unreadable, with white controls on faint white discs. */
         .lightbox {
@@ -2674,6 +2855,12 @@
         .lightbox-caption {
             bottom: max(16px, calc(var(--sab) + 8px));
             z-index: 60;
+            transition: opacity .2s ease, visibility .2s ease;
+        }
+        .lightbox-zoom-control,
+        .lightbox-arrow,
+        .lightbox-segments {
+            transition: opacity .2s ease, visibility .2s ease;
         }
         /* The caption: 15px, white at 90%, three lines until "more". */
         .lightbox-caption-text {
@@ -2710,7 +2897,7 @@
         }
         .lightbox-video {
             pointer-events: auto;
-            touch-action: manipulation;
+            touch-action: none;
             -webkit-touch-callout: none;
             -webkit-user-select: none;
             user-select: none;
@@ -2848,13 +3035,12 @@
             background: rgb(255 255 255 / .26);
         }
         .lightbox-video-controls {
-            pointer-events: auto;
             position: absolute;
             left: 0;
             right: 0;
             bottom: 0;
             z-index: 70;
-            padding: 0 12px calc(env(safe-area-inset-bottom, 0px) + 10px);
+            padding: 0 12px calc(env(safe-area-inset-bottom, 0px) + 8px);
             pointer-events: none;
             transition: opacity .2s ease, transform .2s ease;
         }
@@ -2914,6 +3100,11 @@
             text-align: center;
             pointer-events: none;
         }
+        .lightbox-video-seekrow {
+            position: relative;
+            margin: 0 -12px 2px;
+            pointer-events: auto;
+        }
         .lightbox-video-row {
             position: relative;
             display: flex;
@@ -2943,25 +3134,34 @@
             background: rgb(255 255 255 / .14);
             box-shadow: 0 0 0 2px rgb(255 255 255 / .8);
         }
+        .lightbox-video-speed-btn {
+            width: 44px;
+            font-size: 12px;
+            font-weight: 700;
+            font-variant-numeric: tabular-nums;
+            letter-spacing: .01em;
+        }
         .lightbox-video-time {
             flex: 0 0 auto;
-            min-width: 42px;
+            min-width: 88px;
             color: rgb(255 255 255 / .9);
             font-size: 12px;
             font-weight: 500;
             font-variant-numeric: tabular-nums;
             letter-spacing: .02em;
+            white-space: nowrap;
         }
         .lightbox-video-seek {
-            flex: 1 1 auto;
-            min-width: 80px;
-            height: 44px;
+            display: block;
+            width: 100%;
+            height: 40px;
             margin: 0;
             padding: 0;
             appearance: none;
             -webkit-appearance: none;
             background: transparent;
             cursor: pointer;
+            touch-action: none;
         }
         .lightbox-video-seek::-webkit-slider-runnable-track {
             height: 4px;
@@ -3035,14 +3235,18 @@
             background: #fff;
         }
         .lightbox-caption.is-video-caption {
-            bottom: max(92px, calc(var(--sab) + 84px));
+            bottom: max(96px, calc(var(--sab) + 88px));
         }
         @media (max-width: 767px) {
             .lightbox-video-row { gap: 2px; padding: 0 2px; }
             .lightbox-video-volume { display: none; }
-            .lightbox-video-time { min-width: 38px; font-size: 11px; }
-            .lightbox-video-gradient { height: 118px; }
+            .lightbox-video-time { min-width: 76px; font-size: 11px; }
+            .lightbox-video-gradient { height: 124px; }
             .lightbox-video-center-btn { width: 64px; height: 64px; }
+            .lightbox-topbar { gap: 4px; }
+            .lightbox-topbar-title h2 { font-size: 14px; }
+            .lightbox-topbar-actions { gap: 2px; }
+            .lightbox-video-menu { width: min(280px, calc(100vw - 16px)); }
         }
         @media (prefers-reduced-motion: reduce) {
             .lightbox-video-ring { animation: none; }
@@ -10707,45 +10911,86 @@
             @click.self="lightboxBackdropClick"
             @pointerdown="onLightboxTapPointerDown"
             @pointermove="onLightboxVideoPointerMove"
+            @pointerup="onLightboxVideoSeekEnd"
             @mousemove="onLightboxVideoPointerMove"
             @touchstart.passive="lightboxTouchStart" @touchend="lightboxTouchEnd">
 
-            <!-- Close Button -->
-            <!-- Drawn on the scrim, so white in every palette (not ink, which is
-                 near-black on the light ones). 44px targets, clear of the notch. -->
-            <button ref="lightboxCloseBtn" @click="closeLightbox()" type="button" :aria-label="t('Close')"
-                class="lightbox-control absolute right-3 z-60 w-11 h-11 flex items-center justify-center rounded-full text-tg-on-scrim bg-tg-on-scrim/[0.12] hover:bg-tg-on-scrim/20 transition focus:outline-none focus-visible:ring-2 focus-visible:ring-tg-on-scrim">
-                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
-                </svg>
-            </button>
-
-            <!-- Download Button -->
-            <a v-if="lightboxMedia && !noDownload && !lightboxMedia.isAvatar" :href="mediaDownloadUrl(getMediaUrl(lightboxMedia))" download
-                :aria-label="t('Download')"
-                class="lightbox-control absolute right-16 z-60 w-11 h-11 flex items-center justify-center rounded-full text-tg-on-scrim bg-tg-on-scrim/[0.12] hover:bg-tg-on-scrim/20 transition focus:outline-none focus-visible:ring-2 focus-visible:ring-tg-on-scrim">
-                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/>
-                </svg>
-            </a>
-
-            <!-- Show in chat: back to the message the picture belongs to, which in
-                 an archive may be deleted or edited. Not for a profile photo. -->
-            <button v-if="lightboxMedia && !lightboxMedia.isAvatar && lightboxMedia.id != null" @click="lightboxShowInChat" type="button"
-                :aria-label="t('Show in chat')" :title="t('Show in chat')"
-                class="lightbox-control absolute z-60 w-11 h-11 flex items-center justify-center rounded-full text-tg-on-scrim bg-tg-on-scrim/[0.12] hover:bg-tg-on-scrim/20 transition focus:outline-none focus-visible:ring-2 focus-visible:ring-tg-on-scrim"
-                :class="noDownload ? 'right-16' : 'right-[7.25rem]'">
-                <svg class="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-            </button>
-
-            <!-- Where this picture sits in the chat's media, top centre, level
-                 with the controls. -->
-            <div v-if="lightboxMedia && lightboxCount > 1" class="lightbox-control lightbox-counter">
-                {{ t('{current} of {total}', { current: lightboxIndex + 1, total: lightboxCount }) }}
+            <!-- Top action bar: a back/close disc, who/when, then the actions.
+                 The video player hides it with its bottom bar; pictures keep it
+                 up until a tap on the picture, as in the official viewer. -->
+            <div class="lightbox-topbar" :class="{ 'is-hidden': lightboxChromeHidden }"
+                :inert="lightboxChromeHidden" :aria-hidden="lightboxChromeHidden ? 'true' : null"
+                @click.stop
+                @pointerenter="onLightboxVideoControlsEnter"
+                @pointerleave="onLightboxVideoControlsLeave">
+                <button ref="lightboxCloseBtn" @click="closeLightbox()" type="button" :aria-label="t('Close')"
+                    class="lightbox-topbar-btn">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
+                    </svg>
+                </button>
+                <div class="lightbox-topbar-title">
+                    <h2 dir="auto">{{ lightboxTitle(lightboxMedia) }}</h2>
+                    <p v-if="lightboxSubtitle(lightboxMedia)" dir="auto">{{ lightboxSubtitle(lightboxMedia) }}</p>
+                </div>
+                <div class="lightbox-topbar-actions">
+                    <!-- Show in chat: back to the message the picture belongs to, which in
+                         an archive may be deleted or edited. Not for a profile photo. -->
+                    <button v-if="lightboxMedia && !lightboxMedia.isAvatar && lightboxMedia.id != null" @click="lightboxShowInChat" type="button"
+                        :aria-label="t('Show in chat')" :title="t('Show in chat')"
+                        class="lightbox-topbar-action">
+                        <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                    </button>
+                    <!-- Share is the browser's share sheet when it exists, otherwise
+                         a copy of the media URL: the archive cannot forward to chats. -->
+                    <button v-if="lightboxMedia && !noDownload && !lightboxMedia.isAvatar" @click.stop="shareLightboxMedia" type="button"
+                        :aria-label="t('Share')" :title="t('Share')" class="lightbox-topbar-action">
+                        <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V3"/><path d="m7 8 5-5 5 5"/><path d="M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></svg>
+                    </button>
+                    <a v-if="lightboxMedia && !noDownload && !lightboxMedia.isAvatar" :href="mediaDownloadUrl(getMediaUrl(lightboxMedia))" download
+                        :aria-label="t('Download')" :title="t('Download')" class="lightbox-topbar-action">
+                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/>
+                        </svg>
+                    </a>
+                    <button v-if="lightboxMedia && isLightboxVideo(lightboxMedia) && !isLightboxGif(lightboxMedia)"
+                        @click.stop="toggleLightboxVideoMenu" type="button"
+                        :aria-label="t('More actions')" :title="t('More actions')"
+                        :aria-expanded="lightboxVideoMenuOpen ? 'true' : 'false'"
+                        class="lightbox-topbar-action">
+                        <svg class="w-5 h-5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
+                    </button>
+                </div>
+                <!-- Video settings: the Android video popup (speed, loop, PiP). -->
+                <div v-if="lightboxVideoMenuOpen && lightboxMedia && isLightboxVideo(lightboxMedia) && !isLightboxGif(lightboxMedia)"
+                    class="lightbox-video-menu" role="menu" :aria-label="t('More actions')" @click.stop>
+                    <h3>{{ t('Playback speed') }}</h3>
+                    <div class="lightbox-video-menu-speeds">
+                        <button v-for="rate in LIGHTBOX_SPEEDS" :key="rate" type="button"
+                            class="lightbox-video-menu-speed" :class="{ 'is-active': lightboxVideoPlaybackRate === rate }"
+                            :aria-label="t('Playback speed {rate}x', { rate })"
+                            :aria-pressed="lightboxVideoPlaybackRate === rate ? 'true' : 'false'"
+                            @click="setLightboxVideoSpeed(rate)">{{ formatLightboxSpeed(rate) }}</button>
+                    </div>
+                    <button type="button" class="lightbox-video-menu-row" :class="{ 'is-on': lightboxVideoLoop }"
+                        role="menuitemcheckbox" :aria-checked="lightboxVideoLoop ? 'true' : 'false'"
+                        @click="toggleLightboxVideoLoop()">
+                        <span>{{ t('Loop video') }}</span>
+                        <span class="lightbox-video-menu-check" aria-hidden="true"></span>
+                    </button>
+                    <button v-if="lightboxVideoPiPSupported" type="button" class="lightbox-video-menu-row"
+                        :class="{ 'is-on': lightboxVideoInPip }"
+                        role="menuitem" @click="toggleLightboxVideoPictureInPicture">
+                        <span>{{ lightboxVideoInPip ? t('Exit picture in picture') : t('Picture in picture') }}</span>
+                        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="11" width="6" height="4" rx="1"/></svg>
+                    </button>
+                </div>
             </div>
+
             <!-- Profile photos: Telegram's segmented bar over the picture, one
                  2px segment per photo, the one shown opaque. -->
-            <div v-if="lightboxMedia?.isAvatar && lightboxCount > 1" class="lightbox-segments" aria-hidden="true">
+            <div v-if="lightboxMedia?.isAvatar && lightboxCount > 1" class="lightbox-segments"
+                :class="{ 'is-hidden': lightboxChromeHidden }" :inert="lightboxChromeHidden" aria-hidden="true">
                 <span v-for="i in lightboxCount" :key="i" :class="{ 'is-current': i - 1 === lightboxIndex }"></span>
             </div>
 
@@ -10753,14 +10998,16 @@
                  phone they would sit on the picture, so a swipe or a tap on the
                  left or right third moves instead (the arrow keys work too). -->
             <button v-if="lightboxIndex > 0" @click.stop="lightboxPrev" type="button" :aria-label="t('Previous')"
-                class="lightbox-arrow absolute left-3 top-1/2 -translate-y-1/2 z-60 w-11 h-11 flex items-center justify-center text-tg-on-scrim bg-tg-scrim/[0.35] hover:bg-tg-on-scrim/20 rounded-full transition focus:outline-none focus-visible:ring-2 focus-visible:ring-tg-on-scrim">
+                class="lightbox-arrow absolute left-3 top-1/2 -translate-y-1/2 z-60 w-11 h-11 flex items-center justify-center text-tg-on-scrim bg-tg-scrim/[0.35] hover:bg-tg-on-scrim/20 rounded-full transition focus:outline-none focus-visible:ring-2 focus-visible:ring-tg-on-scrim"
+                :class="{ 'is-hidden': lightboxChromeHidden }" :inert="lightboxChromeHidden" :aria-hidden="lightboxChromeHidden ? 'true' : null">
                 <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"/>
                 </svg>
             </button>
 
             <button v-if="lightboxIndex < lightboxCount - 1" @click.stop="lightboxNext" type="button" :aria-label="t('Next')"
-                class="lightbox-arrow absolute right-3 top-1/2 -translate-y-1/2 z-60 w-11 h-11 flex items-center justify-center text-tg-on-scrim bg-tg-scrim/[0.35] hover:bg-tg-on-scrim/20 rounded-full transition focus:outline-none focus-visible:ring-2 focus-visible:ring-tg-on-scrim">
+                class="lightbox-arrow absolute right-3 top-1/2 -translate-y-1/2 z-60 w-11 h-11 flex items-center justify-center text-tg-on-scrim bg-tg-scrim/[0.35] hover:bg-tg-on-scrim/20 rounded-full transition focus:outline-none focus-visible:ring-2 focus-visible:ring-tg-on-scrim"
+                :class="{ 'is-hidden': lightboxChromeHidden }" :inert="lightboxChromeHidden" :aria-hidden="lightboxChromeHidden ? 'true' : null">
                 <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/>
                 </svg>
@@ -10773,7 +11020,7 @@
                 class="max-h-[90vh] max-w-[100vw] sm:max-w-[90vw] object-contain"
                 :style="lightboxImageStyle"
                 draggable="false" @dragstart.prevent
-                @click.stop @dblclick.prevent="toggleLightboxZoom"
+                @click.stop="toggleLightboxPhotoControls" @dblclick.prevent="toggleLightboxZoom"
                 @wheel.prevent="onLightboxWheel"
                 @pointerdown="onLightboxPointerDown"
                 @pointermove="onLightboxPointerMove"
@@ -10787,7 +11034,7 @@
             <div v-else-if="lightboxMedia && isLightboxVideo(lightboxMedia)"
                 ref="lightboxVideoStage"
                 class="lightbox-video-stage"
-                :class="{ 'is-idle': !lightboxVideoControlsVisible }"
+                :class="{ 'is-idle': lightboxChromeHidden }"
                 tabindex="-1"
                 role="group"
                 :aria-label="t('Video player')">
@@ -10797,6 +11044,8 @@
                     :style="lightboxVideoStyle"
                     playsinline preload="metadata" autoplay
                     @click.stop="onLightboxVideoClick"
+                    @dblclick.prevent
+                    @contextmenu.prevent
                     @loadedmetadata="onLightboxVideoLoadedMetadata"
                     @durationchange="syncLightboxVideoState"
                     @timeupdate="syncLightboxVideoState"
@@ -10807,7 +11056,14 @@
                     @waiting="onLightboxVideoWaiting"
                     @playing="onLightboxVideoPlaying"
                     @canplay="onLightboxVideoCanPlay"
-                    @error="onLightboxVideoError"></video>
+                    @error="onLightboxVideoError"
+                    @enterpictureinpicture="onLightboxVideoEnterPip"
+                    @leavepictureinpicture="onLightboxVideoLeavePip"
+                    @pointerdown="onLightboxVideoGestureDown"
+                    @pointermove="onLightboxVideoGestureMove"
+                    @pointerup="onLightboxVideoGestureUp"
+                    @pointercancel="onLightboxVideoGestureUp"
+                    @pointerleave="onLightboxVideoGestureLeave"></video>
 
                 <!-- The big centred control: only the play button, and only
                      while paused (or blocked/ended). Android's PhotoViewer
@@ -10842,7 +11098,13 @@
                     <button type="button" class="lightbox-video-retry" @click.stop="retryLightboxVideo">{{ t('Retry') }}</button>
                 </div>
 
-                <div class="lightbox-video-controls" :class="{ 'is-hidden': !lightboxVideoControlsVisible }"
+                <!-- The held clip's temporary double speed. -->
+                <div v-if="lightboxVideoSpeedBoost" class="lightbox-video-boost" role="status">
+                    <span>2×</span>
+                    <span class="font-normal text-white/70">{{ t('Playback speed {rate}x', { rate: 2 }) }}</span>
+                </div>
+
+                <div v-if="!isLightboxGif(lightboxMedia)" class="lightbox-video-controls" :class="{ 'is-hidden': !lightboxVideoControlsVisible }"
                     :inert="!lightboxVideoControlsVisible" :aria-hidden="lightboxVideoControlsVisible ? null : 'true'"
                     @pointerenter="onLightboxVideoControlsEnter"
                     @pointerleave="onLightboxVideoControlsLeave"
@@ -10851,14 +11113,7 @@
                     <p v-if="lightboxVideoAutoplayBlocked && !lightboxVideoError" class="lightbox-video-hint">
                         {{ t('Playback was blocked by the browser — press play to start.') }}
                     </p>
-                    <div class="lightbox-video-row">
-                        <button type="button" class="lightbox-video-btn"
-                            :aria-label="lightboxVideoPlaying ? t('Pause') : t('Play')"
-                            @click.stop="toggleLightboxVideoPlayback">
-                            <svg v-if="lightboxVideoPlaying" class="w-6 h-6" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
-                            <svg v-else class="w-6 h-6 ml-0.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
-                        </button>
-                        <span class="lightbox-video-time text-right" aria-hidden="true">{{ formatLightboxVideoTime(lightboxVideoCurrent) }}</span>
+                    <div class="lightbox-video-seekrow">
                         <input type="range" class="lightbox-video-seek" min="0" :max="lightboxVideoDuration || 0" step="0.1"
                             :value="lightboxVideoCurrent" :disabled="!lightboxVideoDuration"
                             :style="lightboxVideoSeekStyle"
@@ -10866,8 +11121,20 @@
                             :aria-valuemin="0" :aria-valuemax="lightboxVideoDuration || 0"
                             :aria-valuenow="Math.round(lightboxVideoCurrent * 10) / 10"
                             :aria-valuetext="formatLightboxVideoTime(lightboxVideoCurrent) + ' / ' + formatLightboxVideoTime(lightboxVideoDuration)"
-                            @input="onLightboxVideoSeek">
-                        <span class="lightbox-video-time" aria-hidden="true">{{ formatLightboxVideoTime(lightboxVideoDuration) }}</span>
+                            @pointerdown="onLightboxVideoSeekStart"
+                            @input="onLightboxVideoSeek"
+                            @change="onLightboxVideoSeekEnd"
+                            @pointerup="onLightboxVideoSeekEnd"
+                            @pointercancel="onLightboxVideoSeekEnd">
+                    </div>
+                    <div class="lightbox-video-row">
+                        <button type="button" class="lightbox-video-btn"
+                            :aria-label="lightboxVideoPlaying ? t('Pause') : t('Play')"
+                            @click.stop="toggleLightboxVideoPlayback">
+                            <svg v-if="lightboxVideoPlaying" class="w-6 h-6" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
+                            <svg v-else class="w-6 h-6 ml-0.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+                        </button>
+                        <span class="lightbox-video-time" aria-hidden="true">{{ formatLightboxVideoTime(lightboxVideoCurrent) }} / {{ formatLightboxVideoTime(lightboxVideoDuration) }}</span>
                         <button type="button" class="lightbox-video-btn"
                             :aria-label="lightboxVideoMuted ? t('Unmute') : t('Mute')"
                             @click.stop="toggleLightboxVideoMute">
@@ -10878,6 +11145,17 @@
                             :value="lightboxVideoMuted ? 0 : lightboxVideoVolume"
                             :aria-label="t('Volume')"
                             @input="onLightboxVideoVolume">
+                        <span class="flex-1" aria-hidden="true"></span>
+                        <button type="button" class="lightbox-video-btn lightbox-video-speed-btn"
+                            :aria-label="t('Playback speed {rate}x', { rate: lightboxVideoPlaybackRate })"
+                            @click.stop="toggleLightboxVideoMenu">
+                            {{ formatLightboxSpeed(lightboxVideoPlaybackRate) }}×
+                        </button>
+                        <button v-if="lightboxVideoPiPSupported" type="button" class="lightbox-video-btn"
+                            :aria-label="lightboxVideoInPip ? t('Exit picture in picture') : t('Picture in picture')"
+                            @click.stop="toggleLightboxVideoPictureInPicture">
+                            <svg class="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="11" width="6" height="4" rx="1"/></svg>
+                        </button>
                         <button type="button" class="lightbox-video-btn"
                             :aria-label="lightboxVideoFullscreen ? t('Exit fullscreen') : t('Fullscreen')"
                             @click.stop="toggleLightboxVideoFullscreen">
@@ -10889,25 +11167,12 @@
             </div>
 
             <!-- Zoom controls, drawn on the scrim. -->
-            <div v-if="lightboxCanZoom" class="lightbox-zoom-control" role="group" :aria-label="t('Zoom')">
+            <div v-if="lightboxCanZoom" class="lightbox-zoom-control" role="group" :aria-label="t('Zoom')"
+                :class="{ 'is-hidden': lightboxChromeHidden }" :inert="lightboxChromeHidden" :aria-hidden="lightboxChromeHidden ? 'true' : null">
                 <button type="button" @click.stop="lightboxZoomOut" :aria-label="t('Zoom out')" :title="t('Zoom out')">−</button>
                 <button type="button" @click.stop="resetLightboxZoom" :aria-label="t('Reset zoom, {zoom}', { zoom: lightboxZoomLabel })">{{ lightboxZoomLabel }}</button>
                 <button type="button" @click.stop="lightboxZoomIn" :aria-label="t('Zoom in')" :title="t('Zoom in')">+</button>
             </div>
-
-            <!-- Phone tap zones over the picture's outer thirds (a picture only:
-                 a video keeps its own controls there). The keyboard has the
-                 arrow keys, so these stay out of the tab order. A pinch that
-                 starts on a zone still zooms; a zoomed picture takes every touch,
-                 so a tap meant for panning does not move to the next item. -->
-            <template v-if="lightboxMedia && isLightboxImage(lightboxMedia)">
-                <div v-if="lightboxIndex > 0" class="lightbox-tap is-prev" :class="{ 'is-zoomed': lightboxZoom > 1 }" aria-hidden="true"
-                    @click.stop="lightboxPrev" @pointerdown="onLightboxPointerDown" @pointermove="onLightboxPointerMove"
-                    @pointerup="onLightboxPointerUp" @pointercancel="onLightboxPointerCancel"></div>
-                <div v-if="lightboxIndex < lightboxCount - 1" class="lightbox-tap is-next" :class="{ 'is-zoomed': lightboxZoom > 1 }" aria-hidden="true"
-                    @click.stop="lightboxNext" @pointerdown="onLightboxPointerDown" @pointermove="onLightboxPointerMove"
-                    @pointerup="onLightboxPointerUp" @pointercancel="onLightboxPointerCancel"></div>
-            </template>
 
             <!-- Media Info -->
             <!-- Who sent it and when, a "deleted" tag when Telegram no longer has
@@ -10917,7 +11182,8 @@
                  7:1 on it over a white photo. -->
             <div v-if="lightboxMedia && (lightboxSender(lightboxMedia) || lightboxMedia.date || lightboxMedia.isAvatar || lightboxCaption(lightboxMedia))"
                 class="lightbox-caption absolute left-1/2 -translate-x-1/2 w-max max-w-[min(600px,calc(100vw-24px))] text-tg-on-scrim bg-tg-scrim/[0.72] backdrop-blur-md px-4 py-2"
-                :class="[lightboxCaption(lightboxMedia) ? 'rounded-2xl' : 'rounded-full', isLightboxVideo(lightboxMedia) ? 'is-video-caption' : '']"
+                :class="[lightboxCaption(lightboxMedia) ? 'rounded-2xl' : 'rounded-full', isLightboxVideo(lightboxMedia) ? 'is-video-caption' : '', lightboxChromeHidden ? 'is-hidden' : '']"
+                :inert="lightboxChromeHidden" :aria-hidden="lightboxChromeHidden ? 'true' : null"
                 @click.stop>
                 <div class="flex items-center gap-2 min-w-0 text-sm tabular-nums">
                     <span class="min-w-0 truncate"><span v-if="lightboxSender(lightboxMedia)" class="font-semibold">{{ lightboxSender(lightboxMedia) }}</span><template v-if="lightboxSender(lightboxMedia) && lightboxMedia.date"> · </template><template v-if="lightboxMedia.isAvatar">{{ lightboxAvatarCaption(lightboxMedia) }}</template><template v-else-if="lightboxMedia.date">{{ formatLightboxDate(lightboxMedia.date) }}</template></span>
@@ -12923,8 +13189,32 @@
                 const lightboxVideoZoom = ref(1)
                 const lightboxVideoZoomOriginX = ref(50)
                 const lightboxVideoZoomOriginY = ref(50)
+                const lightboxVideoPanX = ref(0)
+                const lightboxVideoPanY = ref(0)
+                const lightboxVideoPanning = ref(false)
+                const lightboxVideoSpeedBoost = ref(false)
+                const lightboxVideoMenuOpen = ref(false)
+                const lightboxVideoPlaybackRate = ref(1)
+                const lightboxVideoLoop = ref(false)
+                const lightboxVideoLoopExplicit = ref(null)
+                const lightboxVideoPiPSupported = ref(
+                    typeof document !== 'undefined' && document.pictureInPictureEnabled &&
+                    typeof HTMLVideoElement !== 'undefined' &&
+                    !!HTMLVideoElement.prototype.requestPictureInPicture
+                )
+                const lightboxVideoInPip = ref(false)
+                const lightboxVideoSeeking = ref(false)
+                // Pictures keep their chrome up until a single tap on the picture
+                // or scrim; Android's PhotoViewer also has no photo auto-hide.
+                const lightboxPhotoControlsVisible = ref(true)
                 let lightboxVideoHideTimer = null
                 let lightboxVideoSeekToastTimer = null
+                let lightboxVideoSeekingTimer = null
+                let lightboxLongPressTimer = null
+                let lightboxVideoPanStart = null
+                let lightboxVideoGestureStart = null
+                let lightboxVideoPinch = null
+                let lightboxVideoPointers = new Map()
                 // Android's GestureDetector waits its 300 ms double-tap
                 // timeout before confirming a single tap, so a second tap on
                 // an edge can cancel the first tap's action and seek instead.
@@ -12933,6 +13223,11 @@
                 // Android's PhotoViewer.onDoubleTap zoom step (animateTo(3.0f)),
                 // shared by pictures and videos so a double tap reads the same.
                 const LIGHTBOX_DOUBLE_TAP_ZOOM = 3
+                // Android's speed popup stops plus the "Very slow" preset.
+                const LIGHTBOX_SPEEDS = [0.2, 0.5, 1, 1.5, 2]
+                // Desktop's media-view speed boost and the delay before it holds.
+                const LIGHTBOX_SPEED_BOOST = 2
+                const LIGHTBOX_SPEED_BOOST_MS = 350
                 let lightboxTapTimer = null
                 let lightboxLastTap = null
                 let lightboxTapDown = null
@@ -12953,14 +13248,30 @@
                         ? `${hours}:${String(minutes).padStart(2, '0')}:${rest}`
                         : `${String(minutes).padStart(2, '0')}:${rest}`
                 }
+                const formatLightboxSpeed = (rate) => {
+                    const value = Number(rate)
+                    return Number.isFinite(value) ? String(value) : '1'
+                }
                 const lightboxVideoCenterHidden = computed(() =>
                     lightboxVideoPlaying.value || lightboxVideoError.value ||
-                    lightboxVideoLoading.value || !lightboxVideoControlsVisible.value
+                    lightboxVideoLoading.value || !lightboxVideoControlsVisible.value ||
+                    lightboxMedia.value?.media?.type === 'animation'
                 )
-                const lightboxVideoStyle = computed(() => ({
-                    transform: `scale(${lightboxVideoZoom.value})`,
-                    transformOrigin: `${lightboxVideoZoomOriginX.value}% ${lightboxVideoZoomOriginY.value}%`,
-                }))
+                const lightboxVideoStyle = computed(() => {
+                    const panX = lightboxVideoPanX.value
+                    const panY = lightboxVideoPanY.value
+                    const translate = panX || panY
+                        ? `translate3d(${panX}px, ${panY}px, 0) `
+                        : ''
+                    return {
+                        transform: `${translate}scale(${lightboxVideoZoom.value})`,
+                        transformOrigin: `${lightboxVideoZoomOriginX.value}% ${lightboxVideoZoomOriginY.value}%`,
+                        transition: lightboxVideoPanning.value ? 'none' : null,
+                        cursor: lightboxVideoZoom.value > 1
+                            ? (lightboxVideoPanning.value ? 'grabbing' : 'grab')
+                            : null,
+                    }
+                })
                 // The button is `inert` while hidden, but a click that starts
                 // playback must not leave keyboard focus on an invisible control.
                 watch(lightboxVideoCenterHidden, (hidden) => {
@@ -13009,6 +13320,22 @@
                 const isLightboxVideo = (msg) => {
                     return msg?.media?.type === 'video' || msg?.media?.type === 'animation'
                 }
+
+                // A GIF/animation is technically an MP4 here, but Telegram draws
+                // it as an endlessly looping animation without a seek bar, mute
+                // or fullscreen button. Keep that distinction.
+                const isLightboxGif = (msg) => msg?.media?.type === 'animation'
+
+                // Chrome = the top action bar, arrows, caption, zoom strip and,
+                // for video, the player bar. Pictures hide it on a tap; the video
+                // player hides it on its 3 s timer and brings it back on a tap.
+                const lightboxChromeHidden = computed(() => {
+                    const media = lightboxMedia.value
+                    if (!media) return false
+                    return isLightboxVideo(media)
+                        ? !lightboxVideoControlsVisible.value
+                        : !lightboxPhotoControlsVisible.value
+                })
 
                 const loadChats = async (append = false) => {
                     if (!append) {
@@ -21856,9 +22183,17 @@
                 }
                 const scheduleLightboxVideoControlsHide = () => {
                     clearLightboxVideoHideTimer()
-                    if (lightboxVideoPlaying.value && !lightboxVideoHovering.value && !lightboxVideoError.value) {
+                    // Android's hideActionBarRunnable also keeps the bars up for
+                    // an open menu, a drag, a buffering spinner or PiP. A GIF has
+                    // no player bar at all and never hides itself.
+                    if (isLightboxGif(lightboxMedia.value)) return
+                    if (lightboxVideoPlaying.value && !lightboxVideoHovering.value &&
+                        !lightboxVideoError.value && !lightboxVideoMenuOpen.value &&
+                        !lightboxVideoSeeking.value && !lightboxVideoInPip.value) {
                         lightboxVideoHideTimer = setTimeout(() => {
-                            if (lightboxVideoPlaying.value && !lightboxVideoHovering.value) {
+                            if (lightboxVideoPlaying.value && !lightboxVideoHovering.value &&
+                                !lightboxVideoMenuOpen.value && !lightboxVideoSeeking.value &&
+                                !lightboxVideoInPip.value) {
                                 hideLightboxVideoControls()
                             }
                         }, 3000)
@@ -21869,10 +22204,11 @@
                     // become inert: send it back to the stage, where Space and
                     // the arrow keys still work.
                     const active = document.activeElement
-                    if (active?.closest?.('.lightbox-video-controls, .lightbox-video-center')) {
+                    if (active?.closest?.('.lightbox-video-controls, .lightbox-video-center, .lightbox-topbar, .lightbox-arrow, .lightbox-caption')) {
                         lightboxVideoStage.value?.focus()
                     }
                     lightboxVideoControlsVisible.value = false
+                    lightboxVideoMenuOpen.value = false
                 }
                 const showLightboxVideoControls = () => {
                     lightboxVideoControlsVisible.value = true
@@ -21886,6 +22222,13 @@
                         showLightboxVideoControls()
                     }
                 }
+                const showLightboxPhotoControls = () => {
+                    lightboxPhotoControlsVisible.value = true
+                }
+                const toggleLightboxPhotoControls = () => {
+                    if (performance.now() < lightboxTapSuppressedUntil) return
+                    lightboxPhotoControlsVisible.value = !lightboxPhotoControlsVisible.value
+                }
                 const onLightboxVideoPointerMove = () => {
                     if (!isLightboxVideo(lightboxMedia.value)) return
                     if (!lightboxVideoControlsVisible.value) lightboxVideoControlsVisible.value = true
@@ -21894,10 +22237,16 @@
                 // The stage is hit-test transparent so the side arrows and the
                 // top buttons keep working; a click on the bare scrim therefore
                 // reaches the root. For a video that means "toggle the bars",
-                // for a photo it keeps the old "tap the scrim to close".
+                // for a picture it toggles the picture chrome, leaving the close
+                // button, Esc and a downward swipe as the ways out.
                 const lightboxBackdropClick = (event) => {
+                    if (lightboxVideoMenuOpen.value) {
+                        lightboxVideoMenuOpen.value = false
+                        showLightboxVideoControls()
+                        return
+                    }
                     if (!isLightboxVideo(lightboxMedia.value)) {
-                        closeLightbox()
+                        toggleLightboxPhotoControls()
                         return
                     }
                     if (event) handleLightboxTap(event, 'backdrop', toggleLightboxVideoControls)
@@ -21926,6 +22275,17 @@
                         lightboxVideoBufferedEnd.value = 0
                     }
                 }
+                const applyLightboxVideoSpeed = (rate) => {
+                    const video = lightboxVideo.value
+                    const value = Math.max(0.2, Math.min(3, Number(rate) || 1))
+                    lightboxVideoPlaybackRate.value = value
+                    if (video) video.playbackRate = value
+                }
+                const applyLightboxVideoLoop = (loop) => {
+                    const video = lightboxVideo.value
+                    lightboxVideoLoop.value = !!loop
+                    if (video) video.loop = !!loop
+                }
                 const toggleLightboxVideoPlayback = () => {
                     const video = lightboxVideo.value
                     if (!video || lightboxVideoError.value) return
@@ -21943,6 +22303,61 @@
                     } else {
                         video.pause()
                     }
+                    showLightboxVideoControls()
+                }
+                const toggleLightboxVideoMenu = () => {
+                    if (!isLightboxVideo(lightboxMedia.value) || isLightboxGif(lightboxMedia.value)) return
+                    lightboxVideoMenuOpen.value = !lightboxVideoMenuOpen.value
+                    if (lightboxVideoMenuOpen.value) {
+                        lightboxVideoControlsVisible.value = true
+                        clearLightboxVideoHideTimer()
+                    } else {
+                        showLightboxVideoControls()
+                    }
+                }
+                const setLightboxVideoSpeed = (rate) => {
+                    applyLightboxVideoSpeed(rate)
+                    lightboxVideoMenuOpen.value = false
+                    showLightboxVideoControls()
+                }
+                const toggleLightboxVideoLoop = () => {
+                    const next = !lightboxVideoLoop.value
+                    // A GIF is always a loop: the menu never offers to stop it.
+                    if (isLightboxGif(lightboxMedia.value)) return
+                    lightboxVideoLoopExplicit.value = next
+                    applyLightboxVideoLoop(next)
+                    lightboxVideoMenuOpen.value = false
+                    showLightboxVideoControls()
+                }
+                const refreshLightboxVideoPipSupport = () => {
+                    lightboxVideoPiPSupported.value = !!(document.pictureInPictureEnabled &&
+                        typeof HTMLVideoElement !== 'undefined' &&
+                        HTMLVideoElement.prototype.requestPictureInPicture)
+                }
+                const onLightboxVideoEnterPip = () => {
+                    lightboxVideoInPip.value = true
+                    clearLightboxVideoHideTimer()
+                    showLightboxVideoControls()
+                }
+                const onLightboxVideoLeavePip = () => {
+                    lightboxVideoInPip.value = false
+                    showLightboxVideoControls()
+                }
+                const toggleLightboxVideoPictureInPicture = async () => {
+                    const video = lightboxVideo.value
+                    if (!video || !lightboxVideoPiPSupported.value) return
+                    try {
+                        if (document.pictureInPictureElement) {
+                            await document.exitPictureInPicture()
+                        } else {
+                            await video.requestPictureInPicture()
+                        }
+                    } catch (e) {
+                        // Some browsers expose the flag but refuse for this
+                        // element (DRM, a hidden element, a policy). The button
+                        // can stay; the request is simply a no-op.
+                    }
+                    lightboxVideoMenuOpen.value = false
                     showLightboxVideoControls()
                 }
                 const seekLightboxVideoBy = (delta) => {
@@ -21974,6 +22389,9 @@
                     lightboxVideoZoom.value = 1
                     lightboxVideoZoomOriginX.value = 50
                     lightboxVideoZoomOriginY.value = 50
+                    lightboxVideoPanX.value = 0
+                    lightboxVideoPanY.value = 0
+                    lightboxVideoPanning.value = false
                 }
                 // Android PhotoViewer.onDoubleTap falls through to the photo
                 // zoom branch when the video seek branch did not apply: a
@@ -21997,6 +22415,149 @@
                         lightboxVideoZoomOriginY.value = Math.max(0, Math.min(100, pct))
                     }
                     lightboxVideoZoom.value = LIGHTBOX_DOUBLE_TAP_ZOOM
+                }
+                const clearLightboxLongPress = () => {
+                    if (lightboxLongPressTimer) {
+                        clearTimeout(lightboxLongPressTimer)
+                        lightboxLongPressTimer = null
+                    }
+                }
+                const clampLightboxVideoPan = () => {
+                    const video = lightboxVideo.value
+                    const spare = Math.max(0, lightboxVideoZoom.value - 1)
+                    const maxX = video ? (spare * video.clientWidth) / 2 : 0
+                    const maxY = video ? (spare * video.clientHeight) / 2 : 0
+                    lightboxVideoPanX.value = Math.max(-maxX, Math.min(maxX, lightboxVideoPanX.value)) || 0
+                    lightboxVideoPanY.value = Math.max(-maxY, Math.min(maxY, lightboxVideoPanY.value)) || 0
+                }
+                const beginLightboxVideoSpeedBoost = () => {
+                    lightboxLongPressTimer = null
+                    const video = lightboxVideo.value
+                    if (!video || lightboxVideoError.value || isLightboxGif(lightboxMedia.value)) return
+                    if (!lightboxVideoPlaying.value) return
+                    video.playbackRate = LIGHTBOX_SPEED_BOOST
+                    lightboxVideoSpeedBoost.value = true
+                    lightboxTapSuppressedUntil = performance.now() + 600
+                    cancelLightboxTap()
+                    lightboxTapDown = null
+                }
+                const endLightboxVideoSpeedBoost = () => {
+                    const video = lightboxVideo.value
+                    const wasBoosting = lightboxVideoSpeedBoost.value
+                    if (wasBoosting && video) {
+                        video.playbackRate = lightboxVideoPlaybackRate.value
+                    }
+                    lightboxVideoSpeedBoost.value = false
+                    // A hold of any length must not finish as a click that
+                    // pauses the clip: the release is still inside the gesture.
+                    if (wasBoosting) {
+                        lightboxTapSuppressedUntil = performance.now() + 400
+                        cancelLightboxTap()
+                        lightboxTapDown = null
+                    }
+                }
+                // One pointer pans a zoomed clip; two pointers pinch it. The
+                // long press is the Desktop 2x hold, not Android's rewind.
+                const onLightboxVideoGestureDown = (event) => {
+                    if (!isLightboxVideo(lightboxMedia.value)) return
+                    if (event.pointerType === 'mouse' && event.button !== 0) return
+                    lightboxVideoPointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+                    try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch (e) {}
+                    if (lightboxVideoPointers.size === 2) {
+                        clearLightboxLongPress()
+                        endLightboxVideoSpeedBoost()
+                        const [a, b] = [...lightboxVideoPointers.values()]
+                        const video = lightboxVideo.value
+                        const rect = video?.getBoundingClientRect()
+                        const centerX = rect && rect.width > 0 ? ((a.x + b.x) / 2 - rect.left) / rect.width * 100 : 50
+                        const centerY = rect && rect.height > 0 ? ((a.y + b.y) / 2 - rect.top) / rect.height * 100 : 50
+                        lightboxVideoPinch = {
+                            distance: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+                            zoom: lightboxVideoZoom.value,
+                            centerX: Math.max(0, Math.min(100, centerX)),
+                            centerY: Math.max(0, Math.min(100, centerY)),
+                        }
+                        lightboxVideoPanStart = null
+                        lightboxVideoPanning.value = false
+                        lightboxTapSuppressedUntil = performance.now() + 250
+                        return
+                    }
+                    if (lightboxVideoPointers.size > 1) return
+                    const tap = { x: event.clientX, y: event.clientY }
+                    lightboxVideoGestureStart = tap
+                    lightboxVideoPanStart = lightboxVideoZoom.value > 1
+                        ? { ...tap, panX: lightboxVideoPanX.value, panY: lightboxVideoPanY.value, moved: false }
+                        : null
+                    if (lightboxVideoPlaying.value && !isLightboxGif(lightboxMedia.value)) {
+                        lightboxLongPressTimer = setTimeout(beginLightboxVideoSpeedBoost, LIGHTBOX_SPEED_BOOST_MS)
+                    }
+                }
+                const onLightboxVideoGestureMove = (event) => {
+                    if (!lightboxVideoPointers.has(event.pointerId)) return
+                    lightboxVideoPointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+                    const gestureMoved = lightboxVideoGestureStart &&
+                        Math.hypot(event.clientX - lightboxVideoGestureStart.x, event.clientY - lightboxVideoGestureStart.y) > 12
+                    if (lightboxLongPressTimer && gestureMoved) {
+                        clearLightboxLongPress()
+                    }
+                    if (gestureMoved && lightboxVideoZoom.value <= 1 && !lightboxVideoPanStart) {
+                        // A one-finger drag on an unzoomed clip is neither a tap
+                        // nor a long press; do not let the synthetic click pause it.
+                        lightboxTapSuppressedUntil = performance.now() + 250
+                        cancelLightboxTap()
+                        lightboxTapDown = null
+                    }
+                    if (lightboxVideoPointers.size === 2 && lightboxVideoPinch) {
+                        const [a, b] = [...lightboxVideoPointers.values()]
+                        const distance = Math.hypot(a.x - b.x, a.y - b.y)
+                        if (lightboxVideoPinch.distance > 0) {
+                            lightboxVideoZoom.value = Math.max(1, Math.min(3,
+                                lightboxVideoPinch.zoom * distance / lightboxVideoPinch.distance))
+                            lightboxVideoZoomOriginX.value = lightboxVideoPinch.centerX
+                            lightboxVideoZoomOriginY.value = lightboxVideoPinch.centerY
+                        }
+                        lightboxVideoPanning.value = true
+                        lightboxTapSuppressedUntil = performance.now() + 250
+                        clampLightboxVideoPan()
+                        return
+                    }
+                    if (lightboxVideoPanStart && lightboxVideoZoom.value > 1) {
+                        const dx = event.clientX - lightboxVideoPanStart.x
+                        const dy = event.clientY - lightboxVideoPanStart.y
+                        if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+                            lightboxVideoPanning.value = true
+                            lightboxVideoPanStart.moved = true
+                            clearLightboxLongPress()
+                            lightboxTapSuppressedUntil = performance.now() + 250
+                            lightboxVideoPanX.value = lightboxVideoPanStart.panX + dx
+                            lightboxVideoPanY.value = lightboxVideoPanStart.panY + dy
+                            clampLightboxVideoPan()
+                            if (event.cancelable) event.preventDefault()
+                        }
+                    }
+                }
+                const onLightboxVideoGestureUp = (event) => {
+                    lightboxVideoPointers.delete(event.pointerId)
+                    try { event.currentTarget.releasePointerCapture?.(event.pointerId) } catch (e) {}
+                    if (lightboxVideoPointers.size < 2) {
+                        if (lightboxVideoPinch && lightboxVideoZoom.value <= 1.02) resetLightboxVideoZoom()
+                        lightboxVideoPinch = null
+                    }
+                    if (lightboxVideoPointers.size > 0) return
+                    lightboxVideoGestureStart = null
+                    clearLightboxLongPress()
+                    endLightboxVideoSpeedBoost()
+                    if (lightboxVideoPanStart?.moved) {
+                        lightboxTapSuppressedUntil = performance.now() + 250
+                    }
+                    lightboxVideoPanStart = null
+                    lightboxVideoPanning.value = false
+                }
+                const onLightboxVideoGestureLeave = (event) => {
+                    if (event.pointerType === 'mouse' && !event.buttons) {
+                        clearLightboxLongPress()
+                        endLightboxVideoSpeedBoost()
+                    }
                 }
                 const cancelLightboxTap = () => {
                     if (lightboxTapTimer) {
@@ -22094,11 +22655,42 @@
                     }, LIGHTBOX_DOUBLE_TAP_MS)
                 }
                 const onLightboxVideoClick = (event) => {
-                    handleLightboxTap(event, 'video', toggleLightboxVideoPlayback)
+                    handleLightboxTap(event, 'video', () => {
+                        // With the bars down the first tap only brings them back,
+                        // as in the official viewer; a second tap then pauses.
+                        if (!lightboxVideoControlsVisible.value) {
+                            showLightboxVideoControls()
+                            return
+                        }
+                        if (lightboxVideoMenuOpen.value) {
+                            lightboxVideoMenuOpen.value = false
+                            showLightboxVideoControls()
+                            return
+                        }
+                        if (isLightboxGif(lightboxMedia.value)) {
+                            toggleLightboxVideoControls()
+                            return
+                        }
+                        toggleLightboxVideoPlayback()
+                    })
+                }
+                const onLightboxVideoSeekStart = () => {
+                    lightboxVideoSeeking.value = true
+                    clearLightboxVideoHideTimer()
+                    lightboxVideoControlsVisible.value = true
+                }
+                const onLightboxVideoSeekEnd = () => {
+                    if (lightboxVideoSeekingTimer) clearTimeout(lightboxVideoSeekingTimer)
+                    lightboxVideoSeekingTimer = setTimeout(() => {
+                        lightboxVideoSeekingTimer = null
+                        lightboxVideoSeeking.value = false
+                        scheduleLightboxVideoControlsHide()
+                    }, 120)
                 }
                 const onLightboxVideoSeek = (event) => {
                     const video = lightboxVideo.value
                     if (!video) return
+                    lightboxVideoSeeking.value = true
                     video.currentTime = Number(event.target.value) || 0
                     syncLightboxVideoState()
                     showLightboxVideoControls()
@@ -22122,12 +22714,19 @@
                 }
                 const onLightboxVideoLoadedMetadata = () => {
                     const video = lightboxVideo.value
-                    if (video) {
-                        video.volume = lightboxVideoVolume.value
-                        video.muted = lightboxVideoMuted.value
-                    }
+                    if (!video) return
+                    video.volume = lightboxVideoVolume.value
+                    video.muted = isLightboxGif(lightboxMedia.value) || lightboxVideoMuted.value
+                    applyLightboxVideoSpeed(lightboxVideoPlaybackRate.value)
+                    const duration = Number.isFinite(video.duration) ? video.duration : 0
+                    const loop = isLightboxGif(lightboxMedia.value)
+                        ? true
+                        : (lightboxVideoLoopExplicit.value === null ? duration <= 30 : !!lightboxVideoLoopExplicit.value)
+                    applyLightboxVideoLoop(loop)
                     lightboxVideoLoading.value = false
+                    refreshLightboxVideoPipSupport()
                     syncLightboxVideoState()
+                    if (isLightboxGif(lightboxMedia.value)) showLightboxVideoControls()
                 }
                 const onLightboxVideoPlay = () => {
                     lightboxVideoAutoplayBlocked.value = false
@@ -22201,10 +22800,25 @@
                 const resetLightboxVideoState = () => {
                     cancelLightboxTap()
                     clearLightboxVideoSeekToast()
+                    clearLightboxLongPress()
+                    endLightboxVideoSpeedBoost()
                     lightboxTapDown = null
                     lightboxTapSuppressedUntil = 0
                     lightboxVideoReadyAt = performance.now()
                     clearLightboxVideoHideTimer()
+                    if (lightboxVideoSeekingTimer) {
+                        clearTimeout(lightboxVideoSeekingTimer)
+                        lightboxVideoSeekingTimer = null
+                    }
+                    lightboxVideoPointers.clear()
+                    lightboxVideoPinch = null
+                    lightboxVideoPanStart = null
+                    lightboxVideoGestureStart = null
+                    lightboxVideoPanning.value = false
+                    lightboxVideoMenuOpen.value = false
+                    lightboxVideoSeeking.value = false
+                    lightboxVideoLoopExplicit.value = null
+                    lightboxVideoLoop.value = false
                     const video = lightboxVideo.value
                     if (video) video.pause()
                     lightboxVideoPlaying.value = false
@@ -22217,6 +22831,8 @@
                     lightboxVideoHovering.value = false
                     lightboxVideoAutoplayBlocked.value = false
                     lightboxVideoFullscreen.value = false
+                    lightboxVideoInPip.value = false
+                    lightboxPhotoControlsVisible.value = true
                     resetLightboxVideoZoom()
                 }
                 const stopLightboxVideoPlayback = () => {
@@ -22226,12 +22842,16 @@
                     if (document.fullscreenElement && document.fullscreenElement === stage) {
                         document.exitFullscreen().catch(() => {})
                     }
+                    if (document.pictureInPictureElement === video) {
+                        document.exitPictureInPicture().catch(() => {})
+                    }
                     if (video) {
                         video.pause()
                         video.removeAttribute('src')
                         video.load()
                     }
                     resetLightboxVideoState()
+                    applyLightboxVideoSpeed(1)
                 }
 
                 // The lightbox is a modal dialog: focus goes to Close, stays inside,
@@ -22274,9 +22894,68 @@
                 const lightboxLabel = (media) => {
                     if (!media) return t('Media viewer')
                     if (media.isAvatar) return t('Profile photo')
-                    const kind = t(isLightboxVideo(media) ? 'Video' : 'Photo')
+                    const kind = t(isLightboxGif(media) ? 'GIF' : (isLightboxVideo(media) ? 'Video' : 'Photo'))
                     const sender = lightboxSender(media)
                     return sender ? t('{kind} from {name}', { kind, name: sender }) : kind
+                }
+                // The top bar repeats Android's title/subtitle: the chat (or
+                // sender) and the date; in a gallery the "n of m" position is
+                // part of the subtitle, not a floating pill over the picture.
+                const lightboxChat = (media) => {
+                    if (!media || media.isAvatar) return null
+                    const id = media.chat_id
+                    const current = selectedChat.value
+                    if (current && (id == null || String(current.id) === String(id))) return current
+                    if (id == null) return current || null
+                    return chats.value.find((chat) => String(chat.id) === String(id)) || null
+                }
+                const lightboxTitle = (media) => {
+                    if (!media) return t('Media viewer')
+                    if (media.isAvatar) return t('Profile photo')
+                    // Android titles an animation "GIF"; a video/photo takes the
+                    // chat or sender it came from, as its action bar does.
+                    if (isLightboxGif(media)) return t('GIF')
+                    const chat = lightboxChat(media)
+                    const name = chat ? getChatName(chat) : ''
+                    if (name) return name
+                    const sender = lightboxSender(media)
+                    if (sender) return sender
+                    return isLightboxVideo(media) ? t('Video') : t('Photo')
+                }
+                const lightboxSubtitle = (media) => {
+                    if (!media) return ''
+                    const parts = []
+                    if (media.isAvatar) parts.push(lightboxAvatarCaption(media))
+                    else if (media.date) parts.push(formatLightboxDate(media.date))
+                    if (lightboxCount.value > 1) {
+                        parts.push(t('{current} of {total}', { current: lightboxIndex.value + 1, total: lightboxCount.value }))
+                    }
+                    return parts.join(' · ')
+                }
+                // The archive cannot forward to a Telegram chat. The browser
+                // share sheet is the closest web behaviour; without it, copy the
+                // media URL so the action still does something honest.
+                const shareLightboxMedia = async () => {
+                    const media = lightboxMedia.value
+                    if (!media || noDownload.value || media.isAvatar) return
+                    const src = getMediaUrl(media)
+                    if (!src) return
+                    const url = new URL(src, window.location.origin).href
+                    const title = lightboxTitle(media)
+                    if (navigator.share) {
+                        try {
+                            await navigator.share({ title, url })
+                            return
+                        } catch (e) {
+                            if (e?.name === 'AbortError') return
+                        }
+                    }
+                    try {
+                        await navigator.clipboard.writeText(url)
+                        showToast(t('Link copied'))
+                    } catch (e) {
+                        showToast(url)
+                    }
                 }
 
                 const lightboxPrev = () => {
@@ -22285,6 +22964,8 @@
                         lightboxVideo.value?.pause()
                         lightboxIndex.value--
                         lightboxMedia.value = list[lightboxIndex.value]
+                        showLightboxPhotoControls()
+                        showLightboxVideoControls()
                         resetLightboxZoom()
                     }
                 }
@@ -22295,6 +22976,8 @@
                         lightboxVideo.value?.pause()
                         lightboxIndex.value++
                         lightboxMedia.value = list[lightboxIndex.value]
+                        showLightboxPhotoControls()
+                        showLightboxVideoControls()
                         resetLightboxZoom()
                     }
                 }
@@ -22382,12 +23065,16 @@
                         const distance = Math.hypot(a.x - b.x, a.y - b.y)
                         if (lightboxPinch.distance > 0) {
                             setLightboxZoom(lightboxPinch.zoom * distance / lightboxPinch.distance)
+                            lightboxTapSuppressedUntil = performance.now() + 400
                         }
                         return
                     }
                     if (lightboxDrag) {
                         lightboxPanX.value = lightboxDrag.panX + (event.clientX - lightboxDrag.x)
                         lightboxPanY.value = lightboxDrag.panY + (event.clientY - lightboxDrag.y)
+                        if (Math.abs(event.clientX - lightboxDrag.x) > 2 || Math.abs(event.clientY - lightboxDrag.y) > 2) {
+                            lightboxTapSuppressedUntil = performance.now() + 400
+                        }
                         clampLightboxPan()
                     }
                 }
@@ -22427,6 +23114,14 @@
                     if (!video) return
                     lightboxVideoLoading.value = true
                     lightboxVideoControlsVisible.value = true
+                    lightboxPhotoControlsVisible.value = true
+                    refreshLightboxVideoPipSupport()
+                    if (isLightboxGif(lightboxMedia.value)) {
+                        video.muted = true
+                        video.loop = true
+                    } else {
+                        video.playbackRate = lightboxVideoPlaybackRate.value
+                    }
                     // `autoplay` covers the first open; an explicit play is
                     // needed when prev/next swaps the src. A blocked promise
                     // leaves the big play button up with a one-line hint.
@@ -22492,37 +23187,79 @@
                 let lightboxTouchX = null
                 let lightboxTouchY = null
                 const lightboxTouchStart = (event) => {
-                    // Dragging the seek or volume slider must never turn into a
-                    // prev/next swipe, and neither must the centre button.
-                    if (event.target?.closest?.('.lightbox-video-controls, .lightbox-video-center, .lightbox-video-error')) {
+                    // Dragging the seek or volume slider, the top bar or the menu
+                    // must never turn into a prev/next or close swipe.
+                    if (event.target?.closest?.('.lightbox-video-controls, .lightbox-video-center, .lightbox-video-error, .lightbox-topbar, .lightbox-video-menu, .lightbox-zoom-control, .lightbox-caption, .lightbox-arrow')) {
                         lightboxTouchX = null
                         return
                     }
-                    if (lightboxZoom.value > 1 || event.touches.length !== 1) {
+                    if (event.touches.length !== 1) {
+                        lightboxTouchX = null
+                        return
+                    }
+                    if (!isLightboxVideo(lightboxMedia.value) && lightboxZoom.value > 1) {
                         lightboxTouchX = null
                         return
                     }
                     lightboxTouchX = event.touches[0].clientX
                     lightboxTouchY = event.touches[0].clientY
                 }
+                // A video at 3x uses a large horizontal drag for media switching
+                // (the existing regression) and a normal drag for panning; a
+                // picture at >1x is panned, never swiped away. A downward drag of
+                // a sixth of the screen closes, as Android's draggingDown branch.
                 const lightboxTouchEnd = (event) => {
-                    if (lightboxZoom.value > 1 || lightboxTouchX === null) return
+                    if (lightboxTouchX === null) return
                     const dx = event.changedTouches[0].clientX - lightboxTouchX
                     const dy = event.changedTouches[0].clientY - lightboxTouchY
                     lightboxTouchX = null
-                    if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy)) return
-                    lightboxTapSuppressedUntil = performance.now() + 400
-                    cancelLightboxTap()
-                    if (dx < 0) lightboxNext()
-                    else lightboxPrev()
+                    lightboxTouchY = null
+                    const video = isLightboxVideo(lightboxMedia.value)
+                    const zoomedVideo = video && lightboxVideoZoom.value > 1
+                    const zoomedPhoto = !video && lightboxZoom.value > 1
+                    if (zoomedPhoto) return
+                    const height = lightboxDialog.value?.clientHeight || window.innerHeight || 0
+                    const width = lightboxDialog.value?.clientWidth || window.innerWidth || 0
+                    if (zoomedVideo) {
+                        if (Math.abs(dx) > Math.max(120, width * 0.35) && Math.abs(dx) > Math.abs(dy) * 1.5) {
+                            lightboxTapSuppressedUntil = performance.now() + 400
+                            cancelLightboxTap()
+                            if (dx < 0) lightboxNext()
+                            else lightboxPrev()
+                        }
+                        return
+                    }
+                    if (dy > Math.max(80, height / 6) && dy > Math.abs(dx) * 1.5) {
+                        lightboxTapSuppressedUntil = performance.now() + 400
+                        cancelLightboxTap()
+                        closeLightbox()
+                        return
+                    }
+                    if (Math.abs(dx) >= 50 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+                        lightboxTapSuppressedUntil = performance.now() + 400
+                        cancelLightboxTap()
+                        if (dx < 0) lightboxNext()
+                        else lightboxPrev()
+                        return
+                    }
+                    // A drag past the touch slop is not a tap; do not pause or
+                    // toggle the chrome when the finger stops.
+                    if (Math.abs(dx) > 12 || Math.abs(dy) > 12) {
+                        lightboxTapSuppressedUntil = performance.now() + 400
+                        cancelLightboxTap()
+                    }
                 }
 
                 const handleLightboxKeydown = (e) => {
                     if (!lightboxOpen.value) return
                     if (e.key === 'Escape') {
-                        // Esc leaves fullscreen first; a second Esc closes the
-                        // viewer, as in the official clients.
-                        if (document.fullscreenElement) {
+                        // Esc closes the menu, then leaves fullscreen, and only a
+                        // second press closes the viewer, as in the official clients.
+                        if (lightboxVideoMenuOpen.value) {
+                            e.preventDefault()
+                            lightboxVideoMenuOpen.value = false
+                            showLightboxVideoControls()
+                        } else if (document.fullscreenElement) {
                             e.preventDefault()
                             document.exitFullscreen().catch(() => {})
                         } else {
@@ -22538,28 +23275,71 @@
                     // A focused search box, caption edit or seek slider owns its
                     // keys. The lightbox is modal, so this is belt and braces.
                     if (target?.closest?.('input, textarea, select, [contenteditable="true"]')) return
+                    // An open menu owns the keys: only Escape (above) and Tab
+                    // should leave it; the player shortcuts wait until it closes.
+                    if (lightboxVideoMenuOpen.value) return
                     const onButton = !!target?.closest?.('button, a')
-                    if (isLightboxVideo(lightboxMedia.value)) {
+                    const video = isLightboxVideo(lightboxMedia.value)
+                    const gif = isLightboxGif(lightboxMedia.value)
+                    if (video) {
+                        // Desktop map: Space/K pause, J/L ±10 s, arrows media unless
+                        // fullscreen (±5 s), M mute, F fullscreen, digits seek.
                         if (e.key === ' ' && !onButton && !e.ctrlKey && !e.metaKey && !e.altKey) {
                             e.preventDefault()
                             toggleLightboxVideoPlayback()
                             return
                         }
+                        if ((e.key === 'k' || e.key === 'K') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                            e.preventDefault()
+                            toggleLightboxVideoPlayback()
+                            return
+                        }
+                        if (!gif && (e.key === 'j' || e.key === 'J' || e.key === 'l' || e.key === 'L') &&
+                            !e.ctrlKey && !e.metaKey && !e.altKey) {
+                            e.preventDefault()
+                            seekLightboxVideoBy(e.key === 'l' || e.key === 'L' ? 10 : -10)
+                            return
+                        }
                         if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
                             !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
                             e.preventDefault()
-                            seekLightboxVideoBy(e.key === 'ArrowRight' ? 10 : -10)
+                            if (document.fullscreenElement) {
+                                seekLightboxVideoBy(e.key === 'ArrowRight' ? 5 : -5)
+                            } else if (e.key === 'ArrowRight') {
+                                lightboxNext()
+                            } else {
+                                lightboxPrev()
+                            }
                             return
                         }
-                        if ((e.key === 'm' || e.key === 'M') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                        if ((e.key === 'm' || e.key === 'M') && !e.ctrlKey && !e.metaKey && !e.altKey && !gif) {
                             e.preventDefault()
                             toggleLightboxVideoMute()
                             return
                         }
-                        if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                        if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey && !e.altKey && !gif) {
                             e.preventDefault()
                             toggleLightboxVideoFullscreen()
                             return
+                        }
+                        if ((e.key === 'Enter' || e.key === 'Return') &&
+                            (e.ctrlKey || e.altKey) && !gif) {
+                            e.preventDefault()
+                            toggleLightboxVideoFullscreen()
+                            return
+                        }
+                        if (!gif && (e.key === '0' || (e.key >= '1' && e.key <= '9')) &&
+                            !e.ctrlKey && !e.metaKey && !e.altKey) {
+                            const videoEl = lightboxVideo.value
+                            const duration = videoEl && Number.isFinite(videoEl.duration) ? videoEl.duration : 0
+                            if (duration > 0) {
+                                e.preventDefault()
+                                const fraction = e.key === '0' ? 0 : Number(e.key) / 10
+                                videoEl.currentTime = duration * fraction
+                                syncLightboxVideoState()
+                                showLightboxVideoControls()
+                                return
+                            }
                         }
                     }
                     if (e.key === 'ArrowLeft') lightboxPrev()
@@ -25557,6 +26337,34 @@
                     toggleLightboxVideoControls,
                     toggleLightboxVideoMute,
                     toggleLightboxVideoFullscreen,
+                    lightboxPhotoControlsVisible,
+                    lightboxChromeHidden,
+                    lightboxVideoMenuOpen,
+                    lightboxVideoPlaybackRate,
+                    lightboxVideoLoop,
+                    lightboxVideoPiPSupported,
+                    lightboxVideoInPip,
+                    lightboxVideoSpeedBoost,
+                    lightboxVideoSeeking,
+                    LIGHTBOX_SPEEDS,
+                    formatLightboxSpeed,
+                    lightboxTitle,
+                    lightboxSubtitle,
+                    shareLightboxMedia,
+                    toggleLightboxVideoMenu,
+                    setLightboxVideoSpeed,
+                    toggleLightboxVideoLoop,
+                    toggleLightboxVideoPictureInPicture,
+                    onLightboxVideoSeekStart,
+                    onLightboxVideoSeekEnd,
+                    onLightboxVideoGestureDown,
+                    onLightboxVideoGestureMove,
+                    onLightboxVideoGestureUp,
+                    onLightboxVideoGestureLeave,
+                    onLightboxVideoEnterPip,
+                    onLightboxVideoLeavePip,
+                    isLightboxGif,
+                    toggleLightboxPhotoControls,
                     onLightboxVideoLoadedMetadata,
                     onLightboxVideoPlay,
                     onLightboxVideoPause,
