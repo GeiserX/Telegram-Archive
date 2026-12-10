@@ -11573,6 +11573,30 @@
         </div>
     </div>
 
+    <!-- Tailwind Play compiles classes found in the live DOM. A class that first
+         appears during an interaction (loading spinner, end-of-history note,
+         floating scroll button) makes it rebuild the entire stylesheet, which
+         forces a page-wide style recalc mid-scroll. Warm the common transient
+         classes once at startup, then drop the seed so no selector can see it. -->
+    <div id="tailwind-jit-warmup" hidden aria-hidden="true"
+        class="scroll-to-bottom-btn py-4 loading-spinner space-y-1 media-open hover:opacity-90 is-covered gap-1 py-3 text-center pane-note"></div>
+    <script>
+        // The Play build is async; remove the seed only after its generated
+        // stylesheet is in <head>, or the classes would never reach the JIT.
+        (function () {
+            var seed = document.getElementById('tailwind-jit-warmup');
+            if (!seed) return;
+            var tries = 0;
+            var poll = function () {
+                var style = Array.prototype.find.call(document.querySelectorAll('head style'),
+                    function (el) { return !el.getAttribute('type') && el.textContent.indexOf('--tw-border-spacing-x') !== -1; });
+                if (style || ++tries > 100) seed.remove();
+                else setTimeout(poll, 30);
+            };
+            setTimeout(poll, 30);
+        })();
+    </script>
+
     <script>
         const { createApp, ref, computed, onMounted, onUpdated, watch, nextTick } = Vue
 
@@ -12717,9 +12741,13 @@
                 // T19: hard cap on the rows the timeline keeps in the pane. Older
                 // history keeps loading while the reader scrolls up, but past this
                 // length the far end is dropped (the cursor loaders fetch it back),
-                // so per-list-change work and the DOM stay bounded. 400 keeps a
-                // generous reading window while roughly halving 2k-row costs.
-                const MESSAGE_WINDOW_LIMIT = 400
+                // so per-list-change work and the DOM stay bounded. 140 is
+                // about 28 screens of reading plus the page being prefetched;
+                // A/B measured p95/max frame gaps at 140 against 160, 200 and
+                // 400 (see docs/rust/viewer-scroll/REPORT.md). Telegram Web A
+                // keeps a similarly bounded slice (~120 rows); this viewer
+                // keeps a little more and relies on the same refetch path.
+                const MESSAGE_WINDOW_LIMIT = 140
 
                 // Parse each row's date once (moment.utc, ~14x the cost of Date parsing) and cache
                 // by row object: the comparator runs O(n log n) times per sort, and sorts run on
@@ -13037,8 +13065,9 @@
                             messageWindowIsContiguous.value = false
                         }
                         // Raw array order is irrelevant (sortedMessages re-sorts; v-for is keyed
-                        // by msg.id), so appending is enough.
-                        messages.value.push(...added)
+                        // by msg.id), so appending is enough. The element anchor keeps the
+                        // visible row still if a page lands while the reader is scrolled up.
+                        withMessageWindowAnchor(() => messages.value.push(...added))
                     }
                     return added.length
                 }
@@ -13088,6 +13117,28 @@
                     if (Math.abs(delta) >= 1) container.scrollTop += delta
                 }
 
+                // One chokepoint for list mutations that can move the reader:
+                // measure a visible row BEFORE the array changes, restore it after
+                // Vue paints. `keepBottom` lets the live-tail path stay pinned to
+                // the bottom (there an anchor would fight the newest-edge refill).
+                // Native scroll anchoring does most of this in Chromium, but the
+                // explicit restore is what makes it deterministic across browsers
+                // and after a trim that touches both ends. History-page additions
+                // and both trim directions go through here; when the reader is not
+                // at the bottom the row being read must never move. Telegram
+                // Web A uses the same element-anchor idea; this implementation
+                // is independent.
+                const withMessageWindowAnchor = (mutate, { keepBottom = true } = {}) => {
+                    const container = messagesContainer.value
+                    let anchor = null
+                    if (container && container.querySelector('.message-row') &&
+                        !(keepBottom && isNearMessageBottom(container))) {
+                        anchor = messageWindowAnchor()
+                    }
+                    mutate()
+                    if (anchor) nextTick(() => restoreMessageWindowAnchor(anchor))
+                }
+
                 // T19: trim the loaded slice back to MESSAGE_WINDOW_LIMIT by
                 // dropping the end opposite the page that just arrived. The
                 // array stays one dense run of the timeline; the dropped rows
@@ -13104,10 +13155,9 @@
                     // restore an older anchor (that would push the sentinel out
                     // of view and stall the tail refill). Everywhere else the
                     // anchor keeps the visible row still while the far end goes.
-                    const anchor = dropSide === 'oldest' && isNearMessageBottom(messagesContainer.value)
-                        ? null
-                        : messageWindowAnchor()
-                    messages.value = messages.value.filter(m => !doomedKeys.has(messageIdKey(m)))
+                    withMessageWindowAnchor(() => {
+                        messages.value = messages.value.filter(m => !doomedKeys.has(messageIdKey(m)))
+                    }, { keepBottom: dropSide === 'oldest' })
                     if (dropSide === 'newest') {
                         newestMessageId = newestLoadedMessageId()
                         hasMoreNewer.value = true
@@ -13133,7 +13183,6 @@
                         oldestMessageCursor = messageCursor(oldestMessageFrom(messages.value))
                         hasMore.value = true
                     }
-                    nextTick(() => restoreMessageWindowAnchor(anchor))
                     return doomed.length
                 }
 
@@ -14525,19 +14574,57 @@
                 // Dates and times in the selected language: Intl owns the month
                 // names, the field order and the digits; moment still does the UTC
                 // to viewer-timezone conversion and the "today" comparisons.
+                //
+                // Constructing an Intl.DateTimeFormat is expensive (locale data
+                // setup, tens of microseconds to ~1 ms each) and the timeline calls
+                // intlDate for EVERY visible row on EVERY list change. Measured on
+                // the old 400-row window: five seconds of CPU over twelve history pages,
+                // with individual pages spending 350-750 ms in long tasks. Cache the
+                // constructed formatter per locale+timezone+options, and the formatted
+                // string per date while both stay unchanged. Both caches are cleared
+                // when the locale or the viewer timezone changes; the latter is
+                // watched below, next to the i18n state it belongs to.
+                const intlFormatterCache = new Map()
+                const intlValueCache = new Map()
+                const intlOptionsKey = (locale, tz, options) =>
+                    `${locale}\u0000${tz}\u0000${JSON.stringify(options)}`
+                const intlValueKey = (locale, tz, dateStr, options) =>
+                    `${locale}\u0000${tz}\u0000${dateStr}\u0000${JSON.stringify(options)}`
+                const clearIntlCaches = () => {
+                    intlFormatterCache.clear()
+                    intlValueCache.clear()
+                }
                 const intlDate = (dateStr, options, fallbackFormat = '') => {
                     if (!dateStr) return ''
-                    const when = moment.utc(dateStr).tz(viewerTimezone.value)
+                    const locale = bcp47For(currentLocale.value)
+                    const tz = viewerTimezone.value
+                    const valueKey = intlValueKey(locale, tz, dateStr, options)
+                    const cached = intlValueCache.get(valueKey)
+                    if (cached !== undefined) return cached
+                    const when = moment.utc(dateStr).tz(tz)
                     if (!when.isValid()) return ''
                     try {
-                        return new Intl.DateTimeFormat(bcp47For(currentLocale.value), {
-                            ...options,
-                            timeZone: viewerTimezone.value,
-                        }).format(when.toDate())
+                        const formatterKey = intlOptionsKey(locale, tz, options)
+                        let formatter = intlFormatterCache.get(formatterKey)
+                        if (!formatter) {
+                            formatter = new Intl.DateTimeFormat(locale, {
+                                ...options,
+                                timeZone: tz,
+                            })
+                            if (intlFormatterCache.size > 64) intlFormatterCache.clear()
+                            intlFormatterCache.set(formatterKey, formatter)
+                        }
+                        const value = formatter.format(when.toDate())
+                        // A browsing window holds ~400 rows × a handful of formats;
+                        // history keeps producing new dates, so bound the value cache.
+                        if (intlValueCache.size > 4000) intlValueCache.clear()
+                        intlValueCache.set(valueKey, value)
+                        return value
                     } catch (e) {
                         return fallbackFormat ? when.format(fallbackFormat) : ''
                     }
                 }
+                watch([currentLocale, viewerTimezone], clearIntlCaches)
                 // A time of day, with the day when it is not today: "09:12",
                 // "Sep 28, 09:12".
                 const formatClock = (iso) => {
@@ -14716,6 +14803,14 @@
                 }
 
                 // Setup observer for loading older messages (Telegram-style auto-load)
+                // Telegram Web A prefetches ~750px before the edge; 200px left the
+                // reader staring at the loading spinner for one or two wheel steps.
+                // The throttle keeps the observer from chaining page after page
+                // while the sentinel stays inside the (now much larger) margin.
+                const SCROLL_PREFETCH_PX = 750
+                const SCROLL_LOAD_THROTTLE_MS = 200
+                let lastScrollLoadAt = 0
+                let scrollLoadTimer = null
                 const setupMessagesScrollObserver = () => {
                     if (messagesScrollObserver) {
                         messagesScrollObserver.disconnect()
@@ -14727,13 +14822,30 @@
                     messagesScrollObserver = new IntersectionObserver(
                         (entries) => {
                             // When sentinel becomes visible, load more messages
-                            if (entries[0].isIntersecting && hasMore.value && !loading.value) {
-                                loadMessages()
+                            if (!entries[0].isIntersecting || !hasMore.value || loading.value) return
+                            const wait = SCROLL_LOAD_THROTTLE_MS - (performance.now() - lastScrollLoadAt)
+                            if (wait > 0) {
+                                // One trailing timer, never a chain: the loading gate
+                                // coalesces a timer that fires after a page started.
+                                if (!scrollLoadTimer) {
+                                    const timerVersion = chatVersion
+                                    scrollLoadTimer = setTimeout(() => {
+                                        scrollLoadTimer = null
+                                        if (chatVersion !== timerVersion) return
+                                        if (hasMore.value && !loading.value) {
+                                            lastScrollLoadAt = performance.now()
+                                            loadMessages()
+                                        }
+                                    }, wait)
+                                }
+                                return
                             }
+                            lastScrollLoadAt = performance.now()
+                            loadMessages()
                         },
                         {
                             root: messagesContainer.value,
-                            rootMargin: '200px'  // Start loading before reaching the top
+                            rootMargin: `${SCROLL_PREFETCH_PX}px`  // Start loading before reaching the top
                         }
                     )
 
@@ -14746,7 +14858,7 @@
                         },
                         {
                             root: messagesContainer.value,
-                            rootMargin: '200px'
+                            rootMargin: `${SCROLL_PREFETCH_PX}px`
                         }
                     )
 

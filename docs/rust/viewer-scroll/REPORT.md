@@ -1,0 +1,291 @@
+# viewer-scroll：聊天向上翻页性能报告
+
+- 分支：`viewer-scroll`（worktree `/home/hsy/.local/share/opencode/worktree/95311e/viewer-scroll`）
+- 基线：`rust-only-v1@03edda8`（生产 rust18 前端）
+- 范围：只改前端模板/测试；后端接口、schema、Alembic、播放器与下载功能不变
+- 复现 harness：`tests/browser/scroll-perf.mjs`
+- 原始证据：`tmp/scroll-perf/scroll-perf-{baseline-final,final,...}.json`、`tmp/scroll-perf/cpu-profile-{baseline-final,final}.json`
+
+## 0. 结论（先看这里）
+
+向上翻页的 600–750 ms 级停顿不是后端、也不是滚动锚点数学造成的；根因是
+**每一行、每一次列表重渲染都新建一个 `Intl.DateTimeFormat`**。400 行窗口下，
+一次历史页会触发约 400 次 locale formatter 构造，CPU profile 里 `intlDate`
+自耗时 **5.08 s / 每轮**，把翻页的 Vue 渲染叠成 350–750 ms 的 long task。
+缓存 formatter 后，同一 400 行窗口的 long task 总量从 9.1 s 降到 1.9 s。
+
+剩余的每页成本与窗口行数成正比（Vue vnode 重建 + 原生滚动补偿）。按审计建议
+把连续时间线窗口从 400 收敛到 **140**，并把预取从 200 px 提到 **750 px** 后，
+40 次滚轮的最终结果：
+
+| 指标 | 基线（400，原始代码） | 优化后（140 + 全部改动） | 目标 |
+| --- | ---: | ---: | --- |
+| rAF p50 | 16.7 ms | 16.7 ms | — |
+| rAF p95 | 166.7 ms | **16.8 ms** | ≤33 ms |
+| rAF max（3 轮中位数） | 733.2 ms | **83.3 ms** | ≤100 ms |
+| long task 数量 | 32 | 8 | — |
+| long task 总时长 | 9122 ms | **473 ms** | — |
+| long task 最大 | 738 ms | **83 ms** | ≤150 ms |
+| 锚点漂移 max | 0 px | **0 px** | ≤2 px |
+| 窗口裁剪次数 / 删除行 | 2 / 91 | 7 / 343 | — |
+| 最终 DOM 行 | 400 | 140 | — |
+| 窗口连续性缺口 | —（未采集） | **0**（oldest id=1） | 0 |
+| `/messages` p50 | 8.5 ms | **8.4 ms** | 后端不变 |
+| `/messages` 单页最大 | 12 ms | **10.5 ms** | 后端不变 |
+
+最终 3 轮逐轮：p95 `16.8 / 16.8 / 16.8`，max `100 / 66.7 / 83.3`，
+long task max `93 / 82 / 83`，锚点漂移 `0 / 0 / 0`。
+
+## 1. 测量方法（可重复）
+
+私有 viewer（**不碰生产**）：
+
+```bash
+BACKUP_PATH=/home/hsy/project/nas/telegram-archive/tmp/ta-data/backups \
+VIEWER_USERNAME=admin VIEWER_PASSWORD=testpass ALLOW_ANONYMOUS_VIEWER=false \
+SESSION_DIR=/tmp/opencode/scroll-session-8972 \
+target/release/telegram-archive viewer --host 127.0.0.1 --port 8972
+```
+
+fixture 为 `Profile Chat 1`（500 条消息，id 1..500，群聊；绝对路径在
+`tmp/ta-data/backups`）。Chromium 桌面 1280×800，headless；每轮从重新打开该
+聊天开始，预热 2 次滚轮后重置采集器，再做 **40 次** `wheel(0,-900)`、间隔
+180 ms，共 3 轮：
+
+```bash
+SCROLL_LABEL=final SCROLL_ROUNDS=3 SCROLL_CPU_PROFILE=1 \
+node tests/browser/scroll-perf.mjs
+```
+
+harness 采集：
+
+- 页面内 `requestAnimationFrame` 时间戳，算 p50/p95/max 与 >33/50/100 ms 帧数；
+- `PerformanceObserver('longtask')` 的条数/总时长/最大（不包含预热）；
+- `/messages?` 的 Resource Timing（duration、decodedBodySize/transferSize）；
+- `.message-row` 数量、`MutationObserver` 记录的新增/删除批次、窗口裁剪次数；
+- **元素锚点**：滚轮前选当前可见行，记录 id 与 `getBoundingClientRect().top`；
+  滚轮后按同一 id 再取 top，期望位移为浏览器实际可滚距离
+  `min(900, scrollHeight-clientHeight+scrollTop)`；差值 >2 px 记为漂移。裁剪时
+  应用自己的 `scrollTop` 补偿是“把内容留在原位”的预期行为，**不计入**期望位移；
+- 可选 CDP CPU profile + `Performance.getMetrics` 的 LayoutDuration/
+  RecalcStyleDuration/ScriptDuration（区分 JS 与布局/样式）。
+
+对照基线时用同样的 harness，把模板还原到 `HEAD` 后重启 viewer、抓取
+`SCROLL_LABEL=baseline-final`；原始数字见 `tmp/scroll-perf/scroll-perf-baseline-final.json`。
+
+## 2. 基线（原始 400 行窗口）
+
+原始代码（`MESSAGE_WINDOW_LIMIT=400`，`rootMargin=200px`，无 Intl 缓存）：
+
+| 指标 | R1 | R2 | R3 | 中位数 |
+| --- | ---: | ---: | ---: | ---: |
+| rAF p50 | 16.7 | 16.7 | 16.7 | 16.7 ms |
+| rAF p95 | 166.7 | 166.7 | 183.3 | 166.7 ms |
+| rAF max | 766.7 | 733.2 | 733.2 | 733.2 ms |
+| long task 数 | 32 | 32 | 32 | 32 |
+| long task 总时长 | 9518 | 9066 | 9122 | 9122 ms |
+| long task 最大 | 760 | 736 | 738 | 738 ms |
+| `/messages` 数 | 12 | 13 | 13 | 13 |
+| `/messages` p50 | 8.8 | 8.5 | 8.0 | 8.5 ms |
+| `/messages` 最大 | 12 | 13 | 11.7 | 12 ms |
+| `/messages` 总 payload | 472412 | 511804 | 511804 | 511804 B |
+| DOM 行 | 400 | 400 | 400 | 400 |
+| 裁剪 / 删除行 | 2 / 91 | 2 / 91 | 2 / 91 | 2 / 91 |
+| 锚点漂移 max | 0 | 0 | 0 | 0 px |
+
+生产参考（另一台机器、真实 116k 聊天、40 次滚轮）：368 帧、p50 16.7、
+p95 87.3、max 657、26 个 long task、累计 6.26 s。本机私有 fixture 的基线更重
+（32 个 long task、9.1 s），但形状一致：**帧停顿全部出现在历史页到达/裁剪时**。
+
+CPU profile（baseline-final，3 轮中的第 1 轮）：
+
+| 自耗时 | 占比 | 热点 |
+| ---: | ---: | --- |
+| 5080 ms | 34.3 % | `intlDate`（每次 `new Intl.DateTimeFormat`） |
+| 944 ms | 6.4 % | `(program)`（V8/原生，含 formatter 构造的归属） |
+| 359 ms | 2.4 % | 行渲染函数（Vue `renderList`） |
+| 292 ms | 2.0 % | Vue runtime `get` |
+| 258 + 149 + 117 ms | 3.4 % | moment 解析/时区 |
+| 116 ms | 0.8 % | Tailwind Play `pf`（JIT 扫描） |
+| 102 ms | 0.7 % | `escapeHtml` |
+
+后端同一轮：`/messages` p50 8.5 ms、max 12 ms、单页 35–54 KB。**后端不是瓶颈**。
+
+## 3. 根因与逐项改动
+
+### 3.1 `Intl.DateTimeFormat` 二级缓存（主因，收益最大）
+
+`intlDate` 原来对每一行、每一种格式都 `new Intl.DateTimeFormat(...)`。行模板里
+`formatTime`、`formatDatePill`、日期分隔、deleted 行等都会走到它；400 行 × 每次
+列表变化 = 数百次 locale 数据初始化。测量：400 行窗口 12 页历史累计 **5.08 s**
+`intlDate` 自耗时，单页长任务 350–750 ms。
+
+改动（`web/templates/index.html`，`intlDate`）：
+
+- 按 `locale + timezone + options` 缓存构造好的 formatter（上限 64，超限清空）；
+- 再按 `locale + timezone + dateStr + options` 缓存格式化结果（上限 4000，
+  滚动历史时自动清空，避免无界增长）；
+- `watch([currentLocale, viewerTimezone], clearIntlCaches)`，语言/时区切换立即
+  失效，不显示旧格式。
+
+400 行、旧预取下，仅此一项：
+
+| 指标 | 基线 | +Intl 缓存 |
+| --- | ---: | ---: |
+| rAF p95 | 166.7 ms | 41.6 ms |
+| rAF max | 733.2 ms | 183.3 ms |
+| long task 数 | 32 | 23 |
+| long task 总时长 | 9122 ms | 1912 ms |
+| long task 最大 | 738 ms | 183.5 ms |
+
+### 3.2 预取 200 → 750 px，单飞 + 200 ms 尾随节流
+
+`IntersectionObserver` 的 `rootMargin` 从 `200px` 提到 `750px`（上下边界都用
+同一个 `SCROLL_PREFETCH_PX`）。历史页在离顶部还有约 0.75 屏时就开始请求；后端
+单页 8–10 ms，所以滚轮到达边缘时数据通常已经就绪。
+
+为避免 sentinel 在更大的 margin 内连续触发，老页观察器加了一个 200 ms 的
+**单尾随定时器**（只保留一个 timer，`loading` 门仍负责合并请求）。这不是用更大
+页换取等待，页大小仍是 50。
+
+400 行时该项把 p95 从 41.6 → 41.6（帧分布不变）、max 183 → 133 ms、
+long task 总时长 1912 → 1773 ms；配合窗口收敛后才达到最终目标。
+
+### 3.3 统一元素锚点恢复（翻页新增 + 两个裁剪方向）
+
+新增 `withMessageWindowAnchor(mutate, {keepBottom})`：在列表变更**前**选滚动口
+中心可见行（`elementFromPoint`，失败则按中心距离扫描），记录 id/top；变更后
+`nextTick` 按同一行的 rect 差值修正 `scrollTop`；在底部时 `keepBottom` 让
+live-tail 保持贴底。以下两处接入：
+
+- `upsertMessages` 追加历史页：新增页在视口上方，不应移动正在读的行；
+- `trimMessageWindow` 的 `'newest'` / `'oldest'`：裁剪两侧时保持可见行。
+
+实测基线 400 与最终 140 的锚点漂移均为 **0 px**（逐轮、逐滚轮）。另外用逐帧
+追踪验证了裁剪帧：可见行 top 在 `49 增 + 49 删` 前后保持常量，`scrollTop` 的
+大幅变化是浏览器 flex-col-reverse 的底边补偿语义，不是用户看到的跳动。生产
+反馈的“跳到 400 附近卡一下”由 700 ms 级 long task 造成，不是锚点 delta；把
+停顿消掉后视觉连续。
+
+> 说明：本地 fixture 的基线已经是 0 px 漂移，主要因为 Chromium 原生 scroll
+> anchoring 与已有的 trim anchor 一起生效。本次仍把锚点路径统一到所有历史页
+> 追加和两个裁剪方向，覆盖原生 anchoring 不生效的浏览器/路径，并用 harness
+> 的“滚轮期望位移不计应用补偿”规则把“停顿”和“真实跳动”分开测量。
+
+### 3.4 连续时间线窗口 400 → 140（A/B 决策，不是单独“缩小窗口”）
+
+先只加 Intl 缓存，400 行仍 p95 41.6 / max 133 / long task 143 ms；瓶颈变成
+**每页 Vue 重建 400 个行的 vnode + 原生重排**，与窗口行数近似线性。按审计建议
+做窗口 A/B（每一档都靠“向前翻页再取回”保留完整历史，不是减少消息）：
+
+| 变体 | p95 | max（3 轮中位） | long task max | long task 总时长 | 最终行 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 原始 400 | 166.7 | 733.2 | 738 | 9122 | 400 |
+| +Intl，400 | 41.6 | 183.3 | 183.5 | 1912 | 400 |
+| +Intl +750 预取，400 | 41.6 | 133.3 | 143 | 1773 | 400 |
+| +锚点，200（无 JIT 预热） | 33.3 | 100 | 117 | 824 | 200 |
+| +JIT 预热，200 | 16.8 | 100 | 107 | 719 | 200 |
+| +JIT 预热，160 | 16.8 | 83.4 | 99 | 532 | 160 |
+| **+JIT 预热，140（最终）** | **16.8** | **83.3** | **83** | **473** | **140** |
+
+140 行约为 28 屏阅读量（33px 头像 + 气泡高度下），Telegram Web A 的审计值约
+120 行。`oldest id=1`、continuity gaps=0：40 次滚轮确实把 500 条历史全部翻到，
+窗口只是“只保留附近一段 DOM”，不是把历史截断。向下再滚 40 次可回到
+`newest=500 / scrollTop=0 / gaps=0`，`loadNewerMessages` 与 trim 往返正常。
+
+### 3.5 Tailwind Play JIT：定位 + 低风险预热
+
+基线每轮有 **3 次** Tailwind 全量重建（首次出现的类：`scroll-to-bottom-btn`、
+`loading-spinner`、`py-4`、`is-covered`、`gap-1`、`py-3`、`text-center`、
+`pane-note` 等），每次 `pf` 会扫描所有 `[class]` 并替换整张样式表：
+`pf` 自耗时 116→72 ms/轮，style recalc 58.8→36.0 ms/轮。它**不是** 600 ms
+停顿的来源（Intl 才是），但确实是中等的样式成本。
+
+处理：在 `#app` 外放一个 `hidden` 的临时 seed，预先带 11 个“状态切换时才首次
+出现”的类；轮询到 Tailwind 生成样式表后立即 `remove()`，不污染任何选择器。
+改动后同一 40 次滚轮 **0 次 JIT 重建**，`pf` 降到 72 ms、style recalc 降到
+36.0 ms。没有采用全量预编译 CSS：本机无 tailwind v3 CLI/npm 网络，且全量静态
+CSS 需要穷举模板所有状态类，漏项会造成某些状态无样式；风险大于收益。若后续
+要做，见“未做项”。
+
+### 3.6 最终 CPU profile
+
+| 自耗时 | 占比 | 热点 |
+| ---: | ---: | --- |
+| 6037 ms | 79.1 % | idle |
+| 366 ms | 4.8 % | `(program)` |
+| 141 ms | 1.8 % | 行渲染（`renderList`） |
+| 99 ms | 1.3 % | Vue runtime `get` |
+| 72 ms | 0.9 % | Tailwind `pf` |
+| 65 ms | 0.9 % | `getBoundingClientRect`（锚点/浮动日期） |
+| 43 ms | 0.6 % | moment `Tt` |
+| 36 ms | 0.5 % | `formatCount` |
+
+`intlDate` 已从 5080 ms 降到约 20 ms（不在前 15）。
+
+## 4. Telegram-tt 审计对照结论
+
+参考了只读审计 `/home/hsy/project/nas/telegram-archive/tmp/orchestrator/telegram-tt-audit.md`
+的**模式结论**，未复制其代码：
+
+- Telegram Web A 没有虚拟列表、没有 content-visibility；其流畅来自有界切片
+  （约 120 行）+ 约 750 px 预取 + 元素锚点 + Intl 两级缓存 + 行级 memo。
+- 本次独立实现并实测了前四项：140 行切片（略大于其 120）、750 px 预取、
+  Intl formatter/结果二级缓存、统一元素锚点恢复。
+- 行级 memo 未采用（`v-memo` 不能挂 `<template v-for>`，且依赖漏项会 stale；
+  当前 140 行已达标，不值得为此引入全行依赖数组的风险）；虚拟列表/
+  content-visibility 也未作为主方案采用（审计建议）。
+- 没有照抄 Teact/store/GramJS 或任何组件代码，仅借鉴边界与缓存模式。
+
+## 5. 回归（最终模板）
+
+| 门禁 | 结果 |
+| --- | --- |
+| `cargo fmt --check` | PASS |
+| `cargo clippy --all-targets -- -D warnings` | PASS |
+| `cargo test --lib` | **163 passed, 0 failed**（前端-only，数量不变） |
+| `tests/browser/player-parity.mjs` | **147/147 PASS** |
+| `tests/browser/player-center.mjs` | **90/90 PASS** |
+| `tests/browser/video-zoom.mjs` | **76/76 PASS** |
+| `tmp/player-doubletap/test-doubletap.js`（复制脚本仅改端口 8998→8978，逻辑未改） | **52/52 PASS** |
+| download UX（私有 8950 + 重置 fixture） | **9/9 PASS** |
+| `tests/browser/smoke.mjs` | **10/10 PASS** |
+| HTTP replay | **37/37 PASS** |
+
+HTTP replay：从最终私有 viewer 的 `/` 重新抓取
+`tests/http-cases/http/01-index.body`（1,592,632 B；模板 1,592,697 B，差 65 B
+仍为三个 serve-time 占位符），随后 `scripts/http-replay.sh` 37/37。replay 的
+fresh files 快照按要求复制到 `tests/http-cases/http/files`（gitignored，不提交）。
+
+download fixture 重置：清空 `media_request:*` 行；`1001:1` 保持 queued，
+`1001:2` 置 error；`3003` 的两条回到 idle；刷新
+`media/2002/align-pending-video.mp4.part` mtime 后**立即**跑（stale 阈值约几分钟，
+拖太久会显示 Waiting for backup），9/9。
+
+## 6. 风险、回滚、证据位置
+
+- **窗口 140**：这是有意的时间线切片，不是隐藏历史；500 条可全部翻到，向下能
+  回到 live tail。若想换回更大阅读缓冲，改 `MESSAGE_WINDOW_LIMIT` 160/200 即可，
+  但 A/B 显示 200 的中位 max 为 100–116 ms、160 中位 83.4 且个别运行到
+  100.1 ms，P1 余量消失。回滚时同时评估。
+- **JIT 预热 seed**：写死了 11 个当前模板的 transient 类；类名改名后 seed 失效，
+  只会退回“首次出现重建一次”的旧行为，不会破坏功能。seed 在生成后立即 remove，
+  不参与任何业务选择器。
+- **统一锚点**：只在历史页追加和 trim 路径调用；`keepBottom` 保留 live-tail 贴底；
+  若需回滚，恢复 `trimMessageWindow` 内联 anchor 与 `upsertMessages` 原 push。
+- **测试 fixture 只有 500 条消息**，不是生产 116k；但后端接口/索引、DOM 模式与
+  窗口逻辑一致。建议在 staging/生产副本上用同一 harness 再复测一次真实长聊天。
+
+回滚 commit 时只需 `git revert` 本分支提交；无 schema、无 Rust 行为变更。
+
+## 7. 未做 / 后续
+
+- 全量 Tailwind 构建时预编译 CSS：需要 tailwind v3 CLI（本机无网络/npm 缓存，
+  且需穷举模板所有动态状态类）。当前用 11 类 JIT 预热已把观测到的 3 次重建降为
+  0；若以后做静态 CSS，建议用 Play CDN 在 CI 中吃全模板与所有状态快照生成，
+  并加“模板新增类不在产物中”的门禁。
+- 行级 `v-memo`/组件边界：审计提及其价值，但 `<template v-for>` 不能直接挂
+  `v-memo`，拆成单一元素/组件需要完整依赖数组；漏项会 stale（编辑、删除、
+  反应、媒体完成、选择态等）。140 行已满足 P0/P1，暂不引入该风险。
+- content-visibility / 虚拟列表：按审计结论未作为主方案；没有半成品代码入库。
+- 生产容器 A/B、真实 116k 聊天复测：受“不碰生产”的约束未执行。
