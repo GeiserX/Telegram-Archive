@@ -6,8 +6,12 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
 ## [Unreleased]
 
+## [9.14.2] - 2026-12-11
+
+The demo archive looks like a real one: real-looking videos, sticker emoji, and a full location and poll. No database migration is needed.
+
 ### Changed
-- **The demo archive looks like a real one.** The demo generator's round video shows snow falling on hills, and its video and GIF pan across a drawn landscape, in place of colour gradients and test patterns. Every sticker carries its emoji, as Telegram sends it. The private chat's oldest location and poll now hold a point and a question with votes, in place of the "details not archived" state, so nothing in the demo looks broken.
+- **The demo archive looks like a real one.** The demo generator's round video shows snow falling on hills, and its video and GIF pan across a drawn landscape, in place of colour gradients and test patterns. Every sticker carries its emoji, as Telegram sends it. The private chat's oldest location and poll now hold a point and a question with votes, in place of the "details not archived" state, so nothing in the demo looks broken. (#674)
 
 ## [9.14.1] - 2026-12-08
 
