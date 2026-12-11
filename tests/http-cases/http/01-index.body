@@ -15972,7 +15972,16 @@
                         case 'new_message':
                             // Add to messages if we're viewing that chat/topic (deduplicate by ID)
                             if (selectedChat.value?.ref === data.chat_ref && data.message?.id != null && messageBelongsToCurrentTopic(data.message)) {
-                                if (viewingPinnedWindow.value || messageFilterOn() || messageSearchActive()) {
+                                if (hidePendingMedia.value) {
+                                    // A realtime frame carries no complete media state (the
+                                    // notifier sends a bare row, text truncated), so the
+                                    // viewer cannot tell here whether this message has an
+                                    // actionable pending download. Never insert it and never
+                                    // count it unseen: the 3 s poll already carries
+                                    // hide_pending_media=1, and only its server-filtered
+                                    // answer may put the row on screen. The notification
+                                    // block below still runs.
+                                } else if (viewingPinnedWindow.value || messageFilterOn() || messageSearchActive()) {
                                     // Mirror the realtime-poll guard (#213): a detached jump window
                                     // must not grow live-tail rows (the near-bottom autoscroll below
                                     // would snap the view back to newest), and a search view must not
