@@ -1034,8 +1034,8 @@ fn media_capacity_allows(cfg: &Config, next_bytes: u64) -> bool {
     if !MEDIA_CAPACITY_WARNING_LOGGED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             "Media downloads paused for this run ({}): free={free:?} reserve={} \
-             run_bytes={run_bytes} run_cap={} next={next_bytes}; message sync continues \
-             and media rows stay pending",
+             run_bytes={run_bytes} run_cap={} next={next_bytes}; media rows stay pending \
+             and new media work is held for the rest of this run",
             stop.describe(),
             cfg.media_disk_reserve_bytes(),
             cfg.media_run_budget_bytes(),
@@ -1082,6 +1082,20 @@ pub fn record_media_download(bytes: i64) {
     if bytes > 0 {
         MEDIA_RUN_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
     }
+}
+
+/// Whether a stored media row must hold the message cursor behind it.
+///
+/// Only an actionable pending download blocks: `downloaded = 0`, no explicit
+/// operator/filter reason, a real file kind, and attempts still below the
+/// lifetime cap. An `oversize`/`filtered` decision and an exhausted-attempt
+/// row are terminal for the sweep, so they must not stall it forever. A
+/// metadata-only row carries no file and never blocks.
+pub fn media_row_blocks_cursor(row: &MediaRow, max_attempts: i64) -> bool {
+    !row.downloaded
+        && row.skip_reason.is_none()
+        && !METADATA_ONLY.contains(&row.kind.as_str())
+        && !attempts_exhausted(row.download_attempts, max_attempts)
 }
 
 /// `DOWNLOAD_TIMEOUT_SECONDS`, where non-positive disables the bound.
@@ -2313,7 +2327,7 @@ fn escape_like(value: &str) -> String {
 fn pending_media_filter(filters: &MediaRetryFilters, account_id: i64) -> (String, Vec<Bind>) {
     let mut sql = String::from(
         "WHERE account_id = ? AND downloaded = 0 AND skip_reason IS NULL \
-         AND type NOT IN (",
+         AND message_id IS NOT NULL AND type NOT IN (",
     );
     push_placeholders(&mut sql, METADATA_ONLY.len());
     sql.push(')');
@@ -2384,6 +2398,36 @@ async fn select_pending_media(
     Ok(rows.iter().filter_map(pending_media_record).collect())
 }
 
+/// One bounded page of the oldest eligible pending media, for media-first
+/// backfill. Keyset pagination on `(message_id, id)` keeps the query index-
+/// ordered and never rescans the rows a previous batch consumed.
+async fn select_oldest_pending_media(
+    db: &Database,
+    account_id: i64,
+    filters: &MediaRetryFilters,
+    limit: usize,
+    after: Option<&(i64, String)>,
+) -> Result<Vec<PendingMediaRecord>> {
+    if limit == 0 || filters.max_attempts <= 0 {
+        return Ok(Vec::new());
+    }
+    let (mut where_clause, mut binds) = pending_media_filter(filters, account_id);
+    if let Some((message_id, id)) = after {
+        where_clause.push_str(" AND (message_id > ? OR (message_id = ? AND id > ?))");
+        binds.push(Bind::I64(*message_id));
+        binds.push(Bind::I64(*message_id));
+        binds.push(Bind::text(id.clone()));
+    }
+    let sql = format!(
+        "SELECT id, message_id, chat_id, type, mime_type, file_name, file_size, \
+         download_attempts, skip_reason FROM media {where_clause} \
+         ORDER BY message_id ASC, id ASC LIMIT ?"
+    );
+    binds.push(Bind::I64(limit as i64));
+    let rows = db.fetch_all(&sql, &binds).await?;
+    Ok(rows.iter().filter_map(pending_media_record).collect())
+}
+
 async fn count_pending_media(
     db: &Database,
     account_id: i64,
@@ -2439,42 +2483,19 @@ pub struct PendingDrainSummary {
     pub capped: i64,
 }
 
-async fn charge_permanent_pending_failure(
-    db: &Database,
-    account_id: i64,
-    record: &PendingMediaRecord,
-    summary: &mut PendingDrainSummary,
-) {
-    match store::increment_media_download_attempts(db, account_id, &record.id).await {
-        Ok(()) => summary.skipped += 1,
-        Err(error) => {
-            tracing::warn!("Could not charge a permanently failed pending media row: {error}");
-            summary.failed += 1;
-        }
-    }
-}
-
-/// Retry previously failed media rows once per backup, bounded per run.
+/// Reconcile skip reasons and count rows the attempt cap has retired.
 ///
-/// Selection is account-scoped and applies the same size/type/MIME/chat filters
-/// as a live download. Missing messages and rows whose media is gone are
-/// charged one attempt (so they converge on `MEDIA_MAX_DOWNLOAD_ATTEMPTS`);
-/// everything else goes through the normal resumable download path and is
-/// upserted. Per-chat failures are counted and logged, never propagated.
-pub async fn retry_pending_media_downloads(
-    client: &Client,
-    downloads: &DownloadPool,
+/// Shared by the ordinary pending drain and the media-first backfill so both
+/// select from the same eligibility predicate. A reconcile failure never
+/// aborts either pass; the current reasons remain usable.
+async fn prepare_pending_media_selection(
     cfg: &Config,
     db: &Database,
     account_id: i64,
-    session: &JsonSession,
-    limit: usize,
-) -> Result<PendingDrainSummary> {
-    let limit = limit.clamp(1, PENDING_MEDIA_DRAIN_LIMIT);
+) -> (MediaRetryFilters, i64) {
     let filters = MediaRetryFilters::from_config(cfg);
     // Match Python: classify the operator's own skip decisions against the
-    // live settings before selecting pending rows. A failure here must not
-    // abort the drain; today's reasons are still usable.
+    // live settings before selecting pending rows.
     let oversize_bytes = match sum_oversize_bytes(db, account_id).await {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -2522,18 +2543,85 @@ pub async fn retry_pending_media_downloads(
             0
         }
     };
+    if capped > 0 {
+        tracing::warn!(
+            "{} media file(s) permanently skipped after {} failed download attempts \
+             (raise MEDIA_MAX_DOWNLOAD_ATTEMPTS to retry them)",
+            capped,
+            filters.max_attempts
+        );
+    }
+    (filters, capped)
+}
+
+async fn charge_permanent_pending_failure(
+    db: &Database,
+    account_id: i64,
+    record: &PendingMediaRecord,
+) -> bool {
+    match store::increment_media_download_attempts(db, account_id, &record.id).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!("Could not charge a permanently failed pending media row: {error}");
+            false
+        }
+    }
+}
+
+/// Retire a row excluded by an explicit configuration decision (currently a
+/// YouTube link-preview the operator disabled) by moving its attempt counter
+/// to the cap. Outside strict backfill such a row is harmless, but in the
+/// queue it would otherwise be selected and skipped forever and keep new
+/// messages paused. Raising `MEDIA_MAX_DOWNLOAD_ATTEMPTS` (or enabling the
+/// kind) retries it.
+async fn retire_policy_declined_pending(
+    db: &Database,
+    account_id: i64,
+    record: &PendingMediaRecord,
+    max_attempts: i64,
+) -> bool {
+    let attempts = max_attempts.max(record.download_attempts.saturating_add(1));
+    match db
+        .execute(
+            "UPDATE media SET download_attempts = ? WHERE account_id = ? AND id = ?",
+            &[
+                Bind::I64(attempts),
+                Bind::I64(account_id),
+                Bind::text(&record.id),
+            ],
+        )
+        .await
+    {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!("Could not retire a policy-declined pending media row: {error}");
+            false
+        }
+    }
+}
+
+/// Retry previously failed media rows once per backup, bounded per run.
+///
+/// Selection is account-scoped and applies the same size/type/MIME/chat filters
+/// as a live download. Missing messages and rows whose media is gone are
+/// charged one attempt (so they converge on `MEDIA_MAX_DOWNLOAD_ATTEMPTS`);
+/// everything else goes through the normal resumable download path and is
+/// upserted. Per-chat failures are counted and logged, never propagated.
+pub async fn retry_pending_media_downloads(
+    client: &Client,
+    downloads: &DownloadPool,
+    cfg: &Config,
+    db: &Database,
+    account_id: i64,
+    session: &JsonSession,
+    limit: usize,
+) -> Result<PendingDrainSummary> {
+    let limit = limit.clamp(1, PENDING_MEDIA_DRAIN_LIMIT);
+    let (filters, capped) = prepare_pending_media_selection(cfg, db, account_id).await;
     let mut summary = PendingDrainSummary {
         capped,
         ..PendingDrainSummary::default()
     };
-    if summary.capped > 0 {
-        tracing::warn!(
-            "{} media file(s) permanently skipped after {} failed download attempts \
-             (raise MEDIA_MAX_DOWNLOAD_ATTEMPTS to retry them)",
-            summary.capped,
-            filters.max_attempts
-        );
-    }
 
     if media_capacity_paused(cfg) {
         tracing::info!("Pending media retry paused by the capacity guard");
@@ -2584,7 +2672,11 @@ pub async fn retry_pending_media_downloads(
             match i32::try_from(record.message_id) {
                 Ok(message_id) => valid.push((message_id, record)),
                 Err(_) => {
-                    charge_permanent_pending_failure(db, account_id, &record, &mut summary).await;
+                    if charge_permanent_pending_failure(db, account_id, &record).await {
+                        summary.skipped += 1;
+                    } else {
+                        summary.failed += 1;
+                    }
                 }
             }
         }
@@ -2637,22 +2729,38 @@ pub async fn retry_pending_media_downloads(
                 continue;
             }
             let Some(message) = by_id.get(&message_id).cloned() else {
-                charge_permanent_pending_failure(db, account_id, &record, &mut summary).await;
+                if charge_permanent_pending_failure(db, account_id, &record).await {
+                    summary.skipped += 1;
+                } else {
+                    summary.failed += 1;
+                }
                 continue;
             };
             let Some(media) = message.media() else {
-                charge_permanent_pending_failure(db, account_id, &record, &mut summary).await;
+                if charge_permanent_pending_failure(db, account_id, &record).await {
+                    summary.skipped += 1;
+                } else {
+                    summary.failed += 1;
+                }
                 continue;
             };
             let Some(info) = describe(&media) else {
-                charge_permanent_pending_failure(db, account_id, &record, &mut summary).await;
+                if charge_permanent_pending_failure(db, account_id, &record).await {
+                    summary.skipped += 1;
+                } else {
+                    summary.failed += 1;
+                }
                 continue;
             };
             // The row's type identity changed with an edit; this pending row no
             // longer describes the message's current media. Charge it once so it
             // converges instead of re-requesting the same message forever.
             if info.metadata_only || media_id(chat_id, record.message_id, &info.kind) != record.id {
-                charge_permanent_pending_failure(db, account_id, &record, &mut summary).await;
+                if charge_permanent_pending_failure(db, account_id, &record).await {
+                    summary.skipped += 1;
+                } else {
+                    summary.failed += 1;
+                }
                 continue;
             }
             if info.youtube_video && !cfg.download_youtube_videos {
@@ -2702,6 +2810,336 @@ pub async fn retry_pending_media_downloads(
         );
     } else {
         tracing::info!("Pending media retry: no actionable items");
+    }
+    Ok(summary)
+}
+
+/// Result of one media-first backlog pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MediaBackfillSummary {
+    /// Eligible rows when the pass started.
+    pub initial_pending: i64,
+    /// Rows the pass examined (selected and reached).
+    pub processed: usize,
+    pub downloaded: usize,
+    /// Rows left pending deliberately: explicit skips plus capacity pauses.
+    pub skipped: usize,
+    /// Fetch/DB failures that left a row pending without charging it.
+    pub failed: usize,
+    /// Rows already retired by `MEDIA_MAX_DOWNLOAD_ATTEMPTS`.
+    pub capped: i64,
+    /// Eligible rows still present when the pass ended.
+    pub remaining_pending: i64,
+    pub capacity_paused: bool,
+    pub time_exhausted: bool,
+}
+
+impl MediaBackfillSummary {
+    /// The message sweep may run only when no actionable pending row remains.
+    pub fn allows_sweep(&self) -> bool {
+        self.remaining_pending == 0
+    }
+
+    pub fn stop_reason(&self) -> &'static str {
+        if self.remaining_pending == 0 {
+            "media backlog clear"
+        } else if self.capacity_paused {
+            "capacity guard"
+        } else if self.time_exhausted {
+            "wall-clock limit"
+        } else {
+            "retryable failures remain"
+        }
+    }
+}
+
+/// The wall-clock bound of one media-first pass (`0` disables it).
+pub(super) fn media_backfill_time_exhausted(elapsed: Duration, budget_seconds: i64) -> bool {
+    budget_seconds > 0 && elapsed >= Duration::from_secs(budget_seconds as u64)
+}
+
+/// Fetch the messages behind one selected batch, grouped by chat.
+///
+/// Keys are `(chat_id, message_id)`. A chat whose peer cannot be resolved or a
+/// failed `getMessages` chunk is recorded in `failed`; those rows stay pending
+/// without an attempt charge. A missing entry that is *not* in `failed` means
+/// Telegram says the message is gone, which the caller charges as permanent.
+async fn fetch_backfill_messages(
+    client: &Client,
+    session: &JsonSession,
+    peers: &mut HashMap<i64, Option<PeerRef>>,
+    records: &[PendingMediaRecord],
+) -> (
+    HashMap<(i64, i32), grammers_client::message::Message>,
+    HashSet<(i64, i32)>,
+) {
+    let mut by_key = HashMap::new();
+    let mut failed = HashSet::new();
+    let mut groups: BTreeMap<i64, Vec<i32>> = BTreeMap::new();
+    for record in records {
+        if let Ok(message_id) = i32::try_from(record.message_id) {
+            groups.entry(record.chat_id).or_default().push(message_id);
+        }
+    }
+
+    for (chat_id, ids) in groups {
+        let peer_ref = match peers.get(&chat_id) {
+            Some(value) => *value,
+            None => {
+                let resolved = match connection::resolve_marked_peer(client, session, chat_id).await
+                {
+                    Ok(peer) => connection::peer_ref_for(session, &peer).await.ok(),
+                    Err(error) => {
+                        tracing::warn!(
+                            "Media-first backfill: cannot resolve chat {chat_id}: {error}"
+                        );
+                        None
+                    }
+                };
+                if resolved.is_none() {
+                    tracing::warn!("Media-first backfill: no peer reference for chat {chat_id}");
+                }
+                peers.insert(chat_id, resolved);
+                resolved
+            }
+        };
+        let Some(peer_ref) = peer_ref else {
+            failed.extend(ids.into_iter().map(|id| (chat_id, id)));
+            continue;
+        };
+        for chunk in ids.chunks(PENDING_MEDIA_FETCH_BATCH) {
+            match connection::get_messages_by_id_with_retry_timeout(
+                client,
+                peer_ref,
+                chunk,
+                media_refresh_timeout(),
+            )
+            .await
+            {
+                Ok(messages) => {
+                    for message in messages.into_iter().flatten() {
+                        by_key.insert((chat_id, message.id()), message);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "Media-first backfill: message fetch failed for chat {chat_id}: {error}"
+                    );
+                    failed.extend(chunk.iter().map(|id| (chat_id, *id)));
+                }
+            }
+        }
+    }
+    (by_key, failed)
+}
+
+/// Drain the eligible pending-media backlog oldest first before any new
+/// messages are swept.
+///
+/// Selection is `downloaded = 0 AND skip_reason IS NULL` plus the live size,
+/// type/MIME and chat filters, ordered by `(message_id, id)` with keyset
+/// pagination so a batch never rescans the queue. Every row goes through the
+/// normal resumable [`download_for_message_with_peer`] path (existing `.part`
+/// and attempt accounting included). The pass ends when the queue is empty,
+/// the capacity guard latches, `MEDIA_BACKFILL_MAX_SECONDS` elapses, or one
+/// full page of rows has been attempted and only retryable failures remain.
+pub async fn run_media_backfill(
+    client: &Client,
+    downloads: &DownloadPool,
+    cfg: &Config,
+    db: &Database,
+    account_id: i64,
+    session: &JsonSession,
+) -> Result<MediaBackfillSummary> {
+    let (filters, capped) = prepare_pending_media_selection(cfg, db, account_id).await;
+    let mut summary = MediaBackfillSummary {
+        capped,
+        ..MediaBackfillSummary::default()
+    };
+    summary.initial_pending = count_pending_media(db, account_id, &filters).await?;
+    tracing::info!(
+        "Media-first backfill: {} eligible pending media row(s), {} attempt-capped",
+        summary.initial_pending,
+        summary.capped
+    );
+    if summary.initial_pending == 0 {
+        summary.remaining_pending = 0;
+        tracing::info!("Media-first backfill: backlog clear; message sweep may run");
+        return Ok(summary);
+    }
+
+    let started = Instant::now();
+    let batch_limit = cfg
+        .pending_media_drain_batch_limit
+        .clamp(1, PENDING_MEDIA_DRAIN_LIMIT);
+    let mut after: Option<(i64, String)> = None;
+    let mut peers: HashMap<i64, Option<PeerRef>> = HashMap::new();
+    let mut last_id = 0i64;
+
+    'backfill: loop {
+        if media_backfill_time_exhausted(started.elapsed(), cfg.media_backfill_max_seconds) {
+            summary.time_exhausted = true;
+            break;
+        }
+        if media_capacity_paused(cfg) {
+            summary.capacity_paused = true;
+            break;
+        }
+        let selected =
+            select_oldest_pending_media(db, account_id, &filters, batch_limit, after.as_ref())
+                .await?;
+        if selected.is_empty() {
+            break;
+        }
+        let complete_page = selected.len() == batch_limit;
+        if let Some(last) = selected.last() {
+            last_id = last.message_id;
+            after = Some((last.message_id, last.id.clone()));
+        }
+        tracing::info!(
+            "Media-first backfill: draining {} row(s) from oldest message_id {} \
+             (processed {}, downloaded {})",
+            selected.len(),
+            last_id,
+            summary.processed,
+            summary.downloaded
+        );
+
+        let (by_key, fetch_failed) =
+            fetch_backfill_messages(client, session, &mut peers, &selected).await;
+        for record in selected {
+            if media_backfill_time_exhausted(started.elapsed(), cfg.media_backfill_max_seconds) {
+                summary.time_exhausted = true;
+                break 'backfill;
+            }
+            if media_capacity_paused(cfg) {
+                summary.capacity_paused = true;
+                break 'backfill;
+            }
+            summary.processed += 1;
+            let message_id = match i32::try_from(record.message_id) {
+                Ok(message_id) => message_id,
+                Err(_) => {
+                    if charge_permanent_pending_failure(db, account_id, &record).await {
+                        summary.skipped += 1;
+                    } else {
+                        summary.failed += 1;
+                    }
+                    continue;
+                }
+            };
+            if fetch_failed.contains(&(record.chat_id, message_id)) {
+                // A fetch/peer failure leaves the row pending, but strict mode
+                // cannot wait forever for an unreachable chat: charge one
+                // attempt so repeated failures converge on the cap. A transient
+                // outage can still be retried until then.
+                let _ = charge_permanent_pending_failure(db, account_id, &record).await;
+                summary.failed += 1;
+                continue;
+            }
+            let Some(message) = by_key.get(&(record.chat_id, message_id)).cloned() else {
+                if charge_permanent_pending_failure(db, account_id, &record).await {
+                    summary.skipped += 1;
+                } else {
+                    summary.failed += 1;
+                }
+                continue;
+            };
+            let Some(media) = message.media() else {
+                if charge_permanent_pending_failure(db, account_id, &record).await {
+                    summary.skipped += 1;
+                } else {
+                    summary.failed += 1;
+                }
+                continue;
+            };
+            let Some(info) = describe(&media) else {
+                if charge_permanent_pending_failure(db, account_id, &record).await {
+                    summary.skipped += 1;
+                } else {
+                    summary.failed += 1;
+                }
+                continue;
+            };
+            if info.metadata_only
+                || media_id(record.chat_id, record.message_id, &info.kind) != record.id
+            {
+                if charge_permanent_pending_failure(db, account_id, &record).await {
+                    summary.skipped += 1;
+                } else {
+                    summary.failed += 1;
+                }
+                continue;
+            }
+            if info.youtube_video && !cfg.download_youtube_videos {
+                // Configuration decline: retire it at the attempt cap so it
+                // cannot keep the strict queue forever pending.
+                if retire_policy_declined_pending(db, account_id, &record, filters.max_attempts)
+                    .await
+                {
+                    summary.skipped += 1;
+                } else {
+                    summary.failed += 1;
+                }
+                continue;
+            }
+            let peer = message.peer_ref().await.ok().flatten();
+            match download_for_message_with_peer(
+                downloads,
+                cfg,
+                db,
+                account_id,
+                record.chat_id,
+                record.message_id,
+                &media,
+                &info,
+                peer,
+            )
+            .await
+            {
+                None => summary.skipped += 1,
+                Some(row) => match store::upsert_media(db, account_id, &row).await {
+                    Ok(()) => {
+                        if row.downloaded {
+                            summary.downloaded += 1;
+                        } else {
+                            summary.skipped += 1;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            "Media-first backfill: could not store a media row: {error}"
+                        );
+                        summary.failed += 1;
+                    }
+                },
+            }
+        }
+        if !complete_page {
+            break;
+        }
+    }
+
+    summary.remaining_pending = count_pending_media(db, account_id, &filters).await?;
+    tracing::info!(
+        "Media-first backfill: pending {} -> {}; processed {} ({} downloaded, {} skipped, \
+         {} failed), last message_id {}, stop={}",
+        summary.initial_pending,
+        summary.remaining_pending,
+        summary.processed,
+        summary.downloaded,
+        summary.skipped,
+        summary.failed,
+        last_id,
+        summary.stop_reason()
+    );
+    if summary.remaining_pending > 0 {
+        tracing::warn!(
+            "Media-first backfill still has {} eligible pending row(s) ({}); \
+             message sweep is held this round",
+            summary.remaining_pending,
+            summary.stop_reason()
+        );
     }
     Ok(summary)
 }
@@ -3936,6 +4374,229 @@ mod tests {
         assert_eq!(bounded[0].id, "part");
     }
 
+    #[test]
+    fn media_backfill_wall_clock_zero_disables_and_positive_bounds() {
+        assert!(!media_backfill_time_exhausted(Duration::ZERO, 0));
+        assert!(!media_backfill_time_exhausted(Duration::from_secs(59), 60));
+        assert!(media_backfill_time_exhausted(Duration::from_secs(60), 60));
+        assert!(media_backfill_time_exhausted(
+            Duration::from_secs(3_600),
+            60
+        ));
+    }
+
+    fn cursor_row(kind: &str, downloaded: bool, skip: Option<&str>, attempts: i64) -> MediaRow {
+        MediaRow {
+            id: format!("1_10_{kind}"),
+            message_id: 10,
+            chat_id: 1,
+            kind: kind.to_string(),
+            file_path: None,
+            file_name: None,
+            file_size: Some(1),
+            mime_type: None,
+            width: None,
+            height: None,
+            duration: None,
+            content_hash: None,
+            downloaded,
+            download_attempts: attempts,
+            skip_reason: skip.map(str::to_string),
+            download_date: None,
+            telegram_file_id: None,
+            freshly_downloaded: false,
+        }
+    }
+
+    #[test]
+    fn only_actionable_pending_media_holds_the_message_cursor() {
+        // Capacity pause, transient failure and a missing part all leave an
+        // actionable row: the cursor must stay behind the message.
+        assert!(media_row_blocks_cursor(
+            &cursor_row("video", false, None, 0),
+            5
+        ));
+        assert!(media_row_blocks_cursor(
+            &cursor_row("video", false, None, 4),
+            5
+        ));
+        // A completed file never blocks, even if a stale counter exists.
+        assert!(!media_row_blocks_cursor(
+            &cursor_row("video", true, None, 0),
+            5
+        ));
+        // Explicit operator/filter decisions advance the cursor.
+        assert!(!media_row_blocks_cursor(
+            &cursor_row("video", false, Some("oversize"), 0),
+            5
+        ));
+        assert!(!media_row_blocks_cursor(
+            &cursor_row("video", false, Some("filtered"), 0),
+            5
+        ));
+        // The lifetime attempt cap is terminal, not a permanent sweep stall.
+        assert!(!media_row_blocks_cursor(
+            &cursor_row("video", false, None, 5),
+            5
+        ));
+        assert!(!media_row_blocks_cursor(
+            &cursor_row("video", false, None, 9),
+            5
+        ));
+        // Metadata-only rows carry no file at all.
+        assert!(!media_row_blocks_cursor(
+            &cursor_row("contact", false, None, 0),
+            5
+        ));
+    }
+
+    #[test]
+    fn backfill_summary_only_permits_the_sweep_after_the_queue_clears() {
+        let mut summary = MediaBackfillSummary {
+            initial_pending: 3,
+            remaining_pending: 1,
+            ..MediaBackfillSummary::default()
+        };
+        assert!(!summary.allows_sweep());
+        assert_eq!(summary.stop_reason(), "retryable failures remain");
+
+        summary.capacity_paused = true;
+        assert_eq!(summary.stop_reason(), "capacity guard");
+
+        summary.capacity_paused = false;
+        summary.time_exhausted = true;
+        assert_eq!(summary.stop_reason(), "wall-clock limit");
+
+        summary.remaining_pending = 0;
+        assert!(summary.allows_sweep());
+        assert_eq!(summary.stop_reason(), "media backlog clear");
+    }
+
+    #[tokio::test]
+    async fn oldest_pending_selection_is_keyset_ordered_and_excludes_non_actionable_rows() {
+        let db = memory_media_db().await;
+        // Eligible rows, inserted out of message order.
+        insert_backfill_media(&db, "msg_50_video", 50, 1, "video", 0, None, 0).await;
+        insert_backfill_media(&db, "msg_10_video", 10, 1, "video", 0, None, 0).await;
+        insert_backfill_media(&db, "msg_10_document", 10, 1, "document", 0, None, 0).await;
+        // Not actionable: downloaded, explicit skip, attempt-capped, metadata.
+        insert_backfill_media(&db, "msg_20_video", 20, 1, "video", 1, None, 0).await;
+        insert_backfill_media(&db, "msg_30_video", 30, 1, "video", 0, Some("oversize"), 0).await;
+        insert_backfill_media(&db, "msg_40_video", 40, 1, "video", 0, Some("filtered"), 0).await;
+        insert_backfill_media(&db, "msg_35_video", 35, 1, "video", 0, None, 5).await;
+        insert_backfill_media(&db, "msg_60_contact", 60, 1, "contact", 0, None, 0).await;
+
+        let filters = retry_filters();
+        let first = select_oldest_pending_media(&db, 1, &filters, 2, None)
+            .await
+            .expect("first page");
+        assert_eq!(
+            first.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["msg_10_document", "msg_10_video"]
+        );
+        assert_eq!(
+            first.iter().map(|row| row.message_id).collect::<Vec<_>>(),
+            vec![10, 10]
+        );
+
+        let after = Some((first[1].message_id, first[1].id.clone()));
+        let second = select_oldest_pending_media(&db, 1, &filters, 2, after.as_ref())
+            .await
+            .expect("second page");
+        assert_eq!(
+            second.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["msg_50_video"]
+        );
+        assert!(
+            second.iter().all(|row| row.message_id >= 50),
+            "keyset must not return a row before the cursor"
+        );
+        let after = Some((second[0].message_id, second[0].id.clone()));
+        let exhausted = select_oldest_pending_media(&db, 1, &filters, 2, after.as_ref())
+            .await
+            .expect("exhausted page");
+        assert!(exhausted.is_empty());
+    }
+
+    #[tokio::test]
+    async fn media_backfill_restarts_from_the_oldest_pending_without_a_cursor() {
+        let db = memory_media_db().await;
+        insert_backfill_media(&db, "msg_10_video", 10, 1, "video", 0, None, 0).await;
+        insert_backfill_media(&db, "msg_20_video", 20, 1, "video", 0, None, 0).await;
+        insert_backfill_media(&db, "msg_30_video", 30, 1, "video", 0, None, 0).await;
+
+        let filters = retry_filters();
+        let first = select_oldest_pending_media(&db, 1, &filters, 2, None)
+            .await
+            .expect("first pass");
+        assert_eq!(
+            first.iter().map(|row| row.message_id).collect::<Vec<_>>(),
+            vec![10, 20]
+        );
+        // Simulate a completed batch: those rows leave the eligible queue.
+        db.execute(
+            "UPDATE media SET downloaded = 1 WHERE id IN (?, ?)",
+            &[Bind::text("msg_10_video"), Bind::text("msg_20_video")],
+        )
+        .await
+        .expect("mark downloaded");
+
+        // A fresh process keeps no cursor: selection must resume at the next
+        // oldest pending row, never at a later high-water mark.
+        let resumed = select_oldest_pending_media(&db, 1, &filters, 2, None)
+            .await
+            .expect("resumed pass");
+        assert_eq!(
+            resumed
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["msg_30_video"]
+        );
+        assert_eq!(
+            count_pending_media(&db, 1, &filters)
+                .await
+                .expect("pending count"),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_declined_row_is_retired_instead_of_blocking_the_queue() {
+        let db = memory_media_db().await;
+        insert_backfill_media(&db, "msg_10_video", 10, 1, "video", 0, None, 0).await;
+        let filters = retry_filters();
+        let record = select_oldest_pending_media(&db, 1, &filters, 1, None)
+            .await
+            .expect("pending row")
+            .into_iter()
+            .next()
+            .expect("one row");
+        assert!(
+            retire_policy_declined_pending(&db, 1, &record, filters.max_attempts).await,
+            "the UPDATE must succeed"
+        );
+        let row = db
+            .fetch_one(
+                "SELECT download_attempts FROM media WHERE id = ?",
+                &[Bind::text("msg_10_video")],
+            )
+            .await
+            .expect("attempts query")
+            .expect("row");
+        assert_eq!(
+            json_i64(&row, "download_attempts"),
+            Some(filters.max_attempts)
+        );
+        assert!(
+            select_oldest_pending_media(&db, 1, &filters, 1, None)
+                .await
+                .expect("selection")
+                .is_empty(),
+            "a retired policy row must leave the actionable queue"
+        );
+    }
+
     async fn memory_media_db() -> Database {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
@@ -3945,7 +4606,8 @@ mod tests {
         sqlx::query(
             "CREATE TABLE media (\
              id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, \
-             type TEXT NOT NULL, downloaded INTEGER NOT NULL, file_size INTEGER, \
+             message_id INTEGER, type TEXT NOT NULL, downloaded INTEGER NOT NULL, \
+             download_attempts INTEGER NOT NULL DEFAULT 0, file_size INTEGER, \
              mime_type TEXT, file_name TEXT, skip_reason TEXT)",
         )
         .execute(&pool)
@@ -3987,6 +4649,35 @@ mod tests {
         )
         .await
         .expect("insert media");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_backfill_media(
+        db: &Database,
+        id: &str,
+        message_id: i64,
+        chat_id: i64,
+        kind: &str,
+        downloaded: i64,
+        skip: Option<&str>,
+        attempts: i64,
+    ) {
+        db.execute(
+            "INSERT INTO media \
+             (id, account_id, chat_id, message_id, type, downloaded, download_attempts, skip_reason) \
+             VALUES (?, 1, ?, ?, ?, ?, ?, ?)",
+            &[
+                Bind::text(id),
+                Bind::I64(chat_id),
+                Bind::I64(message_id),
+                Bind::text(kind),
+                Bind::I64(downloaded),
+                Bind::I64(attempts),
+                Bind::opt_text(skip),
+            ],
+        )
+        .await
+        .expect("insert backfill media");
     }
 
     async fn skip_reason_of(db: &Database, id: &str) -> Option<String> {

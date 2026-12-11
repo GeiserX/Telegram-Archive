@@ -43,6 +43,9 @@ enum BatchFlushReason {
     Elapsed,
     /// `CHECKPOINT_MAX_MEDIA_MB` of completed media accumulated.
     MediaBytes,
+    /// The current message's media stayed pending (capacity or retryable
+    /// failure), so the cursor is held behind it.
+    MediaPending,
 }
 
 impl BatchFlushReason {
@@ -605,10 +608,42 @@ impl BackupRun {
                             batch_started = Instant::now();
                             batch_media = 0;
                         }
-                        running_max = running_max.max(message_id);
+                        let media_blocks_cursor = processed.media_blocks_cursor;
+                        let media_capacity_paused = processed.media_capacity_paused;
+                        // Python freezes the message cursor when the message's
+                        // media could not be stored. Only an actionable pending
+                        // row holds it; explicit oversize/filter/attempt-cap
+                        // decisions still advance.
+                        if !media_blocks_cursor {
+                            running_max = running_max.max(message_id);
+                        }
                         last_grouped_id = grouped_id;
                         batch_media = batch_media.saturating_add(processed_media_bytes(&processed));
                         batch.push(processed);
+
+                        if media_blocks_cursor {
+                            let reason = if media_capacity_paused {
+                                "capacity guard"
+                            } else {
+                                "retryable media failure"
+                            };
+                            tracing::warn!(
+                                "Holding the message cursor at {running_max} behind message \
+                                 {message_id} in chat {chat_id}: media pending ({reason}); \
+                                 the next pass's media-first queue retries it"
+                            );
+                            self.flush_and_checkpoint(
+                                &mut batch,
+                                chat_id,
+                                &mut total,
+                                &mut uncheckpointed,
+                                &mut batches_since_checkpoint,
+                                running_max,
+                                BatchFlushReason::MediaPending,
+                            )
+                            .await?;
+                            break;
+                        }
                     }
                     Err(error) => {
                         tracing::warn!(
@@ -1212,6 +1247,31 @@ fn startup_media_steps(
     steps
 }
 
+/// The strict pre-sweep backlog pass runs only when media is enabled, the
+/// media root exists, and the operator opted in.
+fn media_first_backfill_configured(
+    download_media: bool,
+    media_dir: bool,
+    backfill_first: bool,
+) -> bool {
+    download_media && media_dir && backfill_first
+}
+
+fn media_first_backfill_enabled(cfg: &Config) -> bool {
+    media_first_backfill_configured(
+        cfg.download_media,
+        cfg.media_path.is_dir(),
+        cfg.media_backfill_first,
+    )
+}
+
+/// The message sweep runs only when strict backfill is off, or when the pass
+/// proved that no eligible pending media remains. A missing/error outcome is
+/// conservative: the sweep stays paused.
+fn media_first_allows_sweep(enabled: bool, outcome: Option<&media::MediaBackfillSummary>) -> bool {
+    !enabled || outcome.is_some_and(media::MediaBackfillSummary::allows_sweep)
+}
+
 /// The per-request configuration: only an explicit oversize confirmation
 /// overrides the size cap. Type/chat filters, the 512 MiB reserve and the
 /// per-run 64 GiB budget stay exactly as the operator configured them.
@@ -1732,120 +1792,172 @@ async fn backup_account(
     )
     .await?;
     store::set_metadata(&run.db, "backup_in_progress", "1").await?;
-    // The startup order is fixed and unit-tested: explicit requests first, then
-    // the ordinary pre-sweep pending drain. This is still a start-of-pass
-    // boundary; backup::run has reset the capacity guard for this round.
-    for step in startup_media_steps(
-        run.cfg.download_media,
-        run.cfg.media_path.is_dir(),
-        run.cfg.pending_media_drain_before_sweep,
-    ) {
-        match step {
-            StartupMediaStep::Requests => {
-                run.run_requested_media_pass(MEDIA_REQUEST_PRE_DRAIN_LIMIT)
-                    .await;
-            }
-            StartupMediaStep::PendingDrain => {
-                // Existing partial files (including rows below the cursor) get
-                // a bounded slot before a long sweep can starve them. The
-                // interval drains below keep this going without waiting for the
-                // whole sweep to finish.
-                tracing::info!(
-                    "Running bounded pending media drain before the sweep (limit {})...",
-                    run.cfg.pending_media_drain_batch_limit
-                );
-                run.run_pending_media_drain(run.cfg.pending_media_drain_batch_limit)
-                    .await;
-            }
-        }
-    }
 
-    let result = async {
-        // Resolved once, before the dialog sweep: folder membership decides
-        // which chats are admitted this run (Python refreshes it per cycle).
-        let folder_includes = run.resolve_folder_include_chat_ids().await;
-        let dialogs = run.dialogs(&folder_includes).await?;
-        tracing::info!("Backing up {} dialogs after filtering", dialogs.len());
-        let mut total = 0usize;
-        for (index, dialog) in dialogs.iter().enumerate() {
-            if run.cfg.log_chat_titles {
-                tracing::info!(
-                    "[{}/{}] Backing up {:?}",
-                    index + 1,
-                    dialogs.len(),
-                    dialog.chat.title
-                );
-            }
-            match run.backup_chat(dialog).await {
-                Ok(count) => {
-                    total += count;
-                    tracing::info!("  -> Backed up {count} new messages");
+    // Media-first backfill: before any message sweep, drain the whole eligible
+    // pending-media backlog oldest first. While it is non-empty the round
+    // deliberately ends without touching new messages, which is the external
+    // equivalent of Python's "media failure freezes the cursor" without
+    // re-scanning the already stored message history.
+    let media_first_enabled = media_first_backfill_enabled(&run.cfg);
+    let backfill_outcome = if media_first_enabled {
+        let outcome = media::run_media_backfill(
+            &run.client,
+            &run.downloads,
+            &run.cfg,
+            &run.db,
+            run.account_id,
+            &run.session,
+        )
+        .await;
+        match &outcome {
+            Ok(summary) if summary.allows_sweep() => {}
+            Ok(summary) => tracing::warn!(
+                "Media-first backfill: {} eligible pending media row(s) remain ({}); \
+                 message sweep held this round",
+                summary.remaining_pending,
+                summary.stop_reason()
+            ),
+            Err(error) => tracing::warn!(
+                "Media-first backfill failed; message sweep held this round: {error}"
+            ),
+        }
+        Some(outcome)
+    } else {
+        None
+    };
+    let sweep_allowed = media_first_allows_sweep(
+        media_first_enabled,
+        backfill_outcome
+            .as_ref()
+            .and_then(|result| result.as_ref().ok()),
+    );
+
+    if sweep_allowed {
+        // The startup order is fixed and unit-tested: explicit requests first, then
+        // the ordinary pre-sweep pending drain. This is still a start-of-pass
+        // boundary; backup::run has reset the capacity guard for this round.
+        // In strict mode these steps run only after the backlog is clear, so an
+        // explicit viewer request cannot jump ahead of old pending media.
+        for step in startup_media_steps(
+            run.cfg.download_media,
+            run.cfg.media_path.is_dir(),
+            run.cfg.pending_media_drain_before_sweep,
+        ) {
+            match step {
+                StartupMediaStep::Requests => {
+                    run.run_requested_media_pass(MEDIA_REQUEST_PRE_DRAIN_LIMIT)
+                        .await;
                 }
-                Err(error) => {
-                    tracing::warn!("  -> Chat skipped: {error}");
+                StartupMediaStep::PendingDrain => {
+                    // Existing partial files (including rows below the cursor) get
+                    // a bounded slot before a long sweep can starve them. The
+                    // interval drains below keep this going without waiting for the
+                    // whole sweep to finish.
+                    tracing::info!(
+                        "Running bounded pending media drain before the sweep (limit {})...",
+                        run.cfg.pending_media_drain_batch_limit
+                    );
+                    run.run_pending_media_drain(run.cfg.pending_media_drain_batch_limit)
+                        .await;
                 }
             }
         }
-
-        if let Err(error) = run.backup_folders().await {
-            tracing::warn!("Chat folder backup failed: {error}");
-        }
-
-        // Explicit viewer requests first: they are the user's priority, and a
-        // success clears the row from the ordinary pending drain below.
-        run.run_requested_media_pass(MEDIA_REQUEST_PASS_LIMIT).await;
-
-        // Previously failed media: a bounded drain after the chat sweep so
-        // transient failures do not stay failed until the cursor passes them.
-        // The function itself counts per-chat errors and never aborts the run.
-        if run.cfg.download_media && run.cfg.media_path.is_dir() {
-            match media::retry_pending_media_downloads(
-                &run.client,
-                &run.downloads,
-                &run.cfg,
-                &run.db,
-                run.account_id,
-                &run.session,
-                media::PENDING_MEDIA_DRAIN_LIMIT,
-            )
-            .await
-            {
-                Ok(_) => {}
-                Err(error) => tracing::warn!("Pending media retry failed: {error}"),
-            }
-        } else if run.cfg.download_media {
-            tracing::warn!("Media root is not visible; skipping pending media retry");
-        }
-
-        // VERIFY_MEDIA: check every archived file this run can fit, restore
-        // missing ones from copies on disk, and re-download the rest. Bounded
-        // by the pass constant so a large archive cannot stall the backup.
-        if run.cfg.verify_media {
-            match media::verify_media_files(
-                &run.client,
-                &run.downloads,
-                &run.cfg,
-                &run.db,
-                run.account_id,
-                &run.session,
-            )
-            .await
-            {
-                Ok(_) => {}
-                Err(error) => tracing::warn!("Media verification failed: {error}"),
-            }
-        }
-
-        let stats = store::calculate_statistics(&run.db, &run.cfg.backup_path).await?;
-        store::store_statistics(&run.db, &stats).await?;
+    } else {
         tracing::info!(
-            "Backup completed in {:.1}s: {total} new messages, stats {}",
-            start.elapsed().as_secs_f64(),
-            stats
+            "Backup round ending without a message sweep: media-first backlog is not clear"
         );
-        Ok::<(), Error>(())
     }
-    .await;
+
+    let result: Result<()> = if !sweep_allowed {
+        Ok(())
+    } else {
+        async {
+            // Resolved once, before the dialog sweep: folder membership decides
+            // which chats are admitted this run (Python refreshes it per cycle).
+            let folder_includes = run.resolve_folder_include_chat_ids().await;
+            let dialogs = run.dialogs(&folder_includes).await?;
+            tracing::info!("Backing up {} dialogs after filtering", dialogs.len());
+            let mut total = 0usize;
+            for (index, dialog) in dialogs.iter().enumerate() {
+                if run.cfg.log_chat_titles {
+                    tracing::info!(
+                        "[{}/{}] Backing up {:?}",
+                        index + 1,
+                        dialogs.len(),
+                        dialog.chat.title
+                    );
+                }
+                match run.backup_chat(dialog).await {
+                    Ok(count) => {
+                        total += count;
+                        tracing::info!("  -> Backed up {count} new messages");
+                    }
+                    Err(error) => {
+                        tracing::warn!("  -> Chat skipped: {error}");
+                    }
+                }
+            }
+
+            if let Err(error) = run.backup_folders().await {
+                tracing::warn!("Chat folder backup failed: {error}");
+            }
+
+            // Explicit viewer requests first: they are the user's priority, and a
+            // success clears the row from the ordinary pending drain below.
+            run.run_requested_media_pass(MEDIA_REQUEST_PASS_LIMIT).await;
+
+            // Previously failed media: a bounded drain after the chat sweep so
+            // transient failures do not stay failed until the cursor passes them.
+            // The function itself counts per-chat errors and never aborts the run.
+            if run.cfg.download_media && run.cfg.media_path.is_dir() {
+                match media::retry_pending_media_downloads(
+                    &run.client,
+                    &run.downloads,
+                    &run.cfg,
+                    &run.db,
+                    run.account_id,
+                    &run.session,
+                    media::PENDING_MEDIA_DRAIN_LIMIT,
+                )
+                .await
+                {
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!("Pending media retry failed: {error}"),
+                }
+            } else if run.cfg.download_media {
+                tracing::warn!("Media root is not visible; skipping pending media retry");
+            }
+
+            // VERIFY_MEDIA: check every archived file this run can fit, restore
+            // missing ones from copies on disk, and re-download the rest. Bounded
+            // by the pass constant so a large archive cannot stall the backup.
+            if run.cfg.verify_media {
+                match media::verify_media_files(
+                    &run.client,
+                    &run.downloads,
+                    &run.cfg,
+                    &run.db,
+                    run.account_id,
+                    &run.session,
+                )
+                .await
+                {
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!("Media verification failed: {error}"),
+                }
+            }
+
+            let stats = store::calculate_statistics(&run.db, &run.cfg.backup_path).await?;
+            store::store_statistics(&run.db, &stats).await?;
+            tracing::info!(
+                "Backup completed in {:.1}s: {total} new messages, stats {}",
+                start.elapsed().as_secs_f64(),
+                stats
+            );
+            Ok::<(), Error>(())
+        }
+        .await
+    };
 
     match &result {
         Ok(()) => {}
@@ -2599,6 +2711,32 @@ mod tests {
         // No media work at all: neither step runs.
         assert!(startup_media_steps(false, true, true).is_empty());
         assert!(startup_media_steps(true, false, true).is_empty());
+    }
+
+    #[test]
+    fn media_first_toggle_off_keeps_the_old_sweep_flow() {
+        // Off (the default) never runs the strict backlog pass, even when
+        // media is otherwise configured.
+        assert!(!media_first_backfill_configured(true, true, false));
+        assert!(!media_first_backfill_configured(false, true, true));
+        assert!(!media_first_backfill_configured(true, false, true));
+        assert!(media_first_backfill_configured(true, true, true));
+
+        // With the switch off the sweep is always allowed, exactly as before.
+        assert!(media_first_allows_sweep(false, None));
+
+        let mut pending = media::MediaBackfillSummary {
+            initial_pending: 2,
+            remaining_pending: 2,
+            ..media::MediaBackfillSummary::default()
+        };
+        // Enabled + pending, or enabled + an error/no outcome: no sweep.
+        assert!(!media_first_allows_sweep(true, Some(&pending)));
+        assert!(!media_first_allows_sweep(true, None));
+
+        // Only a proven-clear queue restores the message sweep.
+        pending.remaining_pending = 0;
+        assert!(media_first_allows_sweep(true, Some(&pending)));
     }
 
     #[test]

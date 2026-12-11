@@ -602,8 +602,10 @@ the Python reference docs.
 | `PENDING_MEDIA_DRAIN_INTERVAL_SECONDS` | `3600` | Run the same bounded drain at batch/album checkpoints every this many seconds. `0` restores "only after the whole sweep". | Keep `3600`; lower it if a partial `.part` must finish sooner. |
 | `PENDING_MEDIA_DRAIN_BATCH_LIMIT` | `10` | Rows one automatic in-sweep drain may touch. | Keep it small; the drain runs inline with the sweep. |
 | `PENDING_MEDIA_DRAIN_MAX_SECONDS` | `300` | Wall-clock budget for one pending drain; `0` is unbounded. | Keep `300` so a drain cannot monopolise the sweep. |
-| `MEDIA_DISK_RESERVE_MB` | `512` | Pause media downloads when the media filesystem has less than this many MiB free; message sync continues and rows stay pending. `0` disables. | Keep at least 512 MiB and never less than the largest expected file. |
-| `MEDIA_RUN_BUDGET_GB` | `64` | Stop starting new media downloads after this many GiB in one backup run. `0` is unlimited. | 64 GiB bounds one run; raise only after checking free space and throughput. |
+| `MEDIA_BACKFILL_FIRST` | `false` | Strict media-first mode: before the message sweep, drain the entire eligible pending-media backlog oldest first. While any eligible row remains the round ends without sweeping new messages. Explicit oversize/filter decisions and attempt-capped rows do not block. `MEDIA_RUN_BUDGET_GB`/disk reserve still stop the pass. | Enable only after the disk/backlog decision is made. With the 20.6 TiB production backlog and a 13 T disk, enabling it pauses new-message capture until space exists. |
+| `MEDIA_BACKFILL_MAX_SECONDS` | `0` | Wall-clock bound for one media-first pass; `0` leaves only the capacity guard, run budget and queue as bounds. | Keep `0` while `MEDIA_RUN_BUDGET_GB=64` bounds each round; set e.g. `21600` if a round must yield after six hours. |
+| `MEDIA_DISK_RESERVE_MB` | `512` | Pause starting new media downloads when the media filesystem has less than this many MiB free; rows stay pending for a later run. `0` disables. | Keep at least 512 MiB and never less than the largest expected file. |
+| `MEDIA_RUN_BUDGET_GB` | `64` | Stop starting new media downloads after this many GiB in one backup run. `0` is unlimited. In strict mode the round then ends without a new-message sweep. | 64 GiB bounds one run; raise only after checking free space and throughput. |
 | `MEDIA_ALLOW_OVERSIZE` | `false` | Allow the pending-drain reconciliation to clear historical `oversize` reasons when the size cap no longer applies. Off by default: those rows can total hundreds of GB. It is also gated on the release fitting above `MEDIA_DISK_RESERVE_MB`. | Leave off until the disk/backlog decision is made; set `true` only after increasing free space. |
 | `MEDIA_REFRESH_MAX_ATTEMPTS` | `3` (Rust clamps `1..=10`) | Attempts to refresh an expired file reference. | Keep `3`; stay inside the clamp. |
 | `MEDIA_REFRESH_TIMEOUT_SECONDS` | `120` (Rust clamps `1..=3600`) | Timeout for one reference refresh. | Keep `120`. |
@@ -626,6 +628,9 @@ PENDING_MEDIA_DRAIN_BEFORE_SWEEP=true
 PENDING_MEDIA_DRAIN_INTERVAL_SECONDS=3600
 PENDING_MEDIA_DRAIN_BATCH_LIMIT=10
 PENDING_MEDIA_DRAIN_MAX_SECONDS=300
+# Strict backlog-first mode: off until the disk/backlog decision is made.
+MEDIA_BACKFILL_FIRST=false
+MEDIA_BACKFILL_MAX_SECONDS=0
 MEDIA_DISK_RESERVE_MB=512
 MEDIA_RUN_BUDGET_GB=64
 MEDIA_ALLOW_OVERSIZE=false

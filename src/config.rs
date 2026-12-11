@@ -106,6 +106,14 @@ pub struct Config {
     pub pending_media_drain_batch_limit: usize,
     /// Wall-clock budget for one pending drain. `0` means unbounded.
     pub pending_media_drain_max_seconds: i64,
+    /// Before the message sweep, drain the whole eligible pending-media
+    /// backlog oldest first. While it is non-empty the round does not sweep
+    /// new messages. Off by default, preserving the historical flow until an
+    /// operator explicitly enables it.
+    pub media_backfill_first: bool,
+    /// Wall-clock bound for one media-first backlog pass. `0` means the pass
+    /// is bounded only by the capacity guard, run budget and queue itself.
+    pub media_backfill_max_seconds: i64,
     /// Pause media downloads when the media filesystem has less than this
     /// many MiB available. `0` disables the reserve check. Default 512 MiB.
     pub media_disk_reserve_mb: i64,
@@ -673,6 +681,8 @@ impl Config {
                 .clamp(1, 1000) as usize,
             pending_media_drain_max_seconds: util::env_int("PENDING_MEDIA_DRAIN_MAX_SECONDS", 300)
                 .max(0),
+            media_backfill_first: util::env_bool("MEDIA_BACKFILL_FIRST", false),
+            media_backfill_max_seconds: util::env_int("MEDIA_BACKFILL_MAX_SECONDS", 0).max(0),
             media_disk_reserve_mb: util::env_int("MEDIA_DISK_RESERVE_MB", 512).max(0),
             media_run_budget_gb: util::env_int("MEDIA_RUN_BUDGET_GB", 64).max(0),
             media_allow_oversize: util::env_bool("MEDIA_ALLOW_OVERSIZE", false),

@@ -24,6 +24,13 @@ pub struct ProcessedMessage {
     pub data: MessageData,
     pub media: Option<MediaRow>,
     pub reactions: Option<Vec<ReactionEntry>>,
+    /// The media row is actionable pending (capacity pause, transient
+    /// failure, or a missing part) instead of an explicit skip, so the
+    /// message cursor must stay behind this message.
+    pub media_blocks_cursor: bool,
+    /// The capacity guard was latched for this media row. Kept separately so
+    /// the sweep can log a budget/disk pause rather than a generic failure.
+    pub media_capacity_paused: bool,
 }
 
 fn date_of(message: &TgMessage) -> Option<NaiveDateTime> {
@@ -570,10 +577,17 @@ pub async fn process_message(
         }
     }
 
+    let media_blocks_cursor = media_row
+        .as_ref()
+        .is_some_and(|row| media::media_row_blocks_cursor(row, cfg.max_media_download_attempts));
+    let media_capacity_paused = media_blocks_cursor && media::media_capacity_paused(cfg);
+
     Ok(ProcessedMessage {
         data,
         media: media_row,
         reactions,
+        media_blocks_cursor,
+        media_capacity_paused,
     })
 }
 
