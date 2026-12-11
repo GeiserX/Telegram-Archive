@@ -829,5 +829,8 @@
   "This media is over the download limit. Download anyway?": "此媒体超过下载大小限制，仍要下载吗？",
   "Download request failed": "下载请求失败",
   "Download queued": "已加入下载队列",
-  "Waiting for space": "等待磁盘空间"
+  "Waiting for space": "等待磁盘空间",
+  "Hide messages with pending media": "隐藏媒体待补录的消息",
+  "On": "开",
+  "Some messages are hidden because their media is still pending.": "部分消息因媒体待补录而隐藏。"
 }

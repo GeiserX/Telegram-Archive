@@ -829,5 +829,8 @@
   "This media is over the download limit. Download anyway?": "Este archivo supera el límite de descarga. ¿Descargarlo de todos modos?",
   "Download request failed": "No se pudo solicitar la descarga",
   "Download queued": "Descarga en cola",
-  "Waiting for space": "Esperando espacio"
+  "Waiting for space": "Esperando espacio",
+  "Hide messages with pending media": "Ocultar mensajes con multimedia pendiente",
+  "On": "Activado",
+  "Some messages are hidden because their media is still pending.": "Algunos mensajes están ocultos porque su multimedia aún está pendiente."
 }

@@ -7866,6 +7866,20 @@
                                             :disabled="notificationsSwitchDisabled"
                                             @click="toggleNotifications()"></button>
                                     </div>
+                                    <!-- Media-first reading range: a per-browser switch, not
+                                         an archive setting. It never stops a download; it
+                                         only leaves messages whose media is still pending
+                                         out of this viewer's timeline. -->
+                                    <div class="tg-row menu-row-static">
+                                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.06 12.35a1 1 0 0 1 0-.7 10.75 10.75 0 0 1 19.88 0 1 1 0 0 1 0 .7 10.75 10.75 0 0 1-19.88 0"/><path d="M9.17 9.17a3 3 0 1 0 4.24 4.24"/><path d="M2 2l20 20"/></svg>
+                                        <span class="tg-row-label" id="menu-hide-pending-media-label">{{ t('Hide messages with pending media') }}
+                                            <span class="tg-row-sub">{{ hidePendingMedia ? t('On') : t('Off') }}</span>
+                                        </span>
+                                        <button type="button" role="switch" class="tg-switch menu-row"
+                                            :aria-checked="hidePendingMedia ? 'true' : 'false'"
+                                            aria-labelledby="menu-hide-pending-media-label"
+                                            @click="toggleHidePendingMedia()"></button>
+                                    </div>
                                     <button v-if="userRole === 'master'" type="button" class="tg-row menu-row" @click="openStatusPanel()">
                                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/><path d="M3.22 12H9.5l.5-1 2 4.5 2-7 1.5 3.5h5.27"/></svg>
                                         <span class="tg-row-label">{{ t('Archive status') }}</span>
@@ -9056,6 +9070,14 @@
                             class="folder-tab" :class="{ 'is-active': chatSearchTagTab === tab.key }">
                             {{ t(tab.label) }}
                         </button>
+                    </div>
+                    <!-- Media-first notice: the switch left rows out of this
+                         timeline. A flag from the response, never a guessed
+                         count. Show all is the same preference, inline. -->
+                    <div v-if="hidePendingMedia && pendingMediaHidden" class="flex justify-center px-3 py-1.5" role="status" aria-live="polite">
+                        <span class="pane-note text-xs">{{ t('Some messages are hidden because their media is still pending.') }}
+                            <button type="button" class="pane-note-btn ml-1" @click="setHidePendingMedia(false)">{{ t('Show all messages') }}</button>
+                        </span>
                     </div>
                     <div class="flex-1 relative min-h-0">
                     <div ref="messagesContainer" class="h-full overflow-y-auto flex flex-col-reverse messages-scroll"
@@ -12705,6 +12727,16 @@
                 // v6.2.0: Navigation stack for folders, archived, topics
                 const navStack = ref([{ type: 'chatList', filter: 'all' }])
                 const folders = ref([])
+                // Telegram's Unread folder is a live unread counter, and the archive
+                // never advances that state. Showing it would only mislead, so it is
+                // dropped from the viewer's tabs. To show it again (or hide another
+                // name), this is the one place to edit. The match is a trimmed,
+                // case-insensitive exact title, never a substring.
+                const HIDDEN_FOLDER_TITLES = ['unread']
+                const isHiddenFolder = (folder) => {
+                    const title = String(folder?.title ?? '').trim().toLowerCase()
+                    return HIDDEN_FOLDER_TITLES.includes(title)
+                }
                 const archivedCount = ref(0)
                 // Every archived count request takes a ticket and only the newest
                 // may write, so a late answer cannot bring back a row that is gone.
@@ -12953,6 +12985,9 @@
                     // View-entry chokepoint: every message-list swap goes through here, so the
                     // unseen-badge from the previous view resets alongside pagination.
                     unseenMessageCount.value = 0
+                    // The media-first notice belongs to the page that set it; the
+                    // next load answers again from its own response header.
+                    pendingMediaHidden.value = false
                     // A new view: whatever the previous one emphasised no longer applies,
                     // except the words of a chat search that is still open.
                     const searchWords = messageSearchActive() ? messageSearchQuery.value.trim() : ''
@@ -14004,7 +14039,19 @@
                         const res = await fetch('/api/folders', { credentials: 'include' })
                         if (res.ok) {
                             const data = await res.json()
-                            folders.value = data.folders || []
+                            // Display-layer filter only: the API and the database keep
+                            // the Unread folder untouched for every other client.
+                            const visible = (data.folders || []).filter(folder => !isHiddenFolder(folder))
+                            folders.value = visible
+                            // If the reader was inside a folder that is hidden now
+                            // (or the folder vanished), land on All Chats instead of
+                            // a tab that no longer exists and a dead chat list.
+                            const nav = currentNav.value
+                            if (nav.filter && typeof nav.filter === 'object' && nav.filter.folderId != null &&
+                                !visible.some(folder => Number(folder.id) === Number(nav.filter.folderId))) {
+                                navStack.value = [{ type: 'chatList', filter: 'all' }]
+                                loadChats()
+                            }
                         }
                     } catch (e) {
                         console.error('Failed to load folders:', e)
@@ -14058,6 +14105,14 @@
                 }
 
                 const selectFolder = (folderId) => {
+                    // A hidden folder has no tab; this also guards a stale click,
+                    // a saved navigation or a future deep link. Fall back rather
+                    // than open a folder the viewer deliberately does not show.
+                    const folder = folders.value.find(item => Number(item.id) === Number(folderId))
+                    if (!folder || isHiddenFolder(folder)) {
+                        showAllChats()
+                        return
+                    }
                     navigateTo({ type: 'chatList', filter: { folderId } })
                 }
 
@@ -14813,7 +14868,12 @@
                     if (nav.filter === 'all') return 'all'
                     if (nav.filter === 'archived') return 'archived'
                     if (nav.filter && typeof nav.filter === 'object' && nav.filter.folderId) {
-                        return `folder_${nav.filter.folderId}`
+                        // Only a folder that the tab row actually shows can be the
+                        // pressed tab. A hidden Unread folder answers 'all' even
+                        // while the fallback load above is still landing.
+                        return folders.value.some(folder => Number(folder.id) === Number(nav.filter.folderId))
+                            ? `folder_${nav.filter.folderId}`
+                            : 'all'
                     }
                     return 'all'
                 })
@@ -16271,6 +16331,29 @@
                 const NOTIFICATIONS_MUTED_KEY = 'notifications_muted'
                 const readFlag = (key) => { try { return localStorage.getItem(key) === '1' } catch (e) { return false } }
                 const writeFlag = (key, on) => { try { on ? localStorage.setItem(key, '1') : localStorage.removeItem(key) } catch (e) { /* per-tab only */ } }
+                // The viewer's media-first filter. Missing means on, so a fresh
+                // browser starts with the visible range matching the archive; an
+                // explicit '0' is the reader asking for every message. Kept as
+                // 1/0 rather than removeItem so "off" cannot fall back to on.
+                const HIDE_PENDING_MEDIA_KEY = 'viewerHidePendingMedia'
+                const readHidePendingMedia = () => {
+                    try {
+                        const stored = localStorage.getItem(HIDE_PENDING_MEDIA_KEY)
+                        return stored === null ? true : stored !== '0'
+                    } catch (e) { return true }
+                }
+                const writeHidePendingMedia = (on) => {
+                    try { localStorage.setItem(HIDE_PENDING_MEDIA_KEY, on ? '1' : '0') } catch (e) { /* per-tab only */ }
+                }
+                const hidePendingMedia = ref(readHidePendingMedia())
+                // Set from the messages response header: this chat still has rows
+                // the filter hides. It is deliberately a flag, never a count.
+                const pendingMediaHidden = ref(false)
+                const hidePendingMediaParam = () => hidePendingMedia.value ? '&hide_pending_media=1' : ''
+                const syncPendingMediaNotice = (response) => {
+                    pendingMediaHidden.value = hidePendingMedia.value &&
+                        response.headers.get('x-viewer-pending-media-hidden') === '1'
+                }
                 const notificationsMuted = ref(readFlag(NOTIFICATIONS_MUTED_KEY))
                 const notificationsBusy = ref(false)
                 const notificationsAvailable = computed(() => (notificationsEnabled.value || pushEnabled.value) && notificationsSupported.value)
@@ -18710,7 +18793,7 @@
                             // rows, and leave the window permanently one row short.
                             const pageLimit = take + 1
                             let url = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?limit=${pageLimit}` +
-                                `&before_date=${encodeURIComponent(cursor.date)}`
+                                `&before_date=${encodeURIComponent(cursor.date)}${hidePendingMediaParam()}`
                             if (cursor.id != null) url += `&before_id=${cursor.id}`
                             if (topicId != null) url += `&topic_id=${topicId}`
                             const res = await fetch(url, { credentials: 'include' })
@@ -18719,6 +18802,7 @@
                                 if (res.status === 401) isAuthenticated.value = false
                                 return
                             }
+                            syncPendingMediaNotice(res)
                             const data = await res.json()
                             if (chatVersion !== version || seq !== initialPrefetchSeq) return
                             if (!selectedChat.value || messageFilterOn() || showPinnedOnly.value) return
@@ -18832,7 +18916,7 @@
                     try {
                         // Get latest messages (just first page)
                         // v6.2.12: Include topic_id filter when viewing a forum topic
-                        let refreshUrl = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?limit=50&offset=0`
+                        let refreshUrl = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?limit=50&offset=0${hidePendingMediaParam()}`
                         const topicId = activeTopicId()
                         if (topicId != null) {
                             refreshUrl += `&topic_id=${topicId}`
@@ -18848,6 +18932,7 @@
                         }
                         if (!res.ok || chatVersion !== myVersion) return
 
+                        syncPendingMediaNotice(res)
                         const latestMessages = await res.json()
                         // Re-check after the SECOND await: the body parse can resolve after a
                         // chat/topic switch or after a search started mid-flight, and everything
@@ -18943,7 +19028,7 @@
                         // timeline then prefetches the rest of the bounded window
                         // during idle time (B2). Search/pinned/jump views keep 50.
                         const limit = 50
-                        let url = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?limit=${limit}`
+                        let url = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?limit=${limit}${hidePendingMediaParam()}`
 
                         // v6.2.0: Add topic_id filter if the displayed pane is scoped to a topic.
                         const topicId = activeTopicId()
@@ -18968,7 +19053,7 @@
                         if (messageFilterOn()) {
                             // Search still uses offset for simplicity
                             const offset = page.value * limit
-                            url = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?limit=${limit}&offset=${offset}`
+                            url = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?limit=${limit}&offset=${offset}${hidePendingMediaParam()}`
                             if (messageSearchQuery.value) url += `&search=${encodeURIComponent(messageSearchQuery.value)}`
                             // "Deleted only": the chat's kept deletions, with or without text.
                             if (deletedOnly.value) url += '&deleted_only=true'
@@ -19001,6 +19086,7 @@
                             throw new Error(`Message fetch failed: ${res.status}`)
                         }
                         loadFailureStreak = 0
+                        syncPendingMediaNotice(res)
 
                         const newMessages = await res.json()
                         // Re-check after the SECOND await (res.json): a chat/topic switch or a new
@@ -19078,7 +19164,7 @@
                     try {
                         const limit = 50
                         const res = await fetch(
-                            `/api/chats/${encodeURIComponent(chatRef)}/messages?after_id=${newestMessageId}&limit=${limit}${topicParam}`,
+                            `/api/chats/${encodeURIComponent(chatRef)}/messages?after_id=${newestMessageId}&limit=${limit}${topicParam}${hidePendingMediaParam()}`,
                             { credentials: 'include' }
                         )
                         if (requestSeq !== newerLoadRequestSeq || chatVersion !== myVersion ||
@@ -19090,6 +19176,7 @@
                             throw new Error(`Newer message fetch failed: ${res.status}`)
                         }
 
+                        syncPendingMediaNotice(res)
                         const data = await res.json()
                         if (requestSeq !== newerLoadRequestSeq || chatVersion !== myVersion ||
                             selectedChat.value?.ref !== chatRef || activeTopicId() !== topicId) return
@@ -19130,6 +19217,44 @@
                         }
                     }
                 }
+
+                // The media-first switch changes what the server returns, so the
+                // current timeline must be rebuilt: reset the window and fetch
+                // page 0 again, keeping the chat, topic and any deleted/edited
+                // filter. Search hit lists behind the panel refresh on their
+                // next query; the visible timeline never needs a page reload.
+                const refreshTimelineAfterPendingMediaFilter = async () => {
+                    const chat = selectedChat.value
+                    if (!chat) {
+                        pendingMediaHidden.value = false
+                        return
+                    }
+                    const myVersion = ++chatVersion
+                    const wasPinned = showPinnedOnly.value
+                    stopMessageRefresh()
+                    cancelInitialWindowPrefetch()
+                    loading.value = false  // An invalidated in-flight load skips its own reset
+                    messages.value = []
+                    resetMessagePagination()
+                    await loadMessages()
+                    if (chatVersion !== myVersion) return
+                    await nextTick()
+                    if (chatVersion !== myVersion) return
+                    if (!wasPinned) scrollToBottom()
+                    setupMessagesScrollObserver()
+                    scheduleInitialWindowPrefetch()
+                    startMessageRefresh()
+                }
+
+                const setHidePendingMedia = async (on) => {
+                    const next = Boolean(on)
+                    if (hidePendingMedia.value === next) return
+                    hidePendingMedia.value = next
+                    writeHidePendingMedia(next)
+                    await refreshTimelineAfterPendingMediaFilter()
+                }
+
+                const toggleHidePendingMedia = () => setHidePendingMedia(!hidePendingMedia.value)
 
                 const retryNewerMessages = () => {
                     newerLoadError.value = ''
@@ -19221,6 +19346,7 @@
                             const params = new URLSearchParams({ search: query, limit: '50', offset: String(offset) })
                             const topicId = activeTopicId()
                             if (topicId != null) params.set('topic_id', String(topicId))
+                            if (hidePendingMedia.value) params.set('hide_pending_media', '1')
                             const res = await fetch(
                                 `/api/chats/${encodeURIComponent(chat.ref)}/messages?${params}`,
                                 { credentials: 'include' },
@@ -19417,6 +19543,7 @@
                     if (topicId != null) params.set('topic_id', String(topicId))
                     if (deleted) params.set('deleted_only', 'true')
                     if (edited) params.set('edited_only', 'true')
+                    if (hidePendingMedia.value) params.set('hide_pending_media', '1')
                     try {
                         const res = await fetch(
                             `/api/chats/${encodeURIComponent(chat.ref)}/messages/search-count?${params}`,
@@ -27057,6 +27184,10 @@
                     notificationsSwitchDisabled,
                     notificationsBusy,
                     toggleNotifications,
+                    hidePendingMedia,
+                    pendingMediaHidden,
+                    setHidePendingMedia,
+                    toggleHidePendingMedia,
                     notificationPromptVisible,
                     dismissNotificationPrompt,
                     askForNotifications,

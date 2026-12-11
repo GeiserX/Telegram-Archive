@@ -829,5 +829,8 @@
   "This media is over the download limit. Download anyway?": "此媒體超過下載大小限制，仍要下載嗎？",
   "Download request failed": "下載請求失敗",
   "Download queued": "已加入下載佇列",
-  "Waiting for space": "等待磁碟空間"
+  "Waiting for space": "等待磁碟空間",
+  "Hide messages with pending media": "隱藏媒體待補錄的訊息",
+  "On": "開",
+  "Some messages are hidden because their media is still pending.": "部分訊息因媒體待補錄而隱藏。"
 }

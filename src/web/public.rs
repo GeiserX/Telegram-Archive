@@ -29,20 +29,14 @@ const THUMBNAIL_EXTENSIONS: &[&str] = &[
     "3gp",
 ];
 
-const METADATA_ONLY_MEDIA_TYPES: &[&str] = &[
-    "contact",
-    "geo",
-    "poll",
-    "venue",
-    "dice",
-    "invoice",
-    "story",
-    "giveaway",
-    "giveaway_results",
-    "geo_live",
-    "game",
-    "unsupported",
-];
+// The same list as `telegram::media::METADATA_ONLY`: these kinds have a
+// viewer chip but no file, so they never hold the cursor or the viewer filter.
+const METADATA_ONLY_MEDIA_TYPES: &[&str] = crate::telegram::media::METADATA_ONLY;
+
+/// Set on `/api/chats/{ref}/messages` when `hide_pending_media=1` and the chat
+/// still has hidden rows. The viewer shows its notice from this; it carries no
+/// number, because the page query never computes one.
+const HIDDEN_PENDING_MEDIA_HEADER: &str = "x-viewer-pending-media-hidden";
 
 const SNAPSHOT_RAW_KEYS: &[(&str, &str)] = &[("poll", "poll"), ("preview", "webpage")];
 const CHANGE_KIND_ORDER: &[&str] = &["deleted", "edited", "transcript", "reaction"];
@@ -1977,11 +1971,63 @@ fn resolve_sender_display_name(
     None
 }
 
+/// The SQL half of `telegram::media::media_row_blocks_cursor`, with `md` as
+/// the media alias: an actionable pending download blocks its message. A
+/// terminal row (downloaded, `skip_reason` set, metadata-only kind, or the
+/// lifetime attempt cap reached) does not. Every dynamic value is a `?` bind.
+fn actionable_pending_media_predicate(max_attempts: i64) -> (String, Vec<Bind>) {
+    let mut sql = String::from(
+        "md.downloaded = 0 AND md.skip_reason IS NULL AND COALESCE(md.download_attempts, 0) < ? \
+         AND COALESCE(md.type, '') NOT IN (",
+    );
+    let mut binds = vec![Bind::I64(max_attempts)];
+    for (index, kind) in METADATA_ONLY_MEDIA_TYPES.iter().enumerate() {
+        if index > 0 {
+            sql.push_str(", ");
+        }
+        sql.push('?');
+        binds.push(Bind::text(*kind));
+    }
+    sql.push(')');
+    (sql, binds)
+}
+
+/// Hide a message when any of its media rows is still an actionable pending
+/// download. A message with no media, only completed media, only terminal
+/// skips, or only metadata-only rows stays visible.
+fn pending_media_message_filter(max_attempts: i64) -> (String, Vec<Bind>) {
+    let (predicate, binds) = actionable_pending_media_predicate(max_attempts);
+    (
+        format!(
+            "NOT EXISTS (SELECT 1 FROM media md \
+             WHERE md.account_id = m.account_id AND md.chat_id = m.chat_id \
+               AND md.message_id = m.id AND {predicate})"
+        ),
+        binds,
+    )
+}
+
+fn append_pending_media_filter(
+    clauses: &mut Vec<String>,
+    binds: &mut Vec<Bind>,
+    hide_pending_media: bool,
+    max_attempts: i64,
+) {
+    if !hide_pending_media {
+        return;
+    }
+    let (clause, mut extra) = pending_media_message_filter(max_attempts);
+    clauses.push(clause);
+    binds.append(&mut extra);
+}
+
 fn message_page_filters(
     chat: &ChatContext,
     topic_id: Option<i64>,
     deleted_only: bool,
     edited_only: bool,
+    hide_pending_media: bool,
+    max_attempts: i64,
 ) -> (Vec<String>, Vec<Bind>) {
     let mut clauses = vec!["m.chat_id = ?".to_string(), "m.account_id = ?".to_string()];
     let mut binds = vec![Bind::I64(chat.chat_id), Bind::I64(chat.account_id)];
@@ -2000,6 +2046,7 @@ fn message_page_filters(
                 .to_string(),
         );
     }
+    append_pending_media_filter(&mut clauses, &mut binds, hide_pending_media, max_attempts);
     (clauses, binds)
 }
 
@@ -2200,6 +2247,7 @@ async fn fetch_message_page(
     topic_id: Option<i64>,
     deleted_only: bool,
     edited_only: bool,
+    hide_pending_media: bool,
     with_transcripts: bool,
 ) -> anyhow::Result<Vec<Value>> {
     let trimmed_search = search.map(str::trim).filter(|value| !value.is_empty());
@@ -2209,8 +2257,14 @@ async fn fetch_message_page(
             indexed_search = None;
         }
     }
-    let (base_clauses, base_binds) =
-        message_page_filters(chat, topic_id, deleted_only, edited_only);
+    let (base_clauses, base_binds) = message_page_filters(
+        chat,
+        topic_id,
+        deleted_only,
+        edited_only,
+        hide_pending_media,
+        state.cfg.max_media_download_attempts,
+    );
     let cursor = message_page_cursor(limit, offset, before_date, before_id, after_id);
 
     if let Some(search) = indexed_search {
@@ -3240,6 +3294,9 @@ pub struct MessagesQuery {
     pub topic_id: Option<i64>,
     pub deleted_only: Option<String>,
     pub edited_only: Option<String>,
+    /// `1`/`true`: hide messages that still have an actionable pending media
+    /// download. Absent or false keeps every message (the API default).
+    pub hide_pending_media: Option<String>,
 }
 
 pub async fn messages(
@@ -3271,6 +3328,7 @@ pub async fn messages(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let hide_pending_media = bool_query(query.hide_pending_media.as_ref());
     let mut messages = fetch_message_page(
         &state,
         &chat,
@@ -3283,6 +3341,7 @@ pub async fn messages(
         query.topic_id,
         bool_query(query.deleted_only.as_ref()),
         bool_query(query.edited_only.as_ref()),
+        hide_pending_media,
         !user.no_download,
     )
     .await
@@ -3295,7 +3354,40 @@ pub async fn messages(
     if user.no_download {
         strip_original_media_paths(&mut messages);
     }
-    Ok(Json(messages).into_response())
+    let mut response = Json(messages).into_response();
+    if hide_pending_media {
+        // A header, not a count: the viewer only needs to say that this chat
+        // still holds hidden rows. An exact page-local N would cost a second
+        // scan for a sentence that never prints a number.
+        if chat_has_actionable_pending_media(&state, &chat).await {
+            response
+                .headers_mut()
+                .insert(HIDDEN_PENDING_MEDIA_HEADER, HeaderValue::from_static("1"));
+        }
+    }
+    Ok(response)
+}
+
+/// Whether this chat holds at least one actionable pending media row. Uses the
+/// same predicate as the page filter, starting from
+/// `idx_media_downloaded (chat_id, downloaded)`, so it stops at the first row.
+async fn chat_has_actionable_pending_media(state: &AppState, chat: &ChatContext) -> bool {
+    let (predicate, pending_binds) =
+        actionable_pending_media_predicate(state.cfg.max_media_download_attempts);
+    let sql = format!(
+        "SELECT 1 AS found FROM media md \
+         WHERE md.account_id = ? AND md.chat_id = ? AND md.message_id IS NOT NULL \
+           AND {predicate} LIMIT 1"
+    );
+    let mut binds = vec![Bind::I64(chat.account_id), Bind::I64(chat.chat_id)];
+    binds.extend(pending_binds);
+    state
+        .db
+        .fetch_one(&sql, &binds)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
 }
 
 pub async fn pinned(
@@ -3370,6 +3462,9 @@ pub struct SearchCountQuery {
     pub topic_id: Option<i64>,
     pub deleted_only: Option<String>,
     pub edited_only: Option<String>,
+    /// Same meaning as on [`MessagesQuery`]: the total must count only rows a
+    /// filtered page can return, or the result navigator points past the end.
+    pub hide_pending_media: Option<String>,
 }
 
 fn chat_count_filters(
@@ -3378,6 +3473,8 @@ fn chat_count_filters(
     topic_id: Option<i64>,
     deleted_only: bool,
     edited_only: bool,
+    hide_pending_media: bool,
+    max_attempts: i64,
     with_transcripts: bool,
     backend: Backend,
 ) -> (String, Vec<Bind>) {
@@ -3403,6 +3500,7 @@ fn chat_count_filters(
         clauses.push(clause);
         binds.append(&mut extra);
     }
+    append_pending_media_filter(&mut clauses, &mut binds, hide_pending_media, max_attempts);
     (clauses.join(" AND "), binds)
 }
 
@@ -3422,6 +3520,8 @@ pub async fn search_count(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let with_transcripts = !user.no_download;
+    let hide_pending_media = bool_query(query.hide_pending_media.as_ref());
+    let max_attempts = state.cfg.max_media_download_attempts;
     let mut indexed_search = q.filter(|value| fts_match_query(value).is_some());
     if let Some(search) = indexed_search {
         if search_prefers_chat_scan(&state, &chat, search).await {
@@ -3438,6 +3538,8 @@ pub async fn search_count(
             query.topic_id,
             bool_query(query.deleted_only.as_ref()),
             bool_query(query.edited_only.as_ref()),
+            hide_pending_media,
+            max_attempts,
             with_transcripts,
             state.db.backend,
         );
@@ -3456,6 +3558,8 @@ pub async fn search_count(
             query.topic_id,
             bool_query(query.deleted_only.as_ref()),
             bool_query(query.edited_only.as_ref()),
+            hide_pending_media,
+            max_attempts,
             with_transcripts,
             state.db.backend,
         );
@@ -7157,5 +7261,183 @@ mod tests {
         // One FTS bind plus the two shared filter binds, in SQL text order.
         assert_eq!(sides[0].1.len(), 3);
         assert_eq!(sides[1].1.len(), 3);
+    }
+
+    async fn memory_viewer_db() -> Database {
+        use sqlx::sqlite::SqlitePoolOptions;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        for statement in [
+            "CREATE TABLE messages (\
+             account_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, id INTEGER NOT NULL, \
+             reply_to_top_id INTEGER, is_deleted INTEGER DEFAULT 0, edit_date TEXT, \
+             edit_hide INTEGER)",
+            "CREATE TABLE media (\
+             account_id INTEGER NOT NULL, id TEXT NOT NULL, chat_id INTEGER, \
+             message_id INTEGER, type TEXT, downloaded INTEGER NOT NULL, \
+             download_attempts INTEGER DEFAULT 0, skip_reason TEXT)",
+        ] {
+            sqlx::query(statement).execute(&pool).await.expect("schema");
+        }
+        Database {
+            sqlite: Some(pool),
+            postgres: None,
+            backend: Backend::Sqlite,
+        }
+    }
+
+    fn test_chat() -> ChatContext {
+        ChatContext {
+            account_id: 1,
+            chat_id: 10,
+            reference: "c10".to_string(),
+            kind: None,
+        }
+    }
+
+    async fn insert_message(db: &Database, id: i64) {
+        db.execute(
+            "INSERT INTO messages (account_id, chat_id, id) VALUES (1, 10, ?)",
+            &[Bind::I64(id)],
+        )
+        .await
+        .expect("message");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_media(
+        db: &Database,
+        id: &str,
+        message_id: i64,
+        kind: &str,
+        downloaded: bool,
+        attempts: i64,
+        skip: Option<&str>,
+    ) {
+        db.execute(
+            "INSERT INTO media \
+             (account_id, id, chat_id, message_id, type, downloaded, download_attempts, skip_reason) \
+             VALUES (1, ?, 10, ?, ?, ?, ?, ?)",
+            &[
+                Bind::text(id),
+                Bind::I64(message_id),
+                Bind::text(kind),
+                Bind::I64(i64::from(downloaded)),
+                Bind::I64(attempts),
+                Bind::opt_text(skip),
+            ],
+        )
+        .await
+        .expect("media");
+    }
+
+    async fn visible_message_ids(db: &Database, hide_pending_media: bool) -> Vec<i64> {
+        let (clauses, binds) =
+            message_page_filters(&test_chat(), None, false, false, hide_pending_media, 5);
+        let sql = format!(
+            "SELECT m.id FROM messages m WHERE {} ORDER BY m.id",
+            clauses.join(" AND ")
+        );
+        db.fetch_all(&sql, &binds)
+            .await
+            .expect("filtered page")
+            .iter()
+            .filter_map(|row| value_i64(row, "id"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn pending_media_filter_off_returns_every_message() {
+        let db = memory_viewer_db().await;
+        for id in 1..=4 {
+            insert_message(&db, id).await;
+        }
+        insert_media(&db, "msg_2_video", 2, "video", false, 0, None).await;
+
+        assert_eq!(visible_message_ids(&db, false).await, vec![1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn pending_media_filter_hides_only_actionable_rows() {
+        let db = memory_viewer_db().await;
+        for id in 1..=7 {
+            insert_message(&db, id).await;
+        }
+        // No media row: plain text stays visible.
+        // Pending, attempts left: hidden.
+        insert_media(&db, "msg_2_video", 2, "video", false, 0, None).await;
+        // Downloaded: visible regardless of the old attempt counter.
+        insert_media(&db, "msg_3_photo", 3, "photo", true, 2, None).await;
+        // Terminal operator/filter decision: visible, never redownloaded.
+        insert_media(&db, "msg_4_doc", 4, "document", false, 1, Some("oversize")).await;
+        // Metadata-only kind: no file, visible.
+        insert_media(&db, "msg_5_poll", 5, "poll", false, 0, None).await;
+        // Attempt cap reached: terminal for the sweep, visible.
+        insert_media(&db, "msg_6_video", 6, "video", false, 5, None).await;
+        // One attempt left: still actionable, hidden.
+        insert_media(&db, "msg_7_video", 7, "video", false, 4, None).await;
+
+        assert_eq!(visible_message_ids(&db, true).await, vec![1, 3, 4, 5, 6]);
+    }
+
+    #[tokio::test]
+    async fn pending_media_filter_checks_every_media_row_of_a_message() {
+        let db = memory_viewer_db().await;
+        for id in 1..=4 {
+            insert_message(&db, id).await;
+        }
+        // One finished file and one actionable file: hidden.
+        insert_media(&db, "msg_2_photo", 2, "photo", true, 0, None).await;
+        insert_media(&db, "msg_2_video", 2, "video", false, 0, None).await;
+        // Every row is finished: visible.
+        insert_media(&db, "msg_3_photo", 3, "photo", true, 0, None).await;
+        insert_media(&db, "msg_3_doc", 3, "document", true, 0, None).await;
+        // Metadata-only plus an actionable row: hidden.
+        insert_media(&db, "msg_4_poll", 4, "poll", false, 0, None).await;
+        insert_media(&db, "msg_4_video", 4, "video", false, 0, None).await;
+
+        assert_eq!(visible_message_ids(&db, true).await, vec![1, 3]);
+    }
+
+    #[test]
+    fn pending_media_filter_binds_every_dynamic_value() {
+        let (clause, binds) = pending_media_message_filter(7);
+        assert!(clause.starts_with("NOT EXISTS (SELECT 1 FROM media md"));
+        assert!(clause.contains("md.message_id = m.id"));
+        assert!(clause.contains("COALESCE(md.download_attempts, 0) < ?"));
+        // No user input reaches the SQL text: one placeholder per bind, in the
+        // same order as the predicate (attempt cap first, then the kind list).
+        assert_eq!(clause.matches('?').count(), binds.len());
+        assert_eq!(binds.len(), 1 + METADATA_ONLY_MEDIA_TYPES.len());
+        match &binds[0] {
+            Bind::I64(value) => assert_eq!(*value, 7),
+            other => panic!("attempt cap must be an integer bind: {other:?}"),
+        }
+        for (bind, kind) in binds[1..].iter().zip(METADATA_ONLY_MEDIA_TYPES) {
+            match bind {
+                Bind::Text(value) => assert_eq!(value, kind),
+                other => panic!("metadata-only kind must be a text bind: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn pending_media_filter_keeps_search_count_binds_aligned() {
+        let (sql, binds) = chat_count_filters(
+            &test_chat(),
+            None,
+            None,
+            false,
+            false,
+            true,
+            5,
+            true,
+            Backend::Sqlite,
+        );
+        assert!(sql.contains("NOT EXISTS (SELECT 1 FROM media md"));
+        assert_eq!(sql.matches('?').count(), binds.len());
     }
 }

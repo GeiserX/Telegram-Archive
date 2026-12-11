@@ -829,5 +829,8 @@
   "This media is over the download limit. Download anyway?": "This media is over the download limit. Download anyway?",
   "Download request failed": "Download request failed",
   "Download queued": "Download queued",
-  "Waiting for space": "Waiting for space"
+  "Waiting for space": "Waiting for space",
+  "Hide messages with pending media": "Hide messages with pending media",
+  "On": "On",
+  "Some messages are hidden because their media is still pending.": "Some messages are hidden because their media is still pending."
 }
