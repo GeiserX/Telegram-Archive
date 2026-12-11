@@ -831,6 +831,7 @@
   "Download queued": "Download queued",
   "Waiting for space": "Waiting for space",
   "Hide messages with pending media": "Hide messages with pending media",
+  "Hide service messages": "Hide service messages",
   "On": "On",
-  "Some messages are hidden because their media is still pending.": "Some messages are hidden because their media is still pending."
+  "Some messages are hidden by your viewer settings.": "Some messages are hidden by your viewer settings."
 }

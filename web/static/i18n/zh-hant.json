@@ -831,6 +831,7 @@
   "Download queued": "已加入下載佇列",
   "Waiting for space": "等待磁碟空間",
   "Hide messages with pending media": "隱藏媒體待補錄的訊息",
+  "Hide service messages": "隱藏服務訊息",
   "On": "開",
-  "Some messages are hidden because their media is still pending.": "部分訊息因媒體待補錄而隱藏。"
+  "Some messages are hidden by your viewer settings.": "部分訊息因目前檢視設定而隱藏。"
 }

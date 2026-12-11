@@ -831,6 +831,7 @@
   "Download queued": "Descarga en cola",
   "Waiting for space": "Esperando espacio",
   "Hide messages with pending media": "Ocultar mensajes con multimedia pendiente",
+  "Hide service messages": "Ocultar mensajes de servicio",
   "On": "Activado",
-  "Some messages are hidden because their media is still pending.": "Algunos mensajes están ocultos porque su multimedia aún está pendiente."
+  "Some messages are hidden by your viewer settings.": "Algunos mensajes están ocultos por la configuración del visor."
 }

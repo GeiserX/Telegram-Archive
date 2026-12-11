@@ -7880,6 +7880,19 @@
                                             aria-labelledby="menu-hide-pending-media-label"
                                             @click="toggleHidePendingMedia()"></button>
                                     </div>
+                                    <!-- System events such as "joined by request" and
+                                         "added user": a display preference, separate from
+                                         the media filter, also per-browser. -->
+                                    <div class="tg-row menu-row-static">
+                                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="m17 8 5 5"/><path d="m22 8-5 5"/></svg>
+                                        <span class="tg-row-label" id="menu-hide-service-messages-label">{{ t('Hide service messages') }}
+                                            <span class="tg-row-sub">{{ hideServiceMessages ? t('On') : t('Off') }}</span>
+                                        </span>
+                                        <button type="button" role="switch" class="tg-switch menu-row"
+                                            :aria-checked="hideServiceMessages ? 'true' : 'false'"
+                                            aria-labelledby="menu-hide-service-messages-label"
+                                            @click="toggleHideServiceMessages()"></button>
+                                    </div>
                                     <button v-if="userRole === 'master'" type="button" class="tg-row menu-row" @click="openStatusPanel()">
                                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/><path d="M3.22 12H9.5l.5-1 2 4.5 2-7 1.5 3.5h5.27"/></svg>
                                         <span class="tg-row-label">{{ t('Archive status') }}</span>
@@ -9071,12 +9084,13 @@
                             {{ t(tab.label) }}
                         </button>
                     </div>
-                    <!-- Media-first notice: the switch left rows out of this
-                         timeline. A flag from the response, never a guessed
-                         count. Show all is the same preference, inline. -->
-                    <div v-if="hidePendingMedia && pendingMediaHidden" class="flex justify-center px-3 py-1.5" role="status" aria-live="polite">
-                        <span class="pane-note text-xs">{{ t('Some messages are hidden because their media is still pending.') }}
-                            <button type="button" class="pane-note-btn ml-1" @click="setHidePendingMedia(false)">{{ t('Show all messages') }}</button>
+                    <!-- Viewer notice: at least one display filter left rows out
+                         of this timeline. A flag from the response, never a
+                         guessed count. The wording stays neutral because either
+                         switch can be the reason; Show all clears both. -->
+                    <div v-if="pendingMediaHidden" class="flex justify-center px-3 py-1.5" role="status" aria-live="polite">
+                        <span class="pane-note text-xs">{{ t('Some messages are hidden by your viewer settings.') }}
+                            <button type="button" class="pane-note-btn ml-1" @click="showAllViewerMessages()">{{ t('Show all messages') }}</button>
                         </span>
                     </div>
                     <div class="flex-1 relative min-h-0">
@@ -15972,15 +15986,17 @@
                         case 'new_message':
                             // Add to messages if we're viewing that chat/topic (deduplicate by ID)
                             if (selectedChat.value?.ref === data.chat_ref && data.message?.id != null && messageBelongsToCurrentTopic(data.message)) {
-                                if (hidePendingMedia.value) {
+                                if (hidePendingMedia.value || (hideServiceMessages.value && serviceActionType(data.message))) {
                                     // A realtime frame carries no complete media state (the
                                     // notifier sends a bare row, text truncated), so the
                                     // viewer cannot tell here whether this message has an
-                                    // actionable pending download. Never insert it and never
-                                    // count it unseen: the 3 s poll already carries
-                                    // hide_pending_media=1, and only its server-filtered
-                                    // answer may put the row on screen. The notification
-                                    // block below still runs.
+                                    // actionable pending download. A service row's action_type
+                                    // IS present, but the filtered poll remains the single
+                                    // source of truth for hidden views: never insert the row
+                                    // and never count it unseen; checkForNewMessages() asks
+                                    // with hide_pending_media/hide_service and only its
+                                    // filtered answer may put the row on screen. The
+                                    // notification block below still runs.
                                 } else if (viewingPinnedWindow.value || messageFilterOn() || messageSearchActive()) {
                                     // Mirror the realtime-poll guard (#213): a detached jump window
                                     // must not grow live-tail rows (the near-bottom autoscroll below
@@ -16340,25 +16356,32 @@
                 const NOTIFICATIONS_MUTED_KEY = 'notifications_muted'
                 const readFlag = (key) => { try { return localStorage.getItem(key) === '1' } catch (e) { return false } }
                 const writeFlag = (key, on) => { try { on ? localStorage.setItem(key, '1') : localStorage.removeItem(key) } catch (e) { /* per-tab only */ } }
-                // The viewer's media-first filter. Missing means on, so a fresh
-                // browser starts with the visible range matching the archive; an
-                // explicit '0' is the reader asking for every message. Kept as
-                // 1/0 rather than removeItem so "off" cannot fall back to on.
+                // Viewer display filters. Both default to on, so a fresh browser
+                // starts with the visible range matching the archive; an explicit
+                // '0' is the reader asking for every row. Kept as 1/0 rather than
+                // removeItem so "off" cannot fall back to on. Per-browser only.
                 const HIDE_PENDING_MEDIA_KEY = 'viewerHidePendingMedia'
-                const readHidePendingMedia = () => {
+                const HIDE_SERVICE_MESSAGES_KEY = 'viewerHideServiceMessages'
+                const readDefaultOnFlag = (key) => {
                     try {
-                        const stored = localStorage.getItem(HIDE_PENDING_MEDIA_KEY)
+                        const stored = localStorage.getItem(key)
                         return stored === null ? true : stored !== '0'
                     } catch (e) { return true }
                 }
-                const writeHidePendingMedia = (on) => {
-                    try { localStorage.setItem(HIDE_PENDING_MEDIA_KEY, on ? '1' : '0') } catch (e) { /* per-tab only */ }
+                const writeDefaultOnFlag = (key, on) => {
+                    try { localStorage.setItem(key, on ? '1' : '0') } catch (e) { /* per-tab only */ }
                 }
-                const hidePendingMedia = ref(readHidePendingMedia())
+                const hidePendingMedia = ref(readDefaultOnFlag(HIDE_PENDING_MEDIA_KEY))
+                const hideServiceMessages = ref(readDefaultOnFlag(HIDE_SERVICE_MESSAGES_KEY))
                 // Set from the messages response header: this chat still has rows
-                // the filter hides. It is deliberately a flag, never a count.
+                // the media filter hides. It is deliberately a flag, never a count.
                 const pendingMediaHidden = ref(false)
-                const hidePendingMediaParam = () => hidePendingMedia.value ? '&hide_pending_media=1' : ''
+                const viewerFilterParams = () => {
+                    let params = ''
+                    if (hidePendingMedia.value) params += '&hide_pending_media=1'
+                    if (hideServiceMessages.value) params += '&hide_service=1'
+                    return params
+                }
                 const syncPendingMediaNotice = (response) => {
                     pendingMediaHidden.value = hidePendingMedia.value &&
                         response.headers.get('x-viewer-pending-media-hidden') === '1'
@@ -18802,7 +18825,7 @@
                             // rows, and leave the window permanently one row short.
                             const pageLimit = take + 1
                             let url = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?limit=${pageLimit}` +
-                                `&before_date=${encodeURIComponent(cursor.date)}${hidePendingMediaParam()}`
+                                `&before_date=${encodeURIComponent(cursor.date)}${viewerFilterParams()}`
                             if (cursor.id != null) url += `&before_id=${cursor.id}`
                             if (topicId != null) url += `&topic_id=${topicId}`
                             const res = await fetch(url, { credentials: 'include' })
@@ -18925,7 +18948,7 @@
                     try {
                         // Get latest messages (just first page)
                         // v6.2.12: Include topic_id filter when viewing a forum topic
-                        let refreshUrl = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?limit=50&offset=0${hidePendingMediaParam()}`
+                        let refreshUrl = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?limit=50&offset=0${viewerFilterParams()}`
                         const topicId = activeTopicId()
                         if (topicId != null) {
                             refreshUrl += `&topic_id=${topicId}`
@@ -19037,7 +19060,7 @@
                         // timeline then prefetches the rest of the bounded window
                         // during idle time (B2). Search/pinned/jump views keep 50.
                         const limit = 50
-                        let url = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?limit=${limit}${hidePendingMediaParam()}`
+                        let url = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?limit=${limit}${viewerFilterParams()}`
 
                         // v6.2.0: Add topic_id filter if the displayed pane is scoped to a topic.
                         const topicId = activeTopicId()
@@ -19062,7 +19085,7 @@
                         if (messageFilterOn()) {
                             // Search still uses offset for simplicity
                             const offset = page.value * limit
-                            url = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?limit=${limit}&offset=${offset}${hidePendingMediaParam()}`
+                            url = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?limit=${limit}&offset=${offset}${viewerFilterParams()}`
                             if (messageSearchQuery.value) url += `&search=${encodeURIComponent(messageSearchQuery.value)}`
                             // "Deleted only": the chat's kept deletions, with or without text.
                             if (deletedOnly.value) url += '&deleted_only=true'
@@ -19173,7 +19196,7 @@
                     try {
                         const limit = 50
                         const res = await fetch(
-                            `/api/chats/${encodeURIComponent(chatRef)}/messages?after_id=${newestMessageId}&limit=${limit}${topicParam}${hidePendingMediaParam()}`,
+                            `/api/chats/${encodeURIComponent(chatRef)}/messages?after_id=${newestMessageId}&limit=${limit}${topicParam}${viewerFilterParams()}`,
                             { credentials: 'include' }
                         )
                         if (requestSeq !== newerLoadRequestSeq || chatVersion !== myVersion ||
@@ -19227,12 +19250,12 @@
                     }
                 }
 
-                // The media-first switch changes what the server returns, so the
+                // A viewer display switch changes what the server returns, so the
                 // current timeline must be rebuilt: reset the window and fetch
                 // page 0 again, keeping the chat, topic and any deleted/edited
                 // filter. Search hit lists behind the panel refresh on their
                 // next query; the visible timeline never needs a page reload.
-                const refreshTimelineAfterPendingMediaFilter = async () => {
+                const refreshTimelineAfterViewerFilter = async () => {
                     const chat = selectedChat.value
                     if (!chat) {
                         pendingMediaHidden.value = false
@@ -19255,15 +19278,25 @@
                     startMessageRefresh()
                 }
 
-                const setHidePendingMedia = async (on) => {
-                    const next = Boolean(on)
-                    if (hidePendingMedia.value === next) return
-                    hidePendingMedia.value = next
-                    writeHidePendingMedia(next)
-                    await refreshTimelineAfterPendingMediaFilter()
+                // Both switches write their own key and share one reload, so
+                // clearing both from the notice costs one request, not two.
+                const applyViewerFilters = async ({ pending, service }) => {
+                    const nextPending = Boolean(pending)
+                    const nextService = Boolean(service)
+                    if (hidePendingMedia.value === nextPending &&
+                        hideServiceMessages.value === nextService) return
+                    hidePendingMedia.value = nextPending
+                    hideServiceMessages.value = nextService
+                    writeDefaultOnFlag(HIDE_PENDING_MEDIA_KEY, nextPending)
+                    writeDefaultOnFlag(HIDE_SERVICE_MESSAGES_KEY, nextService)
+                    await refreshTimelineAfterViewerFilter()
                 }
 
+                const setHidePendingMedia = (on) => applyViewerFilters({ pending: on, service: hideServiceMessages.value })
+                const setHideServiceMessages = (on) => applyViewerFilters({ pending: hidePendingMedia.value, service: on })
+                const showAllViewerMessages = () => applyViewerFilters({ pending: false, service: false })
                 const toggleHidePendingMedia = () => setHidePendingMedia(!hidePendingMedia.value)
+                const toggleHideServiceMessages = () => setHideServiceMessages(!hideServiceMessages.value)
 
                 const retryNewerMessages = () => {
                     newerLoadError.value = ''
@@ -19356,6 +19389,7 @@
                             const topicId = activeTopicId()
                             if (topicId != null) params.set('topic_id', String(topicId))
                             if (hidePendingMedia.value) params.set('hide_pending_media', '1')
+                            if (hideServiceMessages.value) params.set('hide_service', '1')
                             const res = await fetch(
                                 `/api/chats/${encodeURIComponent(chat.ref)}/messages?${params}`,
                                 { credentials: 'include' },
@@ -19553,6 +19587,7 @@
                     if (deleted) params.set('deleted_only', 'true')
                     if (edited) params.set('edited_only', 'true')
                     if (hidePendingMedia.value) params.set('hide_pending_media', '1')
+                    if (hideServiceMessages.value) params.set('hide_service', '1')
                     try {
                         const res = await fetch(
                             `/api/chats/${encodeURIComponent(chat.ref)}/messages/search-count?${params}`,
@@ -27197,6 +27232,10 @@
                     pendingMediaHidden,
                     setHidePendingMedia,
                     toggleHidePendingMedia,
+                    hideServiceMessages,
+                    setHideServiceMessages,
+                    toggleHideServiceMessages,
+                    showAllViewerMessages,
                     notificationPromptVisible,
                     dismissNotificationPrompt,
                     askForNotifications,

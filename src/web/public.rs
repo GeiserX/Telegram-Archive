@@ -2021,13 +2021,36 @@ fn append_pending_media_filter(
     binds.append(&mut extra);
 }
 
+/// A service message is one whose `raw_data` carries a non-null `action_type`
+/// (`chat_joined_by_request`, `chat_add_user`, ...). The viewer's existing
+/// `serviceActionType` reads the same field. A missing `raw_data`, an object
+/// without the key, and `{}` all stay visible.
+///
+/// `raw_data` is TEXT in both backends; the expression is per-row JSON but the
+/// page cursor still starts from the chat/date index, so only the rows the
+/// LIMIT reaches are evaluated. No user input is part of this SQL.
+fn service_message_filter_clause(backend: Backend) -> String {
+    match backend {
+        Backend::Sqlite => "json_extract(m.raw_data, '$.action_type') IS NULL".to_string(),
+        Backend::Postgres => "(m.raw_data::jsonb ->> 'action_type') IS NULL".to_string(),
+    }
+}
+
+fn append_service_message_filter(clauses: &mut Vec<String>, hide_service: bool, backend: Backend) {
+    if hide_service {
+        clauses.push(service_message_filter_clause(backend));
+    }
+}
+
 fn message_page_filters(
     chat: &ChatContext,
     topic_id: Option<i64>,
     deleted_only: bool,
     edited_only: bool,
     hide_pending_media: bool,
+    hide_service: bool,
     max_attempts: i64,
+    backend: Backend,
 ) -> (Vec<String>, Vec<Bind>) {
     let mut clauses = vec!["m.chat_id = ?".to_string(), "m.account_id = ?".to_string()];
     let mut binds = vec![Bind::I64(chat.chat_id), Bind::I64(chat.account_id)];
@@ -2047,6 +2070,7 @@ fn message_page_filters(
         );
     }
     append_pending_media_filter(&mut clauses, &mut binds, hide_pending_media, max_attempts);
+    append_service_message_filter(&mut clauses, hide_service, backend);
     (clauses, binds)
 }
 
@@ -2248,6 +2272,7 @@ async fn fetch_message_page(
     deleted_only: bool,
     edited_only: bool,
     hide_pending_media: bool,
+    hide_service: bool,
     with_transcripts: bool,
 ) -> anyhow::Result<Vec<Value>> {
     let trimmed_search = search.map(str::trim).filter(|value| !value.is_empty());
@@ -2263,7 +2288,9 @@ async fn fetch_message_page(
         deleted_only,
         edited_only,
         hide_pending_media,
+        hide_service,
         state.cfg.max_media_download_attempts,
+        state.db.backend,
     );
     let cursor = message_page_cursor(limit, offset, before_date, before_id, after_id);
 
@@ -3297,6 +3324,8 @@ pub struct MessagesQuery {
     /// `1`/`true`: hide messages that still have an actionable pending media
     /// download. Absent or false keeps every message (the API default).
     pub hide_pending_media: Option<String>,
+    /// `1`/`true`: hide service messages (a non-null `raw_data.action_type`).
+    pub hide_service: Option<String>,
 }
 
 pub async fn messages(
@@ -3329,6 +3358,7 @@ pub async fn messages(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let hide_pending_media = bool_query(query.hide_pending_media.as_ref());
+    let hide_service = bool_query(query.hide_service.as_ref());
     let mut messages = fetch_message_page(
         &state,
         &chat,
@@ -3342,6 +3372,7 @@ pub async fn messages(
         bool_query(query.deleted_only.as_ref()),
         bool_query(query.edited_only.as_ref()),
         hide_pending_media,
+        hide_service,
         !user.no_download,
     )
     .await
@@ -3465,6 +3496,8 @@ pub struct SearchCountQuery {
     /// Same meaning as on [`MessagesQuery`]: the total must count only rows a
     /// filtered page can return, or the result navigator points past the end.
     pub hide_pending_media: Option<String>,
+    /// Same meaning as on [`MessagesQuery`]: hide `raw_data.action_type` rows.
+    pub hide_service: Option<String>,
 }
 
 fn chat_count_filters(
@@ -3474,6 +3507,7 @@ fn chat_count_filters(
     deleted_only: bool,
     edited_only: bool,
     hide_pending_media: bool,
+    hide_service: bool,
     max_attempts: i64,
     with_transcripts: bool,
     backend: Backend,
@@ -3501,6 +3535,7 @@ fn chat_count_filters(
         binds.append(&mut extra);
     }
     append_pending_media_filter(&mut clauses, &mut binds, hide_pending_media, max_attempts);
+    append_service_message_filter(&mut clauses, hide_service, backend);
     (clauses.join(" AND "), binds)
 }
 
@@ -3521,6 +3556,7 @@ pub async fn search_count(
         .filter(|value| !value.is_empty());
     let with_transcripts = !user.no_download;
     let hide_pending_media = bool_query(query.hide_pending_media.as_ref());
+    let hide_service = bool_query(query.hide_service.as_ref());
     let max_attempts = state.cfg.max_media_download_attempts;
     let mut indexed_search = q.filter(|value| fts_match_query(value).is_some());
     if let Some(search) = indexed_search {
@@ -3539,6 +3575,7 @@ pub async fn search_count(
             bool_query(query.deleted_only.as_ref()),
             bool_query(query.edited_only.as_ref()),
             hide_pending_media,
+            hide_service,
             max_attempts,
             with_transcripts,
             state.db.backend,
@@ -3559,6 +3596,7 @@ pub async fn search_count(
             bool_query(query.deleted_only.as_ref()),
             bool_query(query.edited_only.as_ref()),
             hide_pending_media,
+            hide_service,
             max_attempts,
             with_transcripts,
             state.db.backend,
@@ -7274,7 +7312,7 @@ mod tests {
             "CREATE TABLE messages (\
              account_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, id INTEGER NOT NULL, \
              reply_to_top_id INTEGER, is_deleted INTEGER DEFAULT 0, edit_date TEXT, \
-             edit_hide INTEGER)",
+             edit_hide INTEGER, raw_data TEXT)",
             "CREATE TABLE media (\
              account_id INTEGER NOT NULL, id TEXT NOT NULL, chat_id INTEGER, \
              message_id INTEGER, type TEXT, downloaded INTEGER NOT NULL, \
@@ -7299,9 +7337,13 @@ mod tests {
     }
 
     async fn insert_message(db: &Database, id: i64) {
+        insert_message_with_raw(db, id, None).await;
+    }
+
+    async fn insert_message_with_raw(db: &Database, id: i64, raw_data: Option<&str>) {
         db.execute(
-            "INSERT INTO messages (account_id, chat_id, id) VALUES (1, 10, ?)",
-            &[Bind::I64(id)],
+            "INSERT INTO messages (account_id, chat_id, id, raw_data) VALUES (1, 10, ?, ?)",
+            &[Bind::I64(id), Bind::opt_text(raw_data)],
         )
         .await
         .expect("message");
@@ -7335,8 +7377,24 @@ mod tests {
     }
 
     async fn visible_message_ids(db: &Database, hide_pending_media: bool) -> Vec<i64> {
-        let (clauses, binds) =
-            message_page_filters(&test_chat(), None, false, false, hide_pending_media, 5);
+        visible_message_ids_with(db, hide_pending_media, false).await
+    }
+
+    async fn visible_message_ids_with(
+        db: &Database,
+        hide_pending_media: bool,
+        hide_service: bool,
+    ) -> Vec<i64> {
+        let (clauses, binds) = message_page_filters(
+            &test_chat(),
+            None,
+            false,
+            false,
+            hide_pending_media,
+            hide_service,
+            5,
+            Backend::Sqlite,
+        );
         let sql = format!(
             "SELECT m.id FROM messages m WHERE {} ORDER BY m.id",
             clauses.join(" AND ")
@@ -7433,11 +7491,136 @@ mod tests {
             false,
             false,
             true,
+            false,
             5,
             true,
             Backend::Sqlite,
         );
         assert!(sql.contains("NOT EXISTS (SELECT 1 FROM media md"));
         assert_eq!(sql.matches('?').count(), binds.len());
+    }
+
+    #[test]
+    fn combined_search_count_filter_includes_both_clauses() {
+        let (sql, binds) = chat_count_filters(
+            &test_chat(),
+            None,
+            None,
+            false,
+            false,
+            true,
+            true,
+            5,
+            true,
+            Backend::Sqlite,
+        );
+        assert!(sql.contains("NOT EXISTS (SELECT 1 FROM media md"));
+        assert!(sql.contains("json_extract(m.raw_data, '$.action_type') IS NULL"));
+        // The service clause adds no placeholder; the media predicate's binds
+        // still line up with the SQL text.
+        assert_eq!(sql.matches('?').count(), binds.len());
+    }
+
+    #[tokio::test]
+    async fn service_filter_off_returns_service_messages() {
+        let db = memory_viewer_db().await;
+        insert_message_with_raw(&db, 1, Some(r#"{"action_type":"chat_add_user"}"#)).await;
+        insert_message(&db, 2).await;
+        insert_message_with_raw(&db, 3, Some(r#"{"foo":"bar"}"#)).await;
+
+        assert_eq!(
+            visible_message_ids_with(&db, false, false).await,
+            vec![1, 2, 3]
+        );
+    }
+
+    #[tokio::test]
+    async fn service_filter_hides_only_action_type_rows() {
+        let db = memory_viewer_db().await;
+        insert_message(&db, 1).await;
+        insert_message_with_raw(&db, 2, Some(r#"{"action_type":"chat_joined_by_request"}"#)).await;
+        insert_message_with_raw(&db, 3, Some(r#"{"foo":"bar"}"#)).await;
+        insert_message_with_raw(&db, 4, Some("{}")).await;
+        insert_message_with_raw(&db, 5, Some(r#"{"action_type":null}"#)).await;
+        insert_message_with_raw(
+            &db,
+            6,
+            Some(r#"{"action_type":"chat_add_user","from_id":7}"#),
+        )
+        .await;
+        // A valid JSON array has no object key: `json_extract` yields NULL.
+        insert_message_with_raw(&db, 7, Some("[]")).await;
+
+        assert_eq!(
+            visible_message_ids_with(&db, false, true).await,
+            vec![1, 3, 4, 5, 7]
+        );
+    }
+
+    #[tokio::test]
+    async fn service_and_pending_filters_compose() {
+        let db = memory_viewer_db().await;
+        insert_message(&db, 1).await;
+        insert_message(&db, 2).await;
+        insert_media(&db, "msg_2_video", 2, "video", false, 0, None).await;
+        insert_message_with_raw(&db, 3, Some(r#"{"action_type":"chat_joined_by_link"}"#)).await;
+        insert_message_with_raw(&db, 4, Some(r#"{"action_type":"chat_add_user"}"#)).await;
+        insert_media(&db, "msg_4_video", 4, "video", false, 0, None).await;
+        insert_message(&db, 5).await;
+        insert_media(&db, "msg_5_photo", 5, "photo", true, 0, None).await;
+        insert_message(&db, 6).await;
+        insert_message_with_raw(&db, 7, Some("{}")).await;
+        insert_message_with_raw(&db, 8, Some(r#"{"foo":"bar"}"#)).await;
+
+        // Service only: 3 and 4 have action_type; 2 is an ordinary pending row.
+        assert_eq!(
+            visible_message_ids_with(&db, false, true).await,
+            vec![1, 2, 5, 6, 7, 8]
+        );
+        // Pending only: 2 and 4 wait for media; 3 is a service row with no media.
+        assert_eq!(
+            visible_message_ids_with(&db, true, false).await,
+            vec![1, 3, 5, 6, 7, 8]
+        );
+        // Both: only the ordinary, terminal or non-service rows remain.
+        assert_eq!(
+            visible_message_ids_with(&db, true, true).await,
+            vec![1, 5, 6, 7, 8]
+        );
+    }
+
+    #[test]
+    fn combined_filters_keep_sql_and_binds_in_order() {
+        let (clauses, binds) = message_page_filters(
+            &test_chat(),
+            Some(3),
+            false,
+            false,
+            true,
+            true,
+            5,
+            Backend::Sqlite,
+        );
+        let sql = clauses.join(" AND ");
+        // chat, account, topic, then the pending predicate and its type list.
+        assert_eq!(binds.len(), 3 + 1 + METADATA_ONLY_MEDIA_TYPES.len());
+        assert_eq!(sql.matches('?').count(), binds.len());
+        let pending = sql
+            .find("NOT EXISTS (SELECT 1 FROM media md")
+            .expect("pending");
+        let service = sql.find("json_extract(m.raw_data").expect("service");
+        assert!(pending < service);
+    }
+
+    #[test]
+    fn service_filter_sql_matches_each_backend() {
+        assert_eq!(
+            service_message_filter_clause(Backend::Sqlite),
+            "json_extract(m.raw_data, '$.action_type') IS NULL"
+        );
+        assert_eq!(
+            service_message_filter_clause(Backend::Postgres),
+            "(m.raw_data::jsonb ->> 'action_type') IS NULL"
+        );
     }
 }

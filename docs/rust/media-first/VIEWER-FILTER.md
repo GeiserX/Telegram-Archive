@@ -54,7 +54,7 @@ NOT EXISTS (
 - 请求参数统一为 `hide_pending_media=1`；只由当前浏览器的 `hidePendingMedia` 决定。
 - 加在普通消息页、向前/向后分页、初始窗口预取、3 秒新消息轮询、聊天内搜索命中分页、搜索命中计数。
 - 显式定位请求（置顶跳转、通知/日期/媒体跳转的 `loadMessagesAroundId`、`after_id&limit=1` 单条探测）**不加**该参数：跳到一条具体消息时应该看得到它，即使它的媒体还在补录。
-- 当响应带 `X-Viewer-Pending-Media-Hidden: 1`，消息区上方显示一条轻提示：“部分消息因媒体待补录而隐藏”，并提供“显示全部消息”按钮。该头只表示当前聊天至少还有一条被隐藏的行，**不携带数量**；前端不显示 N。
+- 当响应带 `X-Viewer-Pending-Media-Hidden: 1`，消息区上方显示一条中性轻提示：“部分消息因当前视图设置而隐藏”，并提供“显示全部消息”按钮。该头只表示当前聊天至少还有一条被媒体过滤隐藏的行，**不携带数量**；前端不显示 N。提示语不点名哪一个开关，避免两个过滤器各弹一条；按钮会同时关闭两个开关。
 - 切换开关会就地重建当前时间线：清空 `messages`、`resetMessagePagination()`、重新拉第一页，保留当前聊天、topic、deleted/edited 过滤，然后重新挂载滚动观察器。不需要手动刷新整页。
 - 已在聊天搜索结果面板中的旧命中列表不会自动重排，下一次搜索/翻页会使用新参数；时间线本身立即生效（见已知限制）。
 
@@ -79,7 +79,7 @@ NOT EXISTS (
 ### 1.7 切换与回滚
 
 - 读者：设置菜单“隐藏媒体待补录的消息”开关，或消息上方“显示全部消息”。
-- 运维回滚：删除前端请求参数即可恢复旧行为；后端参数缺省即为关闭。若要把默认改为“关”，只改 `readHidePendingMedia` 的默认返回；若要把 API 默认改为“开”，需改 `MessagesQuery` 的解析默认值并同步前端。
+- 运维回滚：删除前端请求参数即可恢复旧行为；后端参数缺省即为关闭。若要把默认改为“关”，只改 `readDefaultOnFlag` 的默认返回；若要把 API 默认改为“开”，需改 `MessagesQuery` 的解析默认值并同步前端。
 - 数据层没有写入，因此无需回滚 SQL。
 
 ### 1.8 实时消息与通知
@@ -88,6 +88,7 @@ NOT EXISTS (
 - 隐藏模式开启时，`new_message` **不直接 `upsertMessages`，也不增加 `unseenMessageCount`**；交给已经带 `hide_pending_media=1` 的 3 秒轮询 `checkForNewMessages()`，由服务端过滤结果决定是否显示。这样不会把一条仍待补录媒体的消息插回列表，也不会出现“N 条新消息”徽标但找不到对应消息。
 - 桌面通知不经过这个消息列表判断：`showNotification` / 通知权限分支保留，隐藏模式只影响列表渲染，通知仍然送达。
 - 代价是实时行进入列表最多延迟约 3 秒（下一次轮询）；即使媒体的文件其实已经下载，也同样走轮询。
+- 服务消息开关同理：实时帧虽然带 `raw_data.action_type`，隐藏模式下也不直接插入或计数，由带 `hide_service=1` 的轮询决定；普通实时消息仍走原有即时插入逻辑。
 - `edit`、`delete`、`reaction`、`transcript`、`pin` 等非新消息分支不受影响：它们只更新已显示的行或重新加载置顶列表，不会插入新消息。
 
 ### 1.9 未做
@@ -129,11 +130,61 @@ NOT EXISTS (
 - 如果未来新增同名（trim 后大小写不敏感相等）文件夹，也会一并隐藏；这是有意的精确标题规则。
 - 文件夹重命名后是否隐藏取决于新标题是否仍在常量列表中。
 
-## 3. 验证
+## 3. 隐藏服务消息
+
+### 3.1 语义
+
+服务消息是 `raw_data` 里带非 NULL `action_type` 的消息：`chat_joined_by_request`、`chat_joined_by_link`、`chat_add_user`、`channel_migrate_from` 等。viewer 现有 `serviceActionType` 已经从同一字段渲染文案，这里不改那些文案，只是在开关打开时把这类行从消息列表拿掉。保留普通消息、`raw_data` 为 NULL、`raw_data` 没有 `action_type`、以及 `{}`。生产只读核对约 3,827 条（该频道 171,309 条的 2.2%）。
+
+### 3.2 SQL
+
+按 `state.db.backend` 生成（`src/web/public.rs` 的 `service_message_filter_clause`）：
+
+```sql
+-- SQLite
+json_extract(m.raw_data, '$.action_type') IS NULL
+-- PostgreSQL
+(m.raw_data::jsonb ->> 'action_type') IS NULL
+```
+
+没有 Bind，也没有用户输入进入 SQL 文本。服务过滤通过 `append_service_message_filter` 接到 `message_page_filters` 和 `chat_count_filters`，与 `hide_pending_media` 的 `NOT EXISTS` 顺次组合：先 pending（带尝试上限和 metadata-only 绑定），再 service（无绑定），因此绑定顺序不变。FTS 搜索两侧、普通搜索、`/messages/search-count` 都共用这份过滤。
+
+### 3.3 默认值与前端
+
+- API 默认**关闭**：不传 `hide_service` 时行为不变。
+- Viewer 默认**开启**：localStorage 键 `viewerHideServiceMessages`，无值视为开，显式 `'0'` 为关。
+- 请求参数 `hide_service=1`，与 `hide_pending_media=1` 一起由 `viewerFilterParams()` 拼接；接入普通分页、before/after 游标、初始窗口预取、3 秒轮询、聊天搜索分页与搜索计数。
+- 两个开关独立保存，但改任意一个都走同一个原地重载函数，只拉当前聊天第一页；不需要整页刷新。消息上方的提示保持中性，并且只在媒体过滤响应头出现时显示；`显示全部消息` 会同时关闭两个开关，避免双提示互相覆盖。
+- 显式定位（置顶/通知/日期/媒体跳转、`after_id` 单条探测）沿用原策略，不加过滤。
+
+### 3.4 实时消息
+
+- `new_message` 帧如果属于当前聊天且隐藏服务消息开启、`raw_data.action_type` 非空，则不直接插入 `messages`，也不增加 `unseenMessageCount`；带 `hide_service=1` 的轮询 `checkForNewMessages()` 是唯一写入来源。
+- 普通实时消息仍按原有逻辑即时插入或计数。
+- 两个开关同时开启时，任一条满足隐藏条件的实时行都不插入；通知仍由 `showNotification` 独立发送。
+- 轮询间隔为 3 秒，因此新消息进入列表最多延迟约 3 秒。
+
+### 3.5 性能
+
+在内存 SQLite 副本上按生产规模构造 171,309 条消息（其中约 2.2% 带 `action_type`，另有 NULL、无键对象和 `{}` 行）：
+
+- 首页 50 条的 `json_extract` 过滤：`0.1 ms`，与不加该条件相同；`EXPLAIN QUERY PLAN` 仍是 `SEARCH m USING INDEX idx_messages_chat_date_desc (chat_id=?)`。
+- 对整个聊天做 `count(*)`：约 `41.1 ms`（171k 行逐行 `json_extract`）。只发生在 `/messages/search-count` 这类全量计数请求，不在每次翻页；未为此改 schema 或加迁移。
+- PostgreSQL 未在本机实测（无生产连接）；表达式是等价的 `jsonb ->>`，仍走现有 chat 索引分页。
+
+### 3.6 已知限制
+
+- 服务消息开关本身没有单独提示；只有媒体过滤会触发中性提示，避免两条提示叠加。服务消息被隐藏时不会显示 N。
+- 显式跳转仍可能显示服务消息或待补录媒体消息。
+- `raw_data` 必须是合法 JSON；SQLite/PostgreSQL 的 `json_extract` / `jsonb` 对损坏文本会报错，现有捕获链路写入的是合法 JSON。
+- `action_type` 为空字符串时按 `IS NULL` 规则视为非 NULL，会被隐藏；当前生产数据没有这种值。
+- 聊天搜索面板已加载的旧命中不会随开关立即重排；下一次搜索/翻页使用新参数。
+
+## 4. 验证
 
 - `cargo fmt --check`：通过。
 - `cargo clippy --all-targets -- -D warnings`：通过。
-- `cargo test --lib`：175 通过（基线 170 + 新增 5 个媒体过滤测试）。
-- 新增 Rust 单测覆盖：开关关闭时不过滤；开启时只隐藏可行动 pending；download/skip/metadata-only/attempt 上限保留；多媒体任意一条可行动即隐藏；SQL 占位符与 Bind 一一对应、尝试上限和类型列表均为绑定值。
+- `cargo test --lib`：181 通过（基线 170 + 新增 11 个过滤测试）。
+- 新增 Rust 单测覆盖：媒体开关关闭时不过滤；开启时只隐藏可行动 pending；download/skip/metadata-only/attempt 上限保留；多媒体任意一条可行动即隐藏；SQL 占位符与 Bind 一一对应、尝试上限和类型列表均为绑定值。服务消息开关关闭时服务行全出；开启时只隐藏 `action_type` 非空，NULL/无键/`{}`/JSON 数组保留；与媒体过滤同时开启时逐项组合正确，绑定顺序不变；SQLite/PostgreSQL 两种 SQL 字符串分别断言。
 - 前端：提取 `web/templates/index.html` 内嵌脚本逐块 `node --check`，4 块全部通过；金样 `tests/http-cases/http/01-index.body` 已按渲染规则更新。
 - 未启动真实 Telegram 下载；数据库测试使用内存 SQLite fixture。
