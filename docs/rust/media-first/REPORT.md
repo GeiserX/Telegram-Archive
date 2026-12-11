@@ -1,6 +1,7 @@
 # media-first — 旧媒体优先回填，新消息暂停
 
 - 分支：`backup-media-first`（基于 `rust-only-v1@aa858c8`）
+- 实现提交：`498c555`（`backup: media-first backlog drain holds new-message sweep`）
 - 范围：只改本 worktree；未部署、未 push、未 merge，未碰生产容器/DB/主工作树；未改 `.env`、无 schema/Alembic 变更。
 - 目标：旧 pending 媒体没下完之前，不推进“新消息”这条工作流；不重下已有文件，不重扫 148k 条已存消息。
 
@@ -117,7 +118,7 @@ cargo test --lib
 1. **容量硬冲突**：20.6 TiB pending 远大于 13 T 可用盘。开启严格模式后，回填到磁盘 reserve 就会停住，新消息会持续暂停，直到加盘/调大 `MEDIA_RUN_BUDGET_GB`/缩小媒体范围。代码不承诺 13 T 能装下 20.6 TiB。
 2. **64 GB/轮**：若维持默认预算，需要约 323 轮才能跑完 20.6 TiB（未计失败/重复），按每日调度接近一年；回填期间新消息暂停。需要用户决定加盘、提高预算或缩小范围。
 3. **排序语义**：队列按全局 `message_id` 升序，不是跨聊天的 `messages.date`。同一聊天内 message id 随时间递增；跨聊天时新聊天的低 id 可能早于老聊天的高 id。没有 schema/索引变更，无法在 keyset 下同时按日历日期排序。若必须严格日历序，需要后续加索引/快照队列设计。
-4. **显式请求**：strict 轮次内请求排旧 pending 后；但 backup 锁空闲时的 request worker 仍可下载用户明确请求的媒体。若要求“任何新请求也必须等 backlog”，需要另行 gate request worker。
+4. **显式请求 / listener**：strict 轮次内请求排旧 pending 后；但 backup 锁空闲时的 request worker 仍可下载用户明确请求的媒体。`ENABLE_LISTENER=true` 时 listener 会按原逻辑抓新消息和媒体，不受严格队列约束；生产是 `ENABLE_LISTENER=false`，strict 语义只在备份轮次内。若要求“任何新请求/新消息都必须等 backlog”，需要另行 gate request worker 和 listener。
 5. **墙钟默认 0**：默认只靠 64 GB 预算和磁盘 guard 限制单轮；如果一轮预算很高，单轮可能运行很久。可用 `MEDIA_BACKFILL_MAX_SECONDS` 限制。
 6. **不可达聊天**：严格队列对消息/peer 获取失败记 attempt，最终 cap 会让其退出队列；这会把“长期不可达”当作失败处理，需提高 attempt 或人工处理才能重试。
 7. **需 soak**：尚未在真实 Telegram 上验证 64 GB 轮次的吞吐、FloodWait、`.part` 续传和重启恢复；上线前建议只读观察首轮日志和 DB 游标。
