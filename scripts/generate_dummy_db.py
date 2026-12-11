@@ -36,9 +36,10 @@ Then point the viewer at it and log in with the credentials you set:
     export BACKUP_PATH=./demo-data/backups VIEWER_USERNAME=admin VIEWER_PASSWORD=change-me
     uvicorn telegram_archive.web.main:app
 
-Pillow draws the pictures. ffmpeg, when it is on PATH, makes the voice notes,
-the round video and the video sticker; without it those messages keep their
-rows but no file.
+Pillow draws the pictures and the frames of the videos. ffmpeg, when it is on
+PATH, makes the voice notes, the round video (snow falling on hills), the video
+and the GIF (slow pans across a drawn landscape) and the video sticker; without
+it those messages keep their rows but no file.
 """
 
 import argparse
@@ -343,29 +344,86 @@ def ffmpeg_voice(path: Path, seconds: int, seed: int) -> bool:
     return subprocess.run(cmd, check=False).returncode == 0
 
 
+def snowy_hills_frames(side: int, frames: int, seed: int):
+    """Square frames of snowy hills under falling snow, the camera drifting slowly to the right."""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    rng = random.Random(seed)
+    wide = side * 2
+    scene = Image.new("RGB", (wide, side))
+    d = ImageDraw.Draw(scene)
+    for y in range(side):
+        d.line([(0, y), (wide, y)], fill=_lerp((122, 146, 178), (214, 222, 232), y / side))
+    layers = (((150, 162, 182), 0.50, 0.14), ((196, 204, 218), 0.64, 0.10), ((240, 243, 248), 0.80, 0.08))
+    for layer, (color, base, amp) in enumerate(layers):
+        phase = rng.random() * 10
+        pts = [(0, side)]
+        for x in range(0, wide + 8, 8):
+            y = side * base - side * amp * (
+                math.sin(x / side * (2 + layer) + phase) + 0.4 * math.sin(x / side * 7 + phase)
+            )
+            pts.append((x, int(y)))
+        pts.append((wide, side))
+        d.polygon(pts, fill=color)
+    # Dark pines on the near slope.
+    for _ in range(18):
+        x, y = rng.randint(0, wide), rng.randint(int(side * 0.74), int(side * 0.92))
+        t = rng.randint(14, 26)
+        d.polygon([(x, y - t * 2), (x - t // 2, y), (x + t // 2, y)], fill=(46, 74, 66))
+    scene = scene.filter(ImageFilter.SMOOTH)
+    flakes = [
+        (rng.random() * side, rng.random() * side, rng.uniform(0.6, 2.2), rng.uniform(-0.4, 0.4)) for _ in range(140)
+    ]
+    for i in range(frames):
+        x0 = int((wide - side) * i / max(frames - 1, 1) * 0.35)
+        frame = scene.crop((x0, 0, x0 + side, side))
+        fd = ImageDraw.Draw(frame)
+        for fx, fy, r, drift in flakes:
+            y = (fy + i * r * 1.6) % side
+            x = (fx + i * drift + 3 * math.sin((i + fy) / 9)) % side
+            fd.ellipse([x - r, y - r, x + r, y + r], fill=(255, 255, 255))
+        yield frame.tobytes()
+
+
 def ffmpeg_round_video(path: Path, seconds: int) -> bool:
-    """A square H.264 clip of drifting colour, the shape of a round video message."""
+    """A square H.264 clip of snow falling on hills, with a soft wind, the shape of a round video message."""
     if not shutil.which("ffmpeg"):
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"gradients=s=384x384:d={seconds}:speed=0.03:seed=7"]
-    cmd += ["-f", "lavfi", "-i", f"sine=frequency=220:duration={seconds}"]
+    side, rate = 384, 25
+    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{side}x{side}"]
+    cmd += ["-r", str(rate), "-i", "-", "-f", "lavfi", "-i", f"anoisesrc=color=brown:amplitude=0.06:d={seconds}"]
     cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", "-movflags", "+faststart", str(path)]
-    return subprocess.run(cmd, check=False).returncode == 0
+    process = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    try:
+        for frame in snowy_hills_frames(side, seconds * rate, seed=7):
+            process.stdin.write(frame)
+    except BrokenPipeError:
+        pass
+    finally:
+        process.stdin.close()
+    return process.wait() == 0
 
 
-def ffmpeg_clip(path: Path, size: tuple[int, int], seconds: int, *, sound: bool) -> bool:
-    """A moving test pattern in H.264: a video clip, or, with no sound, a GIF the
-    way Telegram stores one (an MP4)."""
+def ffmpeg_clip(path: Path, size: tuple[int, int], seconds: int, *, seed: int, sound: bool) -> bool:
+    """A slow pan across a drawn landscape in H.264: a video clip with a murmur of speech, or, with no
+    sound, a GIF the way Telegram stores one (an MP4)."""
     if not shutil.which("ffmpeg"):
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
     w, h = size
-    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=s={w}x{h}:d={seconds}:r=25"]
+    still = path.with_suffix(".still.png")
+    draw_landscape(still, seed, size=(w * 3 // 2 // 2 * 2, h), lake=True, fmt="PNG")
+    pan = f"crop={w}:{h}:x='(iw-ow)*t/{seconds}':y=0,fps=25,format=yuv420p"
+    cmd = ["ffmpeg", "-v", "error", "-y", "-loop", "1", "-framerate", "25", "-t", str(seconds), "-i", str(still)]
     if sound:
-        cmd += ["-f", "lavfi", "-i", f"sine=frequency=330:duration={seconds}", "-c:a", "aac", "-shortest"]
-    cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(path)]
-    return subprocess.run(cmd, check=False).returncode == 0
+        expr = "0.3*sin(2*PI*170*t)*(0.5+0.5*sin(2*PI*3.3*t))*(0.6+0.4*sin(2*PI*0.41*t))"
+        cmd += ["-f", "lavfi", "-i", f"aevalsrc={expr}:s=48000:d={seconds}", "-c:a", "aac", "-shortest"]
+    cmd += ["-vf", pan, "-c:v", "libx264", "-movflags", "+faststart", str(path)]
+    try:
+        return subprocess.run(cmd, check=False).returncode == 0
+    finally:
+        still.unlink(missing_ok=True)
 
 
 def ffmpeg_video_sticker(path: Path) -> bool:
@@ -761,7 +819,9 @@ def build(now: datetime) -> tuple[list[dict], list[ChatScript], list[dict]]:
     )
     s.add(t + timedelta(minutes=70), HUGO, "", media={"type": "sticker"}, raw={"sticker": {"emoji": "☀️"}})
     # The same sun again, animated: a .tgs file the viewer plays in place.
-    s.add(t + timedelta(minutes=71), HUGO, "", media={"type": "sticker", "format": "tgs"})
+    s.add(
+        t + timedelta(minutes=71), HUGO, "", media={"type": "sticker", "format": "tgs"}, raw={"sticker": {"emoji": "☀️"}}
+    )
     # Sent with another photo, which Kofi replaced three minutes later with
     # the caption unchanged: the archive keeps the first one as a media version.
     view = s.add(
@@ -838,16 +898,41 @@ def build(now: datetime) -> tuple[list[dict], list[ChatScript], list[dict]]:
     s = ChatScript(1, OWNER_PERSONAL, JUNIPER, first_id=880)
     filler(s, "casual", [JUNIPER, OWNER_PERSONAL], now - 40 * day, now - 2 * day, 30)
     # A location, a venue, a live location that has ended and a shared
-    # contact, drawn as cards. Demo places and a fake number only. The venue
-    # and the location carry the media row the backup writes, with a map
-    # picture (a made-up street plan); the live location and the contact have
-    # none, as the listener stores them when Telegram serves no picture, so
-    # they show the card without a map. The oldest location and the poll after
-    # it were archived by a release that kept no payload and left a path to an
-    # empty placeholder file, so they say "Details not archived".
+    # contact, drawn as cards. Demo places and a fake number only. The
+    # locations and the venue carry the media row the backup writes, with a
+    # map picture (a made-up street plan); the live location and the contact
+    # have none, as the listener stores them when Telegram serves no picture,
+    # so they show the card without a map.
     t = today - day + timedelta(hours=8)
-    s.add(t - 5 * day, JUNIPER, "", media={"type": "geo", "legacy_bin": True})
-    s.add(t - 5 * day + timedelta(minutes=1), JUNIPER, "", media={"type": "poll", "legacy_bin": True})
+    s.add(
+        t - 5 * day,
+        JUNIPER,
+        "",
+        media={"type": "geo", "map": True},
+        raw={"geo": {"lat": 40.42213, "long": -3.69871, "accuracy_radius": 20}},
+    )
+    s.add(
+        t - 5 * day + timedelta(minutes=1),
+        JUNIPER,
+        "",
+        raw={
+            "poll": {
+                "question": "Picnic spot for Sunday?",
+                "answers": [
+                    {"text": "By the pond", "option": "MA=="},
+                    {"text": "Under the big oak", "option": "MQ=="},
+                ],
+                "closed": False,
+                "public_voters": True,
+                "multiple_choice": False,
+                "quiz": False,
+                "results": {
+                    "total_voters": 2,
+                    "results": [{"option": "MA==", "voters": 1}, {"option": "MQ==", "voters": 1}],
+                },
+            }
+        },
+    )
     bakery_q = s.add(t, OWNER_PERSONAL, "Where is that bakery you keep talking about?")
     bakery = s.add(
         t + timedelta(minutes=2),
@@ -933,7 +1018,13 @@ def build(now: datetime) -> tuple[list[dict], list[ChatScript], list[dict]]:
     s.add(t + timedelta(minutes=7), JUNIPER, "Saturday works. Ten o'clock?", reply=pick, react={"👍": 1})
     s.add(t + timedelta(minutes=8), JUNIPER, "", media={"type": "sticker"}, raw={"sticker": {"emoji": "☀️"}})
     # A video sticker: a .webm with a transparent ground, played in place.
-    s.add(t + timedelta(minutes=9), JUNIPER, "", media={"type": "sticker", "format": "webm"})
+    s.add(
+        t + timedelta(minutes=9),
+        JUNIPER,
+        "",
+        media={"type": "sticker", "format": "webm"},
+        raw={"sticker": {"emoji": "🍊"}},
+    )
     s.add(
         t + timedelta(minutes=15),
         JUNIPER,
@@ -1539,9 +1630,7 @@ def write_media_files(media_root: Path, scripts: list[ChatScript]) -> None:
             kind = m["type"]
             file_id = int(hashlib.sha256(m["id"].encode()).hexdigest()[:8], 16)
             if kind in ("geo", "venue", "geo_live", "contact", "poll"):
-                # A metadata-only row: no file. A release from 2025-12 to
-                # 2026-04 left a path to an empty .bin placeholder on these,
-                # which no longer exists on disk.
+                # A metadata-only row: no file.
                 m["file_size"] = 0
                 m["downloaded"] = False
                 if m.pop("map", False):
@@ -1556,11 +1645,6 @@ def write_media_files(media_root: Path, scripts: list[ChatScript]) -> None:
                     m["downloaded"] = True
                     m["download_date"] = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
                     continue
-                if m.pop("legacy_bin", False):
-                    m["file_name"] = f"{file_id}.bin"
-                    m["file_path"] = f"{s.chat_id}/{file_id}.bin"
-                    m["downloaded"] = True
-                    m["download_date"] = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
                 continue
             skip = m.pop("skip", None)
             if skip in ("oversize", "filtered", "pending"):
@@ -1635,7 +1719,7 @@ def write_media_files(media_root: Path, scripts: list[ChatScript]) -> None:
             elif kind in ("video", "animation"):
                 name = f"{file_id}_{kind}.mp4"
                 w, h = m.pop("size")
-                if not ffmpeg_clip(folder / name, (w, h), m["duration"], sound=kind == "video"):
+                if not ffmpeg_clip(folder / name, (w, h), m["duration"], seed=file_id, sound=kind == "video"):
                     continue
                 m.update(file_name=name, mime_type="video/mp4", width=w, height=h)
             elif kind == "document" and m.get("image"):

@@ -6,6 +6,9 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
 ## [Unreleased]
 
+### Changed
+- **The demo archive looks like a real one.** The demo generator's round video shows snow falling on hills, and its video and GIF pan across a drawn landscape, in place of colour gradients and test patterns. Every sticker carries its emoji, as Telegram sends it. The private chat's oldest location and poll now hold a point and a question with votes, in place of the "details not archived" state, so nothing in the demo looks broken.
+
 ## [9.14.1] - 2026-12-08
 
 In whitelist mode, a `CHAT_IDS` entry with the wrong peer prefix no longer makes the backup scan every dialog again on each restart. No database migration is needed.
