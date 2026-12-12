@@ -63,7 +63,7 @@ def _no_session_lock_in_process(request, monkeypatch):
     """
     if request.module.__name__.rsplit(".", 1)[-1] == "test_session_lock":
         return
-    monkeypatch.setattr(session_lock, "hold_session_lock", lambda session_dir: True)
+    monkeypatch.setattr(session_lock, "hold_session_lock", lambda lock_dir: True)
 
 
 # Backends every ``real_adapter`` test runs against. PostgreSQL is a

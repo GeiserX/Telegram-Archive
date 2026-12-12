@@ -25,6 +25,7 @@ from telethon.errors import FloodPremiumWaitError, FloodWaitError
 
 from . import LOGIN_DOCS_URL
 from .config import AccountConfig, Config
+from .session_lock import hold_session_lock_for
 from .update_state import remember_saved_state
 
 logger = logging.getLogger(__name__)
@@ -260,6 +261,8 @@ class TelegramConnection:
         # holders and sufficient for #265, whose failure is a sender that gave up
         # and that only a fresh connect() call can revive.
         if self._client is None:
+            # Every client that owns a session holds its lock (library callers too).
+            hold_session_lock_for(self.account.session_path)
             self._client = TelegramClient(
                 self.account.session_path,
                 self.account.api_id,
