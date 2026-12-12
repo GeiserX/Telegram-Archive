@@ -1,0 +1,203 @@
+//! Repair the old download finalizer's numeric suffix. Only a known clean
+//! basename or the chat link's own basename can authorize a rename.
+use crate::{
+    MediaKey, MediaRow, StorageAction, WriteOutcome,
+    atomic::{compute_file_hash, marker, rename_new, swap_link},
+    layout::{
+        SHARED, basename, entry, parent, read_shared_target, relative_to, require_inside,
+        resolve_stored_media_path,
+    },
+};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+pub const REPAIR_MARKER: &str = ".repaired-175-v2";
+
+#[derive(Default, Debug, Eq, PartialEq)]
+pub struct ExtensionReport {
+    pub repaired: usize,
+    pub deferred: usize,
+    pub already_complete: bool,
+    pub marker_written: bool,
+}
+
+pub fn is_corrupt_basename(name: &str, clean: &str) -> bool {
+    let Some(tail) = name.strip_prefix(clean).and_then(|s| s.strip_prefix('.')) else {
+        return false;
+    };
+    let Some((pid, task)) = tail.split_once('.') else {
+        return false;
+    };
+    !pid.is_empty()
+        && task.len() >= 4
+        && pid.bytes().chain(task.bytes()).all(|c| c.is_ascii_digit())
+}
+
+fn adopt_or_rename(old: &Path, clean: &Path) -> io::Result<bool> {
+    let original = entry(old)?;
+    if let Some(current) = entry(clean)? {
+        if !current.is_file() {
+            return Ok(false);
+        }
+        return match original {
+            None => Ok(true),
+            Some(m) if m.is_file() => Ok(compute_file_hash(old)? == compute_file_hash(clean)?),
+            Some(_) => Ok(false),
+        };
+    }
+    if !original.is_some_and(|m| m.is_file()) {
+        return Ok(false);
+    }
+    rename_new(old, clean)?;
+    Ok(true)
+}
+
+fn repair_link(path: &Path, shared: &Path) -> io::Result<bool> {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(false);
+    };
+    let original = fs::read_link(path)?;
+    if !original
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| is_corrupt_basename(n, name))
+    {
+        return Ok(false);
+    }
+    let Some(blob) = read_shared_target(path, shared)? else {
+        return Ok(false);
+    };
+    let clean = blob.with_file_name(name);
+    if !adopt_or_rename(&blob, &clean)? {
+        return Ok(false);
+    }
+    swap_link(path, &original, &relative_to(&clean, parent(path)?)?)?;
+    Ok(true)
+}
+
+fn repair_row(
+    root: &Path,
+    shared: &Path,
+    row: &MediaRow,
+    apply: &mut impl FnMut(&MediaKey, StorageAction) -> WriteOutcome,
+) -> io::Result<bool> {
+    let (Some(stored), Some(clean)) = (row.file_path.as_deref(), row.file_name.as_deref()) else {
+        return Ok(false);
+    };
+    if basename(clean) != Some(clean) {
+        return Ok(false);
+    }
+    let Some(path) = resolve_stored_media_path(root, stored) else {
+        return Ok(false);
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(false);
+    };
+    if name != clean && !is_corrupt_basename(name, clean) {
+        return Ok(false);
+    }
+    require_inside(root, parent(&path)?)?;
+    if entry(&path)?.is_some_and(|m| m.is_symlink()) {
+        return if name == clean {
+            repair_link(&path, shared)
+        } else {
+            Ok(false)
+        };
+    }
+    if name == clean || !adopt_or_rename(&path, &path.with_file_name(clean))? {
+        return Ok(false);
+    }
+    // Preserve imported root-relative paths as well as absolute capture paths.
+    match apply(
+        &row.key,
+        StorageAction::Repoint(stored.with_file_name(clean)),
+    ) {
+        WriteOutcome::Changed => Ok(true),
+        WriteOutcome::Unchanged => Ok(false),
+        WriteOutcome::Failed => Err(io::ErrorKind::Other.into()),
+    }
+}
+
+fn scan_links(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut links = vec![];
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        if item.file_type()?.is_symlink() {
+            links.push(item.path());
+        }
+    }
+    Ok(links)
+}
+
+impl ExtensionReport {
+    fn count(&mut self, result: io::Result<bool>) {
+        match result {
+            Ok(true) => self.repaired += 1,
+            Ok(false) => (),
+            Err(_) => self.deferred += 1,
+        }
+    }
+
+    fn sweep(&mut self, root: &Path, shared: &Path) -> io::Result<()> {
+        for dir in fs::read_dir(root)? {
+            let dir = dir?;
+            if dir.file_name() == SHARED || !dir.file_type()?.is_dir() {
+                continue;
+            }
+            match scan_links(&dir.path()) {
+                Ok(links) => {
+                    for link in links {
+                        self.count(repair_link(&link, shared));
+                    }
+                }
+                Err(_) => self.deferred += 1,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Run before writers start. Input is lazy and may report a database read
+/// failure. The orphan sweep is independent and still runs after that failure.
+pub fn repair_media_extensions<E>(
+    root: &Path,
+    rows: impl IntoIterator<Item = Result<MediaRow, E>>,
+    mut apply: impl FnMut(&MediaKey, StorageAction) -> WriteOutcome,
+) -> ExtensionReport {
+    let mut report = ExtensionReport::default();
+    if !root.is_dir() {
+        return report;
+    }
+    let shared = root.join(SHARED);
+    let seal = shared.join(REPAIR_MARKER);
+    match seal.try_exists() {
+        Ok(true) => {
+            report.already_complete = true;
+            return report;
+        }
+        Err(_) => {
+            report.deferred += 1;
+            return report;
+        }
+        Ok(false) => (),
+    }
+    for row in rows {
+        let Ok(row) = row else {
+            report.deferred += 1;
+            break;
+        };
+        report.count(repair_row(root, &shared, &row, &mut apply));
+    }
+    if report.sweep(root, &shared).is_err() {
+        report.deferred += 1;
+    }
+    if report.deferred == 0 {
+        match marker(&seal, b"media extension repair (#175) complete\n") {
+            Ok(()) => report.marker_written = true,
+            Err(_) => report.deferred += 1,
+        }
+    }
+    report
+}

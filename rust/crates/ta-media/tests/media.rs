@@ -1,0 +1,866 @@
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+#[cfg(unix)]
+use ta_media::migration::*;
+use ta_media::{
+    MediaKey, MediaRow, StorageAction, WriteOutcome,
+    atomic::{compute_file_hash, write_new},
+    download::*,
+    extensions::*,
+    headers::*,
+    integrity::*,
+    layout::*,
+};
+use tempfile::tempdir;
+
+fn row(path: &str) -> MediaRow {
+    MediaRow {
+        key: MediaKey {
+            account_id: 2,
+            id: "synthetic".into(),
+        },
+        chat_id: 7,
+        kind: "document".into(),
+        file_name: Some(path.rsplit('/').next().unwrap().into()),
+        file_path: Some(path.into()),
+        file_size: None,
+        content_hash: None,
+        downloaded: true,
+        skip_reason: None,
+        width: None,
+        height: None,
+    }
+}
+
+fn put(root: &Path, name: &str, data: &[u8]) -> PathBuf {
+    let path = root.join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, data).unwrap();
+    path
+}
+
+#[test]
+fn portable_names_and_legacy_layout() {
+    assert_eq!(sanitize_media_filename(r"../a\LPT³.jpg. "), "_LPT³.jpg");
+    assert_eq!(sanitize_media_filename("bad?name:\n"), "bad_name__");
+    assert_eq!(sanitize_media_filename(".."), "_");
+    let name = build_media_filename("7", &format!("{}.pdf", "🍉".repeat(55)), DEFAULT_NAME_BYTES);
+    assert_eq!(name, format!("7_{}.pdf", "🍉".repeat(24)));
+    assert_eq!(
+        fallback_media_filename(None, "video", None, Some(3)),
+        "3_video.mp4"
+    );
+    assert_eq!(
+        fallback_media_filename(Some("5"), "document", Some("image/jpeg"), None),
+        "5.jpg"
+    );
+    assert_eq!(chat_folder_alternates("-7"), ["7", "-1000000000007"]);
+    assert_eq!(chat_folder_alternates("-1000000000007"), ["7", "-7"]);
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    assert!(resolve_stored_media_path(root, Path::new("7/../../file")).is_none());
+    assert_eq!(
+        resolve_stored_media_path(root, Path::new("7/../8/file")).unwrap(),
+        root.join("8/file")
+    );
+    let flat = put(root, "x", b"flat");
+    let shard = put(root, "ab/x", b"shard");
+    assert_eq!(
+        get_shared_file_path(root, "../x", Some("ab")),
+        Some(shard.clone())
+    );
+    assert_eq!(resolve_shared_file_path(root, "x", Some("ff")), Some(flat));
+    assert_eq!(resolve_shared_file_path(root, "x", None), Some(shard));
+}
+
+#[test]
+fn atomic_write_discards_partial_and_preserves_concurrent_winner() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("result");
+    assert!(
+        write_new(&path, |file| {
+            file.write_all(b"partial")?;
+            Err(io::ErrorKind::Interrupted.into())
+        })
+        .is_err()
+    );
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    let err = write_new(&path, |file| {
+        file.write_all(b"loser")?;
+        fs::write(&path, b"winner")
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(path).unwrap(), b"winner");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+}
+
+#[test]
+fn invisible_root_and_unproven_absences_never_queue() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let options = CheckOptions {
+        repair: true,
+        chat_id: Some(7),
+    };
+    let report = check_media(root, [Err(())], options, |_| panic!(), |_, _| panic!()).unwrap();
+    assert_eq!(report.media_root_not_visible, 1);
+    assert_eq!(report.exit_code(true), 1);
+    put(root, "7/file", b"abc");
+    let mut placeholder = row("7/unused");
+    placeholder.kind = "geo_live".into();
+    let mut foreign = row("7/other");
+    foreign.chat_id = 8;
+    let mut absent = row("unused");
+    absent.file_path = None;
+    let rows = [
+        row("7/file"),
+        row("7/lost"),
+        row("8/gone"),
+        placeholder,
+        foreign,
+        absent,
+    ];
+    let dry = check_media(
+        root,
+        rows.clone().map(Ok::<_, ()>),
+        CheckOptions {
+            repair: false,
+            ..options
+        },
+        |_| panic!(),
+        |_, _| panic!(),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            dry.checked,
+            dry.present,
+            dry.missing_files,
+            dry.not_provable,
+            dry.placeholders,
+            dry.refetch
+        ),
+        (5, 1, 3, 2, 1, 1)
+    );
+    assert_eq!(dry.exit_code(false), 1);
+    let repair = check_media(
+        root,
+        rows.map(Ok::<_, ()>),
+        options,
+        |_| panic!(),
+        |key, action| {
+            assert_eq!(key.account_id, 2);
+            assert_eq!(action, StorageAction::RefetchKeepingPath);
+            WriteOutcome::Failed
+        },
+    )
+    .unwrap();
+    assert_eq!(repair.refetch_failed, 1);
+    assert_eq!(repair.exit_code(true), 1);
+}
+
+#[test]
+fn pending_requires_hash_or_one_percent_and_respects_skips() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let path = put(root, "7/doc", &[4; 99]);
+    let mut pending = row("7/doc");
+    pending.downloaded = false;
+    pending.file_size = Some(100);
+    assert!(file_in_place(root, &pending));
+    pending.file_size = Some(101);
+    assert!(!file_in_place(root, &pending));
+    pending.content_hash = Some(compute_file_hash(&path).unwrap());
+    let report = check_media(
+        root,
+        [Ok::<_, ()>(pending.clone())],
+        CheckOptions {
+            repair: true,
+            chat_id: None,
+        },
+        |_| panic!(),
+        |_, action| {
+            assert_eq!(action, StorageAction::MarkDownloaded);
+            WriteOutcome::Changed
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (report.checked, report.recoverable, report.recovered),
+        (0, 1, 1)
+    );
+    pending.skip_reason = Some("filtered".into());
+    assert!(!file_in_place(root, &pending));
+    pending.skip_reason = None;
+    fs::write(path, []).unwrap();
+    assert!(!file_in_place(root, &pending));
+}
+
+#[test]
+fn legacy_folder_match_requires_file_id_and_exact_size() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    put(root, "-7/short.jpg", b"one");
+    let mut item = row("7/short.jpg");
+    assert!(matches!(
+        inspect_media_row(root, &item, |_| panic!()),
+        Inspection::Missing { .. }
+    ));
+    let name = "111111111111_photo.jpg";
+    item.file_name = Some(name.into());
+    put(root, &format!("-7/{name}"), b"data");
+    item.file_size = Some(6);
+    assert!(matches!(
+        inspect_media_row(root, &item, |_| panic!()),
+        Inspection::Missing { .. }
+    ));
+    item.file_size = Some(4);
+    let Inspection::Restorable(copy) = inspect_media_row(root, &item, |_| panic!()) else {
+        panic!()
+    };
+    assert_eq!(
+        restore_from_copy(root, &copy).unwrap(),
+        RestoreOutcome::Restored
+    );
+    assert!(!copy.path.is_symlink());
+    assert_eq!(fs::read(&copy.path).unwrap(), b"data");
+}
+
+#[test]
+fn hash_twins_are_verified_distinct_bounded_and_do_not_replace_winners() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let source = put(root, "9/version", b"saved");
+    put(root, "-7/item", b"wrong");
+    let mut item = row("7/item");
+    item.content_hash = Some(compute_file_hash(&source).unwrap());
+    item.file_size = Some(1);
+    let first = inspect_media_row(root, &item, |_| {
+        let mut paths: Vec<_> = (0..20).map(|n| PathBuf::from(n.to_string())).collect();
+        paths.push(source.clone());
+        paths
+    });
+    assert!(matches!(first, Inspection::Missing { .. }));
+    let Inspection::Restorable(copy) = inspect_media_row(root, &item, |hash| {
+        assert_eq!(Some(hash), item.hash());
+        vec!["-7/item".into(), "9/version".into()]
+    }) else {
+        panic!()
+    };
+    put(root, "7/item", b"winner");
+    assert_eq!(
+        restore_from_copy(root, &copy).unwrap(),
+        RestoreOutcome::ConcurrentWinner
+    );
+    assert_eq!(fs::read(copy.path).unwrap(), b"winner");
+}
+
+#[cfg(unix)]
+#[test]
+fn broken_shared_link_restores_siblings_and_leaves_foreign_links_alone() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let source = put(root, "8/version", b"saved");
+    fs::create_dir(root.join("7")).unwrap();
+    for name in ["item", "other"] {
+        symlink("../_shared/ab/old", root.join("7").join(name)).unwrap();
+    }
+    let mut item = row("7/item");
+    item.content_hash = Some(compute_file_hash(&source).unwrap());
+    let report = check_media(
+        root,
+        [Ok::<_, ()>(item)],
+        CheckOptions {
+            repair: true,
+            chat_id: None,
+        },
+        |_| vec![source.clone()],
+        |_, _| panic!(),
+    )
+    .unwrap();
+    assert_eq!(
+        (report.broken_links, report.restorable, report.restored),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        fs::read_link(root.join("7/item")).unwrap(),
+        Path::new("../_shared/ab/old")
+    );
+    assert_eq!(fs::read(root.join("7/other")).unwrap(), b"saved");
+    symlink("../external", root.join("7/foreign")).unwrap();
+    symlink("unmounted", root.join("_shared/managed")).unwrap();
+    symlink("../_shared/managed", root.join("7/managed")).unwrap();
+    for name in ["7/foreign", "7/managed"] {
+        assert_eq!(
+            inspect_media_row(root, &row(name), |_| panic!()),
+            Inspection::Kept
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_copy_becomes_a_relative_link_only_in_repair_mode() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let source = put(root, "_shared/ab/doc", b"data");
+    let mut item = row("7/doc");
+    item.content_hash = Some(compute_file_hash(&source).unwrap());
+    let dry = check_media(
+        root,
+        [Ok::<_, ()>(item.clone())],
+        CheckOptions::default(),
+        |_| panic!(),
+        |_, _| panic!(),
+    )
+    .unwrap();
+    assert_eq!(dry.restorable, 1);
+    assert!(!root.join("7").exists());
+    assert_eq!(
+        repair_media_row(root, &item, false, |_| panic!(), |_, _| panic!()),
+        RepairOutcome::Restored
+    );
+    assert_eq!(
+        fs::read_link(root.join("7/doc")).unwrap(),
+        Path::new("../_shared/ab/doc")
+    );
+}
+
+#[test]
+fn box_walk_handles_largesize_zero_overrun_and_unknown_formats() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("movie.M4V");
+    let probe = |data: &[u8]| {
+        fs::write(&path, data).unwrap();
+        iso_bmff_incomplete(&path)
+    };
+    assert_eq!(probe(b"garbage!"), None);
+    assert_eq!(probe(b"\0\0\0\x04ftyp"), None);
+    assert_eq!(probe(b"\0\0\0\x08ftyp\0\0\0\0moov"), Some(false));
+    assert_eq!(probe(b"\0\0\0\x08ftyp\0\0\0\0mdat"), Some(true));
+    assert_eq!(
+        probe(b"\0\0\0\x08ftyp\0\0\0\x01moov\0\0\0\0\0\0\0\x10"),
+        Some(false)
+    );
+    assert_eq!(probe(b"\0\0\0\x08ftyp\0\0\0\x01moov\xff"), Some(true));
+    assert_eq!(probe(b"\0\0\0\x08ftyp\0\0\0\x08moov\0"), Some(true));
+    assert_eq!(
+        probe(b"\0\0\0\x08ftyp\0\0\0\x08moov\0\0\0\x01mdat\xff\xff\xff\xff\xff\xff\xff\xff"),
+        Some(true)
+    );
+    assert_eq!(cut_short_state(&path), Some(CutShort::Suspicious));
+}
+
+#[test]
+fn truncated_file_stays_on_disk_and_is_never_recovered_as_complete() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let data = b"\0\0\0\x08ftyp\0\0\0\x08moov\0\x04\0\0mdat";
+    let path = put(root, "7/video.mp4", data);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(CUT_SHORT_GRAIN)
+        .unwrap();
+    put(root, "7/odd.mov", data);
+    let mut item = row("7/video.mp4");
+    item.content_hash = Some(compute_file_hash(&path).unwrap());
+    assert!(!file_in_place(root, &item));
+    let report = check_media(
+        root,
+        [Ok::<_, ()>(item), Ok(row("7/odd.mov"))],
+        CheckOptions {
+            repair: true,
+            chat_id: None,
+        },
+        |_| panic!(),
+        |_, action| {
+            assert_eq!(action, StorageAction::RefetchKeepingPath);
+            WriteOutcome::Changed
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            report.truncated,
+            report.suspicious,
+            report.refetch,
+            report.present
+        ),
+        (1, 1, 1, 0)
+    );
+    assert_eq!(path.metadata().unwrap().len(), CUT_SHORT_GRAIN);
+}
+
+#[test]
+fn photo_header_honors_exif_and_partial_dimensions() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode(&[0; 18], 3, 2, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    let exif =
+        b"\xff\xe1\0\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    jpeg.splice(2..2, exif.iter().copied());
+    let path = put(root, "7/photo", &jpeg);
+    assert_eq!(image_header_size(&path), Some((2, 3)));
+    let mut item = row("7/photo");
+    item.kind = "photo".into();
+    let mut partial = item.clone();
+    partial.height = Some(9);
+    let report = check_media(
+        root,
+        [Ok::<_, ()>(item), Ok(partial)],
+        CheckOptions {
+            repair: true,
+            chat_id: None,
+        },
+        |_| panic!(),
+        |_, action| {
+            assert_eq!(
+                action,
+                StorageAction::FillDimensions {
+                    width: 2,
+                    height: 3
+                }
+            );
+            WriteOutcome::Failed
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            report.dimensions_missing,
+            report.dimensions_fill_failed,
+            report.exit_code(true)
+        ),
+        (1, 1, 0)
+    );
+}
+
+fn request(deduplicate: bool) -> Download<'static> {
+    Download {
+        account_id: 2,
+        chat_id: 7,
+        name: "doc.bin",
+        declared: DeclaredSize::Document(6),
+        deduplicate,
+    }
+}
+
+fn store(root: &Path, dedup: bool, bytes: &[u8]) -> StoredFile {
+    let result = store_download(
+        root,
+        request(dedup),
+        |tmp| {
+            fs::write(tmp, bytes)?;
+            Ok(None)
+        },
+        |_, _| None,
+    )
+    .unwrap();
+    let DownloadOutcome::Stored(file) = result else {
+        panic!()
+    };
+    file
+}
+
+#[test]
+fn direct_and_shared_staging_rejects_short_files_and_cleans_every_artifact() {
+    for dedup in [false, true] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let staging = root.join(if dedup { "_shared" } else { "7" });
+        let mut req = request(dedup);
+        req.declared = DeclaredSize::Photo {
+            sizes: &[2, 6, 4],
+            has_video: false,
+        };
+        let error = store_download(
+            root,
+            req,
+            |tmp| {
+                fs::write(tmp, b"short")?;
+                assert!(!staging.join("doc.bin").exists());
+                Ok(None)
+            },
+            |_, _| panic!(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            DownloadError::Short {
+                actual: 5,
+                declared: 6
+            }
+        ));
+        assert_eq!(staging.read_dir().unwrap().count(), 0);
+        assert!(
+            store_download(
+                root,
+                request(dedup),
+                |tmp| {
+                    fs::write(tmp, b"partial")?;
+                    Err(io::ErrorKind::Interrupted.into())
+                },
+                |_, _| panic!()
+            )
+            .is_err()
+        );
+        assert_eq!(staging.read_dir().unwrap().count(), 0);
+        let mut req = request(dedup);
+        req.declared = DeclaredSize::Photo {
+            sizes: &[8],
+            has_video: true,
+        };
+        let result = store_download(
+            root,
+            req,
+            |tmp| {
+                fs::write(tmp, b"stale")?;
+                let actual = tmp.with_extension("returned");
+                fs::write(&actual, b"actual")?;
+                Ok(Some(actual))
+            },
+            |_, _| None,
+        )
+        .unwrap();
+        let DownloadOutcome::Stored(file) = result else {
+            panic!()
+        };
+        assert_eq!(file.path, root.join("7/doc.bin"));
+        assert_eq!(fs::read(file.path).unwrap(), b"actual");
+        assert_eq!(staging.read_dir().unwrap().count(), 1);
+        assert!(matches!(
+            store_download(root, request(dedup), |_| panic!(), |_, _| panic!()).unwrap(),
+            DownloadOutcome::Stored(StoredFile {
+                publication: Publication::Existing,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn shorter_existing_bytes_must_be_an_exact_prefix_or_both_survive() {
+    for dedup in [false, true] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let original = put(root, "7/doc.bin", b"abc");
+        let beside = store(root, dedup, b"xyz123");
+        assert_eq!(beside.publication, Publication::KeptBeside);
+        let hash = compute_file_hash(&beside.path).unwrap();
+        assert_eq!(beside.path, root.join(format!("7/doc.{}.bin", &hash[..16])));
+        assert_eq!(fs::read(&original).unwrap(), b"abc");
+        assert_eq!(store(root, dedup, b"xyz123").path, beside.path);
+        let extended = store(root, dedup, b"abcdef");
+        assert_eq!(extended.publication, Publication::Extended);
+        assert_eq!(fs::read(original).unwrap(), b"abcdef");
+        assert_eq!(fs::read(beside.path).unwrap(), b"xyz123");
+    }
+}
+
+#[test]
+fn dedup_reuses_only_verified_same_account_downloads() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let shared = root.join("_shared");
+    let original = put(root, "_shared/saved", b"abcdef");
+    let digest = compute_file_hash(&original).unwrap();
+    let mut twin = row("8/saved");
+    twin.content_hash = Some(digest.clone());
+    assert_eq!(deduplicate_shared_file(&shared, 1, &digest, &twin), None);
+    twin.downloaded = false;
+    assert_eq!(deduplicate_shared_file(&shared, 2, &digest, &twin), None);
+    twin.downloaded = true;
+    let result = store_download(
+        root,
+        request(true),
+        |tmp| {
+            fs::write(tmp, b"abcdef")?;
+            Ok(None)
+        },
+        |account, hash| {
+            assert_eq!(account, 2);
+            assert_eq!(hash, digest);
+            Some(twin.clone())
+        },
+    )
+    .unwrap();
+    let DownloadOutcome::Stored(file) = result else {
+        panic!()
+    };
+    assert_eq!(file.publication, Publication::ReusedHash);
+    assert_eq!(file.shared.as_ref(), Some(&original));
+    assert_eq!(shared.read_dir().unwrap().count(), 1);
+    assert_eq!(fs::read(file.path).unwrap(), b"abcdef");
+    fs::write(original, b"stale").unwrap();
+    assert_eq!(deduplicate_shared_file(&shared, 2, &digest, &twin), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn dedup_refuses_an_external_hash_match_and_a_redirected_bucket() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let outside = put(root, "outside/file", b"abcdef");
+    let shared = root.join("_shared");
+    fs::create_dir(&shared).unwrap();
+    symlink("../outside/file", shared.join("saved")).unwrap();
+    let hash = compute_file_hash(&outside).unwrap();
+    let mut twin = row("8/saved");
+    twin.content_hash = Some(hash.clone());
+    assert_eq!(deduplicate_shared_file(&shared, 2, &hash, &twin), None);
+    symlink("../outside", shared.join(&hash[..2])).unwrap();
+    assert!(
+        store_download(
+            root,
+            request(true),
+            |tmp| {
+                fs::write(tmp, b"abcdef")?;
+                Ok(None)
+            },
+            |_, _| None
+        )
+        .is_err()
+    );
+    assert!(!root.join("outside/doc.bin").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_and_short_downloads_heal_original_target_in_both_modes() {
+    for dedup in [false, true] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("7")).unwrap();
+        let link = "../_shared/de/other";
+        for name in ["doc.bin", "sibling"] {
+            symlink(link, root.join("7").join(name)).unwrap();
+        }
+        let result = store(root, dedup, b"abcdef");
+        assert_eq!(result.publication, Publication::RestoredTarget);
+        assert_eq!(fs::read(root.join("7/sibling")).unwrap(), b"abcdef");
+        fs::write(root.join("7/sibling"), b"ab").unwrap();
+        let result = store(root, dedup, b"abcdef");
+        assert_eq!(result.publication, Publication::Extended);
+        assert_eq!(fs::read_link(result.path).unwrap(), Path::new(link));
+        assert_eq!(fs::read(root.join("7/sibling")).unwrap(), b"abcdef");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sharding_preserves_renamed_links_relative_links_and_partial_files() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let flat = put(root, "_shared/file", b"data");
+    put(root, "_shared/unfinished.part", b"partial");
+    put(root, "_shared/.hidden", b"hidden");
+    put(root, "objects/item", b"external");
+    fs::create_dir(root.join("7")).unwrap();
+    symlink("../objects/item", root.join("_shared/pointer")).unwrap();
+    for (name, target) in [
+        ("alias", "file"),
+        ("file", "file"),
+        ("linked", "pointer"),
+        ("old.relink", "lost"),
+    ] {
+        symlink(format!("../_shared/{target}"), root.join("7").join(name)).unwrap();
+    }
+    let report = migrate_shared_media(root);
+    assert_eq!(report.migrated, 2);
+    assert!(report.marker_written);
+    assert!(!flat.exists());
+    assert!(!root.join("7/old.relink").is_symlink());
+    for name in ["alias", "file"] {
+        let link = root.join("7").join(name);
+        assert_eq!(fs::read(&link).unwrap(), b"data");
+        assert!(fs::read_link(&link).unwrap().is_relative());
+    }
+    assert_eq!(fs::read(root.join("7/linked")).unwrap(), b"external");
+    assert!(root.join("_shared/unfinished.part").exists());
+    assert!(root.join("_shared/.hidden").exists());
+    assert!(migrate_shared_media(root).already_complete);
+}
+
+#[cfg(unix)]
+#[test]
+fn sharding_defers_conflicts_and_adopts_equal_destination_on_retry() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let flat = put(root, "_shared/file", b"data");
+    let hash = compute_file_hash(&flat).unwrap();
+    let bucket = put(root, &format!("_shared/{}/file", &hash[..2]), b"other");
+    fs::create_dir(root.join("7")).unwrap();
+    symlink("../_shared/file", root.join("7/alias")).unwrap();
+    symlink("absent", root.join("_shared/missing")).unwrap();
+    let report = migrate_shared_media(root);
+    assert_eq!(report.deferred, 2);
+    assert!(!root.join("_shared/.sharded").exists());
+    assert_eq!(fs::read(&flat).unwrap(), b"data");
+    assert_eq!(fs::read(&bucket).unwrap(), b"other");
+    fs::write(&bucket, b"data").unwrap();
+    fs::remove_file(root.join("_shared/missing")).unwrap();
+    let retry = migrate_shared_media(root);
+    assert_eq!(
+        (retry.adopted, retry.migrated, retry.marker_written),
+        (1, 0, true)
+    );
+    assert!(!flat.exists());
+    assert_eq!(fs::read(root.join("7/alias")).unwrap(), b"data");
+}
+
+#[test]
+fn extension_repair_retries_failed_storage_and_preserves_account_and_relative_path() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let name = "7/a.jpg.3.1234";
+    let old = put(root, name, b"photo");
+    let mut item = row(name);
+    item.file_name = Some("a.jpg".into());
+    let first = repair_media_extensions(root, [Ok::<_, ()>(item.clone())], |key, action| {
+        assert_eq!(key, &item.key);
+        assert_eq!(action, StorageAction::Repoint("7/a.jpg".into()));
+        WriteOutcome::Failed
+    });
+    assert_eq!(
+        (first.deferred, first.repaired, first.marker_written),
+        (1, 0, false)
+    );
+    assert!(!old.exists());
+    assert_eq!(fs::read(root.join("7/a.jpg")).unwrap(), b"photo");
+    let retry = repair_media_extensions(root, [Ok::<_, ()>(item)], |_, _| WriteOutcome::Changed);
+    assert_eq!((retry.repaired, retry.marker_written), (1, true));
+    assert!(repair_media_extensions(root, [Err(())], |_, _| panic!()).already_complete);
+}
+
+#[test]
+fn extension_repair_preserves_distinct_content_and_legitimate_digits() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    for name in ["f.3.123", "other.7.1234", "f.4.1234.part", "f.4.1234.5"] {
+        assert!(!is_corrupt_basename(name, "f"));
+    }
+    let corrupt = put(root, "7/f.3.1234", b"old");
+    let clean = put(root, "7/f", b"different");
+    let mut item = row("7/f.3.1234");
+    item.file_name = Some("f".into());
+    let report = repair_media_extensions(root, [Ok::<_, ()>(item)], |_, _| panic!());
+    assert_eq!(
+        (report.repaired, report.deferred, report.marker_written),
+        (0, 0, true)
+    );
+    assert_eq!(fs::read(corrupt).unwrap(), b"old");
+    assert_eq!(fs::read(clean).unwrap(), b"different");
+}
+
+#[cfg(unix)]
+#[test]
+fn extension_orphan_sweep_survives_read_failure_and_heals_siblings_only_inside_shared() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    put(root, "_shared/aa/img.7.1234", b"photo");
+    let foreign = put(root, "objects/pic.7.1234", b"outside");
+    symlink("../objects", root.join("_shared/bb")).unwrap();
+    for chat in ["7", "8"] {
+        fs::create_dir(root.join(chat)).unwrap();
+        symlink("../_shared/aa/img.7.1234", root.join(chat).join("img")).unwrap();
+    }
+    symlink("../_shared/bb/pic.7.1234", root.join("7/pic")).unwrap();
+    let report = repair_media_extensions(root, [Err(())], |_, _| panic!());
+    assert_eq!(
+        (report.repaired, report.deferred, report.marker_written),
+        (2, 1, false)
+    );
+    for chat in ["7", "8"] {
+        let link = root.join(chat).join("img");
+        assert_eq!(fs::read(&link).unwrap(), b"photo");
+        assert_eq!(fs::read_link(link).unwrap(), Path::new("../_shared/aa/img"));
+    }
+    assert!(foreign.exists());
+    assert!(!root.join("objects/pic").exists());
+    assert!(
+        repair_media_extensions(root, Vec::<Result<MediaRow, ()>>::new(), |_, _| panic!())
+            .marker_written
+    );
+}
+
+#[test]
+fn concurrent_ingest_publishes_one_blob_without_exposing_a_flat_name() {
+    use std::sync::Barrier;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let ready = Barrier::new(2);
+    let transfer = |tmp: &Path| {
+        fs::write(tmp, b"abcdef")?;
+        ready.wait();
+        assert!(!root.join("_shared/doc.bin").exists());
+        Ok(None)
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| store_download(root, request(true), transfer, |_, _| None));
+        let mut other = request(true);
+        other.chat_id = 8;
+        let second = store_download(root, other, transfer, |_, _| None);
+        let DownloadOutcome::Stored(a) = first.join().unwrap().unwrap() else {
+            panic!()
+        };
+        let DownloadOutcome::Stored(b) = second.unwrap() else {
+            panic!()
+        };
+        assert_eq!(a.shared, b.shared);
+        assert_eq!(fs::read(a.path).unwrap(), b"abcdef");
+        assert_eq!(fs::read(b.path).unwrap(), b"abcdef");
+    });
+    assert_eq!(root.join("_shared").read_dir().unwrap().count(), 1);
+}
+
+#[test]
+fn a_racing_file_with_different_bytes_never_becomes_a_successful_download() {
+    for dedup in [false, true] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let result = store_download(
+            root,
+            request(dedup),
+            |tmp| {
+                fs::write(tmp, b"abcdef")?;
+                put(root, "7/doc.bin", b"different");
+                Ok(None)
+            },
+            |_, _| None,
+        );
+        assert!(matches!(
+            result,
+            Err(DownloadError::Io(io::ErrorKind::AlreadyExists))
+        ));
+        assert_eq!(fs::read(root.join("7/doc.bin")).unwrap(), b"different");
+    }
+}
+
+#[test]
+fn report_matches_count_only_terminal_contract() {
+    let report = Report {
+        checked: 3,
+        present: 1,
+        truncated: 1,
+        suspicious: 1,
+        ..Default::default()
+    };
+    let dry = format_media_check(&report, false);
+    assert_eq!(dry[1], "  Rows checked:              3");
+    assert_eq!(dry.len(), 9);
+    assert!(dry[7].starts_with("  Cut short:                 1"));
+    assert!(dry[8].starts_with("  Possibly damaged:          1"));
+    assert_eq!(report.exit_code(false), 1);
+    assert_eq!(report.exit_code(true), 0);
+}

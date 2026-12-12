@@ -1,0 +1,50 @@
+[
+  {
+    "title": "General",
+    "emoji": null,
+    "color": 7322096,
+    "lines": [
+      "Welcome to everyone who joined this week!",
+      "The workshop is open late on Thursday."
+    ]
+  },
+  {
+    "title": "3D printing",
+    "emoji": "🖨️",
+    "color": 16766590,
+    "lines": [
+      "Switched to the textured bed plate. First layers stick much better now.",
+      "What temperature do you use for PETG?",
+      "240 on the nozzle, 80 on the bed works for me.",
+      "Printed a new handle for the band saw, fits perfectly."
+    ]
+  },
+  {
+    "title": "Electronics",
+    "emoji": "🔌",
+    "color": 13338331,
+    "lines": [
+      "The new oscilloscope arrived. Intro session on Saturday.",
+      "Does anyone have a spare USB-C breakout board?",
+      "Two in the parts drawer, second shelf."
+    ]
+  },
+  {
+    "title": "Woodworking",
+    "emoji": "🪵",
+    "color": 9367192,
+    "lines": [
+      "Sharpened all the chisels, please return them to the rack.",
+      "The oak offcuts by the door are free to take."
+    ]
+  },
+  {
+    "title": "Events",
+    "emoji": "📅",
+    "color": 16749490,
+    "lines": [
+      "Open night this Thursday at 6pm. Bring a friend.",
+      "Repair café is back next month."
+    ]
+  }
+]
