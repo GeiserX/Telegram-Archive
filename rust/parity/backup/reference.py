@@ -55,9 +55,7 @@ class Traffic:
         self.topic = fixture.get("dialog", {}).get("topic")
         self.senders = {user["id"]: types.User(**user) for user in fixture.get("senders", [])}
         self.history = {item["id"]: item for item in fixture["history"]}
-        self.documents = {
-            item["document"]["id"]: item["document"] for item in self.history.values() if item.get("document")
-        }
+        self.documents = {}
         self.step = step
         self.trace = []
         self.handlers = {}
@@ -81,6 +79,7 @@ class Traffic:
         date = datetime.fromisoformat(item["date"])
         media = None
         if doc := item.get("document"):
+            self.documents[item["id"], doc["id"]] = doc
             media = types.MessageMediaDocument(
                 document=types.Document(
                     id=doc["id"],
@@ -200,7 +199,7 @@ class Traffic:
         return []
 
     async def download_media(self, message, file):
-        doc = self.documents[message.document.id]
+        doc = self.documents[message.id, message.document.id]
         data = bytes.fromhex(doc["hex"])
         if doc.get("short_once") and doc["id"] not in self.attempted:
             data = data[:-1]
@@ -231,8 +230,6 @@ class Traffic:
                 event = events.NewMessage.Event(self.message(self.history[mid]))
                 event._chat = self.peer
             case "edit":
-                if doc := update.get("document"):
-                    self.documents[doc["id"]] = doc
                 event = events.MessageEdited.Event(self.message(self.history[mid] | update))
                 event._chat = self.peer
             case "delete":

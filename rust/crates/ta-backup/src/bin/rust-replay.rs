@@ -126,7 +126,7 @@ struct Replay {
     history: Vec<Record>,
     with_reactions: HashSet<i64>,
     formatting: Formatting,
-    files: HashMap<i64, (Vec<u8>, bool)>,
+    files: HashMap<(i64, i64), (Vec<u8>, bool)>,
     attempted: HashSet<i64>,
     through: Option<i64>,
     offset: usize,
@@ -239,7 +239,8 @@ impl Replay {
         };
         let wire = json!({
             "message": text, "entities": entities,
-            "rich_message": {"_": "RichMessage", "blocks": blocks},
+            "rich_message": blocks.filter(|b| b.as_array().is_some_and(|items| !items.is_empty()))
+                .map(|items| json!({"_":"RichMessage", "blocks":items})),
             "reply_to": item.reply_to.map(|id| json!({
                 "reply_to_msg_id": id, "reply_to_top_id": item.reply_to_top_id,
                 "forum_topic": item.forum_topic
@@ -254,7 +255,7 @@ impl Replay {
             let bytes = hex::decode(doc.hex.split_ascii_whitespace().collect::<String>())
                 .map_err(|_| Error::Invalid)?;
             let size = bytes.len() as u64;
-            self.files.insert(doc.id, (bytes, doc.short_once));
+            self.files.insert((id, doc.id), (bytes, doc.short_once));
             Some(Document {
                 id: doc.id,
                 name: doc.name.clone(),
@@ -297,13 +298,23 @@ impl Replay {
                 }),
             )
         };
-        self.metadata = self.dialog.as_ref().map(|_| HistoryMetadata {
-            raw: self.formatting.raw(),
-            sender: profile,
-            outgoing: item.out,
-            top: ta_messages::extract_topic_id(&wire),
-            ..Default::default()
-        });
+        // The owner can also be the private peer. Sender identity alone
+        // cannot distinguish incoming from outgoing in that case.
+        self.metadata =
+            (self.dialog.is_some() || sender.id == self.owner.id && !item.out).then(|| {
+                HistoryMetadata {
+                    raw: self.formatting.raw(),
+                    sender: profile.or_else(|| {
+                        self.dialog.is_none().then(|| SenderProfile {
+                            first: Some(sender.first_name.clone()),
+                            ..Default::default()
+                        })
+                    }),
+                    outgoing: item.out,
+                    top: ta_messages::extract_topic_id(&wire),
+                    ..Default::default()
+                }
+            });
         Ok(Message {
             id,
             date: item.date.naive_utc(),
@@ -398,7 +409,7 @@ impl Client for Replay {
         self.message(message.id, None).map(Some)
     }
     async fn download(&mut self, _: i64, id: i64, doc: &Document) -> Result<Vec<u8>> {
-        let (bytes, short) = self.files.get(&doc.id).ok_or(Error::Invalid)?;
+        let (bytes, short) = self.files.get(&(id, doc.id)).ok_or(Error::Invalid)?;
         let mut data = bytes.clone();
         if self.attempted.insert(doc.id) && *short {
             data.pop();
@@ -661,6 +672,41 @@ mod tests {
                 ),
                 ("group".into(), "Team".into(), 20, "Member Example".into()),
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn private_owner_and_reused_document_keep_their_record_flags() {
+        let mut fixture: Fixture = serde_json::from_str(include_str!(
+            "../../../../parity/backup/fixtures/shared_document.json"
+        ))
+        .unwrap();
+        let step = fixture.steps.remove(0);
+        fixture.owner = fixture.peer;
+        fixture.history[0].blocks = Some(json!([]));
+        fixture.history[0].document.as_mut().unwrap().short_once = true;
+        let mut replay = Replay::new(fixture, &step).unwrap();
+        let first = replay.message(1, None).unwrap();
+        assert!(replay.formatting.rich_message.is_none());
+        assert!(!replay.metadata.take().unwrap().outgoing);
+        let second = replay.message(2, None).unwrap();
+        assert_eq!(
+            replay
+                .download(7, 1, first.document.as_ref().unwrap())
+                .await
+                .unwrap(),
+            [1, 2]
+        );
+        assert_eq!(
+            replay
+                .download(7, 2, second.document.as_ref().unwrap())
+                .await
+                .unwrap(),
+            [1, 2, 3]
         );
     }
 }
