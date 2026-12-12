@@ -490,6 +490,15 @@ fn account_path_aliases_and_whitelist_overrides() {
         env.insert("TG_ACCOUNT_2_SESSION_NAME", alias);
         assert!(Config::from_map(&env).is_err());
     }
+    // `work.session` keeps Telethon's live file at its own name.
+    for (one, two) in [
+        ("work.session", "work.session.session"),
+        ("work.session.session", "work.session"),
+    ] {
+        env.insert("TG_ACCOUNT_1_SESSION_NAME", one);
+        env.insert("TG_ACCOUNT_2_SESSION_NAME", two);
+        assert!(Config::from_map(&env).is_err(), "{one} and {two}");
+    }
     // The other way round: account 1 sits on account 2's 9.x backup.
     env.insert("TG_ACCOUNT_1_SESSION_NAME", "two.session.bak");
     env.insert("TG_ACCOUNT_2_SESSION_NAME", "two");

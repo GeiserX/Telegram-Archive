@@ -432,10 +432,12 @@ impl Account {
         if let Err(e) = account.verify(phone).await {
             // A store just imported from another account's Telethon file
             // would block the next import. Drop it; the file stays as it was.
+            // Move it away while this process still holds its lock, so no
+            // other start can open it before it is deleted.
             if matches!(e, Error::WrongAccount) && account.imported {
-                let store = crate::telethon::store_dir(dir);
+                let moved = crate::telethon::discard(&crate::telethon::store_dir(dir));
                 let _ = account.shutdown().await;
-                let _ = std::fs::remove_dir_all(store);
+                drop(moved);
             }
             return Err(e);
         }

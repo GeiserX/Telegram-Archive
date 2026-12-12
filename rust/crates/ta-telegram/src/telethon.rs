@@ -162,6 +162,16 @@ fn staging(parent: &Path) -> Result<tempfile::TempDir> {
     Ok(builder.tempdir_in(parent)?)
 }
 
+/// Move a store this process holds open out of its path, into a private
+/// directory beside it that is deleted on drop. Call it while the store's
+/// lock is still held, so no other start can open the store by its path
+/// before the deletion. Returns `None`, and moves nothing, on any error.
+pub(crate) fn discard(store_dir: &Path) -> Option<tempfile::TempDir> {
+    let holder = staging(store_dir.parent()?).ok()?;
+    fs::rename(store_dir, holder.path().join("store")).ok()?;
+    Some(holder)
+}
+
 fn exists(path: &Path) -> Result<bool> {
     match path.symlink_metadata() {
         Ok(_) => Ok(true),
@@ -515,8 +525,12 @@ fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
             result => return result.map_err(Into::into),
         }
     }
-    if to.symlink_metadata().is_ok() {
-        return Err(std::io::ErrorKind::AlreadyExists.into());
+    // Only where the flag is missing: a directory created between this
+    // check and the rename can still be replaced.
+    match to.symlink_metadata() {
+        Ok(_) => return Err(std::io::ErrorKind::AlreadyExists.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     fs::rename(from, to)
 }
