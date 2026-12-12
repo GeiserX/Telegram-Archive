@@ -1,0 +1,73 @@
+use crate::db::{Sql, Stamp, Tx, checked, civil, execute, rows};
+use chrono::NaiveDateTime;
+use ta_import::{ChatKey, media::Media};
+
+// Pending backup rows can have no path, filename, type or size. They must
+// still participate in the other-id guard and in gallery selection.
+type Row = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<i32>,
+    Option<i32>,
+    Option<i32>,
+    i32,
+    Option<NaiveDateTime>,
+);
+
+pub(super) async fn load(tx: &mut Tx, key: ChatKey, message_id: i64) -> Sql<Vec<Media>> {
+    let found: Vec<Row> = rows!(tx, fetch_all,
+        "SELECT id,type,file_name,file_path,file_size,mime_type,width,height,duration,downloaded,download_date
+         FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 ORDER BY downloaded DESC,id",
+         checked::<_, i32>(key.account_id)?, key.chat_id, message_id);
+    found
+        .into_iter()
+        .map(
+            |(id, kind, name, path, size, mime_type, width, height, duration, downloaded, date)| {
+                Ok(Media {
+                    id,
+                    message_id,
+                    kind: kind.unwrap_or_default(),
+                    file_name: name.unwrap_or_default(),
+                    file_path: path.unwrap_or_default(),
+                    file_size: checked(size.unwrap_or_default())?,
+                    mime_type,
+                    width: width.map(checked).transpose()?,
+                    height: height.map(checked).transpose()?,
+                    duration: duration.map(checked).transpose()?,
+                    downloaded: downloaded != 0,
+                    download_date: date.map(civil).transpose()?,
+                })
+            },
+        )
+        .collect()
+}
+
+pub(super) async fn save(tx: &mut Tx, key: ChatKey, row: &Media) -> Sql<()> {
+    let size: Option<i64> = (row.file_size != 0 || row.downloaded)
+        .then(|| checked(row.file_size))
+        .transpose()?;
+    execute!(tx, "INSERT INTO media(account_id,id,chat_id,message_id,type,file_name,file_path,file_size,
+            mime_type,width,height,duration,downloaded,download_date)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+        ON CONFLICT(account_id,id) DO UPDATE SET
+            chat_id=excluded.chat_id,message_id=excluded.message_id,type=excluded.type,
+            file_name=COALESCE(excluded.file_name,media.file_name),
+            file_path=COALESCE(excluded.file_path,media.file_path),
+            file_size=COALESCE(excluded.file_size,media.file_size),
+            mime_type=COALESCE(excluded.mime_type,media.mime_type),
+            width=COALESCE(excluded.width,media.width),height=COALESCE(excluded.height,media.height),
+            duration=COALESCE(excluded.duration,media.duration),downloaded=excluded.downloaded,
+            download_date=COALESCE(excluded.download_date,media.download_date),
+            skip_reason=CASE WHEN excluded.downloaded=1 THEN NULL ELSE media.skip_reason END",
+        checked::<_, i32>(key.account_id)?, &row.id, key.chat_id, row.message_id, &row.kind,
+        (!row.file_name.is_empty()).then_some(&row.file_name),
+        (!row.file_path.is_empty()).then_some(&row.file_path), size, &row.mime_type,
+        row.width.map(checked::<_, i32>).transpose()?, row.height.map(checked::<_, i32>).transpose()?,
+        row.duration.map(checked::<_, i32>).transpose()?, i32::from(row.downloaded),
+        row.download_date.map(Stamp::from_civil).transpose()?);
+    Ok(())
+}

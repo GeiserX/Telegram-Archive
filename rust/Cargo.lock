@@ -2714,6 +2714,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ta-import-store"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "hex",
+ "jiff",
+ "rand 0.9.5",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "ta-db",
+ "ta-import",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ta-media"
 version = "0.1.0"
 dependencies = [
