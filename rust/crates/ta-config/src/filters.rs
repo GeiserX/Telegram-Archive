@@ -1,0 +1,329 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
+
+use crate::env::{Env, csv, ids, integer};
+use crate::{ConfigError, Ids, Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatType {
+    Private,
+    Groups,
+    Channels,
+    Bots,
+}
+
+/// Telegram flags can overlap. In particular a bot can also be a user.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ChatKind {
+    pub is_user: bool,
+    pub is_group: bool,
+    pub is_channel: bool,
+    pub is_bot: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct Scope {
+    pub include_ids: Ids,
+    pub exclude_ids: Ids,
+    pub include_folder_ids: Ids,
+}
+
+#[derive(Default, Clone)]
+pub struct FolderIncludeSnapshot {
+    pub global_ids: Ids,
+    pub private_ids: Ids,
+    pub group_ids: Ids,
+    pub channel_ids: Ids,
+}
+
+#[derive(Clone, Default)]
+pub struct AccountFilters {
+    pub chat_ids: Ids,
+    pub chat_types: Vec<ChatType>,
+    pub global: Scope,
+    pub private: Scope,
+    pub groups: Scope,
+    pub channels: Scope,
+    pub priority_chat_ids: Ids,
+    pub skip_media_chat_ids: Ids,
+    live: Arc<RwLock<Arc<FolderIncludeSnapshot>>>,
+}
+
+pub(crate) const FILTER_NAMES: [&str; 16] = [
+    "CHAT_IDS",
+    "CHAT_TYPES",
+    "INCLUDE_CHAT_IDS",
+    "EXCLUDE_CHAT_IDS",
+    "PRIVATE_INCLUDE_CHAT_IDS",
+    "PRIVATE_EXCLUDE_CHAT_IDS",
+    "GROUPS_INCLUDE_CHAT_IDS",
+    "GROUPS_EXCLUDE_CHAT_IDS",
+    "CHANNELS_INCLUDE_CHAT_IDS",
+    "CHANNELS_EXCLUDE_CHAT_IDS",
+    "INCLUDE_FOLDER_IDS",
+    "PRIVATE_INCLUDE_FOLDER_IDS",
+    "GROUPS_INCLUDE_FOLDER_IDS",
+    "CHANNELS_INCLUDE_FOLDER_IDS",
+    "PRIORITY_CHAT_IDS",
+    "SKIP_MEDIA_CHAT_IDS",
+];
+
+impl AccountFilters {
+    pub(crate) fn parse(env: &Env) -> Result<Self> {
+        let mut result = Self {
+            chat_types: vec![ChatType::Private, ChatType::Groups, ChatType::Channels],
+            ..Self::default()
+        };
+        for name in FILTER_NAMES {
+            let primary = match name {
+                "INCLUDE_CHAT_IDS" => "GLOBAL_INCLUDE_CHAT_IDS",
+                "EXCLUDE_CHAT_IDS" => "GLOBAL_EXCLUDE_CHAT_IDS",
+                "INCLUDE_FOLDER_IDS" => "GLOBAL_INCLUDE_FOLDER_IDS",
+                _ => name,
+            };
+            // Only a raw empty string falls back. Whitespace masks the alias.
+            let key = if env.raw(primary).is_empty() {
+                name
+            } else {
+                primary
+            };
+            if let Some(value) = env.get(key) {
+                result.set(name, key, value)?;
+            }
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn scoped(&self, index: usize, overrides: &BTreeMap<&str, &str>) -> Result<Self> {
+        // Each account has its own numbering even when an override explicitly
+        // chooses the same folder as another account.
+        let mut result = Self {
+            live: Default::default(),
+            ..self.clone()
+        };
+        for (&name, &value) in overrides {
+            let value = if value.eq_ignore_ascii_case("none") {
+                ""
+            } else {
+                value
+            };
+            result.set(name, &format!("TG_ACCOUNT_{index}_{name}"), value)?;
+        }
+        Ok(result)
+    }
+
+    fn set(&mut self, name: &str, key: &str, value: &str) -> Result<()> {
+        match name {
+            "CHAT_TYPES" => {
+                self.chat_types = csv(value)
+                    .map(|s| match s.to_lowercase().as_str() {
+                        "private" => Ok(ChatType::Private),
+                        "groups" => Ok(ChatType::Groups),
+                        "channels" => Ok(ChatType::Channels),
+                        "bots" => Ok(ChatType::Bots),
+                        _ => Err(ConfigError::invalid(
+                            key,
+                            "expected private, groups, channels or bots",
+                        )),
+                    })
+                    .collect::<Result<_>>()?
+            }
+            "CHAT_IDS" => self.chat_ids = ids(key, value)?,
+            "PRIORITY_CHAT_IDS" => self.priority_chat_ids = ids(key, value)?,
+            "SKIP_MEDIA_CHAT_IDS" => self.skip_media_chat_ids = ids(key, value)?,
+            _ => {
+                let (scope, suffix) = if let Some(k) = name.strip_prefix("PRIVATE_") {
+                    (&mut self.private, k)
+                } else if let Some(k) = name.strip_prefix("GROUPS_") {
+                    (&mut self.groups, k)
+                } else if let Some(k) = name.strip_prefix("CHANNELS_") {
+                    (&mut self.channels, k)
+                } else {
+                    (&mut self.global, name)
+                };
+                match suffix {
+                    "INCLUDE_CHAT_IDS" => scope.include_ids = ids(key, value)?,
+                    "EXCLUDE_CHAT_IDS" => scope.exclude_ids = ids(key, value)?,
+                    "INCLUDE_FOLDER_IDS" => scope.include_folder_ids = ids(key, value)?,
+                    _ => unreachable!("validated filter name"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn folder_settings(&self) -> [(&'static str, &Ids); 4] {
+        [
+            ("GLOBAL_INCLUDE_FOLDER_IDS", &self.global.include_folder_ids),
+            (
+                "PRIVATE_INCLUDE_FOLDER_IDS",
+                &self.private.include_folder_ids,
+            ),
+            ("GROUPS_INCLUDE_FOLDER_IDS", &self.groups.include_folder_ids),
+            (
+                "CHANNELS_INCLUDE_FOLDER_IDS",
+                &self.channels.include_folder_ids,
+            ),
+        ]
+    }
+
+    pub fn has_folder_include_filters(&self) -> bool {
+        self.folder_settings()
+            .iter()
+            .any(|(_, ids)| !ids.is_empty())
+    }
+    pub fn whitelist_mode(&self) -> bool {
+        !self.chat_ids.is_empty()
+    }
+
+    /// Publish one complete refresh. On a failed lookup leave the last snapshot intact.
+    pub fn update_folder_resolved_chat_ids(&self, next: FolderIncludeSnapshot) {
+        *self.live.write().unwrap() = Arc::new(next);
+    }
+    pub fn folder_snapshot(&self) -> Arc<FolderIncludeSnapshot> {
+        self.live.read().unwrap().clone()
+    }
+
+    pub fn should_backup_chat_type(&self, kind: ChatKind) -> bool {
+        self.chat_types.iter().any(|t| match t {
+            ChatType::Private => kind.is_user,
+            ChatType::Groups => kind.is_group,
+            ChatType::Channels => kind.is_channel,
+            ChatType::Bots => kind.is_bot,
+        })
+    }
+
+    pub fn explicitly_excluded(&self, id: i64, kind: ChatKind) -> bool {
+        self.global.exclude_ids.contains(&id)
+            || ((kind.is_user || kind.is_bot) && self.private.exclude_ids.contains(&id))
+            || (kind.is_group && self.groups.exclude_ids.contains(&id))
+            || (kind.is_channel && self.channels.exclude_ids.contains(&id))
+    }
+
+    pub fn should_backup_chat(&self, id: i64, kind: ChatKind) -> bool {
+        if self.whitelist_mode() {
+            return self.chat_ids.contains(&id);
+        }
+        if self.explicitly_excluded(id, kind) {
+            return false;
+        }
+        let live = self.live.read().unwrap();
+        for (applies, scope, resolved) in [
+            (true, &self.global, &live.global_ids),
+            (
+                kind.is_user || kind.is_bot,
+                &self.private,
+                &live.private_ids,
+            ),
+            (kind.is_group, &self.groups, &live.group_ids),
+            (kind.is_channel, &self.channels, &live.channel_ids),
+        ] {
+            if applies && (!scope.include_ids.is_empty() || !scope.include_folder_ids.is_empty()) {
+                return scope.include_ids.contains(&id) || resolved.contains(&id);
+            }
+        }
+        self.should_backup_chat_type(kind)
+    }
+
+    pub fn normalize_filter_ids(&mut self, existing: &Ids) -> (usize, usize) {
+        let mut counts = (0, 0);
+        for set in [
+            &mut self.chat_ids,
+            &mut self.priority_chat_ids,
+            &mut self.skip_media_chat_ids,
+            &mut self.global.include_ids,
+            &mut self.global.exclude_ids,
+            &mut self.private.include_ids,
+            &mut self.private.exclude_ids,
+            &mut self.groups.include_ids,
+            &mut self.groups.exclude_ids,
+            &mut self.channels.include_ids,
+            &mut self.channels.exclude_ids,
+        ] {
+            let (corrected, unresolved) = normalize_chat_ids(set, existing);
+            counts.0 += corrected;
+            counts.1 += unresolved;
+        }
+        counts
+    }
+}
+
+const MARK: i64 = 1_000_000_000_000;
+
+/// Keep exact, ambiguous and unknown IDs. Only a unique other spelling wins.
+pub fn normalize_chat_ids(set: &mut Ids, existing: &Ids) -> (usize, usize) {
+    let mut counts = (0, 0);
+    *set = std::mem::take(set)
+        .into_iter()
+        .map(|id| {
+            if existing.contains(&id) {
+                return id;
+            }
+            let bare = if id < -MARK { -(id + MARK) } else { id.abs() };
+            if bare > 0 {
+                let mut matches = [Some(bare), Some(-bare), (-MARK).checked_sub(bare)]
+                    .into_iter()
+                    .flatten()
+                    .filter(|x| existing.contains(x));
+                if let (Some(found), None) = (matches.next(), matches.next()) {
+                    counts.0 += 1;
+                    return found;
+                }
+            }
+            counts.1 += 1;
+            id
+        })
+        .collect();
+    counts
+}
+
+#[derive(Clone, Default)]
+pub struct TopicSkips(Arc<RwLock<BTreeMap<i64, Ids>>>);
+
+impl TopicSkips {
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
+        const KEY: &str = "SKIP_TOPIC_IDS";
+        let mut result = BTreeMap::<i64, Ids>::new();
+        for token in csv(raw) {
+            let (chat, topic) = token
+                .split_once(':')
+                .ok_or_else(|| ConfigError::invalid(KEY, "expected chat_id:topic_id"))?;
+            result
+                .entry(integer(KEY, chat)?)
+                .or_default()
+                .insert(integer(KEY, topic)?);
+        }
+        Ok(Self(Arc::new(RwLock::new(result))))
+    }
+
+    pub fn should_skip_topic(&self, chat: i64, topic: Option<i64>) -> bool {
+        self.0
+            .read()
+            .unwrap()
+            .get(&chat)
+            .is_some_and(|ids| ids.contains(&topic.unwrap_or(1)))
+    }
+
+    pub fn snapshot(&self) -> BTreeMap<i64, Ids> {
+        self.0.read().unwrap().clone()
+    }
+
+    pub(crate) fn normalize(&self, existing: &Ids) -> (usize, usize) {
+        let mut map = self.0.write().unwrap();
+        let mut counts = (0, 0);
+        for (mut id, topics) in std::mem::take(&mut *map) {
+            if !existing.contains(&id) {
+                if id > 0
+                    && let Some(marked) = (-MARK).checked_sub(id).filter(|x| existing.contains(x))
+                {
+                    counts.0 += 1;
+                    id = marked;
+                } else {
+                    counts.1 += 1;
+                }
+            }
+            map.entry(id).or_default().extend(topics);
+        }
+        counts
+    }
+}
