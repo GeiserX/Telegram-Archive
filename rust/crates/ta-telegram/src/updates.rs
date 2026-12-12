@@ -1,6 +1,7 @@
 use crate::{Backup, ChannelState, Error, PeerId, Result, cache, store::Store, tl};
 use grammers_client::sender::UpdatesReceiver;
 use grammers_session::{
+    Session,
     types::{UpdateState, UpdatesState},
     updates::{MessageBoxes, State, UpdateAndPeers, UpdatesLike},
 };
@@ -16,7 +17,10 @@ use tl::{
     enums::{Message, Update, Updates},
     types,
 };
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::{
+    sync::{Mutex, Notify, mpsc},
+    task::JoinHandle,
+};
 
 /// Ordinary deletions have no peer. Never apply them to channel IDs.
 #[derive(Debug)]
@@ -198,7 +202,7 @@ async fn persist(
     store: &std::sync::Weak<Store>,
     notify: &mpsc::Sender<Result<Wake>>,
     bytes: &[u8],
-    progress: Option<&Source>,
+    progress: &Source,
 ) -> bool {
     while !notify.is_closed() {
         let saved = {
@@ -211,8 +215,8 @@ async fn persist(
             let _ = notify.try_send(Ok(Wake::Journal));
             return true;
         }
-        if let Some(source) = progress {
-            let mut capture = source.lock().unwrap();
+        {
+            let mut capture = progress.lock().unwrap();
             capture.blocked = true;
             capture.progress.notify_one();
         }
@@ -233,6 +237,7 @@ const SLOT_BYTES: usize = 4096;
 const CAPTURE_SLOTS: usize = CAPTURE_BYTES / SLOT_BYTES;
 
 type Source = Arc<std::sync::Mutex<Capture>>;
+type Wakes = Arc<Mutex<mpsc::Receiver<Result<Wake>>>>;
 
 struct Capture {
     input: mpsc::Receiver<UpdatesLike>,
@@ -241,7 +246,9 @@ struct Capture {
     remaining: usize,
     sent: usize,
     written: usize,
+    lossy_sender: bool,
     possible_loss: bool,
+    loss: Arc<Notify>,
     failed: bool,
     blocked: bool,
     closed: bool,
@@ -253,7 +260,8 @@ impl Capture {
     fn start(
         input: mpsc::Receiver<UpdatesLike>,
         notify: mpsc::Sender<Result<Wake>>,
-    ) -> (Source, mpsc::Receiver<UpdatesLike>) {
+        lossy_sender: bool,
+    ) -> (Source, mpsc::Receiver<UpdatesLike>, JoinHandle<()>) {
         let (output, live) = mpsc::channel(CAPTURE_SLOTS);
         let capture = Arc::new(std::sync::Mutex::new(Self {
             input,
@@ -262,7 +270,9 @@ impl Capture {
             remaining: CAPTURE_BYTES,
             sent: 0,
             written: 0,
+            lossy_sender,
             possible_loss: false,
+            loss: Arc::default(),
             failed: false,
             blocked: false,
             closed: false,
@@ -270,7 +280,7 @@ impl Capture {
             notify: notify.clone(),
         }));
         let pump = capture.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut closed = pin!(notify.closed());
             poll_fn(|cx| {
                 loop {
@@ -293,7 +303,7 @@ impl Capture {
             })
             .await;
         });
-        (capture, live)
+        (capture, live, task)
     }
 
     fn stop(&mut self) {
@@ -301,12 +311,13 @@ impl Capture {
         self.input.close();
         self.output = None;
         self.progress.notify_one();
+        self.loss.notify_one();
         // The sticky flag also covers a full notification channel.
         let _ = self.notify.try_send(Err(Error::Stopped));
     }
 
     fn check(&self) -> Result<()> {
-        if self.failed || self.possible_loss || self.input.capacity() == 0 {
+        if self.failed || self.possible_loss || (self.lossy_sender && self.input.capacity() == 0) {
             return Err(Error::Stopped);
         }
         Ok(())
@@ -319,8 +330,9 @@ impl Capture {
     fn push(&mut self, update: UpdatesLike) {
         // A dequeue returns one permit. A full queue immediately before
         // the dequeue may have dropped a send, even if we now see a slot.
-        if self.input.capacity() <= 1 {
+        if self.lossy_sender && self.input.capacity() <= 1 {
             self.possible_loss = true;
+            self.loss.notify_one();
             self.progress.notify_one();
         }
         // A vector of small TL constructors can occupy much more space
@@ -373,6 +385,25 @@ impl Capture {
     }
 }
 
+// There is one consumer, first attach and then batch. A dedicated wake
+// interrupts even a pending receiver creation, cache write or retry timer.
+// The sticky check also covers a cancelled waiter and simultaneous readiness.
+async fn while_healthy<T>(source: &Source, work: impl Future<Output = Result<T>>) -> Result<T> {
+    let loss = source.lock().unwrap().loss.clone();
+    let mut stopped = pin!(loss.notified());
+    let mut work = pin!(work);
+    poll_fn(|cx| {
+        if stopped.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(Error::Stopped));
+        }
+        source.lock().unwrap().check()?;
+        let result = work.as_mut().poll(cx);
+        source.lock().unwrap().check()?;
+        result
+    })
+    .await
+}
+
 // Never await the live receiver while holding the intake lock. During the
 // dialog walk there may be no receiver for minutes. Spill passive envelopes
 // beyond the memory limit and keep their order relative to RPC responses.
@@ -394,16 +425,31 @@ impl Original {
 struct Intake {
     heads: Baseline,
     queue: VecDeque<Original>,
-    closed: bool,
 }
 
 #[derive(Clone)]
 struct Relay {
     #[cfg(test)]
     after_commit: Option<(Arc<Notify>, Arc<Notify>)>,
+    #[cfg(test)]
+    reading_spill: Option<(Arc<Notify>, Arc<Notify>)>,
     capture: Source,
     intake: Arc<Mutex<Intake>>,
     changed: Arc<Notify>,
+}
+
+// A cancelled or panicking writer must wake the seed/drain waiter and
+// the forwarder too. Construct this before spawning so even an unpolled
+// writer reports its exit.
+struct WriterExit(Relay);
+
+impl Drop for WriterExit {
+    fn drop(&mut self) {
+        let mut capture = self.0.capture.lock().unwrap();
+        capture.closed = true;
+        capture.progress.notify_one();
+        self.0.changed.notify_one();
+    }
 }
 
 impl Relay {
@@ -418,6 +464,8 @@ impl Relay {
         let relay = Self {
             #[cfg(test)]
             after_commit: None,
+            #[cfg(test)]
+            reading_spill: None,
             capture,
             changed: Arc::default(),
             intake: Arc::new(Mutex::new(Intake {
@@ -425,9 +473,10 @@ impl Relay {
                 ..Default::default()
             })),
         };
-        let worker = relay.clone();
+        let exit = WriterExit(relay.clone());
         let journal = Arc::downgrade(store);
         let writer = tokio::spawn(async move {
+            let worker = &exit.0;
             let mut closed = pin!(notify.closed());
             while let Some(update) = poll_fn(|cx| {
                 if closed.as_mut().poll(cx).is_ready() {
@@ -443,7 +492,7 @@ impl Relay {
                     break;
                 }
                 if let Some(bytes) = state.heads.covered(&update)
-                    && !persist(&journal, &notify, &bytes, Some(&worker.capture)).await
+                    && !persist(&journal, &notify, &bytes, &worker.capture).await
                 {
                     break;
                 }
@@ -465,17 +514,12 @@ impl Relay {
                 capture.progress.notify_one();
                 worker.changed.notify_one();
             }
-            worker.intake.lock().await.closed = true;
-            worker.changed.notify_one();
-            let mut capture = worker.capture.lock().unwrap();
-            capture.closed = true;
-            capture.progress.notify_one();
         });
         (relay, writer)
     }
 
-    // There is one waiter before attach. Do not wait on the intake mutex:
-    // the writer can be retrying under that lock when loss is detected.
+    // A seed or shutdown has one waiter. Avoid the intake mutex here
+    // because the writer can be retrying under that lock when loss occurs.
     async fn wait_for(&self, captured: usize) -> Result<()> {
         loop {
             let progress = {
@@ -520,7 +564,7 @@ impl Relay {
                 let mut state = self.intake.lock().await;
                 match state.queue.pop_front() {
                     Some(original) => original,
-                    None if state.closed => return,
+                    None if self.capture.lock().unwrap().closed => return,
                     None => {
                         drop(state);
                         self.changed.notified().await;
@@ -537,6 +581,11 @@ impl Relay {
                     let Some(store) = journal.upgrade() else {
                         return;
                     };
+                    #[cfg(test)]
+                    if let Some((reached, resume)) = &self.reading_spill {
+                        reached.notify_one();
+                        resume.notified().await;
+                    }
                     if let Ok(update) = Original::read(&store, id).await {
                         if store.discard_original(id).await.is_err() {
                             // Never refund a spill that may still occupy storage.
@@ -558,16 +607,46 @@ impl Relay {
     }
 }
 
-type Commit = tokio::task::JoinHandle<Result<()>>;
+type Commit = JoinHandle<Result<()>>;
+
+fn add_channels(state: &mut UpdatesState, channels: &[ChannelState]) -> Result<HashMap<i64, i32>> {
+    let mut known: HashSet<_> = state.channels.iter().map(|c| c.id).collect();
+    let mut added = HashMap::new();
+    for c in channels {
+        if known.insert(c.id) {
+            if PeerId::channel(c.id).is_none() || c.pts <= 0 {
+                return Err(Error::Invalid("channel state"));
+            }
+            state.channels.push(c.clone());
+            added.insert(c.id, c.pts);
+        }
+    }
+    Ok(added)
+}
 
 // Keep the task across listen cancellation. The durable guard precedes the
 // scan. Only a second snapshot taken AFTER SQLite commits can include every
 // send accepted during that commit, even if the pump has not run yet.
-fn start_commit(store: &Arc<Store>, state: UpdatesState, added: Baseline, relay: Relay) -> Commit {
+fn start_commit(store: &Arc<Store>, channels: &[ChannelState], relay: Relay) -> Commit {
     let store = Arc::clone(store);
+    let channels = channels.to_vec();
     tokio::spawn(async move {
-        let ids: Vec<_> = added.channels.keys().copied().collect();
+        // Do this before even reading the checkpoint. Cancellation or a
+        // failed read must not let a retry on reopen skip a captured delete.
+        let ids: Vec<_> = channels
+            .iter()
+            .filter(|c| PeerId::channel(c.id).is_some() && c.pts > 0)
+            .map(|c| c.id)
+            .collect();
         store.guard_channels(&ids).await.map_err(|_| Error::Store)?;
+        let mut state = store.updates_state().await.map_err(|_| Error::Store)?;
+        let added = Baseline {
+            account: 0,
+            channels: add_channels(&mut state, &channels)?,
+        };
+        if added.channels.is_empty() {
+            return relay.capture.lock().unwrap().check();
+        }
         let captured = relay.capture.lock().unwrap().snapshot()?;
         {
             let mut intake = relay.seed_intake(captured).await?;
@@ -596,8 +675,9 @@ fn start_commit(store: &Arc<Store>, state: UpdatesState, added: Baseline, relay:
         let result = async {
             let through_commit = relay.capture.lock().unwrap().snapshot()?;
             relay.wait_for(through_commit).await?;
-            relay.capture.lock().unwrap().check()?;
-            store.finish_channels(&ids).await.map_err(|_| Error::Store)
+            // Late covered events can arrive even during attachment and
+            // live delivery. Only shutdown can retire the guard safely.
+            relay.capture.lock().unwrap().check()
         }
         .await;
         if result.is_err() {
@@ -608,9 +688,13 @@ fn start_commit(store: &Arc<Store>, state: UpdatesState, added: Baseline, relay:
 }
 
 pub(crate) struct Inbox {
+    #[cfg(test)]
+    before_checkpoint: Option<(Arc<Notify>, Arc<Notify>)>,
     live: mpsc::Receiver<UpdatesLike>,
     capture: Source,
-    writer: Option<tokio::task::JoinHandle<()>>,
+    pump: JoinHandle<()>,
+    writer: Option<JoinHandle<()>>,
+    forwarder: Option<JoinHandle<()>>,
     store: Option<Arc<Store>>,
     baseline: Baseline,
     early: Vec<Vec<u8>>,
@@ -619,22 +703,36 @@ pub(crate) struct Inbox {
     commit: Option<Commit>,
     relay: Option<Relay>,
     notify: mpsc::Sender<Result<Wake>>,
-    late: mpsc::Receiver<Result<Wake>>,
+    late: Wakes,
 }
 
 impl Inbox {
+    #[cfg(test)]
     pub(crate) fn new(input: mpsc::Receiver<UpdatesLike>) -> Self {
+        Self::from_input(input, None)
+    }
+
+    pub(crate) fn durable(input: mpsc::Receiver<UpdatesLike>, store: Arc<Store>) -> Self {
+        Self::from_input(input, Some(store))
+    }
+
+    fn from_input(input: mpsc::Receiver<UpdatesLike>, store: Option<Arc<Store>>) -> Self {
         let (notify, late) = mpsc::channel(1);
-        let (capture, live) = Capture::start(input, notify.clone());
+        // Only synthetic memory sessions have a backpressured sender.
+        let (capture, live, pump) = Capture::start(input, notify.clone(), store.is_some());
         Self {
+            #[cfg(test)]
+            before_checkpoint: None,
             capture,
             live,
             commit: None,
+            pump,
             writer: None,
+            forwarder: None,
             relay: None,
             notify,
-            late,
-            store: None,
+            late: Arc::new(Mutex::new(late)),
+            store,
             baseline: Baseline::default(),
             early: Vec::new(),
             held: Vec::new(),
@@ -642,11 +740,8 @@ impl Inbox {
         }
     }
 
-    pub(crate) fn durable(live: mpsc::Receiver<UpdatesLike>, store: Arc<Store>) -> Self {
-        Self {
-            store: Some(store),
-            ..Self::new(live)
-        }
+    pub(crate) fn check(&self) -> Result<()> {
+        self.capture.lock().unwrap().check()
     }
 
     pub(crate) fn start_relay(&mut self) {
@@ -671,6 +766,9 @@ impl Inbox {
 
     // Called only for accounts with no checkpoint before the pool started.
     pub(crate) async fn initialize(&mut self, backup: Backup<'_>) -> Result<()> {
+        if let Some(store) = &self.store {
+            store.begin_capture(true).await.map_err(|_| Error::Store)?;
+        }
         let mut state = backup
             .session
             .updates_state()
@@ -694,12 +792,20 @@ impl Inbox {
             self.retain_early(update);
         }
         if let Some(store) = &self.store {
+            #[cfg(test)]
+            if let Some((reached, resume)) = &self.before_checkpoint {
+                reached.notify_one();
+                resume.notified().await;
+            }
             store
                 .initialize(&state, &self.early)
                 .await
                 .map_err(|_| Error::Store)?;
             self.early.clear();
             self.start_relay();
+            let prefix = self.capture.lock().unwrap().snapshot()?;
+            self.relay.as_ref().unwrap().wait_for(prefix).await?;
+            self.check()?;
         } else {
             // The synthetic in-memory session has no backing database.
             backup
@@ -731,15 +837,46 @@ impl Inbox {
         Ok(())
     }
 
-    pub(crate) async fn shutdown(&mut self) -> Result<()> {
-        // Let the writer finish the guarded prefix before closing it.
-        // A blocked writer signals wait_for and stops retrying on close.
+    // The runner has stopped. Seal the input, including accepted sends the
+    // pump has not polled. Keep the wake receiver open even after Listener
+    // drops, so the writer can finish independently of live forwarding.
+    pub(crate) async fn shutdown_after(&mut self, runner: Result<()>) -> Result<()> {
         let seed = self.finish_seed().await;
-        self.late.close();
-        if let Some(writer) = self.writer.take() {
-            writer.await.map_err(|_| Error::Stopped)?;
+        let prefix = {
+            let mut capture = self.capture.lock().unwrap();
+            capture.input.close();
+            let prefix = capture.snapshot();
+            capture.output = None;
+            prefix
+        };
+        let drain = match (&self.relay, prefix) {
+            (Some(relay), Ok(count)) => relay.wait_for(count).await,
+            (_, result) => result.map(|_| ()),
+        };
+
+        // Join every task even on seed, runner or persistence failure.
+        self.late.lock().await.close();
+        let mut joined = (&mut self.pump).await;
+        for task in [&mut self.writer, &mut self.forwarder]
+            .into_iter()
+            .flatten()
+        {
+            joined = joined.and(task.await);
         }
-        seed
+        runner?;
+        seed?;
+        drain?;
+        joined.map_err(|_| Error::Stopped)?;
+        self.check()?;
+        if let (Some(store), Some(relay)) = (&self.store, &self.relay) {
+            let intake = relay.intake.lock().await;
+            let ids: Vec<_> = intake.heads.channels.keys().copied().collect();
+            store
+                .finish_startup(intake.heads.account > 0, &ids)
+                .await
+                .map_err(|_| Error::Store)?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn seed(
@@ -747,38 +884,30 @@ impl Inbox {
         backup: Backup<'_>,
         channels: &[ChannelState],
     ) -> Result<()> {
+        if self.forwarder.is_some() {
+            return Err(Error::Invalid("second listener"));
+        }
         self.finish_seed().await?;
+        if self.store.is_some() && self.relay.is_none() {
+            self.start_relay();
+        }
+        if let (Some(store), Some(relay)) = (&self.store, &self.relay) {
+            if channels.is_empty() {
+                return self.check();
+            }
+            self.commit = Some(start_commit(store, channels, relay.clone()));
+            return self.finish_seed().await;
+        }
+
         let mut state = backup
             .session
             .updates_state()
             .await
             .map_err(|_| Error::Store)?;
-        let mut known: HashSet<_> = state.channels.iter().map(|c| c.id).collect();
-        let mut added = HashMap::new();
-        for c in channels {
-            if known.insert(c.id) {
-                if PeerId::channel(c.id).is_none() || c.pts <= 0 {
-                    return Err(Error::Invalid("channel state"));
-                }
-                state.channels.push(c.clone());
-                added.insert(c.id, c.pts);
-            }
-        }
+        let added = add_channels(&mut state, channels)?;
         if added.is_empty() && self.baseline.account == 0 && self.baseline.channels.is_empty() {
             return self.capture.lock().unwrap().check();
         }
-        if self.store.is_some() && self.relay.is_none() {
-            self.start_relay();
-        }
-        if let (Some(store), Some(relay)) = (&self.store, &self.relay) {
-            let heads = Baseline {
-                account: 0,
-                channels: added,
-            };
-            self.commit = Some(start_commit(store, state, heads, relay.clone()));
-            return self.finish_seed().await;
-        }
-
         self.capture.lock().unwrap().snapshot()?;
         for _ in 0..self.live.len() {
             let Ok(update) = self.live.try_recv() else {
@@ -829,51 +958,60 @@ impl Inbox {
         // grammers takes its input by value before it awaits another
         // checkpoint read. Give it a disposable channel until that succeeds.
         let (tx, rx) = mpsc::channel(1);
-        let receiver = create(rx).await.map_err(|_| Error::Store)?;
-        let Self {
-            mut live,
-            capture,
-            early,
-            held,
-            notify,
-            late,
-            store,
-            baseline,
-            relay,
-            ..
-        } = slot.take().ok_or(Error::Invalid("second listener"))?;
-        let queued = early.into_iter().map(|bytes| (0, bytes)).collect();
+        let inbox = slot.as_mut().ok_or(Error::Invalid("second listener"))?;
+        if inbox.forwarder.is_some() {
+            return Err(Error::Invalid("second listener"));
+        }
+        let capture = inbox.capture.clone();
+        let receiver = while_healthy(&capture, async {
+            create(rx).await.map_err(|_| Error::Store)
+        })
+        .await?;
+        if inbox.store.is_some() && inbox.relay.is_none() {
+            inbox.start_relay();
+        }
+        let queued = std::mem::take(&mut inbox.early)
+            .into_iter()
+            .map(|bytes| (0, bytes))
+            .collect();
+        let held = std::mem::take(&mut inbox.held);
+        let baseline = std::mem::take(&mut inbox.baseline);
+        let mut live = std::mem::replace(&mut inbox.live, mpsc::channel(1).1);
+        let relay = inbox.relay.clone();
+        let notify = inbox.notify.clone();
+        let late = inbox.late.clone();
+        let store = inbox.store.clone();
         let journal = store.as_ref().map(Arc::downgrade);
         let source = capture.clone();
-        tokio::spawn(async move {
+        inbox.forwarder = Some(tokio::spawn(async move {
             for update in held {
                 if tx.send(update).await.is_err() {
                     return;
                 }
             }
-            if let (Some(relay), Some(weak)) = (relay, journal.as_ref()) {
-                relay.forward(tx, weak.clone(), notify).await;
+            if let (Some(relay), Some(weak)) = (relay, journal) {
+                relay.forward(tx, weak, notify).await;
                 return;
             }
             while let Some(update) = live.recv().await {
-                // An event may trail the GetState/dialog reply even after the
-                // drain. Journal it before grammers can discard it as old.
-                if let Some(bytes) = baseline.covered(&update) {
-                    if let Some(weak) = &journal {
-                        if !persist(weak, &notify, &bytes, None).await {
-                            return;
-                        }
-                    } else if notify.send(Ok(Wake::Memory(bytes))).await.is_err() {
-                        return;
-                    }
+                if let Some(bytes) = baseline.covered(&update)
+                    && notify.send(Ok(Wake::Memory(bytes))).await.is_err()
+                {
+                    return;
                 }
                 if tx.send(update).await.is_err() {
                     break;
                 }
                 source.lock().unwrap().release();
             }
-        });
+        }));
+        // Keep all durable tasks in the account, including after Listener
+        // drops. Memory-only sessions have no store or shutdown owner.
+        if store.is_none() {
+            slot.take();
+        }
         Ok(Listener {
+            delivered: false,
             capture,
             receiver,
             backup,
@@ -900,18 +1038,25 @@ pub struct Listener<'a> {
     store: Option<Arc<Store>>,
     replay: bool,
     early: VecDeque<(i64, Vec<u8>)>,
-    late: mpsc::Receiver<Result<Wake>>,
+    late: Wakes,
     pending: Option<UpdateAndPeers>,
+    delivered: bool,
 }
 
 impl Listener<'_> {
     /// Repeats the current batch until ack succeeds, including after cancellation.
     pub async fn batch(&mut self) -> Result<&UpdateAndPeers> {
+        if !self.delivered {
+            let capture = self.capture.clone();
+            while_healthy(&capture, self.prepare()).await?;
+            self.delivered = true;
+        }
+        Ok(self.pending.as_ref().unwrap())
+    }
+
+    async fn prepare(&mut self) -> Result<()> {
         let mut failures = 0;
         while self.pending.is_none() {
-            if self.capture.lock().unwrap().failed {
-                return Err(Error::Stopped);
-            }
             // Read one row at a time. Keep a failed read retryable and avoid
             // an extra SQLite query on ordinary live batches once drained.
             if self.replay && self.early.is_empty() {
@@ -928,8 +1073,9 @@ impl Listener<'_> {
             // A covered deletion must wake a listener waiting in next(), even
             // when grammers suppresses the only event on the live connection.
             let mut next = pin!(self.receiver.next());
+            let mut late = self.late.lock().await;
             let result = poll_fn(|cx| {
-                if let Poll::Ready(Some(item)) = self.late.poll_recv(cx) {
+                if let Poll::Ready(Some(item)) = late.poll_recv(cx) {
                     return Poll::Ready(Ok(Some(item)));
                 }
                 next.as_mut().poll(cx).map(|result| {
@@ -940,6 +1086,7 @@ impl Listener<'_> {
                 })
             })
             .await;
+            drop(late);
             match result {
                 Ok(Some(item)) => {
                     // A successful retry can be coalesced with the error
@@ -960,13 +1107,12 @@ impl Listener<'_> {
             }
         }
         let batch = self.pending.as_ref().unwrap();
-        cache(self.backup.session, &batch.1, &batch.2).await?;
-        Ok(batch)
+        cache(self.backup.session, &batch.1, &batch.2).await
     }
 
     /// Call only after all effects of the current batch have been committed.
     pub async fn ack(&mut self) -> Result<()> {
-        if self.pending.is_none() {
+        if !self.delivered {
             return Err(Error::Invalid("no pending batch"));
         }
         if let Some((id, _)) = self.early.front() {
@@ -981,6 +1127,7 @@ impl Listener<'_> {
                 .map_err(|_| Error::Store)?;
         }
         self.pending = None;
+        self.delivered = false;
         Ok(())
     }
 }
@@ -990,7 +1137,7 @@ mod tests {
     use super::*;
     use crate::{Retry, Wire, store};
     use grammers_client::sender::{SenderPool, UpdatesConfiguration};
-    use grammers_session::{BoxFuture, Session, storages::erase};
+    use grammers_session::{BoxFuture, storages::erase};
     use std::time::Duration;
 
     struct Head;
@@ -1054,12 +1201,334 @@ mod tests {
             still_unread_count: 0,
             pts: 42,
         };
-        let UpdatesLike::Updates(raw) = envelope(vec![new.into(), read.into()]) else {
+        let UpdatesLike::Updates(raw) = envelope(vec![read.into(), new.into()]) else {
             unreachable!()
         };
         let (events, _, _) = decode(&raw.to_bytes()).unwrap();
         assert!(matches!(&events[0].0, Update::NewChannelMessage(_)));
         assert!(matches!(&events[1].0, Update::ReadChannelInbox(_)));
+    }
+
+    fn local_backup(session: &crate::ErasedSession) -> Backup<'_> {
+        Backup {
+            wire: &Head,
+            session,
+            retry: Retry::ONCE,
+            account: None,
+        }
+    }
+
+    // No yield between the successful sends and the dropped deletion.
+    fn overflow(tx: &mpsc::Sender<UpdatesLike>) {
+        for _ in 0..tx.max_capacity() {
+            tx.try_send(envelope(vec![deletion(1, 43)])).unwrap();
+        }
+        assert!(matches!(
+            tx.try_send(envelope(vec![deletion(2, 42), channel_deletion(2, 4)])),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn interrupted_discovery_recovers_unseen_channels_without_replacing_known_pts() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("discovery");
+        {
+            let db = store::open(&dir, true).await.unwrap();
+            db.set_update_state(UpdateState::Channel { id: 1, pts: 8 })
+                .await
+                .unwrap();
+            db.begin_capture(true).await.unwrap();
+            // Stop before GetState or the first list of channel IDs.
+        }
+        {
+            let db = Arc::new(store::open(&dir, false).await.unwrap());
+            db.begin_capture(false).await.unwrap();
+            let session = erase(db.clone());
+            let (_tx, rx) = mpsc::channel(4);
+            let mut inbox = Inbox::durable(rx, db);
+            inbox
+                .seed(
+                    local_backup(&*session),
+                    &[
+                        ChannelState { id: 1, pts: 9 },
+                        ChannelState { id: 2, pts: 4 },
+                    ],
+                )
+                .await
+                .unwrap();
+            inbox.shutdown_after(Ok(())).await.unwrap();
+        }
+        let db = store::open(&dir, false).await.unwrap();
+        let state = db.updates_state().await.unwrap();
+        assert_eq!((state.pts, state.date, state.seq), (1, 1, 0));
+        assert_eq!(
+            state.channels,
+            [
+                ChannelState { id: 1, pts: 8 },
+                ChannelState { id: 2, pts: 1 },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn first_checkpoint_protects_both_sides_of_the_commit() {
+        let root = tempfile::tempdir().unwrap();
+        for lose in [false, true] {
+            let dir = root.path().join(if lose { "loss" } else { "saved" });
+            {
+                let db = Arc::new(store::open(&dir, true).await.unwrap());
+                let session = erase(db.clone());
+                let (tx, rx) = mpsc::channel(4);
+                let mut inbox = Inbox::durable(rx, db.clone());
+                let reached = Arc::new(Notify::new());
+                let resume = Arc::new(Notify::new());
+                inbox.before_checkpoint = Some((reached.clone(), resume.clone()));
+                let capture = inbox.capture.clone();
+                let (result, ()) = tokio::join!(inbox.initialize(local_backup(&*session)), async {
+                    reached.notified().await;
+                    if lose {
+                        capture.lock().unwrap().remaining = 0;
+                    }
+                    tx.try_send(envelope(vec![deletion(1, 42)])).unwrap();
+                    resume.notify_one();
+                });
+                assert_eq!(db.updates_state().await.unwrap().pts, 42);
+                if lose {
+                    assert!(matches!(result, Err(Error::Stopped)));
+                    assert!(matches!(
+                        inbox.shutdown_after(Ok(())).await,
+                        Err(Error::Stopped)
+                    ));
+                } else {
+                    result.unwrap();
+                    assert!(db.pending().await.unwrap().is_some());
+                    inbox.shutdown_after(Ok(())).await.unwrap();
+                }
+            }
+            let db = store::open(&dir, false).await.unwrap();
+            assert_eq!(
+                db.updates_state().await.unwrap().pts,
+                if lose { 1 } else { 42 }
+            );
+            assert_eq!(db.pending().await.unwrap().is_none(), lose);
+        }
+    }
+
+    #[tokio::test]
+    async fn loss_wakes_pending_attach_and_rewinds_even_after_successful_seed() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("attach");
+        {
+            let db = Arc::new(store::open(&dir, true).await.unwrap());
+            let session = erase(db.clone());
+            let backup = local_backup(&*session);
+            let (tx, rx) = mpsc::channel(2);
+            let mut inbox = Inbox::durable(rx, db);
+            inbox.initialize(backup).await.unwrap();
+            inbox
+                .seed(backup, &[ChannelState { id: 2, pts: 4 }])
+                .await
+                .unwrap();
+            let mut slot = Some(inbox);
+            let started = Notify::new();
+            let (result, ()) = tokio::join!(
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    Inbox::attach(&mut slot, backup, |_| {
+                        started.notify_one();
+                        std::future::pending::<std::result::Result<UpdatesReceiver, ()>>()
+                    })
+                ),
+                async {
+                    started.notified().await;
+                    overflow(&tx);
+                }
+            );
+            assert!(matches!(result.unwrap(), Err(Error::Stopped)));
+            assert!(matches!(
+                slot.as_mut().unwrap().shutdown_after(Ok(())).await,
+                Err(Error::Stopped)
+            ));
+        }
+        let db = store::open(&dir, false).await.unwrap();
+        let state = db.updates_state().await.unwrap();
+        assert_eq!(state.pts, 1);
+        assert_eq!(state.channels, [ChannelState { id: 2, pts: 1 }]);
+    }
+
+    #[tokio::test]
+    async fn waiting_batch_wakes_on_loss_without_a_journal_row() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Arc::new(store::open(&root.path().join("wait"), true).await.unwrap());
+        let pool = SenderPool::new(db.clone(), 1);
+        let session = pool.handle.session;
+        let (tx, rx) = mpsc::channel(2);
+        let mut inbox = Inbox::durable(rx, db);
+        inbox.start_relay();
+        let mut slot = Some(inbox);
+        let mut listener = Inbox::attach(&mut slot, local_backup(&*session), |rx| {
+            UpdatesReceiver::create(
+                pool.handle.thin,
+                session.clone(),
+                rx,
+                UpdatesConfiguration { catch_up: true },
+            )
+        })
+        .await
+        .unwrap();
+        // Prevent both forwarding and journal writes. Only the loss
+        // notification can wake next() while the runner is held idle.
+        let relay = slot.as_ref().unwrap().relay.as_ref().unwrap();
+        let _blocked = relay.intake.lock().await;
+        listener.replay = false;
+        let (result, ()) = tokio::join!(
+            biased;
+            tokio::time::timeout(Duration::from_secs(5), listener.batch()),
+            async { overflow(&tx) }
+        );
+        assert!(matches!(result.unwrap(), Err(Error::Stopped)));
+        drop(pool.runner);
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_spill_and_drains_after_listener_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("attached");
+        {
+            let db = Arc::new(store::open(&dir, true).await.unwrap());
+            let pool = SenderPool::new(db.clone(), 1);
+            let session = pool.handle.session;
+            let backup = local_backup(&*session);
+            let (tx, rx) = mpsc::channel(4);
+            let mut inbox = Inbox::durable(rx, db.clone());
+            inbox.initialize(backup).await.unwrap();
+            let reached = Arc::new(Notify::new());
+            let resume = Arc::new(Notify::new());
+            let relay = inbox.relay.as_mut().unwrap();
+            relay.reading_spill = Some((reached.clone(), resume.clone()));
+            // Replace one charged original with its actual SQLite spill.
+            tx.try_send(envelope(vec![deletion(1, 43)])).unwrap();
+            relay.wait_for(1).await.unwrap();
+            {
+                let mut intake = relay.intake.lock().await;
+                let Original::Memory(original) = intake.queue.pop_front().unwrap() else {
+                    unreachable!()
+                };
+                let UpdatesLike::Updates(raw) = *original else {
+                    unreachable!()
+                };
+                intake
+                    .queue
+                    .push_back(Original::Spilled(db.spill(&raw.to_bytes()).await.unwrap()));
+            }
+            let mut slot = Some(inbox);
+            let listener = Inbox::attach(&mut slot, backup, |rx| {
+                UpdatesReceiver::create(
+                    pool.handle.thin,
+                    session.clone(),
+                    rx,
+                    UpdatesConfiguration { catch_up: true },
+                )
+            })
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), reached.notified())
+                .await
+                .unwrap();
+            drop(listener);
+            tx.try_send(envelope(vec![deletion(2, 42)])).unwrap();
+            {
+                let notify = slot.as_ref().unwrap().notify.clone();
+                let mut shutdown = pin!(slot.as_mut().unwrap().shutdown_after(Ok(())));
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown => panic!("spill still holds the store"),
+                    result = tokio::time::timeout(Duration::from_secs(5), notify.closed()) => result.unwrap(),
+                }
+                resume.notify_one();
+                tokio::time::timeout(Duration::from_secs(5), shutdown)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert!(
+                slot.as_ref()
+                    .unwrap()
+                    .forwarder
+                    .as_ref()
+                    .unwrap()
+                    .is_finished()
+            );
+            drop(pool.runner);
+        }
+        let db = store::open(&dir, false).await.unwrap();
+        assert_eq!(db.updates_state().await.unwrap().pts, 42);
+        assert!(db.pending().await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn cancelled_drain_leaves_both_guards_armed() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cancel-drain");
+        {
+            let db = Arc::new(store::open(&dir, true).await.unwrap());
+            let session = erase(db.clone());
+            let backup = local_backup(&*session);
+            let (tx, rx) = mpsc::channel(4);
+            let mut inbox = Inbox::durable(rx, db);
+            inbox.initialize(backup).await.unwrap();
+            inbox
+                .seed(backup, &[ChannelState { id: 2, pts: 4 }])
+                .await
+                .unwrap();
+            let relay = inbox.relay.as_ref().unwrap().clone();
+            let _blocked = relay.intake.lock().await;
+            tx.try_send(envelope(vec![deletion(1, 42), channel_deletion(2, 4)]))
+                .unwrap();
+            tokio::select! {
+                biased;
+                _ = inbox.shutdown_after(Ok(())) => panic!("writer still blocked"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(relay.capture.lock().unwrap().written, 0);
+            // Dropping the consuming shutdown future drops the inbox.
+            drop(inbox);
+        }
+        let db = store::open(&dir, false).await.unwrap();
+        let state = db.updates_state().await.unwrap();
+        assert_eq!(state.pts, 1);
+        assert_eq!(state.channels, [ChannelState { id: 2, pts: 1 }]);
+    }
+
+    #[tokio::test]
+    async fn blocked_shutdown_reports_failure_and_keeps_recovery_point() {
+        use sqlx::Connection;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("write-error");
+        {
+            let db = Arc::new(store::open(&dir, true).await.unwrap());
+            let session = erase(db.clone());
+            let (tx, rx) = mpsc::channel(4);
+            let mut inbox = Inbox::durable(rx, db);
+            inbox.initialize(local_backup(&*session)).await.unwrap();
+            let mut sql = sqlx::SqliteConnection::connect_with(
+                &sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("session.sqlite")),
+            )
+            .await
+            .unwrap();
+            sqlx::query("CREATE TRIGGER blocked BEFORE INSERT ON startup BEGIN SELECT RAISE(ABORT,'test'); END")
+                .execute(&mut sql).await.unwrap();
+            tx.try_send(envelope(vec![deletion(1, 42)])).unwrap();
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), inbox.shutdown_after(Ok(())))
+                    .await
+                    .unwrap(),
+                Err(Error::Store)
+            ));
+        }
+        let db = store::open(&dir, false).await.unwrap();
+        assert_eq!(db.updates_state().await.unwrap().pts, 1);
     }
 
     #[tokio::test]
@@ -1111,30 +1580,28 @@ mod tests {
         ));
         assert!(matches!(inbox.seed(backup, &[]).await, Err(Error::Stopped)));
         assert!(db.updates_state().await.unwrap().channels.is_empty());
-        inbox.shutdown().await.unwrap();
+        assert!(matches!(
+            inbox.shutdown_after(Ok(())).await,
+            Err(Error::Stopped)
+        ));
     }
 
     // Pause the real commit worker while it still owns the intake mutex.
     // The pump remains independent and can accept sends at this boundary.
     async fn paused_seed(db: &Arc<Store>, inbox: &mut Inbox) -> Arc<Notify> {
-        let state = UpdatesState {
+        db.set_update_state(UpdateState::All(UpdatesState {
             pts: 42,
-            channels: vec![
-                ChannelState { id: 1, pts: 8 },
-                ChannelState { id: 2, pts: 4 },
-            ],
+            channels: vec![ChannelState { id: 1, pts: 8 }],
             ..Default::default()
-        };
-        let heads = Baseline {
-            account: 0,
-            channels: HashMap::from([(2, 4)]),
-        };
+        }))
+        .await
+        .unwrap();
         let reached = Arc::new(Notify::new());
         let resume = Arc::new(Notify::new());
         inbox.start_relay();
         let mut relay = inbox.relay.as_ref().unwrap().clone();
         relay.after_commit = Some((reached.clone(), resume.clone()));
-        inbox.commit = Some(start_commit(db, state, heads, relay));
+        inbox.commit = Some(start_commit(db, &[ChannelState { id: 2, pts: 4 }], relay));
         tokio::time::timeout(Duration::from_secs(5), reached.notified())
             .await
             .unwrap();
@@ -1156,7 +1623,7 @@ mod tests {
             let _resume = paused_seed(&db, &mut inbox).await;
             tx.try_send(envelope(vec![channel_deletion(2, 4)])).unwrap();
             assert_eq!(inbox.capture.lock().unwrap().snapshot().unwrap(), 2);
-            assert!(inbox.late.try_recv().is_err());
+            assert!(inbox.late.lock().await.try_recv().is_err());
             // Model a process stop. Neither the relay nor the seed can
             // finish the handoff after this point.
             let writer = inbox.writer.take().unwrap();
@@ -1183,7 +1650,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_snapshot_sender_loss_cannot_publish_the_sampled_head() {
+    async fn post_snapshot_sender_loss_rewinds_on_reopen() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("lost");
         {
@@ -1209,8 +1676,12 @@ mod tests {
             .unwrap();
             resume.notify_one();
             assert!(matches!(inbox.finish_seed().await, Err(Error::Stopped)));
-            assert_eq!(db.updates_state().await.unwrap().channels[1].pts, 1);
-            inbox.shutdown().await.unwrap();
+            // The transaction committed, but its guard must outlive loss.
+            assert_eq!(db.updates_state().await.unwrap().channels[1].pts, 4);
+            assert!(matches!(
+                inbox.shutdown_after(Ok(())).await,
+                Err(Error::Stopped)
+            ));
         }
         let db = store::open(&dir, false).await.unwrap();
         assert_eq!(db.updates_state().await.unwrap().channels[1].pts, 1);
@@ -1227,7 +1698,7 @@ mod tests {
             let resume = paused_seed(&db, &mut inbox).await;
             tx.try_send(envelope(vec![channel_deletion(2, 4)])).unwrap();
             drop(db);
-            let shutdown = inbox.shutdown();
+            let shutdown = inbox.shutdown_after(Ok(()));
             tokio::pin!(shutdown);
             tokio::select! {
                 biased;
@@ -1463,6 +1934,17 @@ mod tests {
         let state = db.updates_state().await.unwrap();
         assert_eq!(state.pts, 0);
         assert!(state.channels.is_empty());
+        assert!(matches!(
+            inbox.shutdown_after(Ok(())).await,
+            Err(Error::Stopped)
+        ));
+        drop(inbox);
+        drop(session);
+        drop(db);
+        let reopened = store::open(&root.path().join("full"), false).await.unwrap();
+        let state = reopened.updates_state().await.unwrap();
+        assert_eq!(state.pts, 1);
+        assert_eq!(state.channels, [ChannelState { id: 2, pts: 1 }]);
     }
 
     #[tokio::test]
@@ -1498,7 +1980,7 @@ mod tests {
         let deadline = Duration::from_secs(10);
         tx.try_send(envelope(vec![deletion(0, 42)])).unwrap();
         assert!(matches!(
-            tokio::time::timeout(deadline, inbox.late.recv())
+            tokio::time::timeout(deadline, inbox.late.lock().await.recv())
                 .await
                 .unwrap(),
             Some(Err(Error::Store))
@@ -1561,12 +2043,8 @@ mod tests {
             inbox.initialize(backup).await.unwrap();
             assert_eq!(db.updates_state().await.unwrap().pts, 42);
             tx.try_send(envelope(vec![deletion(8, 42)])).unwrap();
-            // No seed or attach. Simulate a restart during the dialog walk.
-            tokio::time::timeout(Duration::from_secs(5), inbox.late.recv())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
+            // No seed, attach or yield to the pump before shutdown.
+            inbox.shutdown_after(Ok(())).await.unwrap();
         }
         // Stop once before the first ack, then once between the two acks.
         for (id, ack) in [(7, false), (7, true), (8, true)] {
@@ -1644,6 +2122,7 @@ mod tests {
             inbox.seed(backup, &channels).await.unwrap();
             let relay = inbox.relay.as_ref().unwrap();
             assert_eq!(relay.intake.lock().await.queue.len(), 1);
+            inbox.shutdown_after(Ok(())).await.unwrap();
         }
         let db = store::open(&dir, false).await.unwrap();
         assert_eq!(
@@ -1675,7 +2154,7 @@ mod tests {
             retry: Retry::ONCE,
             account: None,
         };
-        let (tx, rx) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(4);
         let mut inbox = Inbox::durable(rx, db.clone());
         inbox.initialize(backup).await.unwrap();
         let mut slot = Some(inbox);
@@ -1705,8 +2184,14 @@ mod tests {
             }
         ));
         assert!(db.pending().await.unwrap().is_some());
+        overflow(&tx);
+        assert!(matches!(
+            classify(&listener.batch().await.unwrap().0[0].0),
+            Event::Delete { ids: [9], .. }
+        ));
         listener.ack().await.unwrap();
         assert!(db.pending().await.unwrap().is_none());
+        assert!(matches!(listener.batch().await, Err(Error::Stopped)));
         drop(pool.runner);
     }
 
@@ -1729,18 +2214,15 @@ mod tests {
         let channels = [ChannelState { id: 2, pts: 4 }];
         // Stop at the handoff used by seed, let SQLite commit and retry
         // without ever collecting the first caller's commit result.
-        let state = UpdatesState {
+        db.set_update_state(UpdateState::All(UpdatesState {
             pts: 42,
-            channels: channels.to_vec(),
             ..Default::default()
-        };
-        let heads = Baseline {
-            account: 0,
-            channels: HashMap::from([(2, 4)]),
-        };
+        }))
+        .await
+        .unwrap();
         inbox.start_relay();
         let relay = inbox.relay.as_ref().unwrap().clone();
-        inbox.commit = Some(start_commit(&db, state, heads, relay));
+        inbox.commit = Some(start_commit(&db, &channels, relay));
         tokio::time::timeout(Duration::from_secs(5), async {
             while !inbox.commit.as_ref().unwrap().is_finished() {
                 tokio::task::yield_now().await;
@@ -1819,17 +2301,20 @@ mod tests {
                 retry: Retry::ONCE,
                 account: None,
             };
-            let (tx, rx) = mpsc::channel(1);
+            let (tx, rx) = mpsc::channel(4);
             let mut inbox = Inbox::durable(rx, db.clone());
             inbox.initialize(backup).await.unwrap();
             let deadline = Duration::from_secs(5);
             tokio::time::timeout(deadline, async {
                 for id in 1..=5 {
+                    while tx.capacity() <= 1 {
+                        tokio::task::yield_now().await;
+                    }
                     tx.send(envelope(vec![deletion(id, if id == 5 { 42 } else { 43 })]))
                         .await
                         .unwrap();
                 }
-                inbox.late.recv().await.unwrap().unwrap();
+                inbox.late.lock().await.recv().await.unwrap().unwrap();
             })
             .await
             .unwrap();
@@ -1889,7 +2374,7 @@ mod tests {
                 .await
                 .unwrap();
             tx.send(envelope(vec![deletion(2, 42)])).await.unwrap();
-            inbox.late.recv().await.unwrap().unwrap();
+            inbox.late.lock().await.recv().await.unwrap().unwrap();
         })
         .await
         .unwrap();
@@ -1930,7 +2415,7 @@ mod tests {
                 retry: Retry::ONCE,
                 account: None,
             };
-            let (tx, rx) = mpsc::channel(1);
+            let (tx, rx) = mpsc::channel(4);
             let mut inbox = Inbox::durable(rx, db);
             inbox
                 .seed(backup, &[ChannelState { id: 2, pts: 4 }])
@@ -1951,11 +2436,15 @@ mod tests {
             ]))
             .await
             .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), slot.as_mut().unwrap().late.recv())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                slot.as_mut().unwrap().late.lock().await.recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            slot.as_mut().unwrap().shutdown_after(Ok(())).await.unwrap();
         }
         let db = store::open(&dir, false).await.unwrap();
         assert_eq!(
