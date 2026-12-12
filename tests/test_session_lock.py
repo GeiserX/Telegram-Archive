@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import time
 
 import pytest
 
@@ -88,6 +89,16 @@ def _probe(session_dir):
     return out.stdout.strip()
 
 
+def _eventually(check, expected):
+    """Windows may release a dead process's locks a moment after it exits."""
+    deadline = time.monotonic() + 15
+    while True:
+        result = check()
+        if result == expected or time.monotonic() > deadline:
+            return result
+        time.sleep(0.2)
+
+
 def test_the_lock_is_held_for_the_holders_lifetime(tmp_path):
     session_dir = str(tmp_path / "session")
     holder = _start_holder(session_dir)
@@ -98,7 +109,7 @@ def test_the_lock_is_held_for_the_holders_lifetime(tmp_path):
         _stop(holder)
     # A clean exit releases it too; the lock file stays and means nothing.
     assert os.path.exists(os.path.join(session_dir, session_lock.LOCK_FILE_NAME))
-    assert _probe(session_dir) == "free"
+    assert _eventually(lambda: _probe(session_dir), "free") == "free"
 
 
 def test_the_lock_is_released_when_the_holder_is_killed(tmp_path):
@@ -108,7 +119,7 @@ def test_the_lock_is_released_when_the_holder_is_killed(tmp_path):
         assert _probe(session_dir) == "held"
         holder.kill()  # SIGKILL on POSIX, TerminateProcess on Windows
         holder.wait(timeout=30)
-        assert _probe(session_dir) == "free"
+        assert _eventually(lambda: _probe(session_dir), "free") == "free"
     finally:
         _stop(holder)
 
@@ -227,8 +238,11 @@ def test_rust_try_lock_would_block_while_python_holds_the_lock(tmp_path, rust_tr
         assert out.stdout.strip() == "wouldblock", out
     finally:
         _stop(holder)
-    out = subprocess.run([rust_try_lock, lock_file], capture_output=True, text=True, timeout=60)
-    assert out.stdout.strip() == "locked", out
+
+    def rust_try_lock_result():
+        return subprocess.run([rust_try_lock, lock_file], capture_output=True, text=True, timeout=60).stdout.strip()
+
+    assert _eventually(rust_try_lock_result, "locked") == "locked"
 
 
 def test_python_sees_the_lock_held_while_rust_holds_it(tmp_path, rust_try_lock):
@@ -246,4 +260,4 @@ def test_python_sees_the_lock_held_while_rust_holds_it(tmp_path, rust_try_lock):
         assert _probe(str(session_dir)) == "held"
     finally:
         _stop(rust)
-    assert _probe(str(session_dir)) == "free"
+    assert _eventually(lambda: _probe(str(session_dir)), "free") == "free"
