@@ -1,0 +1,1 @@
+- The viewer menu can hide service events or messages awaiting a download in the current chat. Both switches start off. Each browser remembers its own settings.

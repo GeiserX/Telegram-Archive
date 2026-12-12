@@ -2719,6 +2719,12 @@ const unseenMessageCount = { value: 0 }
 const messageHighlight = { value: null }
 const selectedMessage = { value: null }
 const previewFallback = { value: {} }
+const hidePendingMedia = { value: false }
+const hideServiceMessages = { value: false }
+const explicitJumpRows = new WeakSet()
+const viewerFilterParams = () => ''
+const resetPendingMediaNotice = () => {}
+const syncPendingMediaNotice = () => {}
 const messageWindowIsContiguous = { value: false }
 const isAuthenticated = { value: true }
 const messageSearchQuery = { value: '' }
@@ -3509,6 +3515,12 @@ const unseenMessageCount = ref(0)
 const messageHighlight = ref(null)
 const selectedMessage = ref(null)
 const previewFallback = ref({})
+const hidePendingMedia = { value: false }
+const hideServiceMessages = { value: false }
+const explicitJumpRows = new WeakSet()
+const viewerFilterParams = () => ''
+const resetPendingMediaNotice = () => {}
+const syncPendingMediaNotice = () => {}
 const isAuthenticated = ref(true)
 const messageSearchQuery = ref('')
 const messageSearchTotal = { value: 0 }

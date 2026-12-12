@@ -508,6 +508,7 @@ const editedOnly = ref(false);
 const closeInfoPanel = () => { CALLS.push('closeInfoPanel'); showInfoPanel.value = false; };
 const closePinnedView = () => { CALLS.push('closePinnedView'); showPinnedOnly.value = false; };
 const closeChatSearch = async () => { CALLS.push('closeChatSearch'); chatSearchOpen.value = false; };
+const resetPendingMediaNotice = () => {};
 const stopMessageRefresh = () => CALLS.push('stopMessageRefresh');
 """,
                 _search_predicates(html),
@@ -778,6 +779,7 @@ const editedOnly = ref(false);
 const closeInfoPanel = () => {};
 const closePinnedView = () => {};
 const closeChatSearch = async () => { CALLS.push('closeChatSearch'); deletedOnly.value = false; };
+const resetPendingMediaNotice = () => {};
 const stopMessageRefresh = () => {};
 """,
                 _search_predicates(html),

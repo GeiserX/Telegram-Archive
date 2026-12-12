@@ -3680,8 +3680,14 @@ async def _chat_account_ids(row: dict, user: UserContext) -> list[int]:
     return holders.get(row["id"]) or [row["account_id"]]
 
 
+# Set on a messages page when the viewer asked to hide pending media and the
+# chat holds a message that filter can hide; the viewer shows its notice then.
+PENDING_MEDIA_HIDDEN_HEADER = "x-viewer-pending-media-hidden"
+
+
 @app.get("/api/chats/{chat_ref}/messages")
 async def get_messages(
+    response: Response,
     chat: ChatContext = Depends(require_chat),
     user: UserContext = Depends(require_auth),
     limit: int = Query(50, ge=1, le=500),
@@ -3693,6 +3699,8 @@ async def get_messages(
     topic_id: int | None = None,
     deleted_only: bool = False,
     edited_only: bool = False,
+    hide_pending_media: bool = False,
+    hide_service: bool = False,
 ):
     """
     Get messages for a specific chat with user and media info.
@@ -3714,6 +3722,15 @@ async def get_messages(
     ``edited_only=true`` does the same for edits: the messages Telegram marks
     as edited (``edit_date`` set and ``edit_hide`` not) or with at least one
     earlier version kept in ``message_versions``. The same read-only narrowing, inside the same chat.
+
+    ``hide_pending_media=true`` and ``hide_service=true`` are the viewer's two
+    opt-in display filters, both off by default. The first drops the messages
+    whose media the backup will still try to download (under
+    ``MEDIA_MAX_DOWNLOAD_ATTEMPTS``), the second the service messages. They
+    apply to every pagination mode and to the search count alike; the viewer
+    leaves them off for an explicit jump to a message. With
+    ``hide_pending_media`` on, the response carries
+    ``x-viewer-pending-media-hidden: 1`` when the chat holds such a message.
 
     Cursor-based pagination is preferred for infinite scroll.
     """
@@ -3742,7 +3759,14 @@ async def get_messages(
             with_transcripts=not user.no_download,
             deleted_only=deleted_only,
             edited_only=edited_only,
+            hide_pending_media=hide_pending_media,
+            hide_service=hide_service,
+            pending_media_max_attempts=config.max_media_download_attempts,
         )
+        if hide_pending_media and await db.chat_has_actionable_pending_media(
+            chat.chat_id, account_id=chat.account_id, max_attempts=config.max_media_download_attempts
+        ):
+            response.headers[PENDING_MEDIA_HIDDEN_HEADER] = "1"
         # get_messages_paginated returns a list of message dicts; guard so an
         # unexpected shape can never turn a read into a 500.
         if isinstance(messages, list):
@@ -3765,14 +3789,16 @@ async def count_chat_messages(
     topic_id: int | None = None,
     deleted_only: bool = False,
     edited_only: bool = False,
+    hide_pending_media: bool = False,
+    hide_service: bool = False,
     chat: ChatContext = Depends(require_chat),
     user: UserContext = Depends(require_auth),
 ):
     """The size of the chat-search result set, for the "1 of N" navigator.
 
-    Uses exactly the filters the messages page uses, including the forum topic
-    and a no-download login's text-only search. Read-only and inside the chat
-    the route already resolved (``require_chat`` needs the database, so the
+    Uses exactly the filters the messages page uses, including the forum topic,
+    the viewer's two display filters and a no-download login's text-only
+    search. Read-only and inside the chat the route already resolved (``require_chat`` needs the database, so the
     body never runs without one).
     """
     try:
@@ -3784,6 +3810,9 @@ async def count_chat_messages(
             with_transcripts=not user.no_download,
             deleted_only=deleted_only,
             edited_only=edited_only,
+            hide_pending_media=hide_pending_media,
+            hide_service=hide_service,
+            pending_media_max_attempts=config.max_media_download_attempts,
         )
     except Exception as e:
         logger.error(f"Error counting chat search: {type(e).__name__}")
@@ -3806,6 +3835,8 @@ async def search_tag(
     chat_ref: str | None = None,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    hide_pending_media: bool = False,
+    hide_service: bool = False,
 ):
     """Messages using a #hashtag or $cashtag, newest first — the tag view.
 
@@ -3829,6 +3860,12 @@ async def search_tag(
             raise HTTPException(status_code=400, detail="scope=chat requires chat_ref")
         chat = await _resolve_chat_ref(chat_ref, user)
         kwargs.update(chat_id=chat.chat_id, account_id=chat.account_id)
+        if hide_pending_media or hide_service:
+            kwargs.update(
+                hide_pending_media=hide_pending_media,
+                hide_service=hide_service,
+                pending_media_max_attempts=config.max_media_download_attempts,
+            )
     elif scope == "mine":
         kwargs["outgoing_only"] = True
     try:
