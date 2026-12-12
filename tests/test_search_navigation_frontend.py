@@ -658,6 +658,7 @@ let newestMessageId = 5;
 let newerLoadRequestSeq = 0;
 const resetCalendarAvailability = () => {};
 const viewingPinnedWindow = ref(true);
+const resetPendingMediaNotice = () => {};
 const messageWindowIsContiguous = ref(true);
 const unseenMessageCount = ref(0);
 const showScrollToBottom = ref(true);
@@ -970,6 +971,8 @@ FALLBACK_PRELUDE = """
 "use strict";
 const assert = require("node:assert/strict");
 const ref = value => ({ value });
+const hidePendingMedia = ref(false);
+const hideServiceMessages = ref(false);
 const selectedChat = ref({ ref: 'c1' });
 const messageSearchQuery = ref('lantern');
 const deletedOnly = ref(false);
@@ -1465,6 +1468,8 @@ assert.equal(chatSearchTagForQuery('$ABCDEFGH'), '$ABCDEFGH');
 HIT_PAGE_PRELUDE = """
 const assert = require('node:assert/strict');
 const ref = value => ({ value });
+const hidePendingMedia = ref(false);
+const hideServiceMessages = ref(false);
 const selectedChat = ref({ ref: 'chat' });
 const messageSearchQuery = ref('#news');
 const deletedOnly = ref(false);
@@ -1607,6 +1612,8 @@ def test_a_count_that_lands_after_a_fuller_page_follows_the_hits() -> None:
 "use strict";
 const assert = require("node:assert/strict");
 const ref = value => ({ value });
+const hidePendingMedia = ref(false);
+const hideServiceMessages = ref(false);
 const selectedChat = ref({ ref: 'c1' });
 const messageSearchQuery = ref('lantern');
 const deletedOnly = ref(false);
@@ -1777,6 +1784,9 @@ messageSearchQuery.value = 'needle';
 HIT_JUMP_PRELUDE = """
 const assert = require('node:assert/strict');
 const ref = value => ({ value });
+const viewerFilterParams = () => '';
+const resetPendingMediaNotice = () => {};
+const syncPendingMediaNotice = () => {};
 const selectedChat = ref({ ref: 'chat', is_forum: true });
 const messageSearchQuery = ref('needle');
 const deletedOnly = ref(false);
