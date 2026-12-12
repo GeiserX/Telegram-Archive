@@ -95,6 +95,7 @@ pub(crate) fn parse_accounts(
     }
     let mut phones = BTreeMap::new();
     let mut sessions = BTreeMap::new();
+    let mut legacy_files = Vec::<(PathBuf, usize)>::new();
     let mut accounts = vec![];
     for (index, fields) in declared {
         let name = |suffix: &str| format!("TG_ACCOUNT_{index}_{suffix}");
@@ -138,7 +139,28 @@ pub(crate) fn parse_accounts(
         {
             store = store.with_file_name(base);
         }
-        if let Some(owner) = sessions.insert(crate::absolute(store)?, index) {
+        let store = crate::absolute(store)?;
+        // 9.x keeps `<name>.session`, `.session.authenticated` and
+        // `.session.bak` beside each account. Another account's store must
+        // not sit on one of them.
+        let configured = crate::absolute(dir.join(&session_name))?;
+        let legacy = [".session", ".session.authenticated", ".session.bak"].map(|suffix| {
+            let mut path = configured.clone().into_os_string();
+            path.push(suffix);
+            PathBuf::from(path)
+        });
+        let clash = sessions.insert(store.clone(), index).or_else(|| {
+            legacy
+                .iter()
+                .find_map(|path| sessions.get(path).copied())
+                .or_else(|| {
+                    legacy_files
+                        .iter()
+                        .find_map(|(path, owner)| (*path == store).then_some(*owner))
+                })
+        });
+        legacy_files.extend(legacy.map(|path| (path, index)));
+        if let Some(owner) = clash {
             return Err(ConfigError::invalid(
                 format!("{}, TG_ACCOUNT_{owner}_SESSION_NAME", name("SESSION_NAME")),
                 "accounts resolve to the same session file",

@@ -299,9 +299,15 @@ async fn interactive<L: Login, F: Future<Output = Option<String>>>(
 
 // One line per import, without key material or the phone number. 9.x logs
 // the same session file name at startup.
-async fn adopt_telethon(dir: &Path) -> Result<()> {
-    if let Some(imported) = crate::telethon::import_if_missing(dir).await? {
-        let name = dir.file_name().unwrap_or_default().to_string_lossy();
+async fn adopt_telethon(session_path: &Path) -> Result<bool> {
+    let Some(imported) = crate::telethon::import_if_missing(session_path).await? else {
+        return Ok(false);
+    };
+    {
+        let name = session_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
         let state = if imported.update_state {
             "with its update state"
         } else {
@@ -312,7 +318,7 @@ async fn adopt_telethon(dir: &Path) -> Result<()> {
             imported.dc_id
         );
     }
-    Ok(())
+    Ok(true)
 }
 
 // A silent peer must not delay reporting a rejected identity indefinitely.
@@ -334,6 +340,8 @@ pub struct Account {
     needs_baseline: bool,
     retry: Retry,
     me: tl::enums::User,
+    // This start built the store from a Telethon file.
+    imported: bool,
 }
 
 impl Account {
@@ -421,12 +429,22 @@ impl Account {
     /// untouched. The phone check below still applies to the imported login.
     pub async fn resume(dir: &Path, options: Options, phone: &str) -> Result<Self> {
         let mut account = Self::start(dir, options, phone, false).await?;
-        account.verify(phone).await?;
+        if let Err(e) = account.verify(phone).await {
+            // A store just imported from another account's Telethon file
+            // would block the next import. Drop it; the file stays as it was.
+            if matches!(e, Error::WrongAccount) && account.imported {
+                let store = crate::telethon::store_dir(dir);
+                let _ = account.shutdown().await;
+                let _ = std::fs::remove_dir_all(store);
+            }
+            return Err(e);
+        }
         Ok(account)
     }
 
     async fn start(dir: &Path, options: Options, phone: &str, fresh: bool) -> Result<Self> {
         // Callers pass the configured session path; see telethon::store_dir.
+        let session_path = dir;
         let dir = &crate::telethon::store_dir(dir);
         if digits(phone).is_empty() {
             return Err(Error::Invalid("phone"));
@@ -435,9 +453,7 @@ impl Account {
             return Err(Error::Invalid("API ID"));
         }
         options.validate_proxy()?;
-        if !fresh {
-            adopt_telethon(dir).await?;
-        }
+        let imported = !fresh && adopt_telethon(session_path).await?;
         let session = Arc::new(crate::store::open(dir, fresh).await?);
         let routing = Arc::downgrade(&session);
         let bridge = options
@@ -465,6 +481,7 @@ impl Account {
             bridge,
             updates: Mutex::new(Some(Inbox::durable(updates, session))),
             needs_baseline,
+            imported,
             retry: options.retry,
             me: tl::types::UserEmpty { id: 0 }.into(),
         })
@@ -726,6 +743,7 @@ mod tests {
             needs_baseline: false,
             retry: Retry::ONCE,
             me: tl::types::UserEmpty { id: 0 }.into(),
+            imported: false,
         };
         assert!(matches!(
             account.listen(&[ChannelState { id: 1, pts: 0 }]).await,
