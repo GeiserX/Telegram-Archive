@@ -1,0 +1,214 @@
+use crate::{Backup, Error, Result, tl};
+use grammers_client::media::Downloadable;
+use std::{io::ErrorKind, path::Path, time::Duration};
+use tempfile::NamedTempFile;
+use tl::{
+    enums::{InputFileLocation, upload::File},
+    functions::upload::GetFile,
+};
+use tokio::{io::AsyncWriteExt, time::timeout};
+
+const CHUNK: i32 = 512 * 1024;
+
+pub struct Download {
+    pub location: InputFileLocation,
+    pub dc: Option<i32>,
+    pub expected_bytes: Option<u64>,
+    pub max_bytes: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileOutcome {
+    Saved {
+        bytes: u64,
+    },
+    /// The caller must validate any pre-existing destination independently.
+    Exists,
+}
+
+struct Remote<'a>(&'a InputFileLocation, i32);
+
+impl Downloadable for Remote<'_> {
+    fn to_raw_input_location(&self) -> Option<InputFileLocation> {
+        Some(self.0.clone())
+    }
+    fn dc_id(&self) -> Option<i32> {
+        Some(self.1)
+    }
+}
+
+impl Backup<'_> {
+    /// Stage in the destination directory. The temp path owns cleanup even
+    /// when a timeout or a cancelled future interrupts a partial transfer.
+    pub async fn download(&self, source: &Download, destination: &Path) -> Result<FileOutcome> {
+        if source.max_bytes == 0
+            || source.max_bytes > i64::MAX as u64
+            || source
+                .expected_bytes
+                .is_some_and(|n| n == 0 || n > source.max_bytes)
+        {
+            return Err(Error::Size);
+        }
+        match destination.symlink_metadata() {
+            Ok(_) => return Ok(FileOutcome::Exists),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let parent = destination.parent().ok_or(Error::Invalid("destination"))?;
+        let (file, temp) = NamedTempFile::new_in(parent)?.into_parts();
+        let mut file = tokio::fs::File::from_std(file);
+        let home = self.session.home_dc_id().map_err(|_| Error::Store)?;
+        let mut dc = source.dc.unwrap_or(home);
+        let mut migrated = false;
+        let mut bytes = 0;
+        loop {
+            let request = GetFile {
+                precise: false,
+                cdn_supported: false,
+                location: source.location.clone(),
+                offset: bytes as i64,
+                limit: CHUNK,
+            };
+            let chunk = match self.read_in(dc, &request).await {
+                Ok(File::File(file)) => file.bytes,
+                Ok(File::CdnRedirect(_)) => return Err(Error::Cdn),
+                Err(Error::Rpc {
+                    code: 303,
+                    name,
+                    value: Some(target),
+                }) if name == "FILE_MIGRATE" && !migrated => {
+                    migrated = true;
+                    dc = i32::try_from(target).map_err(|_| Error::Protocol)?;
+                    continue;
+                }
+                // Delegate secondary DC authorization to grammers itself.
+                // Bound its internal migration loop and resume at this offset.
+                Err(Error::Unauthorized) if dc != home => {
+                    let client = &self.account.ok_or(Error::Unauthorized)?.client;
+                    let index = i32::try_from(bytes / CHUNK as u64).map_err(|_| Error::Size)?;
+                    let mut iter = client
+                        .iter_download(&Remote(&source.location, dc))
+                        .chunk_size(CHUNK)
+                        .skip_chunks(index);
+                    timeout(Duration::from_secs(60), iter.next())
+                        .await
+                        .map_err(|_| Error::Disconnected)??
+                        .unwrap_or_default()
+                }
+                Err(e) => return Err(e),
+            };
+            bytes += chunk.len() as u64;
+            if chunk.len() > CHUNK as usize
+                || bytes > source.expected_bytes.unwrap_or(source.max_bytes)
+            {
+                return Err(Error::Size);
+            }
+            file.write_all(&chunk).await?;
+            if chunk.len() < CHUNK as usize || Some(bytes) == source.expected_bytes {
+                break;
+            }
+        }
+        if bytes == 0 || source.expected_bytes.is_some_and(|n| bytes != n) {
+            return Err(Error::Size);
+        }
+        file.flush().await?;
+        file.sync_all().await?;
+        drop(file);
+        match temp.persist_noclobber(destination) {
+            Ok(()) => Ok(FileOutcome::Saved { bytes }),
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => Ok(FileOutcome::Exists),
+            Err(e) => Err(e.error.into()),
+        }
+    }
+}
+
+impl Download {
+    pub fn document(document: &tl::types::Document, max_bytes: u64) -> Result<Self> {
+        let size = u64::try_from(document.size).map_err(|_| Error::Size)?;
+        Ok(Self {
+            location: tl::types::InputDocumentFileLocation {
+                id: document.id,
+                access_hash: document.access_hash,
+                file_reference: document.file_reference.clone(),
+                thumb_size: String::new(),
+            }
+            .into(),
+            dc: Some(document.dc_id),
+            expected_bytes: Some(size),
+            max_bytes,
+        })
+    }
+
+    /// Select the largest remotely downloadable size. A progressive size
+    /// stores cumulative byte offsets, with the final offset giving its length.
+    pub fn photo(photo: &tl::types::Photo, max_bytes: u64) -> Result<Self> {
+        use tl::enums::PhotoSize;
+        let (size, thumb_size) = photo
+            .sizes
+            .iter()
+            .filter_map(|item| {
+                let size = match item {
+                    PhotoSize::Size(s) => s.size,
+                    PhotoSize::Progressive(s) => *s.sizes.last()?,
+                    _ => return None,
+                };
+                (size > 0).then(|| (size as u64, item.r#type()))
+            })
+            .max_by_key(|(size, _)| *size)
+            .ok_or(Error::Size)?;
+        Ok(Self {
+            location: tl::types::InputPhotoFileLocation {
+                id: photo.id,
+                access_hash: photo.access_hash,
+                file_reference: photo.file_reference.clone(),
+                thumb_size,
+            }
+            .into(),
+            dc: Some(photo.dc_id),
+            expected_bytes: Some(size),
+            max_bytes,
+        })
+    }
+}
+
+impl Backup<'_> {
+    /// Data center for Telegram-rendered map previews.
+    pub async fn webfile_dc(&self) -> Result<i32> {
+        let tl::enums::Config::Config(config) =
+            self.read(&tl::functions::help::GetConfig {}).await?;
+        if config.webfile_dc_id <= 0 {
+            return Err(Error::Reply("missing web file DC"));
+        }
+        Ok(config.webfile_dc_id)
+    }
+
+    /// Raw bounded web-file page for the map renderer. An unauthorized
+    /// secondary DC is surfaced to the caller.
+    pub async fn map_chunk(
+        &self,
+        dc: i32,
+        location: &tl::types::InputWebFileGeoPointLocation,
+        offset: i32,
+    ) -> Result<tl::types::upload::WebFile> {
+        const MAX: i32 = 4 * 1024 * 1024;
+        if dc <= 0 || !(0..MAX).contains(&offset) || offset % CHUNK != 0 {
+            return Err(Error::Invalid("map page"));
+        }
+        let tl::enums::upload::WebFile::File(file) = self
+            .read_in(
+                dc,
+                &tl::functions::upload::GetWebFile {
+                    location: location.clone().into(),
+                    offset,
+                    limit: CHUNK,
+                },
+            )
+            .await?;
+        if !(1..=MAX).contains(&file.size)
+            || file.bytes.len() as i32 != CHUNK.min(file.size - offset)
+        {
+            return Err(Error::Size);
+        }
+        Ok(file)
+    }
+}

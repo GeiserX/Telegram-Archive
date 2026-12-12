@@ -1,0 +1,360 @@
+//! App-owned grammers storage using the same SQLite driver as ta-db.
+use crate::Error;
+use grammers_session::{
+    BoxFuture, Session, SessionData,
+    storages::MemorySession,
+    types::{
+        ChannelKind, ChannelState, DcOption, PeerAuth, PeerId, PeerInfo, PeerKind, UpdateState,
+        UpdatesState,
+    },
+};
+use sqlx::{ConnectOptions, Connection, Row, SqliteConnection, sqlite::SqliteConnectOptions};
+use std::{
+    fs::{self, File, OpenOptions},
+    path::Path,
+};
+use tokio::sync::Mutex;
+
+const DATABASE: &str = "session.sqlite";
+const MARKER: &str = "ta-telegram-sqlx-v1";
+
+pub(crate) async fn open(dir: &Path, fresh: bool) -> crate::Result<Store> {
+    let db = dir.join(DATABASE);
+    let marker = dir.join(MARKER);
+    if fresh {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(dir)?;
+    } else {
+        let directory = dir.symlink_metadata()?;
+        if !directory.is_dir() {
+            return Err(Error::Store);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if directory.mode() & 0o077 != 0 {
+                return Err(Error::Store);
+            }
+        }
+        for file in [&marker, &db] {
+            let metadata = file.symlink_metadata()?;
+            if !metadata.is_file() {
+                return Err(Error::Store);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() != 1 || metadata.mode() & 0o077 != 0 {
+                    return Err(Error::Store);
+                }
+            }
+        }
+    }
+    let mut files = OpenOptions::new();
+    files.read(true).write(true).create_new(fresh);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        files.mode(0o600);
+    }
+    let lock = files.open(marker)?;
+    lock.try_lock().map_err(|_| Error::Store)?;
+    if fresh {
+        files.open(&db)?;
+    }
+    // SQLite interprets relative names starting with "file:" as URIs.
+    Store::connect(&fs::canonicalize(dir)?.join(DATABASE), lock, fresh)
+        .await
+        .map_err(|_| Error::Store)
+}
+
+// Keep diagnostics opaque even when grammers wraps the storage error.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot access the account store")]
+pub(crate) struct StoreError;
+
+impl From<sqlx::Error> for StoreError {
+    fn from(_: sqlx::Error) -> Self {
+        Self
+    }
+}
+
+type Result<T> = std::result::Result<T, StoreError>;
+
+pub(crate) struct Store {
+    db: Mutex<SqliteConnection>,
+    // Only DC lookups are synchronous. Keep the potentially large peer cache on disk.
+    routing: MemorySession,
+    // Held until the last grammers handle (including the runner) releases the store.
+    _lock: File,
+}
+
+impl Store {
+    async fn connect(path: &Path, lock: File, fresh: bool) -> Result<Self> {
+        let mut db = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(false)
+            .disable_statement_logging()
+            .connect()
+            .await?;
+        let mut data = SessionData::default();
+        if fresh {
+            let mut tx = db.begin().await?;
+            sqlx::raw_sql(
+                "CREATE TABLE ta_session (
+                    version INTEGER PRIMARY KEY CHECK (version = 1),
+                    home_dc INTEGER NOT NULL, pts INTEGER NOT NULL, qts INTEGER NOT NULL,
+                    date INTEGER NOT NULL, seq INTEGER NOT NULL
+                 );
+                 CREATE TABLE dc (
+                    id INTEGER PRIMARY KEY, ipv4 TEXT NOT NULL, ipv6 TEXT NOT NULL,
+                    auth_key BLOB CHECK (length(auth_key) = 256)
+                 );
+                 CREATE TABLE peer (
+                    dialog_id INTEGER PRIMARY KEY, hash INTEGER, bot INTEGER,
+                    is_self INTEGER, kind INTEGER
+                 );
+                 CREATE UNIQUE INDEX self_user ON peer(is_self) WHERE is_self = 1;
+                 CREATE TABLE channel (id INTEGER PRIMARY KEY, pts INTEGER NOT NULL);",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("INSERT INTO ta_session VALUES (1, ?, 0, 0, 0, 0)")
+                .bind(data.home_dc)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        } else {
+            // No initialization or migration on resume, including for an empty file.
+            data.home_dc = sqlx::query_scalar("SELECT home_dc FROM ta_session WHERE version = 1")
+                .fetch_one(&mut db)
+                .await?;
+            for row in sqlx::query("SELECT id, ipv4, ipv6, auth_key FROM dc")
+                .fetch_all(&mut db)
+                .await?
+            {
+                let dc = DcOption {
+                    id: row.try_get("id")?,
+                    ipv4: row
+                        .try_get::<&str, _>("ipv4")?
+                        .parse()
+                        .map_err(|_| StoreError)?,
+                    ipv6: row
+                        .try_get::<&str, _>("ipv6")?
+                        .parse()
+                        .map_err(|_| StoreError)?,
+                    auth_key: row
+                        .try_get::<Option<&[u8]>, _>("auth_key")?
+                        .map(|bytes| bytes.try_into().map_err(|_| StoreError))
+                        .transpose()?,
+                };
+                data.dc_options.insert(dc.id, dc);
+            }
+        }
+        Ok(Self {
+            db: Mutex::new(db),
+            routing: MemorySession::from(data),
+            _lock: lock,
+        })
+    }
+}
+
+impl Session for Store {
+    type Error = StoreError;
+
+    fn home_dc_id(&self) -> Result<i32> {
+        self.routing.home_dc_id().map_err(|_| StoreError)
+    }
+
+    fn set_home_dc_id(&self, id: i32) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let mut db = self.db.lock().await;
+            sqlx::query("UPDATE ta_session SET home_dc = ?")
+                .bind(id)
+                .execute(&mut *db)
+                .await?;
+            self.routing
+                .set_home_dc_id(id)
+                .await
+                .map_err(|_| StoreError)
+        })
+    }
+
+    fn dc_option(&self, id: i32) -> Result<Option<DcOption>> {
+        self.routing.dc_option(id).map_err(|_| StoreError)
+    }
+
+    fn set_dc_option(&self, option: &DcOption) -> BoxFuture<'_, Result<()>> {
+        let dc = option.clone();
+        Box::pin(async move {
+            let mut db = self.db.lock().await;
+            sqlx::query("INSERT OR REPLACE INTO dc (id, ipv4, ipv6, auth_key) VALUES (?, ?, ?, ?)")
+                .bind(dc.id)
+                .bind(dc.ipv4.to_string())
+                .bind(dc.ipv6.to_string())
+                .bind(dc.auth_key.as_ref().map(|key| key.as_slice()))
+                .execute(&mut *db)
+                .await?;
+            self.routing
+                .set_dc_option(&dc)
+                .await
+                .map_err(|_| StoreError)
+        })
+    }
+
+    fn peer(&self, peer: PeerId) -> BoxFuture<'_, Result<Option<PeerInfo>>> {
+        Box::pin(async move {
+            let query = match peer.bot_api_dialog_id() {
+                Some(id) => sqlx::query("SELECT * FROM peer WHERE dialog_id = ?").bind(id),
+                None => sqlx::query("SELECT * FROM peer WHERE is_self = 1"),
+            };
+            let Some(row) = query.fetch_optional(&mut *self.db.lock().await).await? else {
+                return Ok(None);
+            };
+            let peer =
+                PeerId::from_bot_api_dialog_id(row.try_get("dialog_id")?).ok_or(StoreError)?;
+            let id = peer.bare_id().ok_or(StoreError)?;
+            let auth = row
+                .try_get::<Option<i64>, _>("hash")?
+                .map(PeerAuth::from_hash);
+            Ok(Some(match peer.kind() {
+                PeerKind::User => PeerInfo::User {
+                    id,
+                    auth,
+                    bot: row.try_get("bot")?,
+                    is_self: row.try_get("is_self")?,
+                },
+                PeerKind::Chat => PeerInfo::Chat { id },
+                PeerKind::Channel => PeerInfo::Channel {
+                    id,
+                    auth,
+                    kind: match row.try_get::<Option<i32>, _>("kind")? {
+                        None => None,
+                        Some(1) => Some(ChannelKind::Broadcast),
+                        Some(2) => Some(ChannelKind::Megagroup),
+                        Some(3) => Some(ChannelKind::Gigagroup),
+                        Some(4) => Some(ChannelKind::Community),
+                        _ => return Err(StoreError),
+                    },
+                },
+            }))
+        })
+    }
+
+    fn cache_peer(&self, peer: PeerInfo) -> BoxFuture<'_, Result<()>> {
+        self.cache_peers(vec![peer])
+    }
+
+    fn cache_peers(&self, peers: Vec<PeerInfo>) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let mut db = self.db.lock().await;
+            let mut tx = db.begin().await?;
+            for peer in peers {
+                let (bot, is_self, kind) = match peer {
+                    PeerInfo::User { bot, is_self, .. } => (bot, is_self, None),
+                    PeerInfo::Chat { .. } => (None, None, None),
+                    PeerInfo::Channel { kind, .. } => (None, None, kind),
+                };
+                // Match PeerInfo::extend_info even for repeated IDs in one batch.
+                sqlx::query(
+                    "INSERT INTO peer (dialog_id, hash, bot, is_self, kind) VALUES (?, ?, ?, ?, ?)
+                     ON CONFLICT(dialog_id) DO UPDATE SET
+                        hash = coalesce(excluded.hash, peer.hash),
+                        bot = coalesce(excluded.bot, peer.bot),
+                        is_self = coalesce(excluded.is_self, peer.is_self),
+                        kind = coalesce(excluded.kind, peer.kind)",
+                )
+                .bind(peer.id().bot_api_dialog_id().ok_or(StoreError)?)
+                .bind(peer.auth().map(|auth| auth.hash()))
+                .bind(bot)
+                .bind(is_self)
+                .bind(kind.map(|k| k as i32))
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
+            Ok(())
+        })
+    }
+
+    fn updates_state(&self) -> BoxFuture<'_, Result<UpdatesState>> {
+        Box::pin(async move {
+            let mut db = self.db.lock().await;
+            let (pts, qts, date, seq) =
+                sqlx::query_as("SELECT pts, qts, date, seq FROM ta_session")
+                    .fetch_one(&mut *db)
+                    .await?;
+            let channels = sqlx::query_as("SELECT id, pts FROM channel ORDER BY id")
+                .fetch_all(&mut *db)
+                .await?
+                .into_iter()
+                .map(|(id, pts)| ChannelState { id, pts })
+                .collect();
+            Ok(UpdatesState {
+                pts,
+                qts,
+                date,
+                seq,
+                channels,
+            })
+        })
+    }
+
+    fn set_update_state(&self, update: UpdateState) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let mut db = self.db.lock().await;
+            match update {
+                UpdateState::All(state) => {
+                    // An ack must never publish only part of a batch's checkpoints.
+                    let mut tx = db.begin().await?;
+                    sqlx::query("UPDATE ta_session SET pts = ?, qts = ?, date = ?, seq = ?")
+                        .bind(state.pts)
+                        .bind(state.qts)
+                        .bind(state.date)
+                        .bind(state.seq)
+                        .execute(&mut *tx)
+                        .await?;
+                    sqlx::query("DELETE FROM channel").execute(&mut *tx).await?;
+                    for channel in state.channels {
+                        sqlx::query("INSERT INTO channel (id, pts) VALUES (?, ?)")
+                            .bind(channel.id)
+                            .bind(channel.pts)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                    tx.commit().await?;
+                }
+                UpdateState::Primary { pts, date, seq } => {
+                    sqlx::query("UPDATE ta_session SET pts = ?, date = ?, seq = ?")
+                        .bind(pts)
+                        .bind(date)
+                        .bind(seq)
+                        .execute(&mut *db)
+                        .await?;
+                }
+                UpdateState::Secondary { qts } => {
+                    sqlx::query("UPDATE ta_session SET qts = ?")
+                        .bind(qts)
+                        .execute(&mut *db)
+                        .await?;
+                }
+                UpdateState::Channel { id, pts } => {
+                    sqlx::query("INSERT OR REPLACE INTO channel (id, pts) VALUES (?, ?)")
+                        .bind(id)
+                        .bind(pts)
+                        .execute(&mut *db)
+                        .await?;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

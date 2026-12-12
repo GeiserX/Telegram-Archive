@@ -1,0 +1,224 @@
+//! Account-scoped Telegram reads and update batches for Telegram Archive.
+//! See the crate README for store ownership and checkpoint rules.
+#![forbid(unsafe_code)]
+
+mod account;
+mod download;
+mod messages;
+mod pages;
+mod store;
+mod updates;
+
+pub use account::{Account, Options, Prompt};
+pub use download::{Download, FileOutcome};
+pub use grammers_client::{
+    session::{
+        types::{ChannelState, PeerId, PeerRef},
+        updates::UpdateAndPeers,
+    },
+    tl,
+};
+pub use messages::{History, Lookup, Observation};
+pub use pages::{DialogCursor, Folder, Page, TopicCursor};
+pub use updates::{Event, Listener, classify};
+
+use grammers_client::{
+    InvocationError,
+    sender::SenderPoolHandle,
+    session::{BoxFuture, storages::ErasedSession, types::PeerInfo},
+};
+use std::{io, time::Duration};
+use tl::{Deserializable, RemoteCall};
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Keep network error payloads (which can include proxy URLs) out of diagnostics.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("invalid {0}")]
+    Invalid(&'static str),
+    #[error("unexpected Telegram reply: {0}")]
+    Reply(&'static str),
+    #[error("cannot access the account store")]
+    Store,
+    #[error("authorization required")]
+    Unauthorized,
+    #[error("account identity did not match")]
+    WrongAccount,
+    #[error("login cancelled")]
+    Cancelled,
+    #[error("login attempts exhausted")]
+    Attempts,
+    #[error("sign-up is not supported")]
+    SignUp,
+    #[error("rate limited for {seconds} seconds (premium: {premium})")]
+    Flood { seconds: u32, premium: bool },
+    #[error("Telegram RPC {code}: {name}")]
+    Rpc {
+        code: i32,
+        name: String,
+        value: Option<u32>,
+    },
+    #[error("Telegram connection interrupted")]
+    Disconnected,
+    #[error("sender pool stopped, reopen the account")]
+    Stopped,
+    #[error("Telegram transport or protocol failure")]
+    Protocol,
+    #[error("file reference expired, refresh the source message")]
+    RefreshFile,
+    #[error("CDN redirects are unsupported")]
+    Cdn,
+    #[error("file empty, truncated, or larger than allowed")]
+    Size,
+    #[error("file I/O failed: {0}")]
+    File(#[from] io::Error),
+}
+
+impl From<InvocationError> for Error {
+    fn from(error: InvocationError) -> Self {
+        match error {
+            InvocationError::Rpc(e) => match (e.name.as_str(), e.value) {
+                ("FLOOD_WAIT" | "FLOOD_PREMIUM_WAIT", Some(seconds)) => Self::Flood {
+                    seconds,
+                    premium: e.name == "FLOOD_PREMIUM_WAIT",
+                },
+                (
+                    "FILE_REFERENCE_EXPIRED" | "FILE_REFERENCE_INVALID" | "FILEREF_UPGRADE_NEEDED",
+                    _,
+                ) => Self::RefreshFile,
+                _ if e.code == 401 => Self::Unauthorized,
+                _ => Self::Rpc {
+                    code: e.code,
+                    name: e.name,
+                    value: e.value,
+                },
+            },
+            InvocationError::Io(_) => Self::Disconnected,
+            InvocationError::Dropped(_) => Self::Stopped,
+            InvocationError::Session(_) => Self::Store,
+            _ => Self::Protocol,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Retry {
+    pub retries: u8,
+    pub max_wait: Duration,
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Self {
+            retries: 5,
+            max_wait: Duration::from_secs(3600),
+        }
+    }
+}
+
+impl Retry {
+    pub const ONCE: Self = Self {
+        retries: 0,
+        max_wait: Duration::ZERO,
+    };
+
+    async fn wait(self, failure: u8, error: Error) -> Result<()> {
+        if failure >= self.retries {
+            return Err(error);
+        }
+        let minimum = match error {
+            Error::Flood { seconds, .. } => Duration::from_secs(seconds.into()),
+            Error::Disconnected => Duration::ZERO,
+            _ => return Err(error),
+        };
+        if minimum > self.max_wait {
+            return Err(error);
+        }
+        let backoff = Duration::from_secs((2_u64 << failure.min(8)).min(300));
+        tokio::time::sleep(minimum.max(backoff).min(self.max_wait)).await;
+        Ok(())
+    }
+}
+
+// Keep the test boundary below TL serialization. Only read operations use this
+// retry loop. In particular a failed sendCode is never automatically replayed.
+trait Wire: Sync {
+    fn send(&self, dc: i32, body: Vec<u8>) -> BoxFuture<'_, grammers_client::Result<Vec<u8>>>;
+}
+
+impl Wire for SenderPoolHandle {
+    fn send(&self, dc: i32, body: Vec<u8>) -> BoxFuture<'_, grammers_client::Result<Vec<u8>>> {
+        Box::pin(self.raw_invoke_in_dc(dc, body))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Backup<'a> {
+    wire: &'a dyn Wire,
+    session: &'a ErasedSession,
+    retry: Retry,
+    account: Option<&'a Account>,
+}
+
+impl Backup<'_> {
+    /// Use ONCE for background work (e.g. reaction sweeps) that should defer on flood.
+    pub fn with_retry(mut self, retry: Retry) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    pub async fn peer(&self, id: PeerId) -> Result<Option<PeerRef>> {
+        self.session.peer_ref(id).await.map_err(|_| Error::Store)
+    }
+
+    fn read_error(&self, error: InvocationError) -> Error {
+        // An interrupted connection can drop a pending oneshot while its
+        // pool remains healthy. A fresh read then creates a new connection.
+        if matches!(error, InvocationError::Dropped(_))
+            && self.account.is_some_and(Account::running)
+        {
+            Error::Disconnected
+        } else {
+            error.into()
+        }
+    }
+
+    async fn read<R: RemoteCall>(&self, request: &R) -> Result<R::Return> {
+        let dc = self.session.home_dc_id().map_err(|_| Error::Store)?;
+        self.read_in(dc, request).await
+    }
+
+    async fn read_in<R: RemoteCall>(&self, dc: i32, request: &R) -> Result<R::Return> {
+        let mut failures = 0;
+        loop {
+            let sent = self.wire.send(dc, request.to_bytes());
+            let failure = match tokio::time::timeout(Duration::from_secs(60), sent).await {
+                Ok(Ok(bytes)) => return R::Return::from_bytes(&bytes).map_err(|_| Error::Protocol),
+                Ok(Err(e)) => self.read_error(e),
+                Err(_) => Error::Disconnected,
+            };
+            self.retry.wait(failures, failure).await?;
+            failures += 1;
+        }
+    }
+}
+
+async fn cache(
+    session: &ErasedSession,
+    users: &[tl::enums::User],
+    chats: &[tl::enums::Chat],
+) -> Result<()> {
+    if users.is_empty() && chats.is_empty() {
+        return Ok(());
+    }
+    let peers = users
+        .iter()
+        .map(PeerInfo::from)
+        .chain(chats.iter().map(PeerInfo::from))
+        .collect();
+    session.cache_peers(peers).await.map_err(|_| Error::Store)
+}
+
+#[cfg(test)]
+mod tests;
