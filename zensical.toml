@@ -38,6 +38,8 @@ UPGRADING-8.0.md
 requirements-docs.txt
 # Viewer design proposals, mockups and the screenshot rig, read on GitHub.
 design/
+# Keep the Rust port specifications separate from the released manual.
+rust-rewrite/
 """
 nav = [
   { Home = "index.md" },

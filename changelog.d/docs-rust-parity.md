@@ -1,0 +1,1 @@
+- Document how we will check existing archives, backups and the viewer before switching to Rust. The shipped applications still use Python.
