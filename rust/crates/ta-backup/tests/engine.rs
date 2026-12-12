@@ -392,6 +392,69 @@ async fn postgres_capture() {
             .timestamp_micros()
             .to_string()
     );
+    // A Python no-op holds only the message lock while updating the marker.
+    // Its write must become visible before a waiting native page checks it.
+    let stored = (time() + TimeDelta::microseconds(4))
+        .and_utc()
+        .timestamp_micros()
+        .to_string();
+    {
+        let mut confirmation = pool.begin().await.unwrap();
+        sqlx::query(
+            "SELECT id FROM messages WHERE account_id=1 AND chat_id=44 AND id=7 FOR UPDATE",
+        )
+        .fetch_one(&mut *confirmation)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE metadata SET value=$1 WHERE key='reaction_observed_us:1:44:7'")
+            .bind(&stored)
+            .execute(&mut *confirmation)
+            .await
+            .unwrap();
+        let at = time() + TimeDelta::microseconds(3);
+        listener
+            .dispatch(
+                &mut client,
+                &user(44),
+                Update::Reactions(7, vec![("✨".into(), 2)]),
+                at,
+            )
+            .await
+            .unwrap();
+        let flush = listener.flush(at);
+        tokio::pin!(flush);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            tokio::select! {
+                result = &mut flush => panic!("flush bypassed message lock: {result:?}"),
+                waiting = sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                     AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                ).fetch_one(&mut *confirmation) => {
+                    if waiting.unwrap() { break; }
+                    assert!(std::time::Instant::now() < deadline, "flush never reached the message lock");
+                }
+            }
+        }
+        confirmation.commit().await.unwrap();
+        flush.await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(marker)
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            stored
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i32>(
+                "SELECT count FROM reactions WHERE account_id=1 AND chat_id=44 AND message_id=7"
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+            3
+        );
+    }
     async fn lock_chat(pool: &sqlx::PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
         let mut purge = pool.begin().await.unwrap();
         sqlx::query("SELECT id FROM chats WHERE account_id=1 AND id=44 FOR UPDATE")

@@ -343,6 +343,23 @@ impl Tx {
         let remainder = now.nanosecond() % 1000;
         let at = i128::from(now.and_utc().timestamp_micros()) * 1000 + i128::from(remainder);
         let now = now - chrono::TimeDelta::nanoseconds(i64::from(remainder));
+        // Python serializes reaction confirmations on the message row. Take
+        // its lock after the chat and before looking at either timestamp.
+        // A separate statement gives READ COMMITTED a fresh snapshot after
+        // waiting for a Python writer. SQLite already has the write lock.
+        if let Self::Pg(c) = self
+            && sqlx::query(
+                "SELECT id FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3 FOR UPDATE",
+            )
+            .bind(a)
+            .bind(chat)
+            .bind(id)
+            .fetch_optional(&mut **c)
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
         let parent: Option<(Option<String>,)> = rows!(
             self,
             fetch_optional,

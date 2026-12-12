@@ -22,7 +22,7 @@ import time
 import weakref
 from collections import deque
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, NamedTuple
 
 from telethon import TelegramClient, events
 from telethon.tl.types import (
@@ -314,6 +314,11 @@ class MassOperationProtector:
         }
 
 
+class _ReactionSnapshot(NamedTuple):
+    counts: list[dict]
+    received_at: datetime
+
+
 class TelegramListener:
     """
     Real-time event listener for Telegram.
@@ -396,7 +401,7 @@ class TelegramListener:
         # the latest and flush on a timer — one reconcile + one broadcast per window.
         # Kept separate from the MassOperationProtector so a reaction storm can never
         # rate-limit deletions in the same chat.
-        self._reaction_pending: dict[tuple[int, int], list[dict]] = {}
+        self._reaction_pending: dict[tuple[int, int], _ReactionSnapshot] = {}
         self._reaction_flush_task: asyncio.Task | None = None
 
         # Stamps listener_heartbeat while run() runs (see _heartbeat_loop).
@@ -731,7 +736,9 @@ class TelegramListener:
         except Exception as e:
             logger.debug(f"Failed to send notification: {e}")
 
-    def _buffer_reaction_snapshot(self, chat_id: int, message: object, *, overwrite: bool = True) -> None:
+    def _buffer_reaction_snapshot(
+        self, chat_id: int, message: object, received_at: datetime, *, overwrite: bool = True
+    ) -> None:
         """Feed a message's reaction snapshot into the debounce buffer (#221).
 
         Skips when the reactions feature is off, when the message carries no
@@ -755,10 +762,11 @@ class TelegramListener:
         if observed is None:
             return
         key = (chat_id, message.id)
+        snapshot = _ReactionSnapshot(observed, received_at)
         if overwrite:
-            self._reaction_pending[key] = observed
+            self._reaction_pending[key] = snapshot
         else:
-            self._reaction_pending.setdefault(key, observed)
+            self._reaction_pending.setdefault(key, snapshot)
         self.stats["reactions_received"] += 1
 
     async def _flush_reactions(self) -> None:
@@ -772,10 +780,16 @@ class TelegramListener:
             return
         pending = self._reaction_pending
         self._reaction_pending = {}
-        for (chat_id, message_id), observed in pending.items():
+        for (chat_id, message_id), (observed, received_at) in pending.items():
             try:
                 outcome = await self.db.reconcile_reactions(
-                    message_id, chat_id, observed, account_id=self.account_id, mark_removed=True, source="listener"
+                    message_id,
+                    chat_id,
+                    observed,
+                    account_id=self.account_id,
+                    mark_removed=True,
+                    source="listener",
+                    observed_at=received_at,
                 )
                 if outcome == "reconciled":
                     self.stats["reactions_applied"] += 1
@@ -1596,6 +1610,7 @@ class TelegramListener:
             text edits.
             """
             self._last_update_at = datetime.now(UTC)
+            received_at = self._last_update_at.replace(tzinfo=None)
             # Check if edits are enabled
             if not self.config.listen_edits:
                 return
@@ -1622,7 +1637,7 @@ class TelegramListener:
                 # BEFORE the text early return, so a reaction-only edit still
                 # reconciles. Capture and write are synchronous here, so arrival
                 # order is preserved and overwriting is correct.
-                self._buffer_reaction_snapshot(chat_id, message)
+                self._buffer_reaction_snapshot(chat_id, message, received_at)
 
                 self.stats["edits_received"] += 1
                 whole = await complete_rich_message(self.client, message)
@@ -1692,7 +1707,7 @@ class TelegramListener:
                     # counts in edits_stored_as_new, or here when nothing was
                     # stored (LISTEN_NEW_MESSAGES off, out of scope, an error).
                     logger.debug("📝 Edit of a message not archived yet, storing it")
-                    if not await on_new_message(event, backfill=True):
+                    if not await on_new_message(event, backfill=True, received_at=received_at):
                         self.stats["edits_skipped"] += 1
                     return
                 if outcome != "applied":
@@ -1827,7 +1842,9 @@ class TelegramListener:
                 if blocked_ids:
                     self._log_blocked_deletions(blocked_ids)
 
-        async def on_new_message(event: events.NewMessage.Event, *, backfill: bool = False) -> bool:
+        async def on_new_message(
+            event: events.NewMessage.Event, *, backfill: bool = False, received_at: datetime | None = None
+        ) -> bool:
             """
             Handle new messages.
 
@@ -1847,6 +1864,7 @@ class TelegramListener:
             the edit handler counts with it).
             """
             self._last_update_at = datetime.now(UTC)
+            received_at = received_at or self._last_update_at.replace(tzinfo=None)
             stored = False
             try:
                 chat_id = self._get_marked_id(event.chat_id)
@@ -2001,7 +2019,7 @@ class TelegramListener:
                     # window in which the live reaction handler may have buffered a
                     # FRESHER snapshot for this message — our event-time capture must
                     # not clobber it (review finding, reproduced).
-                    self._buffer_reaction_snapshot(chat_id, message, overwrite=False)
+                    self._buffer_reaction_snapshot(chat_id, message, received_at, overwrite=False)
 
                     # v6.0.0: Handle media - create Media record AFTER message exists
                     # ws_media mirrors the API row's nested media dict for the WS notify payload
@@ -2297,7 +2315,9 @@ class TelegramListener:
                     return
                 self.stats["reactions_received"] += 1
                 # Latest full snapshot wins; the timed flush reconciles + broadcasts.
-                self._reaction_pending[(chat_id, event.msg_id)] = observed
+                self._reaction_pending[(chat_id, event.msg_id)] = _ReactionSnapshot(
+                    observed, self._last_update_at.replace(tzinfo=None)
+                )
             except Exception as e:
                 self.stats["errors"] += 1
                 logger.error(f"Error in reaction handler: {type(e).__name__}")
