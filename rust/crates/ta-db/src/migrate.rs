@@ -33,6 +33,9 @@ pub async fn migrate(db: &Database) -> Result<()> {
                     .fetch_one(&mut *conn)
                     .await?;
             let exclusive = candidate && !file.is_empty();
+            if exclusive {
+                close_idle_readers(pool).await?;
+            }
             if !file.is_empty() {
                 // Never return an exclusive WAL connection, or one without
                 // foreign key enforcement, to the pool. That includes
@@ -57,7 +60,12 @@ pub async fn migrate(db: &Database) -> Result<()> {
                 sqlx::query("PRAGMA foreign_keys=OFF")
                     .execute(&mut **conn)
                     .await?;
-                upgrade_sqlite(conn, exclusive, exclusive || file.is_empty()).await
+                upgrade_sqlite(
+                    conn,
+                    exclusive.then_some(pool),
+                    exclusive || file.is_empty(),
+                )
+                .await
             }
             .await;
             let cleanup = guard.finish().await;
@@ -78,6 +86,19 @@ pub async fn migrate(db: &Database) -> Result<()> {
             Session::Postgres(&mut tx).upgrade(true).await?;
             tx.commit().await?;
         }
+    }
+    Ok(())
+}
+
+async fn close_idle_readers(pool: &sqlx::SqlitePool) -> Result<()> {
+    // Other idle handles from earlier reads can also hold WAL locks.
+    // Drain only this pool's idle connections. Never wait for active
+    // users or change the busy-database refusal for other readers.
+    for _ in 0..pool.num_idle() {
+        let Some(idle) = pool.try_acquire() else {
+            break;
+        };
+        idle.close().await?;
     }
     Ok(())
 }
@@ -149,21 +170,32 @@ impl Drop for SqliteRestore {
 // inside a still-open transaction, where SQLite ignores the pragma.
 async fn upgrade_sqlite(
     conn: &mut sqlx::SqliteConnection,
-    exclusive: bool,
+    exclusive: Option<&sqlx::SqlitePool>,
     can_rebuild: bool,
 ) -> Result<()> {
-    if exclusive {
+    let mut tx = if let Some(pool) = exclusive {
         sqlx::raw_sql("PRAGMA busy_timeout=0; PRAGMA locking_mode=EXCLUSIVE")
             .execute(&mut *conn)
             .await?;
-    }
-    let mut tx = conn
-        .begin_with(if exclusive {
-            "BEGIN EXCLUSIVE"
-        } else {
-            "BEGIN IMMEDIATE"
-        })
-        .await?;
+        // A direct pool query can finish returning its reader after the
+        // initial drain. Retry SQLITE_BUSY once, before any migration SQL,
+        // only if another handle has actually become idle in this pool.
+        let mut retried = false;
+        loop {
+            match conn.begin_with("BEGIN EXCLUSIVE").await {
+                Ok(tx) => break tx,
+                Err(sqlx::Error::Database(err))
+                    if !retried && err.code().as_deref() == Some("5") && pool.num_idle() > 0 =>
+                {
+                    retried = true;
+                    close_idle_readers(pool).await?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    } else {
+        conn.begin_with("BEGIN IMMEDIATE").await?
+    };
     let result = Session::Sqlite(&mut tx).upgrade(can_rebuild).await;
     match result {
         Ok(()) => tx.commit().await?,

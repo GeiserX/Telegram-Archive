@@ -78,7 +78,14 @@ impl Capabilities {
 impl Database {
     pub async fn capabilities(&self) -> Result<Capabilities> {
         match self {
-            Self::Sqlite(pool) => Session::Sqlite(&mut *pool.acquire().await?).inspect().await,
+            Self::Sqlite(pool) => {
+                let mut conn = pool.acquire().await?;
+                let result = Session::Sqlite(&mut conn).inspect().await;
+                // An immediately following legacy migration needs this reader
+                // back in the pool before it tries to lock the WAL database.
+                conn.return_to_pool().await;
+                result
+            }
             Self::Postgres(pool) => {
                 Session::Postgres(&mut *pool.acquire().await?)
                     .inspect()
