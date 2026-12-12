@@ -1,10 +1,10 @@
 //! Reuse, stage and publish a download. No database or network client is required.
 use crate::{
     MediaRow,
-    atomic::{Staged, compute_file_hash, link_relative, place_copy, replace_prefix},
+    atomic::{Staged, compute_file_hash, link_relative, place_copy, replace_prefix, sync_parents},
     layout::{
         SHARED, basename, entry, get_shared_file_path, parent, read_shared_target, require_inside,
-        resolve_shared_file_path, shared_candidates, split_extension,
+        resolve_shared_file_path, shared_candidates,
     },
 };
 use std::{
@@ -49,6 +49,7 @@ pub struct Download<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Publication {
     Existing,
+    /// Retained for API compatibility. A basename alone cannot establish identity.
     ReusedName,
     ReusedHash,
     Published,
@@ -89,13 +90,7 @@ impl From<io::Error> for DownloadError {
     }
 }
 
-pub fn kept_beside_name(name: &str, hash: &str) -> Option<String> {
-    let (stem, ext) = split_extension(basename(name)?);
-    let prefix = hash
-        .get(..16)
-        .filter(|s| s.bytes().all(|c| c.is_ascii_hexdigit()))?;
-    Some(format!("{stem}.{prefix}{ext}"))
-}
+pub use crate::layout::kept_beside_name;
 
 /// Only a downloaded, same-account reference to a verified shared blob qualifies.
 /// This is intentionally narrower than integrity repair's cross-account search.
@@ -142,7 +137,8 @@ fn accept_identical(result: io::Result<()>, dest: &Path, hash: Option<&str>) -> 
                 && hash.is_some()
                 && compute_file_hash(dest).ok().as_deref() == hash =>
         {
-            Ok(())
+            // The winner may have published just before its directory sync failed.
+            sync_parents(dest)
         }
         other => other,
     }
@@ -184,9 +180,7 @@ pub fn store_download(
     let mut missing = None;
     let mut short = None;
 
-    let chat_entry = entry(&path)?;
-    let mut needs_attachment = chat_entry.is_none();
-    if let Some(meta) = chat_entry {
+    if let Some(meta) = entry(&path)? {
         let target = if meta.is_symlink() {
             let Some(target) = read_shared_target(&path, &shared)? else {
                 return Ok(DownloadOutcome::Kept);
@@ -206,6 +200,7 @@ pub fn store_download(
                     return Ok(DownloadOutcome::Kept);
                 }
                 if file.len() >= minimum {
+                    sync_parents(&path)?;
                     let hash = compute_file_hash(&path).ok();
                     return stored(path, target, hash, Publication::Existing);
                 }
@@ -217,28 +212,19 @@ pub fn store_download(
         }
     }
 
+    // Keep unavailable and externally managed short entries untouched. A
+    // shared name (even a matching prefix) never authorizes reuse or repair.
     if request.deduplicate
         && short.is_none()
         && let Some(found) = resolve_shared_file_path(&shared, request.name, None)
+        && !found.symlink_metadata()?.is_file()
     {
         require_inside(&shared, parent(&found)?)?;
-        let file = found.metadata().ok().filter(|m| m.is_file());
-        if file.as_ref().is_some_and(|m| m.len() < minimum) {
-            if !found.symlink_metadata()?.is_file() {
-                return Ok(DownloadOutcome::Kept);
-            }
-            short = Some(found);
-        } else if file.is_some() {
-            let hash = compute_file_hash(&found).ok();
-            attach(&found, &path, missing.as_deref(), hash.as_deref())?;
-            let action = if missing.is_some() {
-                Publication::RestoredTarget
-            } else {
-                Publication::ReusedName
-            };
-            return stored(path, Some(found), hash, action);
-        } else if missing.is_none() {
-            return Ok(DownloadOutcome::Kept);
+        match found.metadata() {
+            Ok(file) if file.is_file() && file.len() >= minimum => (),
+            Ok(file) if file.is_file() => return Ok(DownloadOutcome::Kept),
+            _ if missing.is_none() => return Ok(DownloadOutcome::Kept),
+            _ => (),
         }
     }
 
@@ -284,7 +270,6 @@ pub fn store_download(
                 action = Publication::KeptBeside;
                 short = None;
                 missing = None;
-                needs_attachment = true;
             }
             Err(e) => return Err(e.into()),
         }
@@ -295,6 +280,7 @@ pub fn store_download(
     let mut blob = None;
     if request.deduplicate {
         let published = if let Some(canonical) = canonical {
+            sync_parents(&canonical)?;
             canonical
         } else {
             let out = get_shared_file_path(&shared, &name, hash.as_deref())
@@ -314,16 +300,29 @@ pub fn store_download(
             match accept_identical(result, &out, hash.as_deref()) {
                 Ok(()) => out,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    let healed = short.ok_or(e)?;
-                    if healed == path {
-                        return stored(dest, None, hash, action);
+                    if let Some(healed) = &short {
+                        if *healed == path {
+                            return stored(dest, None, hash, action);
+                        }
+                        healed.clone()
+                    } else {
+                        // Distinct digests can share a two-digit bucket and a basename.
+                        let digest = hash.as_deref().ok_or(DownloadError::MissingHash)?;
+                        let alternate = out.with_file_name(
+                            kept_beside_name(&name, digest).ok_or(DownloadError::MissingHash)?,
+                        );
+                        accept_identical(
+                            place_copy(&tmp.path, &alternate),
+                            &alternate,
+                            Some(digest),
+                        )?;
+                        alternate
                     }
-                    healed
                 }
                 Err(e) => return Err(e.into()),
             }
         };
-        if needs_attachment || missing.is_some() {
+        if short.is_none() {
             attach(&published, &dest, missing.as_deref(), hash.as_deref())?;
         }
         blob = Some(published);
