@@ -93,6 +93,13 @@ async fn python_archives() {
 
 async fn postgres_search(pool: &sqlx::PgPool) {
     let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SHOW TimeZone")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap(),
+        "UTC"
+    );
     sqlx::raw_sql(
         "INSERT INTO chats (id,ref,type,last_synced_message_id) VALUES (-7000000000,'scope','group',0);
          INSERT INTO messages (chat_id,id,date,text,is_outgoing,is_pinned)

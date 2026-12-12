@@ -341,7 +341,8 @@ impl Session<'_> {
                 nulls.push(format!("{col} IS NULL"));
                 alter.push(format!("ALTER COLUMN {col} SET NOT NULL"));
                 if fill == timestamp {
-                    alter.push(format!("ALTER COLUMN {col} SET DEFAULT {timestamp}"));
+                    // Retain the exact Alembic default. Archive connections run in UTC.
+                    alter.push(format!("ALTER COLUMN {col} SET DEFAULT now()"));
                 }
             }
             if !changes.is_empty() {
