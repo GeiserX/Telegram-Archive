@@ -1,9 +1,9 @@
-use super::super::tests::{Script, source};
+use super::super::tests::{Script, rpc, source};
 use super::*;
 use crate::Retry;
 use grammers_client::session::storages::{MemorySession, erase};
 use std::{collections::VecDeque, sync::Arc};
-use tl::{Identifiable, Serializable, types as t};
+use tl::{Deserializable, Identifiable, Serializable, types as t};
 
 struct Fake {
     replies: VecDeque<Result<CdnFile>>,
@@ -99,7 +99,7 @@ async fn cdn_retries_same_offset_and_verifies_cross_page_ranges_from_origin() {
             .verified(4, signed, &mut fake, &source(size), &mut file, 0)
             .await
             .unwrap(),
-        size
+        Fetched::Complete(size)
     );
     file.flush().await.unwrap();
     assert_eq!(std::fs::read(staged.path()).unwrap(), bytes);
@@ -182,6 +182,140 @@ async fn reupload_is_bounded_and_untrusted_eof_requires_origin_confirmation() {
             Err(Error::Cdn)
         ));
     }
+    // The EOF lookup must ask the origin about the verified end, not offset 0.
+    let sent = wire.requests.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    let (dc, body) = &sent[1];
+    assert_eq!(*dc, 4);
+    assert_eq!(&body[..4], GetCdnFileHashes::CONSTRUCTOR_ID.to_le_bytes());
+    let lookup = GetCdnFileHashes::from_bytes(&body[4..]).unwrap();
+    assert_eq!((lookup.file_token, lookup.offset), (vec![1], 3));
+}
+
+fn rejected(name: &str) -> Error {
+    Error::Rpc {
+        code: 400,
+        name: name.into(),
+        value: None,
+    }
+}
+
+#[tokio::test]
+async fn revoked_cdn_token_hands_back_only_the_verified_prefix() {
+    let session = erase(Arc::new(MemorySession::default()));
+    let wire = Script::default();
+    let backup = Backup {
+        wire: &wire,
+        session: &*session,
+        retry: Retry::default(),
+        account: None,
+    };
+    let n = CHUNK as usize;
+    let bytes: Vec<u8> = (0..n + 5).map(|i| i as u8).collect();
+    // Split ranges verify the first page. One range across both pages
+    // leaves it unverified, so nothing may be staged.
+    for (hashes, verified) in [
+        (vec![hash(0, &bytes[..n]), hash(n as i64, &bytes[n..])], n),
+        (vec![hash(0, &bytes)], 0),
+    ] {
+        let staged = tempfile::NamedTempFile::new().unwrap();
+        let mut file = Staging::from_std(staged.reopen().unwrap());
+        let mut fake = Fake {
+            replies: VecDeque::from([
+                encrypted(0, bytes[..n].to_vec()),
+                Err(rejected("FILE_TOKEN_INVALID")),
+            ]),
+            offsets: vec![],
+        };
+        let size = bytes.len() as u64;
+        let result = backup
+            .verified(4, redirect(hashes), &mut fake, &source(size), &mut file, 0)
+            .await
+            .unwrap();
+        assert_eq!(result, Fetched::Origin(verified as u64));
+        file.flush().await.unwrap();
+        assert_eq!(std::fs::read(staged.path()).unwrap(), bytes[..verified]);
+        // A rejected token is not retried on the CDN.
+        assert_eq!(fake.offsets, [0, n as i64]);
+    }
+    assert!(wire.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn rejected_reupload_and_tail_lookup_return_to_the_origin() {
+    let session = erase(Arc::new(MemorySession::default()));
+    let wire = Script::default();
+    let backup = Backup {
+        wire: &wire,
+        session: &*session,
+        retry: Retry::ONCE,
+        account: None,
+    };
+    for name in ["FILE_TOKEN_INVALID", "REQUEST_TOKEN_INVALID"] {
+        wire.replies.lock().unwrap().push_back(rpc(400, name));
+        let mut fake = Fake {
+            replies: VecDeque::from([need()]),
+            offsets: vec![],
+        };
+        let mut file = Staging::from_std(tempfile::tempfile().unwrap());
+        let r = redirect(vec![hash(0, b"abc")]);
+        assert_eq!(
+            backup
+                .verified(4, r, &mut fake, &source(3), &mut file, 0)
+                .await
+                .unwrap(),
+            Fetched::Origin(0)
+        );
+    }
+    let mut input = source(3);
+    input.expected_bytes = None;
+    wire.replies
+        .lock()
+        .unwrap()
+        .push_back(rpc(400, "FILE_TOKEN_INVALID"));
+    let mut fake = Fake {
+        replies: VecDeque::from([encrypted(0, b"abc".to_vec())]),
+        offsets: vec![],
+    };
+    let mut file = Staging::from_std(tempfile::tempfile().unwrap());
+    let r = redirect(vec![hash(0, b"abc")]);
+    assert_eq!(
+        backup
+            .verified(4, r, &mut fake, &input, &mut file, 0)
+            .await
+            .unwrap(),
+        Fetched::Origin(3)
+    );
+    let sent = wire.requests.lock().unwrap();
+    let ids: Vec<_> = sent
+        .iter()
+        .map(|(dc, body)| (*dc, body[..4].to_vec()))
+        .collect();
+    let reupload = ReuploadCdnFile::CONSTRUCTOR_ID.to_le_bytes().to_vec();
+    let lookup = GetCdnFileHashes::CONSTRUCTOR_ID.to_le_bytes().to_vec();
+    assert_eq!(ids, [(4, reupload.clone()), (4, reupload), (4, lookup)]);
+}
+
+#[tokio::test]
+async fn other_cdn_rpc_errors_stay_fatal() {
+    let session = erase(Arc::new(MemorySession::default()));
+    let wire = Script::default();
+    let backup = Backup {
+        wire: &wire,
+        session: &*session,
+        retry: Retry::ONCE,
+        account: None,
+    };
+    let mut fake = Fake {
+        replies: VecDeque::from([Err(rejected("FILE_ID_INVALID"))]),
+        offsets: vec![],
+    };
+    let mut file = Staging::from_std(tempfile::tempfile().unwrap());
+    let r = redirect(vec![hash(0, b"abc")]);
+    assert!(matches!(
+        backup.verified(4, r, &mut fake, &source(3), &mut file, 0).await,
+        Err(Error::Rpc { name, .. }) if name == "FILE_ID_INVALID"
+    ));
 }
 
 #[tokio::test]
@@ -215,7 +349,7 @@ async fn late_redirect_checks_a_range_crossing_the_origin_prefix() {
         if corrupt {
             assert!(matches!(result, Err(Error::Cdn)));
         } else {
-            assert_eq!(result.unwrap(), size);
+            assert_eq!(result.unwrap(), Fetched::Complete(size));
             file.flush().await.unwrap();
             assert_eq!(std::fs::read(staged.path()).unwrap(), bytes);
         }
@@ -242,7 +376,7 @@ async fn late_redirect_checks_a_range_crossing_the_origin_prefix() {
             .verified(4, r, &mut fake, &input, &mut file, n as u64)
             .await;
         if end == n {
-            assert_eq!(result.unwrap(), n as u64);
+            assert_eq!(result.unwrap(), Fetched::Complete(n as u64));
         } else {
             assert!(matches!(result, Err(Error::Cdn)));
         }

@@ -1,7 +1,9 @@
 //! Grammers 0.12 takes a SOCKS URL and a transport factory without a DC
 //! argument. A private, authenticated loopback adapter receives the requested
 //! socket address from grammers. It uses that address only to identify the DC.
-//! Only the configured MTProxy endpoint is dialled.
+//! Only the configured endpoint is dialled. SOCKS5 settings whose
+//! user information cannot round-trip through grammers use the same
+//! private adapter with a standard SOCKS5 client and unchanged framing.
 //!
 //! https://core.telegram.org/mtproto/mtproto-transports#transport-obfuscation
 use crate::Error;
@@ -66,7 +68,21 @@ impl Endpoint {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct Socks {
+    pub host: String,
+    pub port: u16,
+    pub user: Zeroizing<String>,
+    pub password: Zeroizing<String>,
+}
+
+pub(crate) enum Route {
+    Mt(Endpoint),
+    Socks(Socks),
+}
+
 pub(crate) struct Bridge {
+    pub(crate) padded: bool,
     pub(crate) url: String,
     task: JoinHandle<()>,
 }
@@ -81,14 +97,14 @@ impl Drop for Bridge {
 type Resolve = dyn Fn(SocketAddr) -> Option<i32> + Send + Sync;
 
 struct Adapter {
-    endpoint: Endpoint,
+    endpoint: Route,
     password: String,
     resolve: Box<Resolve>,
 }
 
 impl Bridge {
     pub(crate) async fn start(
-        endpoint: Endpoint,
+        endpoint: Route,
         resolve: impl Fn(SocketAddr) -> Option<i32> + Send + Sync + 'static,
     ) -> crate::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -99,6 +115,7 @@ impl Bridge {
         getrandom::fill(&mut token).map_err(|_| Error::Disconnected)?;
         let password = format!("{:032x}", u128::from_be_bytes(token));
         let url = format!("socks5://ta:{password}@{addr}");
+        let padded = matches!(endpoint, Route::Mt(_));
         let adapter = Arc::new(Adapter {
             endpoint,
             password,
@@ -117,7 +134,7 @@ impl Bridge {
                 }
             }
         });
-        Ok(Self { url, task })
+        Ok(Self { url, task, padded })
     }
 }
 
@@ -126,7 +143,7 @@ const INVALID: io::ErrorKind = io::ErrorKind::InvalidData;
 impl Adapter {
     // Only the SOCKS5 password/CONNECT subset emitted by grammers. Never
     // accept an anonymous client, hostname target or arbitrary destination.
-    async fn negotiate(&self, local: &mut TcpStream) -> io::Result<i16> {
+    async fn negotiate(&self, local: &mut TcpStream) -> io::Result<(i16, SocketAddr)> {
         let mut header = [0; 4];
         local.read_exact(&mut header).await?;
         if header != [5, 2, 0, 2] {
@@ -151,20 +168,41 @@ impl Adapter {
         (self.resolve)(target)
             .and_then(|dc| i16::try_from(dc).ok())
             .filter(|&dc| dc > 0 && target.port() != 0 && !ip.is_unspecified())
+            .map(|dc| (dc, target))
             .ok_or_else(|| INVALID.into())
     }
 
     async fn serve(&self, mut local: TcpStream) -> io::Result<()> {
-        let (mut remote, send, receive) = timeout(Duration::from_secs(15), async {
-            let dc = self.negotiate(&mut local).await?;
-            let (header, send, receive) = initialize(dc, &self.endpoint.secret)?;
-            let mut remote =
-                TcpStream::connect((self.endpoint.host.as_str(), self.endpoint.port)).await?;
-            remote.write_all(&header).await?;
+        let (mut remote, ciphers) = timeout(Duration::from_secs(15), async {
+            let (dc, target) = self.negotiate(&mut local).await?;
+            let connection = match &self.endpoint {
+                Route::Mt(endpoint) => {
+                    let (header, send, receive) = initialize(dc, &endpoint.secret)?;
+                    let mut remote =
+                        TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?;
+                    remote.write_all(&header).await?;
+                    (remote, Some((send, receive)))
+                }
+                Route::Socks(endpoint) => {
+                    let remote = tokio_socks::tcp::Socks5Stream::connect_with_password(
+                        (endpoint.host.as_str(), endpoint.port),
+                        target,
+                        &endpoint.user,
+                        &endpoint.password,
+                    )
+                    .await
+                    .map_err(|_| INVALID)?;
+                    (remote.into_inner(), None)
+                }
+            };
             local.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-            Ok::<_, io::Error>((remote, send, receive))
+            Ok::<_, io::Error>(connection)
         })
         .await??;
+        let Some((send, receive)) = ciphers else {
+            tokio::io::copy_bidirectional(&mut local, &mut remote).await?;
+            return Ok(());
+        };
         let (local_in, local_out) = local.split();
         let (remote_in, remote_out) = remote.split();
         tokio::select! {

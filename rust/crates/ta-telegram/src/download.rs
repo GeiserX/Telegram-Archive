@@ -216,7 +216,7 @@ impl Backup<'_> {
         &self,
         source: &Download,
         mut dc: i32,
-        cdn: Option<&Options>,
+        mut cdn: Option<&Options>,
         file: &mut Staging,
     ) -> Result<u64> {
         let mut migrated = false;
@@ -227,9 +227,19 @@ impl Backup<'_> {
                 Ok(File::File(file)) => file.bytes,
                 Ok(File::CdnRedirect(redirect)) => {
                     let options = cdn.ok_or(Error::Cdn)?;
-                    return self
+                    match self
                         .redirect(dc, redirect, options, source, file, bytes)
-                        .await;
+                        .await?
+                    {
+                        cdn::Fetched::Complete(n) => return Ok(n),
+                        cdn::Fetched::Origin(verified) => {
+                            // One switch: without cdn_supported, a later
+                            // redirect fails above instead of looping.
+                            cdn = None;
+                            bytes = origin_resume(file, verified).await?;
+                            continue;
+                        }
+                    }
                 }
                 Err(Error::Rpc {
                     code: 303,
@@ -296,6 +306,15 @@ impl Backup<'_> {
         }
         Ok(true)
     }
+}
+
+// Origin pages must not cross a 1 MiB boundary. Keep the trusted prefix up
+// to the last page boundary, drop everything after it and refetch from there.
+async fn origin_resume(file: &mut Staging, verified: u64) -> Result<u64> {
+    let offset = verified - verified % CHUNK as u64;
+    file.set_len(offset).await?;
+    file.seek(SeekFrom::Start(offset)).await?;
+    Ok(offset)
 }
 
 impl Download {
@@ -395,7 +414,7 @@ impl Backup<'_> {
                 },
             )
             .await?;
-        if !(1..MAX).contains(&file.size)
+        if !(1..=MAX).contains(&file.size)
             || offset >= file.size
             || file.bytes.len() as i32 != CHUNK.min(file.size - offset)
         {
