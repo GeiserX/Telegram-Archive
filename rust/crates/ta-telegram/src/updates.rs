@@ -101,6 +101,7 @@ impl Baseline {
         let (id, pts) = match update {
             Update::EditMessage(u) => return u.pts > 0 && u.pts <= self.account,
             Update::DeleteMessages(u) => return u.pts > 0 && u.pts <= self.account,
+            Update::PinnedMessages(u) => return u.pts > 0 && u.pts <= self.account,
             Update::DeleteChannelMessages(u) => (Some(u.channel_id), u.pts),
             Update::PinnedChannelMessages(u) => (Some(u.channel_id), u.pts),
             Update::NewChannelMessage(u) => (channel(&u.message), u.pts),
@@ -212,6 +213,9 @@ async fn persist(
             store.enqueue_late(bytes).await.is_ok()
         };
         if saved {
+            // Publish recovery before waking the reader, even if a previous
+            // failure already occupies the only notification slot.
+            progress.lock().unwrap().blocked = false;
             let _ = notify.try_send(Ok(Wake::Journal));
             return true;
         }
@@ -607,7 +611,7 @@ impl Relay {
     }
 }
 
-type Commit = JoinHandle<Result<()>>;
+type Commit = JoinHandle<Result<Option<usize>>>;
 
 fn valid_channel(c: &ChannelState) -> bool {
     PeerId::channel(c.id).is_some() && c.pts > 0
@@ -655,7 +659,7 @@ fn start_commit(store: &Arc<Store>, channels: &[ChannelState], relay: Relay) -> 
             channels: add_channels(&mut state, &channels)?,
         };
         if added.channels.is_empty() {
-            return relay.capture.lock().unwrap().check();
+            return relay.capture.lock().unwrap().check().map(|()| None);
         }
         let captured = relay.capture.lock().unwrap().snapshot()?;
         {
@@ -680,20 +684,14 @@ fn start_commit(store: &Arc<Store>, channels: &[ChannelState], relay: Relay) -> 
                 resume.notified().await;
             }
         }
-        // On failure the provisional heads must never be adopted on retry.
-        // Reopen will recover only these newly seeded channels from pts 1.
-        let result = async {
-            let through_commit = relay.capture.lock().unwrap().snapshot()?;
-            relay.wait_for(through_commit).await?;
-            // Late covered events can arrive even during attachment and
-            // live delivery. Only shutdown can retire the guard safely.
-            relay.capture.lock().unwrap().check()
+        // The checkpoint is committed. Retain its input boundary across
+        // cancellation and transient journal failures until the writer catches up.
+        let mut capture = relay.capture.lock().unwrap();
+        let boundary = capture.snapshot();
+        if boundary.is_err() {
+            capture.stop();
         }
-        .await;
-        if result.is_err() {
-            relay.capture.lock().unwrap().stop();
-        }
-        result
+        boundary.map(Some)
     })
 }
 
@@ -711,6 +709,7 @@ pub(crate) struct Inbox {
     held: Vec<UpdatesLike>,
     saved: usize,
     commit: Option<Commit>,
+    through_commit: Option<usize>,
     relay: Option<Relay>,
     notify: mpsc::Sender<Result<Wake>>,
     late: Wakes,
@@ -736,6 +735,7 @@ impl Inbox {
             capture,
             live,
             commit: None,
+            through_commit: None,
             pump,
             writer: None,
             forwarder: None,
@@ -842,7 +842,18 @@ impl Inbox {
         if let Some(task) = &mut self.commit {
             let result = task.await;
             self.commit = None;
-            result.map_err(|_| Error::Store)??;
+            self.through_commit = result.map_err(|_| Error::Store)??;
+        }
+        if let Some(boundary) = self.through_commit {
+            let relay = self.relay.as_ref().ok_or(Error::Stopped)?;
+            match relay.wait_for(boundary).await {
+                Ok(()) => self.through_commit = None,
+                Err(Error::Store) => return Err(Error::Store),
+                Err(error) => {
+                    self.capture.lock().unwrap().stop();
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
@@ -972,6 +983,7 @@ impl Inbox {
         if inbox.forwarder.is_some() {
             return Err(Error::Invalid("second listener"));
         }
+        inbox.finish_seed().await?;
         let capture = inbox.capture.clone();
         let receiver = while_healthy(&capture, async {
             create(rx).await.map_err(|_| Error::Store)
@@ -1026,6 +1038,7 @@ impl Inbox {
             receiver,
             backup,
             replay: store.is_some(),
+            check_writer: false,
             store,
             early: queued,
             late,
@@ -1047,6 +1060,7 @@ pub struct Listener<'a> {
     backup: Backup<'a>,
     store: Option<Arc<Store>>,
     replay: bool,
+    check_writer: bool,
     early: VecDeque<(i64, Vec<u8>)>,
     late: Wakes,
     pending: Option<UpdateAndPeers>,
@@ -1073,7 +1087,16 @@ impl Listener<'_> {
                 let store = self.store.as_ref().ok_or(Error::Store)?;
                 match store.pending().await.map_err(|_| Error::Store)? {
                     Some(row) => self.early.push_back(row),
-                    None => self.replay = false,
+                    None => {
+                        // A wake describes a past write attempt. Check the
+                        // writer only after replaying every committed row.
+                        self.replay = false;
+                        if std::mem::take(&mut self.check_writer)
+                            && self.capture.lock().unwrap().blocked
+                        {
+                            return Err(Error::Store);
+                        }
+                    }
                 }
             }
             if let Some((_, bytes)) = self.early.front() {
@@ -1102,8 +1125,10 @@ impl Listener<'_> {
                     // A successful retry can be coalesced with the error
                     // signal. Always rescan before the next live read.
                     self.replay = self.store.is_some();
-                    if let Wake::Memory(bytes) = item? {
-                        self.early.push_back((0, bytes));
+                    match item {
+                        Ok(Wake::Memory(bytes)) => self.early.push_back((0, bytes)),
+                        Ok(Wake::Journal) | Err(Error::Store) => self.check_writer = true,
+                        Err(error) => return Err(error),
                     }
                 }
                 Ok(None) => {}
@@ -1171,6 +1196,28 @@ mod tests {
             pts_count: 1,
         }
         .into()
+    }
+
+    #[test]
+    fn account_pins_at_the_checkpoint_are_journaled_but_later_pins_stay_live() {
+        let heads = Baseline {
+            account: 42,
+            ..Default::default()
+        };
+        for pts in [0, 42, 43] {
+            let pin = types::UpdatePinnedMessages {
+                pinned: true,
+                peer: PeerId::user(3).unwrap().into(),
+                messages: vec![7],
+                pts,
+                pts_count: 1,
+            };
+            let short = UpdatesLike::Updates(Updates::UpdateShort(types::UpdateShort {
+                update: pin.into(),
+                date: 123,
+            }));
+            assert_eq!(heads.covered(&short).is_some(), pts == 42);
+        }
     }
 
     fn channel_deletion(channel_id: i64, pts: i32) -> Update {
@@ -1790,6 +1837,91 @@ mod tests {
         assert!(
             matches!(&decode(&bytes).unwrap().0[0].0, Update::DeleteChannelMessages(u) if u.pts == 3)
         );
+    }
+
+    #[tokio::test]
+    async fn failed_journal_after_commit_keeps_the_handoff_retryable() {
+        use sqlx::Connection;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("handoff");
+        let db = Arc::new(store::open(&dir, true).await.unwrap());
+        let pool = SenderPool::new(db.clone(), 1);
+        let session = pool.handle.session;
+        let backup = local_backup(&*session);
+        let (tx, rx) = mpsc::channel(8);
+        let mut inbox = Inbox::durable(rx, db.clone());
+        let resume = paused_seed(&db, &mut inbox).await;
+        let mut sql = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("session.sqlite")),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER blocked BEFORE INSERT ON startup BEGIN SELECT RAISE(ABORT,'test'); END",
+        )
+        .execute(&mut sql)
+        .await
+        .unwrap();
+        tx.try_send(envelope(vec![channel_deletion(2, 4)])).unwrap();
+        resume.notify_one();
+        let deadline = Duration::from_secs(5);
+        assert!(matches!(
+            tokio::time::timeout(deadline, inbox.finish_seed())
+                .await
+                .unwrap(),
+            Err(Error::Store)
+        ));
+        assert_eq!(inbox.through_commit, Some(1));
+        assert!(matches!(inbox.seed(backup, &[]).await, Err(Error::Store)));
+        inbox.check().unwrap();
+        sqlx::query("DROP TRIGGER blocked")
+            .execute(&mut sql)
+            .await
+            .unwrap();
+        tokio::time::timeout(deadline, async {
+            loop {
+                match inbox.seed(backup, &[]).await {
+                    Ok(()) => break,
+                    Err(Error::Store) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    Err(error) => panic!("{error:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(inbox.through_commit, None);
+        assert_eq!(db.updates_state().await.unwrap().channels[1].pts, 4);
+        // The one-slot queue still holds the failure from before the retry.
+        // Consume the durable row, then use a second covered event to prove
+        // the stale error neither escapes nor hides a later notification.
+        assert_eq!(inbox.late.lock().await.len(), 1);
+        let mut slot = Some(inbox);
+        let mut listener = Inbox::attach(&mut slot, backup, |rx| {
+            UpdatesReceiver::create(
+                pool.handle.thin,
+                session.clone(),
+                rx,
+                UpdatesConfiguration { catch_up: true },
+            )
+        })
+        .await
+        .unwrap();
+        let first = tokio::time::timeout(deadline, listener.batch())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(&first.0[0].0,Update::DeleteChannelMessages(d) if d.pts==4));
+        listener.ack().await.unwrap();
+        let next = listener.batch();
+        tokio::pin!(next);
+        tokio::select! {
+            biased;
+            result = &mut next => panic!("stale wake returned before the next update: {:?}", result.err()),
+            _ = std::future::ready(()) => {}
+        }
+        tx.try_send(envelope(vec![channel_deletion(2, 3)])).unwrap();
+        let second = tokio::time::timeout(deadline, next).await.unwrap().unwrap();
+        assert!(matches!(&second.0[0].0,Update::DeleteChannelMessages(d) if d.pts==3));
     }
 
     #[tokio::test]
