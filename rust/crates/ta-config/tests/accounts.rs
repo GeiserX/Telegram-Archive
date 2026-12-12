@@ -507,13 +507,20 @@ fn account_path_aliases_and_whitelist_overrides() {
     env.insert("TG_ACCOUNT_2_SESSION_NAME", "two");
     assert!(Config::from_map(&env).is_err());
     for bad in ["work/", ".", "..", "a/.", "x.session/..", ""] {
-        let legacy = Config::from_map([("SESSION_NAME", bad)]);
-        // An empty value falls back to the default name.
-        assert_eq!(legacy.is_err(), !bad.is_empty(), "{bad:?}");
+        assert!(
+            Config::from_map([("SESSION_NAME", bad)]).is_err(),
+            "{bad:?}"
+        );
         env.insert("TG_ACCOUNT_2_SESSION_NAME", "two");
         env.insert("TG_ACCOUNT_1_SESSION_NAME", bad);
+        // An empty indexed value is unset, so account 1 keeps its default.
         assert_eq!(Config::from_map(&env).is_err(), !bad.is_empty(), "{bad:?}");
     }
+    // Account 1 inherits an empty legacy name, which is refused too.
+    env.remove("TG_ACCOUNT_1_SESSION_NAME");
+    env.insert("SESSION_NAME", "");
+    assert!(Config::from_map(&env).is_err());
+    env.remove("SESSION_NAME");
     assert!(Config::from_map([("SESSION_NAME", "work")]).is_ok());
     // Round 8's pair: `.` would put its live file at `..session`.
     env.insert("TG_ACCOUNT_1_SESSION_NAME", ".");
