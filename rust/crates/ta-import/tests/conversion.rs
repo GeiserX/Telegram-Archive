@@ -179,23 +179,26 @@ fn merges_gate_edits_keep_snapshot_and_preserve_cards() {
     old.raw_data.insert("entities".into(), json!([{}]));
     old.raw_data.insert("grouped_id".into(), json!("album"));
     let snapshot = old.clone();
-    for incoming in [
-        message("older", Some(2)),
-        message("other", None),
-        message("current", Some(4)),
-    ] {
+    for incoming in [message("older", Some(2)), message("other", None)] {
         incoming.merge_into(&mut old);
         assert_eq!(old, snapshot);
     }
-    message("edited", Some(3)).merge_into(&mut old);
+    let observed = message("current", Some(5));
+    let latest = observed.edit_date;
+    observed.merge_into(&mut old);
+    message("stale", Some(4)).merge_into(&mut old);
+    assert_eq!(old.edit_date, latest);
+    assert_eq!(old.text, "current");
+    assert_eq!(old.raw_data, snapshot.raw_data);
+    message("edited", Some(5)).merge_into(&mut old);
     assert_eq!(old.text, "edited");
     assert!(!old.raw_data.contains_key("entities"));
     assert_eq!(old.raw_data["poll"], snapshot.raw_data["poll"]);
     assert_eq!(old.raw_data["grouped_id"], "album");
     old.text.clear();
-    message("filled", None).merge_into(&mut old);
+    message("filled", Some(2)).merge_into(&mut old);
     assert_eq!(old.text, "filled");
-    assert_eq!(old.edit_date, snapshot.edit_date);
+    assert_eq!(old.edit_date, latest);
 }
 
 #[test]

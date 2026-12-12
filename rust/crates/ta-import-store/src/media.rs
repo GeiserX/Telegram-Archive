@@ -46,11 +46,44 @@ pub(super) async fn load(tx: &mut Tx, key: ChatKey, message_id: i64) -> Sql<Vec<
         .collect()
 }
 
+pub(super) async fn publish(tx: &mut Tx, key: ChatKey, row: &Media) -> Sql<bool> {
+    let account: i32 = checked(key.account_id)?;
+    // SQLite holds BEGIN IMMEDIATE. On PostgreSQL backup's foreign key
+    // takes a key-share lock on this message when inserting its media.
+    // Wait for that writer, then recheck in a fresh READ COMMITTED query.
+    if let Tx::Pg(t) = tx {
+        sqlx::query(
+            "SELECT id FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3 FOR UPDATE",
+        )
+        .bind(account)
+        .bind(key.chat_id)
+        .bind(row.message_id)
+        .fetch_one(&mut **t)
+        .await?;
+    }
+    let (occupied,): (bool,) = rows!(
+        tx,
+        fetch_one,
+        "SELECT EXISTS (SELECT 1 FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND id<>$4)",
+        account,
+        key.chat_id,
+        row.message_id,
+        &row.id
+    );
+    if occupied {
+        return Ok(false);
+    }
+    save(tx, key, row).await?;
+    Ok(true)
+}
+
 pub(super) async fn save(tx: &mut Tx, key: ChatKey, row: &Media) -> Sql<()> {
     let size: Option<i64> = (row.file_size != 0 || row.downloaded)
         .then(|| checked(row.file_size))
         .transpose()?;
-    execute!(tx, "INSERT INTO media(account_id,id,chat_id,message_id,type,file_name,file_path,file_size,
+    execute!(
+        tx,
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,file_name,file_path,file_size,
             mime_type,width,height,duration,downloaded,download_date)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
         ON CONFLICT(account_id,id) DO UPDATE SET
@@ -58,16 +91,31 @@ pub(super) async fn save(tx: &mut Tx, key: ChatKey, row: &Media) -> Sql<()> {
             file_name=COALESCE(excluded.file_name,media.file_name),
             file_path=COALESCE(excluded.file_path,media.file_path),
             file_size=COALESCE(excluded.file_size,media.file_size),
-            mime_type=COALESCE(excluded.mime_type,media.mime_type),
-            width=COALESCE(excluded.width,media.width),height=COALESCE(excluded.height,media.height),
-            duration=COALESCE(excluded.duration,media.duration),downloaded=excluded.downloaded,
+            mime_type=CASE WHEN excluded.file_path IS NULL OR excluded.file_path=media.file_path
+                THEN COALESCE(excluded.mime_type,media.mime_type) ELSE excluded.mime_type END,
+            width=CASE WHEN excluded.file_path IS NULL OR excluded.file_path=media.file_path
+                THEN COALESCE(excluded.width,media.width) ELSE excluded.width END,
+            height=CASE WHEN excluded.file_path IS NULL OR excluded.file_path=media.file_path
+                THEN COALESCE(excluded.height,media.height) ELSE excluded.height END,
+            duration=CASE WHEN excluded.file_path IS NULL OR excluded.file_path=media.file_path
+                THEN COALESCE(excluded.duration,media.duration) ELSE excluded.duration END,
+            downloaded=excluded.downloaded,
             download_date=COALESCE(excluded.download_date,media.download_date),
             skip_reason=CASE WHEN excluded.downloaded=1 THEN NULL ELSE media.skip_reason END",
-        checked::<_, i32>(key.account_id)?, &row.id, key.chat_id, row.message_id, &row.kind,
+        checked::<_, i32>(key.account_id)?,
+        &row.id,
+        key.chat_id,
+        row.message_id,
+        &row.kind,
         (!row.file_name.is_empty()).then_some(&row.file_name),
-        (!row.file_path.is_empty()).then_some(&row.file_path), size, &row.mime_type,
-        row.width.map(checked::<_, i32>).transpose()?, row.height.map(checked::<_, i32>).transpose()?,
-        row.duration.map(checked::<_, i32>).transpose()?, i32::from(row.downloaded),
-        row.download_date.map(Stamp::from_civil).transpose()?);
+        (!row.file_path.is_empty()).then_some(&row.file_path),
+        size,
+        &row.mime_type,
+        row.width.map(checked::<_, i32>).transpose()?,
+        row.height.map(checked::<_, i32>).transpose()?,
+        row.duration.map(checked::<_, i32>).transpose()?,
+        i32::from(row.downloaded),
+        row.download_date.map(Stamp::from_civil).transpose()?
+    );
     Ok(())
 }

@@ -216,6 +216,19 @@ pub(crate) fn open_export(root: &Path, path: &str) -> io::Result<File> {
     Ok(file)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Saved,
+    Skipped,
+    Retry,
+}
+
+fn directory(key: ChatKey) -> String {
+    // Keep a single component so publication can open it without following
+    // any intermediate symlinks. Opaque IDs and display names stay stable.
+    format!("account_{}_{}", key.account_id, key.chat_id)
+}
+
 pub(crate) struct Pending {
     source: String,
     row: Media,
@@ -230,7 +243,7 @@ impl Pending {
             id: storage_id,
             message_id: id,
             kind: kind.into(),
-            file_path: format!("{}/{name}", key.chat_id),
+            file_path: format!("{}/{name}", directory(key)),
             file_name: name,
             file_size: 0,
             mime_type: msg["mime_type"].as_str().map(str::to_owned),
@@ -253,33 +266,49 @@ impl Pending {
         export: &Path,
         root: &Path,
         dry_run: bool,
-    ) -> Result<bool> {
+    ) -> Result<Outcome> {
         if !dry_run {
             let rows = db.media_rows(key, self.row.message_id)?;
             if rows.iter().any(|m| m.id != self.row.id) {
-                return Ok(false);
+                return Ok(Outcome::Skipped);
             }
             if let Some(existing) = rows.first() {
                 // A sweep may have adopted and reclassified this opaque id.
                 if existing.reusable(root) {
-                    return Ok(true);
+                    return Ok(Outcome::Saved);
                 }
                 self.row.kind.clone_from(&existing.kind);
             }
         }
-        let Ok(mut input) = open_export(export, &self.source) else {
-            return Ok(false);
+        let mut input = match open_export(export, &self.source) {
+            Ok(file) => file,
+            Err(err) => {
+                // Desktop emits parenthesized notices for omitted files.
+                // Unsafe references and notices are not missing attachments.
+                let notice = self.source.starts_with("(File ") && self.source.ends_with(')');
+                let retry = matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::Interrupted
+                );
+                return Ok(if retry && !notice {
+                    Outcome::Retry
+                } else {
+                    Outcome::Skipped
+                });
+            }
         };
         let Ok(metadata) = input.metadata() else {
-            return Ok(false);
+            return Ok(Outcome::Retry);
         };
         self.row.file_size = metadata.len();
-        let dir = root.join(key.chat_id.to_string());
+        let dir = root.join(directory(key));
         if dir.is_symlink() || dir.join(&self.row.file_name).is_symlink() {
-            return Ok(false);
+            return Ok(Outcome::Skipped);
         }
         if dry_run {
-            return Ok(true);
+            return Ok(Outcome::Saved);
         }
         if self.row.kind == "photo"
             && self.row.width.is_none()
@@ -290,11 +319,14 @@ impl Pending {
             self.row.height = Some(h);
         }
         if copy_media(&mut input, root, &dir, &self.row).is_err() {
-            return Ok(false);
+            return Ok(Outcome::Retry);
         }
         self.row.download_date = Some(TimeZone::UTC.to_datetime(Timestamp::now()));
-        db.upsert_media(key, self.row)?;
-        Ok(true)
+        Ok(if db.publish_media(key, self.row)? {
+            Outcome::Saved
+        } else {
+            Outcome::Skipped
+        })
     }
 }
 

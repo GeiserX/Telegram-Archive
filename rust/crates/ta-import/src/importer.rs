@@ -1,16 +1,16 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::File;
-use std::io::{self, Read, Seek};
+use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::media::{Pending, open_export};
+use crate::media::{Outcome, Pending, open_export};
 use crate::{
     ChatKey, ChatMeta, ChatPatch, DEFAULT_ACCOUNT_ID, Error, Event, Message, Result, Storage,
-    SyncStatus, convert_message, derive_chat_id, stream_export,
+    convert_message, derive_chat_id, stream_export,
 };
 
 pub const BATCH_SIZE: usize = 500;
@@ -69,18 +69,26 @@ pub fn marker_key(account: i64) -> String {
     }
 }
 
-/// Python-compatible progress identity. This is a cheap change detector,
-/// not an integrity check for the remainder of a large export.
+/// Full-file checkpoint identity. The version tag prevents even a short
+/// legacy prefix-only marker from granting merge permission.
 pub fn fingerprint(file: &mut File) -> io::Result<String> {
+    hash_export(file, io::sink())
+}
+
+fn hash_export(file: &mut File, mut stage: impl Write) -> io::Result<String> {
     file.rewind()?;
-    let mut prefix = Vec::new();
-    file.take(1024 * 1024).read_to_end(&mut prefix)?;
+    let mut digest = Sha256::new();
+    let mut buf = [0; 16384];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buf[..n]);
+        stage.write_all(&buf[..n])?;
+    }
     file.rewind()?;
-    Ok(format!(
-        "{}:{}",
-        file.metadata()?.len(),
-        hex::encode(Sha256::digest(prefix))
-    ))
+    Ok(format!("sha256:{}", hex::encode(digest.finalize())))
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -89,6 +97,11 @@ struct Progress {
     #[serde(default)]
     completed: BTreeSet<i64>,
     started: Option<i64>,
+    #[serde(default)]
+    chat_id_override: Option<i64>,
+    // Positions in the verified input distinguish repeated message IDs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retry_media: BTreeMap<i64, BTreeSet<usize>>,
 }
 
 struct Chat {
@@ -97,7 +110,9 @@ struct Chat {
     seen_users: HashSet<i64>,
     minimum: Option<i64>,
     messages: Vec<Message>,
-    media: Vec<Pending>,
+    media: Vec<(usize, Pending)>,
+    position: usize,
+    media_only: bool,
 }
 
 struct Run<'a, S> {
@@ -111,6 +126,14 @@ struct Run<'a, S> {
     summary: Summary,
 }
 
+fn effective_id(meta: &ChatMeta, options: &Options) -> Result<i64> {
+    if let Some(id) = options.chat_id_override.filter(|id| *id != 0) {
+        return Ok(id);
+    }
+    let id = meta.id.ok_or(Error::MissingId)?;
+    derive_chat_id(id, meta.kind.as_deref().unwrap_or("personal_chat")).ok_or(Error::InvalidId)
+}
+
 impl<S: Storage> Run<'_, S> {
     fn checkpoint(&mut self, started: Option<i64>) -> Result<()> {
         self.progress.started = started;
@@ -121,27 +144,27 @@ impl<S: Storage> Run<'_, S> {
     fn begin(&mut self, meta: ChatMeta) -> Result<Option<Chat>> {
         let options = self.options;
         let kind = meta.kind.as_deref().unwrap_or("personal_chat");
-        let id = if let Some(id) = options.chat_id_override.filter(|id| *id != 0) {
-            if !self.summary.details.is_empty() || self.summary.chats_skipped != 0 {
-                return Ok(None);
-            }
-            id
-        } else {
-            let Some(id) = meta.id else { return Ok(None) };
-            derive_chat_id(id, kind).ok_or(Error::InvalidId)?
-        };
+        if options.chat_id_override.is_some_and(|id| id != 0)
+            && (!self.summary.details.is_empty() || self.summary.chats_skipped != 0)
+        {
+            return Ok(None);
+        }
+        let id = effective_id(&meta, options)?;
         if id == 0 {
             return Ok(None);
         }
-        if self.progress.completed.contains(&id) {
+        let media_only = self.progress.completed.contains(&id);
+        if media_only {
             self.summary.chats_skipped += 1;
-            return Ok(None);
+            if options.skip_media || !self.progress.retry_media.contains_key(&id) {
+                return Ok(None);
+            }
         }
         let key = ChatKey {
             account_id: options.account_id,
             chat_id: id,
         };
-        if !options.dry_run {
+        if !options.dry_run && !media_only {
             // Never mark a rejected chat started: on a second invocation
             // that would turn a merge refusal into permission to overwrite.
             if !options.merge && self.progress.started != Some(id) && self.db.has_messages(key)? {
@@ -165,35 +188,47 @@ impl<S: Storage> Run<'_, S> {
             minimum: None,
             messages: Vec::new(),
             media: Vec::new(),
+            position: 0,
+            media_only,
         }))
     }
 
     fn message(&mut self, chat: &mut Chat, raw: Value) -> Result<()> {
+        chat.position += 1;
+        if chat.media_only && !self.progress.retry_media[&chat.key.chat_id].contains(&chat.position)
+        {
+            return Ok(());
+        }
         let Some(msg) = convert_message(&raw, self.owner) else {
             chat.stats.skipped_messages += 1;
             return Ok(());
         };
+        if !self.options.skip_media
+            && let Some(media) =
+                Pending::new(chat.key, msg.id, &raw, self.options.max_filename_bytes)
+        {
+            chat.media.push((chat.position, media));
+        }
+        if chat.media_only {
+            return self.flush(chat);
+        }
         if !self.options.dry_run
             && let Some(id) = msg.sender_id.filter(|id| *id > 0)
-            && chat.seen_users.insert(id)
+            && !chat.seen_users.contains(&id)
         {
             let existing = self.db.user_names(id)?;
-            if existing.is_none()
-                || (msg.sender_name.is_some() && existing.is_some_and(|n| n.blank()))
-            {
-                self.db
-                    .set_first_name(id, msg.sender_name.as_deref().unwrap_or_default())?;
+            if existing.as_ref().is_some_and(|n| !n.blank()) {
+                chat.seen_users.insert(id);
+            } else if let Some(name) = &msg.sender_name {
+                self.db.set_first_name(id, name)?;
+                chat.seen_users.insert(id);
+            } else if existing.is_none() {
+                self.db.set_first_name(id, "")?;
             }
         }
         chat.minimum = Some(chat.minimum.map_or(msg.id, |min| min.min(msg.id)));
         chat.stats.max_message_id = chat.stats.max_message_id.max(msg.id);
         chat.stats.messages += 1;
-        if !self.options.skip_media
-            && let Some(media) =
-                Pending::new(chat.key, msg.id, &raw, self.options.max_filename_bytes)
-        {
-            chat.media.push(media);
-        }
         chat.messages.push(msg);
         if chat.messages.len() >= self.options.batch_size {
             self.flush(chat)?;
@@ -202,47 +237,69 @@ impl<S: Storage> Run<'_, S> {
     }
 
     fn flush(&mut self, chat: &mut Chat) -> Result<()> {
-        if chat.messages.is_empty() {
-            return Ok(());
-        }
         let batch = std::mem::take(&mut chat.messages);
-        if !self.options.dry_run {
+        if !self.options.dry_run && !batch.is_empty() {
             self.db.upsert_messages(chat.key, batch)?;
         }
-        for pending in chat.media.drain(..) {
-            if pending.save(
+        for (position, pending) in chat.media.drain(..) {
+            let outcome = pending.save(
                 self.db,
                 chat.key,
                 self.export,
                 self.root,
                 self.options.dry_run,
-            )? {
+            )?;
+            if outcome == Outcome::Saved {
                 chat.stats.media += 1;
             } else {
                 chat.stats.skipped_media += 1;
+            }
+            if outcome == Outcome::Retry {
+                self.progress
+                    .retry_media
+                    .entry(chat.key.chat_id)
+                    .or_default()
+                    .insert(position);
+            } else if let Some(retries) = self.progress.retry_media.get_mut(&chat.key.chat_id) {
+                retries.remove(&position);
             }
         }
         Ok(())
     }
 
-    fn end(&mut self, mut chat: Chat) -> Result<()> {
+    fn end(&mut self, mut chat: Chat, meta: ChatMeta) -> Result<()> {
         self.flush(&mut chat)?;
-        let stats = chat.stats;
+        let mut stats = chat.stats;
+        let late_name = meta.name != stats.chat_name;
+        stats.chat_name = meta.name;
         if !self.options.dry_run {
-            // Date-range exports must leave the sweep free to fetch the head.
-            if chat.minimum == Some(1) {
-                self.db.advance_sync(
-                    chat.key,
-                    SyncStatus {
-                        last_message_id: stats.max_message_id,
-                        message_count: stats.messages,
-                    },
-                )?;
+            if chat.media_only {
+                // A later chat may already have committed partial batches.
+                // Keep its resume permission while checkpointing this retry.
+                self.progress
+                    .retry_media
+                    .retain(|_, pending| !pending.is_empty());
+                self.checkpoint(self.progress.started)?;
+            } else {
+                if late_name {
+                    let existing = self.db.chat_names(chat.key)?;
+                    let kind = meta.kind.as_deref().unwrap_or("personal_chat");
+                    self.db.upsert_chat(
+                        chat.key,
+                        ChatPatch::new(kind, stats.chat_name.clone(), existing.as_ref()),
+                    )?;
+                }
+                // A partial export or rejected row leaves work for backup.
+                if chat.minimum == Some(1) && stats.skipped_messages == 0 {
+                    self.db.advance_sync(chat.key, stats.max_message_id)?;
+                }
+                self.progress.completed.insert(chat.key.chat_id);
+                self.checkpoint(None)?;
             }
-            self.progress.completed.insert(chat.key.chat_id);
-            self.checkpoint(None)?;
         }
-        self.summary.chats_imported += 1;
+        if !chat.media_only {
+            self.summary.chats_imported += 1;
+        }
         self.summary.total_messages += stats.messages;
         self.summary.total_media += stats.media;
         self.summary.details.push(stats);
@@ -251,7 +308,8 @@ impl<S: Storage> Run<'_, S> {
 }
 
 /// Import result.json. On interruption, repeat with the same options and
-/// export. Completed chats are skipped and the started chat is replayed.
+/// export. Replay the started chat and retry only missing or failed copies
+/// in completed chats. A pending copy keeps the checkpoint until resolved.
 /// Dry runs neither read nor write storage and never create media folders.
 pub fn import(
     db: &mut impl Storage,
@@ -267,15 +325,36 @@ pub fn import(
     let progress = if options.dry_run {
         Progress::default()
     } else {
-        let fingerprint = fingerprint(&mut file)?;
+        // Parse exactly the bytes that granted resume, even if the source
+        // is edited in place between fingerprinting and reading the marker.
+        let mut staged = tempfile::tempfile()?;
+        let fingerprint = hash_export(&mut file, &mut staged)?;
+        staged.rewind()?;
+        file = staged;
+        let chat_id_override = options.chat_id_override.filter(|id| *id != 0);
         db.metadata(&marker)?
             .and_then(|raw| serde_json::from_str::<Progress>(&raw).ok())
-            .filter(|p| p.fingerprint == fingerprint)
+            .filter(|p| p.fingerprint == fingerprint && p.chat_id_override == chat_id_override)
             .unwrap_or_else(|| Progress {
                 fingerprint,
+                chat_id_override,
                 ..Default::default()
             })
     };
+    // Before overwriting any archived rows, validate the staged export
+    // through EOF, including identities after the last batch. A fresh import
+    // still commits new chats incrementally if the input is truncated.
+    if !options.dry_run
+        && (options.merge || progress.started.is_some() || !progress.completed.is_empty())
+    {
+        stream_export(&mut file, |event| {
+            if let Event::Begin(meta) = event {
+                effective_id(&meta, options)?;
+            }
+            Ok(())
+        })?;
+        file.rewind()?;
+    }
     let mut run = Run {
         db,
         options,
@@ -296,15 +375,15 @@ pub fn import(
                     run.message(c, raw)?;
                 }
             }
-            Event::End => {
+            Event::End(meta) => {
                 if let Some(c) = chat.take() {
-                    run.end(c)?;
+                    run.end(c, meta)?;
                 }
             }
         }
         Ok(())
     })?;
-    if !options.dry_run {
+    if !options.dry_run && run.progress.retry_media.is_empty() {
         run.db.set_metadata(&run.marker, "")?;
     }
     Ok(run.summary)
