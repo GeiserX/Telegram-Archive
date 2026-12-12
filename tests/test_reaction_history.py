@@ -89,6 +89,28 @@ async def _reconcile(adapter, observed: list[tuple[str, int]], message_id: int =
 
 
 class TestTheHistoryKeepsEveryState:
+    async def test_listener_confirmation_orders_native_pages_without_inventing_history(self, real_adapter, clock):
+        await _seed(real_adapter, 1)
+        key = f"reaction_observed_us:1:{CHAT_ID}:1"
+        snapshot = [("👍", 3)]
+        await _reconcile(real_adapter, snapshot, source="listener")
+        assert await real_adapter.get_metadata(key) is None
+        assert await _reconcile(real_adapter, snapshot, source="listener") == "noop"
+        micros = (_at(2) - datetime(1970, 1, 1)) // timedelta(microseconds=1)
+        assert await real_adapter.get_metadata(key) == str(micros)
+        assert len(await _history(real_adapter)) == 1
+        # Preserve a more precise confirmation written by the native listener.
+        later = (_at(3) - datetime(1970, 1, 1)) // timedelta(microseconds=1)
+        await real_adapter.set_metadata(key, f"{later}.900")
+        assert await _reconcile(real_adapter, snapshot, source="listener") == "noop"
+        assert await real_adapter.get_metadata(key) == f"{later}.900"
+        with patch("telegram_archive.db.adapter.utcnow_naive", return_value=_at(3)):
+            assert await real_adapter.reconcile_reactions(1, CHAT_ID, [], account_id=1, source="listener") == "noop"
+        assert len(await _history(real_adapter)) == 1
+        await _reconcile(real_adapter, [], source="listener")
+        assert await real_adapter.get_metadata(key) is None
+        assert len(await _history(real_adapter)) == 2
+
     async def test_a_count_that_drops_without_reaching_zero_keeps_the_earlier_count(self, real_adapter, clock):
         await _seed(real_adapter, 1)
         await _reconcile(real_adapter, [("❤️", 7)], source="backup")
