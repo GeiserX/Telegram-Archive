@@ -1,0 +1,1 @@
+- Validate media files and generate an offline demo with playable attachments.

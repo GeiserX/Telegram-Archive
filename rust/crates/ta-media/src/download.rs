@@ -1,0 +1,314 @@
+//! Reuse, stage and publish a download. No database or network client is required.
+use crate::{
+    MediaRow,
+    atomic::{
+        Staged, compute_file_hash, copy_new, is_strict_prefix, link_relative, place_copy,
+        replace_prefix,
+    },
+    layout::{
+        SHARED, basename, entry, get_shared_file_path, parent, read_shared_target, require_inside,
+        resolve_shared_file_path, split_extension,
+    },
+};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+use thiserror::Error;
+
+#[derive(Clone, Copy, Debug)]
+pub enum DeclaredSize<'a> {
+    Document(u64),
+    /// Include all cumulative sizes of progressive renditions.
+    Photo {
+        sizes: &'a [u64],
+        has_video: bool,
+    },
+    Unknown,
+}
+
+impl DeclaredSize<'_> {
+    pub fn minimum(self) -> Option<u64> {
+        match self {
+            Self::Document(n) => Some(n),
+            Self::Photo {
+                sizes,
+                has_video: false,
+            } => sizes.iter().copied().max(),
+            _ => None,
+        }
+        .filter(|n| *n > 0)
+    }
+}
+
+pub struct Download<'a> {
+    pub account_id: i64,
+    pub chat_id: i64,
+    pub name: &'a str,
+    pub declared: DeclaredSize<'a>,
+    pub deduplicate: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Publication {
+    Existing,
+    ReusedName,
+    ReusedHash,
+    Published,
+    RestoredTarget,
+    Extended,
+    KeptBeside,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct StoredFile {
+    pub path: PathBuf,
+    pub shared: Option<PathBuf>,
+    pub content_hash: Option<String>,
+    pub size: u64,
+    pub publication: Publication,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum DownloadOutcome {
+    Stored(StoredFile),
+    /// A foreign link, unreachable managed target or non-file. Do not mark downloaded.
+    Kept,
+}
+
+#[derive(Debug, Error)]
+pub enum DownloadError {
+    #[error("download stopped at {actual} of {declared} bytes")]
+    Short { actual: u64, declared: u64 },
+    #[error("cannot preserve divergent content without a digest")]
+    MissingHash,
+    #[error("media I/O failed ({0:?})")]
+    Io(io::ErrorKind),
+}
+
+impl From<io::Error> for DownloadError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e.kind())
+    }
+}
+
+pub fn kept_beside_name(name: &str, hash: &str) -> Option<String> {
+    let (stem, ext) = split_extension(basename(name)?);
+    let prefix = hash
+        .get(..16)
+        .filter(|s| s.bytes().all(|c| c.is_ascii_hexdigit()))?;
+    Some(format!("{stem}.{prefix}{ext}"))
+}
+
+/// Only a downloaded, same-account reference to a verified shared blob qualifies.
+/// This is intentionally narrower than integrity repair's cross-account search.
+pub fn deduplicate_shared_file(
+    shared: &Path,
+    account_id: i64,
+    digest: &str,
+    row: &MediaRow,
+) -> Option<PathBuf> {
+    if row.key.account_id != account_id || !row.downloaded || row.hash()? != digest {
+        return None;
+    }
+    let path = resolve_shared_file_path(shared, row.file_name.as_deref()?, Some(digest))?;
+    if !path
+        .canonicalize()
+        .ok()?
+        .starts_with(shared.canonicalize().ok()?)
+    {
+        return None;
+    }
+    (compute_file_hash(&path).ok()? == digest).then_some(path)
+}
+
+fn stored(
+    path: PathBuf,
+    shared: Option<PathBuf>,
+    hash: Option<String>,
+    publication: Publication,
+) -> Result<DownloadOutcome, DownloadError> {
+    let metadata = path.metadata()?;
+    if !metadata.is_file() {
+        return Ok(DownloadOutcome::Kept);
+    }
+    Ok(DownloadOutcome::Stored(StoredFile {
+        size: metadata.len(),
+        path,
+        shared,
+        content_hash: hash,
+        publication,
+    }))
+}
+
+fn accept_identical(result: io::Result<()>, dest: &Path, hash: Option<&str>) -> io::Result<()> {
+    match result {
+        Err(e)
+            if e.kind() == io::ErrorKind::AlreadyExists
+                && hash.is_some()
+                && compute_file_hash(dest).ok().as_deref() == hash =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+fn attach(
+    source: &Path,
+    chat: &Path,
+    missing: Option<&Path>,
+    hash: Option<&str>,
+) -> io::Result<()> {
+    if let Some(target) = missing {
+        if source != target {
+            accept_identical(place_copy(source, target), target, hash)?;
+        }
+        return Ok(());
+    }
+    let result = match link_relative(source, chat) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => copy_new(source, chat),
+        result => result,
+    };
+    accept_identical(result, chat, hash)
+}
+
+/// The transfer writes to the requested private path or returns a different
+/// output in that same private directory. All leftovers are discarded on drop.
+/// The lookup receives (account, SHA-256) only for a new shared download.
+pub fn store_download(
+    root: &Path,
+    request: Download<'_>,
+    transfer: impl FnOnce(&Path) -> io::Result<Option<PathBuf>>,
+    lookup: impl FnOnce(i64, &str) -> Option<MediaRow>,
+) -> Result<DownloadOutcome, DownloadError> {
+    if basename(request.name) != Some(request.name) {
+        return Err(DownloadError::Io(io::ErrorKind::InvalidInput));
+    }
+    let root = std::path::absolute(root)?;
+    let chat = root.join(request.chat_id.to_string());
+    let shared = root.join(SHARED);
+    require_inside(&root, &chat)?;
+    let path = chat.join(request.name);
+    let minimum = request.declared.minimum().unwrap_or(0);
+    let mut missing = None;
+    let mut short = None;
+
+    if let Some(meta) = entry(&path)? {
+        let target = if meta.is_symlink() {
+            let Some(target) = read_shared_target(&path, &shared)? else {
+                return Ok(DownloadOutcome::Kept);
+            };
+            Some(target)
+        } else {
+            None
+        };
+        let real = target.as_deref().unwrap_or(&path);
+        match entry(real)? {
+            None => missing = target,
+            Some(m) if m.is_file() && m.len() < minimum => short = Some(real.to_owned()),
+            Some(_) if path.is_file() => {
+                let hash = compute_file_hash(&path).ok();
+                return stored(path, target, hash, Publication::Existing);
+            }
+            _ => return Ok(DownloadOutcome::Kept),
+        }
+    }
+
+    if request.deduplicate
+        && short.is_none()
+        && let Some(found) = resolve_shared_file_path(&shared, request.name, None)
+    {
+        require_inside(&shared, parent(&found)?)?;
+        let m = found.symlink_metadata()?;
+        if m.is_file() && m.len() < minimum {
+            short = Some(found);
+        } else if found.is_file() {
+            let hash = compute_file_hash(&found).ok();
+            attach(&found, &path, missing.as_deref(), hash.as_deref())?;
+            let action = if missing.is_some() {
+                Publication::RestoredTarget
+            } else {
+                Publication::ReusedName
+            };
+            return stored(path, Some(found), hash, action);
+        } else if missing.is_none() {
+            return Ok(DownloadOutcome::Kept);
+        }
+    }
+
+    let dir = if request.deduplicate { &shared } else { &chat };
+    let tmp = Staged::receive(dir, transfer)?;
+    let actual = tmp.path.metadata()?.len();
+    if actual < minimum {
+        return Err(DownloadError::Short {
+            actual,
+            declared: minimum,
+        });
+    }
+    let hash = compute_file_hash(&tmp.path).ok();
+    let canonical = if request.deduplicate {
+        hash.as_deref().and_then(|digest| {
+            let row = lookup(request.account_id, digest)?;
+            deduplicate_shared_file(&shared, request.account_id, digest, &row)
+        })
+    } else {
+        None
+    };
+
+    let mut name = request.name.to_owned();
+    let mut dest = path.clone();
+    let mut action = if canonical.is_some() {
+        Publication::ReusedHash
+    } else {
+        Publication::Published
+    };
+    if let Some(old) = &short {
+        if is_strict_prefix(old, &tmp.path)? {
+            action = Publication::Extended;
+        } else {
+            name = kept_beside_name(&name, hash.as_deref().ok_or(DownloadError::MissingHash)?)
+                .ok_or(DownloadError::MissingHash)?;
+            dest = chat.join(&name);
+            action = Publication::KeptBeside;
+            short = None;
+            missing = None;
+        }
+    } else if missing.is_some() {
+        action = Publication::RestoredTarget;
+    }
+
+    let mut blob = None;
+    if request.deduplicate {
+        let published = if let Some(canonical) = canonical {
+            canonical
+        } else {
+            let out = get_shared_file_path(&shared, &name, hash.as_deref())
+                .ok_or(DownloadError::Io(io::ErrorKind::InvalidInput))?;
+            require_inside(&shared, parent(&out)?)?;
+            // A previous repair can have hardlinked the old target and the
+            // bucket entry. Check each name before replacing it independently.
+            if short.is_some() && entry(&out)?.is_some_and(|m| m.is_file() && m.len() < minimum) {
+                replace_prefix(&out, &tmp.path)?;
+            } else {
+                accept_identical(place_copy(&tmp.path, &out), &out, hash.as_deref())?;
+            }
+            out
+        };
+        if let Some(old) = &short
+            && old.canonicalize()? != published.canonicalize()?
+        {
+            replace_prefix(old, &published)?;
+        }
+        if short.is_none() || entry(&dest)?.is_none() || missing.is_some() {
+            attach(&published, &dest, missing.as_deref(), hash.as_deref())?;
+        }
+        blob = Some(published);
+    } else if let Some(old) = short {
+        replace_prefix(&old, &tmp.path)?;
+    } else {
+        let target = missing.as_ref().unwrap_or(&dest);
+        accept_identical(place_copy(&tmp.path, target), target, hash.as_deref())?;
+    }
+    stored(dest, blob, hash, action)
+}

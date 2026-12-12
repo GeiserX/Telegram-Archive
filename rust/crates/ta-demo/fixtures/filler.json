@@ -1,0 +1,62 @@
+{
+  "hikers": [
+    "Anyone up for a short walk after work on Wednesday?",
+    "I left my water bottle in someone's car, the green one.",
+    "The weather app says clear skies all weekend.",
+    "Do we need a permit for the east trail or is that only in summer?",
+    "Thanks for organising, that was a great day.",
+    "I found a better map of the valley, will bring it next time.",
+    "Knee is fine now, I'm back for the next one.",
+    "The café at the trailhead opens at eight on Sundays.",
+    "Who has the spare headlamp?",
+    "Let's keep it under 15 km this time.",
+    "New boots are finally broken in.",
+    "Same meeting point as last time?",
+    "I can bring snacks for everyone.",
+    "Saw two deer near the bridge this morning.",
+    "Rain is moving in after four, so an early start makes sense.",
+    "Uploaded the route file to the shared folder."
+  ],
+  "books": [
+    "Finished chapter nine last night. That ending!",
+    "I'm only halfway, no spoilers please.",
+    "Can we push the meeting to Thursday?",
+    "The library has two more copies if anyone still needs one.",
+    "I liked the first half better than the second.",
+    "Next pick should be something shorter.",
+    "The audiobook narrator is excellent.",
+    "I keep thinking about the lighthouse keeper.",
+    "Tea and cake at my place this time?",
+    "Adding my notes to the doc now."
+  ],
+  "makers": [
+    "Laser cutter is booked until three today.",
+    "Who left the soldering iron on? It's off now.",
+    "We are out of M3 screws again.",
+    "The workshop door code changes on Monday.",
+    "Great turnout at the open night.",
+    "Please label your projects on the shelf."
+  ],
+  "platform": [
+    "Standup moved to 10:15 today.",
+    "The staging deploy is green again.",
+    "I'll take the on-call handover this week.",
+    "Can someone review the config change before lunch?",
+    "Dashboards look normal after the release.",
+    "Retro notes are in the team folder.",
+    "Build times dropped after the cache change.",
+    "Closing the ticket, the fix is live."
+  ],
+  "casual": [
+    "Morning!",
+    "Sounds good to me.",
+    "Haha, fair enough.",
+    "On my way.",
+    "Talk later?",
+    "Sure, no rush.",
+    "Thanks again for yesterday.",
+    "Let me check and get back to you.",
+    "Perfect.",
+    "See you then!"
+  ]
+}

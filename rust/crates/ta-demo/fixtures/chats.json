@@ -1,0 +1,136 @@
+[
+  {
+    "account": 1,
+    "id": -1001900000001,
+    "type": "group",
+    "title": "Weekend Hikers",
+    "participants_count": 24,
+    "description": "Day hikes, trail reports and carpools.",
+    "avatar": "landscape",
+    "first_id": 1200
+  },
+  {
+    "account": 1,
+    "id": 7100001,
+    "type": "private",
+    "avatar": "person",
+    "first_id": 880
+  },
+  {
+    "account": 1,
+    "id": 7100002,
+    "type": "private",
+    "first_id": 410
+  },
+  {
+    "account": 1,
+    "id": 7100003,
+    "type": "private",
+    "is_archived": 0,
+    "avatar": "person",
+    "first_id": 150
+  },
+  {
+    "account": 1,
+    "id": 7100004,
+    "type": "private",
+    "is_archived": 1,
+    "first_id": 60
+  },
+  {
+    "account": 1,
+    "id": 7100005,
+    "type": "private",
+    "is_archived": 0,
+    "avatar": "person",
+    "first_id": 95
+  },
+  {
+    "account": 1,
+    "id": -4012345678,
+    "type": "group",
+    "title": "Book Club",
+    "participants_count": 7,
+    "avatar": "landscape",
+    "first_id": 200
+  },
+  {
+    "account": 1,
+    "id": -1001900000002,
+    "type": "group",
+    "title": "Maker Space",
+    "participants_count": 138,
+    "is_forum": 1,
+    "description": "Our community workshop. One topic per craft.",
+    "avatar": "landscape",
+    "first_id": 1
+  },
+  {
+    "account": 1,
+    "id": -1001900000003,
+    "type": "channel",
+    "title": "Harbor Town Weekly",
+    "username": "harbortown_weekly",
+    "participants_count": 4812,
+    "description": "Local news, events and notices.",
+    "avatar": "landscape",
+    "first_id": 3000
+  },
+  {
+    "account": 2,
+    "id": -1001900000010,
+    "type": "group",
+    "title": "Platform Team",
+    "participants_count": 9,
+    "avatar": "landscape",
+    "first_id": 5000
+  },
+  {
+    "account": 2,
+    "id": 7100006,
+    "type": "private",
+    "avatar": "person",
+    "first_id": 700
+  },
+  {
+    "account": 2,
+    "id": -1001900000011,
+    "type": "channel",
+    "title": "Release Notes",
+    "participants_count": 312,
+    "description": "What shipped this week.",
+    "first_id": 90
+  },
+  {
+    "account": 1,
+    "id": 7000002,
+    "type": "private",
+    "first_id": 520
+  },
+  {
+    "account": 2,
+    "id": 7000001,
+    "type": "private",
+    "first_id": 860
+  },
+  {
+    "account": 1,
+    "id": -1001900000004,
+    "type": "supergroup",
+    "title": "Community Garden",
+    "participants_count": 38,
+    "description": "Plots, tools and work days.",
+    "avatar": "landscape",
+    "first_id": 400
+  },
+  {
+    "account": 2,
+    "id": -1001900000004,
+    "type": "supergroup",
+    "title": "Community Garden",
+    "participants_count": 38,
+    "description": "Plots, tools and work days.",
+    "avatar": "landscape",
+    "first_id": 400
+  }
+]

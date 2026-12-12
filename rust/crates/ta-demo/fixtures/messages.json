@@ -1,0 +1,920 @@
+{
+  "hikers": [
+    {"minutes": -63360, "sender": 7100002, "text": "", "raw": {"service_type": "service", "action_type": "chat_joined_by_link"}},
+    {"minutes": -110, "sender": 7100007, "text": "Trail report from Saturday is up. The ridge loop was muddy but worth it."},
+    {
+      "minutes": -109,
+      "sender": 7100007,
+      "text": "A few shots from the ridge loop",
+      "media": {
+        "type": "photo",
+        "seed": 21
+      },
+      "react": [
+        [
+          "🔥",
+          4
+        ],
+        [
+          "😍",
+          2
+        ]
+      ],
+      "album": true
+    },
+    {"minutes": -109, "sender": 7100007, "text": "", "media": {"type": "photo", "seed": 22}, "album": true},
+    {"minutes": -109, "sender": 7100007, "text": "", "media": {"type": "photo", "seed": 23}, "album": true},
+    {"minutes": -109, "sender": 7100007, "text": "", "media": {"type": "photo", "seed": 25}, "album": true},
+    {"minutes": -104, "sender": 7100008, "text": "That first one looks like a postcard", "reply": 1256, "react": [["😂", 1]], "reacted_after": 4},
+    {"minutes": -101, "sender": 7100003, "text": "Which trailhead did you park at?"},
+    {
+      "minutes": -98,
+      "sender": 7100007,
+      "text": "The north lot. It fills up by 8, so get there early.",
+      "reply": 1261,
+      "versions": [
+        [
+          "The north lot.",
+          null
+        ],
+        [
+          "The north lot. It fills up by 9.",
+          null
+        ]
+      ]
+    },
+    {"minutes": -85, "sender": 7000001, "text": "Adding this one to the list for next month."},
+    {
+      "minutes": -69,
+      "sender": 7100001,
+      "text": "Trail notice: the lower canyon path is closed for bridge repairs until Friday. Use the ridge detour.",
+      "forward": [
+        -1001900000003,
+        3021,
+        "Harbor Town Weekly"
+      ],
+      "react": [
+        [
+          "👍",
+          3
+        ]
+      ]
+    },
+    {
+      "minutes": -52,
+      "sender": 7100001,
+      "text": "",
+      "media": {
+        "type": "voice",
+        "duration": 14,
+        "seed": 3,
+        "transcript": [
+          "Quick update on Sunday. The forecast looks clear until mid afternoon, so let's meet at seven thirty at the north lot. Bring layers, it gets windy at the top."
+        ]
+      },
+      "react": [
+        [
+          "👍",
+          3
+        ]
+      ]
+    },
+    {
+      "minutes": -44,
+      "sender": 7100002,
+      "text": "",
+      "raw": {
+        "poll": {
+          "question": "Where should we go next Sunday?",
+          "answers": [
+            {
+              "text": "Pine Lake loop",
+              "option": "MA=="
+            },
+            {
+              "text": "Ridge trail again",
+              "option": "MQ=="
+            },
+            {
+              "text": "Coastal path",
+              "option": "Mg=="
+            }
+          ],
+          "closed": false,
+          "public_voters": true,
+          "multiple_choice": false,
+          "quiz": false,
+          "results": {
+            "total_voters": 11,
+            "results": [
+              {
+                "option": "MA==",
+                "voters": 6
+              },
+              {
+                "option": "MQ==",
+                "voters": 2
+              },
+              {
+                "option": "Mg==",
+                "voters": 3
+              }
+            ]
+          }
+        }
+      },
+      "snapshots": [
+        {
+          "kind": "poll",
+          "payload": {
+            "question": "Where should we go next Sunday?",
+            "answers": [
+              {
+                "text": "Pine Lake loop",
+                "option": "MA=="
+              },
+              {
+                "text": "Ridge trail again",
+                "option": "MQ=="
+              },
+              {
+                "text": "Coastal path",
+                "option": "Mg=="
+              }
+            ],
+            "closed": false,
+            "public_voters": true,
+            "multiple_choice": false,
+            "quiz": false,
+            "results": {
+              "total_voters": 13,
+              "results": [
+                {
+                  "option": "MA==",
+                  "voters": 7
+                },
+                {
+                  "option": "MQ==",
+                  "voters": 2
+                },
+                {
+                  "option": "Mg==",
+                  "voters": 4
+                }
+              ]
+            }
+          },
+          "after": 44,
+          "source": "listener"
+        },
+        {
+          "kind": "poll",
+          "payload": {
+            "question": "Where should we go next Sunday?",
+            "answers": [
+              {
+                "text": "Pine Lake loop",
+                "option": "MA=="
+              },
+              {
+                "text": "Ridge trail again",
+                "option": "MQ=="
+              },
+              {
+                "text": "Coastal path",
+                "option": "Mg=="
+              }
+            ],
+            "closed": true,
+            "public_voters": true,
+            "multiple_choice": false,
+            "quiz": false,
+            "results": {
+              "total_voters": 14,
+              "results": [
+                {
+                  "option": "MA==",
+                  "voters": 8
+                },
+                {
+                  "option": "MQ==",
+                  "voters": 2
+                },
+                {
+                  "option": "Mg==",
+                  "voters": 4
+                }
+              ]
+            }
+          },
+          "after": 124,
+          "source": "sync"
+        }
+      ]
+    },
+    {"minutes": -40, "sender": 7100008, "text": "", "media": {"type": "sticker"}, "raw": {"sticker": {"emoji": "☀️"}}},
+    {"minutes": -39, "sender": 7100008, "text": "", "media": {"type": "sticker", "format": "tgs"}, "raw": {"sticker": {"emoji": "☀️"}}},
+    {
+      "minutes": -27,
+      "sender": 7100003,
+      "text": "Found this view on the way back",
+      "media": {
+        "type": "photo",
+        "seed": 24,
+        "replaced_seed": 27
+      },
+      "react": [
+        [
+          "🔥",
+          1
+        ],
+        [
+          "custom_5000000000000000001",
+          3
+        ],
+        [
+          "custom_5000000000000000002",
+          2
+        ],
+        [
+          "custom_5000000000000000003",
+          1
+        ]
+      ],
+      "versions": [
+        [
+          "Found this view on the way back",
+          null
+        ]
+      ],
+      "moves": [
+        [
+          "❤️",
+          [
+            [
+              7,
+              1
+            ],
+            [
+              5,
+              8
+            ]
+          ]
+        ],
+        [
+          "😮",
+          [
+            [
+              1,
+              1
+            ],
+            [
+              0,
+              5
+            ],
+            [
+              1,
+              6
+            ]
+          ]
+        ]
+      ]
+    },
+    {
+      "minutes": -25,
+      "sender": 7100008,
+      "text": "Same sun from the summit 🌞",
+      "raw": {
+        "entities": [
+          {
+            "type": "custom_emoji",
+            "offset": 25,
+            "length": 2,
+            "document_id": 5000000000000000002
+          }
+        ]
+      },
+      "versions": [
+        [
+          "Same sun from the summit ☀️",
+          [
+            {
+              "type": "custom_emoji",
+              "offset": 25,
+              "length": 2,
+              "document_id": 5000000000000000001
+            }
+          ]
+        ]
+      ]
+    },
+    {
+      "minutes": -15,
+      "sender": 7100002,
+      "text": "Meeting point for Sunday: north lot, 7:30. Carpool list is in the shared sheet.",
+      "pinned": true,
+      "react": [
+        [
+          "👌",
+          4
+        ]
+      ]
+    },
+    {
+      "minutes": -14,
+      "sender": 7100008,
+      "text": "Parking at the north lot is free before nine, after that it's the paid lot by the café.",
+      "deleted_after": 4,
+      "moves": [
+        [
+          "👍",
+          [
+            [
+              1,
+              1
+            ],
+            [
+              0,
+              2
+            ]
+          ]
+        ],
+        [
+          "custom_5000000000000000002",
+          [
+            [
+              1,
+              1
+            ],
+            [
+              0,
+              3
+            ]
+          ]
+        ]
+      ]
+    },
+    {"minutes": -13, "sender": 7000001, "text": "I can drive, room for three more.", "moves": [["👍", [[2, 1], [0, 3]]]]},
+    {"minutes": -12, "sender": 7100003, "text": "Blurry one, sorry", "media": {"type": "photo", "seed": 26}, "deleted_after": 2},
+    {"minutes": -11, "sender": 7100007, "text": "Perfect, save me a seat 🙌", "react": [["❤️", 1]]}
+  ],
+  "juniper": [
+    {
+      "minutes": -8160,
+      "sender": 7100001,
+      "text": "",
+      "from_nine": true,
+      "media": {
+        "type": "geo",
+        "map": true
+      },
+      "raw": {
+        "geo": {
+          "lat": 40.42213,
+          "long": -3.69871,
+          "accuracy_radius": 20
+        }
+      }
+    },
+    {
+      "minutes": -8159,
+      "sender": 7100001,
+      "text": "",
+      "from_nine": true,
+      "raw": {
+        "poll": {
+          "question": "Picnic spot for Sunday?",
+          "answers": [
+            {
+              "text": "By the pond",
+              "option": "MA=="
+            },
+            {
+              "text": "Under the big oak",
+              "option": "MQ=="
+            }
+          ],
+          "closed": false,
+          "public_voters": true,
+          "multiple_choice": false,
+          "quiz": false,
+          "results": {
+            "total_voters": 2,
+            "results": [
+              {
+                "option": "MA==",
+                "voters": 1
+              },
+              {
+                "option": "MQ==",
+                "voters": 1
+              }
+            ]
+          }
+        }
+      }
+    },
+    {"minutes": -960, "sender": 7000001, "text": "Where is that bakery you keep talking about?", "from_nine": true},
+    {
+      "minutes": -958,
+      "sender": 7100001,
+      "text": "",
+      "from_nine": true,
+      "reply": 912,
+      "media": {
+        "type": "venue",
+        "map": true
+      },
+      "raw": {
+        "venue": {
+          "title": "Elm Street Bakery",
+          "address": "12 Elm Street, Demo Town",
+          "provider": "foursquare",
+          "venue_id": "demo-venue-0001",
+          "venue_type": "food/bakery",
+          "lat": 40.416775,
+          "long": -3.70379
+        }
+      }
+    },
+    {
+      "minutes": -957,
+      "sender": 7100001,
+      "text": "",
+      "from_nine": true,
+      "media": {
+        "type": "geo",
+        "map": true
+      },
+      "raw": {
+        "geo": {
+          "lat": 40.41902,
+          "long": -3.70091,
+          "accuracy_radius": 25
+        }
+      }
+    },
+    {"minutes": -956, "sender": 7100001, "text": "I parked there, the bakery is two streets down.", "from_nine": true, "reply": 914},
+    {
+      "minutes": -900,
+      "sender": 7100001,
+      "text": "",
+      "from_nine": true,
+      "raw": {
+        "geo_live": {
+          "lat": 40.41702,
+          "long": -3.70322,
+          "period": 900,
+          "heading": 90,
+          "accuracy_radius": 10,
+          "earlier": [
+            {
+              "lat": 40.4185,
+              "long": -3.7015
+            }
+          ]
+        }
+      }
+    },
+    {
+      "minutes": -885,
+      "sender": 7000001,
+      "text": "On my way. Here is the number of the owner, she sells the rolls wholesale.",
+      "from_nine": true,
+      "reply": 913
+    },
+    {
+      "minutes": -884,
+      "sender": 7000001,
+      "text": "",
+      "from_nine": true,
+      "raw": {
+        "contact": {
+          "first_name": "Alex",
+          "last_name": "Demo",
+          "phone_number": "15555550100",
+          "vcard": "",
+          "user_id": 0
+        }
+      }
+    },
+    {"minutes": -180, "sender": 7100001, "text": "Did you get home okay?"},
+    {"minutes": -178, "sender": 7000001, "text": "Yes, thanks! My legs are still complaining 😅"},
+    {
+      "minutes": -176,
+      "sender": 7100001,
+      "text": "",
+      "media": {
+        "type": "voice",
+        "duration": 11,
+        "seed": 7,
+        "transcript": [
+          "So I finally tried the bakery on Elm Street. The cinnamon rolls are huge, we have to go together next weekend. Also, remind me to give your camera bag back."
+        ]
+      }
+    },
+    {"minutes": -174, "sender": 7000001, "text": "Ha, yes please. Saturday morning?"},
+    {"minutes": -173, "sender": 7100001, "text": "Saturday works. Ten o'clock?", "reply": 922, "react": [["👍", 1]]},
+    {"minutes": -172, "sender": 7100001, "text": "", "media": {"type": "sticker"}, "raw": {"sticker": {"emoji": "☀️"}}},
+    {"minutes": -171, "sender": 7100001, "text": "", "media": {"type": "sticker", "format": "webm"}, "raw": {"sticker": {"emoji": "🍊"}}},
+    {
+      "minutes": -165,
+      "sender": 7100001,
+      "text": "",
+      "media": {
+        "type": "video_note",
+        "duration": 6,
+        "transcript": [
+          "Look, the first snow on the hills behind the house. Worth a trip up there soon."
+        ]
+      }
+    },
+    {"minutes": -163, "sender": 7000001, "text": "Deal. I'll bring the bag too.", "react": [["❤️", 1]]},
+    {
+      "minutes": -160,
+      "sender": 7100001,
+      "text": "",
+      "media": {
+        "type": "voice",
+        "duration": 9,
+        "seed": 11,
+        "transcript": [
+          "The trail map is on the fridge, next to the bus times.",
+          "The trail map is on the fridge next to the bus timetable."
+        ]
+      }
+    },
+    {"minutes": -158, "sender": 7100001, "text": "", "media": {"type": "voice", "duration": 4, "seed": 12, "transcript": [""]}},
+    {"minutes": -156, "sender": 7100001, "text": "", "media": {"type": "voice", "duration": 42, "seed": 13, "transcript_error": "too_large"}}
+  ],
+  "orson": [
+    {
+      "minutes": -2580,
+      "sender": 7100002,
+      "text": "Here is the budget for the cabin trip. Numbers are per person.",
+      "from_nine": true,
+      "media": {
+        "type": "document",
+        "file": "cabin-trip-budget.pdf"
+      }
+    },
+    {"minutes": -2570, "sender": 7000001, "text": "Looks fair. I'll send my share tonight.", "from_nine": true},
+    {
+      "minutes": -2568,
+      "sender": 7100002,
+      "text": "The ferry timetable changes on the first of the month.",
+      "from_nine": true,
+      "forward": [
+        -1001900000003,
+        3015,
+        "Harbor Town Weekly"
+      ],
+      "media": {
+        "type": "photo",
+        "seed": 31
+      }
+    },
+    {"minutes": -2566, "sender": 7100002, "text": "Worth checking before we book.", "from_nine": true},
+    {"minutes": -2405, "sender": 7000001, "text": "Good call. Send the rest when you can.", "from_nine": true, "reply": 429},
+    {
+      "minutes": -2400,
+      "sender": 7100002,
+      "text": "The panorama from the top, full size",
+      "from_nine": true,
+      "media": {
+        "type": "photo",
+        "skip": "oversize",
+        "file_size": 25165824,
+        "width": 6000,
+        "height": 2400
+      }
+    },
+    {
+      "minutes": -2399,
+      "sender": 7100002,
+      "text": "Gear list for the cabin",
+      "from_nine": true,
+      "media": {
+        "type": "document",
+        "skip": "filtered",
+        "file_name": "cabin-gear-list.xlsx",
+        "file_size": 48210,
+        "mime_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+      }
+    },
+    {
+      "minutes": -2398,
+      "sender": 7100002,
+      "text": "",
+      "from_nine": true,
+      "media": {
+        "type": "photo",
+        "skip": "pending",
+        "width": 1600,
+        "height": 1200
+      }
+    },
+    {
+      "minutes": -2397,
+      "sender": 7100002,
+      "text": "The clip from the ferry",
+      "from_nine": true,
+      "media": {
+        "type": "video",
+        "skip": "missing",
+        "file_size": 3407872,
+        "width": 1280,
+        "height": 720,
+        "duration": 21
+      }
+    }
+  ],
+  "kofi": [
+    {"minutes": -1380, "sender": 7000001, "text": "See you at the trailhead at seven."},
+    {"minutes": -1377, "sender": 7100003, "text": "Running ten minutes late, sorry", "deleted_after": 1}
+  ],
+  "mirela": [
+    {
+      "minutes": -28740,
+      "sender": 7100004,
+      "text": "",
+      "media": {
+        "type": "contact"
+      },
+      "raw": {
+        "contact": {
+          "first_name": "Sam",
+          "last_name": "Demo",
+          "phone_number": "15555550101",
+          "vcard": "",
+          "user_id": 0
+        }
+      }
+    }
+  ],
+  "tobias": [
+    {"minutes": -8580, "sender": 7100005, "text": "", "raw": {"geo": {"lat": 40.42011, "long": -3.70562, "accuracy_radius": 15}}}
+  ],
+  "shapes": [
+    {"minutes": -66120, "sender": 7100009, "text": "", "media": {"type": "photo", "seed": 41, "size": [720, 1280]}},
+    {
+      "minutes": -66116,
+      "sender": 7100011,
+      "text": "The whole reading room from the gallery",
+      "media": {
+        "type": "photo",
+        "seed": 42,
+        "size": [
+          4000,
+          200
+        ]
+      }
+    },
+    {"minutes": -66114, "sender": 7100012, "text": "", "media": {"type": "photo", "seed": 43, "size": [50, 50], "lake": false}},
+    {
+      "minutes": -66111,
+      "sender": 7100004,
+      "text": "The author reading at the launch",
+      "media": {
+        "type": "video",
+        "size": [
+          640,
+          360
+        ],
+        "duration": 4
+      }
+    },
+    {"minutes": -66109, "sender": 7100009, "text": "", "media": {"type": "animation", "size": [480, 270], "duration": 2}},
+    {
+      "minutes": -66106,
+      "sender": 7100012,
+      "text": "Seating plan for the meeting",
+      "media": {
+        "type": "document",
+        "file": "seating-plan.png",
+        "image": [
+          800,
+          600
+        ]
+      }
+    },
+    {"minutes": -66103, "sender": 7100011, "text": "", "media": {"type": "photo", "seed": 44, "size": [900, 1200], "no_size": true}}
+  ],
+  "books": [
+    {
+      "minutes": -2700,
+      "sender": 7100012,
+      "text": "Next month we read The Salt Orchard. Meeting on the 14th.",
+      "pinned": true,
+      "react": [
+        [
+          "📚",
+          4
+        ]
+      ],
+      "edited_after": 1560,
+      "versions": [
+        [
+          "Next month we read The Salt Orchard. Meeting on the 12th.",
+          null
+        ]
+      ]
+    },
+    {
+      "minutes": -4200,
+      "sender": 7100009,
+      "text": "Bring the annotated copy if you have one.",
+      "raw": {
+        "entities": [
+          {
+            "type": "bold",
+            "offset": 10,
+            "length": 9
+          }
+        ]
+      },
+      "edit_source": "listener",
+      "versions": [
+        [
+          "Bring the annotated copy if you have one.",
+          null
+        ]
+      ]
+    },
+    {
+      "minutes": -4020,
+      "sender": 7100011,
+      "text": "Chapter 4 has the best opening line in the book.",
+      "raw": {
+        "entities": [
+          {
+            "type": "bold",
+            "offset": 23,
+            "length": 7
+          }
+        ]
+      },
+      "edit_source": "sync",
+      "versions": [
+        [
+          "Chapter 3 has the best line in the book.",
+          [
+            {
+              "type": "italic",
+              "offset": 18,
+              "length": 4
+            }
+          ]
+        ],
+        [
+          "Chapter 4 has the best line in the book.",
+          null
+        ]
+      ]
+    },
+    {
+      "minutes": -1200,
+      "sender": 7100012,
+      "text": "",
+      "raw": {
+        "poll": {
+          "question": "Which book should we read in spring?",
+          "answers": [
+            {
+              "text": "The Salt Orchard",
+              "option": "MA=="
+            },
+            {
+              "text": "Winter Lines",
+              "option": "MQ=="
+            }
+          ],
+          "closed": false,
+          "public_voters": true,
+          "multiple_choice": false,
+          "quiz": false,
+          "results": {
+            "total_voters": 3,
+            "results": [
+              {
+                "option": "MA==",
+                "voters": 2
+              },
+              {
+                "option": "MQ==",
+                "voters": 1
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "harbor": [
+    {
+      "text": "The farmers market moves to the pier this Saturday. Stalls open at 8.",
+      "media": {
+        "type": "photo",
+        "seed": 50
+      },
+      "raw": {
+        "post_author": "Editor"
+      }
+    },
+    {
+      "text": "Library extends weekend opening hours from next month.",
+      "raw": {
+        "post_author": "Editor",
+        "webpage": {
+          "site_name": "Harbor Town",
+          "url": "https://example.org/library-hours",
+          "title": "Longer weekend hours at the town library",
+          "description": "From next month the library stays open until 6pm on Saturdays and Sundays."
+        }
+      },
+      "snapshots": [
+        {
+          "kind": "preview",
+          "payload": {
+            "site_name": "Harbor Town",
+            "url": "https://example.org/library-hours",
+            "title": "Longer weekend hours at the town library",
+            "description": "From next month the library stays open until 7pm at weekends."
+          },
+          "after": 1560,
+          "source": "sync"
+        }
+      ]
+    },
+    {"text": "Photo of the week: fog over the old harbour wall.", "media": {"type": "photo", "seed": 51}, "raw": {"post_author": "Editor"}},
+    {"text": "Road works on Mill Street start Monday. Expect short delays.", "raw": {"post_author": "Editor"}},
+    {"text": "The summer concert series line-up is out.", "raw": {"post_author": "Editor"}},
+    {
+      "text": "Beach clean-up on Sunday morning. Gloves and bags provided.",
+      "media": {
+        "type": "photo",
+        "seed": 52
+      },
+      "raw": {
+        "post_author": "Editor"
+      }
+    },
+    {"text": "New bike racks are going in outside the station.", "raw": {"post_author": "Editor"}},
+    {"text": "Photo of the week: first frost on the hill paths.", "media": {"type": "photo", "seed": 53}, "raw": {"post_author": "Editor"}},
+    {"text": "Swimming pool closes for maintenance for two weeks.", "raw": {"post_author": "Editor"}},
+    {"text": "Lost and found: a blue backpack was handed in at the town hall.", "raw": {"post_author": "Editor"}},
+    {"text": "Harvest festival this weekend. Parade starts at noon.", "media": {"type": "photo", "seed": 54}, "raw": {"post_author": "Editor"}},
+    {"text": "The night bus runs every 30 minutes on Fridays and Saturdays.", "raw": {"post_author": "Editor"}},
+    {"text": "Volunteers wanted for the spring garden project.", "raw": {"post_author": "Editor"}},
+    {"text": "Photo of the week: sailing boats back in the marina.", "media": {"type": "photo", "seed": 55}, "raw": {"post_author": "Editor"}},
+    {"text": "Council meeting minutes are online.", "raw": {"post_author": "Editor"}},
+    {"text": "The ferry timetable changes on the first of the month.", "media": {"type": "photo", "seed": 31}, "raw": {"post_author": "Editor"}},
+    {"text": "Community choir rehearsals move to Tuesdays.", "raw": {"post_author": "Editor"}},
+    {"text": "Street lights on the promenade are being replaced this week.", "raw": {"post_author": "Editor"}},
+    {"text": "Market report: apples, pears and the first pumpkins.", "media": {"type": "photo", "seed": 56}, "raw": {"post_author": "Editor"}},
+    {"text": "Trail closures this week are listed below.", "raw": {"post_author": "Editor"}},
+    {"text": "Photo of the week: evening light over the lighthouse.", "media": {"type": "photo", "seed": 57}, "raw": {"post_author": "Editor"}},
+    {
+      "text": "Trail notice: the lower canyon path is closed for bridge repairs until Friday. Use the ridge detour.",
+      "raw": {
+        "post_author": "Editor"
+      }
+    }
+  ],
+  "platform": [
+    {"minutes": -300, "sender": 7100006, "text": "Release checklist for Thursday is in the team folder.", "pinned": true, "react": [["👍", 3]]}
+  ],
+  "priya": [
+    {"minutes": -1560, "sender": 7100006, "text": "Can you review my pull request before lunch?"},
+    {"minutes": -1555, "sender": 7000002, "text": "On it now.", "reply": 712}
+  ],
+  "releases": [
+    {"text": "Version 2.4 is out: faster search and a new export menu."},
+    {"text": "Version 2.4.1 fixes the date picker."},
+    {"text": "Version 2.5 adds dark mode to the admin pages."},
+    {"text": "Version 2.5.1 improves import speed."}
+  ],
+  "pair": [
+    {"minutes": -28220, "sender": 7000001, "text": "Does this reach the work phone?", "from_nine": true},
+    {"minutes": -28219, "sender": 7000001, "text": "The train tickets for Friday are in my email.", "from_nine": true},
+    {"minutes": -28214, "sender": 7000002, "text": "Got it here.", "from_nine": true},
+    {"minutes": -28213, "sender": 7000002, "text": "Send me the venue address and I'll put it in the work calendar.", "from_nine": true},
+    {"minutes": -28208, "sender": 7000001, "text": "Riverside Hall, 12 Platform Street.", "from_nine": true},
+    {"minutes": -28207, "sender": 7000001, "text": "Doors open at seven.", "from_nine": true},
+    {"minutes": -28200, "sender": 7000002, "text": "Added. I'll leave the office at six.", "from_nine": true},
+    {"minutes": -28198, "sender": 7000001, "text": "👍", "from_nine": true}
+  ],
+  "garden": [
+    {"minutes": -28305, "sender": 7100001, "text": "The new raised beds arrive on Saturday. Who can help carry them in?", "from_nine": true},
+    {"minutes": -28301, "sender": 7000001, "text": "I can, from ten.", "from_nine": true},
+    {"minutes": -28300, "sender": 7000001, "text": "I'll bring gloves for everyone.", "from_nine": true},
+    {"minutes": -28296, "sender": 7000002, "text": "I'm free after lunch.", "from_nine": true},
+    {"minutes": -28295, "sender": 7000002, "text": "I can borrow the van from work if we need it.", "from_nine": true},
+    {"minutes": -28293, "sender": 7000001, "text": "The van would help, the beds are heavy.", "from_nine": true},
+    {"minutes": -28287, "sender": 7100008, "text": "Tomatoes are ready in bed four, take some home.", "from_nine": true},
+    {"minutes": -28280, "sender": 7000002, "text": "Booked the van for Saturday.", "from_nine": true},
+    {"minutes": -28279, "sender": 7000002, "text": "It holds six beds at once.", "from_nine": true},
+    {"minutes": -28278, "sender": 7000002, "text": "Parking is behind the shed.", "from_nine": true},
+    {"minutes": -28274, "sender": 7000001, "text": "See you all at ten 🌱", "from_nine": true}
+  ]
+}
