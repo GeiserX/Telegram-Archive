@@ -1,0 +1,23 @@
+[package]
+name = "ta-reconcile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono = "0.4"
+hex = "0.4"
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "chrono"] }
+ta-backup = { path = "../ta-backup" }
+ta-capture = { path = "../ta-capture" }
+ta-config = { path = "../ta-config" }
+ta-db = { path = "../ta-db" }
+ta-messages = { path = "../ta-messages" }
+ta-telegram = { path = "../ta-telegram" }
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "test-util"] }
