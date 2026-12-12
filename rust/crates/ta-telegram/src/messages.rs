@@ -72,7 +72,13 @@ impl Lookup {
             let mut matching = messages.iter().filter(|m| m.id() == id);
             let state = match (matching.next(), matching.next()) {
                 (Some(m), None) if belongs(m, self.peer) => match m {
-                    Message::Empty(_) if aligned => Observation::Deleted,
+                    Message::Empty(empty)
+                        if aligned
+                            && (empty.peer_id.is_some()
+                                || self.peer.kind() == PeerKind::Channel) =>
+                    {
+                        Observation::Deleted
+                    }
                     Message::Empty(_) => Observation::Unknown,
                     _ => Observation::Present(m),
                 },

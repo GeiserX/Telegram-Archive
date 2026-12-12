@@ -16,6 +16,7 @@ fn wire_spans_only_keep_valid_ranges_and_typed_extras() {
         {"_":"MessageEntityMentionName","offset":23,"length":2,"user_id":4},
         {"_":"MessageEntityCustomEmoji","offset":26,"length":2,"document_id":9},
         {"_":"MessageEntitySpoiler","offset":0,"length":4,"url":"","collapsed":false},
+        {"_":"MessageEntityStrike","offset":3,"length":2},
         {"_":"MessageEntityBold","offset":-1,"length":4},
         {"_":"MessageEntityBold","offset":0,"length":0},
         {"_":"Unknown","offset":0,"length":2}
@@ -28,7 +29,8 @@ fn wire_spans_only_keep_valid_ranges_and_typed_extras() {
             {"type":"blockquote","offset":18,"length":4,"collapsed":true},
             {"type":"mention_name","offset":23,"length":2,"user_id":4},
             {"type":"custom_emoji","offset":26,"length":2,"document_id":9},
-            {"type":"spoiler","offset":0,"length":4}
+            {"type":"spoiler","offset":0,"length":4},
+            {"type":"strikethrough","offset":3,"length":2}
         ])
     );
     assert_eq!(serialize_message_entities(&json!([])), None);
@@ -65,17 +67,19 @@ fn utf16_rebasing_clipping_and_outer_spans() {
             "🚀 ",{"_":"TextBold","text":{"_":"TextConcat","texts":[{"_":"TextFixed","text":"go"},"!"]}},
             {"_":"TextStrike","text":"gone"},{"_":"TextMentionName","text":"Test","user_id":4},
             {"_":"TextCustomEmoji","alt":"😀","document_id":9},
-            {"_":"TextWithEntities","text":"wire\n","entities":[{"_":"MessageEntityBold","offset":0,"length":7},
-                {"_":"MessageEntityItalic","offset":4,"length":1}]}
+            {"_":"TextWithEntities","text":"w😀e","entities":[{"_":"MessageEntityBold","offset":0,"length":7},
+                {"_":"MessageEntityItalic","offset":4,"length":1}]},"tail",
+            {"_":"TextWithEntities","text":"end\n","entities":[{"_":"MessageEntityItalic","offset":0,"length":4}]}
         ]}}]),
     );
-    assert_eq!(text, "🚀 go!goneTest😀wire");
+    assert_eq!(text, "🚀 go!goneTest😀w😀etailend");
     assert_eq!(
         spans,
         json!([
             {"type":"bold","offset":3,"length":3},{"type":"code","offset":3,"length":2},
             {"type":"strikethrough","offset":6,"length":4},{"type":"mention_name","offset":10,"length":4,"user_id":4},
-            {"type":"custom_emoji","offset":14,"length":2,"document_id":9},{"type":"bold","offset":16,"length":4}
+            {"type":"custom_emoji","offset":14,"length":2,"document_id":9},{"type":"bold","offset":16,"length":4},
+            {"type":"italic","offset":24,"length":3}
         ])
     );
 }

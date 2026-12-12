@@ -1,7 +1,7 @@
 use crate::{Backup, Error, Result, tl};
 use grammers_client::media::Downloadable;
 use std::{io::ErrorKind, path::Path, time::Duration};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 use tl::{
     enums::{InputFileLocation, upload::File},
     functions::upload::GetFile,
@@ -114,11 +114,48 @@ impl Backup<'_> {
         file.flush().await?;
         file.sync_all().await?;
         drop(file);
-        match temp.persist_noclobber(destination) {
-            Ok(()) => Ok(FileOutcome::Saved { bytes }),
-            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => Ok(FileOutcome::Exists),
-            Err(e) => Err(e.error.into()),
-        }
+        publish(temp, destination, bytes, |path| std::fs::remove_file(path))
+    }
+}
+
+// Keep ownership until unlink succeeds. persist_noclobber can silently
+// discard a failed unlink after its hard-link fallback has published.
+fn publish(
+    mut temp: TempPath,
+    destination: &Path,
+    bytes: u64,
+    unlink: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<FileOutcome> {
+    let outcome = match std::fs::hard_link(&temp, destination) {
+        Ok(()) => FileOutcome::Saved { bytes },
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => FileOutcome::Exists,
+        Err(e) => return Err(e.into()),
+    };
+    if let Err(e) = unlink(&temp)
+        && e.kind() != ErrorKind::NotFound
+    {
+        return Err(Error::CleanupPending(temp));
+    }
+    temp.disable_cleanup(true);
+    Ok(outcome)
+}
+
+#[test]
+fn publication_retains_cleanup_on_unlink_failure_and_never_replaces() {
+    let parent = tempfile::tempdir().unwrap();
+    let dest = parent.path().join("finished");
+    for bytes in [b"first", b"later"] {
+        let temp = NamedTempFile::new_in(parent.path())
+            .unwrap()
+            .into_temp_path();
+        std::fs::write(&temp, bytes).unwrap();
+        let staging = temp.to_path_buf();
+        let result = publish(temp, &dest, 5, |_| Err(ErrorKind::PermissionDenied.into()));
+        assert!(matches!(result, Err(Error::CleanupPending(_))));
+        assert!(staging.exists());
+        drop(result);
+        assert!(!staging.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"first");
     }
 }
 

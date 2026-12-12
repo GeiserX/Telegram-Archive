@@ -51,6 +51,8 @@ pub enum Error {
     Attempts,
     #[error("sign-up is not supported")]
     SignUp,
+    #[error("paid login challenges are unsupported")]
+    PaidLogin,
     #[error("rate limited for {seconds} seconds (premium: {premium})")]
     Flood { seconds: u32, premium: bool },
     #[error("Telegram RPC {code}: {name}")]
@@ -71,6 +73,10 @@ pub enum Error {
     Cdn,
     #[error("file empty, truncated, or larger than allowed")]
     Size,
+    /// The destination was published or already exists. Dropping the path
+    /// retries removing only the staging link.
+    #[error("download staging cleanup pending")]
+    CleanupPending(tempfile::TempPath),
     #[error("file I/O failed: {0}")]
     File(#[from] io::Error),
 }

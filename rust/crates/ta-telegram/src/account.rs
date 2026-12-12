@@ -1,4 +1,4 @@
-use crate::{Backup, Error, Listener, Result, Retry, tl};
+use crate::{Backup, Error, Listener, Result, Retry, tl, updates::Inbox};
 use grammers_client::{
     Client, SenderPool, SignInError,
     client::PasswordToken,
@@ -7,14 +7,11 @@ use grammers_client::{
     },
 };
 use grammers_session::{
+    Session,
     types::{ChannelState, UpdateState},
-    updates::UpdatesLike,
 };
 use std::{path::Path, sync::Arc};
-use tokio::{
-    sync::{Mutex, mpsc},
-    task::JoinHandle,
-};
+use tokio::{sync::Mutex, task::JoinHandle};
 use zeroize::Zeroizing;
 
 pub struct Options {
@@ -38,6 +35,15 @@ impl Options {
         }
         if let Some(proxy) = &self.proxy_url {
             let parsed = url::Url::parse(proxy).map_err(|_| Error::Invalid("proxy"))?;
+            // The connector sends URL userinfo verbatim, without decoding it.
+            let encoded = |value: &str| {
+                value.as_bytes().windows(3).any(|bytes| {
+                    bytes[0] == b'%' && bytes[1].is_ascii_hexdigit() && bytes[2].is_ascii_hexdigit()
+                })
+            };
+            if encoded(parsed.username()) || parsed.password().is_some_and(encoded) {
+                return Err(Error::Invalid("percent-encoded SOCKS5 credentials"));
+            }
             if parsed.scheme() != "socks5"
                 || parsed.host().is_none()
                 || parsed.port().is_none_or(|p| p == 0)
@@ -94,7 +100,25 @@ enum Step<T> {
     Password(T),
 }
 
-impl Login for (&Client, grammers_client::client::LoginToken) {
+// grammers 0.12 panics on paid or immediate-success replies, and its
+// LoginToken fields are private. Handle the two phone RPCs at the TL layer
+// and leave the password exchange to the client.
+struct PhoneLogin<'a> {
+    client: &'a Client,
+    phone: &'a str,
+    hash: Zeroizing<String>,
+}
+
+fn code_hash(reply: tl::enums::auth::SentCode) -> Result<Zeroizing<String>> {
+    use tl::enums::auth::SentCode;
+    match reply {
+        SentCode::Code(code) => Ok(Zeroizing::new(code.phone_code_hash)),
+        SentCode::PaymentRequired(_) => Err(Error::PaidLogin),
+        SentCode::Success(_) => Err(Error::Reply("unexpected immediate login")),
+    }
+}
+
+impl Login for PhoneLogin<'_> {
     type Token = PasswordToken;
 
     async fn submit(
@@ -102,18 +126,35 @@ impl Login for (&Client, grammers_client::client::LoginToken) {
         token: Option<PasswordToken>,
         answer: &str,
     ) -> Result<Step<PasswordToken>> {
-        let result = match token {
-            None => self.0.sign_in(&self.1, answer.trim()).await,
-            Some(token) => self.0.check_password(token, answer).await,
+        if let Some(token) = token {
+            return match self.client.check_password(token, answer).await {
+                Ok(_) => Ok(Step::Done),
+                Err(SignInError::InvalidCode) => Ok(Step::RetryCode),
+                Err(SignInError::PasswordRequired(token) | SignInError::InvalidPassword(token)) => {
+                    Ok(Step::Password(token))
+                }
+                Err(SignInError::SignUpRequired) => Err(Error::SignUp),
+                Err(SignInError::Other(e)) => Err(e.into()),
+            };
+        }
+        let request = tl::functions::auth::SignIn {
+            phone_number: self.phone.to_owned(),
+            phone_code_hash: self.hash.to_string(),
+            phone_code: Some(answer.trim().to_owned()),
+            email_verification: None,
         };
-        match result {
-            Ok(_) => Ok(Step::Done),
-            Err(SignInError::InvalidCode) => Ok(Step::RetryCode),
-            Err(SignInError::PasswordRequired(token) | SignInError::InvalidPassword(token)) => {
-                Ok(Step::Password(token))
+        match self.client.invoke(&request).await {
+            Ok(tl::enums::auth::Authorization::Authorization(_)) => Ok(Step::Done),
+            Ok(tl::enums::auth::Authorization::SignUpRequired(_)) => Err(Error::SignUp),
+            Err(e) if e.is("PHONE_CODE_*") => Ok(Step::RetryCode),
+            Err(e) if e.is("SESSION_PASSWORD_NEEDED") => {
+                let password = self
+                    .client
+                    .invoke(&tl::functions::account::GetPassword {})
+                    .await?;
+                Ok(Step::Password(PasswordToken::new(password.into())))
             }
-            Err(SignInError::SignUpRequired) => Err(Error::SignUp),
-            Err(SignInError::Other(e)) => Err(e.into()),
+            Err(e) => Err(e.into()),
         }
     }
 }
@@ -152,7 +193,8 @@ pub struct Account {
     pub(crate) client: Client,
     handle: SenderPoolFatHandle,
     runner: Option<JoinHandle<()>>,
-    updates: Mutex<Option<mpsc::Receiver<UpdatesLike>>>,
+    updates: Mutex<Option<Inbox>>,
+    needs_baseline: bool,
     retry: Retry,
     me: tl::enums::User,
 }
@@ -171,8 +213,16 @@ impl Account {
             return Err(Error::Invalid("API hash"));
         }
         let mut account = Self::start(dir, options, phone, true).await?;
-        let token = account.client.request_login_code(phone, api_hash).await?;
-        interactive((&account.client, token), prompt).await?;
+        let hash = account.request_code(phone, api_hash).await?;
+        interactive(
+            PhoneLogin {
+                client: &account.client,
+                phone,
+                hash,
+            },
+            prompt,
+        )
+        .await?;
         if let Err(e) = account.verify(phone).await {
             if matches!(e, Error::WrongAccount) {
                 let _ = account.client.sign_out().await;
@@ -180,6 +230,46 @@ impl Account {
             return Err(e);
         }
         Ok(account)
+    }
+
+    async fn request_code(&self, phone: &str, api_hash: &str) -> Result<Zeroizing<String>> {
+        let request = tl::functions::auth::SendCode {
+            phone_number: phone.to_owned(),
+            api_id: self.handle.api_id,
+            api_hash: api_hash.to_owned(),
+            settings: tl::types::CodeSettings {
+                allow_flashcall: false,
+                current_number: false,
+                allow_app_hash: false,
+                allow_missed_call: false,
+                allow_firebase: false,
+                unknown_number: false,
+                logout_tokens: None,
+                token: None,
+                app_sandbox: None,
+            }
+            .into(),
+        };
+        // Only a DC migration can reissue this non-idempotent request.
+        let reply = match self.client.invoke(&request).await {
+            Err(grammers_client::InvocationError::Rpc(e)) if e.code == 303 => {
+                let target = e
+                    .value
+                    .and_then(|n| i32::try_from(n).ok())
+                    .filter(|n| *n > 0)
+                    .ok_or(Error::Protocol)?;
+                let session = &self.handle.session;
+                let old = session.home_dc_id().map_err(|_| Error::Store)?;
+                self.handle.thin.disconnect_from_dc(old);
+                session
+                    .set_home_dc_id(target)
+                    .await
+                    .map_err(|_| Error::Store)?;
+                self.client.invoke(&request).await?
+            }
+            other => other?,
+        };
+        code_hash(reply)
     }
 
     /// Resume only. An unauthorized store never triggers a new code.
@@ -195,6 +285,9 @@ impl Account {
         }
         let params = options.params()?;
         let session = crate::store::open(dir, fresh).await?;
+        // Snapshot before any connection can receive updates or login can
+        // replace an empty checkpoint with a more recent server head.
+        let needs_baseline = session.updates_state().await.map_err(|_| Error::Store)?.pts == 0;
         let SenderPool {
             runner,
             updates,
@@ -206,7 +299,8 @@ impl Account {
             client,
             handle,
             runner: Some(runner),
-            updates: Mutex::new(Some(updates)),
+            updates: Mutex::new(Some(Inbox::new(updates))),
+            needs_baseline,
             retry: options.retry,
             me: tl::types::UserEmpty { id: 0 }.into(),
         })
@@ -230,6 +324,15 @@ impl Account {
             .cache_peer(user.into())
             .await
             .map_err(|_| Error::Store)?;
+        if self.needs_baseline {
+            self.updates
+                .lock()
+                .await
+                .as_mut()
+                .ok_or(Error::Stopped)?
+                .initialize(self.backup())
+                .await?;
+        }
         self.me = users.into_iter().next().unwrap();
         Ok(())
     }
@@ -261,19 +364,6 @@ impl Account {
         let session = &self.handle.session;
         let mut state = session.updates_state().await.map_err(|_| Error::Store)?;
         let mut changed = false;
-        if state.pts == 0 {
-            // A login may have succeeded while its initial getState failed.
-            // Initialize account state before adding any channel checkpoints.
-            let tl::enums::updates::State::State(initial) = self
-                .backup()
-                .read(&tl::functions::updates::GetState {})
-                .await?;
-            state.pts = initial.pts;
-            state.qts = initial.qts;
-            state.date = initial.date;
-            state.seq = initial.seq;
-            changed = true;
-        }
         let mut known: std::collections::HashSet<_> = state.channels.iter().map(|c| c.id).collect();
         for c in channels {
             if known.insert(c.id) {
@@ -290,15 +380,15 @@ impl Account {
                 .await
                 .map_err(|_| Error::Store)?;
         }
-        let receiver = UpdatesReceiver::create(
-            self.handle.thin.clone(),
-            session.clone(),
-            slot.take().unwrap(),
-            UpdatesConfiguration { catch_up: true },
-        )
+        Inbox::attach(&mut slot, self.backup(), |rx| {
+            UpdatesReceiver::create(
+                self.handle.thin.clone(),
+                session.clone(),
+                rx,
+                UpdatesConfiguration { catch_up: true },
+            )
+        })
         .await
-        .map_err(|_| Error::Store)?;
-        Ok(Listener::new(receiver, self.backup()))
     }
 
     pub async fn shutdown(mut self) -> Result<()> {
@@ -323,6 +413,27 @@ impl Drop for Account {
 mod tests {
     use super::*;
     use std::future::ready;
+
+    #[test]
+    fn paid_login_is_an_error_and_ordinary_challenges_keep_the_code_hash() {
+        let paid = tl::types::auth::SentCodePaymentRequired {
+            store_product: String::new(),
+            phone_code_hash: "unused".into(),
+            support_email_address: String::new(),
+            support_email_subject: String::new(),
+            premium_days: 1,
+            currency: "USD".into(),
+            amount: 1,
+        };
+        assert!(matches!(code_hash(paid.into()), Err(Error::PaidLogin)));
+        let ordinary = tl::types::auth::SentCode {
+            r#type: tl::types::auth::SentCodeTypeApp { length: 5 }.into(),
+            phone_code_hash: "synthetic".into(),
+            next_type: None,
+            timeout: None,
+        };
+        assert_eq!(code_hash(ordinary.into()).unwrap().as_str(), "synthetic");
+    }
 
     struct FakeLogin;
 
@@ -386,12 +497,54 @@ mod tests {
         crate::store::open(&dir, false).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn listener_slot_is_exclusive_only_after_success() {
+        let pool = SenderPool::new(
+            Arc::new(grammers_session::storages::MemorySession::default()),
+            1,
+        );
+        let account = Account {
+            client: Client::new(pool.handle.clone()),
+            handle: pool.handle,
+            runner: None,
+            updates: Mutex::new(Some(Inbox::new(pool.updates))),
+            needs_baseline: false,
+            retry: Retry::ONCE,
+            me: tl::types::UserEmpty { id: 0 }.into(),
+        };
+        assert!(matches!(
+            account.listen(&[ChannelState { id: 1, pts: 0 }]).await,
+            Err(Error::Invalid("channel state"))
+        ));
+        drop(account.listen(&[]).await.unwrap());
+        assert!(matches!(
+            account.listen(&[]).await,
+            Err(Error::Invalid("second listener"))
+        ));
+    }
+
     #[test]
     fn phone_requires_complete_match() {
         assert!(matches_phone("+1-2", Some("0012")));
         assert!(!matches_phone("12", Some("2")));
         assert!(!matches_phone("12", None));
         assert!(!matches_phone("00", Some("")));
+    }
+
+    #[test]
+    fn proxy_credentials_must_be_plain() {
+        let mut options = Options::new(1);
+        for auth in ["", "user:pass@", "user:100%@"] {
+            options.proxy_url = Some(format!("socks5://{auth}example.test:1080"));
+            assert!(options.params().is_ok());
+        }
+        for auth in ["us%40er:pass", "user:p%40ss"] {
+            options.proxy_url = Some(format!("socks5://{auth}@example.test:1080"));
+            assert!(matches!(
+                options.params(),
+                Err(Error::Invalid("percent-encoded SOCKS5 credentials"))
+            ));
+        }
     }
 
     #[test]

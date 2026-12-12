@@ -9,7 +9,11 @@ fn entity(node: &Value) -> Option<Value> {
     if offset < 0 || length <= 0 {
         return None;
     }
-    let mut record = json!({"type":snake_case(name),"offset":offset,"length":length});
+    let tag = match name {
+        "Strike" => "strikethrough".to_owned(),
+        _ => snake_case(name),
+    };
+    let mut record = json!({"type":tag,"offset":offset,"length":length});
     for key in ["url", "language"] {
         if let Some(s) = nonempty(&node[key]) {
             record[key] = s.into();
@@ -99,6 +103,14 @@ fn inline_type(name: &str) -> Option<&'static str> {
     })
 }
 
+// The limit and offset must refer to the same UTF-16 coordinate space.
+fn clip(span: &mut Value, limit: u64) -> bool {
+    let available = limit.saturating_sub(span["offset"].as_u64().unwrap());
+    let len = available.min(span["length"].as_u64().unwrap());
+    span["length"] = len.into();
+    len > 0
+}
+
 #[derive(Default)]
 struct Renderer {
     text: String,
@@ -166,8 +178,10 @@ impl Renderer {
             "TextWithEntities" => {
                 self.emit(text.as_str().unwrap_or_default());
                 for mut span in items(&node["entities"]).iter().filter_map(entity) {
-                    span["offset"] = (start + span["offset"].as_u64().unwrap()).into();
-                    self.entities.push(span);
+                    if clip(&mut span, self.units - start) {
+                        span["offset"] = (start + span["offset"].as_u64().unwrap()).into();
+                        self.entities.push(span);
+                    }
                 }
             }
             name => {
@@ -326,12 +340,7 @@ impl Renderer {
         let end = self.text.trim_end_matches('\n').len();
         let limit = self.units - (self.text.len() - end) as u64;
         self.text.truncate(end);
-        self.entities.retain_mut(|span| {
-            let available = limit.saturating_sub(span["offset"].as_u64().unwrap());
-            let len = available.min(span["length"].as_u64().unwrap());
-            span["length"] = len.into();
-            len > 0
-        });
+        self.entities.retain_mut(|span| clip(span, limit));
         self.entities
             .sort_by_key(|e| (e["offset"].as_u64(), Reverse(e["length"].as_u64())));
         (self.text, self.entities)

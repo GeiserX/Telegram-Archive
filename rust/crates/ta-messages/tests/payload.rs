@@ -120,6 +120,16 @@ fn partial_tallies_keep_hidden_counts_and_known_correct_answers() {
         json!({"option":"AA==","voters":6,"correct":true})
     );
     assert_eq!(merged["question"], "Demo question?");
+    let partial = json!({"results":{"results":[{"option":"AQ==","voters":2}]}});
+    let state = merge_poll_state(&first, &partial);
+    assert_eq!(
+        state["results"]["results"],
+        json!([
+            {"option":"AQ==","voters":2}, {"option":"AA==","voters":3,"correct":true}
+        ])
+    );
+    let plan = snapshot_plan(&json!({"poll":first}), &json!({}), &json!({"poll":partial}));
+    assert_eq!(plan.rows, vec![("poll", state)]);
 }
 
 #[test]
