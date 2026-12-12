@@ -1,6 +1,6 @@
 //! One-time flat-to-sharded migration. Run before starting archive writers.
 use crate::{
-    atomic::{compute_file_hash, ensure_dir, marker, place_copy, swap_link, symlink},
+    atomic::{compute_file_hash, ensure_dir, marker, place_copy, swap_link, symlink, sync_dir},
     layout::{SHARED, entry, parent, relative_to, require_inside},
 };
 use std::{
@@ -60,13 +60,10 @@ fn index_links(root: &Path, shared: &Path) -> io::Result<Links> {
         }
     }
     for dir in dirs {
+        let mut has_shard_links = false;
         for file in fs::read_dir(&dir)? {
             let file = file?;
             if !file.file_type()?.is_symlink() {
-                continue;
-            }
-            if !dir.starts_with(shared) && file.file_name().to_str().is_some_and(temporary_link) {
-                fs::remove_file(file.path())?;
                 continue;
             }
             let original = fs::read_link(file.path())?;
@@ -79,15 +76,30 @@ fn index_links(root: &Path, shared: &Path) -> io::Result<Links> {
             };
             match folder.canonicalize() {
                 Ok(real) if real == shared => {
+                    // A live chat alias may have the same suffix as a staging link.
+                    // Only clean dangling links to absent flat entries we manage.
+                    if !dir.starts_with(shared)
+                        && file.file_name().to_str().is_some_and(temporary_link)
+                        && entry(&target)?.is_none()
+                    {
+                        fs::remove_file(file.path())?;
+                        continue;
+                    }
                     links.entry(name.to_owned()).or_default().push(Link {
                         path: file.path(),
                         original,
                     });
                 }
+                Ok(real) if real.parent() == Some(shared) => has_shard_links = true,
                 Ok(_) => (),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                 Err(e) => return Err(e),
             }
+        }
+        // A previous run may have stopped after a swap but before its sync.
+        // Such links no longer appear in the flat source's reference list.
+        if has_shard_links {
+            sync_dir(&dir)?;
         }
     }
     Ok(links)
@@ -101,12 +113,15 @@ fn relink(links: &[Link], dest: &Path, created: bool) -> io::Result<()> {
             .and_then(|new| {
                 swap_link(&link.path, &link.original, &new)?;
                 changed.push((link, new));
-                Ok(())
+                sync_dir(parent(&link.path)?)
             });
         if let Err(error) = result {
             let mut rolled_back = true;
             for (prior, new) in changed.into_iter().rev() {
-                if swap_link(&prior.path, &new, &prior.original).is_err() {
+                if swap_link(&prior.path, &new, &prior.original)
+                    .and_then(|()| sync_dir(parent(&prior.path)?))
+                    .is_err()
+                {
                     rolled_back = false;
                 }
             }
@@ -143,6 +158,13 @@ fn migrate_one(shared: &Path, src: &Path, links: &[Link]) -> io::Result<bool> {
     } else {
         place_copy(src, &dest)?;
     }
+    // Include adopted entries and newly created symlinks. A hard link alone
+    // does not flush the original file's contents.
+    #[cfg(unix)]
+    if dest.symlink_metadata()?.is_file() {
+        fs::File::open(&dest)?.sync_all()?;
+    }
+    sync_dir(&bucket)?;
     relink(links, &dest, created)?;
     fs::remove_file(src)?;
     Ok(created)
