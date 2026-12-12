@@ -36,7 +36,7 @@ import hashlib
 import os
 import sys
 from collections.abc import Mapping, Sequence
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote, quote_plus, unquote, urlsplit
 
 EXPECTED_REVISION = "044"
 COMMAND = "--revoke-all"
@@ -94,6 +94,44 @@ def _to_async_url(url: str) -> str:
     return url
 
 
+# Connection options SQLAlchemy's SQLite dialects take from the URL query.
+# They change how the file is opened, never which file.
+_SQLITE_OPTIONS = frozenset({"timeout", "check_same_thread", "isolation_level", "cached_statements", "detect_types"})
+_TRUE = frozenset({"true", "1", "yes", "on"})
+_FALSE = frozenset({"false", "0", "no", "off"})
+
+
+def _sqlite_file(database: str | None, query: Mapping[str, object]) -> str:
+    """The absolute path of the file a SQLite URL names, or refuse the URL.
+
+    Accepts a plain path, or a ``file:`` URI with ``uri=true``. Refuses an
+    in-memory database, unknown query parameters and repeated ones.
+    """
+    unknown = set(query) - _SQLITE_OPTIONS - {"uri"}
+    if unknown or any(not isinstance(value, str) for value in query.values()):
+        raise RollbackCheckFailed("this SQLite database setting is not supported here")
+    uri = str(query.get("uri", "false")).lower()
+    if uri not in _TRUE | _FALSE:
+        raise RollbackCheckFailed("this SQLite database setting is not supported here")
+    if not database or database == ":memory:":
+        raise RollbackCheckFailed("this SQLite database setting is not supported here")
+    if uri in _FALSE:
+        # Without uri=true SQLite reads "file:..." as a plain file name.
+        if database.startswith("file:"):
+            raise RollbackCheckFailed("this SQLite database setting is not supported here")
+        return os.path.abspath(database)
+    parts = urlsplit(database)
+    if (
+        parts.scheme != "file"
+        or parts.netloc not in ("", "localhost")
+        or parts.query
+        or parts.fragment
+        or not parts.path
+    ):
+        raise RollbackCheckFailed("this SQLite database setting is not supported here")
+    return os.path.abspath(unquote(parts.path))
+
+
 def _open_engine(url: str):
     """An engine that can only reach an existing database."""
     from sqlalchemy.engine import URL, make_url
@@ -103,17 +141,16 @@ def _open_engine(url: str):
     parsed = make_url(url)
     backend = parsed.get_backend_name()
     if backend == "sqlite":
-        path = parsed.database
-        if not path or path == ":memory:" or path.startswith("file:") or parsed.query:
-            raise RollbackCheckFailed("this SQLite database setting is not supported here")
-        path = os.path.abspath(path)
+        path = _sqlite_file(parsed.database, parsed.query)
         if not os.path.isfile(path):
             raise RollbackCheckFailed("the SQLite database file does not exist")
-        # mode=rw: open the existing file, never create one.
+        # mode=rw: open the existing file, never create one. Connection
+        # options the viewer passes in its URL, such as timeout, stay.
+        options = {key: value for key, value in parsed.query.items() if key in _SQLITE_OPTIONS}
         parsed = URL.create(
             parsed.drivername,
             database=f"file:{quote(path)}",
-            query={"mode": "rw", "uri": "true"},
+            query={**options, "mode": "rw", "uri": "true"},
         )
     elif backend != "postgresql":
         raise RollbackCheckFailed("only SQLite and PostgreSQL are supported")
