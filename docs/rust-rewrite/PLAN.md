@@ -76,6 +76,11 @@ Keep the schema at revision 044 throughout 10.0.x. A rollback must reopen the ar
 - All 87 command cases and 24 export and import comparisons passed. The command checks include the diagnostics for translated settings.
 - The interrupted download controls passed all seven tests. A stopped Python write in a temporary file recovered in the first native replay. A short file at the final chat path remained pending, even though Python completed it. Both layouts passed after applying the shared publisher’s byte-for-byte prefix check. A second sweep downloaded nothing. The backup and media suites passed 111 checks plus the separate PostgreSQL capture test.
 - The installed macOS arm64 wheel opened a synthetic SQLite archive and served the viewer. Other wheel targets still require native installation checks.
+- After [the first-start change](https://github.com/GeiserX/Telegram-Archive/pull/697) landed, the combined build exposed a panic when an invalid nested command requested a diagnostic from the old help table. The parser now uses the command definition for nested diagnostics. All 28 parser tests and 87 Python comparisons passed. The full build passed 1,046 default tests and all 17 integration checks, including PostgreSQL and generated media.
+- All 70 configuration and command compatibility checks passed. A missing `SESSION_NAME` used the default. Each of six invalid values gave a configuration error without writing files. The active writer and different-phone cases still need separate first-start evidence. These runs used synthetic data only.
+- The updated configuration examples matched Python in 508 cases before the switch and 486 with the proposed 10.0 files. Neither run skipped a case.
+- On the updated branch the parity harness passed 326 tests and 457 subtests. The historical image runs remain a separate release requirement.
+- The next group of database, export, media, notification and transcription changes also passed independently with 608 default tests and 6 integration checks.
 
 ### Contributor comparison
 
