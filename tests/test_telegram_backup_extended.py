@@ -2977,6 +2977,25 @@ class TestProcessMessageReactionEdgeCases(unittest.TestCase):
         self.assertEqual(result["reactions"], [{"emoji": "thumbs_up", "count": 3}])
         self.assertIs(result["_reactions_min"], True)
 
+    def test_reactions_keep_the_time_before_slow_processing(self):
+        """The rich-text fetch and media download run before the batch commit.
+        The reaction snapshot keeps the time taken before them."""
+        msg = _make_message(7)
+        msg.reactions = None
+        clock = [datetime(2026, 9, 1, 12, 0)]
+
+        async def slow_fetch(*_args):
+            clock[0] = datetime(2026, 9, 1, 12, 5)
+            return False
+
+        with (
+            patch.object(telegram_backup, "utcnow_naive", side_effect=lambda: clock[0]),
+            patch.object(telegram_backup, "complete_rich_message", side_effect=slow_fetch),
+        ):
+            result = _run(self.backup._process_message(msg, 100))
+
+        self.assertEqual(result["_reactions_observed_at"], datetime(2026, 9, 1, 12, 0))
+
     def test_full_reactions_with_min_false_are_extracted(self):
         msg = _make_message(6)
         reaction = MagicMock()

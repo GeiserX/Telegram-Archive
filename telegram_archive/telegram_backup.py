@@ -3458,8 +3458,12 @@ class TelegramBackup:
                     continue
             elif not observed and msg["id"] not in stored_ids:
                 continue
+            # The receipt time, not this write's: a listener event received
+            # while the batch downloaded media stays newer than this snapshot.
+            received = msg.get("_reactions_observed_at")
+            timing = {"observed_at": received} if received is not None else {}
             await self.db.reconcile_reactions(
-                msg["id"], chat_id, observed, mark_removed=True, account_id=self.account_id, source="backup"
+                msg["id"], chat_id, observed, mark_removed=True, account_id=self.account_id, source="backup", **timing
             )
 
     async def _fill_gap_range(self, entity, chat_id: int, gap_start: int, gap_end: int) -> int:
@@ -3840,6 +3844,8 @@ class TelegramBackup:
         updated = 0
         # Fetch current state from Telegram
         remote_messages = await call_with_flood_retry(self.client.get_messages, entity, ids=batch_ids)
+        # Edits and media below can take a while: reactions keep this time.
+        received_at = utcnow_naive()
 
         # Telethon buffers one entry per RETURNED message, and its own
         # comment warns Telegram "may decide to not send" invalid ids at
@@ -3932,6 +3938,7 @@ class TelegramBackup:
                         mark_removed=True,
                         account_id=self.account_id,
                         source="backup",
+                        observed_at=received_at,
                     )
 
         return deleted, updated
@@ -4166,6 +4173,7 @@ class TelegramBackup:
             await self._resweep_pace()
             try:
                 result = await self.client(GetMessagesReactionsRequest(peer=entity, id=chunk))
+                received_at = utcnow_naive()
                 updates = getattr(result, "updates", []) or []
             except (FloodWaitError, FloodPremiumWaitError) as e:
                 self._register_resweep_flood(e.seconds, chat_id, skip_n + i, "getMessagesReactions")
@@ -4189,7 +4197,13 @@ class TelegramBackup:
                         continue
                     if (
                         await self.db.reconcile_reactions(
-                            u.msg_id, chat_id, observed, mark_removed=True, account_id=self.account_id, source="backup"
+                            u.msg_id,
+                            chat_id,
+                            observed,
+                            mark_removed=True,
+                            account_id=self.account_id,
+                            source="backup",
+                            observed_at=received_at,
                         )
                         == "reconciled"
                     ):
@@ -4207,6 +4221,7 @@ class TelegramBackup:
             await self._resweep_pace()
             try:
                 msgs = await self.client.get_messages(entity, ids=chunk)
+                received_at = utcnow_naive()
             except (FloodWaitError, FloodPremiumWaitError) as e:
                 self._register_resweep_flood(e.seconds, chat_id, skip_n + i, "get_messages")
                 return
@@ -4224,7 +4239,13 @@ class TelegramBackup:
                     continue
                 if (
                     await self.db.reconcile_reactions(
-                        msg.id, chat_id, observed, mark_removed=True, account_id=self.account_id, source="backup"
+                        msg.id,
+                        chat_id,
+                        observed,
+                        mark_removed=True,
+                        account_id=self.account_id,
+                        source="backup",
+                        observed_at=received_at,
                     )
                     == "reconciled"
                 ):
@@ -4393,6 +4414,9 @@ class TelegramBackup:
             message: Message object from Telegram
             chat_id: Chat identifier
         """
+        # Before the rich-text fetch and media download: the reactions below
+        # are as Telegram sent them, not as of this message's batch commit.
+        received_at = utcnow_naive()
         whole = await complete_rich_message(self.client, message)
 
         # Scheduled sweeps snapshot only sender entities already attached by
@@ -4589,6 +4613,7 @@ class TelegramBackup:
         reactions_obj = getattr(message, "reactions", None)
         message_data["reactions"] = extract_reactions(reactions_obj)
         message_data["_reactions_min"] = bool(getattr(reactions_obj, "min", False))
+        message_data["_reactions_observed_at"] = received_at
 
         # Return message data for batch processing
         return message_data
