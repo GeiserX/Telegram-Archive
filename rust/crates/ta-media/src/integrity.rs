@@ -206,7 +206,7 @@ pub fn restore_from_copy(root: &Path, copy: &Restore) -> io::Result<RestoreOutco
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let result = if !copy.broken_link && shared.canonicalize().is_ok_and(|s| real.starts_with(s)) {
-        link_relative(&copy.source, &copy.target, false)
+        link_relative(&copy.source, &copy.target, true)
     } else {
         place_copy(&copy.source, &copy.target)
     };
