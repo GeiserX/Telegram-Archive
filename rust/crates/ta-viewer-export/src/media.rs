@@ -2,14 +2,12 @@ use jiff::tz::TimeZone;
 use std::{
     io,
     path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
 };
 use ta_export::{
     Value, export_timezone,
-    media::{MediaSource, cached_poster, media_source},
+    media::{ArchiveMedia, MediaSource},
 };
-use tokio::{process::Command, runtime::Handle, time::timeout};
+use tokio::runtime::Handle;
 
 pub(super) struct Settings {
     pub root: PathBuf,
@@ -38,11 +36,29 @@ impl Settings {
     }
 }
 
-pub(super) struct Files<'a>(pub &'a Settings);
+type Generate = fn(&Path) -> Option<Vec<u8>>;
 
-impl MediaSource for Files<'_> {
+/// One export's media. The root is canonicalized once, here.
+pub(super) struct Files(ArchiveMedia<Generate>);
+
+impl Files {
+    pub fn new(settings: &Settings) -> Self {
+        Self(ArchiveMedia::new(
+            &settings.root,
+            settings.cache.as_deref(),
+            video as Generate,
+        ))
+    }
+}
+
+// Runs on the export's blocking worker, within ta-export's poster budget.
+fn video(source: &Path) -> Option<Vec<u8>> {
+    Handle::current().block_on(ta_thumbnails::video(source))
+}
+
+impl MediaSource for Files {
     fn resolve(&self, stored: &str) -> Option<PathBuf> {
-        media_source(stored, &self.0.root)
+        self.0.resolve(stored)
     }
 
     fn poster(
@@ -51,76 +67,33 @@ impl MediaSource for Files<'_> {
         source: &Path,
         may_generate: bool,
     ) -> io::Result<Option<Vec<u8>>> {
-        let root = self.0.root.canonicalize()?;
-        let cache = self.0.cache.clone().or_else(|| {
-            root.join(".thumbs")
-                .canonicalize()
-                .ok()
-                .filter(|p| p.starts_with(&root))
-        });
-        if let Some(cache) = cache
-            && let Some(bytes) = cached_poster(media, source, &self.0.root, &cache)
-        {
-            return Ok(Some(bytes));
-        }
-        if !may_generate {
-            return Ok(None);
-        }
-        let Some(png) = Handle::current().block_on(still(source)) else {
-            return Ok(None);
-        };
-        // Many FFmpeg builds can decode these videos but omit libwebp.
-        let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-            .map_err(io::Error::other)?;
-        let mut webp = io::Cursor::new(Vec::new());
-        image
-            .write_to(&mut webp, image::ImageFormat::WebP)
-            .map_err(io::Error::other)?;
-        Ok(Some(webp.into_inner()))
+        self.0.poster(media, source, may_generate)
     }
 }
 
-// The viewer's thumbnail cache is read-only here. A cache miss may produce
-// an in-memory still within ta-export's generation budget.
-async fn still(source: &Path) -> Option<Vec<u8>> {
-    for seek in ["1", "0"] {
-        let output = Command::new("ffmpeg")
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .args([
-                "-nostdin",
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-format_whitelist",
-                "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi",
-                "-max_pixels",
-                "25000000",
-                "-ss",
-                seek,
-                "-i",
-            ])
-            .arg(source)
-            .args([
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=320:320:force_original_aspect_ratio=decrease",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "png",
-                "pipe:1",
-            ])
-            .output();
-        if let Ok(Ok(result)) = timeout(Duration::from_secs(15), output).await
-            && result.status.success()
-            && !result.stdout.is_empty()
-        {
-            return Some(result.stdout);
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn configured_cache_outside_root_serves_posters() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("media");
+        let cache = base.path().join("thumbs");
+        fs::create_dir_all(root.join("-7")).unwrap();
+        fs::create_dir_all(cache.join("320/-7")).unwrap();
+        fs::write(root.join("-7/clip.mp4"), b"video").unwrap();
+        fs::write(cache.join("320/-7/clip.mp4.webp"), b"cached").unwrap();
+        let settings = Settings {
+            root,
+            cache: Some(cache),
+            timezone: TimeZone::UTC,
+        };
+        let mut files = Files::new(&settings);
+        let source = files.resolve("-7/clip.mp4").unwrap();
+        let poster = files.poster(&json!({"file_path":"-7/clip.mp4"}), &source, false);
+        assert_eq!(poster.unwrap().unwrap(), b"cached");
     }
-    None
 }

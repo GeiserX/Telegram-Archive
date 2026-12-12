@@ -470,7 +470,7 @@ async fn generates_poster_on_cache_miss() {
             cache: None,
             timezone: jiff::tz::TimeZone::UTC,
         };
-        let mut files = media::Files(&settings);
+        let mut files = media::Files::new(&settings);
         let info = json!({"file_path":"-7/fixture.mp4"});
         assert!(files.poster(&info, &video, false).unwrap().is_none());
         files.poster(&info, &video, true).unwrap().unwrap()
