@@ -53,7 +53,7 @@ jobs:
       - name: Replay backup and listener traffic through the Rust writer
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked --bin rust-replay
-          uv run --no-sync python -m rust.parity.backup --candidate rust/target/debug/rust-replay --all --backend both
+          uv run --no-sync python -m rust.parity.backup --candidate rust/target/debug/rust-replay --all --backend both --handoff
       - name: Compare all viewer operations on SQLite and PostgreSQL
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked --bin telegram-archive-viewer --features ta-viewer/parity-clock

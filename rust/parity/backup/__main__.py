@@ -124,10 +124,15 @@ def run(command, fixture, index, root, refs, socket=None):
     return snapshot(root, trace, refs, socket)
 
 
-def compare(fixture, candidate, backend="sqlite"):
+def compare(fixture, candidate, backend="sqlite", *, first=None):
     data = json.loads(fixture.read_bytes())
     if data["version"] != 1 or not data["steps"]:
         raise ValueError("expected a nonempty version 1 replay")
+    writers = (candidate,)
+    if first is not None:
+        if first not in {"python", "rust"} or len(data["steps"]) < 2 or candidate == REFERENCE:
+            raise ValueError("a handoff needs a candidate, a starting engine and at least two checkpoints")
+        writers = (candidate, REFERENCE) if first == "rust" else (REFERENCE, candidate)
     failures = 0
     pg = backend == "postgres"
     with (
@@ -140,13 +145,19 @@ def compare(fixture, candidate, backend="sqlite"):
         left_refs, right_refs = {}, {}
         for index, step in enumerate(data["steps"]):
             label = f"{backend}/{fixture.name}/{step['name']}"
+            # The Python archive never switches. Both writers take turns on
+            # the other archive, including its files and generated chat refs.
+            command = writers[index % len(writers)]
+            if first:
+                label += "/python" if command == REFERENCE else "/rust"
             print(f"Running {label}", flush=True)
             expected = run(REFERENCE, fixture, index, left, left_refs, socket)
-            actual = run(candidate, fixture, index, right, right_refs, socket)
+            actual = run(command, fixture, index, right, right_refs, socket)
             if expected != actual:
                 failures += 1
                 print(*difflib.unified_diff(expected, actual, "python", label, n=1, lineterm=""), sep="\n")
-    print(f"Partial {backend} replay, {len(data['steps'])} checkpoints, {failures} different, 0 skipped")
+    run_type = f"Handoff starting with {first}" if first else "Partial"
+    print(f"{run_type} {backend} replay, {len(data['steps'])} checkpoints, {failures} different, 0 skipped")
     return int(bool(failures))
 
 
@@ -157,7 +168,10 @@ def main():
     fixtures.add_argument("--fixture", type=Path, default=DEFAULT_FIXTURE)
     fixtures.add_argument("--all", action="store_true", help="run every bundled fixture")
     parser.add_argument("--candidate", type=Path, help="offline executable (default runs Python twice)")
+    parser.add_argument("--handoff", action="store_true", help="also alternate writers in both orders after each step")
     args = parser.parse_args()
+    if args.handoff and not args.candidate:
+        parser.error("--handoff requires --candidate")
     candidate = [str(args.candidate.resolve())] if args.candidate else REFERENCE
     paths = [args.fixture]
     if args.all:
@@ -174,6 +188,13 @@ def main():
                     if compare(path.resolve(), REFERENCE, backend):
                         return 1
     failures = sum(compare(path.resolve(), candidate, backend) for backend in backends for path in paths)
+    if args.handoff:
+        failures += sum(
+            compare(path.resolve(), candidate, backend, first=first)
+            for backend in backends
+            for path in paths
+            for first in ("rust", "python")
+        )
     return int(bool(failures))
 
 
