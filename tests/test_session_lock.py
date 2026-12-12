@@ -248,21 +248,34 @@ def test_any_other_lock_error_refuses_to_start(tmp_path, monkeypatch, caplog, fr
     assert session_dir in caplog.text
 
 
+def _deny_access(path):
+    """Make ``path`` unopenable for this user. Returns the undo step."""
+    if os.name == "nt":
+        user = os.environ["USERNAME"]
+        subprocess.run(["icacls", str(path), "/deny", f"{user}:(R,W)"], check=True, capture_output=True)
+        return lambda: subprocess.run(["icacls", str(path), "/remove:d", user], check=True, capture_output=True)
+    path.chmod(0)
+    return lambda: path.chmod(0o600)
+
+
 @pytest.mark.skipif(
-    os.name == "nt" or os.geteuid() == 0,
-    reason="needs POSIX file modes and a user that is not root",
+    os.name != "nt" and os.geteuid() == 0,
+    reason="root opens any file whatever its mode",
 )
 def test_a_lock_file_this_user_cannot_open_refuses_to_start(tmp_path, fresh_lock_state):
     session_dir = tmp_path / "session"
     session_dir.mkdir()
     lock_file = session_dir / session_lock.LOCK_FILE_NAME
     lock_file.touch()
-    lock_file.chmod(0)
+    undo = _deny_access(lock_file)
     try:
+        # The real open fails, so this proves the error path without any mock.
+        with pytest.raises(OSError):
+            open(lock_file, "r+b").close()
         with pytest.raises(session_lock.SessionLockError, match=re.escape(str(session_dir))):
             session_lock.hold_session_lock(str(session_dir))
     finally:
-        lock_file.chmod(0o600)
+        undo()
 
 
 # The documented Python API builds its own client: it must take the lock too.
