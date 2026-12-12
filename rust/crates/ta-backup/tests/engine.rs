@@ -30,6 +30,7 @@ struct Transport {
     offset: usize,
     interrupt: Option<usize>,
     starts: Vec<i64>,
+    archived_only: bool,
     transfers: usize,
 }
 
@@ -40,6 +41,7 @@ impl Transport {
             offset: 0,
             interrupt: None,
             starts: vec![],
+            archived_only: false,
             transfers: 0,
         }
     }
@@ -47,7 +49,11 @@ impl Transport {
 
 impl Client for Transport {
     async fn dialogs(&mut self, archived: bool) -> Result<Vec<User>> {
-        Ok(if archived { vec![] } else { vec![user(44)] })
+        Ok(if archived != self.archived_only {
+            vec![]
+        } else {
+            vec![user(44)]
+        })
     }
     async fn history(&mut self, _: i64, after: i64) -> Result<()> {
         self.starts.push(after);
@@ -399,4 +405,115 @@ async fn unknown_history_snapshot_keeps_live_reactions() {
     .await
     .unwrap();
     assert_eq!(rows, [(7, 1), (9, 4)]);
+}
+
+#[tokio::test]
+async fn archived_only_sweep_keeps_history_after_three_short_downloads() {
+    let (_, pool, _dir, a) = setup().await;
+    let mut first = message(7);
+    first.document = Some(Document {
+        id: 123,
+        name: "scan.bin".into(),
+        size: 10,
+        mime_type: "application/octet-stream".into(),
+    });
+    let mut client = Transport::new(vec![first, message(9)]);
+    client.archived_only = true;
+    a.sweep(&mut client, time(), 2.try_into().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(client.transfers, 3);
+    let state:(i64,i64,i32)=sqlx::query_as("SELECT last_message_id,(SELECT COUNT(*) FROM messages),(SELECT downloaded FROM media WHERE message_id=7) FROM sync_status WHERE chat_id=44").fetch_one(&pool).await.unwrap();
+    assert_eq!(state, (9, 2, 0));
+}
+
+#[tokio::test]
+async fn delayed_flush_preserves_newer_history_and_legacy_baseline() {
+    let (_, pool, _dir, a) = setup().await;
+    let mut client = Transport::new(vec![]);
+    let mut old = a.listener();
+    let mut new = a.listener();
+    let chat = user(44);
+    let later = time() + TimeDelta::seconds(1);
+    old.dispatch(&mut client, &chat, Update::New(message(7)), time())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO reactions(account_id,chat_id,message_id,emoji,count,created_at) VALUES(1,44,7,'x',3,'2024-01-01 01:00:00.000000')").execute(&pool).await.unwrap();
+    old.dispatch(
+        &mut client,
+        &chat,
+        Update::Reactions(7, vec![("x".into(), 2)]),
+        time(),
+    )
+    .await
+    .unwrap();
+    new.dispatch(&mut client, &chat, Update::Reactions(7, vec![]), later)
+        .await
+        .unwrap();
+    new.flush(later).await.unwrap();
+    old.flush(later + TimeDelta::seconds(1)).await.unwrap();
+    let history: Vec<(i32, Option<i32>, String)> =
+        sqlx::query_as("SELECT count,previous_count,source FROM reaction_history ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        history,
+        [
+            (3, None, "baseline".into()),
+            (0, Some(3), "listener".into())
+        ]
+    );
+    let mut incoming = message(8);
+    incoming.reactions = Some(vec![("z".into(), 4)]);
+    old.dispatch(
+        &mut client,
+        &chat,
+        Update::Reactions(8, vec![("z".into(), 1)]),
+        time(),
+    )
+    .await
+    .unwrap();
+    old.dispatch(&mut client, &chat, Update::New(incoming), later)
+        .await
+        .unwrap();
+    old.flush(later).await.unwrap();
+    let count: i32 = sqlx::query_scalar("SELECT count FROM reactions WHERE message_id=8")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 4);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restore_broken_managed_link_from_another_shard() {
+    let (_, pool, dir, a) = setup().await;
+    let root = dir.path();
+    for folder in ["44", "_shared/01", "_shared/02"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    let path = root.join("44/123_scan.bin");
+    std::os::unix::fs::symlink("../_shared/01/123_scan.bin", &path).unwrap();
+    std::fs::write(root.join("_shared/02/123_scan.bin"), [1, 2, 3]).unwrap();
+    let mut first = message(7);
+    first.document = Some(Document {
+        id: 123,
+        name: "scan.bin".into(),
+        size: 3,
+        mime_type: "application/octet-stream".into(),
+    });
+    let mut client = Transport::new(vec![first]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(client.transfers, 0);
+    assert_eq!(std::fs::read(path).unwrap(), [1, 2, 3]);
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>("SELECT downloaded FROM media")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
 }

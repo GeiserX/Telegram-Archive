@@ -119,6 +119,30 @@ fn link(path: &Path, shared: &Path, target: &Path) -> Result<()> {
     }
     let suffix = target.strip_prefix(shared).map_err(|_| Error::Storage)?;
     let relative = Path::new("../_shared").join(suffix);
+    // Only move a dangling link into an existing managed shard. If a
+    // competing writer replaced it, preserve that entry without clobbering.
+    if let Ok(previous) = fs::read_link(path) {
+        let parent = path.parent().ok_or(Error::Storage)?;
+        let old = parent.join(&previous);
+        if !old
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .is_some_and(|dir| dir.starts_with(shared))
+            || old.try_exists()?
+        {
+            return Err(Error::Storage);
+        }
+        let holding = tempfile::tempdir_in(parent)?;
+        let moved = holding.path().join("link");
+        fs::rename(path, &moved)?;
+        if fs::read_link(&moved).ok().as_ref() != Some(&previous) {
+            let _ = holding.keep();
+            if fs::hard_link(&moved, path).is_ok() {
+                fs::remove_file(&moved)?;
+            }
+            return Err(Error::Storage);
+        }
+    }
     #[cfg(unix)]
     if std::os::unix::fs::symlink(&relative, path).is_ok() {
         return Ok(());

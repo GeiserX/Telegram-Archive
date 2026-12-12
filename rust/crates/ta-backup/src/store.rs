@@ -207,6 +207,16 @@ impl Tx {
                 AND media.telegram_file_id=excluded.telegram_file_id AND media.downloaded=0",
                 a,id,chat,m.id,file.path.to_str().ok_or(Error::Storage)?,&file.name,file.size,&doc.mime_type,
                 &file.hash,Stamp(now),doc.id.to_string());
+        } else if source == "backup"
+            && let Some(doc) = &m.document
+        {
+            // The history cursor can advance independently of the pending
+            // file. Never downgrade a complete or replaced attachment.
+            run!(self,"INSERT INTO media(account_id,id,chat_id,message_id,type,file_size,mime_type,
+                downloaded,created_at,telegram_file_id,download_attempts)
+                VALUES($1,$2,$3,$4,'document',$5,$6,0,$7,$8,1) ON CONFLICT(account_id,id) DO NOTHING",
+                a,format!("{chat}_{}_document",m.id),chat,m.id,i64::try_from(doc.size).map_err(|_| Error::Invalid)?,
+                &doc.mime_type,Stamp(now),doc.id.to_string());
         }
         Ok(())
     }
@@ -283,8 +293,23 @@ impl Tx {
         now: Time,
         source: &str,
     ) -> Result<()> {
-        let prior:Vec<(i32,String,i32,Option<Time>)>=rows!(self,fetch_all,
-            "SELECT id,emoji,count,removed_at FROM reactions WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
+        // The account write lock serializes commits, but a buffered
+        // observation may predate another writer's committed change.
+        let newer: Option<(i32,)> = rows!(
+            self,
+            fetch_optional,
+            "SELECT 1 FROM reaction_history WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND observed_at>$4 LIMIT 1",
+            a,
+            chat,
+            id,
+            Stamp(now)
+        );
+        if newer.is_some() {
+            return Ok(());
+        }
+        type Prior = (i32, String, i32, Option<Time>, Option<Time>);
+        let prior:Vec<Prior>=rows!(self,fetch_all,
+            "SELECT id,emoji,count,removed_at,created_at FROM reactions WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
             ORDER BY created_at,id",a,chat,id);
         if counts.is_empty() && prior.is_empty() {
             return Ok(());
@@ -308,7 +333,7 @@ impl Tx {
             }
         }
         let mut seen = BTreeSet::new();
-        for (row, emoji, _, _) in &prior {
+        for (row, emoji, _, _, _) in &prior {
             if !seen.insert(emoji.as_str()) {
                 run!(
                     self,
@@ -323,7 +348,7 @@ impl Tx {
         seen.extend(desired.keys().copied());
         for emoji in seen {
             let n = desired.get(emoji).copied().unwrap_or(0);
-            if let Some((row, _, _, _)) = prior.iter().find(|r| r.1 == emoji) {
+            if let Some((row, _, _, _, _)) = prior.iter().find(|r| r.1 == emoji) {
                 let total = prior
                     .iter()
                     .filter(|r| r.1 == emoji)
@@ -346,7 +371,30 @@ impl Tx {
             let last:Option<(i32,)>=rows!(self,fetch_optional,
                 "SELECT count FROM reaction_history WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND emoji=$4
                 ORDER BY observed_at DESC,id DESC LIMIT 1",a,chat,id,emoji);
-            let previous = last.map(|r| r.0);
+            let mut previous = last.map(|r| r.0);
+            if previous.is_none() {
+                // Migration 037's baseline for legacy rows, before merging
+                // duplicates or recording the first new observation.
+                let matching = || prior.iter().filter(|r| r.1 == emoji);
+                if let Some(first) = matching().map(|r| r.4.or(r.3).unwrap_or(now)).min() {
+                    let live = matching().any(|r| r.3.is_none());
+                    let count = matching()
+                        .filter(|r| !live || r.3.is_none())
+                        .try_fold(0i32, |total, r| {
+                            total.checked_add(if live { r.2 } else { r.2.max(1) })
+                        })
+                        .ok_or(Error::Invalid)?
+                        .max(1);
+                    run!(self,"INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,previous_count,observed_at,source)
+                        VALUES($1,$2,$3,$4,$5,NULL,$6,'baseline')",a,chat,id,emoji,count,Stamp(first));
+                    previous = Some(count);
+                    if !live && let Some(last_removed) = matching().filter_map(|r| r.3).max() {
+                        run!(self,"INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,previous_count,observed_at,source)
+                            VALUES($1,$2,$3,$4,0,$5,$6,'baseline')",a,chat,id,emoji,count,Stamp(last_removed));
+                        previous = Some(0);
+                    }
+                }
+            }
             if previous != Some(n) {
                 run!(self,"INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,previous_count,observed_at,source)
                     VALUES($1,$2,$3,$4,$5,$6,$7,$8)",a,chat,id,emoji,n,previous,Stamp(now),source);
