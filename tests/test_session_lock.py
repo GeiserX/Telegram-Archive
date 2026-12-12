@@ -124,7 +124,18 @@ def test_the_lock_is_released_when_the_holder_is_killed(tmp_path):
         _stop(holder)
 
 
-def test_a_second_instance_refuses_to_start(tmp_path):
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["schedule"],
+        ["backup"],
+        ["fill-gaps"],
+        ["backfill-topics", "-c", "-1001234567890"],
+        ["auth"],
+    ],
+    ids=lambda command: command[0],
+)
+def test_a_second_instance_refuses_to_start(tmp_path, command):
     session_dir = str(tmp_path / "session")
     holder = _start_holder(session_dir)
     try:
@@ -140,7 +151,7 @@ def test_a_second_instance_refuses_to_start(tmp_path):
         env.pop("DATABASE_URL", None)
         env.pop("DB_TYPE", None)
         second = subprocess.run(
-            [sys.executable, "-m", "telegram_archive", "schedule"],
+            [sys.executable, "-m", "telegram_archive", *command],
             cwd=REPO_ROOT,
             env=env,
             capture_output=True,
@@ -151,8 +162,13 @@ def test_a_second_instance_refuses_to_start(tmp_path):
         assert second.returncode == 1
         assert "Another Telegram Archive process is using this session directory" in output
         assert "docker compose stop telegram-backup" in output
-        # It stopped before the scheduler started any work.
+        # It stopped before any work: no startup summary, no scheduler or login
+        # banner, and backfill-topics did not reach its cursor reset (an empty
+        # archive would have answered "not in the archive yet").
+        assert "Configuration loaded successfully" not in output
         assert "Telegram Backup Automation" not in output
+        assert "Telegram Authentication Setup" not in output
+        assert "not in the archive yet" not in output
         # The holder is unaffected.
         assert holder.poll() is None
         assert _probe(session_dir) == "held"

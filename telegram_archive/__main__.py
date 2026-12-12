@@ -895,7 +895,9 @@ def run_backfill_topics(args) -> int:
     os.environ["VERIFY_MEDIA"] = "false"
     os.environ["CHAT_IDS"] = str(args.chat_id)
 
+    from .config import Config
     from .db import create_adapter
+    from .session_lock import hold_session_lock_or_exit
 
     async def _reset_cursor() -> int:
         db = await create_adapter()
@@ -905,6 +907,8 @@ def run_backfill_topics(args) -> int:
             await db.close()
 
     try:
+        # Before the cursor reset, so nothing changes beside a running backup.
+        hold_session_lock_or_exit(Config().session_dir)
         known_chat_rows = asyncio.run(_reset_cursor())
     except Exception as e:
         print(f"Topic backfill failed: {e}", file=sys.stderr)
