@@ -1,4 +1,4 @@
-//! Typed Telegram Archive CLI. Call [run] with the launcher or module name,
+//! Typed TG Archive CLI. Call [run] with the launcher or module name,
 //! arguments **after** that name, an [Environment] and the host's [Handlers].
 //! Use [parse] for side-effect-free unified argument parsing.
 #![forbid(unsafe_code)]

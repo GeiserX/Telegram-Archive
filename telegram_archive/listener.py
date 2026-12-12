@@ -2746,7 +2746,7 @@ async def main() -> None:
         config.log_listener_summary()
 
         logger.info("=" * 60)
-        logger.info("Telegram Archive - Real-time Listener")
+        logger.info("TG Archive - Real-time Listener")
         logger.info("=" * 60)
         logger.info("This mode catches message edits and deletions in real-time")
         logger.info("Run alongside the backup scheduler for complete coverage")

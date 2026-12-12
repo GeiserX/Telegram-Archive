@@ -1,5 +1,5 @@
 """
-Unified CLI entry point for Telegram Archive.
+Unified CLI entry point for TG Archive.
 
 Provides a single interface for all backup operations including authentication,
 backup execution, scheduling, and data export.
@@ -19,7 +19,7 @@ def create_parser() -> argparse.ArgumentParser:
     """Create the main argument parser with all subcommands."""
     parser = argparse.ArgumentParser(
         prog="telegram-archive",
-        description="Telegram Archive - Automated Telegram Backup",
+        description="TG Archive - Automated Telegram Backup",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 GETTING STARTED:
@@ -63,16 +63,16 @@ DOCKER USAGE:
   Authentication (first time only):
     docker run -it --rm --env-file .env \\
       -v ./data:/data \\
-      drumsergio/telegram-archive:<version> \\
+      drumsergio/tg-archive:<version> \\
       python -m telegram_archive auth
 
   Start scheduled backups:
     docker run -d --env-file .env \\
       -v ./data:/data \\
-      drumsergio/telegram-archive:<version> \\
+      drumsergio/tg-archive:<version> \\
       python -m telegram_archive schedule
 
-For more information, visit: https://github.com/GeiserX/Telegram-Archive
+For more information, visit: https://github.com/GeiserX/TG-Archive
 """,
     )
 
