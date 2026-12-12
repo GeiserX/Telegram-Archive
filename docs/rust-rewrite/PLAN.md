@@ -1,0 +1,75 @@
+# Port Telegram Archive to Rust
+
+People must be able to open an existing archive, resume backups and use the same viewer after upgrading. We keep shipping Python until both implementations pass the same checks. The switch needs a separate release decision.
+
+Use [9.14.2](https://github.com/GeiserX/Telegram-Archive/tree/47ba67af12a1dfc44c9a6dc0ea8549036fdb1d82) as the initial reference. When Python changes on main, add the changed behavior to the fixtures before marking that part complete.
+
+## Milestones and dependencies
+
+Each row names its prerequisites. Work on independent rows can proceed together. Update the status and link the PR and test evidence as each slice lands. Start the next change at the first incomplete dependency.
+
+| ID | Work and acceptance check | Needs | Status |
+| --- | --- | --- | --- |
+| A | Document the contracts and [test baseline](TESTS.md) | None | Baseline recorded |
+| B | Build the Cargo workspace and CI. Prove both comparators reject a planted difference | A | Pending |
+| C | Parse the same environment and command arguments. Check account and folder filters | B | Pending |
+| D | Open, create and upgrade both databases. Compare schema, indexes and rows | B | Pending |
+| E | Replay Telegram requests, login states, messages and media through a common client interface | B | Pending |
+| F | Check the existing viewer shell, assets, health, auth and account scope | C, D | Pending |
+| G | Compare lists, search, history, statistics, admin, exports and file responses | F | Pending |
+| H | Check WebSocket updates, web push, webhooks, sessions and revocation | F | Pending |
+| I | Verify backup, listener, file recovery and scheduling against replayed traffic | C, D, E | Pending |
+| J | Compare Desktop import, merge, repair commands and exports on copies | C, D | Pending |
+| K | Exercise transcription jobs, callbacks, search and worker recovery | C, D | Pending |
+| L | Generate a demo with real media and check the viewer in dark mode | D, G, H, K | Pending |
+| M | Verify both images, the Python API bridge, performance and rollback | G, H, I, J, K, L | Pending |
+| N | Propose the Dockerfile, documentation and release switch in its own PR | M and full parity gate | Awaiting evidence |
+
+## Contracts
+
+These figures describe the reference at the pinned commit. The [test inventory](TESTS.md) lists all 243 modules and 8,213 collected cases. Collection alone gives no evidence of a pass.
+
+| Surface | Reference behavior to exercise |
+| --- | --- |
+| Configuration | Parse 171 fixed environment names across the package and scripts, plus 21 indexed account patterns. Preserve aliases, missing and empty values, validation order and separate viewer defaults. |
+| Commands | Preserve 16 commands, exit codes, startup checks, health probes and the legacy module entry point. Retain the public Python imports with a thin binding to Rust. Keep Python out of both Rust images. |
+| Storage | Compare 24 tables, 263 mapped columns, 50 declared indexes, 12 foreign keys and 7 unique constraints. Also compare the Alembic stamp, full-text search objects, sequences and triggers. |
+| Capture | Backup and listener share one conversion path. Preserve account scope, folder selection, gap filling, forum topics, edits, reactions, deletions and every durable resume point. |
+| Media | Check direct files, shared shards, relative symlinks, duplicate content, historic versions, missing mounts and interrupted downloads. Preserve original files during repair. |
+| Transfer | Verify Desktop import, archive merge, export and restore. The Python SQLite-to-PostgreSQL copier skips `avatar_history`. Test that case explicitly and document any improvement before release. |
+| Viewer | Exercise 63 decorated HTTP operations, the conditional transcription callback and one WebSocket. Include the 23 static files, four framework routes, preflights and redirects. |
+| Speech and events | Compare provider requests, retries, completed transcripts, webhook delivery, push, revocation and live updates. Use local provider responses. |
+| Demo | Expect 16 chat rows, 409 messages, 49 media rows and 44 current media files when all encoders are available. Check the 15 conversations visible to an unrestricted viewer. |
+
+Serve the existing HTML, translations, service worker and static assets. Apply the same theme, background and media controls before the first paint. Keep the original files under `telegram_archive/web/` as the single source for both viewers.
+
+## Implementation boundaries
+
+Keep the workspace under `rust/` with one lockfile and the repository's GPL-3.0-or-later license. Build separate backup and viewer executables. The viewer needs no Telegram credentials or MTProto dependency.
+
+Use [Tokio](https://docs.rs/tokio/1/) for I/O and [Serde](https://docs.rs/serde/1/) for typed wire records. Use [Axum](https://docs.rs/axum/0.8/axum/extract/ws/) with explicit error responses. Preserve missing fields, nulls, validation details, media ranges and cookie attributes. Resolve access before every account query, file read and subscription.
+
+Use [SQLx](https://docs.rs/sqlx/0.9/sqlx/) with separate SQLite and PostgreSQL queries where their types or search features differ. Check pre-Alembic databases against the entrypoint's detection rules through revision 018. Replay later migrations idempotently through 044. Reject unknown future revisions without changing the archive. Reopen Rust writes in Python and check both directions.
+
+Keep [grammers](https://docs.rs/grammers-client/0.12/grammers_client/) behind an interface shared with a deterministic replay client. Use generated TL requests for operations the high-level client lacks. Test takeout, data center changes, CDN redirects, forum topics, reactions and reconnects separately. Never mark an incomplete file as archived. Preserve the original Telethon session and provide an explicit account migration flow with interactive authorization when required.
+
+Use [reqwest](https://docs.rs/reqwest/0.13/reqwest/) for providers and [web-push](https://docs.rs/web-push/0.11/web_push/) for notifications. Use [image](https://docs.rs/image/0.25/image/) and FFmpeg for previews, and [qrcode](https://docs.rs/qrcode/0.14.1/qrcode/) for console login. Verify the five-field schedule against APScheduler before using [tokio-cron-scheduler](https://docs.rs/tokio-cron-scheduler/0.15/tokio_cron_scheduler/). Compare weekday numbering, time zones, daylight saving, coalescing and the one-hour grace period.
+
+## Differential tests
+
+1. Freeze the clock and use synthetic accounts. Start Python and Rust on independent copies of each fixture. Include empty, generated, multi-account, restricted, legacy, deleted, edited and partial-media archives on SQLite and PostgreSQL. Give each mutating scenario a fresh copy.
+2. Discover the Python route set at runtime with callbacks on and off. Fail the full run on an uncovered method and path, missing fixture, skipped backend or unexpected route. Test success, denial, invalid input and missing records wherever applicable. A shared 404 does not prove success.
+3. Compare HTTP status, redirects, headers, cookies, JSON types and order within arrays. Check binary bytes or decoded media properties as appropriate. Compare socket event order, payloads and close codes. Bind generated identifiers across requests. Record every normalization and keep timestamps and identifiers that carry archive meaning.
+4. Feed the same recorded synthetic events to both backup engines. Compare requested pages, retries, table rows, cursors, file names, hashes and symlink targets after each checkpoint and after restart. Interrupt writes, replay duplicates and deliver late updates.
+5. Port the regression tests for account isolation, migration idempotence, data retention, failed downloads, access control, pagination, scheduling and recovery. Keep the full Python reference suite running. Check the Rust demo in Playwright with dark screenshots and playback assertions.
+6. Report case counts, skips and differences by fixture and backend. During development label partial runs with their scope. The release gate requires all cases, both databases, the ported tests and the browser checks to pass. Unexplained differences block release.
+
+## Delivery and rollback
+
+Run formatting, Clippy with warnings denied, tests and comparisons on GitHub-hosted Ubuntu runners. Keep changes small enough for review. Use separate changelog fragments for concurrent changes and verify the combined tree before landing a batch.
+
+Build candidate images for Linux amd64 and arm64. Publish only versioned candidate image tags from a dedicated workflow. A matching Git tag would trigger the existing Python release workflows. Verify both image manifests and health checks.
+
+Benchmark release binaries and Python on the same host and fixture copies. Record versions, row counts, media bytes, concurrency and cache state. Report startup time, median and p95 request latency, backup throughput and peak resident memory across repeated runs.
+
+Before proposing the switch, stop writers in the test environment and snapshot the database, media and session directories. Test upgrade and rollback on those copies. Reopen the archive with the previous images and verify counts, search, history and media. Keep production deployments and normal image tags on Python until the switch is approved.
