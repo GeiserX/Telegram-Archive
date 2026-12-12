@@ -309,6 +309,77 @@ mod tests {
     }
 
     #[test]
+    fn visible_copy_retries_directory_sync_before_either_repair_accepts_it() {
+        use crate::integrity::{CheckOptions, RepairOutcome, check_media, repair_media_row};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let chat = root.join("7");
+        let source = root.join("_shared/item");
+        let dest = chat.join("item");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, b"verified").unwrap();
+        fail_next_sync(&chat);
+        let error = publish_link(&source, &dest, true, |_, _| {
+            Err(io::ErrorKind::Unsupported.into())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&dest).unwrap(), b"verified");
+        let row = MediaRow {
+            key: MediaKey {
+                account_id: 1,
+                id: "attachment".into(),
+            },
+            chat_id: 7,
+            kind: "document".into(),
+            file_name: Some("item".into()),
+            file_path: Some(dest.clone()),
+            file_size: Some(8),
+            content_hash: Some(compute_file_hash(&source).unwrap()),
+            downloaded: true,
+            skip_reason: None,
+            width: None,
+            height: None,
+        };
+        let single = || repair_media_row(&root, &row, true, |_| panic!(), |_, _| panic!());
+        let scan = |downloaded, repair| {
+            check_media(
+                &root,
+                [Ok::<_, ()>(MediaRow {
+                    downloaded,
+                    ..row.clone()
+                })],
+                CheckOptions {
+                    repair,
+                    chat_id: None,
+                },
+                |_| panic!(),
+                |_, _| panic!(),
+            )
+            .unwrap()
+        };
+        fail_next_sync(&chat);
+        assert_eq!(single(), RepairOutcome::Kept);
+        fail_next_sync(&chat);
+        assert_eq!(scan(true, false).present, 1);
+        let failed = scan(true, true);
+        assert_eq!(
+            (
+                failed.present,
+                failed.restore_failed,
+                failed.exit_code(true)
+            ),
+            (0, 1, 1)
+        );
+        fail_next_sync(&chat);
+        assert_eq!(scan(false, true).recover_failed, 1);
+        assert_eq!(single(), RepairOutcome::Present);
+        assert_eq!(scan(true, true).present, 1);
+        assert_eq!(fs::read(source).unwrap(), b"verified");
+        assert_eq!(fs::read(dest).unwrap(), b"verified");
+    }
+
+    #[test]
     fn existing_tree_still_requires_grandparent_sync() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("already/created/here");
