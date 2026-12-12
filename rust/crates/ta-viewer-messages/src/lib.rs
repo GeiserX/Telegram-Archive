@@ -29,6 +29,7 @@ struct Viewer {
     timezone: Tz,
     media_root: PathBuf,
     transcripts: bool,
+    attempts: i64,
     indexes: OnceCell<(bool, bool)>,
     avatars: media::Avatars,
 }
@@ -50,6 +51,11 @@ pub fn router(db: Database) -> Router {
                 "" | "1" | "true" | "yes" | "on"
             )
         }),
+        // The lifetime download cap shared with the capture and /api/status.
+        attempts: ta_config::environment::var("MEDIA_MAX_DOWNLOAD_ATTEMPTS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(5),
         indexes: OnceCell::new(),
         avatars: media::Avatars::default(),
     };
