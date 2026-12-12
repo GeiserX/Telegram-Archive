@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 ta-config = { path = "../ta-config" }
-base64 = "0.22"
+base64 = "0.23"
 chrono = "0.4"
 fs2 = "0.4"
 getrandom = "0.4"

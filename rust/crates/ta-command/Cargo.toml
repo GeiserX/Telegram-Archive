@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
-num-bigint = "0.4"
+num-bigint = "0.5"
 regex = "1"
 ta-config = { path = "../ta-config" }
 ta-messages = { path = "../ta-messages" }
