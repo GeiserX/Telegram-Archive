@@ -26,10 +26,6 @@ fn random<const N: usize>() -> Result<[u8; N]> {
 
 pub async fn seed(db: &mut Db, backup: &Path, now: Time) -> Result<(i64, i64, i64)> {
     let root = backup.join("media");
-    let scratch = root.join("_demo");
-    if scratch.is_dir() {
-        fs::remove_dir_all(scratch)?
-    }
     let users: Users = serde_json::from_str(include_str!("../fixtures/users.json"))?;
     let chats: Vec<Chat> = serde_json::from_str(include_str!("../fixtures/chats.json"))?;
     let mut script = Script::new(now)?;

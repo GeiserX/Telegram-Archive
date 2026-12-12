@@ -2,9 +2,13 @@
 
 Run `cargo run --bin generate-dummy-db -- --data-dir demo-data` to create
 `demo-data/backups/telegram_backup.db` and its media. The destination
-defaults to `demo-data`. Use a disposable directory. When the database
-and the demo marker are both present, `--force` deletes the entire
-`backups` directory, including unrelated files there.
+defaults to `demo-data`. Use a disposable directory. The generator builds the archive
+in a sibling directory and closes SQLite before publishing it. With an
+existing database, `--force` requires a regular marker with the exact demo
+signature and replaces the entire `backups` directory, including unrelated
+files there. Without a database, unrelated entries are preserved. A collision
+with a generated media directory stops publication, including when the
+directory contains the deliberately absent ferry clip.
 
 The generator always opens a local SQLite file by path. It needs no
 Telegram configuration, Python interpreter or network service. FFmpeg on

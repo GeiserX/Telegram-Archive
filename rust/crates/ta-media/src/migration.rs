@@ -1,10 +1,10 @@
 //! One-time flat-to-sharded migration. Run before starting archive writers.
 use crate::{
-    atomic::{compute_file_hash, marker, place_copy, swap_link, symlink},
+    atomic::{compute_file_hash, ensure_dir, marker, place_copy, swap_link, symlink},
     layout::{SHARED, entry, parent, relative_to, require_inside},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
@@ -28,26 +28,49 @@ struct Link {
 
 type Links = HashMap<OsString, Vec<Link>>;
 
+// tempfile's .tmpXXXXXX.relink and Python's <name>.<uuid hex>.relink.
+fn temporary_link(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".relink") else {
+        return false;
+    };
+    stem.strip_prefix(".tmp")
+        .is_some_and(|id| id.len() == 6 && id.bytes().all(|c| c.is_ascii_alphanumeric()))
+        || stem.rsplit_once('.').is_some_and(|(base, id)| {
+            !base.is_empty() && id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())
+        })
+}
+
 // Index once by target basename, including aliases produced by content dedup.
 // If a folder cannot be inspected, no flat file is safe to remove.
-fn chat_links(root: &Path, shared: &Path) -> io::Result<Links> {
+fn index_links(root: &Path, shared: &Path) -> io::Result<Links> {
     let mut links = Links::new();
+    let mut dirs = vec![shared.to_owned()];
     for dir in fs::read_dir(root)? {
         let dir = dir?;
         if !dir.file_type()?.is_dir() || dir.file_name().as_encoded_bytes().starts_with(b"_") {
             continue;
         }
-        for file in fs::read_dir(dir.path())? {
+        dirs.push(dir.path());
+    }
+    // An interrupted run can also have left a shard referring to a flat entry.
+    for dir in fs::read_dir(shared)? {
+        let dir = dir?;
+        if dir.file_name().len() == 2 && dir.file_type()?.is_dir() {
+            dirs.push(dir.path());
+        }
+    }
+    for dir in dirs {
+        for file in fs::read_dir(&dir)? {
             let file = file?;
             if !file.file_type()?.is_symlink() {
                 continue;
             }
-            if file.file_name().as_encoded_bytes().ends_with(b".relink") {
+            if !dir.starts_with(shared) && file.file_name().to_str().is_some_and(temporary_link) {
                 fs::remove_file(file.path())?;
                 continue;
             }
             let original = fs::read_link(file.path())?;
-            let target = dir.path().join(&original);
+            let target = dir.join(&original);
             let Some(name) = target.file_name() else {
                 continue;
             };
@@ -101,7 +124,7 @@ fn migrate_one(shared: &Path, src: &Path, links: &[Link]) -> io::Result<bool> {
     let hash = compute_file_hash(src)?;
     let bucket = shared.join(&hash[..2]);
     require_inside(shared, &bucket)?;
-    fs::create_dir_all(&bucket)?;
+    ensure_dir(&bucket)?;
     let dest = bucket.join(src.file_name().ok_or(io::ErrorKind::InvalidInput)?);
     let created = entry(&dest)?.is_none();
     if !created {
@@ -136,7 +159,7 @@ fn run(root: &Path, report: &mut MigrationReport) -> io::Result<()> {
         report.already_complete = true;
         return Ok(());
     }
-    let mut flat = vec![];
+    let mut flat = HashSet::new();
     for item in fs::read_dir(&shared)? {
         let item = item?;
         let kind = item.file_type()?;
@@ -145,19 +168,38 @@ fn run(root: &Path, report: &mut MigrationReport) -> io::Result<()> {
             && !name.as_encoded_bytes().starts_with(b".")
             && !name.as_encoded_bytes().ends_with(b".part")
         {
-            flat.push(item);
+            flat.insert(item.path());
         }
     }
     if !flat.is_empty() {
-        let links = chat_links(root, &shared)?;
-        for item in flat {
-            let refs = links.get(&item.file_name()).map_or(&[][..], Vec::as_slice);
-            match migrate_one(&shared, &item.path(), refs) {
-                Ok(true) => report.migrated += 1,
-                Ok(false) => report.adopted += 1,
-                Err(_) => report.deferred += 1,
+        let links = index_links(root, &shared)?;
+        // An alias becomes ready only after relink has switched it to its
+        // target's permanent name. Failed dependencies and cycles stay flat.
+        let mut ready = flat.clone();
+        for (name, references) in &links {
+            if flat.contains(&shared.join(name)) {
+                for link in references {
+                    ready.remove(&link.path);
+                }
             }
         }
+        let mut ready: Vec<_> = ready.into_iter().collect();
+        while let Some(path) = ready.pop() {
+            let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+            let refs = links.get(name).map_or(&[][..], Vec::as_slice);
+            match migrate_one(&shared, &path, refs) {
+                Ok(true) => report.migrated += 1,
+                Ok(false) => report.adopted += 1,
+                Err(_) => continue,
+            }
+            flat.remove(&path);
+            ready.extend(
+                refs.iter()
+                    .filter(|link| flat.contains(&link.path))
+                    .map(|link| link.path.clone()),
+            );
+        }
+        report.deferred += flat.len();
     }
     if report.deferred == 0 {
         marker(&seal, b"sharding migration complete\n")?;

@@ -877,7 +877,7 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "pbkdf2",
- "sha1 0.11.0",
+ "sha1",
  "sha2 0.11.3",
 ]
 
@@ -893,7 +893,7 @@ dependencies = [
  "grammers-crypto",
  "grammers-tl-types",
  "num-bigint",
- "sha1 0.11.0",
+ "sha1",
  "tracing",
 ]
 
@@ -2265,17 +2265,6 @@ dependencies = [
 
 [[package]]
 name = "sha1"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha1"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
@@ -2483,7 +2472,7 @@ dependencies = [
  "log",
  "percent-encoding",
  "serde",
- "sha1 0.11.0",
+ "sha1",
  "sha2 0.11.3",
  "sqlx-core",
  "thiserror 2.0.21",
@@ -2691,6 +2680,7 @@ dependencies = [
  "image",
  "rand_mt",
  "ring",
+ "rustix",
  "serde",
  "serde_json",
  "sqlx",
@@ -2738,8 +2728,8 @@ dependencies = [
  "image",
  "mime_guess",
  "rustix",
- "sha1 0.10.7",
  "sha2 0.10.9",
+ "ta-messages",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -2751,7 +2741,7 @@ dependencies = [
  "base64",
  "mime_guess",
  "serde_json",
- "sha1 0.11.0",
+ "sha1",
  "time",
  "unicode-general-category",
  "unicode-normalization",
