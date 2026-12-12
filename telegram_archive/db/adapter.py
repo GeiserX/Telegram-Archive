@@ -3299,6 +3299,10 @@ class DatabaseAdapter:
         media take their transcript rows with them.
         """
         async with self.db_manager.async_session_factory() as session:
+            # Use the same parent-first lock order as native reaction flushes.
+            await session.execute(
+                select(Chat.id).where(Chat.account_id == account_id, Chat.id == chat_id).with_for_update()
+            )
             snapshot = await self._deletion_snapshot(session, account_id, chat_id, message_id)
             # Delete previous versions
             await session.execute(
@@ -3360,6 +3364,11 @@ class DatabaseAdapter:
                         Reaction.message_id == message_id,
                     )
                 )
+            )
+            # Hard deletion retires even an orphaned observation. A tombstone
+            # keeps its timestamp so an older receipt cannot resurrect a count.
+            await session.execute(
+                delete(Metadata).where(Metadata.key == f"reaction_observed_us:{account_id}:{chat_id}:{message_id}")
             )
             # Delete the message
             await session.execute(
@@ -7636,7 +7645,7 @@ class DatabaseAdapter:
             # Locking every account's row first makes the second deleter wait,
             # so its probe sees the truth. SQLite ignores FOR UPDATE (it has a
             # single writer, which serializes the same race by construction).
-            await session.execute(select(Chat.id).where(Chat.id == chat_id).with_for_update())
+            await session.execute(select(Chat.id).where(Chat.id == chat_id).order_by(Chat.account_id).with_for_update())
             # Delete previous versions
             await session.execute(
                 delete(MessageVersion).where(
@@ -7676,7 +7685,16 @@ class DatabaseAdapter:
             # Match the literal prefix, including its final delimiter. These keys
             # have no foreign key and must go with the messages on rollback too.
             prefix = f"reaction_observed_us:{account_id}:{chat_id}:"
-            await session.execute(delete(Metadata).where(func.substr(Metadata.key, 1, len(prefix)) == prefix))
+            # The suffix is a decimal message ID. Twenty nines sort after
+            # every signed 64-bit ID with either lexical or numeric ordering.
+            # Keep the exact prefix check even with a locale-aware index.
+            await session.execute(
+                delete(Metadata).where(
+                    Metadata.key >= prefix,
+                    Metadata.key <= prefix + "9" * 20,
+                    func.substr(Metadata.key, 1, len(prefix)) == prefix,
+                )
+            )
             # Delete sync status
             await session.execute(
                 delete(SyncStatus).where(and_(SyncStatus.account_id == account_id, SyncStatus.chat_id == chat_id))
