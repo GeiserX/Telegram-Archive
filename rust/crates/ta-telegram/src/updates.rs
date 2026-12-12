@@ -1,10 +1,15 @@
 use crate::{Backup, Error, PeerId, Result, cache, tl};
 use grammers_client::sender::UpdatesReceiver;
-use grammers_session::updates::UpdateAndPeers;
+use grammers_session::{
+    types::{UpdateState, UpdatesState},
+    updates::{MessageBoxes, UpdateAndPeers, UpdatesLike},
+};
+use std::collections::VecDeque;
 use tl::{
     enums::{Message, Update},
     types,
 };
+use tokio::sync::mpsc;
 
 /// Ordinary deletions have no peer. Never apply them to channel IDs.
 #[derive(Debug)]
@@ -68,25 +73,112 @@ pub fn classify(update: &Update) -> Event<'_> {
     }
 }
 
+pub(crate) struct Inbox {
+    live: mpsc::Receiver<UpdatesLike>,
+    early: VecDeque<UpdateAndPeers>,
+}
+
+impl Inbox {
+    pub(crate) fn new(live: mpsc::Receiver<UpdatesLike>) -> Self {
+        Self {
+            live,
+            early: VecDeque::new(),
+        }
+    }
+
+    pub(crate) async fn attach<'a, E, F>(
+        slot: &mut Option<Self>,
+        backup: Backup<'a>,
+        create: impl FnOnce(mpsc::Receiver<UpdatesLike>) -> F,
+    ) -> Result<Listener<'a>>
+    where
+        F: Future<Output = std::result::Result<UpdatesReceiver, E>>,
+    {
+        // grammers takes its input by value before it awaits another
+        // checkpoint read. Give it a disposable channel until that succeeds.
+        let (tx, rx) = mpsc::channel(1);
+        let receiver = create(rx).await.map_err(|_| Error::Store)?;
+        let Self { mut live, early } = slot.take().ok_or(Error::Invalid("second listener"))?;
+        tokio::spawn(async move {
+            while let Some(update) = live.recv().await {
+                if tx.send(update).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Listener {
+            receiver,
+            backup,
+            early,
+            pending: None,
+        })
+    }
+
+    // Called only for accounts that had no checkpoint before the pool started.
+    // GetState can already include events in the socket queue, including while
+    // grammers was completing password login. Deliver those envelopes directly
+    // before starting difference recovery from the new checkpoint.
+    pub(crate) async fn initialize(&mut self, backup: Backup<'_>) -> Result<()> {
+        let mut state = backup
+            .session
+            .updates_state()
+            .await
+            .map_err(|_| Error::Store)?;
+        if state.pts == 0 {
+            let tl::enums::updates::State::State(initial) =
+                backup.read(&tl::functions::updates::GetState {}).await?;
+            if initial.pts <= 0 {
+                return Err(Error::Reply("missing initial update state"));
+            }
+            state.pts = initial.pts;
+            state.qts = initial.qts;
+            state.date = initial.date;
+            state.seq = initial.seq;
+            backup
+                .session
+                .set_update_state(UpdateState::All(state))
+                .await
+                .map_err(|_| Error::Store)?;
+        }
+        // Bound this snapshot even when the sender continuously adds events.
+        for _ in 0..self.live.len() {
+            let Ok(update) = self.live.try_recv() else {
+                break;
+            };
+            // There is no earlier sequence to compare against. Decode each
+            // envelope independently so an arbitrary first seq is accepted.
+            let first = match &update {
+                UpdatesLike::Updates(tl::enums::Updates::Updates(u)) => u.seq,
+                UpdatesLike::Updates(tl::enums::Updates::Combined(u)) => u.seq_start,
+                _ => 0,
+            };
+            let mut boxes = MessageBoxes::load(UpdatesState {
+                seq: first.saturating_sub(1).max(0),
+                ..Default::default()
+            });
+            if let Ok(batch) = boxes.process_updates(update) {
+                self.early.push_back(batch);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Keep whole update envelopes together. A checkpoint for one message from
 /// a buffered envelope could skip the rest after a crash.
 pub struct Listener<'a> {
     receiver: UpdatesReceiver,
     backup: Backup<'a>,
+    early: VecDeque<UpdateAndPeers>,
     pending: Option<UpdateAndPeers>,
 }
 
-impl<'a> Listener<'a> {
-    pub(crate) fn new(receiver: UpdatesReceiver, backup: Backup<'a>) -> Self {
-        Self {
-            receiver,
-            backup,
-            pending: None,
-        }
-    }
-
+impl Listener<'_> {
     /// Repeats the current batch until ack succeeds, including after cancellation.
     pub async fn batch(&mut self) -> Result<&UpdateAndPeers> {
+        if self.pending.is_none() {
+            self.pending = self.early.pop_front();
+        }
         let mut failures = 0;
         while self.pending.is_none() {
             match self.receiver.next().await {

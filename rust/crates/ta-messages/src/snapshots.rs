@@ -57,13 +57,18 @@ pub fn merge_poll_state(kept: &Value, incoming: &Value) -> Value {
     let options = items(&tally["results"]);
     if !options.is_empty() {
         let mut updated = options.to_vec();
-        for entry in &mut updated {
-            if entry.is_object()
-                && items(&results["results"])
-                    .iter()
-                    .any(|old| old["correct"] == true && old["option"] == entry["option"])
+        for old in items(&results["results"])
+            .iter()
+            .filter(|old| old["correct"] == true)
+        {
+            if let Some(entry) = updated
+                .iter_mut()
+                .find(|entry| entry.is_object() && entry["option"] == old["option"])
             {
                 entry["correct"] = true.into();
+            } else {
+                // A partial tally may omit a known answer altogether.
+                updated.push(old.clone());
             }
         }
         results["results"] = updated.into();

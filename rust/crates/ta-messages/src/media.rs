@@ -47,10 +47,9 @@ pub fn classify_media_type(media: &Value) -> Option<&'static str> {
             if attrs.iter().any(|a| kind(a) == "DocumentAttributeSticker") {
                 return Some("sticker");
             }
-            let mut animated = false;
+            let animated = attrs.iter().any(|a| kind(a) == "DocumentAttributeAnimated");
             for attr in attrs {
                 let name = kind(attr);
-                animated |= name.contains("Animated");
                 if name.contains("Video") {
                     return Some(if attr["round_message"] == true {
                         "video_note"
@@ -133,10 +132,12 @@ pub fn downloadable_media_payload(media: &Value) -> &Value {
 
 pub fn media_file_id(media: &Value) -> Option<String> {
     let payload = downloadable_media_payload(media);
-    let file = if payload["photo"].is_null() {
-        &payload["document"]
-    } else {
+    // A preview can carry both a document and its cover photo. Use the
+    // document whenever present, as for size and metadata below.
+    let file = if payload["document"].is_null() {
         &payload["photo"]
+    } else {
+        &payload["document"]
     };
     match &file["id"] {
         Value::Number(id) => Some(id.to_string()),

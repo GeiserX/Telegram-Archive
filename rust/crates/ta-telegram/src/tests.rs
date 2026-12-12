@@ -1,4 +1,5 @@
 use super::*;
+use crate::updates::Inbox;
 use grammers_client::sender::{SenderPool, UpdatesConfiguration, UpdatesReceiver};
 use grammers_session::{
     storages::{MemorySession, erase},
@@ -170,6 +171,26 @@ async fn channel_lookup_keeps_full_reply_and_uses_channel_method() {
     let request: channels::GetMessages = mock.request(0);
     assert_eq!(request.channel, peer.into());
     assert_eq!(request.id.len(), 2);
+}
+
+#[tokio::test]
+async fn unscoped_lookup_requires_peer_evidence_for_deletion() {
+    let identified = t::MessageEmpty {
+        id: 1,
+        peer_id: Some(chat().id.into()),
+    };
+    let mock = Mock::new([messages(vec![empty(1)]), messages(vec![identified.into()])]);
+    let backup = mock.backup();
+    let reply = backup.lookup(chat(), &[1]).await.unwrap();
+    assert!(matches!(
+        reply.observations().next(),
+        Some((1, Observation::Unknown))
+    ));
+    let reply = backup.lookup(chat(), &[1]).await.unwrap();
+    assert!(matches!(
+        reply.observations().next(),
+        Some((1, Observation::Deleted))
+    ));
 }
 
 #[tokio::test]
@@ -395,6 +416,72 @@ async fn topic_paging_keeps_deleted_tail_and_last_live_message_date() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn missing_login_state_retains_events_already_in_the_server_head() {
+    let head = enums::updates::State::State(t::updates::State {
+        pts: 42,
+        qts: 0,
+        date: 123,
+        seq: 19,
+        unread_count: 0,
+    });
+    let mock = Mock::new([
+        Err(InvocationError::Io(io::ErrorKind::ConnectionReset.into())),
+        Ok(head.to_bytes()),
+    ]);
+    let backup = mock.backup();
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    let mut inbox = Inbox::new(rx);
+    let raw = enums::Updates::Updates(t::Updates {
+        updates: vec![
+            t::UpdateDeleteMessages {
+                messages: vec![7],
+                pts: 42,
+                pts_count: 1,
+            }
+            .into(),
+        ],
+        users: vec![],
+        chats: vec![],
+        date: 123,
+        seq: 19,
+    });
+    // Queue the update during the backoff from the failed login-time read.
+    tokio::join!(async { inbox.initialize(backup).await.unwrap() }, async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tx.send(UpdatesLike::Updates(raw)).await.unwrap();
+    });
+    assert_eq!(mock.session.updates_state().await.unwrap().pts, 42);
+    let pool = SenderPool::new(Arc::new(MemorySession::default()), 1);
+    // No runner is started. Any attempt to fetch a difference before
+    // delivering the queued envelope would hit a closed sender.
+    drop(pool.runner);
+    let mut slot = Some(inbox);
+    let mut listener = Inbox::attach(&mut slot, backup, |rx| {
+        UpdatesReceiver::create(
+            pool.handle.thin,
+            mock.session.clone(),
+            rx,
+            UpdatesConfiguration { catch_up: true },
+        )
+    })
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let (updates, _, _) = listener.batch().await.unwrap();
+        assert_eq!(updates.len(), 1);
+        assert!(matches!(
+            classify(&updates[0].0),
+            Event::Delete {
+                channel: None,
+                ids: [7]
+            }
+        ));
+    }
+    listener.ack().await.unwrap();
+    assert_eq!(mock.sent.lock().unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn listener_delivers_whole_batch_until_checkpointed() {
     // The sender runner is never started. The receiver sees only this local channel.
@@ -404,14 +491,7 @@ async fn listener_delivers_whole_batch_until_checkpointed() {
     let pool = SenderPool::new(Arc::new(store), 1);
     let session = pool.handle.session;
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    let receiver = UpdatesReceiver::create(
-        pool.handle.thin,
-        session.clone(),
-        rx,
-        UpdatesConfiguration { catch_up: true },
-    )
-    .await
-    .unwrap();
+    let mut slot = Some(Inbox::new(rx));
     let raw = enums::Updates::Updates(t::Updates {
         updates: vec![
             t::UpdateDeleteMessages {
@@ -435,13 +515,29 @@ async fn listener_delivers_whole_batch_until_checkpointed() {
     });
     tx.send(UpdatesLike::Updates(raw)).await.unwrap();
     let mock = Mock::new([]);
-    let mut listener = Listener::new(
-        receiver,
-        Backup {
-            session: &*session,
-            ..mock.backup()
-        },
-    );
+    let backup = Backup {
+        session: &*session,
+        ..mock.backup()
+    };
+    let failed = Inbox::attach(&mut slot, backup, |_| std::future::ready(Err(()))).await;
+    assert!(matches!(failed, Err(Error::Store)));
+    drop(failed);
+    tokio::select! {
+        biased;
+        _ = Inbox::attach(&mut slot, backup, |_| std::future::pending::<std::result::Result<UpdatesReceiver, ()>>()) => panic!("unexpected initialization"),
+        _ = std::future::ready(()) => {}
+    }
+    let mut listener = Inbox::attach(&mut slot, backup, |rx| {
+        UpdatesReceiver::create(
+            pool.handle.thin,
+            session.clone(),
+            rx,
+            UpdatesConfiguration { catch_up: true },
+        )
+    })
+    .await
+    .unwrap();
+    assert!(slot.is_none());
     assert!(listener.ack().await.is_err());
     let (updates, _, _) = listener.batch().await.unwrap();
     assert_eq!(updates.len(), 2);
