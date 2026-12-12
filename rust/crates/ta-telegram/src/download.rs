@@ -1,14 +1,27 @@
-use crate::{Backup, Error, Result, tl};
-use grammers_client::media::Downloadable;
-use std::{io::ErrorKind, path::Path, time::Duration};
-use tempfile::{NamedTempFile, TempPath};
+use crate::{Backup, Error, Options, Result, Retry, tl};
+use futures_util::{StreamExt, stream};
+use std::{
+    io::{ErrorKind, SeekFrom},
+    path::Path,
+};
+#[cfg(test)]
+use tempfile::NamedTempFile;
+use tempfile::TempPath;
 use tl::{
     enums::{InputFileLocation, upload::File},
     functions::upload::GetFile,
 };
-use tokio::{io::AsyncWriteExt, time::timeout};
+use tokio::{
+    fs::File as Staging,
+    io::{AsyncSeekExt, AsyncWriteExt},
+};
+
+mod cdn;
+#[cfg(test)]
+mod tests;
 
 const CHUNK: i32 = 512 * 1024;
+const MIB: u64 = 1024 * 1024;
 
 pub struct Download {
     pub location: InputFileLocation,
@@ -26,21 +39,108 @@ pub enum FileOutcome {
     Exists,
 }
 
-struct Remote<'a>(&'a InputFileLocation, i32);
+/// Opt in to a bounded window of independent GetFile requests on the account pool.
+#[derive(Clone, Copy)]
+pub struct Parallel {
+    pub min_bytes: u64,
+    /// The active download window is limited to two through eight requests.
+    pub requests: usize,
+    pub part_bytes: i32,
+}
 
-impl Downloadable for Remote<'_> {
-    fn to_raw_input_location(&self) -> Option<InputFileLocation> {
-        Some(self.0.clone())
-    }
-    fn dc_id(&self) -> Option<i32> {
-        Some(self.1)
+impl Default for Parallel {
+    fn default() -> Self {
+        Self {
+            min_bytes: 20 * MIB,
+            requests: 4,
+            part_bytes: CHUNK,
+        }
     }
 }
 
+impl Parallel {
+    fn validate(self) -> Result<()> {
+        if !(4096..=CHUNK).contains(&self.part_bytes)
+            || self.part_bytes % 4096 != 0
+            || MIB as i32 % self.part_bytes != 0
+        {
+            return Err(Error::Invalid("download part size"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct DownloadOptions<'a> {
+    pub parallel: Option<Parallel>,
+    /// Supply the same application ID and proxy settings used to open the account.
+    /// CDN sockets are isolated from the account pool and never inherit its keys.
+    pub cdn: Option<&'a Options>,
+}
+
 impl Backup<'_> {
-    /// Stage in the destination directory. The temp path owns cleanup even
-    /// when a timeout or a cancelled future interrupts a partial transfer.
+    async fn media_read<R: tl::RemoteCall>(&self, dc: i32, request: &R) -> Result<R::Return> {
+        if dc <= 0 {
+            return Err(Error::Invalid("media DC"));
+        }
+        match self.read_in(dc, request).await {
+            Err(Error::Rpc {
+                code: 401, name, ..
+            }) if name == "AUTH_KEY_UNREGISTERED" => {}
+            result => return result,
+        }
+        // The session's DcOption drops the CDN flag. Only the authenticated
+        // home DC can tell us whether a target may receive account authorization.
+        let tl::enums::Config::Config(config) =
+            self.read(&tl::functions::help::GetConfig {}).await?;
+        let mut regular = false;
+        for tl::enums::DcOption::Option(route) in config.dc_options {
+            if route.id == dc {
+                if route.cdn {
+                    return Err(Error::Cdn);
+                }
+                regular |= !route.media_only && !route.tcpo_only;
+            }
+        }
+        if !regular {
+            return Err(Error::Unauthorized);
+        }
+        let once = self.with_retry(Retry::ONCE);
+        let tl::enums::auth::ExportedAuthorization::Authorization(export) = once
+            .read(&tl::functions::auth::ExportAuthorization { dc_id: dc })
+            .await?;
+        let auth = once
+            .read_in(
+                dc,
+                &tl::functions::auth::ImportAuthorization {
+                    id: export.id,
+                    bytes: export.bytes,
+                },
+            )
+            .await?;
+        if !matches!(auth, tl::enums::auth::Authorization::Authorization(ref a)
+            if a.user.id() == export.id
+                && self.account.is_none_or(|account| account.me().id() == export.id))
+        {
+            return Err(Error::Unauthorized);
+        }
+        self.read_in(dc, request).await
+    }
+
+    /// Direct, serial downloads by default. Use download_with for CDN or parallel reads.
     pub async fn download(&self, source: &Download, destination: &Path) -> Result<FileOutcome> {
+        self.download_with(source, destination, &DownloadOptions::default())
+            .await
+    }
+
+    /// All transports share one private staging path. Dropping this future
+    /// drops outstanding reads and unlinks the staging path before publication.
+    pub async fn download_with(
+        &self,
+        source: &Download,
+        destination: &Path,
+        options: &DownloadOptions<'_>,
+    ) -> Result<FileOutcome> {
         if source.max_bytes == 0
             || source.max_bytes > i64::MAX as u64
             || source
@@ -49,69 +149,56 @@ impl Backup<'_> {
         {
             return Err(Error::Size);
         }
+        if let Some(p) = options.parallel {
+            p.validate()?;
+        }
+        if let Some(cdn) = options.cdn {
+            // The disposable CDN sender doesn't go through the account pool.
+            cdn.validate_proxy()?;
+            if let Some(account) = self.account {
+                account.validate_cdn_route(cdn)?;
+            }
+        }
         match destination.symlink_metadata() {
             Ok(_) => return Ok(FileOutcome::Exists),
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
         let parent = destination.parent().ok_or(Error::Invalid("destination"))?;
-        let (file, temp) = NamedTempFile::new_in(parent)?.into_parts();
-        let mut file = tokio::fs::File::from_std(file);
-        let home = self.session.home_dc_id().map_err(|_| Error::Store)?;
-        let mut dc = source.dc.unwrap_or(home);
-        let mut migrated = false;
-        let mut bytes = 0;
-        loop {
-            let request = GetFile {
-                precise: false,
-                cdn_supported: false,
-                location: source.location.clone(),
-                offset: bytes as i64,
-                limit: CHUNK,
-            };
-            let chunk = match self.read_in(dc, &request).await {
-                Ok(File::File(file)) => file.bytes,
-                Ok(File::CdnRedirect(_)) => return Err(Error::Cdn),
-                Err(Error::Rpc {
-                    code: 303,
-                    name,
-                    value: Some(target),
-                }) if name == "FILE_MIGRATE" && !migrated => {
-                    migrated = true;
-                    dc = i32::try_from(target).map_err(|_| Error::Protocol)?;
-                    continue;
-                }
-                // Delegate secondary DC authorization to grammers itself.
-                // Bound its internal migration loop and resume at this offset.
-                Err(Error::Unauthorized) if dc != home => {
-                    let client = &self.account.ok_or(Error::Unauthorized)?.client;
-                    self.secondary_chunk(bytes, |index| async move {
-                        client
-                            .iter_download(&Remote(&source.location, dc))
-                            .chunk_size(CHUNK)
-                            .skip_chunks(index)
-                            .next()
-                            .await
-                    })
-                    .await?
-                }
-                Err(e) => return Err(e),
-            };
-            bytes += chunk.len() as u64;
-            if chunk.len() > CHUNK as usize
-                || bytes > source.expected_bytes.unwrap_or(source.max_bytes)
+        let (file, temp) = tempfile::Builder::new()
+            .suffix(".part")
+            .tempfile_in(parent)?
+            .into_parts();
+        let mut file = Staging::from_std(file);
+        let dc = source
+            .dc
+            .unwrap_or(self.session.home_dc_id().map_err(|_| Error::Store)?);
+        let mut complete = None;
+        if let (Some(p), Some(size)) = (options.parallel, source.expected_bytes)
+            && size >= p.min_bytes.max(MIB)
+        {
+            if self
+                .parallel(source, dc, size, p, options.cdn.is_some(), &mut file)
+                .await?
             {
-                return Err(Error::Size);
-            }
-            file.write_all(&chunk).await?;
-            if chunk.len() < CHUNK as usize || Some(bytes) == source.expected_bytes {
-                break;
+                complete = Some(size);
+            } else {
+                // Never let preallocation or out-of-order writes count as serial coverage.
+                file.rewind().await?;
+                file.set_len(0).await?;
             }
         }
-        if bytes == 0 || source.expected_bytes.is_some_and(|n| bytes != n) {
+        let bytes = match complete {
+            Some(size) => size,
+            None => self.serial(source, dc, options.cdn, &mut file).await?,
+        };
+        file.flush().await?;
+        if bytes == 0
+            || source.expected_bytes.is_some_and(|n| bytes != n)
+            || file.metadata().await?.len() != bytes
+        {
             return Err(Error::Size);
         }
-        file.flush().await?;
         file.sync_all().await?;
         drop(file);
         publish(
@@ -125,27 +212,196 @@ impl Backup<'_> {
         .await
     }
 
-    // An iterator can consume its request on failure. Start each attempt
-    // with a fresh iterator at the first chunk not yet written.
-    pub(super) async fn secondary_chunk<F>(
+    async fn serial(
         &self,
-        bytes: u64,
-        mut attempt: impl FnMut(i32) -> F,
-    ) -> Result<Vec<u8>>
-    where
-        F: Future<Output = grammers_client::Result<Option<Vec<u8>>>>,
-    {
-        let index = i32::try_from(bytes / CHUNK as u64).map_err(|_| Error::Size)?;
-        let mut failures = 0;
+        source: &Download,
+        mut dc: i32,
+        cdn: Option<&Options>,
+        file: &mut Staging,
+    ) -> Result<u64> {
+        let mut migrated = false;
+        let mut bytes = 0;
         loop {
-            let failure = match timeout(Duration::from_secs(60), attempt(index)).await {
-                Ok(Ok(chunk)) => return Ok(chunk.unwrap_or_default()),
-                Ok(Err(error)) => self.read_error(error),
-                Err(_) => Error::Disconnected,
+            let request = source.page(bytes, CHUNK, cdn.is_some());
+            let chunk = match self.media_read(dc, &request).await {
+                Ok(File::File(file)) => file.bytes,
+                Ok(File::CdnRedirect(redirect)) => {
+                    let options = cdn.ok_or(Error::Cdn)?;
+                    return self
+                        .redirect(dc, redirect, options, source, file, bytes)
+                        .await;
+                }
+                Err(Error::Rpc {
+                    code: 303,
+                    name,
+                    value: Some(target),
+                }) if name == "FILE_MIGRATE" && !migrated => {
+                    migrated = true;
+                    dc = i32::try_from(target).map_err(|_| Error::Protocol)?;
+                    continue;
+                }
+                Err(e) => return Err(e),
             };
-            self.retry.wait(failures, failure).await?;
-            failures += 1;
+            bytes += chunk.len() as u64;
+            if chunk.len() > CHUNK as usize || bytes > source.bound() {
+                return Err(Error::Size);
+            }
+            file.write_all(&chunk).await?;
+            if chunk.len() < CHUNK as usize || Some(bytes) == source.expected_bytes {
+                return Ok(bytes);
+            }
         }
+    }
+
+    async fn parallel(
+        &self,
+        source: &Download,
+        dc: i32,
+        size: u64,
+        p: Parallel,
+        cdn_supported: bool,
+        file: &mut Staging,
+    ) -> Result<bool> {
+        let part = p.part_bytes as u64;
+        let count = size.div_ceil(part);
+        let read = |i: u64| async move {
+            let offset = i * part;
+            let req = source.page(offset, p.part_bytes, cdn_supported);
+            (offset, self.media_read(dc, &req).await)
+        };
+        // Warm a foreign DC once before pipelining requests. Each offset
+        // occurs once. Only full coverage of this finite stream can succeed.
+        let foreign = dc != self.session.home_dc_id().map_err(|_| Error::Store)?;
+        let first = stream::iter(0..u64::from(foreign)).then(read);
+        let pending = stream::iter(u64::from(foreign)..count)
+            .map(read)
+            .buffer_unordered(p.requests.clamp(2, 8));
+        let parts = first.chain(pending);
+        tokio::pin!(parts);
+        file.set_len(size).await?;
+        while let Some((offset, reply)) = parts.next().await {
+            let data = match reply {
+                Ok(File::File(page)) => page.bytes,
+                Ok(File::CdnRedirect(_)) => return Ok(false),
+                Err(Error::Rpc {
+                    code: 303, name, ..
+                }) if name == "FILE_MIGRATE" => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            if data.len() as u64 != part.min(size - offset) {
+                return Ok(false);
+            }
+            file.seek(SeekFrom::Start(offset)).await?;
+            file.write_all(&data).await?;
+        }
+        Ok(true)
+    }
+}
+
+impl Download {
+    fn bound(&self) -> u64 {
+        self.expected_bytes.unwrap_or(self.max_bytes)
+    }
+
+    fn page(&self, offset: u64, limit: i32, cdn_supported: bool) -> GetFile {
+        GetFile {
+            precise: false,
+            cdn_supported,
+            location: self.location.clone(),
+            offset: offset as i64,
+            limit,
+        }
+    }
+
+    pub fn document(document: &tl::types::Document, max_bytes: u64) -> Result<Self> {
+        let size = u64::try_from(document.size).map_err(|_| Error::Size)?;
+        Ok(Self {
+            location: tl::types::InputDocumentFileLocation {
+                id: document.id,
+                access_hash: document.access_hash,
+                file_reference: document.file_reference.clone(),
+                thumb_size: String::new(),
+            }
+            .into(),
+            dc: Some(document.dc_id),
+            expected_bytes: Some(size),
+            max_bytes,
+        })
+    }
+
+    /// Select the largest remotely downloadable size. A progressive size
+    /// stores cumulative byte offsets, with the final offset giving its length.
+    pub fn photo(photo: &tl::types::Photo, max_bytes: u64) -> Result<Self> {
+        use tl::enums::PhotoSize;
+        let (size, thumb_size) = photo
+            .sizes
+            .iter()
+            .filter_map(|item| {
+                let size = match item {
+                    PhotoSize::Size(s) => s.size,
+                    PhotoSize::Progressive(s) => *s.sizes.iter().max()?,
+                    _ => return None,
+                };
+                (size > 0).then(|| (size as u64, item.r#type()))
+            })
+            .max_by_key(|(size, _)| *size)
+            .ok_or(Error::Size)?;
+        Ok(Self {
+            location: tl::types::InputPhotoFileLocation {
+                id: photo.id,
+                access_hash: photo.access_hash,
+                file_reference: photo.file_reference.clone(),
+                thumb_size,
+            }
+            .into(),
+            dc: Some(photo.dc_id),
+            expected_bytes: Some(size),
+            max_bytes,
+        })
+    }
+}
+
+impl Backup<'_> {
+    /// Data center for Telegram-rendered map previews.
+    pub async fn webfile_dc(&self) -> Result<i32> {
+        let tl::enums::Config::Config(config) =
+            self.read(&tl::functions::help::GetConfig {}).await?;
+        // Telegram Web's fallback for a missing webfile_dc_id.
+        Ok(if config.webfile_dc_id > 0 {
+            config.webfile_dc_id
+        } else {
+            4
+        })
+    }
+
+    /// Read a bounded geographic web-file page, authorizing its regular DC on demand.
+    pub async fn map_chunk(
+        &self,
+        dc: i32,
+        location: &tl::types::InputWebFileGeoPointLocation,
+        offset: i32,
+    ) -> Result<tl::types::upload::WebFile> {
+        const MAX: i32 = 4 * 1024 * 1024;
+        if dc <= 0 || !(0..MAX).contains(&offset) || offset % CHUNK != 0 {
+            return Err(Error::Invalid("map page"));
+        }
+        let tl::enums::upload::WebFile::File(file) = self
+            .media_read(
+                dc,
+                &tl::functions::upload::GetWebFile {
+                    location: location.clone().into(),
+                    offset,
+                    limit: CHUNK,
+                },
+            )
+            .await?;
+        if !(1..MAX).contains(&file.size)
+            || offset >= file.size
+            || file.bytes.len() as i32 != CHUNK.min(file.size - offset)
+        {
+            return Err(Error::Size);
+        }
+        Ok(file)
     }
 }
 
@@ -241,13 +497,41 @@ mod publication {
     }
 
     pub(super) fn rename_new(dir: &Directory, src: &Path, dst: &Path) -> std::io::Result<()> {
-        match renameat_with(dir, name(src)?, dir, name(dst)?, RenameFlags::NOREPLACE) {
+        rename_result(renameat_with(
+            dir,
+            name(src)?,
+            dir,
+            name(dst)?,
+            RenameFlags::NOREPLACE,
+        ))
+    }
+
+    fn rename_result(result: rustix::io::Result<()>) -> std::io::Result<()> {
+        match result {
+            // Darwin distinguishes ENOTSUP from EOPNOTSUPP.
+            #[cfg(target_vendor = "apple")]
+            Err(Errno::NOTSUP) => Err(ErrorKind::Unsupported.into()),
             // The kernel may lack the syscall or the filesystem may reject the flag.
             Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {
                 Err(ErrorKind::Unsupported.into())
             }
             result => result.map_err(Into::into),
         }
+    }
+
+    #[cfg(all(test, target_vendor = "apple"))]
+    #[test]
+    fn both_darwin_unsupported_codes_allow_fallback_but_collisions_do_not() {
+        for errno in [Errno::NOTSUP, Errno::OPNOTSUPP] {
+            assert_eq!(
+                rename_result(Err(errno)).unwrap_err().kind(),
+                ErrorKind::Unsupported
+            );
+        }
+        assert_eq!(
+            rename_result(Err(Errno::EXIST)).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
     }
 
     pub(super) fn link_new(dir: &Directory, src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -475,96 +759,5 @@ async fn publication_retains_cleanup_on_unlink_failure_and_never_replaces() {
         drop(result);
         assert!(!staging.exists());
         assert_eq!(std::fs::read(&dest).unwrap(), b"first");
-    }
-}
-
-impl Download {
-    pub fn document(document: &tl::types::Document, max_bytes: u64) -> Result<Self> {
-        let size = u64::try_from(document.size).map_err(|_| Error::Size)?;
-        Ok(Self {
-            location: tl::types::InputDocumentFileLocation {
-                id: document.id,
-                access_hash: document.access_hash,
-                file_reference: document.file_reference.clone(),
-                thumb_size: String::new(),
-            }
-            .into(),
-            dc: Some(document.dc_id),
-            expected_bytes: Some(size),
-            max_bytes,
-        })
-    }
-
-    /// Select the largest remotely downloadable size. A progressive size
-    /// stores cumulative byte offsets, with the final offset giving its length.
-    pub fn photo(photo: &tl::types::Photo, max_bytes: u64) -> Result<Self> {
-        use tl::enums::PhotoSize;
-        let (size, thumb_size) = photo
-            .sizes
-            .iter()
-            .filter_map(|item| {
-                let size = match item {
-                    PhotoSize::Size(s) => s.size,
-                    PhotoSize::Progressive(s) => *s.sizes.last()?,
-                    _ => return None,
-                };
-                (size > 0).then(|| (size as u64, item.r#type()))
-            })
-            .max_by_key(|(size, _)| *size)
-            .ok_or(Error::Size)?;
-        Ok(Self {
-            location: tl::types::InputPhotoFileLocation {
-                id: photo.id,
-                access_hash: photo.access_hash,
-                file_reference: photo.file_reference.clone(),
-                thumb_size,
-            }
-            .into(),
-            dc: Some(photo.dc_id),
-            expected_bytes: Some(size),
-            max_bytes,
-        })
-    }
-}
-
-impl Backup<'_> {
-    /// Data center for Telegram-rendered map previews.
-    pub async fn webfile_dc(&self) -> Result<i32> {
-        let tl::enums::Config::Config(config) =
-            self.read(&tl::functions::help::GetConfig {}).await?;
-        if config.webfile_dc_id <= 0 {
-            return Err(Error::Reply("missing web file DC"));
-        }
-        Ok(config.webfile_dc_id)
-    }
-
-    /// Raw bounded web-file page for the map renderer. An unauthorized
-    /// secondary DC is surfaced to the caller.
-    pub async fn map_chunk(
-        &self,
-        dc: i32,
-        location: &tl::types::InputWebFileGeoPointLocation,
-        offset: i32,
-    ) -> Result<tl::types::upload::WebFile> {
-        const MAX: i32 = 4 * 1024 * 1024;
-        if dc <= 0 || !(0..MAX).contains(&offset) || offset % CHUNK != 0 {
-            return Err(Error::Invalid("map page"));
-        }
-        let tl::enums::upload::WebFile::File(file) = self
-            .read_in(
-                dc,
-                &tl::functions::upload::GetWebFile {
-                    location: location.clone().into(),
-                    offset,
-                    limit: CHUNK,
-                },
-            )
-            .await?;
-        if !(1..=MAX).contains(&file.size)
-            || file.bytes.len() as i32 != CHUNK.min(file.size - offset)
-        {
-            return Err(Error::Size);
-        }
-        Ok(file)
     }
 }

@@ -1,4 +1,9 @@
-use crate::{Backup, Error, Listener, Result, Retry, tl, updates::Inbox};
+use crate::{
+    Backup, Error, Listener, Result, Retry,
+    mtproxy::{Bridge, Endpoint, Padded},
+    tl,
+    updates::Inbox,
+};
 use grammers_client::{
     Client, SenderPool, SignInError,
     client::PasswordToken,
@@ -7,13 +12,21 @@ use grammers_client::{
     },
 };
 use grammers_session::{Session, types::ChannelState};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use ta_config::TelegramProxy;
 use tokio::{sync::Mutex, task::JoinHandle};
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+mod mtproxy_tests;
+mod qr;
+
 pub struct Options {
     pub api_id: i32,
+    pub device_model: String,
+    /// SOCKS5 only. MTProxy secrets are never serialized into URLs.
     pub proxy_url: Option<String>,
+    mtproxy: Option<Endpoint>,
     pub retry: Retry,
 }
 
@@ -21,15 +34,45 @@ impl Options {
     pub fn new(api_id: i32) -> Self {
         Self {
             api_id,
+            device_model: "Telegram Archive".into(),
             proxy_url: None,
-            retry: Retry::default(),
+            mtproxy: None,
+            retry: Retry::from_env(),
         }
     }
 
-    fn params(&self) -> Result<ConnectionParams> {
-        if self.api_id <= 0 {
-            return Err(Error::Invalid("API ID"));
+    /// Apply a proxy from ta-config. Propagate failure to avoid a direct connection.
+    pub fn with_proxy(mut self, proxy: &TelegramProxy) -> Result<Self> {
+        let (addr, port, auth) = match proxy {
+            TelegramProxy::MtProxy { addr, port, secret } => {
+                self.mtproxy = Some(Endpoint::new(addr, *port, secret)?);
+                self.proxy_url = None;
+                return Ok(self);
+            }
+            TelegramProxy::Socks5 {
+                addr, port, auth, ..
+            } => (addr, port, auth),
+        };
+        self.mtproxy = None;
+        let invalid = || Error::Invalid("SOCKS5 proxy");
+        let host = match addr.parse() {
+            Ok(ip) => url::Host::Ipv6(ip),
+            Err(_) => url::Host::parse_opaque(addr).map_err(|_| invalid())?,
+        };
+        let mut url = url::Url::parse(&format!("socks5://{host}:{port}")).map_err(|_| invalid())?;
+        if let Some((user, password)) = auth {
+            if user.is_empty() || password.is_empty() {
+                return Err(invalid());
+            }
+            url.set_username(user).map_err(|_| invalid())?;
+            url.set_password(Some(password)).map_err(|_| invalid())?;
         }
+        self.proxy_url = Some(url.into());
+        self.validate_proxy()?;
+        Ok(self)
+    }
+
+    pub(crate) fn validate_proxy(&self) -> Result<()> {
         if let Some(proxy) = &self.proxy_url {
             let parsed = url::Url::parse(proxy).map_err(|_| Error::Invalid("proxy"))?;
             // The connector sends URL userinfo verbatim, without decoding it.
@@ -41,7 +84,8 @@ impl Options {
             if encoded(parsed.username()) || parsed.password().is_some_and(encoded) {
                 return Err(Error::Invalid("percent-encoded SOCKS5 credentials"));
             }
-            if parsed.scheme() != "socks5"
+            if self.mtproxy.is_some()
+                || parsed.scheme() != "socks5"
                 || parsed.host().is_none()
                 || parsed.port().is_none_or(|p| p == 0)
                 || !matches!(parsed.path(), "" | "/")
@@ -51,14 +95,39 @@ impl Options {
                 return Err(Error::Invalid("SOCKS5 proxy"));
             }
         }
-        Ok(ConnectionParams {
+        Ok(())
+    }
+
+    pub(crate) async fn bridge(
+        &self,
+        resolve: impl Fn(SocketAddr) -> Option<i32> + Send + Sync + 'static,
+    ) -> Result<Option<Bridge>> {
+        self.validate_proxy()?;
+        match &self.mtproxy {
+            Some(endpoint) => Ok(Some(Bridge::start(endpoint.clone(), resolve).await?)),
+            None => Ok(None),
+        }
+    }
+
+    fn params(&self, bridge: Option<&Bridge>) -> Result<ConnectionParams> {
+        self.validate_proxy()?;
+        if self.mtproxy.is_some() != bridge.is_some() {
+            return Err(Error::Invalid("MTProxy route"));
+        }
+        let mut params = ConnectionParams {
+            device_model: self.device_model.clone(),
             proxy_url: self.proxy_url.clone(),
             retry_policy: Box::new(NoRetries),
             // Tokio allocates queue blocks on demand. Leave room for bursts
             // within one runner poll, independently of the relay spill limit.
             updates_channel_capacity: 65_535.try_into().unwrap(),
             ..Default::default()
-        })
+        };
+        if let Some(bridge) = bridge {
+            params.proxy_url = Some(bridge.url.clone());
+            params.transport = Box::new(|| Box::new(Padded));
+        }
+        Ok(params)
     }
 }
 
@@ -167,9 +236,9 @@ impl Login for PhoneLogin<'_> {
 
 async fn interactive<L: Login, F: Future<Output = Option<String>>>(
     login: L,
+    mut password: Option<L::Token>,
     mut prompt: impl FnMut(Prompt) -> F,
 ) -> Result<()> {
-    let mut password = None;
     let mut attempts = 0;
     while attempts < 3 {
         let kind = if password.is_some() {
@@ -181,7 +250,8 @@ async fn interactive<L: Login, F: Future<Output = Option<String>>>(
         attempts += 1;
         match login.submit(password.take(), &answer).await? {
             Step::Done => return Ok(()),
-            Step::RetryCode => {}
+            Step::RetryCode if kind == Prompt::Code => {}
+            Step::RetryCode => return Err(Error::Protocol),
             Step::Password(token) => {
                 if kind == Prompt::Code {
                     attempts = 0;
@@ -207,6 +277,7 @@ pub struct Account {
     pub(crate) client: Client,
     handle: SenderPoolFatHandle,
     runner: Option<JoinHandle<()>>,
+    bridge: Option<Bridge>,
     updates: Mutex<Option<Inbox>>,
     needs_baseline: bool,
     retry: Retry,
@@ -223,10 +294,7 @@ impl Account {
         api_hash: &str,
         prompt: impl FnMut(Prompt) -> F,
     ) -> Result<Self> {
-        if api_hash.is_empty() {
-            return Err(Error::Invalid("API hash"));
-        }
-        let mut account = Self::start(dir, options, phone, true).await?;
+        let account = Self::fresh(dir, options, phone, api_hash).await?;
         let hash = account.request_code(phone, api_hash).await?;
         interactive(
             PhoneLogin {
@@ -234,13 +302,25 @@ impl Account {
                 phone,
                 hash,
             },
+            None,
             prompt,
         )
         .await?;
-        if let Err(e) = account.verify(phone).await {
-            return Err(reject_login(e, account.client.sign_out()).await);
+        account.finish_login(phone).await
+    }
+
+    async fn fresh(dir: &Path, options: Options, phone: &str, api_hash: &str) -> Result<Self> {
+        if api_hash.is_empty() {
+            return Err(Error::Invalid("API hash"));
         }
-        Ok(account)
+        Self::start(dir, options, phone, true).await
+    }
+
+    async fn finish_login(mut self, phone: &str) -> Result<Self> {
+        if let Err(e) = self.verify(phone).await {
+            return Err(reject_login(e, self.client.sign_out()).await);
+        }
+        Ok(self)
     }
 
     async fn request_code(&self, phone: &str, api_hash: &str) -> Result<Zeroizing<String>> {
@@ -294,8 +374,16 @@ impl Account {
         if digits(phone).is_empty() {
             return Err(Error::Invalid("phone"));
         }
-        let params = options.params()?;
+        if options.api_id <= 0 {
+            return Err(Error::Invalid("API ID"));
+        }
+        options.validate_proxy()?;
         let session = Arc::new(crate::store::open(dir, fresh).await?);
+        let routing = Arc::downgrade(&session);
+        let bridge = options
+            .bridge(move |target| routing.upgrade()?.dc_for(target))
+            .await?;
+        let params = options.params(bridge.as_ref())?;
         // Snapshot before any connection can receive updates or login can
         // replace an empty checkpoint with a more recent server head.
         let needs_baseline = session.updates_state().await.map_err(|_| Error::Store)?.pts == 0;
@@ -314,6 +402,7 @@ impl Account {
             client,
             handle,
             runner: Some(runner),
+            bridge,
             updates: Mutex::new(Some(Inbox::durable(updates, session))),
             needs_baseline,
             retry: options.retry,
@@ -356,6 +445,13 @@ impl Account {
 
     pub(crate) fn running(&self) -> bool {
         self.runner.as_ref().is_some_and(|task| !task.is_finished())
+    }
+
+    pub(crate) fn validate_cdn_route(&self, cdn: &Options) -> Result<()> {
+        if self.bridge.is_some() && cdn.mtproxy.is_none() {
+            return Err(Error::Invalid("MTProxy CDN route"));
+        }
+        Ok(())
     }
 
     pub fn me(&self) -> &tl::enums::User {
@@ -453,7 +549,7 @@ mod tests {
     #[tokio::test]
     async fn expiration_ends_the_challenge_immediately() {
         let mut prompts = 0;
-        let result = interactive(FakeLogin, |_| {
+        let result = interactive(FakeLogin, None, |_| {
             prompts += 1;
             ready(Some("expired".into()))
         })
@@ -478,11 +574,28 @@ mod tests {
                     ));
                 }
                 (None, "code") => Step::Password(false),
-                (Some(false), "invalid") => Step::Password(true),
+                (Some(_), "invalid") => Step::Password(true),
                 (Some(true), " padded ") => Step::Done,
                 _ => panic!("unexpected authorization step"),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn password_only_login_never_prompts_for_a_code() {
+        let mut attempts = 0;
+        let result = interactive(FakeLogin, Some(false), |kind| {
+            assert_eq!(kind, Prompt::Password);
+            attempts += 1;
+            ready(Some("invalid".into()))
+        })
+        .await;
+        assert!(matches!(result, Err(Error::Attempts)));
+        assert_eq!(attempts, 3);
+        assert!(matches!(
+            interactive(FakeLogin, Some(false), |_| ready(None)).await,
+            Err(Error::Cancelled)
+        ));
     }
 
     #[tokio::test]
@@ -494,7 +607,7 @@ mod tests {
             (Prompt::Password, " padded "),
         ]
         .into_iter();
-        interactive(FakeLogin, |kind| {
+        interactive(FakeLogin, None, |kind| {
             let (want, answer) = replies.next().unwrap();
             assert_eq!(kind, want);
             ready(Some(answer.into()))
@@ -503,11 +616,11 @@ mod tests {
         .unwrap();
         assert_eq!(replies.len(), 0);
         assert!(matches!(
-            interactive(FakeLogin, |_| ready(None)).await,
+            interactive(FakeLogin, None, |_| ready(None)).await,
             Err(Error::Cancelled)
         ));
         assert!(matches!(
-            interactive(FakeLogin, |_| ready(Some("invalid".into()))).await,
+            interactive(FakeLogin, None, |_| ready(Some("invalid".into()))).await,
             Err(Error::Attempts)
         ));
     }
@@ -542,6 +655,7 @@ mod tests {
             client: Client::new(pool.handle.clone()),
             handle: pool.handle,
             runner: None,
+            bridge: None,
             updates: Mutex::new(Some(Inbox::new(pool.updates))),
             needs_baseline: false,
             retry: Retry::ONCE,
@@ -571,21 +685,112 @@ mod tests {
         let mut options = Options::new(1);
         for auth in ["", "user:pass@", "user:100%@"] {
             options.proxy_url = Some(format!("socks5://{auth}example.test:1080"));
-            assert!(options.params().is_ok());
+            assert!(options.params(None).is_ok());
         }
         for auth in ["us%40er:pass", "user:p%40ss"] {
             options.proxy_url = Some(format!("socks5://{auth}@example.test:1080"));
             assert!(matches!(
-                options.params(),
+                options.params(None),
                 Err(Error::Invalid("percent-encoded SOCKS5 credentials"))
             ));
         }
     }
 
     #[test]
-    fn unsupported_proxy_never_falls_back_to_direct() {
+    fn configured_proxy_preserves_direct_and_socks5_routes() {
+        assert!(Options::new(1).params(None).unwrap().proxy_url.is_none());
         let mut options = Options::new(1);
-        options.proxy_url = Some("mtproxy://".into());
-        assert!(matches!(options.params(), Err(Error::Invalid(_))));
+        options.device_model = "Test desktop".into();
+        assert_eq!(options.params(None).unwrap().device_model, "Test desktop");
+        for (addr, host) in [
+            ("proxy.invalid", "proxy.invalid"),
+            ("192.0.2.1", "192.0.2.1"),
+            ("2001:db8::1", "[2001:db8::1]"),
+        ] {
+            let cfg = ta_config::Config::from_map([
+                ("TELEGRAM_PROXY_TYPE", " SOCKS5 "),
+                ("TELEGRAM_PROXY_ADDR", addr),
+                ("TELEGRAM_PROXY_PORT", "1080"),
+            ])
+            .unwrap();
+            let options = Options::new(1)
+                .with_proxy(cfg.telegram_proxy.as_ref().unwrap())
+                .unwrap();
+            assert_eq!(
+                options.params(None).unwrap().proxy_url,
+                Some(format!("socks5://{host}:1080"))
+            );
+        }
+    }
+
+    #[test]
+    fn socks5_keeps_auth_separate_from_the_endpoint() {
+        let proxy = |addr: &str| TelegramProxy::Socks5 {
+            addr: addr.into(),
+            port: 1080,
+            rdns: false,
+            auth: Some(("synthetic".into(), "example".into())),
+        };
+        let options = Options::new(1).with_proxy(&proxy("proxy.invalid")).unwrap();
+        assert_eq!(
+            options.params(None).unwrap().proxy_url.as_deref(),
+            Some("socks5://synthetic:example@proxy.invalid:1080")
+        );
+        for addr in [
+            "",
+            "proxy.invalid:80",
+            "user@proxy.invalid",
+            "proxy.invalid/path",
+        ] {
+            assert!(matches!(
+                Options::new(1).with_proxy(&proxy(addr)),
+                Err(Error::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn configured_mtproxy_requires_its_own_route() {
+        for prefix in ["01", "DD", "EE"] {
+            let key = format!("{prefix}{}", "AB".repeat(15));
+            for secret in [key.clone(), format!("DD{key}")] {
+                let cfg = ta_config::Config::from_map([
+                    ("TELEGRAM_PROXY_TYPE", " MTPROXY "),
+                    ("TELEGRAM_PROXY_ADDR", "proxy.invalid"),
+                    ("TELEGRAM_PROXY_PORT", "443"),
+                    ("TELEGRAM_PROXY_SECRET", &secret),
+                    ("TELEGRAM_PROXY_RDNS", "false"),
+                ])
+                .unwrap();
+                let proxy = cfg.telegram_proxy.unwrap();
+                assert_eq!(
+                    proxy.mtproxy_transport_secret(),
+                    Some(format!("dd{}", key.to_ascii_lowercase()))
+                );
+                let options = Options::new(1).with_proxy(&proxy).unwrap();
+                assert!(options.proxy_url.is_none());
+                assert!(options.mtproxy.is_some());
+                assert!(options.params(None).is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_proxy_stops_before_store_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("account");
+        for proxy in [
+            "mtproxy://proxy.invalid:443?secret=synthetic",
+            "socks5://proxy.invalid:1080?secret=synthetic",
+            "socks5://proxy.invalid:0",
+            "socks5://proxy.invalid",
+            "https://proxy.invalid:443",
+        ] {
+            let mut options = Options::new(1);
+            options.proxy_url = Some(proxy.into());
+            let result = Account::start(&dir, options, "123", true).await;
+            assert!(matches!(result, Err(Error::Invalid(_))));
+            assert!(!dir.exists());
+        }
     }
 }

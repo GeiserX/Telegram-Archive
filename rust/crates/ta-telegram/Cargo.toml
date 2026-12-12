@@ -6,12 +6,24 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+aes = "0.9"
+ctr = "0.10"
+futures-util = "0.3"
+getrandom = "0.4"
+grammers-crypto = "0.12"
+grammers-mtproto = "0.12"
+num-bigint = "0.5"
+rsa = "0.9"
+sha1 = "0.11"
+sha2 = "0.11"
+base64 = "0.22"
 grammers-client = { version = "0.12", default-features = false, features = ["proxy"] }
 grammers-session = { version = "0.12", default-features = false }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
+ta-config = { path = "../ta-config" }
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 url = "2"
 zeroize = "1"
 
