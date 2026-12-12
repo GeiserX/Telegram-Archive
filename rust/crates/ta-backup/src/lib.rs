@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Incremental private-dialog capture. The caller supplies the transport,
+//! Incremental dialog capture. The caller supplies the transport,
 //! an initialized database, the media directory and UTC observation times.
+mod formatting;
 mod media;
+pub use formatting::Formatting;
 mod store;
 
 use chrono::NaiveDateTime;
@@ -60,6 +62,34 @@ pub struct User {
     pub first_name: String,
 }
 
+#[derive(Clone, Copy)]
+pub enum SharedKind {
+    Group,
+    Channel,
+}
+
+/// Shared peers have a marked ID and a title, never a private first name.
+#[derive(Clone, Copy)]
+pub struct SharedDialog<'a> {
+    pub kind: SharedKind,
+    pub title: &'a str,
+    pub username: Option<&'a str>,
+    pub participants: Option<i32>,
+    pub forum: bool,
+}
+
+pub struct ForumTopic {
+    pub id: i64,
+    pub title: String,
+    pub date: NaiveDateTime,
+    pub icon_color: i32,
+    pub icon_emoji_id: Option<i64>,
+    pub icon_emoji: Option<String>,
+    pub closed: bool,
+    pub pinned: bool,
+    pub hidden: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Document {
     pub id: i64,
@@ -82,6 +112,46 @@ pub struct Message {
     pub reactions: Option<Vec<(String, i32)>>,
 }
 
+/// Additional observations that must commit with a history message and its cursor.
+/// The legacy Client interface remains sufficient for replay and gap recovery.
+#[derive(Default)]
+pub struct HistoryMetadata {
+    pub raw: serde_json::Value,
+    pub sender: Option<SenderProfile>,
+    pub top: Option<i64>,
+    pub quote: Option<String>,
+    pub forward_from: Option<i64>,
+    pub hidden: bool,
+    pub outgoing: bool,
+    pub pinned: bool,
+    pub reactions_min: bool,
+    pub media: Option<MediaMetadata>,
+}
+
+#[derive(Clone, Default)]
+pub struct SenderProfile {
+    pub first: Option<String>,
+    pub last: Option<String>,
+    pub username: Option<String>,
+    pub phone: Option<String>,
+    pub bot: bool,
+    pub deleted: bool,
+}
+
+/// Independent of download admission. Filtered edits can still replace media.
+#[derive(Default)]
+pub struct MediaMetadata {
+    pub kind: &'static str,
+    pub file_id: Option<i64>,
+    pub name: Option<String>,
+    pub size: Option<i64>,
+    pub mime: Option<String>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub duration: Option<i32>,
+    pub skip_reason: Option<&'static str>,
+}
+
 pub struct Folder {
     pub id: i32,
     pub title: String,
@@ -91,6 +161,26 @@ pub struct Folder {
 /// History yields one message at a time in strictly ascending order. Report
 /// cooperative cancellation with Error::Interrupted from next_message.
 pub trait Client {
+    /// Available for both sweep and listener upserts. None means private.
+    fn shared_dialog(&self, _peer: i64) -> Option<SharedDialog<'_>> {
+        None
+    }
+    /// Required for forums. Start a fresh listing on each call. The transport owns pagination.
+    fn topics(&mut self, _peer: i64) -> impl Future<Output = Result<Vec<ForumTopic>>> + Send {
+        std::future::ready(Err(Error::Invalid))
+    }
+    /// Called immediately after receiving a message, before any download.
+    fn formatting(&self, _message: &Message) -> Formatting {
+        Formatting::default()
+    }
+    /// Called once per sweep row or live message. When present, raw includes formatting.
+    fn take_metadata(&mut self) -> Option<HistoryMetadata> {
+        None
+    }
+    /// Highest deliberately filtered message at the end of a successful read.
+    fn filtered_through(&self) -> Option<i64> {
+        None
+    }
     fn dialogs(&mut self, archived: bool) -> impl Future<Output = Result<Vec<User>>> + Send;
     fn history(&mut self, peer: i64, after: i64) -> impl Future<Output = Result<()>> + Send;
     fn next_message(&mut self) -> impl Future<Output = Result<Option<Message>>> + Send;
@@ -109,6 +199,18 @@ pub trait Client {
     fn folders(&mut self) -> impl Future<Output = Result<Vec<Folder>>> + Send;
 }
 
+fn observations(
+    client: &mut impl Client,
+    message: &Message,
+) -> (serde_json::Value, Option<HistoryMetadata>) {
+    let mut metadata = client.take_metadata();
+    let raw = match &mut metadata {
+        Some(fields) => fields.raw.take(),
+        None => client.formatting(message).raw(),
+    };
+    (raw, metadata)
+}
+
 pub struct Archive {
     db: Database,
     media: PathBuf,
@@ -116,9 +218,11 @@ pub struct Archive {
     owner: i64,
 }
 
-struct Prepared {
+pub struct Prepared {
     message: Message,
     observed_at: NaiveDateTime,
+    raw: serde_json::Value,
+    metadata: Option<HistoryMetadata>,
     file: Option<media::FileRecord>,
 }
 
@@ -180,11 +284,22 @@ impl Archive {
             if !seen.insert(chat) {
                 continue;
             }
+            let shared = client.shared_dialog(chat);
+            let forum = shared.is_some_and(|d| d.forum);
             let mut tx = self.writer().await?;
-            tx.chat(self.account, &peer, Some(archived), now).await?;
+            tx.chat(self.account, &peer, shared, Some(archived), now)
+                .await?;
             let mut cursor = tx.cursor(self.account, chat).await?;
             tx.commit().await?;
-            tokio::fs::create_dir_all(self.media.join("avatars/users")).await?;
+            let avatars = if shared.is_some() {
+                "avatars/chats"
+            } else {
+                "avatars/users"
+            };
+            tokio::fs::create_dir_all(self.media.join(avatars)).await?;
+            if forum {
+                self.refresh_topics(client, chat, now).await?;
+            }
             client.history(chat, cursor).await?;
             let mut batch = Vec::new();
             while let Some(message) = client.next_message().await? {
@@ -193,21 +308,31 @@ impl Archive {
                 }
                 cursor = message.id;
                 let observed_at = client.history_observed_at();
-                // Sender enrichment survives cancellation of a partial batch.
-                if senders.get(&message.sender.id) != Some(&message.sender) {
+                let (raw, metadata) = observations(client, &message);
+                // Preserve the legacy client's eager sender behavior.
+                if metadata.is_none()
+                    && message.sender.id > 0
+                    && senders.get(&message.sender.id) != Some(&message.sender)
+                {
                     let mut tx = self.writer().await?;
                     tx.sender(&message.sender, now).await?;
                     tx.commit().await?;
                     senders.insert(message.sender.id, message.sender.clone());
                 }
-                let file = match self.document(client, chat, &message, 3).await {
+                let name = metadata
+                    .as_ref()
+                    .and_then(|f| f.media.as_ref())
+                    .and_then(|m| m.name.as_deref());
+                let file = match self.document(client, chat, &message, 3, name).await {
                     Err(Error::ShortDownload) => None,
                     result => result?,
                 };
                 batch.push(Prepared {
                     message,
-                    file,
                     observed_at,
+                    raw,
+                    file,
+                    metadata,
                 });
                 if batch.len() == batch_size {
                     self.checkpoint(chat, &batch, now).await?;
@@ -217,32 +342,55 @@ impl Archive {
             if !batch.is_empty() {
                 self.checkpoint(chat, &batch, now).await?
             }
-            let pins = client.pinned(chat, 100).await?;
-            self.pins(chat, &pins).await?;
+            // Only after all preceding rows are durable. Never use a page offset
+            // here, since it may include placeholders or unread rows.
+            if let Some(last) = client.filtered_through().filter(|&last| last > cursor) {
+                let mut tx = self.writer().await?;
+                tx.advance(self.account, chat, last, 0, now).await?;
+                tx.commit().await?;
+            }
+            match client.pinned(chat, 100).await {
+                Ok(pins) => self.pins(chat, &pins).await?,
+                Err(Error::Client) => {
+                    eprintln!("Could not refresh pinned messages. Keeping the previous list.")
+                }
+                Err(err) => return Err(err),
+            }
+            if forum {
+                self.refresh_topics(client, chat, now).await?;
+            }
         }
         let folders = client.folders().await?;
         self.folders(&folders, now).await?;
         self.statistics(now).await
     }
 
-    async fn checkpoint(&self, chat: i64, batch: &[Prepared], now: NaiveDateTime) -> Result<()> {
-        let mut tx = self.writer().await?;
-        tx.lock_chats(self.account, std::iter::once(chat)).await?;
-        for item in batch {
-            tx.insert(self.account, chat, item, self.owner, now, "backup")
-                .await?;
-            if let Some(observed) = &item.message.reactions {
-                tx.reconcile(
-                    self.account,
-                    chat,
-                    item.message.id,
-                    observed,
-                    item.observed_at,
-                    "backup",
-                )
-                .await?;
+    async fn refresh_topics(
+        &self,
+        client: &mut impl Client,
+        chat: i64,
+        now: NaiveDateTime,
+    ) -> Result<()> {
+        let topics = match client.topics(chat).await {
+            Ok(topics) => topics,
+            Err(Error::Client) => {
+                eprintln!("Could not refresh forum topics. Continuing history capture.");
+                return Ok(());
             }
+            Err(err) => return Err(err),
+        };
+        if topics.is_empty() {
+            return Ok(());
         }
+        let mut tx = self.writer().await?;
+        for topic in topics {
+            tx.topic(self.account, chat, &topic, now).await?;
+        }
+        tx.commit().await
+    }
+
+    async fn checkpoint(&self, chat: i64, batch: &[Prepared], now: NaiveDateTime) -> Result<()> {
+        let mut tx = self.write_batch(chat, batch, now, false).await?;
         tx.advance(
             self.account,
             chat,
@@ -252,6 +400,79 @@ impl Archive {
         )
         .await?;
         tx.commit().await
+    }
+
+    /// Prepare media before opening a transaction or taking any account lock.
+    pub async fn prepare_recovery(
+        &self,
+        chat: i64,
+        message: Message,
+        client: &mut impl Client,
+    ) -> Result<Prepared> {
+        let observed_at = client.history_observed_at();
+        let raw = client.formatting(&message).raw();
+        let file = self.document(client, chat, &message, 3, None).await?;
+        Ok(Prepared {
+            message,
+            observed_at,
+            raw,
+            file,
+            metadata: None,
+        })
+    }
+
+    /// Commit one batch without updating the incremental sweep cursor.
+    pub async fn recover(&self, chat: i64, batch: &[Prepared], now: NaiveDateTime) -> Result<()> {
+        self.write_batch(chat, batch, now, true)
+            .await?
+            .commit()
+            .await
+    }
+
+    async fn write_batch(
+        &self,
+        chat: i64,
+        batch: &[Prepared],
+        now: NaiveDateTime,
+        recovery: bool,
+    ) -> Result<Tx> {
+        let mut tx = self.writer().await?;
+        tx.lock_chats(self.account, std::iter::once(chat)).await?;
+        for item in batch {
+            if let Some(profile) = item.metadata.as_ref().and_then(|f| f.sender.as_ref()) {
+                tx.profile(item.message.sender.id, profile, now).await?;
+            } else if recovery && item.message.sender.id > 0 {
+                tx.sender(&item.message.sender, now).await?;
+            }
+            let inserted = tx
+                .insert(self.account, chat, item, self.owner, now, "backup")
+                .await?;
+            let Some(observed) = &item.message.reactions else {
+                continue;
+            };
+            let partial = item.metadata.as_ref().is_some_and(|m| m.reactions_min);
+            if partial && observed.is_empty() {
+                continue;
+            }
+            if partial
+                && !inserted
+                && tx
+                    .has_reactions(self.account, chat, item.message.id)
+                    .await?
+            {
+                continue;
+            }
+            tx.reconcile(
+                self.account,
+                chat,
+                item.message.id,
+                observed,
+                item.observed_at,
+                "backup",
+            )
+            .await?;
+        }
+        Ok(tx)
     }
 
     pub fn listener(&self) -> Listener<'_> {
@@ -300,7 +521,7 @@ impl Listener<'_> {
     ) -> Result<()> {
         let db = self.archive;
         let chat = peer.id;
-        let message = match event {
+        let (message, raw, metadata) = match event {
             Update::Reactions(id, counts) => {
                 self.observe(chat, id, counts, now);
                 return Ok(());
@@ -310,37 +531,95 @@ impl Listener<'_> {
                 if let Some(counts) = message.reactions.take() {
                     self.observe(chat, message.id, counts, now);
                 }
+                let (raw, metadata) = observations(client, &message);
                 let mut tx = db.writer().await?;
-                let found = tx
-                    .edit(db.account, chat, &message, now, "listener", true)
+                let outcome = tx
+                    .edit(
+                        db.account,
+                        chat,
+                        &message,
+                        &raw,
+                        now,
+                        store::Origin::Live(metadata.as_ref()),
+                    )
                     .await?;
-                tx.commit().await?;
-                if found {
-                    return Ok(());
+                let media = metadata.as_ref().and_then(|fields| fields.media.as_ref());
+                if matches!(outcome, store::Edit::Replaced)
+                    && let Some(info) = media
+                {
+                    tx.save_media(db.account, chat, message.id, info, None, now)
+                        .await?;
                 }
-                message
+                tx.commit().await?;
+                match outcome {
+                    store::Edit::Missing => (message, raw, metadata),
+                    store::Edit::Existing => return Ok(()),
+                    store::Edit::Replaced => {
+                        // The empty replacement row is durable before transport
+                        // starts. Completion checks the file identity again.
+                        match db
+                            .document(
+                                client,
+                                chat,
+                                &message,
+                                1,
+                                media.and_then(|f| f.name.as_deref()),
+                            )
+                            .await
+                        {
+                            Ok(Some(file)) => {
+                                let mut tx = db.writer().await?;
+                                if let Some(info) = media {
+                                    tx.save_media(
+                                        db.account,
+                                        chat,
+                                        message.id,
+                                        info,
+                                        Some(&file),
+                                        now,
+                                    )
+                                    .await?;
+                                } else {
+                                    tx.save_file(db.account, chat, &message, &file, now).await?;
+                                }
+                                tx.commit().await?;
+                            }
+                            Ok(None) | Err(Error::ShortDownload) => {}
+                            Err(err) => return Err(err),
+                        }
+                        return Ok(());
+                    }
+                }
             }
             Update::New(mut message) => {
                 if let Some(counts) = message.reactions.take() {
                     self.observe(chat, message.id, counts, now);
                 }
-                message
+                let (raw, metadata) = observations(client, &message);
+                (message, raw, metadata)
             }
         };
-        let file = match db.document(client, chat, &message, 1).await {
+        let file = match db.document(client, chat, &message, 1, None).await {
             Err(Error::ShortDownload) => None,
             result => result?,
         };
         let mut tx = db.writer().await?;
-        tx.chat(db.account, peer, None, now).await?;
-        tx.sender(&message.sender, now).await?;
+        tx.chat(db.account, peer, client.shared_dialog(chat), None, now)
+            .await?;
+        if let Some(profile) = metadata.as_ref().and_then(|f| f.sender.as_ref()) {
+            tx.profile(message.sender.id, profile, now).await?;
+        } else if metadata.is_none() && message.sender.id > 0 {
+            tx.sender(&message.sender, now).await?;
+        }
         tx.insert(
             db.account,
             chat,
             &Prepared {
                 message,
-                file,
                 observed_at: now,
+                raw,
+                file,
+                metadata,
             },
             db.owner,
             now,

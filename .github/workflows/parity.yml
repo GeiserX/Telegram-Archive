@@ -20,7 +20,10 @@ jobs:
   reference:
     name: Python parity harness controls
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,8 +33,15 @@ jobs:
           python-version: '3.14'
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - run: uv sync --locked --extra dev --no-install-project
+      - name: Use local PostgreSQL tools
+        run: |
+          pg_bin=$(pg_config --bindir)
+          test -x "$pg_bin/initdb"
+          test -x "$pg_bin/pg_ctl"
+          test -f "$(pg_config --sharedir)/extension/pg_trgm.control"
+          echo "$pg_bin" >> "$GITHUB_PATH"
       - name: Reject known differences
-        run: uv run --no-sync python -m pytest -q rust/parity
+        run: uv run --no-sync python -m pytest -q -rs rust/parity
       - name: Compare independent Python backup replays
         run: uv run --no-sync python -m rust.parity.backup
       - name: Compare independent Python viewers
@@ -39,4 +49,4 @@ jobs:
       - name: Replay backup and listener traffic through the Rust writer
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked --bin rust-replay
-          uv run --no-sync python -m rust.parity.backup --candidate rust/target/debug/rust-replay
+          uv run --no-sync python -m rust.parity.backup --candidate rust/target/debug/rust-replay --all --backend both

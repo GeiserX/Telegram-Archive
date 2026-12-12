@@ -1,7 +1,7 @@
 # ta-backup
 
-This crate captures private dialogs from a caller-provided asynchronous
-`Client`. It handles plain text, replies and document attachments on SQLite
+This crate captures private dialogs, groups and channels from an asynchronous
+`Client`. It handles formatted text, replies and document attachments on SQLite
 and PostgreSQL. The `rust-replay` executable is an offline transport for the
 version 1 backup parity harness. It never opens a Telegram session.
 
@@ -16,14 +16,25 @@ version 1 backup parity harness. It never opens a Telegram session.
    Return `Error::Interrupted` for cooperative cancellation. Supply UTC
    timestamps without a time zone. A history message with `reactions: None`
    leaves reactions unchanged. `Some(vec![])` clears them.
+   Implement `Client::formatting` to supply album IDs, UTF-16 spans and
+   rich block trees for the current message. Plain text is the default.
+   Supply the rendered text in `Message::text`. The replay transport uses
+   `ta-messages` to convert the original wire data.
+   Return `Client::shared_dialog` metadata for marked groups and channels.
+   For forums, `Client::topics` lists the topics before history and again
+   after pins. The transport handles pagination and icon resolution.
+   Use `Client::take_metadata` for full sender profiles, separate topic
+   roots and raw data including formatting. For a channel post, supply the
+   marked sender ID and title without a user profile.
    For a buffered transport, record UTC once when each history page arrives,
    before enrichment. Return that stamp from `Client::history_observed_at`
    for every message from the page. The default reads UTC on delivery and
    is suitable for unbuffered results. Replay returns the step clock.
 3. Call `Archive::sweep` with the sweep start time and a nonzero batch size.
    Run one sweep per archive at a time. Each batch commits messages, media
-   records, reactions and the high-water mark together. Sender observations
-   and completed files can outlive an interrupted batch. No database
+   records, reactions, sender profiles and the high-water mark together.
+   Legacy sender observations without metadata and completed files can
+   outlive an interrupted batch. No database
    transaction spans a client request.
 4. Use `Archive::listener` for ordered events. Call `dispatch` for each event
    and `flush` periodically and before shutdown. A failed flush retains
@@ -41,7 +52,7 @@ version 1 backup parity harness. It never opens a Telegram session.
 
 The replay binary uses the sibling `ta-db/sql` schema files to initialize
 an empty SQLite file the same way as an unstamped ORM archive. Existing
-archives are reused. Schema migration stays with the production caller.
+archives are reused. On PostgreSQL it uses `Database::migrate` over a private Unix socket. Schema migration stays with the production caller.
 
 Run the following in this crate. The last test starts a temporary
 socket-only PostgreSQL cluster with `initdb`, `pg_ctl` and `pg_trgm`.
@@ -58,20 +69,27 @@ From the repository root, set `CANDIDATE` to the absolute path of the
 built executable and run both comparisons.
 
 ```sh
-python -m rust.parity.backup --candidate "$CANDIDATE"
-python -m rust.parity.backup --candidate "$CANDIDATE" --fixture rust/crates/ta-backup/tests/alternate.json
+python -m rust.parity.backup --candidate "$CANDIDATE" --all --backend both
+python -m rust.parity.backup --candidate "$CANDIDATE" --fixture rust/crates/ta-backup/tests/alternate.json --backend both
 ```
 
 ## Scope
 
 The transport returns whole documents in memory. The file store verifies
 length, hashes bytes and publishes shared files without overwriting a
-conflicting destination. Conflicts require separate repair. Editing a
-message versions plain text. Replacement attachments, rich formatting,
-non-document media, group and channel identity, download scheduling, flood
-control and viewer notifications are outside this implementation. A
-transport error stops the sweep. Dropping a running sweep future or killing
-the process can leave the progress flag set until a subsequent sweep.
+conflicting destination. Conflicts require separate repair. An edit preserves the
+prior caption, entities and rich tree. Replacing a document keeps the old
+media row and publishes an empty current row under a fresh ID before a
+live download. A short download leaves that row pending. Concurrent late
+downloads cannot overwrite a different current file. A late download can
+fill an earlier version. A legacy filename can help identify a replacement
+but cannot on its own block a completed download.
+
+History transport errors stop the sweep. Optional topic and pin lookups
+leave prior values intact on request errors. Dropping a running sweep
+future or killing the process can leave the progress flag set until a
+subsequent sweep. Scheduling, flood control and viewer notifications
+belong to the caller.
 
 ## Reaction receipt order
 

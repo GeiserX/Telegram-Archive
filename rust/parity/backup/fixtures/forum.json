@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "owner": 101,
+  "peer": 505,
+  "dialog": {
+    "kind": "supergroup", "title": "Design forum", "username": "fixture_forum",
+    "topic": {"id": 11, "date": "2025-07-01T08:00:00Z", "title": "Sketches", "icon_color": 7322096, "pinned": true}
+  },
+  "senders": [{"id": 606, "first_name": "Kai", "last_name": "Sample", "username": "fixture_kai"}],
+  "history": [
+    {"id": 12, "date": "2025-07-01T09:00:00Z", "text": "Draft", "sender": 606,
+     "reply_to": 11, "forum_topic": true},
+    {"id": 15, "date": "2025-07-01T09:01:00Z", "text": "Ready?", "out": true,
+     "reply_to": 12, "forum_topic": true, "reply_to_top_id": 11},
+    {"id": 16, "date": "2025-07-01T09:02:00Z", "text": "Ready", "sender": 606,
+     "reply_to": 15, "forum_topic": true, "reply_to_top_id": 11}
+  ],
+  "steps": [
+    {"name": "thread-history", "now": "2025-07-01T09:01:30Z", "through": 15},
+    {"name": "live-reply", "now": "2025-07-01T09:02:30Z", "updates": [{"kind": "new", "id": 16}]},
+    {"name": "thread-overlap", "now": "2025-07-01T09:03:00Z", "through": 16}
+  ]
+}
