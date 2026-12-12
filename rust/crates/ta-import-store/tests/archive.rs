@@ -296,7 +296,7 @@ async fn exercise(url: &str) {
         r#"{"id":5,"type":"private_group","messages":[
         {"id":5,"date_unixtime":"6","text":"also rolled back"},
         {"id":1,"date_unixtime":"0","text":"latest","edited_unixtime":"6"},
-        {"id":1,"date_unixtime":"0","text":"older","edited_unixtime":"5"}
+        {"id":1,"date_unixtime":"0","text":"older","edited_unixtime":"5","forwarded_from":"stale"}
     ]}"#,
     )
     .unwrap();
@@ -322,11 +322,15 @@ async fn exercise(url: &str) {
     run!(db, "DROP INDEX fail_history");
     opts.merge = false;
     import(&db, dir, &root, &opts).await.unwrap();
-    let (latest,): (String,) = one!(
+    let (latest, raw): (String, String) = one!(
         db,
-        "SELECT text FROM messages WHERE account_id=2 AND chat_id=-5 AND id=1"
+        "SELECT text,raw_data FROM messages WHERE account_id=2 AND chat_id=-5 AND id=1"
     );
     assert_eq!(latest, "latest");
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw).unwrap()["forward_from_name"],
+        "source"
+    );
     let (versions,): (i64,) = one!(db, "SELECT COUNT(*) FROM message_versions");
     assert_eq!(versions, 2);
     let (revision,): (String,) = one!(
@@ -352,26 +356,52 @@ async fn exercise(url: &str) {
     opts.merge = true;
     assert_eq!(import(&db, dir, &root, &opts).await.unwrap().total_media, 1);
     type Attributes = (
-        String,
+        Option<String>,
         Option<String>,
         Option<i32>,
         Option<i32>,
         Option<i32>,
     );
-    let attributes: Attributes = one!(
+    let (new_path,): (String,) = one!(
         db,
-        "SELECT file_path,mime_type,width,height,duration FROM media WHERE id='import_-5_1' AND account_id=2"
+        "SELECT file_path FROM media WHERE id='import_-5_1' AND account_id=2"
     );
-    assert_eq!(
-        attributes,
-        (
-            "account_2_-5/import_-5_1_new.bin".into(),
-            None,
-            None,
-            None,
-            None
+    assert_eq!(new_path, "account_2_-5/import_-5_1_new.bin");
+    for same_path in [false, true] {
+        if same_path {
+            // Same name and size, different bytes. No old attribute applies.
+            run!(db, "UPDATE media SET content_hash='old',mime_type='test/old',width=1,height=2,duration=3
+                WHERE id='import_-5_1' AND account_id=2");
+            fs::remove_file(root.join(&new_path)).unwrap();
+            fs::write(dir.join("new.bin"), b"alt").unwrap();
+            assert_eq!(import(&db, dir, &root, &opts).await.unwrap().total_media, 1);
+            assert_eq!(fs::read(root.join(&new_path)).unwrap(), b"alt");
+        }
+        let attributes: Attributes = one!(
+            db,
+            "SELECT content_hash,mime_type,width,height,duration FROM media WHERE id='import_-5_1' AND account_id=2"
+        );
+        assert_eq!(attributes, (None, None, None, None, None));
+    }
+
+    // Recount when backfilling holes at the current cursor and below it.
+    for (ids, expected) in [(vec![1, 3, 5], 3), (vec![1, 2, 3, 5], 4), (vec![1, 4], 5)] {
+        let messages: Vec<_> = ids
+            .into_iter()
+            .map(|id| json!({"id":id,"date_unixtime":0}))
+            .collect();
+        fs::write(
+            dir.join("result.json"),
+            json!({"id":7,"messages":messages}).to_string(),
         )
-    );
+        .unwrap();
+        import(&db, dir, &root, &opts).await.unwrap();
+        let status: (i64, i32) = one!(
+            db,
+            "SELECT last_message_id,message_count FROM sync_status WHERE account_id=2 AND chat_id=7"
+        );
+        assert_eq!(status, (5, expected));
+    }
     run!(db,"INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES(1,-5,'other','group',9);
         INSERT INTO messages(account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
             VALUES(1,-5,2,8,CURRENT_TIMESTAMP,'other',0,0);

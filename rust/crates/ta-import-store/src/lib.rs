@@ -288,7 +288,7 @@ impl Storage for ImportStore {
     }
 
     fn upsert_media(&mut self, key: ChatKey, row: Media) -> Result<()> {
-        self.write(async |tx| media::save(tx, key, &row).await)
+        self.write(async |tx| media::save(tx, key, &row, media::Write::Metadata).await)
     }
 
     fn publish_media(&mut self, key: ChatKey, row: Media) -> Result<bool> {
@@ -304,9 +304,11 @@ impl Storage for ImportStore {
                 VALUES($1,$2,$3,CAST((SELECT COUNT(*) FROM messages
                     WHERE account_id=$1 AND chat_id=$2) AS INTEGER),$4)
                 ON CONFLICT(account_id,chat_id) DO UPDATE SET
-                last_message_id=excluded.last_message_id,last_sync_date=excluded.last_sync_date,
-                message_count=excluded.message_count
-                WHERE excluded.last_message_id>sync_status.last_message_id",
+                last_message_id=CASE WHEN excluded.last_message_id>sync_status.last_message_id
+                    THEN excluded.last_message_id ELSE sync_status.last_message_id END,
+                last_sync_date=CASE WHEN excluded.last_message_id>sync_status.last_message_id
+                    THEN excluded.last_sync_date ELSE sync_status.last_sync_date END,
+                message_count=excluded.message_count",
                 checked::<_, i32>(key.account_id)?, key.chat_id, last_message_id, Stamp::now());
             Ok(())
         })
