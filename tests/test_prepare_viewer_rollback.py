@@ -203,8 +203,8 @@ def _parity_cases(root: str) -> list[dict[str, str]]:
             "DB_TYPE": "postgres",
             "POSTGRES_HOST": "pg",
             "POSTGRES_PORT": "6543",
-            "POSTGRES_USER": "us er",
-            "POSTGRES_PASSWORD": "p@ss/w:rd",
+            "POSTGRES_USER": "test user@example.invalid/role:fixture",
+            "POSTGRES_PASSWORD": "test-only-password",  # ggignore
             "POSTGRES_DB": "arch",
         },
     ]
