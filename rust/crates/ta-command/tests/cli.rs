@@ -41,6 +41,14 @@ impl Handlers for Recorder {
     async fn auth(&mut self, ctx: Context<'_>, qr: bool) -> HandlerResult {
         self.record(format!("auth {qr} {}", ctx.config.accounts.len()))
     }
+    async fn import_telethon(
+        &mut self,
+        _: Context<'_>,
+        from: String,
+        account: Option<usize>,
+    ) -> HandlerResult {
+        self.record(format!("telethon {from} {account:?}"))
+    }
     async fn backup(&mut self, ctx: Context<'_>) -> HandlerResult {
         if let Some(ids) = ctx.env.get("CHAT_IDS") {
             assert!(!ctx.config.media.download_media);
@@ -197,6 +205,14 @@ fn dispatch_every_command() {
     f.handler.rows = 2;
     for (input, expected) in [
         ("auth --qr", "auth true 1"),
+        (
+            "auth import-telethon --from data/session/telegram_backup.session",
+            "telethon data/session/telegram_backup.session None",
+        ),
+        (
+            "auth import-telethon --account 2 --from=two.session",
+            "telethon two.session Some(2)",
+        ),
         ("backup", "layout,backup"),
         ("schedule", "layout,schedule"),
         (
@@ -309,6 +325,9 @@ fn parser_errors_precede_configuration() {
         "viewer",
         "exp",
         "auth --qr=no",
+        "auth import-telethon",
+        "auth --qr import-telethon --from a.session",
+        "auth import-telethon --from a.session --account x",
         "status -j",
         "export",
         "export -o",

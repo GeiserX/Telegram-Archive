@@ -37,14 +37,33 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
+#[derive(Subcommand)]
+pub enum AuthAction {
+    /// Reuse a 9.x Telethon session file without logging in again
+    #[command(
+        long_about = "Reuse a 9.x Telethon session file without logging in again. The file is only read, so 9.x keeps working with it. Normal starts do this once by themselves when SESSION_DIR holds <SESSION_NAME>.session and no new session exists yet. Refuses to replace an existing session."
+    )]
+    ImportTelethon {
+        /// Telethon session file, for example data/session/telegram_backup.session
+        #[arg(long, value_name = "PATH")]
+        from: String,
+        /// Account number N of TG_ACCOUNT_<N>_*, required with several accounts
+        #[arg(long, value_name = "N")]
+        account: Option<usize>,
+    },
+}
+
 // Do not derive Debug for arguments. A merge source can contain a database password.
 #[derive(Subcommand)]
 pub enum Command {
     /// Authenticate with Telegram interactively and save a session
+    #[command(args_conflicts_with_subcommands = true)]
     Auth {
         /// Scan a QR code with a Telegram app that is already logged in
         #[arg(long)]
         qr: bool,
+        #[command(subcommand)]
+        action: Option<AuthAction>,
     },
     /// Run a one-time backup of all configured chats
     Backup,

@@ -55,6 +55,18 @@ jobs:
         run: |
           uv sync --locked --no-install-project
           uv run --no-sync python rust/parity/search.py
+      - name: Import sessions written by Telethon 1.1 to the locked release
+        working-directory: .
+        run: |
+          fixtures="$RUNNER_TEMP/telethon"
+          script=rust/crates/ta-telegram/tests/telethon_fixtures.py
+          # Schema 4, 5, 6, 7 and 8; the locked release writes the current one.
+          for version in 1.1.1 1.6.2 1.10.10 1.24.0; do
+            uv run --no-project --python 3.12 --with "telethon==$version" python "$script" fixtures "$fixtures"
+          done
+          uv run --no-sync python "$script" fixtures "$fixtures"
+          TA_TELETHON_FIXTURES="$fixtures" cargo test --locked --manifest-path rust/Cargo.toml -p ta-telegram sessions_written_by_telethon -- --nocapture | tee "$RUNNER_TEMP/telethon.log"
+          grep -Fx 'checked 70 Telethon sessions' "$RUNNER_TEMP/telethon.log"
       - name: Check migrations with SQLite and a temporary PostgreSQL cluster
         working-directory: .
         run: |

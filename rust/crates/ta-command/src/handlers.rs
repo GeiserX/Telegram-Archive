@@ -74,6 +74,16 @@ pub trait Handlers {
     async fn auth(&mut self, _ctx: Context<'_>, _qr: bool) -> Result {
         unavailable()
     }
+    /// Build the native session of the selected account (the only one when
+    /// `account` is `None`) from a Telethon file, which stays untouched.
+    async fn import_telethon(
+        &mut self,
+        _ctx: Context<'_>,
+        _from: String,
+        _account: Option<usize>,
+    ) -> Result {
+        unavailable()
+    }
     async fn backup(&mut self, _ctx: Context<'_>) -> Result {
         unavailable()
     }
