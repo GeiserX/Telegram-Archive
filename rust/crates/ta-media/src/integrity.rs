@@ -2,7 +2,7 @@
 //! visible mount is evidence that a new download is required.
 use crate::{
     MediaKey, MediaRow, StorageAction, WriteOutcome,
-    atomic::{compute_file_hash, hash_file, link_relative, place_copy},
+    atomic::{compute_file_hash, hash_file, link_relative, place_copy, sync_dir, sync_parents},
     headers::{CutShort, cut_short_state, image_header_size_from_file},
     layout::{
         SHARED, basename, broken_shared_link_target, chat_folder_alternates, entry, parent,
@@ -190,6 +190,17 @@ pub enum RestoreOutcome {
     ConcurrentWinner,
 }
 
+// A rename, hard link or copied file can already be visible when the last
+// directory sync failed. Retry that publication barrier before accepting it.
+// A repaired shared target may live in a different physical directory.
+fn confirm_existing(path: &Path) -> io::Result<()> {
+    if path.symlink_metadata()?.is_symlink() {
+        sync_parents(path)
+    } else {
+        sync_dir(parent(path)?)
+    }
+}
+
 pub fn restore_from_copy(root: &Path, copy: &Restore) -> io::Result<RestoreOutcome> {
     let shared = root.join(SHARED);
     require_inside(root, parent(&copy.path)?)?;
@@ -214,6 +225,7 @@ pub fn restore_from_copy(root: &Path, copy: &Restore) -> io::Result<RestoreOutco
         Ok(()) if copy.path.is_file() => Ok(RestoreOutcome::Restored),
         Ok(()) => Err(io::ErrorKind::NotFound.into()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && copy.path.is_file() => {
+            confirm_existing(&copy.path)?;
             Ok(RestoreOutcome::ConcurrentWinner)
         }
         Err(e) => Err(e),
@@ -244,7 +256,12 @@ pub fn repair_media_row(
         return RepairOutcome::NotVisible;
     };
     let (path, outcome) = match inspect_media_row(root, row, twins) {
-        Inspection::Present(path) => (Some(path), RepairOutcome::Present),
+        Inspection::Present(path) => {
+            if confirm_existing(&path).is_err() {
+                return RepairOutcome::Kept;
+            }
+            (Some(path), RepairOutcome::Present)
+        }
         Inspection::Placeholder => return RepairOutcome::Placeholder,
         Inspection::Kept => return RepairOutcome::Kept,
         Inspection::Restorable(copy) => match restore_from_copy(root, &copy) {
@@ -371,6 +388,10 @@ pub fn check_media<E>(
             if file_in_place(root, &row) {
                 report.recoverable += 1;
                 if options.repair {
+                    if !row_path(root, &row).is_some_and(|path| confirm_existing(&path).is_ok()) {
+                        report.recover_failed += 1;
+                        continue;
+                    }
                     match write(StorageAction::MarkDownloaded) {
                         WriteOutcome::Changed => report.recovered += 1,
                         WriteOutcome::Failed => report.recover_failed += 1,
@@ -390,7 +411,13 @@ pub fn check_media<E>(
                 report.kept += 1;
                 continue;
             }
-            Inspection::Present(path) => (path, false),
+            Inspection::Present(path) => {
+                if options.repair && confirm_existing(&path).is_err() {
+                    report.restore_failed += 1;
+                    continue;
+                }
+                (path, false)
+            }
             Inspection::Restorable(copy) => {
                 report.missing(copy.broken_link);
                 report.restorable += 1;
