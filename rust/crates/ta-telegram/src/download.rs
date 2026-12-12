@@ -114,7 +114,9 @@ impl Backup<'_> {
         file.flush().await?;
         file.sync_all().await?;
         drop(file);
-        publish(temp, destination, bytes, |path| std::fs::remove_file(path))
+        publish(temp, destination, bytes, rename_new, |path| {
+            std::fs::remove_file(path)
+        })
     }
 
     // An iterator can consume its request on failure. Start each attempt
@@ -147,9 +149,19 @@ fn publish(
     mut temp: TempPath,
     destination: &Path,
     bytes: u64,
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
     unlink: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<FileOutcome> {
-    let outcome = match std::fs::hard_link(&temp, destination) {
+    // A no-replace rename also works on filesystems without hard links (e.g. VFAT).
+    let result = match rename(&temp, destination) {
+        Ok(()) => {
+            temp.disable_cleanup(true);
+            return Ok(FileOutcome::Saved { bytes });
+        }
+        Err(e) if e.kind() == ErrorKind::Unsupported => std::fs::hard_link(&temp, destination),
+        Err(e) => Err(e),
+    };
+    let outcome = match result {
         Ok(()) => FileOutcome::Saved { bytes },
         Err(e) if e.kind() == ErrorKind::AlreadyExists => FileOutcome::Exists,
         Err(e) => return Err(e.into()),
@@ -163,6 +175,64 @@ fn publish(
     Ok(outcome)
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
+
+    match renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE) {
+        // The kernel may lack the syscall or the filesystem may reject the flag.
+        Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => Err(ErrorKind::Unsupported.into()),
+        result => result.map_err(Into::into),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn rename_new(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
+}
+
+#[test]
+fn publication_saves_once_and_preserves_the_winner() {
+    for force_link in [false, true] {
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("finished");
+        for (data, expected) in [
+            (b"first", FileOutcome::Saved { bytes: 5 }),
+            (b"later", FileOutcome::Exists),
+        ] {
+            let temp = NamedTempFile::new_in(parent.path())
+                .unwrap()
+                .into_temp_path();
+            std::fs::write(&temp, data).unwrap();
+            let staging = temp.to_path_buf();
+            let mut attempted_rename = false;
+            let outcome = publish(
+                temp,
+                &dest,
+                5,
+                |source, destination| {
+                    attempted_rename = true;
+                    if force_link {
+                        Err(ErrorKind::Unsupported.into())
+                    } else {
+                        rename_new(source, destination)
+                    }
+                },
+                |path| {
+                    assert!(path.exists(), "rename already consumed the staging path");
+                    std::fs::remove_file(path)
+                },
+            )
+            .unwrap();
+            assert!(attempted_rename);
+            assert_eq!(outcome, expected);
+            assert!(!staging.exists());
+            assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+        }
+    }
+}
+
 #[test]
 fn publication_retains_cleanup_on_unlink_failure_and_never_replaces() {
     let parent = tempfile::tempdir().unwrap();
@@ -173,7 +243,13 @@ fn publication_retains_cleanup_on_unlink_failure_and_never_replaces() {
             .into_temp_path();
         std::fs::write(&temp, bytes).unwrap();
         let staging = temp.to_path_buf();
-        let result = publish(temp, &dest, 5, |_| Err(ErrorKind::PermissionDenied.into()));
+        let result = publish(
+            temp,
+            &dest,
+            5,
+            |_, _| Err(ErrorKind::Unsupported.into()),
+            |_| Err(ErrorKind::PermissionDenied.into()),
+        );
         assert!(matches!(result, Err(Error::CleanupPending(_))));
         assert!(staging.exists());
         drop(result);

@@ -15,5 +15,8 @@ tokio = { version = "1", features = ["fs", "io-util", "rt", "sync", "time"] }
 url = "2"
 zeroize = "1"
 
+[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "test-util"] }
