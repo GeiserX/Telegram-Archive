@@ -1,0 +1,1 @@
+- Document how to rehearse and reverse an upgrade on an isolated copy.
