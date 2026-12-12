@@ -115,6 +115,21 @@ pub trait Storage {
     /// Publish a copied attachment only if no other ID owns this message.
     /// Serialize the check and write with backup. False means backup won.
     fn publish_media(&mut self, key: ChatKey, row: Media) -> Result<bool>;
+    /// Apply the same publication guard to a verified metadata refresh.
+    /// Durable adapters must also preserve byte-specific columns outside Media.
+    fn refresh_media(&mut self, key: ChatKey, mut row: Media) -> Result<bool> {
+        if let Some(old) = self
+            .media_rows(key, row.message_id)?
+            .into_iter()
+            .find(|m| m.id == row.id && m.file_path == row.file_path)
+        {
+            row.mime_type = row.mime_type.or(old.mime_type);
+            row.width = row.width.or(old.width);
+            row.height = row.height.or(old.height);
+            row.duration = row.duration.or(old.duration);
+        }
+        self.publish_media(key, row)
+    }
     /// Recount distinct archived messages even when a merge fills a gap
     /// at or below the existing cursor. Never move the cursor backwards.
     fn advance_sync(&mut self, key: ChatKey, last_message_id: i64) -> Result<()>;

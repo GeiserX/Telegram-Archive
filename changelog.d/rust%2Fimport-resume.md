@@ -1,0 +1,1 @@
+- Import multi-page Desktop HTML exports with an explicit chat ID and preserve interrupted JSON imports.

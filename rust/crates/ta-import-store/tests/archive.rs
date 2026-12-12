@@ -196,6 +196,10 @@ async fn exercise(url: &str) {
         serde_json::from_str::<Value>(&current.9).unwrap(),
         json!({"poll":{"id":3},"forward_from_name":"source","grouped_id":123})
     );
+    assert_eq!(
+        current.9,
+        r#"{"forward_from_name": "source", "grouped_id": 123, "poll": {"id": 3}}"#
+    );
     let (poll,): (String,) = one!(
         db,
         "SELECT raw_data FROM messages WHERE account_id=2 AND chat_id=-5 AND id=2"

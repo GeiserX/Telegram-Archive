@@ -226,10 +226,15 @@ pub(crate) enum Outcome {
 fn directory(key: ChatKey) -> String {
     // Keep a single component so publication can open it without following
     // any intermediate symlinks. Opaque IDs and display names stay stable.
-    format!("account_{}_{}", key.account_id, key.chat_id)
+    if key.account_id == crate::DEFAULT_ACCOUNT_ID {
+        key.chat_id.to_string()
+    } else {
+        format!("account_{}_{}", key.account_id, key.chat_id)
+    }
 }
 
 pub(crate) struct Pending {
+    max: usize,
     source: String,
     row: Media,
 }
@@ -254,6 +259,7 @@ impl Pending {
             download_date: None,
         };
         Some(Self {
+            max,
             source: source.into(),
             row,
         })
@@ -267,14 +273,20 @@ impl Pending {
         root: &Path,
         dry_run: bool,
     ) -> Result<Outcome> {
+        let mut reusable = false;
+        let mut unclaimed = false;
         if !dry_run {
             let rows = db.media_rows(key, self.row.message_id)?;
+            unclaimed = rows.is_empty();
             if rows.iter().any(|m| m.id != self.row.id) {
                 return Ok(Outcome::Skipped);
             }
             if let Some(existing) = rows.first() {
                 // A sweep may have adopted and reclassified this opaque id.
-                if existing.reusable(root) {
+                reusable = existing.reusable(root);
+                if reusable
+                    && (existing.kind != self.row.kind || existing.file_path != self.row.file_path)
+                {
                     return Ok(Outcome::Saved);
                 }
                 self.row.kind.clone_from(&existing.kind);
@@ -318,10 +330,31 @@ impl Pending {
             self.row.width = Some(w);
             self.row.height = Some(h);
         }
+        // A killed Python copy can leave a prefix at the final path before
+        // there is any row. Never overwrite or delete an unowned file, even
+        // when its contents match. Use a deterministic sibling for recovery.
+        if unclaimed && interrupted_copy(&mut input, root, &self.row) {
+            let recovered = build_media_filename(
+                &self.row.id,
+                &format!("recovered_{}", self.row.file_name),
+                self.max,
+            );
+            self.row.file_path = format!("{}/{}", directory(key), recovered);
+            self.row.file_name = recovered;
+        }
         let Ok(created) = copy_media(&mut input, root, &dir, &self.row) else {
             return Ok(Outcome::Retry);
         };
         self.row.download_date = Some(TimeZone::UTC.to_datetime(Timestamp::now()));
+        // A verified replay of the archived file only refreshes metadata.
+        // A new link at that same path still replaces the old bytes.
+        if reusable && created.is_none() {
+            return Ok(if db.refresh_media(key, self.row)? {
+                Outcome::Saved
+            } else {
+                Outcome::Skipped
+            });
+        }
         // A storage error can mean the commit succeeded. Only undo a
         // definite loss, and never unlink a file the winner adopted.
         if db.publish_media(key, self.row.clone())? {
@@ -342,6 +375,56 @@ impl Pending {
     }
 }
 
+fn interrupted_copy(input: &mut File, root: &Path, row: &Media) -> bool {
+    let Ok(existing) = open_export(root, &row.file_path) else {
+        return false;
+    };
+    let Ok(meta) = existing.metadata() else {
+        return false;
+    };
+    meta.len() < row.file_size
+        && input.rewind().is_ok()
+        && verify_media(input.take(meta.len()), existing, meta.len()).is_ok()
+}
+
+const STAGING_PREFIX: &str = ".ta-import-v1-";
+const RANDOM_BYTES: usize = 20;
+
+/// A killed process cannot run NamedTempFile's destructor. Only collect this
+/// importer's reserved names after a full day and with an exclusive lock.
+/// Other temporary files and filesystems without locks are left alone.
+pub(crate) fn collect_stale_copies(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(id) = name
+            .strip_prefix(STAGING_PREFIX)
+            .and_then(|s| s.strip_suffix(".part"))
+        else {
+            continue;
+        };
+        if id.len() != RANDOM_BYTES || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let Ok(file) = open_export(root, name) else {
+            continue;
+        };
+        if file.try_lock().is_err() {
+            continue;
+        }
+        if let Ok(modified) = file.metadata().and_then(|m| m.modified())
+            && modified.elapsed().is_ok_and(|age| age.as_secs() >= 86400)
+            && root.parent().is_some()
+            && root.file_name().is_some()
+        {
+            let _ = remove_created(&file, root, name);
+        }
+    }
+}
+
 // Publish only complete files. A crash between publication and the row
 // upsert leaves an intact file that can be verified on the next replay.
 // Return an open handle only for a new link, never for verified reuse.
@@ -350,11 +433,25 @@ fn copy_media(input: &mut File, root: &Path, dir: &Path, row: &Media) -> io::Res
     if dir.is_symlink() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let mut tmp = tempfile::NamedTempFile::new_in(root)?;
     input.rewind()?;
+    // On replay refresh metadata only after verifying the existing file.
+    // Avoid staging a second copy of a potentially large attachment.
+    match open_export(root, &row.file_path) {
+        Ok(existing) => return verify_media(input, existing, row.file_size).map(|()| None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut tmp = tempfile::Builder::new()
+        .prefix(STAGING_PREFIX)
+        .rand_bytes(RANDOM_BYTES)
+        .suffix(".part")
+        .tempfile_in(root)?;
+    // Where locking is unavailable, collection also refuses to unlink.
+    let _ = tmp.as_file().try_lock();
     if io::copy(input, &mut tmp)? != row.file_size {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
+    tmp.as_file().sync_all()?;
     #[cfg(unix)]
     let result: io::Result<()> = {
         use rustix::fs::{AtFlags, CWD, linkat};
@@ -365,23 +462,9 @@ fn copy_media(input: &mut File, root: &Path, dir: &Path, row: &Media) -> io::Res
     let result = fs::hard_link(tmp.path(), dir.join(&row.file_name));
     match result {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let mut existing = open_export(root, &row.file_path)?;
-            if existing.metadata()?.len() != row.file_size {
-                return Err(e);
-            }
+            let existing = open_export(root, &row.file_path)?;
             tmp.rewind()?;
-            let mut buf = [0; 8192];
-            let mut other = [0; 8192];
-            loop {
-                let n = tmp.read(&mut buf)?;
-                if n == 0 {
-                    return Ok(None);
-                }
-                existing.read_exact(&mut other[..n])?;
-                if buf[..n] != other[..n] {
-                    return Err(e);
-                }
-            }
+            verify_media(tmp.as_file_mut(), existing, row.file_size).map(|()| None)
         }
         result => result.map(|()| Some(tmp.into_file())),
     }
@@ -416,6 +499,30 @@ fn remove_created(file: &File, dir: &Path, name: &str) -> io::Result<()> {
         fs::remove_file(path)?;
     }
     Ok(())
+}
+
+fn verify_media(mut input: impl Read, mut existing: File, size: u64) -> io::Result<()> {
+    if existing.metadata()?.len() != size {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let mut buf = [0; 8192];
+    let mut other = [0; 8192];
+    let mut compared = 0;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            return if compared == size {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            };
+        }
+        existing.read_exact(&mut other[..n])?;
+        if buf[..n] != other[..n] {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        compared += n as u64;
+    }
 }
 
 // Read a bounded prefix only. A missing or unknown header is not a copy error.
