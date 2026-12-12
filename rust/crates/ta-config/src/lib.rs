@@ -6,6 +6,16 @@
 
 mod accounts;
 mod env;
+
+/// Read resolved defaults after calling `Config::from_env`.
+pub mod environment {
+    pub use crate::env::{var, var_os};
+
+    /// Load dotenv defaults before validating launch arguments, without opening storage.
+    pub fn load() -> crate::Result<()> {
+        crate::env::Env::process().map(|_| ())
+    }
+}
 mod filters;
 mod listener;
 mod media;
@@ -118,6 +128,18 @@ impl fmt::Debug for Config {
 
 // Lexical abspath, including for paths that do not exist yet. Session names
 // are joined later and deliberately take no part in path normalization.
+// 9.x appends `.session` to the name as a string. Unless the name ends in a
+// file name, that lands inside a directory (`name/`) or changes how the path
+// resolves (`.`, `..`), and no store path could sit beside the file.
+pub(crate) const FILE_NAME: &str = "must end in a file name";
+
+// An empty name is refused too: 9.x then used `<dir>/.session`, which no
+// store path can sit beside.
+pub(crate) fn ends_in_file_name(name: &str) -> bool {
+    let last = name.rsplit(std::path::is_separator).next().unwrap_or("");
+    !matches!(last, "" | "." | "..")
+}
+
 fn absolute(path: impl AsRef<Path>) -> Result<PathBuf> {
     let mut out = PathBuf::new();
     for part in std::env::current_dir()?.join(path).components() {
@@ -205,6 +227,7 @@ impl Config {
             .get("SESSION_NAME")
             .unwrap_or("telegram_backup")
             .to_owned();
+
         let telegram_proxy = TelegramProxy::parse(env)?;
         let telegram_device_model = match env.trimmed("TELEGRAM_DEVICE_MODEL") {
             "" => "Telegram Archive",

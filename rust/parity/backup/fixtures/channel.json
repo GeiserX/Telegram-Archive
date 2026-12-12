@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "owner": 101,
+  "peer": 707,
+  "dialog": {"kind": "channel", "title": "Bulletins", "username": "fixture_news"},
+  "history": [
+    {"id": 4, "date": "2025-07-01T10:00:00Z", "text": "First bulletin"},
+    {"id": 6, "date": "2025-07-01T10:01:00Z", "text": "Correction", "reply_to": 4}
+  ],
+  "steps": [
+    {"name": "broadcast", "now": "2025-07-01T10:02:00Z", "through": 6},
+    {"name": "channel-updates", "now": "2025-07-01T10:03:00Z", "updates": [
+      {"kind": "reaction", "id": 6, "emoji": "👍", "count": 3},
+      {"kind": "delete", "id": 4}
+    ]}
+  ]
+}

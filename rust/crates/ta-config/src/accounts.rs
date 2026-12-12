@@ -95,6 +95,7 @@ pub(crate) fn parse_accounts(
     }
     let mut phones = BTreeMap::new();
     let mut sessions = BTreeMap::new();
+    let mut legacy_files = Vec::<(PathBuf, usize)>::new();
     let mut accounts = vec![];
     for (index, fields) in declared {
         let name = |suffix: &str| format!("TG_ACCOUNT_{index}_{suffix}");
@@ -127,7 +128,57 @@ pub(crate) fn parse_accounts(
                     format!("telegram_backup_account{index}")
                 }
             });
-        if let Some(owner) = sessions.insert(crate::absolute(dir.join(&session_name))?, index) {
+        if !crate::ends_in_file_name(&session_name) {
+            return Err(ConfigError::invalid(name("SESSION_NAME"), crate::FILE_NAME));
+        }
+        // Telethon reads `x` and `x.session` as one file, and the native
+        // store drops the suffix the same way, so they are one session.
+        // The same rule as ta-telegram's `telethon::store_dir`.
+        let mut store = dir.join(&session_name);
+        if let Some(name) = store.file_name().and_then(|name| name.to_str()) {
+            store = match name.strip_suffix(".session") {
+                Some(base) if base.chars().all(|c| c == '.') => {
+                    store.with_file_name(format!("{name}.store"))
+                }
+                Some(base) => store.with_file_name(base),
+                None => store,
+            };
+        }
+        let store = crate::absolute(store)?;
+        // 9.x keeps `<name>.session`, `.session.authenticated` and
+        // `.session.bak` beside each account. Another account's store must
+        // not sit on one of them.
+        let configured = crate::absolute(dir.join(&session_name))?;
+        let mut legacy = [".session", ".session.authenticated", ".session.bak"].map(|suffix| {
+            let mut path = configured.clone().into_os_string();
+            path.push(suffix);
+            PathBuf::from(path)
+        });
+        // A name ending in `.session` is Telethon's live file itself.
+        if store != configured {
+            legacy[0] = configured.clone();
+        }
+        // The import also reads each file's write-ahead log.
+        let legacy: Vec<PathBuf> = legacy
+            .iter()
+            .flat_map(|path| {
+                let mut wal = path.clone().into_os_string();
+                wal.push("-wal");
+                [path.clone(), PathBuf::from(wal)]
+            })
+            .collect();
+        let clash = sessions.insert(store.clone(), index).or_else(|| {
+            legacy
+                .iter()
+                .find_map(|path| sessions.get(path).copied())
+                .or_else(|| {
+                    legacy_files
+                        .iter()
+                        .find_map(|(path, owner)| (*path == store).then_some(*owner))
+                })
+        });
+        legacy_files.extend(legacy.into_iter().map(|path| (path, index)));
+        if let Some(owner) = clash {
             return Err(ConfigError::invalid(
                 format!("{}, TG_ACCOUNT_{owner}_SESSION_NAME", name("SESSION_NAME")),
                 "accounts resolve to the same session file",
@@ -154,6 +205,9 @@ pub(crate) fn parse_accounts(
         });
     }
     if !indexed {
+        if !crate::ends_in_file_name(&legacy.session_name) {
+            return Err(ConfigError::invalid("SESSION_NAME", crate::FILE_NAME));
+        }
         accounts.push(legacy.clone());
     }
     if let Some(orphan) = overrides.keys().find(|&&idx| idx > accounts.len()) {

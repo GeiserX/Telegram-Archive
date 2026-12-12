@@ -827,6 +827,10 @@ impl Inbox {
         Ok(())
     }
 
+    pub(crate) async fn receive(&mut self) -> Option<UpdatesLike> {
+        self.live.recv().await
+    }
+
     pub(crate) fn retain_early(&mut self, update: UpdatesLike) {
         if let UpdatesLike::Updates(raw) = update
             && !matches!(raw, Updates::TooLong)

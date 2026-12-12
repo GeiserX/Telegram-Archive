@@ -76,6 +76,7 @@ def _chat(main_mod, account: int):
 
 async def _page_row(main_mod, chat, user) -> dict:
     rows = await main_mod.get_messages(
+        response=main_mod.Response(),
         chat=chat,
         user=user,
         limit=50,

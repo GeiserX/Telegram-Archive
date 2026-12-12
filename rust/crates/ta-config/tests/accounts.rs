@@ -479,11 +479,79 @@ fn capture_decisions_match_python_for_every_combination_of_peer_flags() {
 fn account_path_aliases_and_whitelist_overrides() {
     let mut env = two();
     env.insert("TG_ACCOUNT_1_SESSION_NAME", "one");
-    for alias in ["./one", "dir/../one"] {
+    for alias in [
+        "./one",
+        "dir/../one",
+        "one.session",
+        "./one.session",
+        "one.session.bak",
+        "one.session.authenticated",
+    ] {
         env.insert("TG_ACCOUNT_2_SESSION_NAME", alias);
         assert!(Config::from_map(&env).is_err());
     }
+    // `work.session` keeps Telethon's live file at its own name.
+    for (one, two) in [
+        ("work.session", "work.session.session"),
+        ("work.session.session", "work.session"),
+    ] {
+        env.insert("TG_ACCOUNT_1_SESSION_NAME", one);
+        env.insert("TG_ACCOUNT_2_SESSION_NAME", two);
+        assert!(Config::from_map(&env).is_err(), "{one} and {two}");
+    }
+    // A trailing separator would put Telethon's file inside a directory.
+    env.insert("TG_ACCOUNT_1_SESSION_NAME", ".session/");
+    env.insert("TG_ACCOUNT_2_SESSION_NAME", ".session/.session.session");
+    assert!(Config::from_map(&env).is_err());
+    env.insert("TG_ACCOUNT_1_SESSION_NAME", "one/");
     env.insert("TG_ACCOUNT_2_SESSION_NAME", "two");
+    assert!(Config::from_map(&env).is_err());
+    for bad in ["work/", ".", "..", "a/.", "x.session/..", ""] {
+        assert!(
+            Config::from_map([("SESSION_NAME", bad)]).is_err(),
+            "{bad:?}"
+        );
+        env.insert("TG_ACCOUNT_2_SESSION_NAME", "two");
+        env.insert("TG_ACCOUNT_1_SESSION_NAME", bad);
+        // An empty indexed value is unset, so account 1 keeps its default.
+        assert_eq!(Config::from_map(&env).is_err(), !bad.is_empty(), "{bad:?}");
+    }
+    // Account 1 inherits an empty legacy name, which is refused too.
+    env.remove("TG_ACCOUNT_1_SESSION_NAME");
+    env.insert("SESSION_NAME", "");
+    assert!(Config::from_map(&env).is_err());
+    env.remove("SESSION_NAME");
+    assert!(Config::from_map([("SESSION_NAME", "work")]).is_ok());
+    // Round 8's pair: `.` would put its live file at `..session`.
+    env.insert("TG_ACCOUNT_1_SESSION_NAME", ".");
+    env.insert("TG_ACCOUNT_2_SESSION_NAME", "..session.session");
+    assert!(Config::from_map(&env).is_err());
+    // An unused legacy name does not stop indexed accounts.
+    env.insert("SESSION_NAME", "work/");
+    env.insert("TG_ACCOUNT_1_SESSION_NAME", "one");
+    env.insert("TG_ACCOUNT_2_SESSION_NAME", "two");
+    assert!(Config::from_map(&env).is_ok());
+    env.remove("SESSION_NAME");
+    // The import reads each 9.x file's write-ahead log too.
+    for (one, two) in [
+        ("one", "one.session-wal"),
+        ("one.session-wal", "one"),
+        ("one", "one.session.bak-wal"),
+        ("work.session", "work.session-wal"),
+    ] {
+        env.insert("TG_ACCOUNT_1_SESSION_NAME", one);
+        env.insert("TG_ACCOUNT_2_SESSION_NAME", two);
+        assert!(Config::from_map(&env).is_err(), "{one} and {two}");
+    }
+    // A dot-only name keeps its store at `<name>.store`.
+    env.insert("TG_ACCOUNT_1_SESSION_NAME", ".session");
+    env.insert("TG_ACCOUNT_2_SESSION_NAME", ".session.store");
+    assert!(Config::from_map(&env).is_err());
+    // The other way round: account 1 sits on account 2's 9.x backup.
+    env.insert("TG_ACCOUNT_1_SESSION_NAME", "two.session.bak");
+    env.insert("TG_ACCOUNT_2_SESSION_NAME", "two");
+    assert!(Config::from_map(&env).is_err());
+    env.insert("TG_ACCOUNT_1_SESSION_NAME", "one");
     env.insert("CHAT_IDS", "7");
     env.insert("TG_ACCOUNT_1_CHAT_IDS", "none");
     let summary = Config::from_map(env).unwrap().summary().join(" ");

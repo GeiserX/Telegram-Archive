@@ -20,7 +20,11 @@ jobs:
   workspace:
     name: Rust workspace
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
     defaults:
       run:
         working-directory: rust
@@ -34,22 +38,35 @@ jobs:
           rustup default stable
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
-      - name: Verify playback in the synthetic archive
+      - name: Install media encoders
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
-          cargo test --locked -p ta-demo --test generator playable_media -- --ignored --exact
+      - run: cargo test --locked --workspace
+      - name: Verify playback in the synthetic archive
+        run: cargo test --locked -p ta-demo --test generator playable_media -- --ignored --exact
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Compare search queries with Python
         working-directory: .
         run: |
           uv sync --locked --no-install-project
           uv run --no-sync python rust/parity/search.py
+      - name: Import sessions written by Telethon 1.1 to the locked release
+        working-directory: .
+        run: |
+          fixtures="$RUNNER_TEMP/telethon"
+          script=rust/crates/ta-telegram/tests/telethon_fixtures.py
+          # Schema 4, 5, 6, 7 and 8; the locked release writes the current one.
+          for version in 1.1.1 1.6.2 1.10.10 1.24.0; do
+            uv run --no-project --python 3.12 --with "telethon==$version" python "$script" fixtures "$fixtures"
+          done
+          uv run --no-sync python "$script" fixtures "$fixtures"
+          TA_TELETHON_FIXTURES="$fixtures" cargo test --locked --manifest-path rust/Cargo.toml -p ta-telegram sessions_written_by_telethon -- --nocapture 2>&1 | tee "$RUNNER_TEMP/telethon.log"
+          grep -E 'checked 70 Telethon sessions$' "$RUNNER_TEMP/telethon.log"
       - name: Check migrations with SQLite and a temporary PostgreSQL cluster
         working-directory: .
         run: |
@@ -57,3 +74,10 @@ jobs:
           export PATH="$pg_bin:$PATH"
           uv sync --locked --extra dev --no-install-project
           uv run --no-sync python rust/crates/ta-db/tests/parity.py
+      - name: Exercise the PostgreSQL writer on an isolated cluster
+        working-directory: .
+        run: |
+          pg_bin=$(pg_config --bindir)
+          export PATH="$pg_bin:$PATH"
+          cargo test --locked --manifest-path rust/Cargo.toml -p ta-backup --test engine postgres_capture -- --ignored --exact | tee "$RUNNER_TEMP/writer.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/writer.log"

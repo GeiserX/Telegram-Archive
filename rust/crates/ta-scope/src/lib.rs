@@ -141,6 +141,15 @@ pub struct Principal {
     pub no_download: bool,
 }
 
+/// Optional extension from authentication middleware. Supply a stable opaque
+/// session identifier only after validating the session. Raw request cookies
+/// are never trusted as rate-limit keys.
+#[derive(Clone)]
+pub struct VerifiedSession {
+    pub username: String,
+    pub id: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -9,11 +9,28 @@ use crate::{ConfigError, Ids, Result};
 #[derive(Clone, Default)]
 pub(crate) struct Env(pub BTreeMap<String, String>);
 
+static FILE: OnceLock<Result<(Env, Vec<&'static str>)>> = OnceLock::new();
+
+/// Process overrides take priority over startup defaults. No process-wide
+/// mutation is required when starting the async runtime or loading routes.
+pub fn var_os(key: &str) -> Option<std::ffi::OsString> {
+    env::var_os(key).or_else(|| {
+        let (file, _) = FILE.get()?.as_ref().ok()?;
+        file.get(key).map(Into::into)
+    })
+}
+
+pub fn var(key: &str) -> std::result::Result<String, env::VarError> {
+    var_os(key)
+        .ok_or(env::VarError::NotPresent)?
+        .into_string()
+        .map_err(env::VarError::NotUnicode)
+}
+
 impl Env {
     pub fn process() -> Result<(Self, Vec<&'static str>)> {
         // Rust processes can already be multithreaded when configuration is
         // requested. Keep dotenv defaults local instead of mutating environ.
-        static FILE: OnceLock<Result<(Env, Vec<&'static str>)>> = OnceLock::new();
         let process = Self(
             env::vars_os()
                 .filter_map(|(key, value)| {

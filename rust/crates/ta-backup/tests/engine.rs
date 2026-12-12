@@ -33,7 +33,12 @@ struct Transport {
     interrupt: Option<usize>,
     starts: Vec<i64>,
     archived_only: bool,
+    forum: bool,
+    topic_calls: usize,
+    pin_calls: usize,
     transfers: usize,
+    metadata: Option<ta_backup::HistoryMetadata>,
+    formatting: ta_backup::Formatting,
 }
 
 impl Transport {
@@ -46,15 +51,27 @@ impl Transport {
             interrupt: None,
             starts: vec![],
             archived_only: false,
+            forum: false,
+            topic_calls: 0,
+            pin_calls: 0,
             transfers: 0,
+            metadata: None,
+            formatting: ta_backup::Formatting::default(),
         }
     }
 }
 
 impl Client for Transport {
+    fn take_metadata(&mut self) -> Option<ta_backup::HistoryMetadata> {
+        self.metadata.take()
+    }
     fn history_observed_at(&self) -> NaiveDateTime {
         self.received
     }
+    fn formatting(&self, _: &Message) -> ta_backup::Formatting {
+        self.formatting.clone()
+    }
+
     async fn dialogs(&mut self, archived: bool) -> Result<Vec<User>> {
         Ok(if archived != self.archived_only {
             vec![]
@@ -88,7 +105,24 @@ impl Client for Transport {
             vec![1, 2, 3]
         })
     }
+    fn shared_dialog(&self, _: i64) -> Option<ta_backup::SharedDialog<'_>> {
+        self.forum.then_some(ta_backup::SharedDialog {
+            kind: ta_backup::SharedKind::Group,
+            title: "Forum",
+            username: None,
+            participants: Some(10),
+            forum: true,
+        })
+    }
+    async fn topics(&mut self, _: i64) -> Result<Vec<ta_backup::ForumTopic>> {
+        self.topic_calls += 1;
+        Err(Error::Client)
+    }
     async fn pinned(&mut self, _: i64, _: usize) -> Result<Vec<i64>> {
+        self.pin_calls += 1;
+        if self.forum {
+            return Err(Error::Client);
+        }
         Ok(vec![7])
     }
     async fn folders(&mut self) -> Result<Vec<Folder>> {
@@ -591,6 +625,205 @@ async fn unknown_history_snapshot_keeps_live_reactions() {
     .await
     .unwrap();
     assert_eq!(rows, [(7, 1), (9, 4)]);
+}
+
+#[tokio::test]
+async fn replacement_preserves_history_and_survives_a_short_download() {
+    let (_, pool, _dir, a) = setup().await;
+    let attachment = |id, sec| Message {
+        edit_date: (sec != 0).then(|| time() + TimeDelta::seconds(sec)),
+        document: Some(Document {
+            id,
+            name: "attachment.bin".into(),
+            size: 3,
+            mime_type: "application/octet-stream".into(),
+        }),
+        ..message(7)
+    };
+    let mut client = Transport::new(vec![attachment(60, 0)]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    client.transfers = 0;
+    let mut listener = a.listener();
+    let observed = time() + TimeDelta::hours(1);
+    listener
+        .dispatch(
+            &mut client,
+            &user(44),
+            Update::Edit(attachment(61, 10)),
+            observed,
+        )
+        .await
+        .unwrap();
+    let pending: (String, i32, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT telegram_file_id,downloaded,file_path,content_hash FROM media")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, ("61".into(), 0, None, None));
+    for (id, sec) in [(62, 20), (63, 15), (62, 20)] {
+        listener
+            .dispatch(
+                &mut client,
+                &user(44),
+                Update::Edit(attachment(id, sec)),
+                observed,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(client.transfers, 2);
+    let versions: Vec<(String, String, i32, Option<String>)> = sqlx::query_as(
+        "SELECT media_id,telegram_file_id,downloaded,file_path FROM media_versions ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0].0, "44_7_document");
+    assert_eq!(versions[0].1, "60");
+    assert_eq!(versions[0].2, 1);
+    assert_eq!(
+        std::fs::read(versions[0].3.as_ref().unwrap()).unwrap(),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        versions[1],
+        ("44_7_document_v1".into(), "61".into(), 0, None)
+    );
+    let current: (String, String, i32, i64) = sqlx::query_as(
+        "SELECT id,telegram_file_id,downloaded,(SELECT COUNT(*) FROM message_versions) FROM media",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(current, ("44_7_document_v2".into(), "62".into(), 1, 2));
+}
+
+#[tokio::test]
+async fn rejected_media_version_leaves_the_original_intact() {
+    let (_, pool, _dir, a) = setup().await;
+    let mut m = message(7);
+    m.document = Some(Document {
+        id: 99,
+        name: "old".into(),
+        size: 3,
+        mime_type: "application/octet-stream".into(),
+    });
+    let mut client = Transport::new(vec![m.clone()]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER reject_version BEFORE INSERT ON media_versions BEGIN SELECT RAISE(ABORT,'test'); END")
+        .execute(&pool).await.unwrap();
+    m.document.as_mut().unwrap().id = 100;
+    m.edit_date = Some(time() + TimeDelta::hours(1));
+    m.text = "replacement".into();
+    let transfers = client.transfers;
+    assert!(matches!(
+        a.listener()
+            .dispatch(&mut client, &user(44), Update::Edit(m), time())
+            .await,
+        Err(Error::Database)
+    ));
+    assert_eq!(client.transfers, transfers);
+    let row: (String,String,i64) = sqlx::query_as(
+        "SELECT telegram_file_id,(SELECT text FROM messages),(SELECT COUNT(*) FROM message_versions) FROM media"
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(row, ("99".into(), "item 7".into(), 0));
+}
+
+#[tokio::test]
+async fn recovery_keeps_prepared_formatting_without_moving_the_cursor() {
+    let (_, pool, _dir, a) = setup().await;
+    let mut client = Transport::new(vec![message(10)]);
+    a.sweep(&mut client, time(), 2.try_into().unwrap())
+        .await
+        .unwrap();
+    let span = serde_json::json!({"type": "bold", "offset": 0, "length": 4});
+    client.formatting.entities.push(span.clone());
+    let saved = a
+        .prepare_recovery(44, message(7), &mut client)
+        .await
+        .unwrap();
+    client.formatting.entities.clear();
+    a.recover(44, &[saved], time()).await.unwrap();
+    let (raw, cursor, count): (String, i64, i32) = sqlx::query_as(
+        "SELECT raw_data,last_message_id,message_count FROM messages JOIN sync_status USING(account_id,chat_id)
+        WHERE messages.id=7 AND account_id=1 AND chat_id=44"
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&raw).unwrap()["entities"][0],
+        span
+    );
+    assert_eq!((cursor, count), (10, 1));
+}
+
+#[tokio::test]
+async fn file_prepared_before_a_live_edit_remains_reachable_in_history() {
+    let (_, pool, _dir, archive) = setup().await;
+    let file = |id, size| Document {
+        id,
+        name: "draft.bin".into(),
+        size,
+        mime_type: "application/octet-stream".into(),
+    };
+    let mut client = Transport::new(vec![]);
+    let prepared = archive
+        .prepare_recovery(
+            44,
+            Message {
+                document: Some(file(60, 3)),
+                ..message(7)
+            },
+            &mut client,
+        )
+        .await
+        .unwrap();
+    // The backup has the bytes but has not written its batch. The listener
+    // sees a newer revision first and takes the original storage ID.
+    client.transfers = 0; // The first transfer returns a single byte.
+    let edited = time() + TimeDelta::seconds(10);
+    archive
+        .listener()
+        .dispatch(
+            &mut client,
+            &user(44),
+            Update::Edit(Message {
+                document: Some(file(61, 1)),
+                edit_date: Some(edited),
+                text: "final".into(),
+                ..message(7)
+            }),
+            edited,
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        archive
+            .recover(44, std::slice::from_ref(&prepared), edited)
+            .await
+            .unwrap();
+    }
+    let current: (String, String, String) = sqlx::query_as(
+        "SELECT telegram_file_id,text,file_path FROM media JOIN messages USING(account_id,chat_id)
+         WHERE messages.id=7 AND media.message_id=7",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((current.0.as_str(), current.1.as_str()), ("61", "final"));
+    assert_eq!(std::fs::read(current.2).unwrap(), [1]);
+    let previous: Vec<String> = sqlx::query_scalar(
+        "SELECT file_path FROM media_versions WHERE account_id=1 AND chat_id=44
+         AND message_id=7 AND telegram_file_id='60' AND downloaded=1",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(previous.len(), 1);
+    assert_eq!(std::fs::read(&previous[0]).unwrap(), [1, 2, 3]);
 }
 
 #[tokio::test]
@@ -1111,4 +1344,493 @@ async fn restore_broken_managed_link_from_another_shard() {
             .unwrap(),
         1
     );
+}
+
+#[tokio::test]
+async fn forum_rpc_failures_keep_history_and_retry_short_documents_after_live_insert() {
+    let (_, pool, _dir, a) = setup().await;
+    let mut row = message(7);
+    row.document = Some(Document {
+        id: 123,
+        name: "scan.bin".into(),
+        size: 10,
+        mime_type: "application/octet-stream".into(),
+    });
+    let mut client = Transport::new(vec![row, message(9)]);
+    client.forum = true;
+    a.listener()
+        .dispatch(&mut client, &user(44), Update::New(message(7)), time())
+        .await
+        .unwrap();
+    client.metadata = Some(ta_backup::HistoryMetadata {
+        raw: serde_json::json!({"entities":[]}),
+        pinned: true,
+        ..Default::default()
+    });
+    a.sweep(&mut client, time(), 2.try_into().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        (client.topic_calls, client.pin_calls, client.transfers),
+        (2, 1, 3)
+    );
+    let state: (i64, i64, i32, String) = sqlx::query_as(
+        "SELECT s.last_message_id,m.file_size,m.downloaded,m.telegram_file_id FROM sync_status s
+         JOIN media m ON m.account_id=s.account_id AND m.chat_id=s.chat_id
+         WHERE s.chat_id=44 AND m.message_id=7",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, (9, 10, 0, "123".into()));
+}
+
+#[tokio::test]
+async fn live_replacement_retains_video_type_and_dimensions() {
+    let (_, pool, _dir, a) = setup().await;
+    let video = |id| Message {
+        edit_date: (id == 62).then(|| time() + TimeDelta::seconds(5)),
+        document: Some(Document {
+            id,
+            name: "clip.mp4".into(),
+            size: 3,
+            mime_type: "video/mp4".into(),
+        }),
+        ..message(7)
+    };
+    let fields = |id| {
+        Some(ta_backup::HistoryMetadata {
+            raw: serde_json::json!({"entities":[]}),
+            media: Some(ta_backup::MediaMetadata {
+                kind: "video",
+                file_id: Some(id),
+                width: Some(640),
+                height: Some(360),
+                duration: Some(7),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    };
+    let mut client = Transport::new(vec![video(61)]);
+    client.metadata = fields(61);
+    a.sweep(&mut client, time(), 2.try_into().unwrap())
+        .await
+        .unwrap();
+    client.metadata = fields(62);
+    a.listener()
+        .dispatch(
+            &mut client,
+            &user(44),
+            Update::Edit(video(62)),
+            time() + TimeDelta::seconds(6),
+        )
+        .await
+        .unwrap();
+    let state: (String, String, i32, i32, i32, i32) = sqlx::query_as(
+        "SELECT id,type,width,height,duration,downloaded FROM media WHERE telegram_file_id='62'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        state,
+        ("44_7_video_v1".into(), "video".into(), 640, 360, 7, 1)
+    );
+}
+
+fn fields(raw: serde_json::Value) -> Option<ta_backup::HistoryMetadata> {
+    Some(ta_backup::HistoryMetadata {
+        raw,
+        ..Default::default()
+    })
+}
+
+fn doc(id: i64, size: u64) -> Document {
+    Document {
+        id,
+        name: "scan.pdf".into(),
+        size,
+        mime_type: "application/pdf".into(),
+    }
+}
+
+#[tokio::test]
+async fn recovery_keeps_history_metadata_and_rejects_another_scope() {
+    let (db, pool, dir, a) = setup().await;
+    let mut client = Transport::new(vec![]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    client.metadata = Some(ta_backup::HistoryMetadata {
+        raw: serde_json::json!({"entities": []}),
+        top: Some(3),
+        sender: Some(ta_backup::SenderProfile {
+            first: Some("Profiled".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let prepared = a
+        .prepare_recovery(44, message(7), &mut client)
+        .await
+        .unwrap();
+    // Another chat or another account must not receive the prepared row.
+    let b = Archive::open(db, dir.path().into(), 55, 2, "Second")
+        .await
+        .unwrap();
+    for result in [
+        a.recover(45, std::slice::from_ref(&prepared), time()).await,
+        b.recover(44, std::slice::from_ref(&prepared), time()).await,
+    ] {
+        assert!(matches!(result, Err(Error::Invalid)));
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    a.recover(44, &[prepared], time()).await.unwrap();
+    let row: (Option<i64>, String) = sqlx::query_as(
+        "SELECT reply_to_top_id,(SELECT first_name FROM users WHERE id=44) FROM messages WHERE id=7",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row, (Some(3), "Profiled".into()));
+}
+
+#[tokio::test]
+async fn partial_live_reactions_never_remove_omitted_reactions() {
+    let (_, pool, _dir, a) = setup().await;
+    let mut client = Transport::new(vec![Message {
+        reactions: Some(vec![("x".into(), 2)]),
+        ..message(7)
+    }]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let chat = user(44);
+    let mut live = a.listener();
+    let partial = |reactions: Vec<(String, i32)>, sec| {
+        let message = Message {
+            reactions: Some(reactions),
+            edit_date: Some(time() + TimeDelta::seconds(sec)),
+            ..message(7)
+        };
+        if sec == 1 {
+            Update::New(message)
+        } else {
+            Update::Edit(message)
+        }
+    };
+    for (reactions, sec) in [(vec![], 1), (vec![("y".into(), 1)], 2)] {
+        client.metadata = Some(ta_backup::HistoryMetadata {
+            raw: serde_json::json!({"entities": []}),
+            reactions_min: true,
+            ..Default::default()
+        });
+        let at = time() + TimeDelta::seconds(sec);
+        live.dispatch(&mut client, &chat, partial(reactions, sec), at)
+            .await
+            .unwrap();
+        live.flush(at).await.unwrap();
+    }
+    let active = || {
+        sqlx::query_as::<_, (String, i32)>(
+            "SELECT emoji,count FROM reactions WHERE removed_at IS NULL ORDER BY emoji",
+        )
+        .fetch_all(&pool)
+    };
+    assert_eq!(active().await.unwrap(), [("x".into(), 2)]);
+    // A complete empty snapshot still clears the set.
+    let at = time() + TimeDelta::seconds(3);
+    live.dispatch(&mut client, &chat, Update::Reactions(7, vec![]), at)
+        .await
+        .unwrap();
+    live.flush(at).await.unwrap();
+    assert!(active().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn live_custom_reactions_register_their_documents() {
+    let (_, pool, _dir, a) = setup().await;
+    let mut client = Transport::new(vec![]);
+    let chat = user(44);
+    let mut live = a.listener();
+    let edited = Message {
+        reactions: Some(vec![("custom_124".into(), 1)]),
+        edit_date: Some(time() + TimeDelta::seconds(1)),
+        ..message(7)
+    };
+    for event in [
+        Update::New(Message {
+            reactions: Some(vec![("custom_123".into(), 1)]),
+            ..message(7)
+        }),
+        Update::Edit(edited),
+        Update::Reactions(7, vec![("custom_125".into(), 2)]),
+    ] {
+        live.dispatch(&mut client, &chat, event, time())
+            .await
+            .unwrap();
+        live.flush(time()).await.unwrap();
+    }
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT document_id FROM custom_emoji ORDER BY 1")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ids, [123, 124, 125]);
+}
+
+#[tokio::test]
+async fn live_edit_adds_the_first_attachment_without_a_media_version() {
+    let (_, pool, _dir, a) = setup().await;
+    let mut client = Transport::new(vec![message(7)]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    client.transfers = 1; // The next transfer is complete.
+    a.listener()
+        .dispatch(
+            &mut client,
+            &user(44),
+            Update::Edit(Message {
+                document: Some(doc(70, 3)),
+                edit_date: Some(time() + TimeDelta::seconds(1)),
+                ..message(7)
+            }),
+            time() + TimeDelta::seconds(2),
+        )
+        .await
+        .unwrap();
+    let row: (String, i32, i64) = sqlx::query_as(
+        "SELECT telegram_file_id,downloaded,(SELECT COUNT(*) FROM media_versions) FROM media",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row, ("70".into(), 1, 0));
+    assert_eq!(client.transfers, 2);
+}
+
+#[tokio::test]
+async fn redelivered_replacement_completes_a_pending_transfer_once() {
+    let (_, pool, _dir, a) = setup().await;
+    let attachment = |id, sec| Message {
+        edit_date: (sec != 0).then(|| time() + TimeDelta::seconds(sec)),
+        document: Some(doc(id, 3)),
+        ..message(7)
+    };
+    let mut client = Transport::new(vec![attachment(60, 0)]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    client.transfers = 0; // The first transfer is short.
+    let mut live = a.listener();
+    for _ in 0..3 {
+        live.dispatch(
+            &mut client,
+            &user(44),
+            Update::Edit(attachment(61, 10)),
+            time() + TimeDelta::hours(1),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(client.transfers, 2);
+    let row: (String, i32, i64) = sqlx::query_as(
+        "SELECT telegram_file_id,downloaded,(SELECT COUNT(*) FROM media_versions) FROM media",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row, ("61".into(), 1, 1));
+}
+
+#[tokio::test]
+async fn replacement_completion_keys_metadata_by_the_document() {
+    let (_, pool, _dir, a) = setup().await;
+    let media = |file_id| ta_backup::HistoryMetadata {
+        raw: serde_json::json!({"entities": []}),
+        media: Some(ta_backup::MediaMetadata {
+            kind: "document",
+            file_id,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let attachment = |id, sec| Message {
+        edit_date: (sec != 0).then(|| time() + TimeDelta::seconds(sec)),
+        document: Some(doc(id, 1)),
+        ..message(7)
+    };
+    let mut client = Transport::new(vec![attachment(61, 0)]);
+    client.metadata = Some(media(Some(61)));
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let mut live = a.listener();
+    // An explicit metadata ID must name the transferred document.
+    client.metadata = Some(media(Some(99)));
+    assert!(matches!(
+        live.dispatch(
+            &mut client,
+            &user(44),
+            Update::Edit(attachment(62, 5)),
+            time()
+        )
+        .await,
+        Err(Error::Invalid)
+    ));
+    client.metadata = Some(media(None));
+    live.dispatch(
+        &mut client,
+        &user(44),
+        Update::Edit(attachment(62, 5)),
+        time(),
+    )
+    .await
+    .unwrap();
+    let row: (String, i32) =
+        sqlx::query_as("SELECT telegram_file_id,downloaded FROM media WHERE message_id=7")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(row, ("62".into(), 1));
+}
+
+#[tokio::test]
+async fn stored_names_reuse_files_only_for_the_same_document() {
+    let (_, pool, _dir, a) = setup().await;
+    let named = |name: &str| ta_backup::HistoryMetadata {
+        raw: serde_json::json!({"entities": []}),
+        media: Some(ta_backup::MediaMetadata {
+            kind: "document",
+            name: Some(name.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut client = Transport::new(vec![]);
+    client.transfers = 1; // Every transfer below is complete.
+    for (id, name) in [
+        (80, "80_legacy.pdf"),
+        (81, "80_legacy.pdf"),
+        (82, "scan.pdf"),
+        (83, "83_bad\0name.pdf"),
+    ] {
+        client.messages.push(Message {
+            document: Some(doc(id, 3)),
+            ..message(id)
+        });
+        client.metadata = Some(named(name));
+        a.sweep(&mut client, time(), 1.try_into().unwrap())
+            .await
+            .unwrap();
+    }
+    // Each document has its own transfer. None reuses another's bytes.
+    assert_eq!(client.transfers, 5);
+    let names: Vec<String> = sqlx::query_scalar("SELECT file_name FROM media ORDER BY message_id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        names,
+        ["80_legacy.pdf", "81_scan.pdf", "82_scan.pdf", "83_scan.pdf"]
+    );
+}
+
+#[tokio::test]
+async fn hidden_replacements_keep_every_distinct_block_tree() {
+    let (_, pool, _dir, a) = setup().await;
+    let tree = |n: i32| serde_json::json!({"entities": [], "rich_message": {"blocks": [{"type": "text", "n": n}]}});
+    let hidden = |n| ta_backup::HistoryMetadata {
+        raw: tree(n),
+        hidden: true,
+        ..Default::default()
+    };
+    let attachment = |id, sec| Message {
+        edit_date: (sec != 0).then(|| time() + TimeDelta::seconds(sec)),
+        document: Some(doc(id, 1)),
+        ..message(7)
+    };
+    let mut client = Transport::new(vec![attachment(60, 0)]);
+    client.metadata = Some(hidden(0));
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let mut live = a.listener();
+    for n in 1..=3 {
+        client.metadata = Some(hidden(n));
+        live.dispatch(
+            &mut client,
+            &user(44),
+            Update::Edit(attachment(60 + i64::from(n), i64::from(n))),
+            time() + TimeDelta::hours(1),
+        )
+        .await
+        .unwrap();
+    }
+    let trees: Vec<String> =
+        sqlx::query_scalar("SELECT rich_message FROM message_versions ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let trees: Vec<serde_json::Value> = trees
+        .iter()
+        .map(|t| serde_json::from_str(t).unwrap())
+        .collect();
+    assert_eq!(
+        trees,
+        (0..3)
+            .map(|n| tree(n)["rich_message"].clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn delayed_history_preview_never_becomes_the_latest_snapshot() {
+    let (_, pool, _dir, a) = setup().await;
+    let preview = |url: &str| fields(serde_json::json!({"entities": [], "webpage": {"url": url}}));
+    let mut client = Transport::new(vec![message(7)]);
+    let mut live = a.listener();
+    let chat = user(44);
+    client.metadata = preview("x");
+    live.dispatch(&mut client, &chat, Update::New(message(7)), time())
+        .await
+        .unwrap();
+    let newer = time() + TimeDelta::seconds(10);
+    client.metadata = preview("b");
+    live.dispatch(
+        &mut client,
+        &chat,
+        Update::Edit(Message {
+            edit_date: Some(newer),
+            ..message(7)
+        }),
+        newer,
+    )
+    .await
+    .unwrap();
+    // The sweep buffered preview A before the listener stored B.
+    client.observations = vec![time() + TimeDelta::seconds(5)];
+    client.metadata = preview("a");
+    a.sweep(
+        &mut client,
+        time() + TimeDelta::seconds(20),
+        1.try_into().unwrap(),
+    )
+    .await
+    .unwrap();
+    let payloads: Vec<String> =
+        sqlx::query_scalar("SELECT payload FROM message_snapshots ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let urls: Vec<serde_json::Value> = payloads
+        .iter()
+        .map(|p| serde_json::from_str::<serde_json::Value>(p).unwrap()["url"].clone())
+        .collect();
+    assert_eq!(urls, ["b"]);
 }

@@ -83,14 +83,13 @@ fn paths_preserve_empty_and_alias_precedence() {
     let c = Config::from_map([
         ("BACKUP_PATH", ""),
         ("SESSION_DIR", ""),
-        ("SESSION_NAME", ""),
         ("DATABASE_PATH", "x/../db"),
         ("DATABASE_DIR", "unused"),
         ("DB_PATH", "other"),
     ])
     .unwrap();
     assert_eq!(c.backup_path, cwd);
-    assert_eq!(c.session_path, cwd);
+    assert_eq!(c.session_path, cwd.join("telegram_backup"));
     assert_eq!(c.database_path, cwd.join("db"));
     let c = Config::from_map([
         ("DATABASE_DIR", "store"),
@@ -132,6 +131,8 @@ fn dotenv_discovery_precedence_and_directory_creation() {
         fs::write("../telegram_archive/.env", "BATCH_SIZE=999").unwrap();
         assert_eq!(Config::from_env().unwrap().batch_size, 23);
         assert!(std::env::var_os("BATCH_SIZE").is_none());
+        assert_eq!(ta_config::environment::var("BATCH_SIZE").unwrap(), "23");
+        assert_eq!(ta_config::environment::var("ROOT").unwrap(), "process");
         return;
     }
     for scenario in ["valid", "invalid"] {

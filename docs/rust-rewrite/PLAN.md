@@ -11,19 +11,49 @@ Each row names its prerequisites. Work on independent rows can proceed together.
 | ID | Work and acceptance check | Needs | Status |
 | --- | --- | --- | --- |
 | A | Document the contracts and [test baseline](TESTS.md) | None | [Baseline recorded](https://github.com/GeiserX/Telegram-Archive/pull/676) |
-| B | Build the Cargo workspace and CI. Prove both comparators reject a planted difference | A | [Workspace](https://github.com/GeiserX/Telegram-Archive/pull/677) and [controls](https://github.com/GeiserX/Telegram-Archive/pull/678) tested. Expanded backup and viewer controls pending |
-| C | Parse the same environment and command arguments. Check account and folder filters | B | [Settings and schedules](https://github.com/GeiserX/Telegram-Archive/pull/680) tested. CLI integration pending |
-| D | Open, create and upgrade both databases. Compare schema, indexes and rows | B | [SQLite and PostgreSQL](https://github.com/GeiserX/Telegram-Archive/pull/681) passed migration comparisons from 022. Earlier revisions need Python |
-| E | Replay Telegram requests, login states, messages and media through a common client interface | B | Offline client tests and 173 conversion comparisons passed. CDN, QR login and MTProxy pending |
-| F | Check the existing viewer shell, assets, health, auth and account scope | C, D | [Account scope](https://github.com/GeiserX/Telegram-Archive/pull/679) tested. Integrated viewer checks in progress |
-| G | Compare lists, search, history, statistics, admin, exports and file responses | F | 626 checks passed in an integrated build on both databases, including JSON export, legacy data and OIDC. CI integration pending |
-| H | Check WebSocket updates, web push, webhooks, sessions and revocation | F | WebSocket and push registration comparisons passed on both databases. Live delivery pending |
-| I | Verify backup, listener, file recovery and scheduling against replayed traffic | C, D, E | Five synthetic SQLite checkpoints matched. Group coverage pending |
-| J | Compare Desktop import, merge, repair commands and exports on copies | C, D | Desktop JSON import persisted rows on both databases in synthetic tests. CLI integration in progress |
-| K | Exercise transcription jobs, callbacks, search and worker recovery | C, D | Provider mocks and SQLite queue recovery tested. Runtime integration pending |
-| L | Generate a demo with real media and check the viewer in dark mode | D, G, H, K | Generated 16 chats, 409 messages and 49 media rows. Desktop and mobile dark mode, album, video and voice playback passed |
-| M | Verify both images, the Python API bridge, performance and rollback | G, H, I, J, K, L | Candidate images and benchmarks in progress |
+| B | Build the Cargo workspace and CI. Prove both comparators reject a planted difference | A | [Workspace](https://github.com/GeiserX/Telegram-Archive/pull/677) and [controls](https://github.com/GeiserX/Telegram-Archive/pull/678) tested. An integrated build passed 858 default Rust tests and all 17 opt-in tests, including three merges across SQLite and PostgreSQL. The harness passed 73 tests and 39 subtests |
+| C | Parse the same environment and command arguments. Check account and folder filters | B | [Settings and schedules](https://github.com/GeiserX/Telegram-Archive/pull/680) tested. 87 command comparisons matched in an integrated build. CI integration pending |
+| D | Open, create and upgrade both databases. Compare schema, indexes and rows | B | [SQLite and PostgreSQL](https://github.com/GeiserX/Telegram-Archive/pull/681) passed migration comparisons from 022. Earlier revisions passed the same comparison on both databases |
+| E | Replay Telegram requests, login states, messages and media through a common client interface | B | [Native client and normalization](https://github.com/GeiserX/Telegram-Archive/pull/683) tested offline. CDN transfers, QR login and MTProxy have synthetic coverage. Live interoperability unverified |
+| F | Check the existing viewer shell, assets, health, auth and account scope | C, D | [Account scope](https://github.com/GeiserX/Telegram-Archive/pull/679) tested. Integrated viewer passed eight additional regression checks for pagination, calendar boundaries and socket events |
+| G | Compare lists, search, history, statistics, admin, exports and file responses | F | 650 checks passed in an integrated build on both databases, including JSON export, legacy data and OIDC. CI integration pending |
+| H | Check WebSocket updates, web push, webhooks, sessions and revocation | F | WebSocket and push registration comparisons passed on both databases. Both viewers delivered two committed PostgreSQL messages once each and 50 edits in order. Quiet inserts and a rolled-back transaction produced no frames. External Web Push delivery remains untested |
+| I | Verify backup, listener, file recovery and scheduling against replayed traffic | C, D, E | Ten fixtures matched 74 checkpoints across both databases, including a short live download recovered by a later sweep, shared files, group history, forums, channels and restart. Another 148 checks alternating Python and Rust at each restart matched all ten fixtures on both databases, starting with each writer. The production listener matched all 11 envelopes on SQLite and all 11 on PostgreSQL. Both listeners record unchanged reaction counts without adding a history row. A delayed native page cannot replace a newer observation during a handoff. A changed count retires its marker unless a finer receipt must keep the final nanoseconds |
+| J | Compare Desktop import, merge, repair commands and exports on copies | C, D | [Desktop import](https://github.com/GeiserX/Telegram-Archive/pull/686) persisted rows on both databases in synthetic tests. All 24 SQLite transfer checkpoints passed, including JSON recovery and multi-page HTML. For an overlapping HTML merge, the test checks the four stored messages and the two counters separately. Python 9.14.2 adds the two batch sizes and reports seven. Rust counts the four distinct messages |
+| K | Exercise transcription jobs, callbacks, search and worker recovery | C, D | Provider mocks, scheduled drains, recovery and concurrent queue limits passed on synthetic archives. SQLite and PostgreSQL returned the same job priorities. Live providers unverified. The listener keeps completed transcripts visible when a later download exceeds the duration limit. Only a backup sweep requests a missing file again |
+| L | Generate a demo with real media and check the viewer in dark mode | D, G, H, K | [Generator](https://github.com/GeiserX/Telegram-Archive/pull/684) produced 16 chats, 409 messages and 49 media rows. Desktop and mobile dark mode, album, video and voice playback passed. Both demos matched all 50 rendered media and export checks |
+| M | Verify both images, the Python API bridge, performance and rollback | G, H, I, J, K, L | Three release trials completed for local SQLite reads and a five-step replay. Offline library checks passed. Python reopened a copy migrated from 043 by Rust. The restored original and the migrated copy returned the same search count, message history and linked image bytes. Image builds pending |
 | N | Propose the Dockerfile, documentation and release switch in its own PR | M and full parity gate | Awaiting evidence |
+
+## Reviewed changes
+
+- [Initial capture, media and import](https://github.com/GeiserX/Telegram-Archive/pull/687) covers 4 reviewed changes. The initial backup replay passed the SQLite controls. File checks, demo generation and import recovery run in the workspace tests.
+- [Legacy upgrades and history](https://github.com/GeiserX/Telegram-Archive/pull/693) covers 4 reviewed changes. The migration comparison checks pre-account archives against Alembic. The replay also exercises edited attachments, cancellation, forum threads and PostgreSQL.
+
+### Contributor comparison
+
+[Alkaid's port](https://github.com/GeiserX/Telegram-Archive/pull/688) adds a separate application at the repository root. Its 728-file change leaves the Cargo workspace under `rust/` untouched. It starts from 9.13.0, removes Python and replaces the viewer template. The changes in [legacy upgrades](https://github.com/GeiserX/Telegram-Archive/pull/689), [downloads](https://github.com/GeiserX/Telegram-Archive/pull/690), [history](https://github.com/GeiserX/Telegram-Archive/pull/691) and [commands](https://github.com/GeiserX/Telegram-Archive/pull/692) stay together in the [workspace comparison](https://github.com/GeiserX/Telegram-Archive/pull/693).
+
+Two independent reviews and the 9.14.2 comparison of commit `f6c97c7` informed the selection. The external viewer differed at the first request in each of 24 scenarios across SQLite and PostgreSQL, leaving 626 later checks unexecuted. Differences included the page bytes, login cookies and denial responses. The PostgreSQL socket connection needed an explicit host. Of 87 command cases, 85 differed in output, status or file effects. Four of six transfer cases differed. Merge and media inspection passed.
+
+- Carry over Alkaid's two timeline switches, translations, hidden-message notice and corresponding query logic with the original authorship. Keep both switches off for existing installations. Apply them consistently to chat pages, polling and in-chat search. Keep the Unread folder visible. The Python viewer and shared template come first, followed by the native handlers and the same fixtures.
+- Keep the existing rule for incomplete media. Record a retryable row and continue archiving text. The alternate media-first drain can delay capture indefinitely and counts failed lookups toward the retry limit. Keep failed lookups separate from completed download attempts.
+- Keep the shipped Python applications and the parity suites through the release decision. The separate root runtime and unrelated template changes would prevent the same archive and frontend from serving as controls.
+
+### Upgrade verification
+
+Translate the five legacy names until v11 and report each translation. Collect process and dotenv input in `ta-config` and pass typed settings to consumers. Keep the loader independent of the archive, viewer and workers. Loading viewer settings must leave capture directories untouched.
+
+Check the 35 releases that introduced the 44 migration revisions, plus 9.14.2, with synthetic archives on SQLite and PostgreSQL. The public backup registry has Linux amd64 images for 34 of those 36 versions. Tags for 3.0.0 and 7.18.0 are missing. Check those source tags separately and identify any substitute image explicitly. The 7.18.1 tag has the same database and Alembic sources as 7.18.0.
+
+Compare every stored table and media file, view the upgraded archives and verify rollback to Python. Include an interrupted transaction, partial and missing downloads, unwritable storage, documented configurations and 30 combinations of setting names found in public issue reports. Use synthetic values throughout. Require two consecutive clean rounds and record each result here. Keep production data outside the harness and CI.
+
+### Upgrade and export decisions
+
+- On SQLite, measure foreign key violations by child and parent after accounting for the keys Alembic adds in 021. A 021 archive missing a declared key cannot carry a new violation into 022. Preserve existing orphan rows. Reject a rebuild that would silently weaken a standalone unique or partial index.
+- If a PostgreSQL restore has an unvalidated foreign key on a table being rebuilt, leave the archive untouched. Resolve and validate the restored key before retrying. A renamed unique key with the original columns remains eligible for the upgrade.
+- For an unstamped legacy archive, inspect individual media paths even when other tables indicate a later revision. A converted row can otherwise hide older paths in the same archive. Leave a stamped 013 archive unchanged at this step.
+- Viewer and command-line exports share the poster cache. A read-only cache can still supply posters. If a generated poster cannot be saved, include it in the export from memory. No shared system temporary cache is required.
 
 ## Release 10.0 prerequisites
 
@@ -62,11 +92,13 @@ Keep the workspace under `rust/` with one lockfile and the repository's GPL-3.0-
 
 Use [Tokio](https://docs.rs/tokio/1/) for I/O and [Serde](https://docs.rs/serde/1/) for typed wire records. Use [Axum](https://docs.rs/axum/0.8/axum/extract/ws/) with explicit error responses. Preserve missing fields, nulls, validation details, media ranges and cookie attributes. Resolve access before every account query, file read and subscription.
 
-Use [SQLx](https://docs.rs/sqlx/0.9/sqlx/) with separate SQLite and PostgreSQL queries where their types or search features differ. Check pre-Alembic databases against the entrypoint's detection rules through revision 018. Replay later migrations idempotently through 044. Reject unknown future revisions without changing the archive. Reopen Rust writes in Python and check both directions.
+Use [SQLx](https://docs.rs/sqlx/0.9/sqlx/) with separate SQLite and PostgreSQL queries where their types or search features differ. Check pre-Alembic databases against the entrypoint's detection rules through revision 018. Replay later migrations idempotently through 044. Reject unknown future revisions without changing the archive. Reopen Rust writes in Python and check both directions. Both writers remove reaction observation times for a chat in the same transaction that purges its messages. This keeps stale observations out of later imports without changing the schema or requiring trigger privileges. Python and Rust record a single receipt time per history page before processing attachments. Edit sync and resweeps record the time each response arrives.
 
-Keep [grammers](https://docs.rs/grammers-client/0.12/grammers_client/) behind an interface shared with a deterministic replay client. Use generated TL requests for operations the high-level client lacks. Test takeout, data center changes, CDN redirects, forum topics, reactions and reconnects separately. Never mark an incomplete file as archived. Preserve the original Telethon session and provide an explicit account migration flow with interactive authorization when required.
+Keep [grammers](https://docs.rs/grammers-client/0.12/grammers_client/) behind an interface shared with a deterministic replay client. Use generated TL requests for operations the high-level client lacks. Use ordinary history requests, as the Python backup does. It does not open a Takeout session. Test data center changes, CDN redirects, forum topics, reactions and reconnects separately. Never mark an incomplete file as archived. Preserve the original Telethon session for rollback. On the first start after the upgrade, build each account's native store once from its Telethon session, read from a private copy. New logins use a code or QR and any required second factor in a fresh native store. Match the account to the configured phone before capture, for imported and new logins alike.
 
-Use [reqwest](https://docs.rs/reqwest/0.13/reqwest/) for providers and [web-push](https://docs.rs/web-push/0.11/web_push/) for notifications. Use [image](https://docs.rs/image/0.25/image/) and FFmpeg for previews, and [qrcode](https://docs.rs/qrcode/0.14.1/qrcode/) for console login. Verify the five-field schedule against APScheduler before using [tokio-cron-scheduler](https://docs.rs/tokio-cron-scheduler/0.15/tokio_cron_scheduler/). Compare weekday numbering, time zones, daylight saving, coalescing and the one-hour grace period.
+Use reqwest for speech providers, webhooks and push delivery. Keep VAPID signing and payload encryption in the viewer, with offline tests against a simulated subscriber. Use TurboJPEG, Lanczos resampling, quality-80 WebP and FFmpeg to match the existing previews. Use qrcode for console login.
+
+Interpret five-field schedules in local wall time and keep execution and health timestamps in UTC. The scheduler implements APScheduler's weekday numbering, daylight saving behavior, coalescing and one-hour grace period directly. Its status check visits each repeated local time once, in UTC order.
 
 ## Differential tests
 
@@ -77,11 +109,48 @@ Use [reqwest](https://docs.rs/reqwest/0.13/reqwest/) for providers and [web-push
 5. Port the regression tests for account isolation, migration idempotence, data retention, failed downloads, access control, pagination, scheduling and recovery. Keep the full Python reference suite running. Check the Rust demo in Playwright with dark screenshots and playback assertions.
 6. Report case counts, skips and differences by fixture and backend. During development label partial runs with their scope. The release gate requires all cases, both databases, the ported tests and the browser checks to pass. Unexplained differences block release.
 
+## Measurements from the integrated build
+
+These are medians from three alternating trials of Python 3.14.7 and a Rust release build on the same shared macOS host. Each trial ran against a fresh copy of a synthetic SQLite archive. The viewer returned matching JSON for 600 timed requests per implementation across accounts, chats, messages and search. The offline replay includes process startup at each of five checkpoints. Each generator produced 16 chats, 409 messages and 49 media rows. Generator memory covers the parent process.
+
+| Measurement | Python | Rust |
+| --- | ---: | ---: |
+| Viewer startup | 657 ms | 21 ms |
+| Sequential viewer requests per second | 77.5 | 776.5 |
+| Peak viewer resident memory | 129.2 MiB | 22.5 MiB |
+| Five replay checkpoints | 7.007 s | 0.087 s |
+| Peak resident memory of a replay step | 146.9 MiB | 9.1 MiB |
+| Demo generation | 10.91 s | 6.23 s |
+| Peak generator resident memory | 167.6 MiB | 164.9 MiB |
+
+Each viewer trial used one loopback connection. The first request to each route warmed the application. We kept the operating system cache between trials. For each route the table shows median and 95th percentile latency in milliseconds over 150 requests per implementation.
+
+| Route | Python median | Python p95 | Rust median | Rust p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Accounts | 2.56 | 5.62 | 0.22 | 0.37 |
+| Chats | 11.63 | 27.90 | 0.97 | 1.47 |
+| Messages | 16.06 | 46.05 | 2.29 | 3.32 |
+| Search | 11.18 | 30.61 | 1.50 | 2.47 |
+
+The offline backup processed 0.71 checkpoints per second in Python and 57.34 in Rust, including process startup. These early results describe the measured fixtures. They exclude external Telegram traffic, live transcription, concurrent viewers and production archive sizes. Repeat the measurements on the release candidate before making capacity decisions.
+
+A separate debug test exercised the history writer with sparse 1 MiB and 128 MiB files. Two runs at each size used 17.8 to 18.2 MiB of peak resident memory. The test checked the file hash, a retry after a short transfer, and publication of the original file without an attachment-sized copy. It did not include network buffers.
+
+## Compatibility decisions for unusual archives
+
+- If two account rows have the same Telegram owner, search labels a sender with the oldest account, as account resolution does. Python search could select a different label depending on the database scan order.
+- Folder totals count only chats that still exist. An old SQLite archive can contain memberships for deleted chats. Upgrades retain those rows, and the viewer omits them from folder totals.
+- Export date bounds include the start and exclude the end for chat downloads. The archive command retains its inclusive end. SQLite values with trailing fractional zeros compare at the same boundary as shorter timestamps.
+- Export from a stable copy. If an attachment changes size during ZIP creation, Rust stops the export to avoid presenting an incomplete file as a successful download. Python can finish the ZIP using whatever bytes were available.
+- A numeric parent directory can share its name with a legacy chat ID. The path upgrade changes only the chat folder. PostgreSQL connections write UTC timestamps with the original schema defaults.
+- An invalid optional notification endpoint disables that delivery path and leaves live capture running. A successful webhook response acknowledges delivery even if its body ends early. Internal push uses a direct connection. A shared push token file must have private permissions.
+- A missing media mount defers cleanup of rows with files. Verification may replace a digest that describes the damaged file itself once a fresh download passes the size checks.
+
 ## Delivery and rollback
 
 Run formatting, Clippy with warnings denied, tests and comparisons on GitHub-hosted Ubuntu runners. Keep changes small enough for review. Use separate changelog fragments for concurrent changes and verify the combined tree before landing a batch.
 
-Build candidate images for Linux amd64 and arm64. Publish only versioned candidate image tags from a dedicated workflow. A matching Git tag would trigger the existing Python release workflows. Verify both image manifests and health checks.
+Build candidate images for Linux amd64 and arm64. Publish only `v10.0.0-rc.N` image tags from a dedicated workflow. Reserve version 10.0.0, the upgrade instructions and the release notes for a separate cutover PR that requires maintainer approval. A matching Git tag would trigger the existing Python release workflows. Verify both image manifests and health checks.
 
 Benchmark release binaries and Python on the same host and fixture copies. Record versions, row counts, media bytes, concurrency and cache state. Report startup time, median and p95 request latency, backup throughput and peak resident memory across repeated runs.
 

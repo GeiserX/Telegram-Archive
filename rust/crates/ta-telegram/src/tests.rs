@@ -633,57 +633,6 @@ fn chunk(bytes: Vec<u8>) -> Response {
 }
 
 #[tokio::test(start_paused = true)]
-async fn secondary_download_retries_the_same_chunk_after_flood_and_disconnect() {
-    let mock = Mock::new([]);
-    let mut attempts = [
-        rpc(420, "FLOOD_WAIT_3"),
-        Err(InvocationError::Io(io::ErrorKind::ConnectionReset.into())),
-        Ok(vec![7]),
-    ]
-    .into_iter();
-    let start = tokio::time::Instant::now();
-    let bytes = mock
-        .backup()
-        .secondary_chunk(2 * 512 * 1024, |index| {
-            assert_eq!(index, 2);
-            std::future::ready(attempts.next().unwrap().map(Some))
-        })
-        .await
-        .unwrap();
-    assert_eq!(bytes, [7]);
-    assert_eq!(start.elapsed(), Duration::from_secs(7));
-}
-
-#[tokio::test(start_paused = true)]
-async fn secondary_download_respects_one_shot_and_retry_limit() {
-    let mock = Mock::new([]);
-    for retry in [
-        Retry::ONCE,
-        Retry {
-            retries: 1,
-            ..Retry::default()
-        },
-    ] {
-        let start = tokio::time::Instant::now();
-        let mut calls = 0;
-        let result = mock
-            .backup()
-            .with_retry(retry)
-            .secondary_chunk(0, |_| {
-                calls += 1;
-                std::future::ready(rpc(420, "FLOOD_WAIT_3").map(Some))
-            })
-            .await;
-        assert!(matches!(result, Err(Error::Flood { seconds: 3, .. })));
-        assert_eq!(calls, retry.retries + 1);
-        assert_eq!(
-            start.elapsed(),
-            Duration::from_secs(3 * u64::from(retry.retries))
-        );
-    }
-}
-
-#[tokio::test(start_paused = true)]
 async fn download_migration_and_flood_retry_resume_same_chunk_without_clobber() {
     let root = tempfile::tempdir().unwrap();
     let dest = root.path().join("file");
@@ -973,4 +922,35 @@ async fn malformed_transport_and_lost_authorization_are_terminal() {
         mock.backup().dialog_filters().await,
         Err(Error::Unauthorized)
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_floods_are_local_to_one_reader_and_obey_retry_limits() {
+    let mock = Mock::new([
+        rpc(420, "FLOOD_WAIT_1"),
+        rpc(420, "FLOOD_WAIT_1"),
+        messages(vec![]),
+        rpc(420, "FLOOD_WAIT_1"),
+        messages(vec![]),
+        rpc(420, "FLOOD_WAIT_3"),
+    ]);
+    let ordinary = mock.backup();
+    let start = tokio::time::Instant::now();
+    ordinary
+        .with_short_floods(1)
+        .history(chat(), 3, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(2));
+    ordinary.history(chat(), 3, None, 10).await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(4));
+    assert!(matches!(
+        ordinary
+            .with_retry(Retry::ONCE)
+            .with_short_floods(5)
+            .history(chat(), 3, None, 10)
+            .await,
+        Err(Error::Flood { seconds: 3, .. })
+    ));
+    assert_eq!(start.elapsed(), Duration::from_secs(4));
 }

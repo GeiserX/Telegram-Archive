@@ -7,11 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Default, Clone)]
 pub struct Capabilities {
     pub revision: Option<String>,
-    /// Diagnostic only. The Python entrypoint cannot infer beyond 018.
+    /// Entrypoint estimate capped at 018. Requires independent layout validation.
     pub legacy_revision: Option<&'static str>,
     pub messages_fts: bool,
     pub transcripts_fts: bool,
-    columns: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) columns: BTreeMap<String, BTreeSet<String>>,
     indexes: BTreeSet<String>,
     keys: BTreeMap<String, Vec<String>>,
 }
@@ -114,7 +114,7 @@ impl Session<'_> {
         Ok(())
     }
 
-    async fn read_revision(&mut self) -> Result<Option<String>> {
+    pub(super) async fn read_revision(&mut self) -> Result<Option<String>> {
         const READ: &str = "SELECT version_num FROM alembic_version LIMIT 2";
         let stamps: Vec<String> = match self {
             Self::Sqlite(c) => sqlx::query_scalar(READ).fetch_all(&mut **c).await?,

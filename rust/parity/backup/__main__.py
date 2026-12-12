@@ -10,9 +10,12 @@ import re
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+from . import postgres
 
 REFERENCE = [sys.executable, "-B", "-m", "rust.parity.backup.reference"]
 DEFAULT_FIXTURE = Path(__file__).with_name("fixtures") / "history.json"
@@ -25,14 +28,17 @@ def encode(value):
 
 
 def cell(column, value, root):
-    if isinstance(value, bytes):
+    if isinstance(value, datetime):
+        return {"timestamp": value.isoformat(timespec="microseconds")}
+    if isinstance(value, (bytes, memoryview)):
         return {"blob": value.hex()}
     if column == "file_path" and isinstance(value, str) and value.startswith(f"{root}/"):
         return {"under_root": value.removeprefix(f"{root}/")}
     return value
 
 
-def rows(root, refs):
+@contextmanager
+def sqlite_tables(root):
     database = root / DATABASE
     if database.is_symlink() or not database.is_file():
         raise ValueError(f"expected regular {DATABASE}")
@@ -42,9 +48,18 @@ def rows(root, refs):
             SELECT name FROM pragma_table_list
             WHERE schema='main' AND type='table' AND name NOT GLOB 'sqlite_*'
         """)
-        for (table,) in tables:
-            quoted = table.replace('"', '""')
-            cursor = db.execute(f'SELECT * FROM "{quoted}"')
+
+        def read():
+            for (table,) in tables:
+                quoted = table.replace('"', '""')
+                yield table, db.execute(f'SELECT * FROM "{quoted}"')
+
+        yield read()
+
+
+def rows(root, refs, socket=None):
+    with postgres.tables(socket, root.name) if socket else sqlite_tables(root) as tables:
+        for table, cursor in tables:
             columns = [field[0] for field in cursor.description]
             yield encode(["columns", table, sorted(columns)])
             for row in cursor:
@@ -69,7 +84,7 @@ def entries(root):
             yield from entries(child)
 
 
-def disk(root):
+def disk(root, socket=None):
     for path in entries(root):
         name = path.relative_to(root).as_posix()
         if path.is_symlink():
@@ -78,19 +93,27 @@ def disk(root):
             yield encode(["directory", name])
         elif not path.is_file():
             raise ValueError(f"unexpected file type at {name}")
-        elif name not in {DATABASE, DATABASE + "-wal", DATABASE + "-shm"}:
+        elif socket or name not in {DATABASE, DATABASE + "-wal", DATABASE + "-shm"}:
             with path.open("rb") as stream:
                 yield encode(["sha256", name, hashlib.file_digest(stream, "sha256").hexdigest()])
 
 
-def snapshot(root, trace, refs):
-    return sorted(rows(root, refs)) + sorted(disk(root)) + [encode(["traffic", request]) for request in trace]
+def snapshot(root, trace, refs, socket=None):
+    return (
+        sorted(rows(root, refs, socket))
+        + sorted(disk(root, socket))
+        + [encode(["traffic", request]) for request in trace]
+    )
 
 
-def run(command, fixture, index, root, refs):
+def run(command, fixture, index, root, refs, socket=None):
+    env = {"HOME": str(root), "PATH": os.defpath, "TZ": "UTC", "PYTHON_DOTENV_DISABLED": "1"}
+    if command == REFERENCE and "PYTHONPATH" in os.environ:
+        env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+    extra = ["--pg-socket", str(socket)] if socket else []
     result = subprocess.run(
-        [*command, "--fixture", str(fixture), "--step", str(index), "--root", str(root)],
-        env={"HOME": str(root), "PATH": os.defpath, "TZ": "UTC", "PYTHON_DOTENV_DISABLED": "1"},
+        [*command, "--fixture", str(fixture), "--step", str(index), "--root", str(root), *extra],
+        env=env,
         stdout=subprocess.PIPE,
         check=True,
         timeout=120,
@@ -98,38 +121,60 @@ def run(command, fixture, index, root, refs):
     trace = json.loads(result.stdout)
     if not isinstance(trace, list):
         raise ValueError("expected a JSON request array on stdout")
-    return snapshot(root, trace, refs)
+    return snapshot(root, trace, refs, socket)
 
 
-def compare(fixture, candidate):
+def compare(fixture, candidate, backend="sqlite"):
     data = json.loads(fixture.read_bytes())
     if data["version"] != 1 or not data["steps"]:
         raise ValueError("expected a nonempty version 1 replay")
     failures = 0
-    with TemporaryDirectory() as tmp:
+    pg = backend == "postgres"
+    with (
+        TemporaryDirectory(dir="/tmp" if pg else None) as tmp,
+        postgres.cluster(Path(tmp).resolve()) if pg else nullcontext() as socket,
+    ):
         left, right = (Path(tmp).resolve() / name for name in ("reference", "candidate"))
         left.mkdir()
         right.mkdir()
         left_refs, right_refs = {}, {}
         for index, step in enumerate(data["steps"]):
-            label = f"sqlite/{fixture.name}/{step['name']}"
+            label = f"{backend}/{fixture.name}/{step['name']}"
             print(f"Running {label}", flush=True)
-            expected = run(REFERENCE, fixture, index, left, left_refs)
-            actual = run(candidate, fixture, index, right, right_refs)
+            expected = run(REFERENCE, fixture, index, left, left_refs, socket)
+            actual = run(candidate, fixture, index, right, right_refs, socket)
             if expected != actual:
                 failures += 1
                 print(*difflib.unified_diff(expected, actual, "python", label, n=1, lineterm=""), sep="\n")
-    print(f"Partial SQLite replay, {len(data['steps'])} checkpoints, {failures} different, 0 skipped")
+    print(f"Partial {backend} replay, {len(data['steps'])} checkpoints, {failures} different, 0 skipped")
     return int(bool(failures))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fixture", type=Path, default=DEFAULT_FIXTURE)
+    parser.add_argument("--backend", choices=["sqlite", "postgres", "both"], default="sqlite")
+    fixtures = parser.add_mutually_exclusive_group()
+    fixtures.add_argument("--fixture", type=Path, default=DEFAULT_FIXTURE)
+    fixtures.add_argument("--all", action="store_true", help="run every bundled fixture")
     parser.add_argument("--candidate", type=Path, help="offline executable (default runs Python twice)")
     args = parser.parse_args()
     candidate = [str(args.candidate.resolve())] if args.candidate else REFERENCE
-    return compare(args.fixture.resolve(), candidate)
+    paths = [args.fixture]
+    if args.all:
+        # glob suppresses directory scan errors. Never pass a comparison with zero replays.
+        paths = sorted(path for path in DEFAULT_FIXTURE.parent.iterdir() if path.match("*.json"))
+        if not paths:
+            parser.error("no bundled replay fixtures found")
+    backends = ["sqlite", "postgres"] if args.backend == "both" else [args.backend]
+    if args.candidate:
+        for path in paths:
+            if "dialog" in json.loads(path.read_bytes()):
+                for backend in backends:
+                    print(f"Checking Python controls for {backend}/{path.name}", flush=True)
+                    if compare(path.resolve(), REFERENCE, backend):
+                        return 1
+    failures = sum(compare(path.resolve(), candidate, backend) for backend in backends for path in paths)
+    return int(bool(failures))
 
 
 if __name__ == "__main__":

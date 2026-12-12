@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "owner": 101,
+  "peer": 7,
+  "history": [
+    {"id": 1, "date": "2025-08-01T09:00:00Z", "text": "First copy",
+     "document": {"id": 12345, "name": "test.bin", "hex": "010203"}},
+    {"id": 2, "date": "2025-08-01T10:00:00Z", "text": "Second copy",
+     "document": {"id": 12345, "name": "test.bin", "hex": "010203"}}
+  ],
+  "steps": [
+    {"name": "shared-file", "now": "2025-08-01T09:01:00Z", "through": 1},
+    {"name": "reuse-on-delivery", "now": "2025-08-01T10:01:00Z", "updates": [{"kind": "new", "id": 2}]},
+    {"name": "overlap", "now": "2025-08-01T11:00:00Z", "through": 2}
+  ]
+}

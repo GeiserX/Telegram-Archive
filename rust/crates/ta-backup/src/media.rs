@@ -3,7 +3,7 @@ use crate::{Archive, Client, Document, Error, Message, Result};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -66,6 +66,22 @@ fn filename(doc: &Document) -> String {
     format!("{prefix}{stem}{suffix}")
 }
 
+/// A stored name may locate an existing file only when it names this
+/// document. Both Python shapes carry the ID: `<id>_<name>` and `<id>.<ext>`.
+/// Reject anything a filesystem could refuse or resolve elsewhere.
+fn stored(name: &str, doc: &Document) -> bool {
+    let scoped = name
+        .strip_prefix(&doc.id.to_string())
+        .is_some_and(|rest| rest.len() > 1 && rest.starts_with(['_', '.']));
+    scoped
+        && name.len() <= 255
+        && !name.ends_with(['.', ' '])
+        && !name
+            .chars()
+            .any(|c| (c as u32) < 32 || "/\\<>:\"|?*".contains(c))
+        && Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
+}
+
 pub(super) fn disk_size(root: &Path) -> u64 {
     fs::read_dir(root)
         .into_iter()
@@ -105,8 +121,20 @@ fn inspect(path: &Path, base: &Path, minimum: u64) -> Result<Option<(String, i64
     if file.metadata()?.len() < minimum {
         return Ok(None);
     }
+    // sha2 0.11 no longer implements io::Write, so feed the hasher by hand.
     let mut digest = Sha256::new();
-    let size = std::io::copy(&mut file, &mut digest)?;
+    let mut size: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        digest.update(&buf[..n]);
+        size += n as u64;
+    }
     Ok(Some((
         hex::encode(digest.finalize()),
         size.try_into().map_err(|_| Error::Storage)?,
@@ -257,11 +285,15 @@ impl Archive {
         chat: i64,
         message: &Message,
         tries: usize,
+        stored_name: Option<&str>,
     ) -> Result<Option<FileRecord>> {
         let Some(doc) = &message.document else {
             return Ok(None);
         };
-        let name = filename(doc);
+        // Fall back to the ID-scoped name when the stored one is unusable.
+        let name = stored_name
+            .filter(|name| stored(name, doc))
+            .map_or_else(|| filename(doc), str::to_owned);
         let root = self.media.clone();
         let size = doc.size;
         let (dest, existing) = tokio::task::spawn_blocking(move || {

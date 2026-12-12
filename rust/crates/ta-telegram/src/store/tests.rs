@@ -186,3 +186,27 @@ async fn checkpoints_replace_merge_and_roll_back_atomically() {
     let store = open(&dir, false).await.unwrap();
     assert_eq!(store.updates_state().await.unwrap(), expected);
 }
+
+#[tokio::test]
+async fn reverse_lookup_tracks_refresh_and_rejects_ambiguous_dc_addresses() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(&root.path().join("fresh"), true).await.unwrap();
+    let mut dc = DcOption {
+        id: 42,
+        ipv4: "192.0.2.1:443".parse().unwrap(),
+        ipv6: "[2001:db8::1]:443".parse().unwrap(),
+        auth_key: None,
+    };
+    let target = SocketAddr::V4(dc.ipv4);
+    assert_eq!(store.dc_for(target), None);
+    store.set_dc_option(&dc).await.unwrap();
+    assert_eq!(store.dc_for(target), Some(42));
+    assert_eq!(store.dc_for(SocketAddr::V6(dc.ipv6)), Some(42));
+    dc.id = 43;
+    store.set_dc_option(&dc).await.unwrap();
+    assert_eq!(store.dc_for(target), None);
+    dc.ipv4.set_port(444);
+    store.set_dc_option(&dc).await.unwrap();
+    assert_eq!(store.dc_for(target), Some(42));
+    assert_eq!(store.dc_for(SocketAddr::V4(dc.ipv4)), Some(43));
+}
