@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "owner": 301,
+  "peer": 401,
+  "history": [
+    {"id": 1, "date": "2025-05-01T09:00:00Z", "text": "Shared peer"},
+    {"id": 2, "date": "2025-05-01T09:01:00Z", "text": "Owner reply", "out": true, "reply_to": 1},
+    {"id": 3, "date": "2025-05-01T09:02:00Z", "text": "Document",
+     "document": {"id": 502, "name": "shared.bin", "hex": "fffdfc00"}}
+  ],
+  "steps": [
+    {"name": "first-owner", "now": "2025-05-02T00:00:00Z", "through": 2},
+    {"name": "second-owner", "owner": 302, "account": 2, "now": "2025-05-02T01:00:00Z", "through": 3},
+    {"name": "second-only", "owner": 302, "account": 2, "now": "2025-05-02T02:00:00Z", "updates": [
+      {"kind": "edit", "id": 1, "text": "Second copy", "edit_date": "2025-05-01T10:00:00Z"},
+      {"kind": "reaction", "id": 1, "emoji": "✅", "count": 2},
+      {"kind": "delete", "id": 2}
+    ]},
+    {"name": "first-resumes", "now": "2025-05-02T03:00:00Z", "through": 3},
+    {"name": "second-resumes", "owner": 302, "account": 2, "now": "2025-05-02T04:00:00Z", "through": 3}
+  ]
+}

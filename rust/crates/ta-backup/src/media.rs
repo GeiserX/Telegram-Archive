@@ -257,11 +257,18 @@ impl Archive {
         chat: i64,
         message: &Message,
         tries: usize,
+        stored_name: Option<&str>,
     ) -> Result<Option<FileRecord>> {
         let Some(doc) = &message.document else {
             return Ok(None);
         };
-        let name = filename(doc);
+        let name = match stored_name {
+            Some(name) if !name.contains(['/', '\\']) && Path::new(name).file_name().is_some() => {
+                name.to_owned()
+            }
+            Some(_) => return Err(Error::Invalid),
+            None => filename(doc),
+        };
         let root = self.media.clone();
         let size = doc.size;
         let (dest, existing) = tokio::task::spawn_blocking(move || {
