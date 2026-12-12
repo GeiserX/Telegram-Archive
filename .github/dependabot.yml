@@ -5,6 +5,11 @@ updates:
     schedule:
       interval: weekly
       day: monday
+    commit-message:
+      prefix: deps
+    labels:
+      - dependencies
+      - automated
     groups:
       rust-workspace:
         patterns:
