@@ -1,0 +1,380 @@
+use std::{collections::HashMap, time::Duration};
+
+use serde_json::{Value, json};
+use ta_notify::{event_webhook::*, realtime::*};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    time::{Instant, timeout},
+};
+
+async fn bind() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").await.unwrap()
+}
+
+fn config(server: &TcpListener) -> WebhookConfig {
+    WebhookConfig {
+        enabled: true,
+        url: format!("http://{}/event", server.local_addr().unwrap()),
+        ..WebhookConfig::default()
+    }
+}
+
+fn event() -> WebhookEvent<'static> {
+    WebhookEvent {
+        event: Event::MessageEdited,
+        account_id: 1,
+        chat_id: -2,
+        message_id: 3,
+        chat_title: Some("title\n\"A\""),
+        sender_id: Some(4),
+        sender_name: None,
+        date: Some("2024-01-01T00:00:00"),
+        text: Some("a&b = 🎉\n{event}"),
+        old_text: Some("\\old"),
+        new_text: Some("a&b = 🎉\n{event}"),
+        media_type: None,
+    }
+}
+
+struct Request {
+    line: String,
+    headers: HashMap<String, String>,
+    body: String,
+    at: Instant,
+}
+
+// Each exchange gets a fresh connection. Status zero simulates a transport failure.
+async fn exchange(server: &TcpListener, status: u16) -> Request {
+    exchange_with_length(server, status, 0).await
+}
+
+async fn exchange_with_length(server: &TcpListener, status: u16, length: usize) -> Request {
+    let (stream, _) = timeout(Duration::from_secs(8), server.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let at = Instant::now();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    let mut headers = HashMap::new();
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header).await.unwrap();
+        if header == "\r\n" {
+            break;
+        }
+        let (name, value) = header.split_once(':').unwrap();
+        headers.insert(name.to_lowercase(), value.trim().to_owned());
+    }
+    let mut bytes = vec![0; headers["content-length"].parse().unwrap()];
+    reader.read_exact(&mut bytes).await.unwrap();
+    if status != 0 {
+        let response = format!(
+            "HTTP/1.1 {status} mock\r\nLocation: /again\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n"
+        );
+        reader
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+    }
+    Request {
+        line,
+        headers,
+        body: String::from_utf8(bytes).unwrap(),
+        at,
+    }
+}
+
+#[tokio::test]
+async fn default_payload_preserves_types_and_utf8() {
+    let server = bind().await;
+    let mut sender = EventWebhookSender::new(config(&server)).unwrap();
+    sender.fire(&event());
+    let request = exchange(&server, 201).await;
+    sender.drain().await;
+    assert_eq!(sender.stats().webhook_sent, 1);
+    assert_eq!(request.line, "POST /event HTTP/1.1\r\n");
+    assert_eq!(
+        request.headers["content-type"],
+        "application/json; charset=utf-8"
+    );
+    assert!(request.body.contains('🎉'));
+    assert_eq!(
+        serde_json::from_str::<Value>(&request.body).unwrap(),
+        json!({
+            "event": "message_edited", "account_id": 1, "chat_id": -2,
+            "chat_title": "title\n\"A\"", "message_id": 3, "sender_id": "4", "sender_name": "",
+            "date": "2024-01-01T00:00:00", "text":"a&b = 🎉\n{event}", "old_text": "\\old",
+            "new_text":"a&b = 🎉\n{event}", "media_type": ""
+        })
+    );
+}
+
+#[tokio::test]
+async fn filtering_put_and_form_encoding() {
+    let server = bind().await;
+    for disabled in [
+        WebhookConfig::default(),
+        WebhookConfig {
+            enabled: true,
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            !EventWebhookSender::new(disabled)
+                .unwrap()
+                .wants(Event::MessageDeleted, -2)
+        );
+    }
+    let mut sender = EventWebhookSender::new(WebhookConfig {
+        method: "PUT".into(),
+        headers: [
+            (
+                "cONTENT-Type".into(),
+                "application/x-www-form-urlencoded".into(),
+            ),
+            ("X-Fixture".into(), "test".into()),
+        ]
+        .into(),
+        events: [Event::MessageDeleted].into(),
+        chat_ids: [-2].into(),
+        body_template: "kind={event}&v={text}".into(),
+        ..config(&server)
+    })
+    .unwrap();
+    assert!(!sender.wants(Event::MessageDeleted, 9));
+    assert!(!sender.wants(Event::MessageEdited, -2));
+    sender.fire(&event());
+    sender.fire(&WebhookEvent {
+        event: Event::MessageDeleted,
+        ..event()
+    });
+    let request = exchange(&server, 204).await;
+    sender.drain().await;
+    assert_eq!(request.line, "PUT /event HTTP/1.1\r\n");
+    assert_eq!(request.headers["x-fixture"], "test");
+    assert_eq!(
+        request.body,
+        "kind=message_deleted&v=a%26b%20%3D%20%F0%9F%8E%89%0A%7Bevent%7D"
+    );
+    assert_eq!(
+        sender.stats(),
+        WebhookStats {
+            webhook_sent: 1,
+            ..Default::default()
+        }
+    );
+}
+
+#[tokio::test]
+async fn retry_throttling_and_transport_with_backoffs() {
+    let server = bind().await;
+    let mut sender = EventWebhookSender::new(config(&server)).unwrap();
+    sender.fire(&event());
+    let a = exchange(&server, 429).await;
+    let b = exchange(&server, 0).await;
+    let c = exchange(&server, 200).await;
+    sender.drain().await;
+    assert!(b.at - a.at >= Duration::from_secs(1));
+    assert!(c.at - b.at >= Duration::from_secs(4));
+    assert_eq!(a.body, b.body);
+    assert_eq!(b.body, c.body);
+    assert_eq!(
+        sender.stats(),
+        WebhookStats {
+            webhook_sent: 1,
+            ..Default::default()
+        }
+    );
+}
+
+#[tokio::test]
+async fn retry_budget_and_permanent_errors() {
+    let server = bind().await;
+    let mut sender = EventWebhookSender::new(config(&server)).unwrap();
+    for statuses in [&[302][..], &[404], &[500, 600, 503]] {
+        sender.fire(&event());
+        for status in statuses {
+            exchange(&server, *status).await;
+        }
+        timeout(Duration::from_millis(500), sender.drain())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        sender.stats(),
+        WebhookStats {
+            webhook_failed: 3,
+            ..Default::default()
+        }
+    );
+}
+
+#[tokio::test]
+async fn drops_newest_and_aborts_pending_deliveries() {
+    let server = bind().await;
+    let mut sender = EventWebhookSender::new(config(&server)).unwrap();
+    for _ in 0..=MAX_IN_FLIGHT {
+        sender.fire(&event());
+    }
+    assert_eq!(sender.stats().webhook_dropped, 1);
+    timeout(Duration::from_secs(1), sender.close())
+        .await
+        .unwrap();
+    assert_eq!(
+        sender.stats(),
+        WebhookStats {
+            webhook_dropped: 1,
+            ..Default::default()
+        }
+    );
+}
+
+#[tokio::test]
+async fn sqlite_push_requires_200_and_passes_payload_to_viewer() {
+    let server = bind().await;
+    let notifier = RealtimeNotifier::new(RealtimeConfig {
+        database_url: "sqlite:///:memory:".into(),
+        db_type: "postgres".into(),
+        viewer_host: "127.0.0.1".into(),
+        viewer_port: server.local_addr().unwrap().port(),
+        push_secret: Some("fixture".into()),
+    })
+    .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut listener = notifier.listen(move |payload| {
+        let tx = tx.clone();
+        async move { tx.send(payload).await.unwrap() }
+    });
+    for status in [0, 204, 302, 200, 500] {
+        let data =
+            json!({"new_text":"λ".repeat(501), "entities":[1], "date":"2024-01-01T00:00:00"});
+        let (request, sent) = tokio::join!(
+            exchange(&server, status),
+            notifier.notify(NotificationType::Edit, -9, Some(2), data)
+        );
+        assert_eq!(sent, status == 200);
+        assert_eq!(request.line, "POST /internal/push HTTP/1.1\r\n");
+        assert_eq!(request.headers["content-type"], "application/json");
+        assert_eq!(request.headers["authorization"], "Bearer fixture");
+        if sent {
+            listener
+                .handle_http_push(serde_json::from_str(&request.body).unwrap())
+                .await;
+            assert_eq!(
+                rx.recv().await.unwrap(),
+                json!({
+                    "type":"edit","account_id":2,"chat_id":-9,
+                    "data":{"new_text":format!("{}…", "λ".repeat(500)), "date":"2024-01-01T00:00:00"}
+                })
+            );
+        }
+    }
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn stalled_request_times_out_then_retries() {
+    let server = bind().await;
+    let mut sender = EventWebhookSender::new(config(&server)).unwrap();
+    let start = Instant::now();
+    sender.fire(&event());
+    let (_stalled, _) = timeout(Duration::from_secs(2), server.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let request = exchange(&server, 200).await;
+    assert!(request.at - start >= Duration::from_secs(6));
+    sender.drain().await;
+    assert_eq!(sender.stats().webhook_sent, 1);
+}
+
+#[test]
+fn no_runtime_counts_failure_without_panicking() {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut sender = EventWebhookSender::new(WebhookConfig {
+        enabled: true,
+        url: format!("http://{}/event", server.local_addr().unwrap()),
+        ..Default::default()
+    })
+    .unwrap();
+    sender.fire(&event());
+    assert_eq!(sender.stats().webhook_failed, 1);
+}
+
+#[tokio::test]
+async fn accepted_webhook_ignores_incomplete_body() {
+    let server = bind().await;
+    let mut sender = EventWebhookSender::new(config(&server)).unwrap();
+    sender.fire(&event());
+    exchange_with_length(&server, 200, 10).await;
+    timeout(Duration::from_millis(500), sender.drain())
+        .await
+        .unwrap();
+    assert_eq!(sender.stats().webhook_sent, 1);
+    assert_eq!(sender.stats().webhook_failed, 0);
+}
+
+#[tokio::test]
+async fn disabled_and_ipv6_viewer_endpoints() {
+    let disabled = RealtimeNotifier::disabled();
+    assert!(
+        !disabled
+            .notify(NotificationType::Edit, 1, None, json!({}))
+            .await
+    );
+    for (host, ok) in [
+        ("::1", true),
+        ("[::1]", true),
+        ("", false),
+        ("bad host", false),
+    ] {
+        let result = RealtimeNotifier::new(RealtimeConfig {
+            viewer_host: host.into(),
+            push_secret: Some("fixture".into()),
+            ..Default::default()
+        });
+        assert_eq!(result.is_ok(), ok);
+    }
+}
+
+#[tokio::test]
+async fn external_webhook_uses_deployment_proxy() {
+    // A subprocess isolates proxy settings from concurrently running tests.
+    let server = bind().await;
+    let port = server.local_addr().unwrap().port();
+    let child = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env("HTTP_PROXY", format!("http://127.0.0.1:{port}"))
+            .env("TA_NOTIFY_TEST_DELIVER", "1")
+            .args(["--exact", "proxy_delivery_child"])
+            .status()
+            .unwrap()
+    });
+    let request = exchange(&server, 200).await;
+    assert!(child.await.unwrap().success());
+    assert_eq!(
+        request.line,
+        "POST http://recipient.invalid/event HTTP/1.1\r\n"
+    );
+}
+
+#[tokio::test]
+async fn proxy_delivery_child() {
+    if std::env::var_os("TA_NOTIFY_TEST_DELIVER").is_none() {
+        return;
+    }
+    let mut sender = EventWebhookSender::new(WebhookConfig {
+        enabled: true,
+        url: "http://recipient.invalid/event".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    sender.fire(&event());
+    sender.drain().await;
+    assert_eq!(sender.stats().webhook_sent, 1);
+}
