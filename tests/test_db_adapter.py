@@ -882,17 +882,22 @@ class TestMessageOperations:
 
         snapshot = await adapter.delete_message(chat_id=100, message_id=42, account_id=1)
 
-        # 1 snapshot select + 9 deletes: versions, the poll and preview states
-        # (038), the earlier media's transcripts, the earlier media (036), the
-        # media's transcripts, media, the reaction history (037), reactions,
-        # message
-        assert mock_session.execute.await_count == 10
+        statements = [call.args[0] for call in mock_session.execute.await_args_list]
+        assert len(statements) == 12
         mock_session.commit.assert_awaited_once()
         assert snapshot is None
-        # The snapshot SELECT locks the row (FOR UPDATE) so concurrent
-        # deletions serialize instead of both seeing the pre-deletion state.
-        snapshot_stmt = mock_session.execute.await_args_list[0].args[0]
+        # Lock the chat before the snapshot, matching reaction writes. The
+        # snapshot itself must still serialize concurrent webhook deliveries.
+        parent, snapshot_stmt, *deletes = statements
+        assert parent.get_final_froms()[0].name == "chats"
+        assert snapshot_stmt.get_final_froms()[0].name == "messages"
+        assert parent._for_update_arg is not None
         assert snapshot_stmt._for_update_arg is not None
+        assert all(stmt.is_delete for stmt in deletes)
+        marker, message = deletes[-2:]
+        assert marker.table.name == "metadata"
+        assert list(marker.compile().params.values()) == ["reaction_observed_us:1:100:42"]
+        assert message.table.name == "messages"
 
     @pytest.mark.asyncio
     async def test_get_chat_id_for_message_returns_id(self):
@@ -1182,8 +1187,8 @@ class TestDeleteChatOperations:
     """Test delete_chat_and_related_data and related cleanup operations."""
 
     @pytest.mark.asyncio
-    async def test_delete_chat_issues_thirteen_deletes(self):
-        """delete_chat_and_related_data deletes versions, poll and preview states, earlier media, transcripts, media, reaction history, reactions, messages, sync, topics, folder members, and chat."""
+    async def test_delete_chat_removes_scoped_reaction_metadata_and_related_rows(self):
+        """Delete only the selected account's chat and its reaction observations."""
         db_manager, mock_session = _make_mock_db_manager()
         # State the probe result explicitly instead of leaning on AsyncMock's
         # truthy default: the chat is still present in another account.
@@ -1192,14 +1197,16 @@ class TestDeleteChatOperations:
 
         await adapter.delete_chat_and_related_data(100, account_id=1)
 
-        # 1 cross-account row lock + 13 deletes: versions, the poll and preview
-        # states (038), the earlier media's transcripts and the earlier media
-        # (036), the media's transcripts, media, the reaction history (037),
-        # reactions, messages, sync_status, forum_topics,
-        # chat_folder_members (explicit - SQLite runs with foreign_keys off, so
-        # their CASCADEs never fire), chat — plus the push-subscription orphan
-        # probe (still present in another account, so no purge delete fires here).
-        assert mock_session.execute.await_count == 15
+        # The cross-account lock and subscription probe surround the deletes.
+        statements = [call.args[0] for call in mock_session.execute.await_args_list]
+        assert len(statements) == 16
+        deletes = [stmt for stmt in statements if stmt.is_delete]
+        assert len(deletes) == 14
+        (marker,) = [stmt for stmt in deletes if stmt.table.name == "metadata"]
+        prefix = "reaction_observed_us:1:100:"
+        bounds = marker.compile().params.values()
+        assert prefix in bounds
+        assert prefix + "9" * 20 in bounds
         mock_session.commit.assert_awaited_once()
 
     @pytest.mark.asyncio
