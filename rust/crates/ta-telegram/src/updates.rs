@@ -609,12 +609,16 @@ impl Relay {
 
 type Commit = JoinHandle<Result<()>>;
 
+fn valid_channel(c: &ChannelState) -> bool {
+    PeerId::channel(c.id).is_some() && c.pts > 0
+}
+
 fn add_channels(state: &mut UpdatesState, channels: &[ChannelState]) -> Result<HashMap<i64, i32>> {
     let mut known: HashSet<_> = state.channels.iter().map(|c| c.id).collect();
     let mut added = HashMap::new();
     for c in channels {
         if known.insert(c.id) {
-            if PeerId::channel(c.id).is_none() || c.pts <= 0 {
+            if !valid_channel(c) {
                 return Err(Error::Invalid("channel state"));
             }
             state.channels.push(c.clone());
@@ -631,13 +635,19 @@ fn start_commit(store: &Arc<Store>, channels: &[ChannelState], relay: Relay) -> 
     let store = Arc::clone(store);
     let channels = channels.to_vec();
     tokio::spawn(async move {
-        // Do this before even reading the checkpoint. Cancellation or a
-        // failed read must not let a retry on reopen skip a captured delete.
         let ids: Vec<_> = channels
             .iter()
-            .filter(|c| PeerId::channel(c.id).is_some() && c.pts > 0)
+            .filter(|c| valid_channel(c))
             .map(|c| c.id)
             .collect();
+        if ids.len() != channels.len() {
+            // Only known IDs and later duplicates may have unusable heads.
+            // Check those cases before exchanging discovery for per-ID guards.
+            let mut state = store.updates_state().await.map_err(|_| Error::Store)?;
+            add_channels(&mut state, &channels)?;
+        }
+        // Guard before reading the heads to adopt. Interrupted discovery
+        // may install recovery checkpoints in this transaction.
         store.guard_channels(&ids).await.map_err(|_| Error::Store)?;
         let mut state = store.updates_state().await.map_err(|_| Error::Store)?;
         let added = Baseline {
@@ -850,8 +860,8 @@ impl Inbox {
             prefix
         };
         let drain = match (&self.relay, prefix) {
-            (Some(relay), Ok(count)) => relay.wait_for(count).await,
-            (_, result) => result.map(|_| ()),
+            (Some(relay), Ok(count)) => relay.wait_for(count).await.map(|()| count),
+            (_, result) => result,
         };
 
         // Join every task even on seed, runner or persistence failure.
@@ -865,14 +875,14 @@ impl Inbox {
         }
         runner?;
         seed?;
-        drain?;
+        let captured = drain?;
         joined.map_err(|_| Error::Stopped)?;
         self.check()?;
         if let (Some(store), Some(relay)) = (&self.store, &self.relay) {
             let intake = relay.intake.lock().await;
             let ids: Vec<_> = intake.heads.channels.keys().copied().collect();
             store
-                .finish_startup(intake.heads.account > 0, &ids)
+                .finish_startup(intake.heads.account > 0, &ids, captured)
                 .await
                 .map_err(|_| Error::Store)?;
         }
@@ -1227,6 +1237,139 @@ mod tests {
             tx.try_send(envelope(vec![deletion(2, 42), channel_deletion(2, 4)])),
             Err(mpsc::error::TrySendError::Full(_))
         ));
+    }
+
+    async fn resume_discovery(
+        dir: &std::path::Path,
+        fresh: bool,
+    ) -> (Arc<Store>, mpsc::Sender<UpdatesLike>, Inbox) {
+        let db = Arc::new(store::open(dir, fresh).await.unwrap());
+        if fresh {
+            db.set_update_state(UpdateState::All(UpdatesState {
+                pts: 42,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        }
+        db.begin_capture(false).await.unwrap();
+        let (tx, rx) = mpsc::channel(4);
+        let mut inbox = Inbox::durable(rx, db.clone());
+        inbox.start_relay();
+        (db, tx, inbox)
+    }
+
+    async fn reopen_and_seed(dir: &std::path::Path) -> Vec<ChannelState> {
+        let (db, _tx, mut inbox) = resume_discovery(dir, false).await;
+        let session = erase(db.clone());
+        inbox
+            .seed(
+                local_backup(&*session),
+                &[
+                    ChannelState { id: 2, pts: 4 },
+                    ChannelState { id: 3, pts: 9 },
+                ],
+            )
+            .await
+            .unwrap();
+        inbox.shutdown_after(Ok(())).await.unwrap();
+        db.updates_state().await.unwrap().channels
+    }
+
+    #[tokio::test]
+    async fn rejected_channel_list_preserves_discovery_for_the_corrected_list() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("rejected");
+        {
+            let (db, tx, mut inbox) = resume_discovery(&dir, true).await;
+            let session = erase(db);
+            tx.try_send(envelope(vec![channel_deletion(3, 7)])).unwrap();
+            let channels = [
+                ChannelState { id: 2, pts: 4 },
+                ChannelState { id: 3, pts: 0 },
+            ];
+            assert!(matches!(
+                inbox.seed(local_backup(&*session), &channels).await,
+                Err(Error::Invalid("channel state"))
+            ));
+            inbox.shutdown_after(Ok(())).await.unwrap();
+        }
+        assert_eq!(
+            reopen_and_seed(&dir).await,
+            [
+                ChannelState { id: 2, pts: 1 },
+                ChannelState { id: 3, pts: 1 },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unusable_heads_for_known_and_duplicate_channels_are_still_ignored() {
+        let root = tempfile::tempdir().unwrap();
+        let (db, _tx, mut inbox) = resume_discovery(&root.path().join("known"), true).await;
+        db.set_update_state(UpdateState::Channel { id: 2, pts: 8 })
+            .await
+            .unwrap();
+        let session = erase(db.clone());
+        let channels = [
+            ChannelState { id: 2, pts: 0 },
+            ChannelState { id: 3, pts: 9 },
+            ChannelState { id: 3, pts: 0 },
+        ];
+        inbox
+            .seed(local_backup(&*session), &channels)
+            .await
+            .unwrap();
+        inbox.shutdown_after(Ok(())).await.unwrap();
+        assert_eq!(
+            db.updates_state().await.unwrap().channels,
+            [
+                ChannelState { id: 2, pts: 8 },
+                ChannelState { id: 3, pts: 9 },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_empty_shutdown_without_listening_allows_new_dialog_heads() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("empty");
+        {
+            let (_db, _tx, mut inbox) = resume_discovery(&dir, true).await;
+            inbox.shutdown_after(Ok(())).await.unwrap();
+        }
+        assert_eq!(
+            reopen_and_seed(&dir).await,
+            [
+                ChannelState { id: 2, pts: 4 },
+                ChannelState { id: 3, pts: 9 },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_shutdown_cannot_clear_an_earlier_capture_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("failed");
+        {
+            let (_db, _tx, mut inbox) = resume_discovery(&dir, true).await;
+            inbox.capture.lock().unwrap().stop();
+            assert!(matches!(
+                inbox.shutdown_after(Ok(())).await,
+                Err(Error::Stopped)
+            ));
+        }
+        {
+            let (_db, _tx, mut inbox) = resume_discovery(&dir, false).await;
+            inbox.shutdown_after(Ok(())).await.unwrap();
+        }
+        assert_eq!(
+            reopen_and_seed(&dir).await,
+            [
+                ChannelState { id: 2, pts: 1 },
+                ChannelState { id: 3, pts: 1 },
+            ]
+        );
     }
 
     #[tokio::test]
