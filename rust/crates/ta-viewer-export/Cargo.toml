@@ -1,0 +1,26 @@
+[package]
+name = "ta-viewer-export"
+edition = "2024"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+ta-config = { path = "../ta-config" }
+ta-db = { path = "../ta-db" }
+ta-export = { path = "../ta-export" }
+ta-scope = { path = "../ta-scope" }
+async-stream = "0.3"
+axum = "0.8"
+chrono = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+jiff = "0.2"
+percent-encoding = "2"
+serde_json = { version = "1", features = ["preserve_order"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "chrono"] }
+tokio = { version = "1", features = ["process", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tower = { version = "0.5", features = ["util"] }

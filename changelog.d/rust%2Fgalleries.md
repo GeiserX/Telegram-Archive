@@ -1,0 +1,1 @@
+- Read media, thumbnails, avatar history and streaming exports through scoped routes.
