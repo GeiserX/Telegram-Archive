@@ -85,7 +85,7 @@ fn repair_link(path: &Path, shared: &Path) -> io::Result<bool> {
 
 fn repair_row(
     root: &Path,
-    shared: &Path,
+    shared: Option<&Path>,
     row: &MediaRow,
     apply: &mut impl FnMut(&MediaKey, StorageAction) -> WriteOutcome,
 ) -> io::Result<bool> {
@@ -106,7 +106,9 @@ fn repair_row(
     }
     require_inside(root, parent(&path)?)?;
     if entry(&path)?.is_some_and(|m| m.is_symlink()) {
-        return if name == clean {
+        return if name == clean
+            && let Some(shared) = shared
+        {
             repair_link(&path, shared)
         } else {
             Ok(false)
@@ -115,7 +117,23 @@ fn repair_row(
     if name == clean {
         return Ok(false);
     }
-    let shared_blob = real_dir(parent(&path)?)?.starts_with(real_dir(shared)?);
+    let dir = parent(&path)?;
+    let shared_blob = if let Some(shared) = shared {
+        real_dir(dir)?.starts_with(real_dir(shared)?)
+    } else {
+        // Without a shared root, only trust a direct, non-symlink chat folder.
+        let chat = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|s| s.parse::<i64>().ok());
+        if chat.is_none()
+            || !dir.symlink_metadata()?.is_dir()
+            || parent(dir)?.canonicalize()? != root.canonicalize()?
+        {
+            return Ok(false);
+        }
+        false
+    };
     if !adopt_or_publish(&path, &path.with_file_name(clean), shared_blob)? {
         return Ok(false);
     }
@@ -182,25 +200,27 @@ pub fn repair_media_extensions<E>(
     }
     let shared = root.join(SHARED);
     let seal = shared.join(REPAIR_MARKER);
-    match seal.try_exists() {
+    let available = match real_dir(&shared).and_then(|_| seal.try_exists()) {
         Ok(true) => {
             report.already_complete = true;
             return report;
         }
         Err(_) => {
             report.deferred += 1;
-            return report;
+            None
         }
-        Ok(false) => (),
-    }
+        Ok(false) => Some(shared.as_path()),
+    };
     for row in rows {
         let Ok(row) = row else {
             report.deferred += 1;
             break;
         };
-        report.count(repair_row(root, &shared, &row, &mut apply));
+        report.count(repair_row(root, available, &row, &mut apply));
     }
-    if report.sweep(root, &shared).is_err() {
+    if let Some(shared) = available
+        && report.sweep(root, shared).is_err()
+    {
         report.deferred += 1;
     }
     if report.deferred == 0 {
