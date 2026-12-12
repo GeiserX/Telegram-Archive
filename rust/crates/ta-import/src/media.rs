@@ -1,0 +1,376 @@
+//! Storage ids are opaque. Resolve a viewer key against an already selected
+//! account and chat, and never infer either from an export path or media id.
+use std::fs::{self, File};
+use std::io::{self, Read, Seek};
+use std::path::{Component, Path, PathBuf};
+
+use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
+use serde_json::Value;
+use sha1::{Digest, Sha1};
+
+use crate::{ChatKey, Result, Storage};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Media {
+    pub id: String,
+    pub message_id: i64,
+    pub kind: String,
+    pub file_name: String,
+    pub file_path: String,
+    pub file_size: u64,
+    pub mime_type: Option<String>,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    pub duration: Option<u64>,
+    pub downloaded: bool,
+    pub download_date: Option<DateTime>,
+}
+
+impl Media {
+    pub fn viewer_key(&self) -> Option<String> {
+        (!self.kind.is_empty()).then(|| format!("{}_{}", self.message_id, self.kind))
+    }
+
+    pub fn reusable(&self, root: &Path) -> bool {
+        self.downloaded
+            && resolve_stored_media_path(root, &self.file_path)
+                .and_then(|path| path.metadata().ok())
+                .is_some_and(|m| m.is_file() && m.len() == self.file_size)
+    }
+}
+
+fn preferred(rows: impl Iterator<Item = Media>) -> Option<Media> {
+    rows.min_by(|a, b| {
+        b.downloaded
+            .cmp(&a.downloaded)
+            .then_with(|| a.id.cmp(&b.id))
+    })
+}
+
+pub fn lookup(db: &mut impl Storage, key: ChatKey, viewer_key: &str) -> Result<Option<Media>> {
+    let Some((message, kind)) = viewer_key.split_once('_') else {
+        return Ok(None);
+    };
+    let Ok(id) = message.parse::<i64>() else {
+        return Ok(None);
+    };
+    if kind.is_empty() {
+        return Ok(None);
+    }
+    Ok(preferred(
+        db.media_rows(key, id)?
+            .into_iter()
+            .filter(|row| row.kind == kind),
+    ))
+}
+
+/// Reuse the row selected by the gallery, correcting the classification in
+/// place. Call [`Media::reusable`] before relying on its bytes.
+pub fn reconcile(
+    db: &mut impl Storage,
+    key: ChatKey,
+    id: i64,
+    kind: &str,
+) -> Result<Option<Media>> {
+    let mut selected = preferred(db.media_rows(key, id)?.into_iter());
+    if let Some(row) = &mut selected
+        && row.kind != kind
+    {
+        row.kind = kind.to_owned();
+        db.upsert_media(key, row.clone())?;
+    }
+    Ok(selected)
+}
+
+pub fn detect_media(msg: &Value) -> Option<(&'static str, &str, &str)> {
+    fn basename(s: &str) -> &str {
+        s.rsplit(['/', '\\']).next().unwrap_or_default()
+    }
+    if let Some(photo) = msg["photo"].as_str().filter(|s| !s.is_empty()) {
+        return Some(("photo", photo, basename(photo)));
+    }
+    let path = msg["file"].as_str().filter(|s| !s.is_empty())?;
+    let name = msg["file_name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| basename(path));
+    let kind = match msg["media_type"].as_str() {
+        Some("animation") => "animation",
+        Some("video_file") => "video",
+        Some("video_message") => "video_note",
+        Some("voice_message") => "voice",
+        Some("audio_file") => "audio",
+        Some("sticker") => "sticker",
+        _ => "document",
+    };
+    Some((kind, path, name))
+}
+
+pub fn sanitize_media_filename(original: &str) -> String {
+    let name = original
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .replace(|c: char| c < ' ' || "<>:\"|?*".contains(c), "_");
+    let name = name.trim_end_matches(['.', ' ']);
+    let device = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || device
+            .strip_prefix("COM")
+            .or_else(|| device.strip_prefix("LPT"))
+            .is_some_and(|n| n.chars().count() == 1 && "123456789¹²³".contains(n));
+    if reserved || name.is_empty() {
+        format!("_{name}")
+    } else {
+        name.to_owned()
+    }
+}
+
+pub fn build_media_filename(id: &str, original: &str, max_bytes: usize) -> String {
+    let id = id.replace(['/', '\\'], "_");
+    let name = sanitize_media_filename(original);
+    let (stem, ext) = name
+        .rfind('.')
+        .filter(|&i| name.len() - i <= 16 && !name[..i].trim_matches('.').is_empty())
+        .map(|i| name.split_at(i))
+        .unwrap_or((&name, ""));
+    // Reserve room for the archive's temporary download suffix.
+    let budget = max_bytes.saturating_sub(40 + id.len() + 1 + ext.len());
+    let stem = &stem[..stem.floor_char_boundary(budget)];
+    let stem = if ext.is_empty() {
+        stem.trim_end_matches(['.', ' '])
+    } else {
+        stem
+    };
+    if !stem.is_empty() {
+        return format!("{id}_{stem}{ext}");
+    }
+    let hash = hex::encode(Sha1::digest(name.as_bytes()));
+    let fallback = format!("{id}_{}{ext}", &hash[..8]);
+    if fallback.len() <= max_bytes {
+        fallback
+    } else if id.len() + ext.len() <= max_bytes {
+        format!("{id}{ext}")
+    } else {
+        id
+    }
+}
+
+fn relative(path: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(path.replace('\\', "/"));
+    if path.as_os_str().is_empty()
+        || path.to_str()?.as_bytes().get(1) == Some(&b':')
+        || !path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    Some(path)
+}
+
+/// Existing archive rows may hold absolute sweep paths. Never apply this
+/// helper to an export reference, which must always be relative.
+pub fn resolve_stored_media_path(root: &Path, path: &str) -> Option<PathBuf> {
+    if Path::new(path).is_absolute() {
+        return Some(path.into());
+    }
+    Some(std::path::absolute(root).ok()?.join(relative(path)?))
+}
+
+#[cfg(unix)]
+fn open_child(dir: &File, name: &std::ffi::OsStr) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    Ok(openat(dir, name, flags, Mode::empty())?.into())
+}
+
+pub(crate) fn open_export(root: &Path, path: &str) -> io::Result<File> {
+    let path = relative(path).ok_or(io::ErrorKind::InvalidInput)?;
+    #[cfg(unix)]
+    let file = {
+        let mut file = File::open(root)?;
+        for part in &path {
+            file = open_child(&file, part)?;
+        }
+        file
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let mut candidate = root.to_path_buf();
+        for part in &path {
+            candidate.push(part);
+            if candidate.symlink_metadata()?.is_symlink() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+        }
+        File::open(candidate)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+pub(crate) struct Pending {
+    source: String,
+    row: Media,
+}
+
+impl Pending {
+    pub fn new(key: ChatKey, id: i64, msg: &Value, max: usize) -> Option<Self> {
+        let (kind, source, original) = detect_media(msg)?;
+        let storage_id = format!("import_{}_{id}", key.chat_id);
+        let name = build_media_filename(&storage_id, original, max);
+        let row = Media {
+            id: storage_id,
+            message_id: id,
+            kind: kind.into(),
+            file_path: format!("{}/{name}", key.chat_id),
+            file_name: name,
+            file_size: 0,
+            mime_type: msg["mime_type"].as_str().map(str::to_owned),
+            width: msg["width"].as_u64(),
+            height: msg["height"].as_u64(),
+            duration: msg["duration_seconds"].as_u64(),
+            downloaded: true,
+            download_date: None,
+        };
+        Some(Self {
+            source: source.into(),
+            row,
+        })
+    }
+
+    pub fn save(
+        mut self,
+        db: &mut impl Storage,
+        key: ChatKey,
+        export: &Path,
+        root: &Path,
+        dry_run: bool,
+    ) -> Result<bool> {
+        if !dry_run {
+            let rows = db.media_rows(key, self.row.message_id)?;
+            if rows.iter().any(|m| m.id != self.row.id) {
+                return Ok(false);
+            }
+            if let Some(existing) = rows.first() {
+                // A sweep may have adopted and reclassified this opaque id.
+                if existing.reusable(root) {
+                    return Ok(true);
+                }
+                self.row.kind.clone_from(&existing.kind);
+            }
+        }
+        let Ok(mut input) = open_export(export, &self.source) else {
+            return Ok(false);
+        };
+        let Ok(metadata) = input.metadata() else {
+            return Ok(false);
+        };
+        self.row.file_size = metadata.len();
+        let dir = root.join(key.chat_id.to_string());
+        if dir.is_symlink() || dir.join(&self.row.file_name).is_symlink() {
+            return Ok(false);
+        }
+        if dry_run {
+            return Ok(true);
+        }
+        if self.row.kind == "photo"
+            && self.row.width.is_none()
+            && self.row.height.is_none()
+            && let Some((w, h)) = header_size(&input)
+        {
+            self.row.width = Some(w);
+            self.row.height = Some(h);
+        }
+        if copy_media(&mut input, root, &dir, &self.row).is_err() {
+            return Ok(false);
+        }
+        self.row.download_date = Some(TimeZone::UTC.to_datetime(Timestamp::now()));
+        db.upsert_media(key, self.row)?;
+        Ok(true)
+    }
+}
+
+// Publish only complete files. A crash between publication and the row
+// upsert leaves an intact file that can be verified on the next replay.
+fn copy_media(input: &mut File, root: &Path, dir: &Path, row: &Media) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    if dir.is_symlink() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(root)?;
+    input.rewind()?;
+    if io::copy(input, &mut tmp)? != row.file_size {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    #[cfg(unix)]
+    let result: io::Result<()> = {
+        use rustix::fs::{AtFlags, CWD, linkat};
+        let folder = open_child(&File::open(root)?, dir.file_name().unwrap())?;
+        linkat(CWD, tmp.path(), &folder, &row.file_name, AtFlags::empty()).map_err(Into::into)
+    };
+    #[cfg(not(unix))]
+    let result = fs::hard_link(tmp.path(), dir.join(&row.file_name));
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let mut existing = open_export(root, &row.file_path)?;
+            if existing.metadata()?.len() != row.file_size {
+                return Err(e);
+            }
+            tmp.rewind()?;
+            let mut buf = [0; 8192];
+            let mut other = [0; 8192];
+            loop {
+                let n = tmp.read(&mut buf)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                existing.read_exact(&mut other[..n])?;
+                if buf[..n] != other[..n] {
+                    return Err(e);
+                }
+            }
+        }
+        result => result,
+    }
+}
+
+// Read a bounded prefix only. A missing or unknown header is not a copy error.
+fn header_size(file: &File) -> Option<(u64, u64)> {
+    let mut data = Vec::new();
+    file.take(256 * 1024).read_to_end(&mut data).ok()?;
+    let be16 = |i| u16::from_be_bytes([data[i], data[i + 1]]) as u64;
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") && data.len() >= 24 && &data[12..16] == b"IHDR" {
+        return Some((
+            u32::from_be_bytes(data[16..20].try_into().ok()?) as u64,
+            u32::from_be_bytes(data[20..24].try_into().ok()?) as u64,
+        ));
+    }
+    if data.starts_with(b"GIF8") && data.len() >= 10 {
+        return Some((
+            u16::from_le_bytes([data[6], data[7]]) as u64,
+            u16::from_le_bytes([data[8], data[9]]) as u64,
+        ));
+    }
+    if data.starts_with(&[0xff, 0xd8]) {
+        let mut i = 2;
+        while i + 9 <= data.len() && data[i] == 0xff {
+            match data[i + 1] {
+                0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
+                    return Some((be16(i + 7), be16(i + 5)));
+                }
+                0xda | 0xd9 => break,
+                0xff => i += 1,
+                _ => i += 2 + be16(i + 2) as usize,
+            }
+        }
+    }
+    None
+}

@@ -1,0 +1,62 @@
+# ta-backup
+
+This crate captures private dialogs from a caller-provided asynchronous
+`Client`. It handles plain text, replies and document attachments on SQLite
+and PostgreSQL. The `rust-replay` executable is an offline transport for the
+version 1 backup parity harness. It never opens a Telegram session.
+
+## Integration
+
+1. Open and provision a `ta_db::Database` before starting writers. Pass a
+   clone, a trusted media directory, the owner's user ID, configuration
+   index and display label to `Archive::open`. The resulting account key
+   scopes messages, cursors, folders, files and listener updates.
+2. Implement `Client` with one active history iterator. Begin after the
+   supplied exclusive cursor and yield messages in ascending ID order.
+   Return `Error::Interrupted` for cooperative cancellation. Supply UTC
+   timestamps without a time zone. A history message with `reactions: None`
+   leaves reactions unchanged. `Some(vec![])` clears them.
+3. Call `Archive::sweep` with the observation time and a nonzero batch size.
+   Run one sweep per archive at a time. Each batch commits messages, media
+   records, reactions and the high-water mark together. Sender observations
+   and completed files can outlive an interrupted batch. No database
+   transaction spans a client request.
+4. Use `Archive::listener` for ordered events. Call `dispatch` for each event
+   and `flush` periodically and before shutdown. A failed flush retains
+   pending snapshots. Live events never advance the history cursor.
+
+## Replay and tests
+
+The replay binary uses the sibling `ta-db/sql` schema files to initialize
+an empty SQLite file the same way as an unstamped ORM archive. Existing
+archives are reused. Schema migration stays with the production caller.
+
+Run the following in this crate. The last test starts a temporary
+socket-only PostgreSQL cluster with `initdb`, `pg_ctl` and `pg_trgm`.
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo test --test engine postgres_capture -- --ignored
+cargo build --bin rust-replay
+```
+
+From the repository root, set `CANDIDATE` to the absolute path of the
+built executable and run both comparisons.
+
+```sh
+python -m rust.parity.backup --candidate "$CANDIDATE"
+python -m rust.parity.backup --candidate "$CANDIDATE" --fixture rust/crates/ta-backup/tests/alternate.json
+```
+
+## Scope
+
+The transport returns whole documents in memory. The file store verifies
+length, hashes bytes and publishes shared files without overwriting a
+conflicting destination. Conflicts require separate repair. Editing a
+message versions plain text. Replacement attachments, rich formatting,
+non-document media, group and channel identity, download scheduling, flood
+control and viewer notifications are outside this implementation. A
+transport error stops the sweep. Dropping a running sweep future or killing
+the process can leave the progress flag set until a subsequent sweep.
