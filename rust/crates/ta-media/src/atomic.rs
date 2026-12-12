@@ -50,7 +50,17 @@ pub fn is_strict_prefix(old: &Path, complete: &Path) -> io::Result<bool> {
     }
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
+#[cfg(all(test, unix))]
+thread_local! {
+    static FAIL_SYNC: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(all(test, unix))]
+    if FAIL_SYNC.with_borrow_mut(|pending| pending.take_if(|path| path.as_path() == dir).is_some())
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     // std::fs cannot open directories for flushing on Windows.
     #[cfg(unix)]
     File::open(if dir.as_os_str().is_empty() {
@@ -65,17 +75,31 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn ensure_dir(dir: &Path) -> io::Result<()> {
-    if dir.as_os_str().is_empty() || dir.try_exists()? {
-        return Ok(());
+    fs::create_dir_all(dir)?;
+    // Another publisher can have created any component without syncing its
+    // parent yet. Cover both the path we used and any redirected ancestors.
+    #[cfg(unix)]
+    {
+        let absolute = std::path::absolute(if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        })?;
+        let real = absolute.canonicalize()?;
+        for ancestor in absolute.ancestors().skip(1) {
+            sync_dir(ancestor)?;
+        }
+        if real != absolute {
+            for ancestor in real
+                .ancestors()
+                .skip(1)
+                .take_while(|p| !absolute.starts_with(p))
+            {
+                sync_dir(ancestor)?;
+            }
+        }
     }
-    let base = parent(dir)?;
-    ensure_dir(base)?;
-    match fs::create_dir(dir) {
-        Ok(()) => (),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => (),
-        Err(e) => return Err(e),
-    }
-    sync_dir(base)
+    Ok(())
 }
 
 /// Stage beside the destination, sync and publish without replacing anything.
@@ -89,7 +113,7 @@ pub fn write_new(dest: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -
     sync_dir(dir)
 }
 
-pub(crate) fn copy_new(source: &Path, dest: &Path) -> io::Result<()> {
+fn copy_new(source: &Path, dest: &Path) -> io::Result<()> {
     write_new(dest, |file| {
         io::copy(&mut File::open(source)?, file)?;
         Ok(())
@@ -109,10 +133,17 @@ pub fn place_copy(source: &Path, dest: &Path) -> io::Result<()> {
     }
 }
 
-pub(crate) fn link_relative(source: &Path, dest: &Path) -> io::Result<()> {
-    ensure_dir(parent(dest)?)?;
-    symlink(relative_to(source, parent(dest)?)?, dest)?;
-    sync_dir(parent(dest)?)
+pub(crate) fn link_relative(source: &Path, dest: &Path, copy_on_failure: bool) -> io::Result<()> {
+    let dir = parent(dest)?;
+    ensure_dir(dir)?;
+    let target = relative_to(source, dir)?;
+    match symlink(target, dest) {
+        Ok(()) => sync_dir(dir),
+        Err(e) if copy_on_failure && e.kind() != io::ErrorKind::AlreadyExists => {
+            copy_new(source, dest)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub(crate) fn swap_link(link: &Path, expected: &Path, target: &Path) -> io::Result<()> {
@@ -204,5 +235,90 @@ impl Staged {
         }
         File::open(&path)?.sync_all()?;
         Ok(Self { _dir: dir, path })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{
+        download::{DeclaredSize, Download, DownloadError, store_download},
+        migration::migrate_shared_media,
+    };
+
+    fn fail_next_sync(dir: &Path) {
+        FAIL_SYNC.with_borrow_mut(|pending| *pending = Some(dir.to_owned()));
+    }
+
+    #[test]
+    fn existing_tree_still_requires_grandparent_sync() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("already/created/here");
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("file");
+        fail_next_sync(root.path());
+        assert_eq!(
+            write_new(&dest, |f| f.write_all(b"data"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn shared_name_reuse_propagates_sync_failure_after_link_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("_shared");
+        fs::create_dir(&shared).unwrap();
+        fs::write(shared.join("doc"), b"data").unwrap();
+        let chat = root.path().join("7");
+        fail_next_sync(&chat);
+        let request = Download {
+            account_id: 2,
+            chat_id: 7,
+            name: "doc",
+            declared: DeclaredSize::Document(4),
+            deduplicate: true,
+        };
+        assert!(matches!(
+            store_download(root.path(), request, |_| panic!(), |_, _| panic!()),
+            Err(DownloadError::Io(io::ErrorKind::PermissionDenied))
+        ));
+        assert!(chat.join("doc").is_symlink());
+    }
+
+    #[test]
+    fn migration_keeps_flat_source_until_shard_and_link_directories_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let chat = root.join("7");
+        let shared = root.join("_shared");
+        fs::create_dir(&chat).unwrap();
+        fs::create_dir(&shared).unwrap();
+        let flat = shared.join("file");
+        fs::write(&flat, b"data").unwrap();
+        let bucket = shared.join(&compute_file_hash(&flat).unwrap()[..2]);
+        fs::create_dir(&bucket).unwrap();
+        let dest = bucket.join("file");
+        fs::hard_link(&flat, &dest).unwrap();
+        let link = chat.join("doc");
+        symlink("../_shared/file", &link).unwrap();
+        for failed_dir in [&bucket, &chat] {
+            fail_next_sync(failed_dir);
+            let report = migrate_shared_media(&root);
+            assert_eq!((report.deferred, report.marker_written), (1, false));
+            assert_eq!(fs::read(&flat).unwrap(), b"data");
+            assert_eq!(fs::read_link(&link).unwrap(), Path::new("../_shared/file"));
+        }
+        // Resume after a prior process stopped between rename and directory sync.
+        fs::remove_file(&link).unwrap();
+        symlink(&dest, &link).unwrap();
+        fail_next_sync(&chat);
+        assert_eq!(migrate_shared_media(&root).deferred, 1);
+        assert!(flat.exists());
+        assert!(migrate_shared_media(&root).marker_written);
+        assert!(!flat.exists());
+        assert_eq!(fs::read(&link).unwrap(), b"data");
     }
 }

@@ -239,6 +239,63 @@ fn legacy_folder_match_requires_file_id_and_exact_size() {
 }
 
 #[test]
+fn only_a_digest_can_select_a_later_shared_candidate() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let name = "111111111111_photo.jpg";
+    let mut item = row(&format!("7/{name}"));
+    item.file_size = Some(4);
+    put(root, &format!("_shared/aa/{name}"), b"short");
+    let later = put(root, &format!("_shared/{name}"), b"fake");
+    let alternate = put(root, &format!("-7/{name}"), b"real");
+    let source = |item: &MediaRow| {
+        let Inspection::Restorable(copy) = inspect_media_row(root, item, |_| panic!()) else {
+            panic!()
+        };
+        copy.source
+    };
+    assert_eq!(source(&item), alternate);
+    item.content_hash = Some(compute_file_hash(&later).unwrap());
+    assert_eq!(source(&item), later);
+}
+
+#[test]
+fn concurrent_winner_is_present_without_claiming_a_restore() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let source = put(root, "9/version", b"saved");
+    let mut item = row("7/item");
+    item.content_hash = Some(compute_file_hash(&source).unwrap());
+    let publish_winner = |_: &str| {
+        put(root, "7/item", b"winner");
+        vec![source.clone()]
+    };
+    assert_eq!(
+        repair_media_row(root, &item, true, publish_winner, |_, _| panic!()),
+        RepairOutcome::Present
+    );
+    let dest = root.join("7/item");
+    assert_eq!(fs::read(&dest).unwrap(), b"winner");
+    fs::remove_file(&dest).unwrap();
+    let report = check_media(
+        root,
+        [Ok::<_, ()>(item)],
+        CheckOptions {
+            repair: true,
+            chat_id: None,
+        },
+        publish_winner,
+        |_, _| panic!(),
+    )
+    .unwrap();
+    assert_eq!(
+        (report.present, report.restored, report.restore_failed),
+        (1, 0, 0)
+    );
+    assert_eq!(fs::read(dest).unwrap(), b"winner");
+}
+
+#[test]
 fn hash_twins_are_verified_distinct_bounded_and_do_not_replace_winners() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -413,6 +470,36 @@ fn truncated_file_stays_on_disk_and_is_never_recovered_as_complete() {
 }
 
 #[test]
+fn truncated_restore_retries_failed_refetch_on_present_file() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut bytes = b"\0\0\0\x08ftyp\0\0\0\0mdat".to_vec();
+    bytes.resize(CUT_SHORT_GRAIN as usize, 0);
+    let source = put(root, "-7/movie.mp4", &bytes);
+    let mut item = row("7/movie.mp4");
+    item.content_hash = Some(compute_file_hash(&source).unwrap());
+    let repair = |result| {
+        repair_media_row(
+            root,
+            &item,
+            true,
+            |_| panic!(),
+            |_, action| {
+                assert_eq!(action, StorageAction::RefetchKeepingPath);
+                result
+            },
+        )
+    };
+    assert_eq!(repair(WriteOutcome::Failed), RepairOutcome::Kept);
+    assert_eq!(fs::read(root.join("7/movie.mp4")).unwrap(), bytes);
+    assert_eq!(
+        repair_media_row(root, &item, false, |_| panic!(), |_, _| panic!()),
+        RepairOutcome::Present
+    );
+    assert_eq!(repair(WriteOutcome::Changed), RepairOutcome::Refetch);
+}
+
+#[test]
 fn photo_header_honors_exif_and_partial_dimensions() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -431,7 +518,7 @@ fn photo_header_honors_exif_and_partial_dimensions() {
     partial.height = Some(9);
     let report = check_media(
         root,
-        [Ok::<_, ()>(item), Ok(partial)],
+        [Ok::<_, ()>(item.clone()), Ok(partial)],
         CheckOptions {
             repair: true,
             chat_id: None,
@@ -455,8 +542,20 @@ fn photo_header_honors_exif_and_partial_dimensions() {
             report.dimensions_fill_failed,
             report.exit_code(true)
         ),
-        (1, 1, 0)
+        (1, 1, 1)
     );
+    let success = check_media(
+        root,
+        [Ok::<_, ()>(item)],
+        CheckOptions {
+            repair: true,
+            chat_id: None,
+        },
+        |_| panic!(),
+        |_, _| WriteOutcome::Changed,
+    )
+    .unwrap();
+    assert_eq!((success.dimensions_filled, success.exit_code(true)), (1, 0));
 }
 
 fn request(deduplicate: bool) -> Download<'static> {
@@ -705,6 +804,11 @@ fn sharding_preserves_renamed_links_relative_links_and_partial_files() {
         ("file", "file"),
         ("linked", "pointer"),
         ("123456789012_notes.relink", "file"),
+        (
+            "123456789012_notes.0123456789abcdef0123456789abcdef.relink",
+            "file",
+        ),
+        (".tmpLIVE42.relink", "file"),
         (".tmpABC123.relink", "lost"),
         ("old.0123456789abcdef0123456789abcdef.relink", "lost"),
     ] {
@@ -720,7 +824,13 @@ fn sharding_preserves_renamed_links_relative_links_and_partial_files() {
             .join("7/old.0123456789abcdef0123456789abcdef.relink")
             .is_symlink()
     );
-    for name in ["alias", "file", "123456789012_notes.relink"] {
+    for name in [
+        "alias",
+        "file",
+        "123456789012_notes.relink",
+        "123456789012_notes.0123456789abcdef0123456789abcdef.relink",
+        ".tmpLIVE42.relink",
+    ] {
         let link = root.join("7").join(name);
         assert_eq!(fs::read(&link).unwrap(), b"data");
         assert!(fs::read_link(&link).unwrap().is_relative());
@@ -780,6 +890,33 @@ fn extension_repair_retries_failed_storage_and_preserves_account_and_relative_pa
     let retry = repair_media_extensions(root, [Ok::<_, ()>(item)], |_, _| WriteOutcome::Changed);
     assert_eq!((retry.repaired, retry.marker_written), (1, true));
     assert!(repair_media_extensions(root, [Err(())], |_, _| panic!()).already_complete);
+}
+
+#[cfg(unix)]
+#[test]
+fn unavailable_shared_storage_still_allows_private_extension_repair() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    symlink("offline", root.join(SHARED)).unwrap();
+    let old = put(root, "7/a.jpg.3.1234", b"photo");
+    let ambiguous = put(root, "objects/a.jpg.3.1234", b"other");
+    symlink("objects", root.join("8")).unwrap();
+    let rows = ["7", "8", "_shared/ab"].map(|folder| {
+        let mut item = row(&format!("{folder}/a.jpg.3.1234"));
+        item.file_name = Some("a.jpg".into());
+        Ok::<_, ()>(item)
+    });
+    let report = repair_media_extensions(root, rows, |_, action| {
+        assert_eq!(action, StorageAction::Repoint("7/a.jpg".into()));
+        WriteOutcome::Changed
+    });
+    assert_eq!(report.repaired, 1);
+    assert!(report.deferred > 0);
+    assert!(!report.marker_written);
+    assert!(!old.exists());
+    assert_eq!(fs::read(root.join("7/a.jpg")).unwrap(), b"photo");
+    assert_eq!(fs::read(ambiguous).unwrap(), b"other");
+    assert!(!root.join("offline").exists());
 }
 
 #[test]
@@ -878,7 +1015,17 @@ fn concurrent_ingest_publishes_one_blob_without_exposing_a_flat_name() {
     let mut other = request(true);
     other.chat_id = 8;
     let [a, b] = overlapping_downloads(root, request(true), other, b"abcdef");
-    assert_eq!(a.shared, b.shared);
+    let hash = compute_file_hash(&a.path).unwrap();
+    let expected = root.join("_shared").join(&hash[..2]).join("doc.bin");
+    assert_eq!(a.shared.as_ref(), Some(&expected));
+    assert_eq!(b.shared.as_ref(), Some(&expected));
+    assert_eq!(
+        root.join("_shared/doc.bin")
+            .symlink_metadata()
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
     assert_eq!(fs::read(a.path).unwrap(), b"abcdef");
     assert_eq!(fs::read(b.path).unwrap(), b"abcdef");
     assert_eq!(root.join("_shared").read_dir().unwrap().count(), 1);
@@ -996,6 +1143,30 @@ fn externally_managed_short_files_are_neither_accepted_nor_replaced() {
     ));
 }
 
+#[test]
+fn healed_private_file_survives_conflicting_shard() {
+    for conflict in [false, true] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let original = put(root, "7/doc.bin", b"ab");
+        let digest = compute_file_hash(&put(root, "complete", b"abcdef")).unwrap();
+        let name = format!("_shared/{}/doc.bin", &digest[..2]);
+        if conflict {
+            put(root, &name, b"other!");
+        }
+        let file = store(root, true, b"abcdef");
+        assert_eq!(file.publication, Publication::Extended);
+        assert_eq!(file.path, original);
+        assert_eq!(file.content_hash, Some(digest));
+        assert_eq!(fs::read(file.path).unwrap(), b"abcdef");
+        assert_eq!(file.shared, (!conflict).then(|| root.join(&name)));
+        assert_eq!(
+            fs::read(root.join(name)).unwrap(),
+            if conflict { b"other!" } else { b"abcdef" }
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn conflicting_shard_does_not_block_original_target_repair() {
@@ -1043,6 +1214,7 @@ fn migration_relinks_flat_dependencies_and_defers_the_chain_on_conflict() {
     assert_eq!(fs::read(chat).unwrap(), b"data");
 }
 
+#[cfg(unix)]
 #[test]
 fn restoration_checks_flat_after_invalid_shard_and_probes_the_restored_header() {
     for truncated in [false, true] {

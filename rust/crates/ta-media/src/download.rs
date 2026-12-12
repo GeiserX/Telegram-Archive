@@ -1,7 +1,7 @@
 //! Reuse, stage and publish a download. No database or network client is required.
 use crate::{
     MediaRow,
-    atomic::{Staged, compute_file_hash, copy_new, link_relative, place_copy, replace_prefix},
+    atomic::{Staged, compute_file_hash, link_relative, place_copy, replace_prefix},
     layout::{
         SHARED, basename, entry, get_shared_file_path, parent, read_shared_target, require_inside,
         resolve_shared_file_path, shared_candidates, split_extension,
@@ -160,11 +160,7 @@ fn attach(
         }
         return Ok(());
     }
-    let result = match link_relative(source, chat) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => copy_new(source, chat),
-        result => result,
-    };
-    accept_identical(result, chat, hash)
+    accept_identical(link_relative(source, chat, true), chat, hash)
 }
 
 /// The transfer writes to the requested private path or returns a different
@@ -318,7 +314,11 @@ pub fn store_download(
             match accept_identical(result, &out, hash.as_deref()) {
                 Ok(()) => out,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    short.filter(|old| old != &path).ok_or(e)?
+                    let healed = short.ok_or(e)?;
+                    if healed == path {
+                        return stored(dest, None, hash, action);
+                    }
+                    healed
                 }
                 Err(e) => return Err(e.into()),
             }

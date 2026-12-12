@@ -6,7 +6,8 @@ use crate::{
     headers::{CutShort, cut_short_state, image_header_size},
     layout::{
         SHARED, basename, broken_shared_link_target, chat_folder_alternates, entry,
-        get_shared_file_path, parent, require_inside, resolve_stored_media_path, shared_candidates,
+        get_shared_file_path, parent, require_inside, resolve_shared_file_path,
+        resolve_stored_media_path, shared_candidates,
     },
 };
 use std::{
@@ -147,20 +148,25 @@ pub fn inspect_media_row(
     let mut check = |candidate: &PathBuf| {
         candidate != &target && seen.insert(candidate.clone()) && matches_copy(row, name, candidate)
     };
-    let source = expected
-        .into_iter()
-        .chain(shared_candidates(&shared, name, None))
-        .chain(alternates)
-        .find(&mut check)
-        .or_else(|| {
-            let mut distinct = HashSet::new();
-            twins(row.hash()?)
-                .into_iter()
-                .filter(|p| distinct.insert(p.clone()))
-                .take(TWIN_LIMIT)
-                .filter_map(|p| resolve_stored_media_path(root, &p))
-                .find(&mut check)
-        });
+    let source = if row.hash().is_some() {
+        expected
+            .into_iter()
+            .chain(shared_candidates(&shared, name, None))
+            .find(&mut check)
+    } else {
+        // Name and size alone only qualify the legacy first shared entry.
+        resolve_shared_file_path(&shared, name, None).filter(&mut check)
+    }
+    .or_else(|| alternates.into_iter().find(&mut check))
+    .or_else(|| {
+        let mut distinct = HashSet::new();
+        twins(row.hash()?)
+            .into_iter()
+            .filter(|p| distinct.insert(p.clone()))
+            .take(TWIN_LIMIT)
+            .filter_map(|p| resolve_stored_media_path(root, &p))
+            .find(&mut check)
+    });
     match source {
         Some(source) => Inspection::Restorable(Restore {
             path,
@@ -197,7 +203,7 @@ pub fn restore_from_copy(root: &Path, copy: &Restore) -> io::Result<RestoreOutco
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let result = if !copy.broken_link && shared.canonicalize().is_ok_and(|s| real.starts_with(s)) {
-        link_relative(&copy.source, &copy.target)
+        link_relative(&copy.source, &copy.target, false)
     } else {
         place_copy(&copy.source, &copy.target)
     };
@@ -214,8 +220,10 @@ pub fn restore_from_copy(root: &Path, copy: &Restore) -> io::Result<RestoreOutco
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RepairOutcome {
     NotVisible,
+    /// Includes a concurrent publisher that won the destination.
     Present,
     Placeholder,
+    /// Entry left alone, including a truncated file whose refetch write failed.
     Kept,
     Restored,
     Refetch,
@@ -232,32 +240,32 @@ pub fn repair_media_row(
     let Some(visible) = visible_media_root(root) else {
         return RepairOutcome::NotVisible;
     };
-    let path = match inspect_media_row(root, row, twins) {
-        Inspection::Present(_) => return RepairOutcome::Present,
+    let (path, outcome) = match inspect_media_row(root, row, twins) {
+        Inspection::Present(path) => (Some(path), RepairOutcome::Present),
         Inspection::Placeholder => return RepairOutcome::Placeholder,
         Inspection::Kept => return RepairOutcome::Kept,
-        Inspection::Restorable(copy) => {
-            if restore_from_copy(root, &copy).is_ok() {
-                if refetch
-                    && cut_short_state(&copy.path) == Some(CutShort::Truncated)
-                    && apply(&row.key, StorageAction::RefetchKeepingPath) == WriteOutcome::Changed
-                {
-                    return RepairOutcome::Refetch;
-                }
-                return RepairOutcome::Restored;
-            }
-            Some(copy.path)
-        }
-        Inspection::Missing { path, .. } => path,
+        Inspection::Restorable(copy) => match restore_from_copy(root, &copy) {
+            Ok(RestoreOutcome::Restored) => (Some(copy.path), RepairOutcome::Restored),
+            Ok(RestoreOutcome::ConcurrentWinner) => return RepairOutcome::Present,
+            Err(_) => (Some(copy.path), RepairOutcome::Missing),
+        },
+        Inspection::Missing { path, .. } => (path, RepairOutcome::Missing),
     };
-    if refetch
-        && path.is_some_and(|p| missing_under_root(&p, &visible))
-        && apply(&row.key, StorageAction::RefetchKeepingPath) == WriteOutcome::Changed
-    {
-        RepairOutcome::Refetch
-    } else {
-        RepairOutcome::Missing
+    if refetch && let Some(path) = path {
+        let needs_refetch = if outcome == RepairOutcome::Missing {
+            missing_under_root(&path, &visible)
+        } else {
+            cut_short_state(&path) == Some(CutShort::Truncated)
+        };
+        if needs_refetch {
+            return match apply(&row.key, StorageAction::RefetchKeepingPath) {
+                WriteOutcome::Changed => RepairOutcome::Refetch,
+                WriteOutcome::Failed if outcome != RepairOutcome::Missing => RepairOutcome::Kept,
+                WriteOutcome::Failed | WriteOutcome::Unchanged => outcome,
+            };
+        }
     }
+    outcome
 }
 
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
@@ -295,7 +303,10 @@ pub struct Report {
 impl Report {
     pub fn exit_code(&self, repair: bool) -> u8 {
         let failed = if repair {
-            self.restore_failed + self.refetch_failed + self.recover_failed
+            self.restore_failed
+                + self.refetch_failed
+                + self.recover_failed
+                + self.dimensions_fill_failed
         } else {
             self.broken_links + self.missing_files + self.recoverable + self.truncated
         };
@@ -370,12 +381,20 @@ pub fn check_media<E>(
                 if !options.repair {
                     continue;
                 }
-                if restore_from_copy(root, &copy).is_err() {
-                    report.restore_failed += 1;
-                    continue;
+                match restore_from_copy(root, &copy) {
+                    Ok(RestoreOutcome::Restored) => {
+                        report.restored += 1;
+                        (copy.path, true)
+                    }
+                    Ok(RestoreOutcome::ConcurrentWinner) => {
+                        report.present += 1;
+                        continue;
+                    }
+                    Err(_) => {
+                        report.restore_failed += 1;
+                        continue;
+                    }
                 }
-                report.restored += 1;
-                (copy.path, true)
             }
             Inspection::Missing { path, broken_link } => {
                 report.missing(broken_link);
