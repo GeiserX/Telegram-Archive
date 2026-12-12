@@ -158,6 +158,15 @@ pub(crate) fn parse_accounts(
         if store != configured {
             legacy[0] = configured.clone();
         }
+        // The import also reads each file's write-ahead log.
+        let legacy: Vec<PathBuf> = legacy
+            .iter()
+            .flat_map(|path| {
+                let mut wal = path.clone().into_os_string();
+                wal.push("-wal");
+                [path.clone(), PathBuf::from(wal)]
+            })
+            .collect();
         let clash = sessions.insert(store.clone(), index).or_else(|| {
             legacy
                 .iter()
@@ -168,7 +177,7 @@ pub(crate) fn parse_accounts(
                         .find_map(|(path, owner)| (*path == store).then_some(*owner))
                 })
         });
-        legacy_files.extend(legacy.map(|path| (path, index)));
+        legacy_files.extend(legacy.into_iter().map(|path| (path, index)));
         if let Some(owner) = clash {
             return Err(ConfigError::invalid(
                 format!("{}, TG_ACCOUNT_{owner}_SESSION_NAME", name("SESSION_NAME")),

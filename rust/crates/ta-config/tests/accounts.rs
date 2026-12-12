@@ -532,6 +532,17 @@ fn account_path_aliases_and_whitelist_overrides() {
     env.insert("TG_ACCOUNT_2_SESSION_NAME", "two");
     assert!(Config::from_map(&env).is_ok());
     env.remove("SESSION_NAME");
+    // The import reads each 9.x file's write-ahead log too.
+    for (one, two) in [
+        ("one", "one.session-wal"),
+        ("one.session-wal", "one"),
+        ("one", "one.session.bak-wal"),
+        ("work.session", "work.session-wal"),
+    ] {
+        env.insert("TG_ACCOUNT_1_SESSION_NAME", one);
+        env.insert("TG_ACCOUNT_2_SESSION_NAME", two);
+        assert!(Config::from_map(&env).is_err(), "{one} and {two}");
+    }
     // A dot-only name keeps its store at `<name>.store`.
     env.insert("TG_ACCOUNT_1_SESSION_NAME", ".session");
     env.insert("TG_ACCOUNT_2_SESSION_NAME", ".session.store");
