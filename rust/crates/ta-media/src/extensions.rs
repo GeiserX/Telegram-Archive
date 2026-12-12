@@ -2,9 +2,9 @@
 //! basename or the chat link's own basename can authorize a rename.
 use crate::{
     MediaKey, MediaRow, StorageAction, WriteOutcome,
-    atomic::{compute_file_hash, marker, rename_new, swap_link},
+    atomic::{compute_file_hash, marker, place_copy, rename_new, swap_link},
     layout::{
-        SHARED, basename, entry, parent, read_shared_target, relative_to, require_inside,
+        SHARED, basename, entry, parent, read_shared_target, real_dir, relative_to, require_inside,
         resolve_stored_media_path,
     },
 };
@@ -35,7 +35,7 @@ pub fn is_corrupt_basename(name: &str, clean: &str) -> bool {
         && pid.bytes().chain(task.bytes()).all(|c| c.is_ascii_digit())
 }
 
-fn adopt_or_rename(old: &Path, clean: &Path) -> io::Result<bool> {
+fn adopt_or_publish(old: &Path, clean: &Path, preserve_aliases: bool) -> io::Result<bool> {
     let original = entry(old)?;
     if let Some(current) = entry(clean)? {
         if !current.is_file() {
@@ -50,7 +50,13 @@ fn adopt_or_rename(old: &Path, clean: &Path) -> io::Result<bool> {
     if !original.is_some_and(|m| m.is_file()) {
         return Ok(false);
     }
-    rename_new(old, clean)?;
+    if preserve_aliases {
+        // Hash deduplication may have attached this very blob under arbitrary
+        // chat names. Keep the old entry valid even across interrupted sweeps.
+        place_copy(old, clean)?;
+    } else {
+        rename_new(old, clean)?;
+    }
     Ok(true)
 }
 
@@ -70,7 +76,7 @@ fn repair_link(path: &Path, shared: &Path) -> io::Result<bool> {
         return Ok(false);
     };
     let clean = blob.with_file_name(name);
-    if !adopt_or_rename(&blob, &clean)? {
+    if !adopt_or_publish(&blob, &clean, true)? {
         return Ok(false);
     }
     swap_link(path, &original, &relative_to(&clean, parent(path)?)?)?;
@@ -106,7 +112,11 @@ fn repair_row(
             Ok(false)
         };
     }
-    if name == clean || !adopt_or_rename(&path, &path.with_file_name(clean))? {
+    if name == clean {
+        return Ok(false);
+    }
+    let shared_blob = real_dir(parent(&path)?)?.starts_with(real_dir(shared)?);
+    if !adopt_or_publish(&path, &path.with_file_name(clean), shared_blob)? {
         return Ok(false);
     }
     // Preserve imported root-relative paths as well as absolute capture paths.

@@ -31,6 +31,9 @@ pub fn iso_bmff_incomplete(path: &Path) -> Option<bool> {
         }
         moov |= &header[4..] == b"moov";
         let mut size = u64::from(u32::from_be_bytes(header[..4].try_into().ok()?));
+        if size == 0 {
+            break;
+        }
         let mut min = 8;
         if size == 1 {
             if end - offset < 16 {
@@ -39,9 +42,6 @@ pub fn iso_bmff_incomplete(path: &Path) -> Option<bool> {
             file.read_exact(&mut header).ok()?;
             size = u64::from_be_bytes(header);
             min = 16;
-        }
-        if size == 0 {
-            break;
         }
         if size < min {
             return None;

@@ -1,5 +1,5 @@
 //! Atomic filesystem primitives. New entries never overwrite a concurrent winner.
-use crate::layout::{entry, parent, relative_to};
+use crate::layout::{parent, relative_to};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -50,15 +50,43 @@ pub fn is_strict_prefix(old: &Path, complete: &Path) -> io::Result<bool> {
     }
 }
 
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    // std::fs cannot open directories for flushing on Windows.
+    #[cfg(unix)]
+    File::open(if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    })?
+    .sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+pub(crate) fn ensure_dir(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() || dir.try_exists()? {
+        return Ok(());
+    }
+    let base = parent(dir)?;
+    ensure_dir(base)?;
+    match fs::create_dir(dir) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => (),
+        Err(e) => return Err(e),
+    }
+    sync_dir(base)
+}
+
 /// Stage beside the destination, sync and publish without replacing anything.
 pub fn write_new(dest: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     let dir = parent(dest)?;
-    fs::create_dir_all(dir)?;
+    ensure_dir(dir)?;
     let mut tmp = Builder::new().suffix(".part").tempfile_in(dir)?;
     write(tmp.as_file_mut())?;
     tmp.as_file().sync_all()?;
     tmp.persist_noclobber(dest).map_err(|e| e.error)?;
-    Ok(())
+    sync_dir(dir)
 }
 
 pub(crate) fn copy_new(source: &Path, dest: &Path) -> io::Result<()> {
@@ -73,16 +101,18 @@ pub fn place_copy(source: &Path, dest: &Path) -> io::Result<()> {
     if !real.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    fs::create_dir_all(parent(dest)?)?;
+    ensure_dir(parent(dest)?)?;
     match fs::hard_link(&real, dest) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => copy_new(&real, dest),
-        result => result,
+        Ok(()) => sync_dir(parent(dest)?),
+        Err(e) => Err(e),
     }
 }
 
 pub(crate) fn link_relative(source: &Path, dest: &Path) -> io::Result<()> {
-    fs::create_dir_all(parent(dest)?)?;
-    symlink(relative_to(source, parent(dest)?)?, dest)
+    ensure_dir(parent(dest)?)?;
+    symlink(relative_to(source, parent(dest)?)?, dest)?;
+    sync_dir(parent(dest)?)
 }
 
 pub(crate) fn swap_link(link: &Path, expected: &Path, target: &Path) -> io::Result<()> {
@@ -96,7 +126,7 @@ pub(crate) fn swap_link(link: &Path, expected: &Path, target: &Path) -> io::Resu
     Ok(())
 }
 
-pub(crate) fn replace_prefix(old: &Path, complete: &Path) -> io::Result<()> {
+pub(crate) fn replace_prefix(old: &Path, complete: &Path, minimum: u64) -> io::Result<()> {
     let real = complete.canonicalize()?;
     let dir = parent(old)?;
     let tmp = Builder::new()
@@ -111,11 +141,24 @@ pub(crate) fn replace_prefix(old: &Path, complete: &Path) -> io::Result<()> {
             file.into_temp_path()
         }
     };
-    if !old.symlink_metadata()?.is_file() || !is_strict_prefix(old, &staged)? {
+    // Lock a stable entry shared by all publishers. Locking the old file
+    // itself would leave waiters holding a stale inode after the rename.
+    #[cfg(unix)]
+    let lock = File::open(dir)?;
+    #[cfg(windows)]
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".ta-publish.lock"))?;
+    lock.lock()?;
+    let current = old.symlink_metadata()?;
+    if !current.is_file() || current.len() >= minimum || !is_strict_prefix(old, &staged)? {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     staged.persist(old).map_err(|e| e.error)?;
-    Ok(())
+    sync_dir(dir)
 }
 
 pub(crate) fn rename_new(source: &Path, dest: &Path) -> io::Result<()> {
@@ -147,17 +190,13 @@ impl Staged {
         dir: &Path,
         download: impl FnOnce(&Path) -> io::Result<Option<PathBuf>>,
     ) -> io::Result<Self> {
-        fs::create_dir_all(dir)?;
+        ensure_dir(dir)?;
         let dir = Builder::new()
             .prefix(".download-")
             .suffix(".part")
             .tempdir_in(dir)?;
         let requested = dir.path().join("media.part");
-        let actual = download(&requested)?;
-        let path = match actual {
-            Some(actual) if entry(&actual)?.is_some() => actual,
-            _ => requested,
-        };
+        let path = download(&requested)?.unwrap_or(requested);
         if parent(&path)?.canonicalize()? != dir.path().canonicalize()?
             || !path.symlink_metadata()?.is_file()
         {

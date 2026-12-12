@@ -46,7 +46,7 @@ async fn standalone_archive_without_ffmpeg() -> Result<()> {
     let temp = tempdir()?;
     let backup = temp.path().join("demo-data/backups");
     fs::create_dir_all(backup.join("media/_demo"))?;
-    fs::write(backup.join(".telegram-archive-demo"), "old")?;
+    fs::write(backup.join("media/_demo/keep"), "old")?;
     fs::write(backup.join("keep"), "old")?;
     let output = generator(temp.path())
         .arg("--force")
@@ -59,7 +59,7 @@ async fn standalone_archive_without_ffmpeg() -> Result<()> {
         "Demo archive ready: 16 chats, 409 messages, 49 media"
     );
     assert!(backup.join("keep").exists());
-    assert!(!backup.join("media/_demo").exists());
+    assert_eq!(fs::read(backup.join("media/_demo/keep"))?, b"old");
     let mut db = open(&backup).await?;
     let db = &mut db;
     assert_eq!(
@@ -95,6 +95,9 @@ async fn standalone_archive_without_ffmpeg() -> Result<()> {
         ("SELECT count(*) FROM chat_folder_members", 10),
         ("SELECT count(*) FROM avatar_history", 14),
         ("SELECT count(*) FROM custom_emoji WHERE downloaded=1", 2),
+        ("SELECT count(*) FROM custom_emoji WHERE file_name LIKE '%.tgs' AND width=512 AND height=512", 1),
+        ("SELECT count(*) FROM custom_emoji WHERE file_name LIKE '%.webp' AND width=100 AND height=100", 1),
+        ("SELECT count(*) FROM custom_emoji WHERE downloaded=0 AND width IS NULL AND height IS NULL", 1),
         ("SELECT count(*) FROM viewer_accounts WHERE is_active=1 AND json_array_length(allowed_chat_refs)=3", 1),
         ("SELECT count(*) FROM viewer_tokens WHERE is_revoked=1 AND use_count=5", 1),
         ("SELECT count(*) FROM viewer_audit_log", 7),
@@ -170,7 +173,11 @@ async fn playable_media() -> Result<()> {
     let temp = tempdir()?;
     let backup = temp.path().join("backups/backups");
     fs::create_dir_all(&backup)?;
-    for name in [".telegram-archive-demo", "telegram_backup.db", "old"] {
+    fs::write(
+        backup.join(".telegram-archive-demo"),
+        "demo archive written by scripts/generate_dummy_db.py\n",
+    )?;
+    for name in ["telegram_backup.db", "old"] {
         fs::write(backup.join(name), "old")?;
     }
     let output = generator(temp.path())
@@ -196,6 +203,11 @@ async fn playable_media() -> Result<()> {
         .await,
         1
     );
+    assert_eq!(
+        count(&mut db, "SELECT count(*) FROM media_transcripts
+            WHERE requested_at=created_at AND datetime(requested_at, '+1 minute')=datetime(completed_at)").await,
+        7
+    );
     let clips=sqlx::query_as::<_,(String,String,i64)>("SELECT type,file_path,duration FROM media WHERE duration IS NOT NULL AND content_hash IS NOT NULL").fetch_all(&mut db).await?;
     assert_eq!(clips.len(), 9);
     for (kind, path, seconds) in clips {
@@ -208,9 +220,15 @@ async fn playable_media() -> Result<()> {
                 "-of",
                 "json",
             ])
-            .arg(backup.join("media").join(path))
+            .arg(backup.join("media").join(&path))
             .output()?;
         assert!(output.status.success());
+        let decoded = Command::new("ffmpeg")
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(backup.join("media").join(&path))
+            .args(["-map", "0", "-f", "null", "-"])
+            .output()?;
+        assert!(decoded.status.success(), "{path}: {decoded:?}");
         let probe: Value = serde_json::from_slice(&output.stdout)?;
         let duration = probe["format"]["duration"]
             .as_str()

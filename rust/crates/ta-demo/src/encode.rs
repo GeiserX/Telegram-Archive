@@ -1,6 +1,5 @@
 //! Only FFmpeg-dependent rows degrade to unavailable on an encoder failure.
 use std::{
-    fs,
     io::{self, Write},
     path::Path,
     process::{Command, Stdio},
@@ -25,10 +24,16 @@ fn encode(
     // Outputs are in backups/media/<chat>. Only the encoder sees these
     // environment variables. SQLx always uses the explicit local path.
     let backup = path.ancestors().nth(3).unwrap();
+    let Ok(output) = tempfile::Builder::new()
+        .suffix(path.file_name().unwrap())
+        .tempfile_in(path.parent().unwrap())
+    else {
+        return false;
+    };
     cmd.env("BACKUP_PATH", backup)
         .env("DB_PATH", backup.join(crate::DB))
         .args(["-threads", "2"])
-        .arg(path)
+        .arg(output.path())
         .stdin(Stdio::piped());
     let Ok(mut child) = cmd.spawn() else {
         return false;
@@ -36,13 +41,13 @@ fn encode(
     let mut input = child.stdin.take().unwrap();
     let written = frames(&mut input);
     drop(input);
-    let success = child.wait().is_ok_and(|s| s.success())
+    child.wait().is_ok_and(|s| s.success())
         && written.is_ok()
-        && path.metadata().is_ok_and(|m| m.len() > 0);
-    if !success {
-        let _ = fs::remove_file(path);
-    }
-    success
+        && output
+            .path()
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+        && output.persist_noclobber(path).is_ok()
 }
 
 pub fn voice(path: &Path, seconds: u32, seed: u32) -> bool {
@@ -193,4 +198,25 @@ fn snow(out: &mut dyn Write, frames: u32) -> io::Result<()> {
         out.write_all(&frame)?;
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn successful_exit_without_output_never_adopts_an_old_clip() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("media/7");
+        fs::create_dir_all(&folder)?;
+        let path = folder.join("voice.ogg");
+        fs::write(&path, b"old")?;
+        for command in ["true", "false"] {
+            assert!(!encode(Command::new(command), &path, |_| Ok(())));
+            assert_eq!(fs::read(&path)?, b"old");
+            assert_eq!(folder.read_dir()?.count(), 1);
+        }
+        Ok(())
+    }
 }

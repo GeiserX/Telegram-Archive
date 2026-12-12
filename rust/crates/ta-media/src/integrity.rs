@@ -5,8 +5,8 @@ use crate::{
     atomic::{compute_file_hash, link_relative, place_copy},
     headers::{CutShort, cut_short_state, image_header_size},
     layout::{
-        SHARED, basename, broken_shared_link_target, chat_folder_alternates, entry, parent,
-        require_inside, resolve_shared_file_path, resolve_stored_media_path,
+        SHARED, basename, broken_shared_link_target, chat_folder_alternates, entry,
+        get_shared_file_path, parent, require_inside, resolve_stored_media_path, shared_candidates,
     },
 };
 use std::{
@@ -128,19 +128,18 @@ pub fn inspect_media_row(
         .as_deref()
         .and_then(basename)
         .unwrap_or(path_name);
-    let mut candidates = Vec::new();
-    if row.hash().is_some() {
-        candidates.extend(resolve_shared_file_path(&shared, name, row.hash()));
-    }
-    candidates.extend(resolve_shared_file_path(&shared, name, None));
+    let expected = row
+        .hash()
+        .and_then(|hash| get_shared_file_path(&shared, name, Some(hash)));
+    let mut alternates = Vec::new();
     if let Some(dir) = path.parent()
         && let Some(folder) = dir.file_name().and_then(|n| n.to_str())
     {
         for alt in chat_folder_alternates(folder) {
             let alternate = dir.with_file_name(alt);
-            candidates.push(alternate.join(path_name));
+            alternates.push(alternate.join(path_name));
             if name != path_name {
-                candidates.push(alternate.join(name));
+                alternates.push(alternate.join(name));
             }
         }
     }
@@ -148,15 +147,20 @@ pub fn inspect_media_row(
     let mut check = |candidate: &PathBuf| {
         candidate != &target && seen.insert(candidate.clone()) && matches_copy(row, name, candidate)
     };
-    let source = candidates.into_iter().find(&mut check).or_else(|| {
-        let mut distinct = HashSet::new();
-        twins(row.hash()?)
-            .into_iter()
-            .filter(|p| distinct.insert(p.clone()))
-            .take(TWIN_LIMIT)
-            .filter_map(|p| resolve_stored_media_path(root, &p))
-            .find(&mut check)
-    });
+    let source = expected
+        .into_iter()
+        .chain(shared_candidates(&shared, name, None))
+        .chain(alternates)
+        .find(&mut check)
+        .or_else(|| {
+            let mut distinct = HashSet::new();
+            twins(row.hash()?)
+                .into_iter()
+                .filter(|p| distinct.insert(p.clone()))
+                .take(TWIN_LIMIT)
+                .filter_map(|p| resolve_stored_media_path(root, &p))
+                .find(&mut check)
+        });
     match source {
         Some(source) => Inspection::Restorable(Restore {
             path,
@@ -234,6 +238,12 @@ pub fn repair_media_row(
         Inspection::Kept => return RepairOutcome::Kept,
         Inspection::Restorable(copy) => {
             if restore_from_copy(root, &copy).is_ok() {
+                if refetch
+                    && cut_short_state(&copy.path) == Some(CutShort::Truncated)
+                    && apply(&row.key, StorageAction::RefetchKeepingPath) == WriteOutcome::Changed
+                {
+                    return RepairOutcome::Refetch;
+                }
                 return RepairOutcome::Restored;
             }
             Some(copy.path)
@@ -344,45 +354,28 @@ pub fn check_media<E>(
             continue;
         }
         report.checked += 1;
-        match inspect_media_row(root, &row, &mut twins) {
-            Inspection::Placeholder => report.placeholders += 1,
-            Inspection::Kept => report.kept += 1,
-            Inspection::Present(path) => {
-                match cut_short_state(&path) {
-                    Some(CutShort::Truncated) => {
-                        report.truncated += 1;
-                        if options.repair {
-                            report.mark_refetch(write(StorageAction::RefetchKeepingPath));
-                        }
-                    }
-                    Some(CutShort::Suspicious) => report.suspicious += 1,
-                    None => report.present += 1,
-                }
-                if row.kind == "photo" && row.width.is_none() && row.height.is_none() {
-                    let Some((width, height)) = image_header_size(&path) else {
-                        report.dimensions_unreadable += 1;
-                        continue;
-                    };
-                    report.dimensions_missing += 1;
-                    if options.repair {
-                        match write(StorageAction::FillDimensions { width, height }) {
-                            WriteOutcome::Changed => report.dimensions_filled += 1,
-                            WriteOutcome::Failed => report.dimensions_fill_failed += 1,
-                            WriteOutcome::Unchanged => (),
-                        }
-                    }
-                }
+        let (path, restored) = match inspect_media_row(root, &row, &mut twins) {
+            Inspection::Placeholder => {
+                report.placeholders += 1;
+                continue;
             }
+            Inspection::Kept => {
+                report.kept += 1;
+                continue;
+            }
+            Inspection::Present(path) => (path, false),
             Inspection::Restorable(copy) => {
                 report.missing(copy.broken_link);
                 report.restorable += 1;
-                if options.repair {
-                    if restore_from_copy(root, &copy).is_ok() {
-                        report.restored += 1;
-                    } else {
-                        report.restore_failed += 1;
-                    }
+                if !options.repair {
+                    continue;
                 }
+                if restore_from_copy(root, &copy).is_err() {
+                    report.restore_failed += 1;
+                    continue;
+                }
+                report.restored += 1;
+                (copy.path, true)
             }
             Inspection::Missing { path, broken_link } => {
                 report.missing(broken_link);
@@ -392,6 +385,32 @@ pub fn check_media<E>(
                     report.mark_refetch(write(StorageAction::RefetchKeepingPath));
                 } else {
                     report.refetch += 1;
+                }
+                continue;
+            }
+        };
+        match cut_short_state(&path) {
+            Some(CutShort::Truncated) => {
+                report.truncated += 1;
+                if options.repair {
+                    report.mark_refetch(write(StorageAction::RefetchKeepingPath));
+                }
+            }
+            Some(CutShort::Suspicious) => report.suspicious += 1,
+            None if !restored => report.present += 1,
+            None => (),
+        }
+        if row.kind == "photo" && row.width.is_none() && row.height.is_none() {
+            let Some((width, height)) = image_header_size(&path) else {
+                report.dimensions_unreadable += 1;
+                continue;
+            };
+            report.dimensions_missing += 1;
+            if options.repair {
+                match write(StorageAction::FillDimensions { width, height }) {
+                    WriteOutcome::Changed => report.dimensions_filled += 1,
+                    WriteOutcome::Failed => report.dimensions_fill_failed += 1,
+                    WriteOutcome::Unchanged => (),
                 }
             }
         }
