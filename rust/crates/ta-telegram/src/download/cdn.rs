@@ -24,6 +24,22 @@ trait Reader {
 
 struct Hashes(BTreeMap<u64, (usize, [u8; 32])>);
 
+/// How a redirected download ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Fetched {
+    Complete(u64),
+    /// Telegram revoked the file or request token. Every staged byte below
+    /// this offset came from the origin or matched an origin hash.
+    Origin(u64),
+}
+
+// Telegram tells clients to continue with origin GetFile for these.
+// Hash mismatches and other failures stay fatal.
+fn token_rejected(error: &Error) -> bool {
+    matches!(error, Error::Rpc { name, .. }
+        if name == "FILE_TOKEN_INVALID" || name == "REQUEST_TOKEN_INVALID")
+}
+
 impl Hashes {
     fn covering(&self, position: u64) -> Option<u64> {
         let (&start, &(length, _)) = self.0.range(..=position).next_back()?;
@@ -81,7 +97,7 @@ impl Backup<'_> {
         source: &Download,
         file: &mut Staging,
         offset: u64,
-    ) -> Result<u64> {
+    ) -> Result<Fetched> {
         if redirect.dc_id <= 0
             || redirect.dc_id == origin
             || redirect.dc_id == self.session.home_dc_id().map_err(|_| Error::Store)?
@@ -104,14 +120,14 @@ impl Backup<'_> {
         source: &Download,
         file: &mut Staging,
         mut offset: u64,
-    ) -> Result<u64> {
+    ) -> Result<Fetched> {
         let mut hashes = Hashes(BTreeMap::new());
         hashes.add(std::mem::take(&mut redirect.file_hashes), source.bound())?;
         let direct = offset;
         let mut verified = offset;
         let mut pending = Vec::new();
         loop {
-            let mut data = self
+            let Some(mut data) = self
                 .cdn_page(
                     origin,
                     cdn,
@@ -120,7 +136,10 @@ impl Backup<'_> {
                     &mut hashes,
                     source.bound(),
                 )
-                .await?;
+                .await?
+            else {
+                return Ok(Fetched::Origin(verified));
+            };
             let len = data.len();
             if len > CHUNK as usize || offset + len as u64 > source.bound() {
                 return Err(Error::Size);
@@ -133,15 +152,12 @@ impl Backup<'_> {
             let mut used = 0;
             while used < pending.len() {
                 if hashes.covering(verified).is_none() {
-                    let more = self
-                        .media_read(
-                            origin,
-                            &GetCdnFileHashes {
-                                file_token: redirect.file_token.clone(),
-                                offset: verified as i64,
-                            },
-                        )
-                        .await?;
+                    let Some(more) = self
+                        .hashes_at(origin, &redirect.file_token, verified)
+                        .await?
+                    else {
+                        return Ok(Fetched::Origin(verified));
+                    };
                     hashes.add(more, source.bound())?;
                 }
                 let start = hashes.covering(verified).ok_or(Error::Cdn)?;
@@ -184,24 +200,38 @@ impl Backup<'_> {
                 // An untrusted CDN cannot establish EOF by returning a
                 // short page at a valid hash boundary.
                 if source.expected_bytes.is_none() {
-                    let tail = self
-                        .media_read(
-                            origin,
-                            &GetCdnFileHashes {
-                                file_token: redirect.file_token.clone(),
-                                offset: verified as i64,
-                            },
-                        )
-                        .await?;
+                    let Some(tail) = self
+                        .hashes_at(origin, &redirect.file_token, verified)
+                        .await?
+                    else {
+                        return Ok(Fetched::Origin(verified));
+                    };
                     if !tail.is_empty() || !hashes.0.is_empty() {
                         return Err(Error::Cdn);
                     }
                 }
-                return Ok(verified);
+                return Ok(Fetched::Complete(verified));
             }
         }
     }
 
+    async fn hashes_at(
+        &self,
+        origin: i32,
+        token: &[u8],
+        offset: u64,
+    ) -> Result<Option<Vec<FileHash>>> {
+        let request = GetCdnFileHashes {
+            file_token: token.to_vec(),
+            offset: offset as i64,
+        };
+        match self.media_read(origin, &request).await {
+            Err(e) if token_rejected(&e) => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
+    /// None means Telegram revoked the token and the origin must continue.
     async fn cdn_page(
         &self,
         origin: i32,
@@ -210,7 +240,7 @@ impl Backup<'_> {
         offset: u64,
         hashes: &mut Hashes,
         bound: u64,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>> {
         let mut failures = 0;
         let mut reuploaded = false;
         loop {
@@ -223,23 +253,22 @@ impl Backup<'_> {
                 .await
                 .unwrap_or(Err(Error::Disconnected))
             {
-                Ok(CdnFile::File(page)) => return Ok(page.bytes),
+                Ok(CdnFile::File(page)) => return Ok(Some(page.bytes)),
                 Ok(CdnFile::ReuploadNeeded(need)) => {
                     if reuploaded || need.request_token.is_empty() {
                         return Err(Error::Cdn);
                     }
                     reuploaded = true;
-                    let more = self
-                        .media_read(
-                            origin,
-                            &ReuploadCdnFile {
-                                file_token: token.to_vec(),
-                                request_token: need.request_token,
-                            },
-                        )
-                        .await?;
-                    hashes.add(more, bound)?;
+                    let reupload = ReuploadCdnFile {
+                        file_token: token.to_vec(),
+                        request_token: need.request_token,
+                    };
+                    match self.media_read(origin, &reupload).await {
+                        Err(e) if token_rejected(&e) => return Ok(None),
+                        more => hashes.add(more?, bound)?,
+                    }
                 }
+                Err(e) if token_rejected(&e) => return Ok(None),
                 Err(e) => {
                     self.retry.wait(failures, e).await?;
                     failures += 1;

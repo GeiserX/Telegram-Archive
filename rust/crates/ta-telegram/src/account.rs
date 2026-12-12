@@ -1,6 +1,6 @@
 use crate::{
     Backup, Error, Listener, Result, Retry,
-    mtproxy::{Bridge, Endpoint, Padded},
+    mtproxy::{Bridge, Endpoint, Padded, Route, Socks},
     tl,
     updates::Inbox,
 };
@@ -27,6 +27,7 @@ pub struct Options {
     /// SOCKS5 only. MTProxy secrets are never serialized into URLs.
     pub proxy_url: Option<String>,
     mtproxy: Option<Endpoint>,
+    socks: Option<Socks>,
     pub retry: Retry,
 }
 
@@ -37,12 +38,14 @@ impl Options {
             device_model: "Telegram Archive".into(),
             proxy_url: None,
             mtproxy: None,
+            socks: None,
             retry: Retry::from_env(),
         }
     }
 
     /// Apply a proxy from ta-config. Propagate failure to avoid a direct connection.
     pub fn with_proxy(mut self, proxy: &TelegramProxy) -> Result<Self> {
+        self.socks = None;
         let (addr, port, auth) = match proxy {
             TelegramProxy::MtProxy { addr, port, secret } => {
                 self.mtproxy = Some(Endpoint::new(addr, *port, secret)?);
@@ -64,8 +67,31 @@ impl Options {
             if user.is_empty() || password.is_empty() {
                 return Err(invalid());
             }
+            if user.len() > 255 || password.len() > 255 || *port == 0 || addr.is_empty() {
+                return Err(invalid());
+            }
             url.set_username(user).map_err(|_| invalid())?;
             url.set_password(Some(password)).map_err(|_| invalid())?;
+            // Grammers sends URL userinfo verbatim. Keep the original bytes
+            // when delimiters, escaped octets or Unicode would be transformed.
+            if url.username() != user
+                || url.password() != Some(password.as_str())
+                || user.contains('%')
+                || password.contains('%')
+            {
+                let host = match host {
+                    url::Host::Ipv6(ip) => ip.to_string(),
+                    _ => host.to_string(),
+                };
+                self.socks = Some(Socks {
+                    host,
+                    port: *port,
+                    user: Zeroizing::new(user.clone()),
+                    password: Zeroizing::new(password.clone()),
+                });
+                self.proxy_url = None;
+                return Ok(self);
+            }
         }
         self.proxy_url = Some(url.into());
         self.validate_proxy()?;
@@ -85,6 +111,7 @@ impl Options {
                 return Err(Error::Invalid("percent-encoded SOCKS5 credentials"));
             }
             if self.mtproxy.is_some()
+                || self.socks.is_some()
                 || parsed.scheme() != "socks5"
                 || parsed.host().is_none()
                 || parsed.port().is_none_or(|p| p == 0)
@@ -103,15 +130,20 @@ impl Options {
         resolve: impl Fn(SocketAddr) -> Option<i32> + Send + Sync + 'static,
     ) -> Result<Option<Bridge>> {
         self.validate_proxy()?;
-        match &self.mtproxy {
-            Some(endpoint) => Ok(Some(Bridge::start(endpoint.clone(), resolve).await?)),
-            None => Ok(None),
-        }
+        let route = match (&self.mtproxy, &self.socks) {
+            (Some(endpoint), None) => Route::Mt(endpoint.clone()),
+            (None, Some(endpoint)) => Route::Socks(endpoint.clone()),
+            (None, None) => return Ok(None),
+            _ => return Err(Error::Invalid("proxy route")),
+        };
+        Ok(Some(Bridge::start(route, resolve).await?))
     }
 
     fn params(&self, bridge: Option<&Bridge>) -> Result<ConnectionParams> {
         self.validate_proxy()?;
-        if self.mtproxy.is_some() != bridge.is_some() {
+        if (self.mtproxy.is_some() || self.socks.is_some()) != bridge.is_some()
+            || bridge.is_some_and(|b| b.padded != self.mtproxy.is_some())
+        {
             return Err(Error::Invalid("MTProxy route"));
         }
         let mut params = ConnectionParams {
@@ -125,7 +157,9 @@ impl Options {
         };
         if let Some(bridge) = bridge {
             params.proxy_url = Some(bridge.url.clone());
-            params.transport = Box::new(|| Box::new(Padded));
+            if bridge.padded {
+                params.transport = Box::new(|| Box::new(Padded));
+            }
         }
         Ok(params)
     }
@@ -448,7 +482,13 @@ impl Account {
     }
 
     pub(crate) fn validate_cdn_route(&self, cdn: &Options) -> Result<()> {
-        if self.bridge.is_some() && cdn.mtproxy.is_none() {
+        if self.bridge.as_ref().is_some_and(|b| {
+            if b.padded {
+                cdn.mtproxy.is_none()
+            } else {
+                cdn.socks.is_none()
+            }
+        }) {
             return Err(Error::Invalid("MTProxy CDN route"));
         }
         Ok(())

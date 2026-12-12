@@ -67,7 +67,7 @@ impl Retry {
     /// Snapshot the process settings once per client. Explicit policies can still
     /// override the attempt count and wait ceiling for deferred background work.
     pub fn from_env() -> Self {
-        Self::parse(|key| std::env::var(key).ok())
+        Self::parse(|key| ta_config::environment::var(key).ok())
     }
 
     fn parse(get: impl Fn(&str) -> Option<String>) -> Self {

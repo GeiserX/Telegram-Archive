@@ -122,7 +122,7 @@ async fn unauthorized_and_unmapped_sockets_never_reach_the_endpoint() {
         &"ab".repeat(16),
     )
     .unwrap();
-    let bridge = Bridge::start(endpoint, |_| None).await.unwrap();
+    let bridge = Bridge::start(Route::Mt(endpoint), |_| None).await.unwrap();
     let mut wrong = url::Url::parse(&bridge.url).unwrap();
     wrong.set_password(Some(&"0".repeat(32))).unwrap();
     for proxy in [wrong.to_string(), bridge.url.clone()] {
