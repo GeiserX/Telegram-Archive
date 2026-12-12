@@ -45,3 +45,10 @@ jobs:
         run: |
           uv sync --locked --no-install-project
           uv run --no-sync python rust/parity/search.py
+      - name: Check migrations with SQLite and a temporary PostgreSQL cluster
+        working-directory: .
+        run: |
+          pg_bin=$(pg_config --bindir)
+          export PATH="$pg_bin:$PATH"
+          uv sync --locked --extra dev --no-install-project
+          uv run --no-sync python rust/crates/ta-db/tests/parity.py

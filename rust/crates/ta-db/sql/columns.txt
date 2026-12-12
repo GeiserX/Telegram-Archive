@@ -1,0 +1,24 @@
+accounts id label telegram_user_id
+app_settings key value updated_at
+avatar_history id account_id chat_id photo_id seen_at
+chat_folders account_id,id title emoticon sort_order created_at updated_at
+chats account_id,id ref type title username first_name last_name phone description participants_count is_forum is_archived last_synced_message_id avatar_photo_id account_deleted_at created_at updated_at
+custom_emoji document_id file_name mime_type width height alt text_color downloaded skip_reason attempts first_seen download_date
+media_transcripts id account_id media_id content_hash idempotency_key source engine_name engine_version preset models language language_confidence text words segments confidence duration_s job_id status error requested_at completed_at created_at job_stored_at copied_from_id diarize options_tag
+metadata key value
+push_subscriptions id endpoint p256dh auth chat_id username allowed_chat_ids allowed_accounts allowed_chat_refs user_agent created_at last_used_at
+users id username first_name last_name phone is_bot account_deleted_at created_at updated_at
+viewer_accounts id username password_hash salt allowed_chat_ids allowed_accounts allowed_chat_refs is_active no_download created_by created_at updated_at
+viewer_audit_log id username role action endpoint chat_id ip_address user_agent created_at
+viewer_sessions token username role allowed_chat_ids allowed_accounts allowed_chat_refs no_download source_token_id created_at last_accessed
+viewer_tokens id label token_hash token_salt created_by allowed_chat_ids allowed_accounts allowed_chat_refs is_revoked no_download expires_at last_used_at use_count created_at
+chat_folder_members account_id,folder_id,chat_id
+forum_topics account_id,chat_id,id title icon_color icon_emoji_id icon_emoji is_closed is_pinned is_hidden date created_at updated_at
+messages account_id,chat_id,id sender_id sender_name date text reply_to_msg_id reply_to_top_id reply_to_text forward_from_id edit_date edit_hide raw_data created_at is_outgoing is_pinned is_deleted deleted_at
+sync_status account_id,chat_id last_message_id last_sync_date message_count full_sync_cursor full_sync_completed_at
+media account_id,id message_id chat_id type file_path file_name file_size mime_type width height duration content_hash downloaded download_attempts skip_reason download_date created_at telegram_file_id
+media_versions id account_id chat_id message_id media_id type telegram_file_id file_path file_name file_size mime_type width height duration content_hash downloaded download_date skip_reason first_seen date captured_at source
+message_snapshots id account_id chat_id message_id kind payload observed_at source
+message_versions id account_id message_id chat_id text date change_hash captured_at entities source rich_message
+reaction_history id account_id chat_id message_id emoji count previous_count observed_at source
+reactions id account_id message_id chat_id emoji user_id count created_at removed_at
