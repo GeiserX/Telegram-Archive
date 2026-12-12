@@ -1,13 +1,10 @@
 //! Reuse, stage and publish a download. No database or network client is required.
 use crate::{
     MediaRow,
-    atomic::{
-        Staged, compute_file_hash, copy_new, is_strict_prefix, link_relative, place_copy,
-        replace_prefix,
-    },
+    atomic::{Staged, compute_file_hash, copy_new, link_relative, place_copy, replace_prefix},
     layout::{
         SHARED, basename, entry, get_shared_file_path, parent, read_shared_target, require_inside,
-        resolve_shared_file_path, split_extension,
+        resolve_shared_file_path, shared_candidates, split_extension,
     },
 };
 use std::{
@@ -111,15 +108,12 @@ pub fn deduplicate_shared_file(
     if row.key.account_id != account_id || !row.downloaded || row.hash()? != digest {
         return None;
     }
-    let path = resolve_shared_file_path(shared, row.file_name.as_deref()?, Some(digest))?;
-    if !path
-        .canonicalize()
-        .ok()?
-        .starts_with(shared.canonicalize().ok()?)
-    {
-        return None;
-    }
-    (compute_file_hash(&path).ok()? == digest).then_some(path)
+    let root = shared.canonicalize().ok()?;
+    shared_candidates(shared, row.file_name.as_deref()?, Some(digest)).find(|path| {
+        path.canonicalize()
+            .is_ok_and(|real| real.starts_with(&root))
+            && compute_file_hash(path).is_ok_and(|hash| hash == digest)
+    })
 }
 
 fn stored(
@@ -194,7 +188,9 @@ pub fn store_download(
     let mut missing = None;
     let mut short = None;
 
-    if let Some(meta) = entry(&path)? {
+    let chat_entry = entry(&path)?;
+    let mut needs_attachment = chat_entry.is_none();
+    if let Some(meta) = chat_entry {
         let target = if meta.is_symlink() {
             let Some(target) = read_shared_target(&path, &shared)? else {
                 return Ok(DownloadOutcome::Kept);
@@ -206,12 +202,22 @@ pub fn store_download(
         let real = target.as_deref().unwrap_or(&path);
         match entry(real)? {
             None => missing = target,
-            Some(m) if m.is_file() && m.len() < minimum => short = Some(real.to_owned()),
-            Some(_) if path.is_file() => {
-                let hash = compute_file_hash(&path).ok();
-                return stored(path, target, hash, Publication::Existing);
+            Some(entry) => {
+                let Ok(file) = real.metadata() else {
+                    return Ok(DownloadOutcome::Kept);
+                };
+                if !file.is_file() {
+                    return Ok(DownloadOutcome::Kept);
+                }
+                if file.len() >= minimum {
+                    let hash = compute_file_hash(&path).ok();
+                    return stored(path, target, hash, Publication::Existing);
+                }
+                if !entry.is_file() {
+                    return Ok(DownloadOutcome::Kept);
+                }
+                short = Some(real.to_owned());
             }
-            _ => return Ok(DownloadOutcome::Kept),
         }
     }
 
@@ -220,10 +226,13 @@ pub fn store_download(
         && let Some(found) = resolve_shared_file_path(&shared, request.name, None)
     {
         require_inside(&shared, parent(&found)?)?;
-        let m = found.symlink_metadata()?;
-        if m.is_file() && m.len() < minimum {
+        let file = found.metadata().ok().filter(|m| m.is_file());
+        if file.as_ref().is_some_and(|m| m.len() < minimum) {
+            if !found.symlink_metadata()?.is_file() {
+                return Ok(DownloadOutcome::Kept);
+            }
             short = Some(found);
-        } else if found.is_file() {
+        } else if file.is_some() {
             let hash = compute_file_hash(&found).ok();
             attach(&found, &path, missing.as_deref(), hash.as_deref())?;
             let action = if missing.is_some() {
@@ -264,15 +273,24 @@ pub fn store_download(
         Publication::Published
     };
     if let Some(old) = &short {
-        if is_strict_prefix(old, &tmp.path)? {
-            action = Publication::Extended;
-        } else {
-            name = kept_beside_name(&name, hash.as_deref().ok_or(DownloadError::MissingHash)?)
-                .ok_or(DownloadError::MissingHash)?;
-            dest = chat.join(&name);
-            action = Publication::KeptBeside;
-            short = None;
-            missing = None;
+        // Heal the original name first. A separate, conflicting shard
+        // must not prevent every alias of this target from being repaired.
+        match accept_identical(
+            replace_prefix(old, &tmp.path, minimum),
+            old,
+            hash.as_deref(),
+        ) {
+            Ok(()) => action = Publication::Extended,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                name = kept_beside_name(&name, hash.as_deref().ok_or(DownloadError::MissingHash)?)
+                    .ok_or(DownloadError::MissingHash)?;
+                dest = chat.join(&name);
+                action = Publication::KeptBeside;
+                short = None;
+                missing = None;
+                needs_attachment = true;
+            }
+            Err(e) => return Err(e.into()),
         }
     } else if missing.is_some() {
         action = Publication::RestoredTarget;
@@ -288,25 +306,28 @@ pub fn store_download(
             require_inside(&shared, parent(&out)?)?;
             // A previous repair can have hardlinked the old target and the
             // bucket entry. Check each name before replacing it independently.
-            if short.is_some() && entry(&out)?.is_some_and(|m| m.is_file() && m.len() < minimum) {
-                replace_prefix(&out, &tmp.path)?;
+            let result = if short.as_ref() == Some(&out) {
+                Ok(())
+            } else if short.is_some()
+                && entry(&out)?.is_some_and(|m| m.is_file() && m.len() < minimum)
+            {
+                replace_prefix(&out, &tmp.path, minimum)
             } else {
-                accept_identical(place_copy(&tmp.path, &out), &out, hash.as_deref())?;
+                place_copy(&tmp.path, &out)
+            };
+            match accept_identical(result, &out, hash.as_deref()) {
+                Ok(()) => out,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    short.filter(|old| old != &path).ok_or(e)?
+                }
+                Err(e) => return Err(e.into()),
             }
-            out
         };
-        if let Some(old) = &short
-            && old.canonicalize()? != published.canonicalize()?
-        {
-            replace_prefix(old, &published)?;
-        }
-        if short.is_none() || entry(&dest)?.is_none() || missing.is_some() {
+        if needs_attachment || missing.is_some() {
             attach(&published, &dest, missing.as_deref(), hash.as_deref())?;
         }
         blob = Some(published);
-    } else if let Some(old) = short {
-        replace_prefix(&old, &tmp.path)?;
-    } else {
+    } else if short.is_none() {
         let target = missing.as_ref().unwrap_or(&dest);
         accept_identical(place_copy(&tmp.path, target), target, hash.as_deref())?;
     }

@@ -1,73 +1,19 @@
 //! Archive naming and path resolution. A stored path is not authorization to write.
-use sha1::{Digest, Sha1};
 use std::{
     fs, io,
     path::{Component, Path, PathBuf},
 };
+pub use ta_messages::{build_media_filename, sanitize_media_filename};
 
 pub const SHARED: &str = "_shared";
 pub const DEFAULT_NAME_BYTES: usize = 143;
 pub const CHANNEL_ID_OFFSET: u64 = 1_000_000_000_000;
-
-pub fn sanitize_media_filename(name: &str) -> String {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let mut safe: String = base
-        .chars()
-        .map(|c| {
-            if c < ' ' || "<>:\"|?*".contains(c) {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    safe.truncate(safe.trim_end_matches(['.', ' ']).len());
-    let stem = safe
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    let device = stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"))
-        .is_some_and(|n| n.chars().count() == 1 && "123456789¹²³".contains(n));
-    if safe.is_empty() || device || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
-        safe.insert(0, '_');
-    }
-    safe
-}
 
 pub(crate) fn split_extension(name: &str) -> (&str, &str) {
     match name.rfind('.') {
         Some(i) if !name[..i].trim_matches('.').is_empty() => name.split_at(i),
         _ => (name, ""),
     }
-}
-
-pub fn build_media_filename(file_id: &str, original: &str, max_bytes: usize) -> String {
-    let name = sanitize_media_filename(original);
-    let (mut stem, mut ext) = split_extension(&name);
-    if ext.len() > 16 {
-        (stem, ext) = (&name, "");
-    }
-    let id = file_id.replace(['/', '\\'], "_");
-    let budget = max_bytes.saturating_sub(40 + id.len() + 1 + ext.len());
-    let mut shortened = &stem[..stem.floor_char_boundary(budget)];
-    if ext.is_empty() {
-        shortened = shortened.trim_end_matches(['.', ' ']);
-    }
-    if shortened.is_empty() {
-        let digest = format!("{:x}", Sha1::digest(name.as_bytes()));
-        let fallback = format!("{id}_{}{ext}", &digest[..8]);
-        if budget > 0 || fallback.len() <= max_bytes {
-            return fallback;
-        }
-        if id.len() + ext.len() <= max_bytes {
-            return format!("{id}{ext}");
-        }
-        return id;
-    }
-    format!("{id}_{shortened}{ext}")
 }
 
 pub fn fallback_media_filename(
@@ -151,7 +97,12 @@ pub fn resolve_stored_media_path(root: &Path, stored: &Path) -> Option<PathBuf> 
 
 pub(crate) fn basename(name: &str) -> Option<&str> {
     let name = name.rsplit(['/', '\\']).next()?;
-    (!matches!(name, "" | "." | "..") && !name.contains('\0')).then_some(name)
+    let mut components = Path::new(name).components();
+    (matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none()
+        && !name.contains('\0')
+        && !matches!(name.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..]))
+    .then_some(name)
 }
 
 fn bucket(hash: Option<&str>) -> Option<&str> {
@@ -168,26 +119,36 @@ pub fn get_shared_file_path(shared: &Path, name: &str, hash: Option<&str>) -> Op
     )
 }
 
+/// Scan all shards only when needed. A caller that verifies content can
+/// continue past a mismatched shard all the way to the legacy flat entry.
+pub(crate) fn shared_candidates<'a>(
+    shared: &'a Path,
+    name: &'a str,
+    hash: Option<&str>,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    let name = basename(name);
+    let prefix = bucket(hash);
+    let expected = name.zip(prefix).map(|(name, p)| shared.join(p).join(name));
+    let scan = name
+        .filter(|_| prefix.is_none())
+        .into_iter()
+        .flat_map(move |name| {
+            fs::read_dir(shared)
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().len() == 2 && entry.path().is_dir())
+                .map(move |entry| entry.path().join(name))
+        });
+    expected
+        .into_iter()
+        .chain(scan)
+        .chain(name.map(|name| shared.join(name)))
+}
+
 /// Include dangling entries. An unavailable managed target must not be overwritten.
 pub fn resolve_shared_file_path(shared: &Path, name: &str, hash: Option<&str>) -> Option<PathBuf> {
-    let name = basename(name)?;
-    if let Some(prefix) = bucket(hash) {
-        let path = shared.join(prefix).join(name);
-        if path.symlink_metadata().is_ok() {
-            return Some(path);
-        }
-    } else if let Ok(entries) = fs::read_dir(shared) {
-        for entry in entries.flatten() {
-            if entry.file_name().len() == 2 && entry.path().is_dir() {
-                let path = entry.path().join(name);
-                if path.symlink_metadata().is_ok() {
-                    return Some(path);
-                }
-            }
-        }
-    }
-    let flat = shared.join(name);
-    flat.symlink_metadata().ok().map(|_| flat)
+    shared_candidates(shared, name, hash).find(|path| path.symlink_metadata().is_ok())
 }
 
 pub(crate) fn entry(path: &Path) -> io::Result<Option<fs::Metadata>> {

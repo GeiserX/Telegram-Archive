@@ -115,8 +115,10 @@ impl Media {
             format!("{prefix}_{suffix}")
         };
         let path = folder.join(&name);
+        // Reserve the entire chat directory, including intentionally absent
+        // fixtures. Publication never merges it with pre-existing media.
+        fs::create_dir_all(folder)?;
         if !missing {
-            fs::create_dir_all(folder)?;
             match self.kind.as_str() {
                 "photo" => art::jpeg(&path, &art::landscape(self.seed, size.unwrap(), self.lake))?,
                 "geo" | "venue" => art::map(&path, prefix)?,
@@ -249,6 +251,7 @@ impl Media {
             .await?;
         }
         for (i, text) in self.transcript.iter().enumerate() {
+            let requested = date + Duration::minutes(i as i64);
             sqlx::query(
                 "INSERT INTO media_transcripts(account_id, media_id, status, text, language,
                  source, engine_name, preset, confidence, duration_s, requested_at,
@@ -260,9 +263,9 @@ impl Media {
             .bind(text)
             .bind(if i == 0 { "fast" } else { "best" })
             .bind(file.duration)
-            .bind(&now)
-            .bind(&now)
-            .bind(stamp(date + Duration::minutes(i as i64 + 1)))
+            .bind(stamp(requested))
+            .bind(stamp(requested))
+            .bind(stamp(requested + Duration::minutes(1)))
             .execute(&mut *db)
             .await?;
         }
@@ -275,9 +278,9 @@ impl Media {
             .bind(account)
             .bind(&media_id)
             .bind(error)
-            .bind(&now)
-            .bind(&now)
-            .bind(&now)
+            .bind(stamp(date))
+            .bind(stamp(date))
+            .bind(stamp(date + Duration::minutes(1)))
             .execute(&mut *db)
             .await?;
         }
@@ -313,7 +316,7 @@ pub async fn emoji(db: &mut Db, root: &Path, now: NaiveDateTime) -> Result<()> {
                 art::sticker(&path, 100)?
             }
         }
-        let size = ext.map(|_| 100);
+        let size = ext.map(|ext| if ext == "tgs" { 512 } else { 100 });
         sqlx::query(
             "INSERT INTO custom_emoji(document_id, file_name, mime_type, alt, width,
              height, downloaded, first_seen, download_date)
