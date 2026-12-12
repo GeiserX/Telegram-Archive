@@ -1,5 +1,18 @@
 version: 2
 updates:
+  - package-ecosystem: cargo
+    directory: /rust
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      rust-workspace:
+        patterns:
+          - '*'
+      rust-security:
+        applies-to: security-updates
+        patterns:
+          - '*'
   # uv, not pip: every CI job installs with `uv sync --locked`, so a bump that
   # rewrites pyproject.toml without relocking dies at resolution before a single
   # check runs (#410). The pip updater cannot write uv.lock; the uv one does, and

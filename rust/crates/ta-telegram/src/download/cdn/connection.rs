@@ -13,9 +13,7 @@ use grammers_mtproto::{
     transport::{Abridged, Error as TransportError, Transport},
 };
 use num_bigint::BigUint;
-use rsa::{
-    RsaPublicKey, pkcs1::DecodeRsaPublicKey, pkcs8::DecodePublicKey, traits::PublicKeyParts,
-};
+use rsa::{PublicKey, pkcs1::DecodeRsaPublicKey, pkcs8::DecodePublicKey, traits::PublicKeyParts};
 use sha1::{Digest, Sha1};
 use std::{
     net::{IpAddr, SocketAddr},
@@ -58,18 +56,23 @@ fn address(routes: &[e::DcOption], dc: i32) -> Result<SocketAddr> {
 }
 
 fn public_key(pem: &str) -> Option<(i64, crypto::rsa::Key)> {
-    let key = RsaPublicKey::from_pkcs1_pem(pem)
-        .or_else(|_| RsaPublicKey::from_public_key_pem(pem))
+    let key = PublicKey::from_pkcs1_pem(pem)
+        .or_else(|_| PublicKey::from_public_key_pem(pem))
         .ok()?;
-    if key.n().bits() != 2048 {
+    if key.n().bit_width() != 2048 {
         return None;
     }
-    let mut bytes = key.n().to_bytes_be().to_bytes();
-    bytes.extend(key.e().to_bytes_be().to_bytes());
+    // TL encodes unsigned integers without the ASN.1 sign octet or limb padding.
+    let n = key.n_bytes();
+    let e = key.e_bytes();
+    let mut bytes = n.as_ref().to_bytes();
+    bytes.extend(e.as_ref().to_bytes());
     let fingerprint = i64::from_le_bytes(Sha1::digest(bytes)[12..].try_into().ok()?);
+    // Grammers takes decimal inputs, independent of the bigint display format.
+    let decimal = |value: &[u8]| BigUint::from_bytes_be(value).to_str_radix(10);
     Some((
         fingerprint,
-        crypto::rsa::Key::new(&key.n().to_string(), &key.e().to_string())?,
+        crypto::rsa::Key::new(&decimal(&n), &decimal(&e))?,
     ))
 }
 
@@ -348,8 +351,9 @@ fn exchange(
 mod tests {
     use super::*;
     use rsa::{
-        BigUint as RsaInt,
+        BoxedUint,
         pkcs1::{EncodeRsaPublicKey, LineEnding},
+        pkcs8::EncodePublicKey,
     };
 
     #[tokio::test]
@@ -393,6 +397,50 @@ mod tests {
     }
 
     #[test]
+    fn telegram_public_key_matches_the_wire_fingerprint_and_rsa_pad() {
+        // Public server key selected in https://core.telegram.org/mtproto/samples-auth_key
+        // (fingerprint bytes 85 FD 64 DE 85 1D 9D D0). This is test data, not a trust root.
+        const PEM: &str = "-----BEGIN RSA PUBLIC KEY-----
+MIIBCgKCAQEA6LszBcC1LGzyr992NzE0ieY+BSaOW622Aa9Bd4ZHLl+TuFQ4lo4g
+5nKaMBwK/BIb9xUfg0Q29/2mgIR6Zr9krM7HjuIcCzFvDtr+L0GQjae9H0pRB2OO
+62cECs5HKhT5DZ98K33vmWiLowc621dQuwKWSQKjWf50XYFw42h21P2KXUGyp2y/
++aEyZ+uVgLLQbRA1dEjSDZ2iGRy12Mk5gpYc397aYp438fsJoHIgJ2lgMv5h7WY9
+t6N/byY9Nw9p21Og3AoXSL2q/2IJ1WRUhebgAdGVMlV1fkuOQoEzR7EdpqtQD9Cs
+5+bfo3Nhmcyvk5ftB0WkJ9z6bNZ7yxrP8wIDAQAB
+-----END RSA PUBLIC KEY-----";
+        let key = PublicKey::from_pkcs1_pem(PEM).unwrap();
+        let spki = key.to_public_key_pem(LineEnding::LF).unwrap();
+        for pem in [PEM, &spki] {
+            let (fingerprint, public) = public_key(pem).unwrap();
+            assert_eq!(
+                fingerprint.to_le_bytes(),
+                [0x85, 0xfd, 0x64, 0xde, 0x85, 0x1d, 0x9d, 0xd0]
+            );
+            let inner = e::PQInnerData::Dc(t::PQInnerDataDc {
+                pq: 3_358_800_871_349_344_843u64.to_be_bytes().to_vec(),
+                p: 1_786_331_737u32.to_be_bytes().to_vec(),
+                q: 1_880_278_339u32.to_be_bytes().to_vec(),
+                nonce: [1; 16],
+                server_nonce: [2; 16],
+                new_nonce: [3; 32],
+                dc: 2,
+            });
+            // Independent RSA_PAD vector using AES-IGE and Python pow with
+            // synthetic nonces and fixed padding. Catches a wrong radix or byte order.
+            let ciphertext = crypto::rsa::encrypt_hashed(&inner.to_bytes(), &public, &[0x42; 224]);
+            assert_eq!(ciphertext.len(), 256);
+            assert_eq!(
+                sha2::Sha256::digest(ciphertext).as_slice(),
+                &[
+                    0x5c, 0xa5, 0x65, 0x9c, 0x9f, 0xa, 0xf2, 0x7d, 0xf7, 0x1, 0x0, 0x49, 0xf5,
+                    0x9c, 0x9b, 0xe1, 0x56, 0x8e, 0xd2, 0xf8, 0xc, 0x95, 0xf8, 0xc4, 0xb, 0x78,
+                    0x47, 0xaa, 0xe1, 0xc7, 0x49, 0xff
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn require_unambiguous_cdn_routes_and_synthetic_rsa_fingerprint() {
         let route = |cdn| {
             e::DcOption::Option(t::DcOption {
@@ -412,8 +460,8 @@ mod tests {
         assert!(address(&[route(true)], 7).is_err());
         assert_eq!(address(&[route(true)], 6).unwrap().port(), 443);
         assert!(public_key("invalid").is_none());
-        let n = RsaInt::from_bytes_be(&[0xab; 256]);
-        let key = RsaPublicKey::new(n, RsaInt::from(65537u32)).unwrap();
+        let n = BoxedUint::from_be_slice(&[0xab; 256], 2048).unwrap();
+        let key = PublicKey::new(n, BoxedUint::from(65537u32)).unwrap();
         let pem = key.to_pkcs1_pem(LineEnding::LF).unwrap();
         let (fp, _) = public_key(&pem).unwrap();
         assert_eq!(fp, 2_265_901_369_017_291_202);
