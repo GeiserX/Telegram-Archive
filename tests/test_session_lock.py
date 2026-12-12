@@ -252,8 +252,16 @@ def _deny_access(path):
     """Make ``path`` unopenable for this user. Returns the undo step."""
     if os.name == "nt":
         user = os.environ["USERNAME"]
-        subprocess.run(["icacls", str(path), "/deny", f"{user}:(R,W)"], check=True, capture_output=True)
-        return lambda: subprocess.run(["icacls", str(path), "/remove:d", user], check=True, capture_output=True)
+        # Deny only reading and writing the data. The (R) and (W) groups also deny
+        # READ_CONTROL and SYNCHRONIZE, and then icacls cannot read the ACL to undo it.
+        subprocess.run(["icacls", str(path), "/deny", f"{user}:(RD,WD)"], check=True, capture_output=True)
+
+        def undo():
+            if subprocess.run(["icacls", str(path), "/remove:d", user], capture_output=True).returncode:
+                subprocess.run(["takeown", "/f", str(path)], check=True, capture_output=True)
+                subprocess.run(["icacls", str(path), "/reset"], check=True, capture_output=True)
+
+        return undo
     path.chmod(0)
     return lambda: path.chmod(0o600)
 
