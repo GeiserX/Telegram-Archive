@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{
-    Archive, Database, Error, Folder, ForumTopic, HistoryMetadata, MediaMetadata, Message,
-    Prepared, Result, SenderProfile, SharedDialog, SharedKind, User,
+    Archive, Database, Document, Error, Folder, ForumTopic, HistoryMetadata, MediaMetadata,
+    Message, Prepared, Result, SenderProfile, SharedDialog, SharedKind, User,
 };
 use crate::{formatting::archive_json, media::FileRecord};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -96,6 +96,7 @@ macro_rules! rows {
 struct CurrentMedia {
     id: String,
     recorded: bool,
+    downloaded: bool,
     kind: Option<String>,
     file_id: Option<String>,
 }
@@ -106,16 +107,32 @@ impl CurrentMedia {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
     Live(Option<&'a HistoryMetadata>),
     New,
-    Backup(Option<&'a HistoryMetadata>),
+    /// The history receipt orders poll and preview snapshots.
+    Backup(Option<&'a HistoryMetadata>, Time),
 }
 
 pub(super) enum Edit {
     Missing,
     Existing,
     Replaced,
+    /// A live edit added the first attachment. Its row waits for the file.
+    Added,
+    /// The current row already names this file but has no bytes yet.
+    Pending,
+}
+
+fn document_metadata(doc: &Document) -> Result<MediaMetadata> {
+    Ok(MediaMetadata {
+        kind: "document",
+        file_id: Some(doc.id),
+        size: Some(i64::try_from(doc.size).map_err(|_| Error::Invalid)?),
+        mime: Some(doc.mime_type.clone()),
+        ..Default::default()
+    })
 }
 
 struct Version<'a> {
@@ -330,7 +347,7 @@ impl Tx {
             fields.and_then(|f| f.top),fields.and_then(|f| f.quote.as_deref()),fields.and_then(|f| f.forward_from));
         if inserted == 0 {
             let origin = if source == "backup" {
-                Origin::Backup(fields)
+                Origin::Backup(fields, item.observed_at)
             } else {
                 Origin::New
             };
@@ -372,13 +389,7 @@ impl Tx {
         {
             // History can overlap a live insert. Keep the retry visible even
             // when the dialog metadata has no attachment fields.
-            let pending = MediaMetadata {
-                kind: "document",
-                file_id: Some(doc.id),
-                size: Some(i64::try_from(doc.size).map_err(|_| Error::Invalid)?),
-                mime: Some(doc.mime_type.clone()),
-                ..Default::default()
-            };
+            let pending = document_metadata(doc)?;
             self.save_media(a, chat, m.id, &pending, None, now).await?;
             run!(self,"UPDATE media SET download_attempts=1 WHERE account_id=$1 AND chat_id=$2
                 AND message_id=$3 AND telegram_file_id=$4 AND downloaded=0 AND COALESCE(download_attempts,0)=0",
@@ -412,13 +423,21 @@ impl Tx {
         chat: i64,
         message: i64,
     ) -> Result<Option<CurrentMedia>> {
-        type Row = (String, Option<String>, Option<String>, Option<String>);
-        let row:Option<Row> = rows!(self,fetch_optional,
-            "SELECT id,type,telegram_file_id,file_name FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
-            ORDER BY downloaded DESC,id LIMIT 1",a,chat,message);
-        Ok(row.map(|(id, kind, file, name)| CurrentMedia {
+        type Row = (String, Option<String>, Option<String>, Option<String>, i32);
+        let row: Option<Row> = rows!(
+            self,
+            fetch_optional,
+            "SELECT id,type,telegram_file_id,file_name,COALESCE(downloaded,0) FROM media
+            WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
+            ORDER BY downloaded DESC,id LIMIT 1",
+            a,
+            chat,
+            message
+        );
+        Ok(row.map(|(id, kind, file, name, downloaded)| CurrentMedia {
             id,
             kind,
+            downloaded: downloaded != 0,
             recorded: file.as_ref().is_some_and(|f| !f.is_empty()),
             file_id: ta_messages::stored_media_file_id(file.as_deref(), name.as_deref())
                 .map(str::to_owned),
@@ -542,15 +561,10 @@ impl Tx {
     async fn replace_document(
         &mut self,
         v: &Version<'_>,
+        row: CurrentMedia,
         file_id: i64,
         kind: &str,
-    ) -> Result<bool> {
-        let Some(row) = self.current_media(v.account, v.chat, v.message).await? else {
-            return Ok(false);
-        };
-        if !row.conflicts(kind, &file_id.to_string()) {
-            return Ok(false);
-        }
+    ) -> Result<()> {
         let id = row.id;
         let next = self
             .next_media_id(v.account, &format!("{}_{}_{kind}", v.chat, v.message))
@@ -568,7 +582,7 @@ impl Tx {
             download_attempts=0,download_date=NULL,skip_reason=NULL,created_at=$7
             WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND id=$4",
             v.account,v.chat,v.message,id,next,file_id.to_string(),Stamp(v.now),kind);
-        Ok(true)
+        Ok(())
     }
 
     async fn keep_version(&mut self, v: &Version<'_>) -> Result<()> {
@@ -580,10 +594,14 @@ impl Tx {
         let mut payload = json!({"chat_id":v.chat,"date":v.since.format("%FT%T%.6f").to_string(),
             "message_id":v.message,"text":v.text});
         // Try the frozen hash first. Same-second edits can retain identical
-        // text and date with different entities. Salt only that collision.
-        for salted in [false, true] {
-            if salted {
+        // text and date with different formatting. Salt only that collision:
+        // first with the entities, as before, then with the block tree too.
+        for level in 0..3 {
+            if level > 0 {
                 payload["entities"] = json!(entities);
+                if level == 2 {
+                    payload["rich_message"] = json!(rich);
+                }
                 payload.sort_all_objects();
             }
             let hash = hex::encode(Sha256::digest(payload.to_string()));
@@ -592,18 +610,21 @@ impl Tx {
                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(account_id,change_hash) DO NOTHING",
                 v.account,v.chat,v.message,v.text,Stamp(v.since),&hash,Stamp(v.now),v.source,
                 entities.map(archive_json),rich.map(archive_json));
-            if inserted > 0 || salted {
+            if inserted > 0 || level == 2 {
                 break;
             }
-            let (prior, source): (Option<String>, Option<String>) = rows!(
+            type Stored = (Option<String>, Option<String>, Option<String>);
+            let (prior, tree, source): Stored = rows!(
                 self,
                 fetch_one,
-                "SELECT entities,source FROM message_versions WHERE account_id=$1 AND change_hash=$2",
+                "SELECT entities,rich_message,source FROM message_versions WHERE account_id=$1 AND change_hash=$2",
                 v.account,
                 hash
             );
-            let prior = prior.and_then(|s| serde_json::from_str::<Value>(&s).ok());
-            if source.is_none() || prior.as_ref() == entities {
+            let parse = |s: Option<String>| s.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            if source.is_none()
+                || (parse(prior).as_ref() == entities && parse(tree).as_ref() == rich)
+            {
                 break;
             }
         }
@@ -615,27 +636,36 @@ impl Tx {
         a: i32,
         chat: i64,
         message: i64,
-        now: Time,
+        receipt: Time,
         previous: &mut Value,
         raw: &Value,
     ) -> Result<()> {
-        let observed = ta_messages::observed_snapshot_states(raw);
+        let mut observed = ta_messages::observed_snapshot_states(raw);
         let mut newest = json!({});
         for (kind, _) in ta_messages::SNAPSHOT_RAW_KEYS {
             if observed.get(kind).is_none() {
                 continue;
             }
-            let prior:Option<(String,)>=rows!(self,fetch_optional,
-                "SELECT payload FROM message_snapshots WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
+            let prior:Option<(String,Time)>=rows!(self,fetch_optional,
+                "SELECT payload,observed_at FROM message_snapshots WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
                 AND kind=$4 ORDER BY observed_at DESC,id DESC LIMIT 1",a,chat,message,kind);
-            if let Some((value,)) = prior {
+            if let Some((value, at)) = prior {
+                // A buffered page received before the stored state is not a
+                // change. It must not become the newest row the viewer reads.
+                if at > receipt {
+                    observed
+                        .as_object_mut()
+                        .ok_or(Error::Invalid)?
+                        .shift_remove(kind);
+                    continue;
+                }
                 newest[kind] = serde_json::from_str(&value).map_err(|_| Error::Invalid)?;
             }
         }
         let plan = ta_messages::snapshot_plan(previous, &newest, &observed);
         for (kind, payload) in plan.rows {
             run!(self,"INSERT INTO message_snapshots(account_id,chat_id,message_id,kind,payload,observed_at,source)
-                VALUES($1,$2,$3,$4,$5,$6,'backup')",a,chat,message,kind,archive_json(&payload),Stamp(now));
+                VALUES($1,$2,$3,$4,$5,$6,'backup')",a,chat,message,kind,archive_json(&payload),Stamp(receipt));
         }
         let values = previous.as_object_mut().ok_or(Error::Invalid)?;
         for (key, value) in plan.fills.as_object().ok_or(Error::Invalid)? {
@@ -689,10 +719,11 @@ impl Tx {
             None => json!({}),
         };
         let live = matches!(origin, Origin::Live(_));
-        let backup = matches!(origin, Origin::Backup(_));
-        let fields = match origin {
-            Origin::Backup(fields) | Origin::Live(fields) => fields,
-            _ => None,
+        let backup = matches!(origin, Origin::Backup(..));
+        let (fields, receipt) = match origin {
+            Origin::Backup(fields, at) => (fields, at),
+            Origin::Live(fields) => (fields, now),
+            Origin::New => (None, now),
         };
         let edit_hide = fields.is_some_and(|f| f.hidden);
         let partial = raw["rich_message"]["part"] == true;
@@ -711,22 +742,44 @@ impl Tx {
             source: if backup { "backup" } else { "listener" },
         };
         let media = fields.and_then(|f| f.media.as_ref());
-        let replaced = if let Some(id) = media
+        let evidence = m.edit_date.is_some()
+            && (m.edit_date > edited || (!edit_hide && m.edit_date == edited));
+        let mut outcome = Edit::Existing;
+        if let Some(id) = media
             .and_then(|f| f.file_id)
             .or_else(|| m.document.as_ref().map(|d| d.id))
-            && m.edit_date.is_some()
-            && (m.edit_date > edited || (!edit_hide && m.edit_date == edited))
         {
-            self.replace_document(&v, id, media.map_or("document", |f| f.kind))
-                .await?
-        } else {
-            false
-        };
-        let outcome = if replaced {
-            Edit::Replaced
-        } else {
-            Edit::Existing
-        };
+            let kind = media.map_or("document", |f| f.kind);
+            let file = id.to_string();
+            match self.current_media(a, chat, m.id).await? {
+                Some(row) if evidence && row.conflicts(kind, &file) => {
+                    self.replace_document(&v, row, id, kind).await?;
+                    outcome = Edit::Replaced;
+                }
+                // Re-delivery retries the transfer. It adds no version.
+                Some(row)
+                    if live && !row.downloaded && row.file_id.as_deref() == Some(file.as_str()) =>
+                {
+                    outcome = Edit::Pending;
+                }
+                // No media version: there was no earlier file.
+                None if live => {
+                    let pending;
+                    let info = match (media, &m.document) {
+                        (Some(info), _) => info,
+                        (None, Some(doc)) => {
+                            pending = document_metadata(doc)?;
+                            &pending
+                        }
+                        (None, None) => return Err(Error::Invalid),
+                    };
+                    self.save_media(a, chat, m.id, info, None, now).await?;
+                    outcome = Edit::Added;
+                }
+                _ => {}
+            }
+        }
+        let replaced = matches!(outcome, Edit::Replaced);
         let same_text = old.as_deref() == Some(&m.text);
         let spans = previous
             .get("entities")
@@ -764,7 +817,7 @@ impl Tx {
         }
         let before = previous.clone();
         if fields.is_some() {
-            self.merge_payloads(a, chat, m.id, now, &mut previous, raw)
+            self.merge_payloads(a, chat, m.id, receipt, &mut previous, raw)
                 .await?;
         }
         let values = previous.as_object_mut().ok_or(Error::Invalid)?;
@@ -982,6 +1035,21 @@ impl Tx {
                 run!(self,"INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,previous_count,observed_at,source)
                     VALUES($1,$2,$3,$4,$5,$6,$7,$8)",a,chat,id,emoji,n,previous,Stamp(now),source);
             }
+        }
+        // Live snapshots reach here without the message insert. Register
+        // custom reactions on this shared path, as the Python writer does.
+        let custom: BTreeSet<i64> = desired
+            .keys()
+            .filter_map(|emoji| ta_messages::custom_emoji_reaction_id(emoji))
+            .collect();
+        for document in custom {
+            run!(
+                self,
+                "INSERT INTO custom_emoji(document_id,first_seen) VALUES($1,$2)
+                ON CONFLICT(document_id) DO NOTHING",
+                document,
+                Stamp(now)
+            );
         }
         // A whole-microsecond change carries its own watermark in history.
         if !changed || remainder != 0 {

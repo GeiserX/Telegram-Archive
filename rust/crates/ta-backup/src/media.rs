@@ -66,6 +66,22 @@ fn filename(doc: &Document) -> String {
     format!("{prefix}{stem}{suffix}")
 }
 
+/// A stored name may locate an existing file only when it names this
+/// document. Both Python shapes carry the ID: `<id>_<name>` and `<id>.<ext>`.
+/// Reject anything a filesystem could refuse or resolve elsewhere.
+fn stored(name: &str, doc: &Document) -> bool {
+    let scoped = name
+        .strip_prefix(&doc.id.to_string())
+        .is_some_and(|rest| rest.len() > 1 && rest.starts_with(['_', '.']));
+    scoped
+        && name.len() <= 255
+        && !name.ends_with(['.', ' '])
+        && !name
+            .chars()
+            .any(|c| (c as u32) < 32 || "/\\<>:\"|?*".contains(c))
+        && Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
+}
+
 pub(super) fn disk_size(root: &Path) -> u64 {
     fs::read_dir(root)
         .into_iter()
@@ -262,13 +278,10 @@ impl Archive {
         let Some(doc) = &message.document else {
             return Ok(None);
         };
-        let name = match stored_name {
-            Some(name) if !name.contains(['/', '\\']) && Path::new(name).file_name().is_some() => {
-                name.to_owned()
-            }
-            Some(_) => return Err(Error::Invalid),
-            None => filename(doc),
-        };
+        // Fall back to the ID-scoped name when the stored one is unusable.
+        let name = stored_name
+            .filter(|name| stored(name, doc))
+            .map_or_else(|| filename(doc), str::to_owned);
         let root = self.media.clone();
         let size = doc.size;
         let (dest, existing) = tokio::task::spawn_blocking(move || {
