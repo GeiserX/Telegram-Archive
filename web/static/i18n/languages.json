@@ -1,0 +1,17 @@
+[
+  {
+    "code": "es",
+    "name": "Spanish",
+    "native": "Español"
+  },
+  {
+    "code": "zh-hans",
+    "name": "Chinese (Simplified)",
+    "native": "简体中文"
+  },
+  {
+    "code": "zh-hant",
+    "name": "Chinese (Traditional)",
+    "native": "繁體中文"
+  }
+]

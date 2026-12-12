@@ -1,0 +1,3 @@
+# Point the obligation registry at the Python CLI while the Rust app is ported.
+lang = "python"
+entry = ["telegram_archive/__main__.py"]

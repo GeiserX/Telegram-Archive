@@ -1,0 +1,7 @@
+Media check (dry run, nothing changed; run with --repair to fix):
+  Rows checked:              2
+  Files in place:            2
+  Broken links:              0  (a link into _shared whose file is gone)
+  Missing files:             0  (nothing at the row's path)
+  Copy found on disk:        0  (--repair puts it back)
+  No copy on disk:           0  (--repair marks them to download again)

@@ -1,0 +1,45 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "telegram-archive",
+  "run": [
+    "env",
+    "PYTHONPATH=/home/hsy/project/nas/telegram-archive:/home/hsy/project/nas/telegram-archive/tmp/ta-venv/lib/python3.14/site-packages",
+    "/home/hsy/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14",
+    "-m",
+    "telegram_archive"
+  ],
+  "normalize": [
+    "timestamps"
+  ],
+  "timeout_secs": 60,
+  "recorded": [
+    "help-no-args",
+    "help-flag",
+    "list-chats",
+    "stats",
+    "status",
+    "status-json",
+    "check-media",
+    "check-media-chat",
+    "export-all",
+    "export-chat-id",
+    "export-date-window",
+    "export-chat-json",
+    "export-chat-ref",
+    "import-dry-run",
+    "merge-dry-run",
+    "export-chat-default",
+    "export-chat-existing",
+    "export-chat-from",
+    "export-chat-to",
+    "export-bad-date",
+    "export-bad-end-date",
+    "export-chat-bad-from",
+    "export-chat-window-order",
+    "export-chat-media-json",
+    "import-missing-folder",
+    "reclassify-no-credentials",
+    "fill-gaps-no-credentials",
+    "backfill-details-no-credentials"
+  ]
+}

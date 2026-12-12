@@ -1,0 +1,76 @@
+[package]
+name = "telegram-archive"
+version = "9.13.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Automated Telegram backup with Docker. Incremental backups of messages and media, with a web viewer."
+license = "GPL-3.0-or-later"
+default-run = "telegram-archive"
+
+[lib]
+name = "telegram_archive"
+path = "src/lib.rs"
+
+[[bin]]
+name = "telegram-archive"
+path = "src/main.rs"
+
+[features]
+default = []
+postgres = ["sqlx/postgres"]
+sqlite = ["sqlx/sqlite"]
+
+[dependencies]
+anyhow = "1"
+aes-gcm = "0.10"
+axum = { version = "0.8", features = ["ws", "macros", "multipart"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+chrono-tz = "0.10"
+clap = { version = "4", features = ["derive", "env", "string"] }
+croner = "5"
+dotenvy = "0.15"
+flate2 = "1"
+futures-util = "0.3"
+grammers-client = { version = "0.12", features = ["fs", "proxy"] }
+grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
+hex = "0.4"
+hmac = "0.12"
+http = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+jsonwebtoken = "9"
+libc = "0.2"
+mime_guess = "2"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+percent-encoding = "2"
+rand = "0.9"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "multipart", "gzip", "brotli", "charset"] }
+scraper = "0.24"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_urlencoded = "0.7"
+sha1 = "0.10"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "chrono", "json", "migrate"] }
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["fs", "compression-gzip", "compression-br", "trace", "catch-panic", "set-header", "cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
+urlencoding = "2"
+web-push = { version = "0.11", default-features = false, features = ["hyper-client"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

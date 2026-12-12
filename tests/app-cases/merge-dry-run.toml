@@ -1,0 +1,5 @@
+bin.name = "telegram-archive"
+args = ["merge", "--source", "/home/hsy/project/nas/telegram-archive/tmp/import-py/telegram_backup.db", "--dry-run"]
+env.add.BACKUP_PATH = "/home/hsy/project/nas/telegram-archive/tmp/align-data/backups"
+status.code = 0
+fs.sandbox = true

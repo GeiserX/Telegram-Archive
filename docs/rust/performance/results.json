@@ -1,0 +1,961 @@
+{
+  "environment": {
+    "host_cpu": "Intel Xeon D-1581, 28 threads, 1.80 GHz",
+    "nas_cpu": "Intel Xeon D-1581, 4 threads, 1.80 GHz",
+    "rustc": "1.97.1",
+    "release_profile": {
+      "lto": "thin",
+      "codegen_units": 1,
+      "strip": true
+    },
+    "ports": "8940-8959 (private fixture only)",
+    "baseline_binary_sha256": "cb8b0d10de437f067a165a6bc6ef3c521b6e9f086d42c359c3ffe3774604f6cc",
+    "fixture_210k_db_sha256": "1244467bc1f375b27d61c069a0d0bcccaa8642b81429d77d060ae87420408a6e",
+    "fixture_prod_db_sha256": "02f08ff83f51dd424c2e07ca5ce71564b87f7740ac3d87343801d44130eb1e6a",
+    "optimized_binary_sha256": "39f571346d121e97fb2496ac60ed1d70acf71a840b38c538e15d8fc2bc3680d9"
+  },
+  "baseline": {
+    "fixture_210k": {
+      "runs": [
+        "baseline.json",
+        "baseline-extra-1.json",
+        "baseline-extra-2.json"
+      ],
+      "search_benchmark": {
+        "p50_ms": 85.262,
+        "p50_runs": [
+          82.514,
+          85.262,
+          88.411
+        ],
+        "p95_ms": 103.796,
+        "p95_runs": [
+          92.867,
+          103.796,
+          105.625
+        ],
+        "bytes": 24832
+      },
+      "messages_search": {
+        "p50_ms": 12.566,
+        "p50_runs": [
+          12.644,
+          12.532,
+          12.566
+        ],
+        "p95_ms": 13.621,
+        "p95_runs": [
+          13.621,
+          14.855,
+          12.967
+        ],
+        "bytes": 47367
+      },
+      "chat_stats": {
+        "p50_ms": 8.498,
+        "p50_runs": [
+          8.492,
+          8.667,
+          8.498
+        ],
+        "p95_ms": 9.769,
+        "p95_runs": [
+          10.065,
+          9.694,
+          9.769
+        ],
+        "bytes": 231
+      },
+      "messages_first": {
+        "p50_ms": 5.231,
+        "p50_runs": [
+          5.231,
+          5.154,
+          5.246
+        ],
+        "p95_ms": 5.666,
+        "p95_runs": [
+          5.741,
+          5.649,
+          5.666
+        ],
+        "bytes": 37466
+      },
+      "messages_offset500": {
+        "p50_ms": 5.971,
+        "p50_runs": [
+          5.971,
+          5.995,
+          5.929
+        ],
+        "p95_ms": 6.189,
+        "p95_runs": [
+          6.189,
+          6.245,
+          6.185
+        ],
+        "bytes": 37366
+      },
+      "chats": {
+        "p50_ms": 5.587,
+        "p50_runs": [
+          5.587,
+          5.902,
+          5.544
+        ],
+        "p95_ms": 6.846,
+        "p95_runs": [
+          6.846,
+          7.355,
+          6.826
+        ],
+        "bytes": 14951
+      },
+      "stats": {
+        "p50_ms": 2.259,
+        "p50_runs": [
+          2.201,
+          2.308,
+          2.259
+        ],
+        "p95_ms": 2.735,
+        "p95_runs": [
+          2.735,
+          4.94,
+          2.57
+        ],
+        "bytes": 345
+      },
+      "index": {
+        "p50_ms": 7.176,
+        "p50_runs": [
+          7.489,
+          7.087,
+          7.176
+        ],
+        "p95_ms": 9.355,
+        "p95_runs": [
+          9.82,
+          9.355,
+          8.983
+        ],
+        "bytes": 1509079
+      },
+      "static_i18n": {
+        "p50_ms": 1.37,
+        "p50_runs": [
+          1.368,
+          1.384,
+          1.37
+        ],
+        "p95_ms": 1.54,
+        "p95_runs": [
+          1.546,
+          1.54,
+          1.481
+        ],
+        "bytes": 39459
+      },
+      "health": {
+        "p50_ms": 1.28,
+        "p50_runs": [
+          1.334,
+          1.28,
+          1.246
+        ],
+        "p95_ms": 1.407,
+        "p95_runs": [
+          1.425,
+          1.407,
+          1.386
+        ],
+        "bytes": 38
+      },
+      "startup_ms": {
+        "median": 15.981,
+        "runs": [
+          15.452,
+          26.516,
+          15.981
+        ]
+      },
+      "idle": {
+        "rss_mb_median": 20.75,
+        "rss_mb_runs": [
+          20.75,
+          22.51,
+          20.56
+        ],
+        "hwm_mb_median": 20.75
+      },
+      "warm": {
+        "rss_mb_median": 59.88,
+        "rss_mb_runs": [
+          59.88,
+          61.17,
+          59.49
+        ],
+        "hwm_mb_median": 65.59
+      },
+      "after_burst": {
+        "rss_mb_median": 107.07,
+        "rss_mb_runs": [
+          107.07,
+          106.99,
+          107.82
+        ],
+        "hwm_mb_median": 107.07
+      },
+      "threads": 33
+    },
+    "fixture_prod115k": {
+      "runs": [
+        "baseline.json",
+        "baseline-extra-1.json",
+        "baseline-extra-2.json"
+      ],
+      "search_benchmark": {
+        "p50_ms": 1.921,
+        "p50_runs": [
+          1.921,
+          1.906,
+          1.938
+        ],
+        "p95_ms": 3.314,
+        "p95_runs": [
+          3.314,
+          3.288,
+          3.793
+        ],
+        "bytes": 119
+      },
+      "messages_search": {
+        "p50_ms": 118.444,
+        "p50_runs": [
+          120.378,
+          118.444,
+          118.443
+        ],
+        "p95_ms": 125.676,
+        "p95_runs": [
+          127.807,
+          125.676,
+          122.221
+        ],
+        "bytes": 2
+      },
+      "chat_stats": {
+        "p50_ms": 96.723,
+        "p50_runs": [
+          96.951,
+          95.503,
+          96.723
+        ],
+        "p95_ms": 99.357,
+        "p95_runs": [
+          99.357,
+          97.951,
+          99.523
+        ],
+        "bytes": 252
+      },
+      "messages_first": {
+        "p50_ms": 6.868,
+        "p50_runs": [
+          6.823,
+          6.868,
+          6.905
+        ],
+        "p95_ms": 7.441,
+        "p95_runs": [
+          7.441,
+          7.354,
+          7.938
+        ],
+        "bytes": 50822
+      },
+      "messages_offset500": {
+        "p50_ms": 5.703,
+        "p50_runs": [
+          5.575,
+          5.712,
+          5.703
+        ],
+        "p95_ms": 5.97,
+        "p95_runs": [
+          5.798,
+          5.97,
+          6.158
+        ],
+        "bytes": 35577
+      },
+      "chats": {
+        "p50_ms": 1.882,
+        "p50_runs": [
+          1.926,
+          1.882,
+          1.853
+        ],
+        "p95_ms": 2.52,
+        "p95_runs": [
+          2.52,
+          2.531,
+          2.471
+        ],
+        "bytes": 715
+      },
+      "stats": {
+        "p50_ms": 2.278,
+        "p50_runs": [
+          2.327,
+          2.278,
+          2.259
+        ],
+        "p95_ms": 2.623,
+        "p95_runs": [
+          2.623,
+          2.729,
+          2.555
+        ],
+        "bytes": 442
+      },
+      "index": {
+        "p50_ms": 7.33,
+        "p50_runs": [
+          7.33,
+          7.32,
+          7.509
+        ],
+        "p95_ms": 9.646,
+        "p95_runs": [
+          9.386,
+          10.004,
+          9.646
+        ],
+        "bytes": 1509079
+      },
+      "static_i18n": {
+        "p50_ms": 1.385,
+        "p50_runs": [
+          1.385,
+          1.428,
+          1.37
+        ],
+        "p95_ms": 1.6,
+        "p95_runs": [
+          1.6,
+          1.608,
+          1.533
+        ],
+        "bytes": 39459
+      },
+      "health": {
+        "p50_ms": 1.259,
+        "p50_runs": [
+          1.281,
+          1.252,
+          1.259
+        ],
+        "p95_ms": 1.374,
+        "p95_runs": [
+          1.583,
+          1.335,
+          1.374
+        ],
+        "bytes": 38
+      },
+      "startup_ms": {
+        "median": 13.666,
+        "runs": [
+          25.675,
+          13.666,
+          13.549
+        ]
+      },
+      "idle": {
+        "rss_mb_median": 20.52,
+        "rss_mb_runs": [
+          20.78,
+          20.52,
+          18.55
+        ],
+        "hwm_mb_median": 20.52
+      },
+      "warm": {
+        "rss_mb_median": 41.52,
+        "rss_mb_runs": [
+          42.17,
+          41.52,
+          39.81
+        ],
+        "hwm_mb_median": 47.11
+      },
+      "after_burst": {
+        "rss_mb_median": 43.58,
+        "rss_mb_runs": [
+          43.98,
+          43.58,
+          41.77
+        ],
+        "hwm_mb_median": 47.11
+      },
+      "threads": 33
+    },
+    "video": {
+      "runs": [
+        "baseline.json",
+        "baseline-extra-1.json",
+        "baseline-extra-2.json"
+      ],
+      "size": 187259530,
+      "startup_ms": 13.596,
+      "ttfb_ms": {
+        "median": 19.806,
+        "runs": [
+          19.681,
+          47.449,
+          19.806
+        ]
+      },
+      "total_ms": {
+        "median": 494.947,
+        "runs": [
+          509.637,
+          494.947,
+          448.934
+        ]
+      },
+      "throughput_mb_s": {
+        "median": 378.34,
+        "runs": [
+          367.44,
+          378.34,
+          417.12
+        ]
+      },
+      "max_rss_delta_mb": {
+        "median": 6.02,
+        "runs": [
+          5.94,
+          6.02,
+          6.14
+        ]
+      },
+      "content_range": "bytes 0-187259529/187259530",
+      "status": 206,
+      "bytes": 187259530,
+      "seek_ok": true,
+      "conditional_304": true,
+      "hot_rss_mb_median": 26.21
+    }
+  },
+  "optimized": {
+    "fixture_210k": {
+      "runs": [
+        "opt2-210k.json",
+        "final2-210k.json",
+        "final3-210k-1.json",
+        "final3-210k-2.json"
+      ],
+      "search_benchmark": {
+        "p50_ms": 85.515,
+        "p50_runs": [
+          84.814,
+          86.216,
+          86.713,
+          84.308
+        ],
+        "p95_ms": 97.865,
+        "p95_runs": [
+          95.944,
+          99.787,
+          107.869,
+          91.55
+        ],
+        "bytes": 24832
+      },
+      "messages_search": {
+        "p50_ms": 16.718,
+        "p50_runs": [
+          16.379,
+          17.526,
+          16.37,
+          17.056
+        ],
+        "p95_ms": 18.073,
+        "p95_runs": [
+          17.976,
+          19.262,
+          17.965,
+          18.17
+        ],
+        "bytes": 47367
+      },
+      "chat_stats": {
+        "p50_ms": 6.875,
+        "p50_runs": [
+          6.892,
+          6.842,
+          6.985,
+          6.858
+        ],
+        "p95_ms": 7.393,
+        "p95_runs": [
+          7.332,
+          7.252,
+          7.454,
+          7.475
+        ],
+        "bytes": 231
+      },
+      "messages_first": {
+        "p50_ms": 5.53,
+        "p50_runs": [
+          5.444,
+          5.567,
+          5.728,
+          5.493
+        ],
+        "p95_ms": 6.364,
+        "p95_runs": [
+          5.795,
+          6.436,
+          6.645,
+          6.291
+        ],
+        "bytes": 37466
+      },
+      "messages_offset500": {
+        "p50_ms": 6.147,
+        "p50_runs": [
+          6.177,
+          6.005,
+          6.358,
+          6.118
+        ],
+        "p95_ms": 6.497,
+        "p95_runs": [
+          6.379,
+          6.244,
+          6.62,
+          6.616
+        ],
+        "bytes": 37366
+      },
+      "chats": {
+        "p50_ms": 6.131,
+        "p50_runs": [
+          6.484,
+          5.98,
+          6.282,
+          5.901
+        ],
+        "p95_ms": 7.577,
+        "p95_runs": [
+          7.173,
+          7.98,
+          8.732,
+          6.916
+        ],
+        "bytes": 14951
+      },
+      "stats": {
+        "p50_ms": 2.341,
+        "p50_runs": [
+          2.318,
+          2.484,
+          2.326,
+          2.356
+        ],
+        "p95_ms": 2.751,
+        "p95_runs": [
+          2.435,
+          2.785,
+          2.839,
+          2.716
+        ],
+        "bytes": 345
+      },
+      "index": {
+        "p50_ms": 4.748,
+        "p50_runs": [
+          3.819,
+          3.73,
+          5.678,
+          5.712
+        ],
+        "p95_ms": 5.397,
+        "p95_runs": [
+          4.774,
+          4.888,
+          6.058,
+          5.907
+        ],
+        "bytes": 1509079
+      },
+      "static_i18n": {
+        "p50_ms": 1.401,
+        "p50_runs": [
+          1.387,
+          1.432,
+          1.409,
+          1.393
+        ],
+        "p95_ms": 1.506,
+        "p95_runs": [
+          1.442,
+          1.532,
+          1.479,
+          1.584
+        ],
+        "bytes": 39459
+      },
+      "health": {
+        "p50_ms": 1.242,
+        "p50_runs": [
+          1.241,
+          1.243,
+          1.237,
+          1.312
+        ],
+        "p95_ms": 1.393,
+        "p95_runs": [
+          1.337,
+          1.402,
+          1.383,
+          1.411
+        ],
+        "bytes": 38
+      },
+      "startup_ms": {
+        "median": 37.159,
+        "runs": [
+          26.613,
+          37.647,
+          37.011,
+          37.307
+        ]
+      },
+      "idle": {
+        "rss_mb_median": 24.46,
+        "rss_mb_runs": [
+          23.32,
+          25.03,
+          24.31,
+          24.61
+        ],
+        "hwm_mb_median": 24.46
+      },
+      "warm": {
+        "rss_mb_median": 61.17,
+        "rss_mb_runs": [
+          60.68,
+          61.65,
+          62.93,
+          60.01
+        ],
+        "hwm_mb_median": 61.17
+      },
+      "after_burst": {
+        "rss_mb_median": 108.44,
+        "rss_mb_runs": [
+          108.09,
+          108.83,
+          108.79,
+          107.45
+        ],
+        "hwm_mb_median": 108.6
+      },
+      "threads": 33
+    },
+    "fixture_prod115k": {
+      "runs": [
+        "final2-prod.json",
+        "final3-prod-clean-1.json",
+        "final3-prod-clean-2.json"
+      ],
+      "search_benchmark": {
+        "p50_ms": 1.921,
+        "p50_runs": [
+          1.909,
+          1.921,
+          1.927
+        ],
+        "p95_ms": 3.402,
+        "p95_runs": [
+          3.514,
+          3.402,
+          3.377
+        ],
+        "bytes": 119
+      },
+      "messages_search": {
+        "p50_ms": 1.897,
+        "p50_runs": [
+          1.897,
+          1.901,
+          1.887
+        ],
+        "p95_ms": 2.014,
+        "p95_runs": [
+          2.039,
+          2.014,
+          1.961
+        ],
+        "bytes": 2
+      },
+      "chat_stats": {
+        "p50_ms": 71.937,
+        "p50_runs": [
+          73.142,
+          71.937,
+          70.393
+        ],
+        "p95_ms": 80.577,
+        "p95_runs": [
+          77.224,
+          80.577,
+          81.654
+        ],
+        "bytes": 252
+      },
+      "messages_first": {
+        "p50_ms": 6.936,
+        "p50_runs": [
+          7.718,
+          6.935,
+          6.936
+        ],
+        "p95_ms": 7.774,
+        "p95_runs": [
+          8.81,
+          7.774,
+          7.461
+        ],
+        "bytes": 50822
+      },
+      "messages_offset500": {
+        "p50_ms": 5.815,
+        "p50_runs": [
+          5.984,
+          5.815,
+          5.772
+        ],
+        "p95_ms": 6.512,
+        "p95_runs": [
+          6.582,
+          5.984,
+          6.512
+        ],
+        "bytes": 35577
+      },
+      "chats": {
+        "p50_ms": 1.921,
+        "p50_runs": [
+          1.921,
+          1.952,
+          1.879
+        ],
+        "p95_ms": 2.53,
+        "p95_runs": [
+          2.603,
+          2.53,
+          2.477
+        ],
+        "bytes": 715
+      },
+      "stats": {
+        "p50_ms": 2.362,
+        "p50_runs": [
+          2.443,
+          2.362,
+          2.272
+        ],
+        "p95_ms": 2.738,
+        "p95_runs": [
+          3.112,
+          2.738,
+          2.446
+        ],
+        "bytes": 442
+      },
+      "index": {
+        "p50_ms": 5.504,
+        "p50_runs": [
+          3.852,
+          5.504,
+          5.537
+        ],
+        "p95_ms": 5.709,
+        "p95_runs": [
+          4.901,
+          5.743,
+          5.709
+        ],
+        "bytes": 1509079
+      },
+      "static_i18n": {
+        "p50_ms": 1.419,
+        "p50_runs": [
+          1.419,
+          1.438,
+          1.355
+        ],
+        "p95_ms": 1.539,
+        "p95_runs": [
+          1.66,
+          1.539,
+          1.48
+        ],
+        "bytes": 39459
+      },
+      "health": {
+        "p50_ms": 1.273,
+        "p50_runs": [
+          1.284,
+          1.243,
+          1.273
+        ],
+        "p95_ms": 1.367,
+        "p95_runs": [
+          1.476,
+          1.359,
+          1.367
+        ],
+        "bytes": 38
+      },
+      "startup_ms": {
+        "median": 37.181,
+        "runs": [
+          37.181,
+          37.82,
+          36.961
+        ]
+      },
+      "idle": {
+        "rss_mb_median": 24.78,
+        "rss_mb_runs": [
+          25.67,
+          24.77,
+          24.78
+        ],
+        "hwm_mb_median": 24.78
+      },
+      "warm": {
+        "rss_mb_median": 44.3,
+        "rss_mb_runs": [
+          44.84,
+          44.11,
+          44.3
+        ],
+        "hwm_mb_median": 44.3
+      },
+      "after_burst": {
+        "rss_mb_median": 45.91,
+        "rss_mb_runs": [
+          46.34,
+          45.63,
+          45.91
+        ],
+        "hwm_mb_median": 45.91
+      },
+      "threads": 33
+    },
+    "video": {
+      "runs": [
+        "opt-video.json",
+        "final2-video.json",
+        "final3-video-2.json"
+      ],
+      "size": 187259530,
+      "startup_ms": 37.101,
+      "ttfb_ms": {
+        "median": 3.021,
+        "runs": [
+          3.183,
+          3.013,
+          3.021
+        ]
+      },
+      "total_ms": {
+        "median": 349.991,
+        "runs": [
+          349.991,
+          330.386,
+          418.76
+        ]
+      },
+      "throughput_mb_s": {
+        "median": 535.04,
+        "runs": [
+          535.04,
+          566.79,
+          447.18
+        ]
+      },
+      "max_rss_delta_mb": {
+        "median": 1.92,
+        "runs": [
+          2.54,
+          1.92,
+          1.84
+        ]
+      },
+      "content_range": "bytes 0-187259529/187259530",
+      "status": 206,
+      "bytes": 187259530,
+      "seek_ok": true,
+      "conditional_304": true,
+      "hot_rss_mb_median": 27.03
+    }
+  },
+  "index_gzip": {
+    "identity_bytes": 1509079,
+    "gzip_bytes": 435324,
+    "ratio": 3.47,
+    "identity_total_ms": 1.9,
+    "gzip_total_ms": 1.0,
+    "startup_cost_ms": "~22 (precomputed at startup, fast level)"
+  },
+  "production_readonly": {
+    "viewer": {
+      "docker_mem": "146.9MB",
+      "VmRSS_kB": 160372,
+      "VmHWM_kB": 164172,
+      "threads": 5
+    },
+    "backup": {
+      "docker_mem": "19.76MB",
+      "VmRSS_kB": 34972,
+      "VmHWM_kB": 35848,
+      "threads": 6,
+      "cpu_percent": 2.15
+    },
+    "backup_active_part_growth_bytes_30s": 6291456,
+    "backup_active_part_mb_s": 0.21,
+    "backup_flood_wait": "FLOOD_PREMIUM_WAIT 14-15s in grammers sender_pool",
+    "local_disk_sustained_write_mb_s": 965
+  },
+  "python_viewer_same_prod_copy": {
+    "messages_search_p50_ms_cold": 106.03,
+    "messages_first_p50_ms_cold": 41.77,
+    "chat_stats_p50_ms_cold": 159.22,
+    "chat_stats_p50_ms_cached_60s": 6.6,
+    "global_search_p50_ms": 22.98,
+    "index_p50_ms": 17.76,
+    "RSS_mb": 111.4
+  },
+  "gates": {
+    "cargo_fmt_check": "OK",
+    "cargo_clippy_all_targets_D_warnings": "OK",
+    "cargo_test_lib": "123 passed; 0 failed",
+    "cli_replay": "28/28",
+    "http_replay": "37/37",
+    "cli_parity": "27/27",
+    "sqlite_db_http_parity": "38/38 checks + 0 search/cursor mismatches",
+    "export_parity": "6/6",
+    "pg_parity": "38/38 + 0 mismatches, schema diff 0",
+    "realtime": "OK",
+    "browser_smoke": "10/10"
+  }
+}

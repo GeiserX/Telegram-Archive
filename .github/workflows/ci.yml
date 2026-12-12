@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - 'tests/**'
+      - 'web/**'
+      - 'scripts/**'
+      - 'Dockerfile'
+      - '.github/workflows/ci.yml'
+  pull_request:
+    branches: [main, master]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - 'tests/**'
+      - 'web/**'
+      - 'scripts/**'
+      - 'Dockerfile'
+      - '.github/workflows/ci.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Rust (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '10'
+      RUST_BACKTRACE: '1'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # The Dockerfile pins rust:1.97-bookworm. Keep the CI compiler on the
+      # same release so clippy/rustfmt results match the builder.
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.1
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run library tests
+        run: cargo test --lib
+
+      - name: Build release binary
+        run: cargo build --release --bin telegram-archive
+
+      - name: Install rust-anything
+        run: npm install --global rust-anything@5.2.0
+
+      # The recorded cases under tests/app-cases embed the recording host's
+      # absolute fixture path. That align fixture lives under tmp/ and is not
+      # committed, so a clean checkout can run only the two cases that do not
+      # touch it. The full 28-case replay runs on a host that has the fixture.
+      - name: Replay recorded CLI cases
+        run: |
+          set -euo pipefail
+          ALIGN_FIXTURE=/home/hsy/project/nas/telegram-archive/tmp/align-data/backups
+          MERGE_FIXTURE=/home/hsy/project/nas/telegram-archive/tmp/import-py/telegram_backup.db
+          if [ -d "$ALIGN_FIXTURE" ] && [ -f "$MERGE_FIXTURE" ]; then
+            bash scripts/replay-cli.sh
+          else
+            echo "::notice title=Rust CLI replay::The full 28-case replay needs the uncommitted fixtures at $ALIGN_FIXTURE and $MERGE_FIXTURE; running the two fixture-free help cases only."
+            bash scripts/replay-cli.sh --case help-no-args
+            bash scripts/replay-cli.sh --case help-flag
+          fi
+
+      # The HTTP cases need the uncommitted align fixture under tmp/. The
+      # replay script copies tests/http-cases into a private scratch workspace.
+      - name: Replay recorded HTTP cases
+        run: |
+          set -euo pipefail
+          if [ ! -d tmp/align-data/backups ]; then
+            echo "::notice title=Rust HTTP replay::tmp/align-data/backups is required by the HTTP cases; skipping."
+            exit 0
+          fi
+          cargo build --bin telegram-archive
+          bash scripts/http-replay.sh

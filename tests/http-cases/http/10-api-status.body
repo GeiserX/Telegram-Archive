@@ -1,0 +1,1 @@
+{"backup":{"last_run":null,"in_progress":false},"stats_calculated_at":"[..]","listeners":[{"account_id":1,"active":false,"active_since":null,"last_update_at":null,"deletions_blocked":null,"last_rate_limit_at":null}],"media":{"downloaded":2,"pending":0,"exhausted":0,"skipped":0},"database":{"backend":"sqlite","size_bytes":438272}}
