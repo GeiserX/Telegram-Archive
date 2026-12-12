@@ -2,12 +2,13 @@
 //! inspection never run migrations. Call [Database::migrate] explicitly.
 
 mod connect;
+mod legacy;
 mod migrate;
 mod schema;
 mod settings;
 mod viewer;
 
-pub use connect::connect;
+pub use connect::{connect, postgres_options};
 pub use migrate::{HEAD, migrate};
 pub use schema::Capabilities;
 use sqlx::{PgPool, SqlitePool};
@@ -21,6 +22,11 @@ pub enum Database {
 impl Database {
     pub async fn connect(url: &str) -> Result<Self> {
         connect(url).await
+    }
+
+    /// Open an explicitly selected database using a resolved SQLite timeout.
+    pub async fn connect_with_timeout(url: &str, seconds: f64) -> Result<Self> {
+        connect::with_timeout(url, seconds).await
     }
 
     pub async fn migrate(&self) -> Result<()> {
@@ -49,8 +55,10 @@ pub enum Error {
     Sql,
     #[error("unsupported or ambiguous Alembic revision")]
     UnknownRevision,
-    #[error("unstamped or pre-022 archive requires the Python Alembic upgrade")]
+    #[error("unsupported or ambiguous legacy archive")]
     Legacy,
+    #[error("cannot verify sufficient free space for the SQLite archive rebuild")]
+    RebuildSpace,
     #[error("database does not have the expected archive schema")]
     Incompatible,
 }

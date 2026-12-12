@@ -1,17 +1,83 @@
 use crate::{Capabilities, Database, Error, Result, schema::Session};
 use chrono::NaiveDateTime;
+use sqlx::Connection;
 use std::collections::BTreeMap;
 
 pub const HEAD: &str = "044";
 
-/// Create an empty archive or upgrade a known multi-account archive. All
+/// Create an empty archive or upgrade a supported archive. All
 /// DDL, backfills and bookkeeping share a single transaction and lock.
 pub async fn migrate(db: &Database) -> Result<()> {
     match db {
         Database::Sqlite(pool) => {
-            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-            Session::Sqlite(&mut tx).upgrade().await?;
-            tx.commit().await?;
+            let mut conn = pool.acquire().await?;
+            // DDL and backfills use unqualified identifiers. Never let a
+            // temporary table shadow the main archive on a reused connection.
+            let shadowed: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema
+                WHERE type IN ('table','view','trigger'))",
+            )
+            .fetch_one(&mut *conn)
+            .await?;
+            if shadowed {
+                return Err(Error::Incompatible);
+            }
+            // This hint only selects the lock mode. Re-inspect and validate
+            // the entire layout after taking the lock.
+            let candidate: bool = sqlx::query_scalar("SELECT EXISTS(
+                SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='chats'
+                AND NOT EXISTS (SELECT 1 FROM pragma_table_info('chats','main') WHERE name='account_id'))")
+                .fetch_one(&mut *conn).await?;
+            let file: String =
+                sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name='main'")
+                    .fetch_one(&mut *conn)
+                    .await?;
+            let exclusive = candidate && !file.is_empty();
+            if !file.is_empty() {
+                // Never return an exclusive WAL connection, or one without
+                // foreign key enforcement, to the pool. That includes
+                // cancellation and a failed lock. The pool reopens files.
+                conn.close_on_drop();
+            }
+            // Python never enforces foreign keys on SQLite, so its archives
+            // can hold orphan rows that its migrations carry forward. Match
+            // that for the whole upgrade, and verify the rebuild separately.
+            // The pragma is a no-op inside a transaction, so set it first.
+            let enforced: bool = sqlx::query_scalar("PRAGMA foreign_keys")
+                .fetch_one(&mut *conn)
+                .await?;
+            sqlx::raw_sql("PRAGMA foreign_keys=OFF")
+                .execute(&mut *conn)
+                .await?;
+            let outcome = upgrade_sqlite(&mut conn, exclusive, exclusive || file.is_empty()).await;
+            // Restore enforcement on every path. An in-memory archive keeps
+            // its only connection, so read the setting back as well.
+            let restored: Result<()> = async {
+                sqlx::raw_sql(if enforced {
+                    "PRAGMA foreign_keys=ON"
+                } else {
+                    "PRAGMA foreign_keys=OFF"
+                })
+                .execute(&mut *conn)
+                .await?;
+                let now: bool = sqlx::query_scalar("PRAGMA foreign_keys")
+                    .fetch_one(&mut *conn)
+                    .await?;
+                if now == enforced {
+                    Ok(())
+                } else {
+                    Err(Error::Sql)
+                }
+            }
+            .await;
+            if restored.is_err() {
+                conn.close_on_drop();
+            }
+            outcome?;
+            restored?;
+            if exclusive {
+                conn.close().await?;
+            }
         }
         Database::Postgres(pool) => {
             let mut tx = pool.begin().await?;
@@ -19,8 +85,39 @@ pub async fn migrate(db: &Database) -> Result<()> {
             sqlx::query("SELECT pg_advisory_xact_lock(7483920165)")
                 .execute(&mut *tx)
                 .await?;
-            Session::Postgres(&mut tx).upgrade().await?;
+            Session::Postgres(&mut tx).upgrade(true).await?;
             tx.commit().await?;
+        }
+    }
+    Ok(())
+}
+
+// The caller turns foreign key enforcement off before this runs and
+// restores it afterwards. Roll back explicitly so the restore never runs
+// inside a still-open transaction, where SQLite ignores the pragma.
+async fn upgrade_sqlite(
+    conn: &mut sqlx::SqliteConnection,
+    exclusive: bool,
+    can_rebuild: bool,
+) -> Result<()> {
+    if exclusive {
+        sqlx::raw_sql("PRAGMA busy_timeout=0; PRAGMA locking_mode=EXCLUSIVE")
+            .execute(&mut *conn)
+            .await?;
+    }
+    let mut tx = conn
+        .begin_with(if exclusive {
+            "BEGIN EXCLUSIVE"
+        } else {
+            "BEGIN IMMEDIATE"
+        })
+        .await?;
+    let result = Session::Sqlite(&mut tx).upgrade(can_rebuild).await;
+    match result {
+        Ok(()) => tx.commit().await?,
+        Err(error) => {
+            tx.rollback().await?;
+            return Err(error);
         }
     }
     Ok(())
@@ -43,7 +140,7 @@ fn validate(schema: &Capabilities) -> Result<()> {
 }
 
 impl Session<'_> {
-    async fn run(&mut self, sql: &'static str) -> Result<()> {
+    pub(super) async fn run(&mut self, sql: impl sqlx::SqlSafeStr) -> Result<()> {
         match self {
             Self::Sqlite(c) => {
                 sqlx::raw_sql(sql).execute(&mut **c).await?;
@@ -55,15 +152,22 @@ impl Session<'_> {
         Ok(())
     }
 
-    async fn upgrade(&mut self) -> Result<()> {
-        let before = self.inspect().await?;
+    async fn upgrade(&mut self, can_rebuild: bool) -> Result<()> {
+        let mut before = self.inspect().await?;
         let sqlite = matches!(self, Self::Sqlite(_));
-        let revision = match before.revision.as_deref() {
-            Some(HEAD) => return validate(&before),
-            Some(rev) if rev >= "022" => Some(rev),
-            None if before.empty() => None,
-            _ => return Err(Error::Legacy),
-        };
+        let stamp = before.revision.clone();
+        if stamp.as_deref() == Some(HEAD) {
+            return validate(&before);
+        }
+        if before.has_table("alembic_version")
+            && (stamp.is_none() || before.primary_key("alembic_version") != ["version_num"])
+        {
+            return Err(Error::Incompatible);
+        }
+        let revision = stamp.as_deref().or(before.legacy_revision);
+        if revision.is_none() && !before.empty() {
+            return Err(Error::Legacy);
+        }
 
         // Never provision over a view-only database or spread changes over
         // multiple search_path schemas. Inspection itself remains available.
@@ -93,6 +197,42 @@ impl Session<'_> {
         }
 
         if let Some(rev) = revision {
+            if rev < "022" {
+                if !sqlite {
+                    // The advisory lock serializes migrators. Block ordinary
+                    // writers too, before selecting rows for any backfill.
+                    let tables = include_str!("../sql/columns.txt")
+                        .lines()
+                        .filter_map(|line| line.split_ascii_whitespace().next())
+                        .filter(|name| before.has_table(name))
+                        .collect::<Vec<_>>();
+                    if !tables.is_empty() {
+                        self.run(sqlx::AssertSqlSafe(format!(
+                            "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
+                            tables.join(",")
+                        )))
+                        .await?;
+                    }
+                }
+                if rev == "020" && self.recover_batch(&before).await? {
+                    before = self.inspect().await?;
+                }
+                if before.has_column("chats", "account_id") {
+                    // The entrypoint deliberately caps create_all at 018.
+                    // 022 is a no-op here, including the account registry.
+                    self.validate_modern(&before).await?;
+                    if rev < "019" {
+                        self.phantoms(&before, true).await?;
+                    }
+                } else {
+                    if !can_rebuild {
+                        return Err(Error::Legacy);
+                    }
+                    self.legacy(&before, rev).await?;
+                    before = self.inspect().await?;
+                    self.validate_modern(&before).await?;
+                }
+            }
             if !before.has_table("accounts")
                 || !before.has_column("chats", "ref")
                 || before.primary_key("messages") != ["account_id", "chat_id", "id"]
@@ -130,6 +270,8 @@ impl Session<'_> {
             // Let the serial sequence generate account 1 and advance itself.
             self.run("INSERT INTO accounts (label) VALUES ('default')")
                 .await?;
+        }
+        if stamp.is_none() {
             self.run(
                 "CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL,
                       CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num))",
@@ -156,7 +298,7 @@ impl Session<'_> {
         // Stamp last. Never replace a missing/ambiguous existing stamp.
         const UPDATE: &str = "UPDATE alembic_version SET version_num = $1 WHERE version_num = $2";
         const INSERT: &str = "INSERT INTO alembic_version (version_num) VALUES ($1)";
-        let affected = match (self, revision) {
+        let affected = match (&mut *self, stamp.as_deref()) {
             (Self::Sqlite(c), Some(old)) => sqlx::query(UPDATE)
                 .bind(HEAD)
                 .bind(old)
@@ -180,7 +322,7 @@ impl Session<'_> {
                 .await?
                 .rows_affected(),
         };
-        if affected != 1 {
+        if affected != 1 || self.read_revision().await?.as_deref() != Some(HEAD) {
             return Err(Error::Incompatible);
         }
         Ok(())

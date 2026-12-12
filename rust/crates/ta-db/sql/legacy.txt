@@ -1,0 +1,17 @@
+001 chats id type title username first_name last_name phone description participants_count last_synced_message_id created_at updated_at 006:is_forum 006:is_archived
+001 users id username first_name last_name phone is_bot created_at updated_at
+001 messages id,chat_id sender_id date text reply_to_msg_id reply_to_text forward_from_id edit_date raw_data created_at is_outgoing 004:is_pinned 006:reply_to_top_id 014:is_deleted 014:deleted_at 020:sender_name
+001 media id message_id chat_id type file_path file_name file_size mime_type width height duration downloaded download_date created_at 011:content_hash 016:download_attempts
+001 reactions id message_id chat_id emoji user_id count created_at 018:removed_at
+001 sync_status chat_id last_message_id last_sync_date message_count
+001 metadata key value
+003 push_subscriptions id endpoint p256dh auth chat_id user_agent created_at last_used_at 008:username 008:allowed_chat_ids
+006 forum_topics id,chat_id title icon_color icon_emoji_id icon_emoji is_closed is_pinned is_hidden date created_at updated_at
+006 chat_folders id title emoticon sort_order created_at updated_at
+006 chat_folder_members folder_id,chat_id
+007 viewer_accounts id username password_hash salt allowed_chat_ids is_active created_by created_at updated_at 010:no_download
+007 viewer_audit_log id username role action endpoint chat_id ip_address user_agent created_at
+009 viewer_sessions token username role allowed_chat_ids created_at last_accessed 010:no_download 010:source_token_id
+010 viewer_tokens id label token_hash token_salt created_by allowed_chat_ids is_revoked no_download expires_at last_used_at use_count created_at
+010 app_settings key value updated_at
+015 message_versions id message_id chat_id text date change_hash captured_at

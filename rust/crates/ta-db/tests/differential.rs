@@ -1,25 +1,74 @@
 //! Invoked by parity.py with disposable SQLite files and a socket-only
 //! PostgreSQL cluster. Never read DATABASE_URL or a developer's archive.
-use ta_db::{Database, Error, HEAD};
+use ta_db::{Database, HEAD};
 
 #[tokio::test]
 #[ignore = "requires fixtures from tests/parity.py"]
 async fn python_archives() {
     let dir = std::env::var("TA_DB_FIXTURES").unwrap();
     assert!(std::path::Path::new(&dir).join("fixture-marker").is_file());
-    for name in ["fresh", "orm", "alembic", "early", "avatar", "partial"] {
-        for url in [
-            format!("sqlite+aiosqlite:///{dir}/{name}.db"),
-            format!("postgresql+asyncpg:///{name}?host={dir}&user=fixture"),
-        ] {
+    let names = std::fs::read_to_string(std::path::Path::new(&dir).join("fixture-marker")).unwrap();
+    for name in names.lines() {
+        let mut urls = vec![format!("sqlite+aiosqlite:///{dir}/{name}.db")];
+        if std::path::Path::new(&dir).join("cluster").is_dir() {
+            urls.push(format!(
+                "postgresql+asyncpg:///{name}?host={dir}&user=fixture"
+            ));
+        }
+        for url in urls {
+            eprintln!("upgrading {name} on {}", url.split(':').next().unwrap());
             let db = Database::connect(&url).await.unwrap();
             let before = db.capabilities().await.unwrap();
             if name == "orm" {
                 assert_eq!(before.legacy_revision, Some("018"));
-                assert_eq!(db.migrate().await, Err(Error::Legacy));
-                assert!(db.capabilities().await.unwrap().revision.is_none());
-                db.close().await;
-                continue;
+            }
+            if let Some(revision) = name.strip_prefix("unstamped") {
+                assert_eq!(before.legacy_revision, Some(revision.min("018")));
+            }
+            if name == "legacy012"
+                && let Database::Postgres(pool) = &db
+            {
+                // 013 expands a valid 500-character path by twelve characters.
+                // Remove the extra probe row before comparing with the oracle.
+                sqlx::query(
+                    "INSERT INTO media(id,chat_id,message_id,file_path,downloaded)
+                     VALUES ('boundary',-1000000000042,7,'files/42/' || repeat('x',491),1)",
+                )
+                .execute(pool)
+                .await
+                .unwrap();
+                db.migrate().await.unwrap();
+                let path: String = sqlx::query_scalar(
+                    "DELETE FROM media WHERE account_id=1 AND id='boundary' RETURNING file_path",
+                )
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                assert_eq!(path, format!("files/-1000000000042/{}", "x".repeat(491)));
+            }
+            if name == "legacy018"
+                && let Database::Postgres(pool) = &db
+            {
+                // Reject the very last write after the key rewrite, then
+                // verify the original schema and data before retrying.
+                sqlx::query("ALTER TABLE alembic_version ADD CONSTRAINT deny_head CHECK(version_num <> '044')")
+                    .execute(pool).await.unwrap();
+                assert!(db.migrate().await.is_err());
+                let failed = db.capabilities().await.unwrap();
+                assert_eq!(failed.revision.as_deref(), Some("018"));
+                assert!(!failed.has_table("accounts"));
+                assert_eq!(failed.primary_key("messages"), ["id", "chat_id"]);
+                assert_eq!(
+                    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM messages")
+                        .fetch_one(pool)
+                        .await
+                        .unwrap(),
+                    2
+                );
+                sqlx::query("ALTER TABLE alembic_version DROP CONSTRAINT deny_head")
+                    .execute(pool)
+                    .await
+                    .unwrap();
             }
             if name == "avatar" {
                 assert!(before.messages_fts && !before.transcripts_fts);
