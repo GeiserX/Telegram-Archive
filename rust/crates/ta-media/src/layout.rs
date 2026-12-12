@@ -9,7 +9,7 @@ pub const SHARED: &str = "_shared";
 pub const DEFAULT_NAME_BYTES: usize = 143;
 pub const CHANNEL_ID_OFFSET: u64 = 1_000_000_000_000;
 
-pub(crate) fn split_extension(name: &str) -> (&str, &str) {
+fn split_extension(name: &str) -> (&str, &str) {
     match name.rfind('.') {
         Some(i) if !name[..i].trim_matches('.').is_empty() => name.split_at(i),
         _ => (name, ""),
@@ -105,6 +105,14 @@ pub(crate) fn basename(name: &str) -> Option<&str> {
     .then_some(name)
 }
 
+pub fn kept_beside_name(name: &str, hash: &str) -> Option<String> {
+    let (stem, ext) = split_extension(basename(name)?);
+    let prefix = hash
+        .get(..16)
+        .filter(|s| s.bytes().all(|c| c.is_ascii_hexdigit()))?;
+    Some(format!("{stem}.{prefix}{ext}"))
+}
+
 fn bucket(hash: Option<&str>) -> Option<&str> {
     hash?
         .get(..2)
@@ -129,6 +137,12 @@ pub(crate) fn shared_candidates<'a>(
     let name = basename(name);
     let prefix = bucket(hash);
     let expected = name.zip(prefix).map(|(name, p)| shared.join(p).join(name));
+    // When the bucket and basename collide, the chat alias keeps its name.
+    // Digest-aware recovery must also look for the disambiguated blob.
+    let alternate = expected.as_ref().and_then(|path| {
+        let alternate = kept_beside_name(name?, hash?)?;
+        Some(path.with_file_name(alternate))
+    });
     let scan = name
         .filter(|_| prefix.is_none())
         .into_iter()
@@ -142,6 +156,7 @@ pub(crate) fn shared_candidates<'a>(
         });
     expected
         .into_iter()
+        .chain(alternate)
         .chain(scan)
         .chain(name.map(|name| shared.join(name)))
 }
