@@ -372,6 +372,187 @@ def test_a_nested_session_name_gives_the_script_and_the_scheduler_one_lock(tmp_p
         _stop(script)
 
 
+# --- The lock folder is the folder the operating system opens ---
+
+
+def _link_dir(link, target):
+    """A directory symlink; on Windows without the symlink right, a junction."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+
+
+def _opened_folder(path, candidates):
+    """Which of ``candidates`` the operating system writes to through ``path``."""
+    marker = "where-am-i.txt"
+    with open(os.path.join(path, marker), "w"):
+        pass
+    found = [folder for folder in candidates if os.path.exists(os.path.join(folder, marker))]
+    assert len(found) == 1, found
+    os.remove(os.path.join(found[0], marker))
+    return found[0]
+
+
+def test_the_lock_resolves_a_symlink_and_dotdot_the_way_the_os_does(tmp_path):
+    root = tmp_path / "data"
+    (root / "other" / "child").mkdir(parents=True)
+    _link_dir(root / "link", root / "other" / "child")
+    through_link = os.path.join(str(root), "link", "..")
+    candidates = [str(root), str(root / "other")]
+    real = _opened_folder(through_link, candidates)
+    wrong = next(folder for folder in candidates if folder != real)
+    if os.name != "nt":
+        # POSIX follows the link first, so link/.. is other/, not data/.
+        assert real == str(root / "other")
+
+    holder = _start_holder(through_link)
+    try:
+        assert _probe(real) == "held"
+        assert _probe(wrong) == "free"
+    finally:
+        _stop(holder)
+
+    # The other way round: a session name that goes through the link (Telethon
+    # opens <SESSION_DIR>/link/../account.session) meets the lock on the real folder.
+    holder = _start_holder(real)
+    try:
+        second = subprocess.run(
+            [sys.executable, "-m", "telegram_archive", "schedule"],
+            cwd=REPO_ROOT,
+            env=_env(tmp_path, str(root), SESSION_NAME=os.path.join("link", "..", "account")),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        output = second.stdout + second.stderr
+        assert second.returncode == 1, output[-2000:]
+        assert "Another Telegram Archive process is using the session folder" in output
+    finally:
+        _stop(holder)
+
+
+# Takes the lock through one name, then through another, in one process.
+_HOLD_TWICE = textwrap.dedent(
+    """
+    import sys
+    from telegram_archive.session_lock import hold_session_lock
+    print(hold_session_lock(sys.argv[1]), hold_session_lock(sys.argv[2]), flush=True)
+    """
+)
+
+
+def _hold_twice(first, second):
+    out = subprocess.run(
+        [sys.executable, "-c", _HOLD_TWICE, first, second],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return out.stdout.strip(), out.stderr[-2000:]
+
+
+def test_a_process_takes_the_lock_once_through_a_symlinked_folder(tmp_path):
+    real = tmp_path / "session"
+    real.mkdir()
+    _link_dir(tmp_path / "alias", real)
+    assert _hold_twice(str(real), str(tmp_path / "alias"))[0] == "True True"
+
+
+def test_a_process_takes_the_lock_once_through_another_name_for_the_folder(tmp_path):
+    # A name that realpath() keeps as written: the lock must know the folder by
+    # its identity (device and inode), not by its path text.
+    folder = str(tmp_path / "Session")
+    os.mkdir(folder)
+    alias = str(tmp_path / "sESSION")
+    if not (os.path.exists(alias) and os.path.samefile(alias, folder)):
+        bind = os.environ.get("TG_ARCHIVE_TEST_LOCK_ALIAS")
+        if not bind:
+            pytest.skip(
+                "case-sensitive filesystem and no TG_ARCHIVE_TEST_LOCK_ALIAS bind mount: no second name for one folder"
+            )
+        folder, alias = bind.split(os.pathsep)
+        assert os.path.samefile(alias, folder)
+    if os.name != "nt":
+        # On Windows realpath() also fixes the case; on POSIX the text stays apart.
+        assert os.path.realpath(alias) != os.path.realpath(folder)
+    assert _hold_twice(folder, alias)[0] == "True True"
+    holder = _start_holder(folder)
+    try:
+        assert _probe(alias) == "held"
+    finally:
+        _stop(holder)
+
+
+# connect() while another process holds the lock. No Telegram client may be built.
+_CONNECT = textwrap.dedent(
+    """
+    import asyncio, sys
+    import telegram_archive.connection as connection
+
+    class NoClient:
+        def __init__(self, *args, **kwargs):
+            print("CLIENT BUILT", flush=True)
+            raise SystemExit(3)
+
+    connection.TelegramClient = NoClient
+    from telegram_archive import Config
+    from telegram_archive.session_lock import SessionLockHeld
+    config = Config()
+    try:
+        asyncio.run(connection.TelegramConnection(config, account=config.accounts[0]).connect())
+    except SessionLockHeld:
+        print("REFUSED", flush=True)
+        sys.exit(1)
+    """
+)
+
+
+def _session_db(path, auth_key):
+    import sqlite3
+
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE sessions (auth_key BLOB)")
+    db.execute("INSERT INTO sessions (auth_key) VALUES (?)", (auth_key,))
+    db.commit()
+    db.close()
+
+
+def test_a_refused_connect_leaves_the_session_and_its_backups_untouched(tmp_path):
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    # Both backup tiers would write here: the live session has no auth key, so
+    # tier 1 would restore the authenticated copy over it, and tier 2 would then
+    # snapshot it over the .bak.
+    _session_db(session_dir / "account.session", None)
+    _session_db(session_dir / "account.session.authenticated", b"synthetic-auth-key")
+    (session_dir / "account.session.bak").write_bytes(b"an older snapshot")
+    files = ["account.session", "account.session.authenticated", "account.session.bak"]
+    before = {name: (session_dir / name).read_bytes() for name in files}
+
+    holder = _start_holder(str(session_dir))
+    try:
+        out = subprocess.run(
+            [sys.executable, "-c", _CONNECT],
+            cwd=REPO_ROOT,
+            env=_env(tmp_path, str(session_dir), SESSION_NAME="account"),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert "REFUSED" in out.stdout, (out.stdout, out.stderr[-2000:])
+        assert "CLIENT BUILT" not in out.stdout
+        assert {name: (session_dir / name).read_bytes() for name in files} == before
+        assert sorted(os.listdir(session_dir)) == sorted([*files, session_lock.LOCK_FILE_NAME])
+    finally:
+        _stop(holder)
+
+
 # --- Interoperability with Rust's std::fs::File::try_lock(), which v10 uses ---
 
 _RUST_TRY_LOCK = r"""

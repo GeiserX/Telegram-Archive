@@ -231,6 +231,10 @@ class TelegramConnection:
         logger.info("Connecting to Telegram...")
         logger.info(f"Using Telethon session database: {self.account.session_path}.session")
 
+        # Before either backup tier below writes a file: a second process must
+        # refuse here, not after it has overwritten the copies.
+        hold_session_lock_for(self.account.session_path)
+
         session_file = self.account.session_path + ".session"
         snapshot_file = self.account.session_path + ".session.bak"
         golden_file = self.account.session_path + ".session.authenticated"
@@ -261,8 +265,6 @@ class TelegramConnection:
         # holders and sufficient for #265, whose failure is a sender that gave up
         # and that only a fresh connect() call can revive.
         if self._client is None:
-            # Every client that owns a session holds its lock (library callers too).
-            hold_session_lock_for(self.account.session_path)
             self._client = TelegramClient(
                 self.account.session_path,
                 self.account.api_id,
