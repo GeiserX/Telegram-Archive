@@ -22,8 +22,9 @@ pub fn reaction_prefix(account: i32, chat: i64) -> String {
 /// Execute inside the chat purge transaction, after deleting its messages.
 /// Bind [reaction_prefix] as the sole parameter. Literal comparison avoids
 /// treating underscores as wildcards or folding case on SQLite.
-pub const PURGE_REACTION_OBSERVATIONS: &str =
-    "DELETE FROM metadata WHERE substr(key,1,length(CAST($1 AS TEXT)))=CAST($1 AS TEXT)";
+pub const PURGE_REACTION_OBSERVATIONS: &str = "DELETE FROM metadata WHERE key >= CAST($1 AS TEXT)
+        AND key <= CAST($1 AS TEXT) || '99999999999999999999'
+        AND substr(key,1,length(CAST($1 AS TEXT)))=CAST($1 AS TEXT)";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -94,11 +95,10 @@ pub trait Client {
     fn history(&mut self, peer: i64, after: i64) -> impl Future<Output = Result<()>> + Send;
     fn next_message(&mut self) -> impl Future<Output = Result<Option<Message>>> + Send;
     /// UTC receipt time of the current history result, sampled before any
-    /// enrichment or download. Buffered clients must return the original
-    /// page's receipt time for every row. Replay uses the fixture clock.
-    fn history_observed_at(&self) -> NaiveDateTime {
-        chrono::Utc::now().naive_utc()
-    }
+    /// enrichment or download. Return the original page stamp for every
+    /// buffered row, or the result's receipt time for an unbuffered read.
+    /// Sampling the clock here would misdate delayed deliveries.
+    fn history_observed_at(&self) -> NaiveDateTime;
     fn download(
         &mut self,
         peer: i64,
@@ -227,6 +227,7 @@ impl Archive {
 
     async fn checkpoint(&self, chat: i64, batch: &[Prepared], now: NaiveDateTime) -> Result<()> {
         let mut tx = self.writer().await?;
+        tx.lock_chats(self.account, std::iter::once(chat)).await?;
         for item in batch {
             tx.insert(self.account, chat, item, self.owner, now, "backup")
                 .await?;
@@ -356,6 +357,11 @@ impl Listener<'_> {
             return Ok(());
         }
         let mut tx = self.archive.writer().await?;
+        tx.lock_chats(
+            self.archive.account,
+            self.pending.keys().map(|&(chat, _)| chat),
+        )
+        .await?;
         for (&(chat, id), snapshot) in &self.pending {
             tx.reconcile(
                 self.archive.account,

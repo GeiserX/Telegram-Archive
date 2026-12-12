@@ -28,6 +28,7 @@ fn message(id: i64) -> Message {
 struct Transport {
     messages: Vec<Message>,
     observations: Vec<NaiveDateTime>,
+    received: NaiveDateTime,
     offset: usize,
     interrupt: Option<usize>,
     starts: Vec<i64>,
@@ -40,6 +41,7 @@ impl Transport {
         Self {
             messages,
             observations: vec![],
+            received: time(),
             offset: 0,
             interrupt: None,
             starts: vec![],
@@ -51,10 +53,7 @@ impl Transport {
 
 impl Client for Transport {
     fn history_observed_at(&self) -> NaiveDateTime {
-        self.observations
-            .get(self.offset.saturating_sub(1))
-            .copied()
-            .unwrap_or_else(time)
+        self.received
     }
     async fn dialogs(&mut self, archived: bool) -> Result<Vec<User>> {
         Ok(if archived != self.archived_only {
@@ -73,6 +72,11 @@ impl Client for Transport {
             return Err(Error::Interrupted);
         }
         let m = self.messages.get(self.offset).cloned();
+        self.received = self
+            .observations
+            .get(self.offset)
+            .copied()
+            .unwrap_or_else(time);
         self.offset += 1;
         Ok(m)
     }
@@ -360,9 +364,9 @@ async fn postgres_capture() {
             .unwrap();
     }
     listener.flush(time()).await.unwrap();
-    // An unchanged observation at +2 must block the delayed change at +1.
-    for (offset, n) in [(2, 3), (1, 2)] {
-        let at = time() + TimeDelta::microseconds(offset);
+    // Confirmations block older changes, including within a microsecond.
+    for (offset, n) in [(900, 3), (100, 2), (2000, 3), (1000, 2)] {
+        let at = time() + TimeDelta::nanoseconds(offset);
         let snapshot = Update::Reactions(7, vec![("✨".into(), n)]);
         listener
             .dispatch(&mut client, &user(44), snapshot, at)
@@ -388,20 +392,33 @@ async fn postgres_capture() {
             .timestamp_micros()
             .to_string()
     );
-    let mut tx = pool.begin().await.unwrap();
-    for sql in [
-        "DELETE FROM reactions WHERE account_id=1 AND chat_id=44",
-        "DELETE FROM messages WHERE account_id=1 AND chat_id=44",
-        "DELETE FROM sync_status WHERE account_id=1 AND chat_id=44",
-        "DELETE FROM chats WHERE account_id=1 AND id=44",
-    ] {
-        sqlx::query(sql).execute(&mut *tx).await.unwrap();
+    async fn lock_chat(pool: &sqlx::PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut purge = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM chats WHERE account_id=1 AND id=44 FOR UPDATE")
+            .fetch_one(&mut *purge)
+            .await
+            .unwrap();
+        purge
     }
-    sqlx::query(ta_backup::PURGE_REACTION_OBSERVATIONS)
-        .bind(ta_backup::reaction_prefix(1, 44))
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+
+    async fn delete_chat(tx: &mut sqlx::PgConnection) {
+        for sql in [
+            "DELETE FROM reactions WHERE account_id=1 AND chat_id=44",
+            "DELETE FROM messages WHERE account_id=1 AND chat_id=44",
+            "DELETE FROM sync_status WHERE account_id=1 AND chat_id=44",
+            "DELETE FROM chats WHERE account_id=1 AND id=44",
+        ] {
+            sqlx::query(sql).execute(&mut *tx).await.unwrap();
+        }
+        sqlx::query(ta_backup::PURGE_REACTION_OBSERVATIONS)
+            .bind(ta_backup::reaction_prefix(1, 44))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+
+    let mut tx = lock_chat(pool).await;
+    delete_chat(&mut tx).await;
     assert!(
         sqlx::query(marker)
             .fetch_optional(&mut *tx)
@@ -417,6 +434,53 @@ async fn postgres_capture() {
             .unwrap(),
         stored
     );
+    // A purge holds the chat before touching children. The entire flush
+    // must wait, even before the empty snapshot takes a parent key lock.
+    let later = time() + TimeDelta::seconds(1);
+    for event in [
+        Update::New(message(8)),
+        Update::Reactions(8, vec![]),
+        Update::Reactions(7, vec![("✨".into(), 4)]),
+    ] {
+        listener
+            .dispatch(&mut client, &user(44), event, later)
+            .await
+            .unwrap();
+    }
+    let mut purge = lock_chat(pool).await;
+    let flush = listener.flush(later);
+    tokio::pin!(flush);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        tokio::select! {
+            result = &mut flush => panic!("flush bypassed chat lock: {result:?}"),
+            waiting = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                 AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            ).fetch_one(&mut *purge) => {
+                if waiting.unwrap() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "flush never reached the chat lock");
+            }
+        }
+    }
+    // NOWAIT catches a flush that locked the first parent before waiting.
+    sqlx::query("SELECT id FROM messages WHERE account_id=1 AND chat_id=44 FOR UPDATE NOWAIT")
+        .fetch_all(&mut *purge)
+        .await
+        .unwrap();
+    delete_chat(&mut purge).await;
+    purge.commit().await.unwrap();
+    flush.await.unwrap();
+    let remaining: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM reactions),
+                (SELECT COUNT(*) FROM metadata WHERE key LIKE 'reaction_observed_us:%')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining, (0, 0));
     db.close().await;
 }
 
@@ -580,6 +644,86 @@ async fn unchanged_and_empty_snapshots_block_delayed_flush_across_restart() {
             .unwrap();
     assert_eq!(keys, ["reaction_observed_us:1:44:8"]);
     db.close().await;
+}
+
+#[tokio::test]
+async fn buffered_page_cannot_revert_submicrosecond_change_or_confirmation() {
+    let (_, pool, _dir, a) = setup().await;
+    let mut client = Transport::new(
+        [7, 8, 9]
+            .map(|id| Message {
+                reactions: Some(vec![("x".into(), 2)]),
+                ..message(id)
+            })
+            .into(),
+    );
+    let page = time() + TimeDelta::nanoseconds(100);
+    let live = time() + TimeDelta::nanoseconds(900);
+    client.observations = vec![page; 3];
+    let mut listener = a.listener();
+    let chat = user(44);
+    for id in 7..=9 {
+        listener
+            .dispatch(&mut client, &chat, Update::New(message(id)), time())
+            .await
+            .unwrap();
+    }
+    let count = |id, n| Update::Reactions(id, vec![("x".into(), n)]);
+    listener
+        .dispatch(&mut client, &chat, count(8, 3), time())
+        .await
+        .unwrap();
+    listener.flush(time()).await.unwrap();
+    // A change, a confirmation and an empty observation, all after the page.
+    for event in [count(7, 3), count(8, 3), Update::Reactions(9, vec![])] {
+        listener
+            .dispatch(&mut client, &chat, event, live)
+            .await
+            .unwrap();
+    }
+    listener.flush(live).await.unwrap();
+    a.sweep(&mut client, live, 3.try_into().unwrap())
+        .await
+        .unwrap();
+    let history: Vec<(i64, i32)> =
+        sqlx::query_as("SELECT message_id,count FROM reaction_history ORDER BY message_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(history, [(7, 3), (8, 3)]);
+    let markers: Vec<String> = sqlx::query_scalar(
+        "SELECT value FROM metadata WHERE key GLOB 'reaction_observed_us:1:44:*'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        markers,
+        vec![format!("{}.900", time().and_utc().timestamp_micros()); 3]
+    );
+
+    // A genuine tie follows delivery order. A whole-microsecond change
+    // then supersedes the fractional marker with history alone.
+    for (at, n) in [(live, 4), (time() + TimeDelta::microseconds(1), 5)] {
+        listener
+            .dispatch(&mut client, &chat, count(7, n), at)
+            .await
+            .unwrap();
+        listener.flush(at).await.unwrap();
+    }
+    let counts: Vec<i32> =
+        sqlx::query_scalar("SELECT count FROM reaction_history WHERE message_id=7 ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(counts, [3, 4, 5]);
+    assert!(
+        sqlx::query("SELECT value FROM metadata WHERE key='reaction_observed_us:1:44:7'")
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

@@ -42,6 +42,28 @@ fn iso(t: Time) -> String {
     .to_string()
 }
 
+// History stores whole microseconds. Keep the same decimal microsecond
+// watermark for finer receipts, with three fractional digits only when
+// necessary. Use integer arithmetic even for dates before the Unix epoch.
+fn encode_receipt(ns: i128) -> String {
+    if ns % 1000 == 0 {
+        return (ns / 1000).to_string();
+    }
+    let sign = if ns < 0 { "-" } else { "" };
+    let magnitude = ns.unsigned_abs();
+    format!("{sign}{}.{:03}", magnitude / 1000, magnitude % 1000)
+}
+
+fn decode_receipt(value: &str) -> Result<i128> {
+    let (us, fraction) = value.split_once('.').unwrap_or((value, "000"));
+    if fraction.len() != 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::Invalid);
+    }
+    let whole = us.parse::<i64>().map_err(|_| Error::Invalid)?;
+    let ns = fraction.parse::<i128>().map_err(|_| Error::Invalid)?;
+    Ok(i128::from(whole) * 1000 + if us.starts_with('-') { -ns } else { ns })
+}
+
 pub(super) enum Tx {
     Lite(Transaction<'static, Sqlite>),
     Pg(Transaction<'static, Postgres>),
@@ -284,6 +306,27 @@ impl Tx {
         Ok(true)
     }
 
+    // Purges take the same chat lock before deleting children. Lock every
+    // chat up front in a stable order, without reordering snapshot delivery.
+    // A completed purge can leave no chat to lock. Recheck each message in
+    // reconcile before writing even an empty snapshot.
+    pub(super) async fn lock_chats(
+        &mut self,
+        account: i32,
+        chats: impl Iterator<Item = i64>,
+    ) -> Result<()> {
+        if let Self::Pg(c) = self {
+            sqlx::query(
+                "SELECT id FROM chats WHERE account_id=$1 AND id=ANY($2) ORDER BY id FOR UPDATE",
+            )
+            .bind(account)
+            .bind(chats.collect::<Vec<_>>())
+            .execute(&mut **c)
+            .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn reconcile(
         &mut self,
         a: i32,
@@ -294,14 +337,16 @@ impl Tx {
         source: &str,
     ) -> Result<()> {
         // Writers for this account are serialized, but their buffered snapshots
-        // can arrive out of order. A count change already records the observation
-        // in history. Only no-ops need a separate per-message watermark.
+        // can arrive out of order. Compare full receipts, then bind the same
+        // whole microsecond to both databases for history and reaction dates.
         let key = format!("{}{id}", crate::reaction_prefix(a, chat));
-        let at = now.and_utc().timestamp_micros();
-        let parent: Option<(Option<i64>,)> = rows!(
+        let remainder = now.nanosecond() % 1000;
+        let at = i128::from(now.and_utc().timestamp_micros()) * 1000 + i128::from(remainder);
+        let now = now - chrono::TimeDelta::nanoseconds(i64::from(remainder));
+        let parent: Option<(Option<String>,)> = rows!(
             self,
             fetch_optional,
-            "SELECT (SELECT CAST(value AS BIGINT) FROM metadata WHERE key=$1)
+            "SELECT (SELECT value FROM metadata WHERE key=$1)
              FROM messages WHERE account_id=$2 AND chat_id=$3 AND id=$4
              AND NOT EXISTS (SELECT 1 FROM reaction_history
                  WHERE account_id=$2 AND chat_id=$3 AND message_id=$4 AND observed_at>$5)",
@@ -314,7 +359,9 @@ impl Tx {
         let Some((watermark,)) = parent else {
             return Ok(());
         };
-        if watermark.is_some_and(|last| last > at) {
+        if let Some(value) = &watermark
+            && decode_receipt(value)? > at
+        {
             return Ok(());
         }
         type Prior = (i32, String, i32, Option<Time>, Option<Time>);
@@ -398,12 +445,12 @@ impl Tx {
                     VALUES($1,$2,$3,$4,$5,$6,$7,$8)",a,chat,id,emoji,n,previous,Stamp(now),source);
             }
         }
-        if !changed {
-            // SQLite holds the writer lock. On PostgreSQL a concurrent purge
-            // can delete the parent since our first read. Take the same key
-            // lock an FK would take, or skip the write if the parent is gone.
+        // A whole-microsecond change carries its own watermark in history.
+        if !changed || remainder != 0 {
+            let value = encode_receipt(at);
+            // Also guard against a missing parent on the metadata write.
             match self {
-                Self::Lite(_) => self.meta(&key, &at.to_string()).await?,
+                Self::Lite(_) => self.meta(&key, &value).await?,
                 Self::Pg(c) => {
                     sqlx::query(
                         "INSERT INTO metadata(key,value)
@@ -411,7 +458,7 @@ impl Tx {
                          FOR KEY SHARE ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     )
                     .bind(&key)
-                    .bind(at.to_string())
+                    .bind(value)
                     .bind(a)
                     .bind(chat)
                     .bind(id)
