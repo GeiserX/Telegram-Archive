@@ -115,8 +115,8 @@ pub trait Storage {
     /// Publish a copied attachment only if no other ID owns this message.
     /// Serialize the check and write with backup. False means backup won.
     fn publish_media(&mut self, key: ChatKey, row: Media) -> Result<bool>;
-    /// Advance only to a strictly greater cursor, reconciling the count
-    /// against all distinct archived messages in this account and chat.
+    /// Recount distinct archived messages even when a merge fills a gap
+    /// at or below the existing cursor. Never move the cursor backwards.
     fn advance_sync(&mut self, key: ChatKey, last_message_id: i64) -> Result<()>;
 }
 
@@ -223,10 +223,8 @@ impl Storage for MemoryStore {
 
     fn advance_sync(&mut self, key: ChatKey, last_message_id: i64) -> Result<()> {
         let status = self.sync.entry(key).or_default();
-        if last_message_id > status.last_message_id {
-            status.last_message_id = last_message_id;
-            status.message_count = self.messages.get(&key).map_or(0, HashMap::len);
-        }
+        status.last_message_id = status.last_message_id.max(last_message_id);
+        status.message_count = self.messages.get(&key).map_or(0, HashMap::len);
         Ok(())
     }
 }

@@ -318,21 +318,34 @@ impl Pending {
             self.row.width = Some(w);
             self.row.height = Some(h);
         }
-        if copy_media(&mut input, root, &dir, &self.row).is_err() {
+        let Ok(created) = copy_media(&mut input, root, &dir, &self.row) else {
             return Ok(Outcome::Retry);
-        }
+        };
         self.row.download_date = Some(TimeZone::UTC.to_datetime(Timestamp::now()));
-        Ok(if db.publish_media(key, self.row)? {
-            Outcome::Saved
-        } else {
-            Outcome::Skipped
-        })
+        // A storage error can mean the commit succeeded. Only undo a
+        // definite loss, and never unlink a file the winner adopted.
+        if db.publish_media(key, self.row.clone())? {
+            return Ok(Outcome::Saved);
+        }
+        if let Some(file) = created
+            && !db.media_rows(key, self.row.message_id)?.iter().any(|m| {
+                m.id != self.row.id
+                    && resolve_stored_media_path(root, &m.file_path)
+                        == resolve_stored_media_path(root, &self.row.file_path)
+            })
+            && let Err(err) = remove_created(&file, &dir, &self.row.file_name)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            return Err(err.into());
+        }
+        Ok(Outcome::Skipped)
     }
 }
 
 // Publish only complete files. A crash between publication and the row
 // upsert leaves an intact file that can be verified on the next replay.
-fn copy_media(input: &mut File, root: &Path, dir: &Path, row: &Media) -> io::Result<()> {
+// Return an open handle only for a new link, never for verified reuse.
+fn copy_media(input: &mut File, root: &Path, dir: &Path, row: &Media) -> io::Result<Option<File>> {
     fs::create_dir_all(dir)?;
     if dir.is_symlink() {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -362,7 +375,7 @@ fn copy_media(input: &mut File, root: &Path, dir: &Path, row: &Media) -> io::Res
             loop {
                 let n = tmp.read(&mut buf)?;
                 if n == 0 {
-                    return Ok(());
+                    return Ok(None);
                 }
                 existing.read_exact(&mut other[..n])?;
                 if buf[..n] != other[..n] {
@@ -370,8 +383,39 @@ fn copy_media(input: &mut File, root: &Path, dir: &Path, row: &Media) -> io::Res
                 }
             }
         }
-        result => result,
+        result => result.map(|()| Some(tmp.into_file())),
     }
+}
+
+#[cfg(unix)]
+fn remove_created(file: &File, dir: &Path, name: &str) -> io::Result<()> {
+    use rustix::fs::{AtFlags, fstat, statat, unlinkat};
+    let folder = open_child(
+        &File::open(dir.parent().unwrap())?,
+        dir.file_name().unwrap(),
+    )?;
+    let created = fstat(file)?;
+    let current = statat(&folder, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if (created.st_dev, created.st_ino) == (current.st_dev, current.st_ino) {
+        unlinkat(&folder, name, AtFlags::empty())?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn remove_created(file: &File, dir: &Path, name: &str) -> io::Result<()> {
+    let path = dir.join(name);
+    let created = file.metadata()?;
+    let current = path.symlink_metadata()?;
+    if !dir.is_symlink()
+        && current.is_file()
+        && current.len() == created.len()
+        && current.created()? == created.created()?
+        && current.modified()? == created.modified()?
+    {
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 // Read a bounded prefix only. A missing or unknown header is not a copy error.

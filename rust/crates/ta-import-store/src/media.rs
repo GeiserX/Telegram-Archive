@@ -73,11 +73,16 @@ pub(super) async fn publish(tx: &mut Tx, key: ChatKey, row: &Media) -> Sql<bool>
     if occupied {
         return Ok(false);
     }
-    save(tx, key, row).await?;
+    save(tx, key, row, Write::Replacement).await?;
     Ok(true)
 }
 
-pub(super) async fn save(tx: &mut Tx, key: ChatKey, row: &Media) -> Sql<()> {
+pub(super) enum Write {
+    Metadata,
+    Replacement,
+}
+
+pub(super) async fn save(tx: &mut Tx, key: ChatKey, row: &Media, mode: Write) -> Sql<()> {
     let size: Option<i64> = (row.file_size != 0 || row.downloaded)
         .then(|| checked(row.file_size))
         .transpose()?;
@@ -91,13 +96,20 @@ pub(super) async fn save(tx: &mut Tx, key: ChatKey, row: &Media) -> Sql<()> {
             file_name=COALESCE(excluded.file_name,media.file_name),
             file_path=COALESCE(excluded.file_path,media.file_path),
             file_size=COALESCE(excluded.file_size,media.file_size),
-            mime_type=CASE WHEN excluded.file_path IS NULL OR excluded.file_path=media.file_path
+            content_hash=CASE WHEN NOT $15
+                AND (excluded.file_path IS NULL OR excluded.file_path=media.file_path)
+                THEN media.content_hash END,
+            mime_type=CASE WHEN NOT $15
+                AND (excluded.file_path IS NULL OR excluded.file_path=media.file_path)
                 THEN COALESCE(excluded.mime_type,media.mime_type) ELSE excluded.mime_type END,
-            width=CASE WHEN excluded.file_path IS NULL OR excluded.file_path=media.file_path
+            width=CASE WHEN NOT $15
+                AND (excluded.file_path IS NULL OR excluded.file_path=media.file_path)
                 THEN COALESCE(excluded.width,media.width) ELSE excluded.width END,
-            height=CASE WHEN excluded.file_path IS NULL OR excluded.file_path=media.file_path
+            height=CASE WHEN NOT $15
+                AND (excluded.file_path IS NULL OR excluded.file_path=media.file_path)
                 THEN COALESCE(excluded.height,media.height) ELSE excluded.height END,
-            duration=CASE WHEN excluded.file_path IS NULL OR excluded.file_path=media.file_path
+            duration=CASE WHEN NOT $15
+                AND (excluded.file_path IS NULL OR excluded.file_path=media.file_path)
                 THEN COALESCE(excluded.duration,media.duration) ELSE excluded.duration END,
             downloaded=excluded.downloaded,
             download_date=COALESCE(excluded.download_date,media.download_date),
@@ -115,7 +127,8 @@ pub(super) async fn save(tx: &mut Tx, key: ChatKey, row: &Media) -> Sql<()> {
         row.height.map(checked::<_, i32>).transpose()?,
         row.duration.map(checked::<_, i32>).transpose()?,
         i32::from(row.downloaded),
-        row.download_date.map(Stamp::from_civil).transpose()?
+        row.download_date.map(Stamp::from_civil).transpose()?,
+        matches!(mode, Write::Replacement)
     );
     Ok(())
 }

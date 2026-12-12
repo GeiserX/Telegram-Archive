@@ -166,7 +166,8 @@ fn extras(
     changed: bool,
     fill_poll: bool,
 ) -> Option<String> {
-    const PROTECTED: [&str; 13] = [
+    const PROTECTED: [&str; 14] = [
+        "forward_from_name",
         "contact",
         "geo",
         "poll",

@@ -321,7 +321,7 @@ pub fn import(
         io::ErrorKind::PermissionDenied => Error::Io(e),
         _ => Error::MissingExport,
     })?;
-    let marker = marker_key(options.account_id);
+    let mut marker = marker_key(options.account_id);
     let progress = if options.dry_run {
         Progress::default()
     } else {
@@ -332,14 +332,32 @@ pub fn import(
         staged.rewind()?;
         file = staged;
         let chat_id_override = options.chat_id_override.filter(|id| *id != 0);
-        db.metadata(&marker)?
-            .and_then(|raw| serde_json::from_str::<Progress>(&raw).ok())
-            .filter(|p| p.fingerprint == fingerprint && p.chat_id_override == chat_id_override)
-            .unwrap_or_else(|| Progress {
+        let matches =
+            |p: &Progress| p.fingerprint == fingerprint && p.chat_id_override == chat_id_override;
+        let current = db
+            .metadata(&marker)?
+            .and_then(|raw| serde_json::from_str::<Progress>(&raw).ok());
+        let pending = current.as_ref().is_some_and(|p| !p.retry_media.is_empty());
+        if let Some(progress) = current.filter(matches) {
+            progress
+        } else {
+            // Keep the account marker compatible with existing archives. If
+            // it holds pending attachments, isolate other exports by identity.
+            // Look there even after the original export has finished.
+            let scoped = format!("{marker}_{fingerprint}_{}", chat_id_override.unwrap_or(0));
+            let saved = db
+                .metadata(&scoped)?
+                .and_then(|raw| serde_json::from_str::<Progress>(&raw).ok())
+                .filter(matches);
+            if pending || saved.is_some() {
+                marker = scoped;
+            }
+            saved.unwrap_or_else(|| Progress {
                 fingerprint,
                 chat_id_override,
                 ..Default::default()
             })
+        }
     };
     // Before overwriting any archived rows, validate the staged export
     // through EOF, including identities after the last batch. A fresh import
