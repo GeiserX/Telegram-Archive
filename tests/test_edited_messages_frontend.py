@@ -496,6 +496,7 @@ class TestTheLiveEditFrame(unittest.TestCase):
         prelude = f"""
 const messages = {{ value: [{json.dumps(msg)}] }}
 const pinnedMessages = {{ value: {json.dumps(pinned or [])} }}
+const hidePendingMedia = {{ value: false }}
 const clearMessageVersionsCache = () => {{}}
 const isVersionsPanelOpenFor = () => false
 const isEditPeekFor = () => false

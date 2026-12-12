@@ -511,7 +511,20 @@ For native installs starting outside the old checkout, use `--env-file /path/to/
 
 **Upgrade both containers together.** Stop both, change both tags, start both. A v10 backup with a 9.x viewer, or the reverse, is not supported. They share one database, one push secret and one push endpoint.
 
-**Rollback.** Run `config check --for 9` in each 10.0 container before stopping it. Restore the 9.x Compose and environment files and pin both images to 9.14.2. The archive stays at revision 044. Expect to sign in to the viewer again. If you carry settings back by hand, resolve each warning before starting 9.x.
+**Rollback to 9.14.2**
+
+1. Run `config check --for 9` in both 10.0 containers. Resolve the warnings for settings you plan to keep, then stop both containers.
+2. Restore the 9.x Compose and environment files and pin both images to `9.14.2`. Before starting either service, replace `./data:/data` under `telegram-viewer` with `./data/backups:/data/backups`. SQLite needs write access there. Keep separate database and media mounts at their original paths. Only the backup should mount the account directory.
+3. Set `SESSION_DIR: /tmp/session` in the **viewer service only** and keep its `/tmp` tmpfs. The 9.14.2 viewer creates this directory at startup. Check the resolved mounts locally with `docker compose config` and keep the output private. Make sure no viewer mount includes the backup’s session files.
+4. Before starting either service, update the restored environment with the current credentials, including `VIEWER_PASSWORD`, and any other settings you want to keep. Use the 9.x names and formats below. Leave revoked credentials disabled. `config check --for 9` reports differences without editing files.
+5. From the restored Compose directory, run the rollback script from your 10.0 checkout. Keep all other viewer instances and backup jobs stopped. For PostgreSQL, keep the database server running.
+
+    ```sh
+    sh /path/to/v10/scripts/rollback-viewer.sh --revoke-all
+    ```
+
+    The script uses the restored viewer’s database settings to revoke all viewer logins. It starts the 9.14.2 viewer only after confirming the change committed and the session table is empty. It leaves share links and archived messages intact. If the check fails, keep both services stopped and correct the reported problem. Do not start an old viewer directly on a database that 10.0 has used.
+6. Everyone must sign in to the viewer again. Check the archive and access rules before restarting the backup. The archive stays at revision 044.
 
 | 10.0 setting | What 9.14.2 needs |
 | --- | --- |
@@ -607,7 +620,7 @@ Ranked by value against risk. Each item is something an existing install depends
 ### 11. Store viewer session tokens hashed
 
 - Today: the `viewer_auth` cookie is stored as plain text in `viewer_sessions` (`telegram_archive/web/main.py:1208`). Anyone with a copy of the database holds working login cookies.
-- Change: store SHA-256 of the cookie and rewrite existing rows on first start, so nobody is logged out. After a rollback, users log in once more.
+- Change: store SHA-256 of the cookie and rewrite existing rows on first start, so nobody is logged out. Before the 9.x viewer starts, the rollback command revokes all viewer logins and verifies the result. Everyone must sign in again.
 
 ### 12. Keep the 9.x schedule meaning, and warn
 
@@ -682,7 +695,7 @@ These are not design choices. Fix them before either branch becomes 10.0.0:
 8. Translate 9.x names and commands with a notice throughout v10. Remove the aliases in v11.
 9. Ship a final 9.x minor that previews the same migration report as the Rust command.
 10. Distribute the Rust binary on PyPI. Python library callers must stay on 9.x or switch to the CLI.
-11. Store hashes of viewer session tokens in 10.0. A rollback may require a fresh viewer login.
+11. Store hashes of viewer session tokens in 10.0. A rollback requires a fresh viewer login.
 12. Use timestamps with explicit UTC offsets and JSON booleans in 10.0. Document each difference from 9.x and verify the iOS client.
 13. Plan viewer-based chat selection for a later 10.x minor.
 

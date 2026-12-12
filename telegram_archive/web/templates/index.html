@@ -11978,6 +11978,10 @@
                 // window always has an exit affordance (at scrollTop=0 the scroll-position
                 // heuristic alone would hide the button).
                 const viewingPinnedWindow = ref(false)
+                // Explicit jumps can include hidden rows even when they reach the live tail.
+                // Remember the loaded objects only, so later filtered loads of the same IDs
+                // and the rest of the timeline still obey the current switches.
+                const explicitJumpRows = new WeakSet()
 
                 // #268: is what is currently in `messages.value` a CONTIGUOUS slice of the
                 // chat's timeline — every message between its oldest and newest row present,
@@ -14731,9 +14735,11 @@
                                     // first possible gap even when the pane started empty.
                                     if (hidePendingMedia.value && !viewingPinnedWindow.value && !messageFilterOn() && !messageSearchActive()) {
                                         const id = Number(data.message.id)
-                                        if (deferredArrival?.version !== chatVersion || id < deferredArrival.id) {
-                                            deferredArrival = { version: chatVersion, id }
-                                        }
+                                        // Each arrival invalidates the in-flight poll's marker, even
+                                        // when it leaves the earliest possible gap unchanged.
+                                        const first = deferredArrival?.version === chatVersion
+                                            ? Math.min(deferredArrival.id, id) : id
+                                        deferredArrival = { version: chatVersion, id: first }
                                     }
                                 } else if (viewingPinnedWindow.value || messageFilterOn() || messageSearchActive()) {
                                     // Mirror the realtime-poll guard (#213): a detached jump window
@@ -14805,7 +14811,7 @@
                                 // Every edit frame is an applied edit, and every applied
                                 // edit keeps the version it replaced.
                                 editMsg.version_count = (Number(editMsg.version_count) || 0) + 1
-                                if (hidePendingMedia.value && messages.value.includes(editMsg)) {
+                                if (hidePendingMedia.value && messages.value.includes(editMsg) && !explicitJumpRows.has(editMsg)) {
                                     recheckEditedMedia(editMsg)
                                 }
                                 clearMessageVersionsCache(editMsg)
@@ -16618,6 +16624,9 @@
                         const afterFetchComplete = newer !== null
                         const afterRows = newer || []
                         messages.value = [...afterRows, ...windowRows]
+                        if (!instant && viewerFilterParams()) {
+                            for (const row of messages.value) explicitJumpRows.add(row)
+                        }
                         // The instant search jump keeps the selected transcript open.
                         const searchHighlight = instant ? messageHighlight.value : null
                         resetMessagePagination()
@@ -17367,12 +17376,39 @@
                             ? await filteredArrivalGap(latestMessages, myVersion, topicId, deferred) : []
                         if (!gap || chatVersion !== myVersion || activeTopicId() !== topicId ||
                             viewingPinnedWindow.value || messageFilterOn() || messageSearchActive()) return
+                        // A filtered page cannot distinguish a hidden jump target from
+                        // a hard deletion missed while disconnected. Read one unfiltered
+                        // window for all missing jump rows, scoped to the same topic.
+                        // Its contents are only evidence of existence, never new arrivals.
+                        const latestIds = new Set(latestMessages.map(messageIdKey).filter(Boolean))
+                        const jumped = sortedLoadedMessages().slice(0, 50).filter(m =>
+                            explicitJumpRows.has(m) && !latestIds.has(messageIdKey(m)))
+                        const vanished = new Set()
+                        if (jumped.length) {
+                            let visible = latestMessages
+                            if (viewerFilterParams()) {
+                                const url = refreshUrl.replace(viewerFilterParams(), '')
+                                const check = await fetch(url, { credentials: 'include' })
+                                visible = check.ok ? await check.json() : null
+                                if (chatVersion !== myVersion || activeTopicId() !== topicId ||
+                                    viewingPinnedWindow.value || messageFilterOn() || messageSearchActive()) return
+                            }
+                            if (Array.isArray(visible)) {
+                                const ids = new Set(visible.map(messageIdKey))
+                                const oldest = oldestMessageFrom(visible)
+                                for (const row of jumped) {
+                                    if (!ids.has(messageIdKey(row)) &&
+                                        (visible.length < 50 || (oldest && compareMessagesDesc(row, oldest) <= 0))) {
+                                        vanished.add(row)
+                                    }
+                                }
+                            }
+                        }
                         if (deferred && deferredArrival === deferred) deferredArrival = null
                         syncPendingMediaNotice(res)
 
                         // NOTE: keep everything from here to the mutations synchronous (no await)
                         // — it must operate on one consistent messages.value snapshot.
-                        const latestIds = new Set(latestMessages.map(messageIdKey).filter(Boolean))
                         const existingIds = new Set(messages.value.map(messageIdKey).filter(k => k != null))
 
                         // Find new messages (in server response but not in our view)
@@ -17398,9 +17434,12 @@
                         const serverOldest = oldestMessageFrom(latestMessages)
                         const deletedIds = serverOldest === null ? [] : ourNewestMessages
                             .filter(m => compareMessagesDesc(m, serverOldest) <= 0)
-                            .filter(m => !latestIds.has(messageIdKey(m)))
+                            .filter(m => !latestIds.has(messageIdKey(m)) && !explicitJumpRows.has(m))
                             .map(messageIdKey)
 
+                        for (const row of vanished) {
+                            if (messages.value.includes(row)) deletedIds.push(messageIdKey(row))
+                        }
                         // Remove deleted messages
                         if (deletedIds.length > 0) {
                             const deletedSet = new Set(deletedIds)
