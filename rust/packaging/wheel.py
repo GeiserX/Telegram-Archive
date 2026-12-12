@@ -68,7 +68,9 @@ ENTRY_POINTS = b"[console_scripts]\ntg-archive = tg_archive._binary:main\n"
 BRIDGE_NAME = "telegram-archive"
 BRIDGE_DIST = "telegram_archive"
 BRIDGE_VERSION = "10.0.0"
-BRIDGE_REQUIREMENT = "tg-archive>=10.0.0,<11"
+# The bridge keeps the old names for 10.x only; tg-archive 11 and later cannot satisfy it.
+BRIDGE_MAJOR = 10
+BRIDGE_REQUIREMENT = f"tg-archive>={BRIDGE_MAJOR}.0.0,<{BRIDGE_MAJOR + 1}"
 BRIDGE_ENTRY_POINTS = b"[console_scripts]\ntelegram-archive = tg_archive._binary:main\n"
 BRIDGE_SUMMARY = "Renamed to tg-archive. This final release installs tg-archive and keeps the old names for 10.x."
 BRIDGE_CLASSIFIERS = ["Development Status :: 7 - Inactive"]
@@ -1069,6 +1071,11 @@ def smoke(wheel, repo, real=False):
             _probe_viewer(cli, work, archive)
 
 
+def bridge_covers(version):
+    """True when the bridge's requirement accepts this tg-archive version (any 10.x, pre-releases too)."""
+    return int(version.split(".", 1)[0]) == BRIDGE_MAJOR
+
+
 def upgrade(wheel, bridge, repo, legacy=None):
     """Install like a pip user would, offline, in four fresh venvs, and prove no package broke another.
 
@@ -1080,8 +1087,12 @@ def upgrade(wheel, bridge, repo, legacy=None):
     ``legacy`` is a real 9.x wheel; without it a synthetic one with the 9.x layout is built.
     It is installed with ``--no-deps`` and only its files are checked, never its program.
     ``--pre`` lets a development version of tg-archive satisfy the bridge's requirement.
+    Outside 10.x no tg-archive satisfies the bridge, so the check says it is skipped and stops.
     """
     version = project(repo)["version"]
+    if not bridge_covers(version):
+        print(f"skipped: the {BRIDGE_NAME} bridge requires {BRIDGE_REQUIREMENT}; this build is {NAME} {version}")
+        return
     expected = f"{PROGRAM} {version}"
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)

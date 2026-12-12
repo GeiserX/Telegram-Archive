@@ -236,7 +236,7 @@ docker compose exec telegram-backup alembic current
 
 Use a clean virtual environment and keep the 9.x environment for rollback. Run `python -m pip install "tg-archive==10.0.0"` and check `tg-archive --version`. A missing wheel for your platform should stop this installation. An unpinned install may select an older compatible release.
 
-Follow [the copy and verification steps](#moving-to-rust) using the native commands. Pass `--env-file PATH` before the command if the settings live outside the working directory. Run `telegram-archive migrate` on the copy before starting `telegram-archive viewer`. See [Install from PyPI](../getting-started/pip.md).
+Follow [the copy and verification steps](#moving-to-rust) using the native commands. Pass `--env-file PATH` before the command if the settings live outside the working directory. Run `tg-archive migrate` on the copy before starting `tg-archive viewer`. The `telegram-archive` command works only when the `telegram-archive` 10.0.0 compatibility package is installed, and only through 10.x. See [Install from PyPI](../getting-started/pip.md).
 
 ## The module rename { #module-rename }
 

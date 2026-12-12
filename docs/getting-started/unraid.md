@@ -46,7 +46,7 @@ docker run -it --rm \
 
 The TG Archive templates use the `10` tag. If an existing install uses `latest`, pin both images to `:9` before the next update. Keep existing installs on `drumsergio/telegram-archive:9` and `drumsergio/telegram-archive-viewer:9` until you have followed the [upgrade instructions](../operations/upgrading.md#upgrading-to-100). Reuse the same data folders and stop the old containers first.
 
-Enter the code it asks for, and your two-step verification password if the account has one. If the code never arrives, type `qr` at the prompt, or run the same command with `--qr` after `auth`, and scan the QR code from your phone. The session file lands in the `session` folder and every later start reuses it. The [login page](telegram-login.md) shows what the prompts look like and what to do when the code never arrives.
+Enter the code it asks for, and your two-step verification password if the account has one. If the code never arrives, press Ctrl+C, run the same command again with `--qr` after `auth`, and scan the QR code from your phone. The session file lands in the `session` folder and every later start reuses it. The [login page](telegram-login.md) shows what the prompts look like and what to do when the code never arrives.
 
 ## 4. Start it
 
