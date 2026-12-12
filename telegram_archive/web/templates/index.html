@@ -16572,8 +16572,11 @@
                         // messages fetch — without it a topic view jumps into cross-topic rows.
                         const topicId = activeTopicId()
                         const topicParam = topicId == null ? '' : `&topic_id=${topicId}`
+                        // Instant jumps come from the hit navigator. Explicit
+                        // links and date jumps must still reach a hidden row.
+                        const searchFilters = instant ? viewerFilterParams() : ''
                         const fetchWindow = async (cursor) => {
-                            const url = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?${cursor}&limit=${windowLimit}${topicParam}`
+                            const url = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?${cursor}&limit=${windowLimit}${topicParam}${searchFilters}`
                             const response = await fetch(url, { credentials: 'include' })
                             if (!response.ok) throw new Error('Message window request failed')
                             const data = await response.json()
@@ -16598,7 +16601,7 @@
                         // rows while the audio queue's /media endpoint is chat-wide, so its
                         // newest row is not the newest media before it. Declared AFTER
                         // resetMessagePagination, which clears the flag by design.
-                        messageWindowIsContiguous.value = topicId == null
+                        messageWindowIsContiguous.value = topicId == null && !searchFilters
                         newestMessageId = newestLoadedMessageId()
                         hasMoreNewer.value = !afterFetchComplete || afterRows.length === windowLimit
                         // A short after-page proves the window already reaches the newest
@@ -17575,6 +17578,11 @@
                     }
                     const myVersion = ++chatVersion
                     const wasPinned = showPinnedOnly.value
+                    // Keep the query and tag tab. In-flight searches must stop
+                    // before they can replace the new page with an old hit.
+                    chatSearchHitsSeq++
+                    messageSearchCountSeq++
+                    messageSearchNavSeq++
                     stopMessageRefresh()
                     loading.value = false  // An invalidated in-flight load skips its own reset
                     messages.value = []
@@ -17678,7 +17686,11 @@
                             const params = new URLSearchParams({
                                 scope: tab, limit: '50', offset: String(offset),
                             })
-                            if (tab === 'chat') params.set('chat_ref', chat.ref)
+                            if (tab === 'chat') {
+                                params.set('chat_ref', chat.ref)
+                                if (hidePendingMedia.value) params.set('hide_pending_media', '1')
+                                if (hideServiceMessages.value) params.set('hide_service', '1')
+                            }
                             const res = await fetch(`/api/tags/${encodeURIComponent(tag)}?${params}`, { credentials: 'include' })
                             if (!res.ok) throw new Error(`tag hits ${res.status}`)
                             const payload = await res.json()
