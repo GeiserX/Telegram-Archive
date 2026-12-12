@@ -371,3 +371,19 @@ fn media_validation_and_parallel_thresholds() {
     assert!(!m.should_delete_youtube_videos());
     assert_eq!(c.warnings.len(), 1);
 }
+
+#[test]
+fn python_decimal_digits_in_numbers_and_chat_ids() {
+    let config = Config::from_map([
+        ("BATCH_SIZE", "１_٢"),
+        ("DATABASE_TIMEOUT", "१२.５"),
+        ("DISPLAY_CHAT_IDS", "-𝟟,９"),
+    ])
+    .unwrap();
+    assert_eq!(config.batch_size, 12);
+    assert_eq!(config.database_timeout, 12.5);
+    assert_eq!(config.viewer.display_chat_ids, Ids::from([-7, 9]));
+    for invalid in ["１__２", "_١", "1²", "⒑", "１_"] {
+        assert!(Config::from_map([("BATCH_SIZE", invalid)]).is_err());
+    }
+}
