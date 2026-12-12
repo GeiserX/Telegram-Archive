@@ -2410,6 +2410,27 @@ class TestTagSearchEndpoint(_WebTestBase):
         self.assertEqual(resp.status_code, 404)
         self.mock_db.search_messages_by_tag.assert_not_awaited()
 
+    async def test_timeline_filters_only_apply_to_tags_in_this_chat(self):
+        async with self._client() as client:
+            for scope in ("chat", "mine", "all"):
+                with self.subTest(scope=scope):
+                    response = await client.get(
+                        f"/api/tags/%23news?scope={scope}&chat_ref=sample&hide_service=true&hide_pending_media=1"
+                    )
+                    self.assertEqual(response.status_code, 200)
+                    kwargs = self.mock_db.search_messages_by_tag.await_args.kwargs
+                    self.assertIsInstance(kwargs["scope"], web_main.ChatScope)
+                    if scope == "chat":
+                        self.assertEqual((kwargs["account_id"], kwargs["chat_id"]), (1, 1))
+                        self.assertIs(kwargs["hide_service"], True)
+                        self.assertIs(kwargs["hide_pending_media"], True)
+                        self.assertEqual(
+                            kwargs["pending_media_max_attempts"], web_main.config.max_media_download_attempts
+                        )
+                    else:
+                        for key in ("hide_service", "hide_pending_media", "pending_media_max_attempts", "chat_id"):
+                            self.assertNotIn(key, kwargs)
+
     async def test_mine_maps_to_outgoing_only_and_all_does_not(self):
         async with self._client() as client:
             await client.get("/api/tags/%23news?scope=mine")
