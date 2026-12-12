@@ -111,8 +111,10 @@ mod tests {
 
     /// Windows paths only mean what they say on Windows; elsewhere they are
     /// relative names. Either way the URL must name the same absolute file.
-    const WINDOWS_SHAPES: [&str; 6] = [
+    const WINDOWS_SHAPES: [&str; 8] = [
         r"C:\Users\RUNNER~1\AppData\Local\Temp\tmp1\work\data\backups\telegram_backup.db",
+        r"C:\Users\José\Archivo Ünïcode\телеграм ✓.db",
+        r"C:\data\literal%3F not a query.db",
         r"C:/Users/runneradmin/mixed\separators.db",
         r"D:\Archive Data\100% done?\chat #1.db",
         r"\\server\share\backups\telegram_backup.db",
@@ -131,7 +133,13 @@ mod tests {
     #[test]
     fn sqlite_url_names_the_same_file_on_every_os() {
         let dir = tempfile::tempdir().unwrap();
-        let local = ["a b/telegram_backup.db", "100%/x?y#z.db", "PROGRA~1/x.db"];
+        let local = [
+            "a b/telegram_backup.db",
+            "100%/x?y#z.db",
+            "PROGRA~1/x.db",
+            "José Ünïcode/телеграм ✓.db",
+            "literal%3F/x%25.db",
+        ];
         let paths = WINDOWS_SHAPES
             .iter()
             .map(std::path::PathBuf::from)
@@ -161,7 +169,7 @@ mod tests {
     #[tokio::test]
     async fn sqlite_url_creates_files_with_reserved_characters() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("short PROGRA~1").join("50% #1.db");
+        let path = dir.path().join("short PROGRA~1 Ünï").join("50% #1 %3F.db");
         Database::connect(&sqlite_url(&path).unwrap())
             .await
             .unwrap()
@@ -170,6 +178,8 @@ mod tests {
         assert!(path.is_file());
     }
 
+    // Windows forbids `?` in file names; the round-trip test covers it there.
+    #[cfg(unix)]
     #[tokio::test]
     async fn sqlite_filename_is_not_a_query() {
         let dir = tempfile::tempdir().unwrap();
