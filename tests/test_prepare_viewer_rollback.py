@@ -6,6 +6,8 @@ any revision other than 044, create nothing, and print no value. Every fixture
 here is synthetic.
 """
 
+import base64
+import hashlib
 import importlib.util
 import os
 import tempfile
@@ -32,7 +34,7 @@ rollback = _load_script()
 # A 9.x cookie (token_urlsafe(32), 43 characters) and the tagged digest a
 # v10 viewer stores instead. Both are made up.
 V9_TOKEN = "synthetic-9x-session-token".ljust(43, "a")
-V10_ROW = "sha256:" + "a" * 43
+V10_ROW = "sha256:" + base64.urlsafe_b64encode(hashlib.sha256(V9_TOKEN.encode()).digest()).decode().rstrip("=")
 SHARE_SESSION = "synthetic-share-session-token".ljust(43, "b")
 
 
@@ -236,8 +238,15 @@ except ImportError:  # pragma: no cover - web extras missing locally
 
 @pytest.mark.skipif(web_main is None, reason="viewer dependencies not importable")
 async def test_viewer_refuses_v10_rows_until_the_script_ran(archive, real_adapter):
-    with pytest.raises(RuntimeError, match="did not write"):
+    # Match ta_scope::viewer_session_id. The tag is mandatory, even though
+    # an untagged SHA-256 digest has the same length as a legacy cookie.
+    assert len(V10_ROW) == 50
+    assert web_main._SESSION_TOKEN_RE.fullmatch(V10_ROW.removeprefix("sha256:"))
+    assert not web_main._SESSION_TOKEN_RE.fullmatch(V10_ROW)
+    with pytest.raises(RuntimeError, match="did not write") as refused:
         web_main._refuse_foreign_session_rows(await real_adapter.load_all_sessions())
+    assert "sh /path/to/v10/scripts/rollback-viewer.sh --revoke-all" in str(refused.value)
+    assert "on the host" in str(refused.value)
 
     assert await rollback.run(["--revoke-all"], archive) == 0
     web_main._refuse_foreign_session_rows(await real_adapter.load_all_sessions())

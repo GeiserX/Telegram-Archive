@@ -629,7 +629,8 @@ Ranked by value against risk. Each item is something an existing install depends
 ### 11. Store viewer session tokens hashed
 
 - Today: the `viewer_auth` cookie is stored as plain text in `viewer_sessions` (`telegram_archive/web/main.py:1208`). Anyone with a copy of the database holds working login cookies.
-- Change: store SHA-256 of the cookie and rewrite existing rows on first start, so nobody is logged out. Before the 9.x viewer starts, the rollback command revokes all viewer logins and verifies the result. Everyone must sign in again.
+- In 10.0, store the literal prefix `sha256:` followed by the unpadded base64url encoding of the SHA-256 digest of the cookie’s UTF-8 bytes. The stored value is 50 characters and fits the existing 64-character column. The prefix is mandatory. The 43-character digest alone would match the legacy cookie format.
+- On first start, convert existing rows so viewers stay signed in. The updated 9.x startup check rejects tagged rows. The published 9.14.2 image predates that check, so the rollback command revokes all viewer logins and verifies the result before starting it. Everyone must sign in again.
 
 ### 12. Keep the 9.x schedule meaning, and warn
 
@@ -704,7 +705,7 @@ These are not design choices. Fix them before either branch becomes 10.0.0:
 8. Translate 9.x names and commands with a notice throughout v10. Remove the aliases in v11.
 9. Ship a final 9.x minor that previews the same migration report as the Rust command.
 10. Distribute the Rust binary on PyPI. Python library callers must stay on 9.x or switch to the CLI.
-11. Store hashes of viewer session tokens in 10.0. A rollback requires a fresh viewer login.
+11. Store viewer session tokens as `sha256:` followed by the unpadded base64url SHA-256 digest in 10.0. A rollback requires a fresh viewer login.
 12. Use timestamps with explicit UTC offsets and JSON booleans in 10.0. Document each difference from 9.x and verify the iOS client.
 13. Plan viewer-based chat selection for a later 10.x minor.
 
