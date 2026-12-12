@@ -72,6 +72,7 @@ pub struct Config {
     pub backup_path: PathBuf,
     pub media_path: PathBuf,
     pub database_path: PathBuf,
+    database_options: std::collections::BTreeMap<&'static str, String>,
     pub session_dir: PathBuf,
     pub session_name: String,
     pub session_path: PathBuf,
@@ -163,6 +164,11 @@ fn create_dirs(
 }
 
 impl Config {
+    /// Resolved connection fields include dotenv defaults. Do not log values.
+    pub fn database_option(&self, key: &str) -> Option<&str> {
+        self.database_options.get(key).map(String::as_str)
+    }
+
     /// Read the process environment on every call. Discover the nearest .env
     /// from the working directory once and create storage directories.
     pub fn from_env() -> Result<Self> {
@@ -252,6 +258,18 @@ impl Config {
             backup_path,
             media_path,
             database_path,
+            database_options: [
+                "DATABASE_URL",
+                "DB_TYPE",
+                "POSTGRES_HOST",
+                "POSTGRES_USER",
+                "POSTGRES_PASSWORD",
+                "POSTGRES_PORT",
+                "POSTGRES_DB",
+            ]
+            .into_iter()
+            .filter_map(|key| env.get(key).map(|v| (key, v.to_owned())))
+            .collect(),
             session_dir,
             session_name: legacy.session_name,
             session_path: legacy.session_path,
@@ -389,7 +407,17 @@ impl Config {
                 self.accounts.len()
             ));
         }
-        if self.filters.whitelist_mode() {
+        if self.indexed_accounts {
+            for account in &self.accounts {
+                if account.filters.whitelist_mode() {
+                    lines.push(format!(
+                        "WHITELIST restricts account {} to {} chats",
+                        account.index,
+                        account.filters.chat_ids.len()
+                    ));
+                }
+            }
+        } else if self.filters.whitelist_mode() {
             lines.push(format!(
                 "WHITELIST restricts capture to {} chats",
                 self.filters.chat_ids.len()

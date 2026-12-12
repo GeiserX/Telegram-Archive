@@ -474,3 +474,19 @@ fn capture_decisions_match_python_for_every_combination_of_peer_flags() {
         }
     }
 }
+
+#[test]
+fn account_path_aliases_and_whitelist_overrides() {
+    let mut env = two();
+    env.insert("TG_ACCOUNT_1_SESSION_NAME", "one");
+    for alias in ["./one", "dir/../one"] {
+        env.insert("TG_ACCOUNT_2_SESSION_NAME", alias);
+        assert!(Config::from_map(&env).is_err());
+    }
+    env.insert("TG_ACCOUNT_2_SESSION_NAME", "two");
+    env.insert("CHAT_IDS", "7");
+    env.insert("TG_ACCOUNT_1_CHAT_IDS", "none");
+    let summary = Config::from_map(env).unwrap().summary().join(" ");
+    assert!(summary.contains("restricts account 2"));
+    assert!(!summary.contains("restricts account 1"));
+}

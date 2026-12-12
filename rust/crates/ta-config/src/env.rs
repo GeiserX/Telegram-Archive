@@ -34,7 +34,11 @@ impl Env {
             self.raw("PYTHON_DOTENV_DISABLED").to_lowercase().as_str(),
             "1" | "true" | "t" | "yes" | "y"
         ) {
-            for dir in env::current_dir()?.ancestors() {
+            // In source and packaged installs, start beside the configuration
+            // module even when the caller has another working directory.
+            let exe = env::current_exe()?;
+            let start = module_dir(&exe).unwrap_or(env::current_dir()?);
+            for dir in start.ancestors() {
                 let path = dir.join(".env");
                 match fs::metadata(&path) {
                     Ok(m) if m.is_file() => return Ok(self.dotenv(&fs::read_to_string(path)?)),
@@ -54,6 +58,7 @@ impl Env {
         static VAR: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"\$\{([^}:]*)(?::-([^}]*))?\}").unwrap());
         let mut file = Self::default();
+        let mut bare = std::collections::BTreeSet::new();
         let mut warnings = vec![];
         let text = input
             .trim_start_matches('\u{feff}')
@@ -76,7 +81,8 @@ impl Env {
             let tail = &line[key[0].len()..];
             let Some(rhs) = tail.strip_prefix('=') else {
                 if tail.starts_with(['\n', '#']) || tail.is_empty() {
-                    file.0.remove(name);
+                    bare.insert(name);
+                    file.0.insert(name.into(), String::new());
                 } else {
                     warnings.push("Ignored malformed .env entry");
                 }
@@ -94,9 +100,13 @@ impl Env {
                     .cloned()
                     .unwrap_or_else(|| m.get(2).map_or("", |v| v.as_str()).to_owned())
             });
+            bare.remove(name);
             if !self.0.contains_key(name) {
                 file.0.insert(name.to_owned(), value.into_owned());
             }
+        }
+        for name in bare {
+            file.0.remove(name);
         }
         (file, warnings)
     }
@@ -218,4 +228,31 @@ pub(crate) fn csv(raw: &str) -> impl Iterator<Item = &str> {
 
 pub(crate) fn ids(key: &str, raw: &str) -> Result<Ids> {
     csv(raw).map(|v| integer(key, v)).collect()
+}
+
+fn module_dir(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    exe.parent()?
+        .ancestors()
+        .map(|dir| dir.join("telegram_archive"))
+        .find(|dir| dir.join("config.py").is_file())
+}
+
+#[test]
+fn module_location_and_bare_keys() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("telegram_archive");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("config.py"), "").unwrap();
+    assert_eq!(module_dir(&temp.path().join("bin/backup")), Some(dir));
+    let (env, _) = Env::default().dotenv(
+        "ROOT
+FIRST=${ROOT:-fallback}
+ROOT=ok
+SECOND=${ROOT}
+ROOT
+",
+    );
+    assert_eq!(env.get("FIRST"), Some(""));
+    assert_eq!(env.get("SECOND"), Some("ok"));
+    assert_eq!(env.get("ROOT"), None);
 }

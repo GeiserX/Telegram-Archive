@@ -48,7 +48,7 @@ fn webhook_validation_is_conditional_ordered_and_redacted() {
 
 #[test]
 fn webhook_defaults_and_malformed_options() {
-    let mut env = BTreeMap::from([
+    let env = BTreeMap::from([
         ("EVENT_WEBHOOK_ENABLED", "yes"),
         ("EVENT_WEBHOOK_URL", "https://example.invalid/path"),
     ]);
@@ -62,6 +62,7 @@ fn webhook_defaults_and_malformed_options() {
     );
     for (key, bad) in [
         ("EVENT_WEBHOOK_URL", "https:///path"),
+        ("EVENT_WEBHOOK_URL", "https://[bad"),
         ("EVENT_WEBHOOK_URL", "http://:123"),
         ("EVENT_WEBHOOK_HEADERS", r#"{"x":2}"#),
         ("EVENT_WEBHOOK_HEADERS", "[]"),
@@ -73,8 +74,6 @@ fn webhook_defaults_and_malformed_options() {
         assert!(!c.event_webhook.enabled);
         assert!(c.warnings[0].contains(key));
     }
-    env.insert("EVENT_WEBHOOK_URL", "https://[bad");
-    assert!(Config::from_map(env).is_err());
 }
 
 #[test]

@@ -124,10 +124,12 @@ fn dotenv_discovery_precedence_and_directory_creation() {
         assert_eq!(c.listener.schedule, "0 */6 * * *");
         assert_eq!(c.telegram_device_model, "synthetic # model");
         assert_eq!(c.batch_size, 23);
+        assert_eq!(c.database_option("DB_TYPE"), Some("postgresql"));
+        assert_eq!(c.database_timeout, 2.);
         assert_eq!(c.event_webhook.body_template, "line\nnext");
         assert_eq!(c.media.media_open_cmd, "$ROOT");
         assert_eq!(c.warnings.len(), 1);
-        fs::write("../.env", "BATCH_SIZE=999").unwrap();
+        fs::write("../telegram_archive/.env", "BATCH_SIZE=999").unwrap();
         assert_eq!(Config::from_env().unwrap().batch_size, 23);
         assert!(std::env::var_os("BATCH_SIZE").is_none());
         return;
@@ -141,6 +143,8 @@ fn dotenv_discovery_precedence_and_directory_creation() {
             r#"export ROOT=file
 BACKUP_PATH="${ROOT}/archive"
 DATABASE_DIR=db
+DB_TYPE=postgresql
+DATABASE_TIMEOUT=2
 CHAT_TYPES=private
 DOWNLOAD_MEDIA=off # ignore
 ENABLE_LISTENER=NO
@@ -153,7 +157,19 @@ ignored invalid line
 "#,
         )
         .unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
+        // Keep the test executable outside the checkout so its module lookup
+        // cannot read the developer's dotenv file. Exercise module discovery
+        // from an unrelated working directory and the standalone fallback.
+        let executable = root.path().join("synthetic-config-test");
+        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        if scenario == "valid" {
+            let module = root.path().join("telegram_archive");
+            fs::create_dir(&module).unwrap();
+            fs::write(module.join("config.py"), "").unwrap();
+            fs::rename(root.path().join(".env"), module.join(".env")).unwrap();
+            fs::write(work.join(".env"), "BATCH_SIZE=888").unwrap();
+        }
+        let status = Command::new(executable)
             .current_dir(&work)
             .env_clear()
             .env("TA_CONFIG_SYNTHETIC_CHILD", scenario)
@@ -349,6 +365,8 @@ fn media_validation_and_parallel_thresholds() {
     assert!(m.document_mime_allowed(Some("application/pdf; charset=x"), None));
     assert!(m.document_mime_allowed(Some("text/plain"), Some("scan.PDF")));
     assert!(!m.document_mime_allowed(None, Some("file.pdf.zip")));
+    assert!(!m.document_mime_allowed(None, Some("folder/...pdf")));
+    assert!(m.document_mime_allowed(None, Some(".scan.pdf")));
     assert!(!m.should_delete_youtube_videos());
     assert_eq!(c.warnings.len(), 1);
 }

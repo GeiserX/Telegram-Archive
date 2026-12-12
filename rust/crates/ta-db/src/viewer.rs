@@ -23,6 +23,17 @@ impl Database {
             ] {
                 sqlx::raw_sql(sql).execute(&mut *tx).await?;
             }
+            if sqlx::query_scalar::<_, bool>("SELECT sqlite_compileoption_used('ENABLE_FTS5')")
+                .fetch_one(&mut *tx)
+                .await?
+            {
+                for sql in [
+                    include_str!("../sql/sqlite_messages_fts.sql"),
+                    include_str!("../sql/sqlite_transcripts_fts.sql"),
+                ] {
+                    sqlx::raw_sql(sql).execute(&mut *tx).await?;
+                }
+            }
         }
         tx.commit().await?;
         Ok(())
@@ -41,6 +52,7 @@ mod tests {
         let schema = db.capabilities().await.unwrap();
         assert!(schema.has_table("avatar_history"));
         assert!(schema.has_table("messages"));
+        assert!(schema.messages_fts && schema.transcripts_fts);
         assert!(!schema.has_table("alembic_version"));
     }
 
