@@ -61,8 +61,16 @@ def rows(root, refs):
                 yield encode(["row", table, record])
 
 
+def entries(root):
+    # Path.rglob suppresses scan errors, which could hide a candidate file.
+    for child in root.iterdir():
+        yield child
+        if not child.is_symlink() and child.is_dir():
+            yield from entries(child)
+
+
 def disk(root):
-    for path in root.rglob("*"):
+    for path in entries(root):
         name = path.relative_to(root).as_posix()
         if path.is_symlink():
             yield encode(["symlink", name, os.readlink(path)])

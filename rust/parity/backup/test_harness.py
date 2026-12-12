@@ -93,3 +93,18 @@ def test_request_order_and_types(tmp_path):
     assert harness.snapshot(tmp_path, trace[::-1], {}) != original
     trace[0][-1] = 1
     assert harness.snapshot(tmp_path, trace, {}) != original
+
+
+def test_unreadable_directory_is_not_an_empty_directory(tmp_path, monkeypatch):
+    hidden = tmp_path / "session"
+    hidden.mkdir()
+    original = Path.iterdir
+
+    def scan(path):
+        if path == hidden:
+            raise PermissionError(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", scan)
+    with pytest.raises(PermissionError):
+        list(harness.disk(tmp_path))
