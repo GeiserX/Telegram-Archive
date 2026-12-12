@@ -499,6 +499,10 @@ fn account_path_aliases_and_whitelist_overrides() {
         env.insert("TG_ACCOUNT_2_SESSION_NAME", two);
         assert!(Config::from_map(&env).is_err(), "{one} and {two}");
     }
+    // A dot-only name keeps its store at `<name>.store`.
+    env.insert("TG_ACCOUNT_1_SESSION_NAME", ".session");
+    env.insert("TG_ACCOUNT_2_SESSION_NAME", ".session.store");
+    assert!(Config::from_map(&env).is_err());
     // The other way round: account 1 sits on account 2's 9.x backup.
     env.insert("TG_ACCOUNT_1_SESSION_NAME", "two.session.bak");
     env.insert("TG_ACCOUNT_2_SESSION_NAME", "two");

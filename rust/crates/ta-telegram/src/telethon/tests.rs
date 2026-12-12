@@ -555,9 +555,9 @@ fn a_session_name_ending_in_session_keeps_its_store_beside_the_file() {
             "/data/session/telegram_backup",
             "/data/session/telegram_backup",
         ),
-        ("/data/session/.session", "/data/session/.session"),
-        ("/data/session/..session", "/data/session/..session"),
-        ("/data/session/...session", "/data/session/...session"),
+        ("/data/session/.session", "/data/session/.session.store"),
+        ("/data/session/..session", "/data/session/..session.store"),
+        ("/data/session/...session", "/data/session/...session.store"),
         ("work.session", "work"),
         ("x.session", "x"),
         ("/data/session/a.session.bak", "/data/session/a.session.bak"),
@@ -580,6 +580,14 @@ fn a_session_name_ending_in_session_keeps_its_store_beside_the_file() {
                 "/d/work.session",
                 "/d/work.session.session.authenticated",
                 "/d/work.session.session.bak",
+            ],
+        ),
+        (
+            "/d/.session",
+            [
+                "/d/.session",
+                "/d/.session.session.authenticated",
+                "/d/.session.session.bak",
             ],
         ),
     ] {
@@ -617,6 +625,32 @@ async fn a_session_name_ending_in_session_falls_back_to_the_backups_9x_wrote() {
     assert_eq!(fs::read(&live).unwrap(), b"");
 }
 
+#[tokio::test]
+async fn a_dot_only_session_name_imports_beside_its_file() {
+    let root = tempfile::tempdir().unwrap();
+    let configured = root.path().join(".session");
+    let key = random_key();
+    telethon(
+        &configured,
+        Fixture {
+            version: 8,
+            dc: 2,
+            address: "149.154.167.51",
+            port: 443,
+            key: &key,
+        },
+    )
+    .await
+    .close()
+    .await
+    .unwrap();
+    let before = fs::read(&configured).unwrap();
+    let imported = import_if_missing(&configured).await.unwrap().unwrap();
+    assert_eq!(imported.auth_key_id, key_id(&key));
+    assert!(root.path().join(".session.store").is_dir());
+    assert_eq!(fs::read(&configured).unwrap(), before);
+}
+
 #[test]
 fn a_test_session_on_ipv6_keeps_only_test_routes() {
     let address: Ipv6Addr = "2001:67c:4e8:f002::e".parse().unwrap();
@@ -651,6 +685,24 @@ async fn a_discarded_store_leaves_its_path_while_still_locked() {
     drop(store::open(&inside, false).await.unwrap());
     drop(moved);
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_discard_moves_nothing_and_reports_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("sessions");
+    fs::create_dir(&parent).unwrap();
+    let dir = parent.join("store");
+    drop(store::open(&dir, true).await.unwrap());
+    // No room for the private holder beside the store.
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = discard(&dir);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(result.is_err());
+    assert!(dir.is_dir());
+    drop(store::open(&dir, false).await.unwrap());
 }
 
 #[cfg(unix)]
