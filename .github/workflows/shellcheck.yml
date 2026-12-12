@@ -25,5 +25,14 @@ jobs:
           sudo apt update && sudo apt install -y shellcheck
       - name: shellcheck
         run: |
-          # Beads generates its hooks independently of the application scripts.
-          git grep -Ilz '^#\( *shellcheck \|!\(/bin/\|/usr/bin/env \)\(sh\|bash\|dash\|ksh\)\)' -- . ':(exclude).beads/**' | xargs -0 shellcheck
+          # Check tracked shell files and extensionless scripts. A shebang
+          # embedded in Markdown or a Dockerfile belongs to an example.
+          shell='^#!(/bin/|/usr/bin/env )(sh|bash|dash|ksh)([[:space:]]|$)'
+          git ls-files -z -- . ':(exclude).beads/**' |
+            while IFS= read -r -d '' path; do
+              [[ -f $path && ! -L $path ]] || continue
+              IFS= read -r -n 128 first < "$path" || true
+              if [[ $path == *.sh || $first =~ $shell ]]; then
+                printf '%s\0' "$path"
+              fi
+            done | xargs -0 -r shellcheck --
