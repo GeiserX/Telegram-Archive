@@ -1,0 +1,190 @@
+//! Shared visibility rules for HTTP, push and live updates.
+//! An empty grant is a denial. Only the operator's empty display filter is inert.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ChatScope {
+    ids: Option<BTreeSet<i64>>,
+    accounts: Option<BTreeSet<i64>>,
+    refs: Option<BTreeSet<String>>,
+}
+
+/// Key for an archived conversation. The same chat id can occur in multiple accounts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Chat<'a> {
+    pub account_id: i64,
+    pub chat_id: i64,
+    pub chat_ref: &'a str,
+    pub kind: &'a str,
+}
+
+impl ChatScope {
+    /// Convert stored JSON grants. An invalid member invalidates the entire list.
+    /// A remaining legacy grant with neither modern field means migration is incomplete.
+    pub fn from_columns(
+        display_ids: impl IntoIterator<Item = i64>,
+        allowed_accounts: Option<&str>,
+        allowed_chat_refs: Option<&str>,
+        has_legacy_grant: bool,
+    ) -> Self {
+        let ids: BTreeSet<_> = display_ids.into_iter().collect();
+        let mut accounts =
+            allowed_accounts.map(|raw| serde_json::from_str(raw).unwrap_or_default());
+        let mut refs = allowed_chat_refs.map(|raw| serde_json::from_str(raw).unwrap_or_default());
+        if has_legacy_grant && accounts.is_none() && refs.is_none() {
+            accounts = Some(BTreeSet::new());
+            refs = Some(BTreeSet::new());
+        }
+        Self {
+            ids: (!ids.is_empty()).then_some(ids),
+            accounts,
+            refs,
+        }
+    }
+
+    pub fn unrestricted(&self) -> bool {
+        self.ids.is_none() && self.accounts.is_none() && self.refs.is_none()
+    }
+
+    pub fn allows(&self, account_id: i64, chat_id: i64, chat_ref: &str) -> bool {
+        self.ids.as_ref().is_none_or(|ids| ids.contains(&chat_id))
+            && self
+                .accounts
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&account_id))
+            && self
+                .refs
+                .as_ref()
+                .is_none_or(|refs| refs.contains(chat_ref))
+    }
+
+    /// Fold only visible copies of shared chats. Use the lowest entitled account
+    /// as the stable representative, preserving the input order of surviving rows.
+    /// Pass all candidates before pagination. Direct links still use `allows`.
+    pub fn displayed<'a>(&self, chats: &[Chat<'a>]) -> Vec<Chat<'a>> {
+        let mut lowest = BTreeMap::<i64, i64>::new();
+        let visible = chats
+            .iter()
+            .copied()
+            .filter(|row| self.allows(row.account_id, row.chat_id, row.chat_ref));
+        for row in visible.clone().filter(|row| row.kind != "private") {
+            lowest
+                .entry(row.chat_id)
+                .and_modify(|account| *account = (*account).min(row.account_id))
+                .or_insert(row.account_id);
+        }
+        visible
+            .filter(|row| {
+                row.kind == "private" || lowest.get(&row.chat_id) == Some(&row.account_id)
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROWS: [Chat<'static>; 4] = [
+        Chat {
+            account_id: 2,
+            chat_id: -7,
+            chat_ref: "second",
+            kind: "channel",
+        },
+        Chat {
+            account_id: 1,
+            chat_id: 8,
+            chat_ref: "one",
+            kind: "private",
+        },
+        Chat {
+            account_id: 1,
+            chat_id: -7,
+            chat_ref: "first",
+            kind: "channel",
+        },
+        Chat {
+            account_id: 2,
+            chat_id: 8,
+            chat_ref: "two",
+            kind: "private",
+        },
+    ];
+
+    fn refs(scope: &ChatScope) -> Vec<&'static str> {
+        scope
+            .displayed(&ROWS)
+            .into_iter()
+            .map(|row| row.chat_ref)
+            .collect()
+    }
+
+    #[test]
+    fn scope_precedes_folding_and_private_chats_remain_distinct() {
+        let all = ChatScope::from_columns([], None, None, false);
+        assert!(all.unrestricted());
+        assert_eq!(refs(&all), ["one", "first", "two"]);
+        assert!(all.allows(2, -7, "second"));
+        let account = ChatScope::from_columns([], Some("[2]"), None, false);
+        assert_eq!(refs(&account), ["second", "two"]);
+        let filtered = ChatScope::from_columns([-7], None, Some(r#"["second","two"]"#), false);
+        assert_eq!(refs(&filtered), ["second"]);
+    }
+
+    #[test]
+    fn malformed_and_unconverted_grants_fail_closed() {
+        for raw in [
+            "",
+            "null",
+            "{}",
+            "true",
+            "1",
+            "[]",
+            "[1,true]",
+            "[1.0]",
+            r#"[1,"one"]"#,
+        ] {
+            let scope = ChatScope::from_columns([], Some(raw), None, false);
+            assert!(!scope.unrestricted());
+            assert!(refs(&scope).is_empty());
+            assert!(refs(&ChatScope::from_columns([], None, Some(raw), false)).is_empty());
+        }
+        assert!(refs(&ChatScope::from_columns([], None, None, true)).is_empty());
+        assert_eq!(
+            refs(&ChatScope::from_columns([], Some("[1,1]"), None, true)),
+            ["one", "first"]
+        );
+    }
+
+    #[test]
+    fn intersection_matches_independent_filters_in_all_48_cells() {
+        let accounts = [
+            (None, 15),
+            (Some("[]"), 0),
+            (Some("[1]"), 6),
+            (Some("[2]"), 9),
+        ];
+        let grants = [
+            (None, 15),
+            (Some("[]"), 0),
+            (Some(r#"["second","one"]"#), 3),
+            (Some(r#"["first","two"]"#), 12),
+        ];
+        for (ids, display_mask) in [(vec![], 15), (vec![-7], 5), (vec![8], 10)] {
+            for (account, account_mask) in accounts {
+                for (grant, grant_mask) in grants {
+                    let scope = ChatScope::from_columns(ids.iter().copied(), account, grant, false);
+                    let mask = display_mask & account_mask & grant_mask;
+                    for (i, row) in ROWS.iter().enumerate() {
+                        assert_eq!(
+                            scope.allows(row.account_id, row.chat_id, row.chat_ref),
+                            mask & (1 << i) != 0
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
