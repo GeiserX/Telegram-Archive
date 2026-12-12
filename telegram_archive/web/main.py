@@ -630,8 +630,9 @@ def _refuse_foreign_session_rows(rows: list[dict[str, Any]]) -> None:
             raise RuntimeError(
                 "viewer_sessions holds rows that this viewer did not write, for example "
                 "from a v10 viewer. Refusing to start so they cannot become logins. "
-                "Stop every container, then run scripts/prepare_viewer_rollback.py "
-                "--revoke-all in the viewer container before starting it."
+                "Stop the backup and viewer. From the restored 9.x Compose directory on the host, "
+                "run sh /path/to/v10/scripts/rollback-viewer.sh --revoke-all using your v10 checkout. "
+                "For native installations, follow the rollback instructions in the upgrade guide."
             )
 
 
