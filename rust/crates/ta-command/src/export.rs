@@ -3,7 +3,8 @@ use std::collections::BTreeSet;
 use time::{Date, Month, PrimitiveDateTime, format_description::well_known::Iso8601};
 
 /// Naive UTC. Archive export includes the end instant. Single-chat export
-/// excludes it, after advancing a bare end date to the following midnight.
+/// excludes it, after advancing a bare end date to the following midnight;
+/// a bare `--to 9999-12-31` gives no end.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Window {
     pub start: Option<PrimitiveDateTime>,
@@ -84,7 +85,11 @@ fn refused(reason: &str) -> Failure {
     Failure::Refused(format!("Export refused: {reason}"))
 }
 
-fn bound(value: &str, upper: bool) -> Result<PrimitiveDateTime, Failure> {
+// A bare upper date (any ISO 8601 date-only form, such as 2024-01-05 or
+// 20240105) includes its whole day: the cutoff is the next midnight. A bare
+// 9999-12-31 has no next midnight, so it has no upper cutoff at all.
+// Explicit timestamps, including midnight, stay exclusive.
+fn bound(value: &str, upper: bool) -> Result<Option<PrimitiveDateTime>, Failure> {
     let parsed = timestamp(value)
         .filter(|_| value == value.trim())
         .ok_or_else(|| {
@@ -94,15 +99,14 @@ fn bound(value: &str, upper: bool) -> Result<PrimitiveDateTime, Failure> {
                 "Invalid from date. Use ISO 8601."
             })
         })?;
-    if upper && value.len() == 10 {
+    if upper && Date::parse(value, &Iso8601::DEFAULT).is_ok() {
         return Ok(parsed
             .date()
             .next_day()
             .filter(|day| day.year() <= 9999)
-            .map(Date::midnight)
-            .unwrap_or_else(|| parsed.date().with_hms_micro(23, 59, 59, 999999).unwrap()));
+            .map(Date::midnight));
     }
-    Ok(parsed)
+    Ok(Some(parsed))
 }
 
 impl ExportChat {
@@ -112,13 +116,15 @@ impl ExportChat {
             .as_deref()
             .filter(|s| !s.is_empty())
             .map(|s| bound(s, false))
-            .transpose()?;
+            .transpose()?
+            .flatten();
         let end = self
             .to_date
             .as_deref()
             .filter(|s| !s.is_empty())
             .map(|s| bound(s, true))
-            .transpose()?;
+            .transpose()?
+            .flatten();
         if start.zip(end).is_some_and(|(a, b)| a >= b) {
             return Err(refused("'from' must be before 'to'"));
         }

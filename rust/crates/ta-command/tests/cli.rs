@@ -517,7 +517,39 @@ fn topic_reset_is_before_validation_and_stops_on_no_match() {
     let (_, err) = f.expect(BIN, &["backfill-topics", "-c", "-6"], 1);
     assert!(err.contains("BATCH_SIZE"));
     assert_eq!(f.handler.calls, ["reset -5", "reset -6"]);
-    assert_eq!(f.env.get("CHAT_IDS"), Some("-6"));
+    assert_eq!(f.env.get("CHAT_IDS"), None);
+    assert_eq!(f.env.get("DOWNLOAD_MEDIA"), Some("true"));
+}
+
+// Review 4898419344: the overlay covers the reset and its follow-up backup,
+// never a later command on the same Environment.
+#[test]
+fn topic_overrides_stay_in_their_invocation() {
+    let mut extra = vec![("DOWNLOAD_MEDIA", "true"), ("VERIFY_MEDIA", "true")];
+    extra.extend_from_slice(LOGIN);
+    let mut f = Fixture::new(&extra);
+    let (out, _) = f.expect(BIN, &["backfill-topics", "-c", "-5"], 1);
+    assert!(out.contains("not in the archive"));
+    for (key, value) in [
+        ("CHAT_IDS", None),
+        ("DOWNLOAD_MEDIA", Some("true")),
+        ("VERIFY_MEDIA", Some("true")),
+        ("SYNC_DELETIONS_EDITS", None),
+    ] {
+        assert_eq!(f.env.get(key), value, "{key}");
+    }
+    f.expect(BIN, &["backup"], 0);
+    f.handler.rows = 1;
+    // Recorder::backup asserts the overlay while CHAT_IDS is visible.
+    f.expect(BIN, &["backfill-topics", "-c", "-6"], 0);
+    assert_eq!(f.env.get("CHAT_IDS"), None);
+    assert_eq!(f.env.get("DOWNLOAD_MEDIA"), Some("true"));
+    assert_eq!(
+        f.handler.calls,
+        [
+            "reset -5", "layout", "backup", "reset -6", "layout", "backup"
+        ]
+    );
 }
 
 #[test]
@@ -668,10 +700,49 @@ fn single_chat_normalizes_dates_and_html_options() {
     let html = args.html().unwrap().unwrap();
     assert_eq!(html.max_file_bytes, 50 * 1024 * 1024);
     assert!(html.players && html.media.is_empty());
+    // Review 6312756210 (export.rs:103): no exclusive maximum cutoff.
+    assert_eq!(args.window().unwrap().end, None);
+}
+
+fn chat_window(range: &[&str]) -> Result<Window, Failure> {
+    let mut argv = vec!["export-chat", "--chat", "x"];
+    argv.extend_from_slice(range);
+    let Some(Command::ExportChat(args)) = parse(argv).unwrap().command else {
+        panic!()
+    };
+    args.window()
+}
+
+// Review 6312756210 (export.rs:97, 103): date-only bounds are found by
+// parsing; explicit timestamps, midnight included, stay exclusive.
+#[test]
+fn single_chat_upper_date_forms() {
+    let end = |to: &str| chat_window(&["--to", to]).unwrap().end;
+    let at = |text: &str| {
+        Some(
+            time::PrimitiveDateTime::parse(
+                text,
+                &time::format_description::well_known::Iso8601::DEFAULT,
+            )
+            .unwrap(),
+        )
+    };
+    assert_eq!(end("20240105"), at("2024-01-06T00:00:00"));
+    assert_eq!(end("2024-01-05"), at("2024-01-06T00:00:00"));
+    assert_eq!(end("2024-01-05T00:00:00"), at("2024-01-05T00:00:00"));
+    assert_eq!(end("9999-12-31"), None);
+    assert_eq!(end("99991231"), None);
     assert_eq!(
-        args.window().unwrap().end.unwrap().as_hms_micro(),
-        (23, 59, 59, 999999)
+        end("9999-12-31T23:59:59.999999"),
+        at("9999-12-31T23:59:59.999999")
     );
+    // The last microsecond is inside a bare final day.
+    let window =
+        chat_window(&["--from", "9999-12-31T23:59:59.999999", "--to", "9999-12-31"]).unwrap();
+    assert_eq!(window.start, at("9999-12-31T23:59:59.999999"));
+    assert_eq!(window.end, None);
+    assert!(chat_window(&["--from", "2024-01-05T12:00:00", "--to", "20240105"]).is_ok());
+    assert!(chat_window(&["--from", "2024-01-05", "--to", "2024-01-05T00:00:00"]).is_err());
 }
 
 #[test]
@@ -707,6 +778,110 @@ fn argparse_option_boundaries() {
     );
     assert!(optional_id(args.chat_id.as_ref()).is_err());
     assert_eq!(optional_id(None).unwrap(), None);
+}
+
+// Review 6312756210 (args.rs:236-240): int() accepts Unicode decimal
+// digits, attached or separate, under the same digit limit.
+#[test]
+fn unicode_decimal_chat_ids() {
+    let mut f = Fixture::new(&[]);
+    f.expect(
+        BIN,
+        &[
+            "export",
+            "-o",
+            "out.json",
+            "--chat-id=-\u{661}\u{662}\u{663}",
+        ],
+        0,
+    );
+    f.expect(
+        BIN,
+        &[
+            "export",
+            "-o",
+            "out.json",
+            "--chat-id",
+            "-\u{661}\u{662}\u{663}",
+        ],
+        0,
+    );
+    f.expect(
+        BIN,
+        &[
+            "export",
+            "-o",
+            "out.json",
+            "-c",
+            "\u{661}_\u{660}\u{660}\u{660}",
+        ],
+        0,
+    );
+    assert_eq!(
+        f.handler.calls,
+        [
+            "export out.json Some(-123) false false",
+            "export out.json Some(-123) false false",
+            "export out.json Some(1000) false false",
+        ]
+    );
+    let chat = |digits: String| parse(["export", "-o", "-", "-c", digits.as_str()]);
+    assert!(chat("\u{661}".repeat(4300)).is_ok());
+    assert!(chat("\u{661}".repeat(4301)).is_err());
+    assert!(chat("1".repeat(4301)).is_err());
+    // Not decimal digits: superscripts and Roman numerals stay invalid.
+    assert!(chat("\u{b9}".into()).is_err());
+    assert!(chat("\u{2160}".into()).is_err());
+}
+
+// Review 4898419346: a failed discovery stays pending for the next run.
+#[test]
+fn failed_dotenv_discovery_is_retried() {
+    let mut f = Fixture::new(&[]);
+    let path = f.root.path().join(".env");
+    fs::write(&path, b"DATABASE_PATH=/synthetic/\xff.sqlite\n").unwrap();
+    f.env = f.env.with_dotenv_from(f.root.path());
+    f.expect(BIN, &["migrate"], 1);
+    assert!(f.handler.calls.is_empty());
+    fs::write(&path, "DATABASE_PATH=/synthetic/one.sqlite\n").unwrap();
+    f.expect(BIN, &["migrate"], 0);
+    // A successful startup stays cached.
+    fs::write(&path, "DATABASE_PATH=/synthetic/two.sqlite\n").unwrap();
+    f.expect(BIN, &["migrate"], 0);
+    assert_eq!(
+        f.handler.calls,
+        [
+            "migrate /synthetic/one.sqlite",
+            "migrate /synthetic/one.sqlite"
+        ]
+    );
+}
+
+// Review 4898419348 and 6312756210 (environment.rs:117): an `=` in a comment
+// is not an assignment, and padding never lets an unmatched quote through.
+#[test]
+fn dotenv_assignment_delimiter_and_quotes() {
+    let mut f = Fixture::new(&[]);
+    fs::write(
+        f.root.path().join(".env"),
+        "BACKUP_PATH # example=/archive\n'QUOTED=KEY' # note=1\nEMPTY_VALUE=\nPADDED=  \"23\"\nSPACED=\u{a0}'quoted'\nPLAIN=  value # note\nBATCH_SIZE=  \"unterminated\n",
+    )
+    .unwrap();
+    f.env =
+        Environment::from_map(std::iter::empty::<(&str, &str)>()).with_dotenv_from(f.root.path());
+    let (_, err) = f.expect(BIN, &["migrate"], 0);
+    assert_eq!(err.matches("Ignored malformed .env entry").count(), 1);
+    for (key, value) in [
+        ("BACKUP_PATH", None),
+        ("QUOTED=KEY", None),
+        ("EMPTY_VALUE", Some("")),
+        ("PADDED", Some("23")),
+        ("SPACED", Some("quoted")),
+        ("PLAIN", Some("value")),
+        ("BATCH_SIZE", None),
+    ] {
+        assert_eq!(f.env.get(key), value, "{key}");
+    }
 }
 
 #[test]
