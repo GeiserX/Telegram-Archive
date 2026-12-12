@@ -1,0 +1,30 @@
+[
+  {
+    "id": 1, "date": "2026-07-01T09:00:00", "sender": {"name":"Fixture <Sender>"},
+    "text": "👍 bold & italic", "is_outgoing": true, "is_pinned": true,
+    "raw": {
+      "entities":[{"type":"bold","offset":3,"length":13},{"type":"italic","offset":10,"length":6}],
+      "post_author":"A & B", "forward_from_name":"<origin>",
+      "webpage":{"title":"Title <>","site_name":"Page","description":"Body","url":"javascript:void(0)"}
+    },
+    "reactions":[{"emoji":"custom_1","count":2},{"emoji":"💚","count":1},{"emoji":"x","count":0}],
+    "edit_date":"2026-07-01T09:10:00","edit_hide":0,
+    "versions":[{"date":"2026-07-01T09:00:00","text":"first <draft>","entities":[{"type":"bold","offset":0,"length":5}],"media":[{"file_name":"42_old.jpg"}]}]
+  },
+  {
+    "id":3, "date":"2026-07-01T10:00:00", "reply_to":1,"reply_to_text":"<quote>",
+    "text":"a reply", "is_deleted":true,"deleted_at":"2026-07-01T20:00:00",
+    "media":[{"media_id":"v","type":"voice","duration":75,"file_name":"import_-1_3_voice.ogg","file_size":2048}],
+    "transcripts":[{"media_id":"v","text":"  "},{"media_id":"other","text":"wrong"},{"media_id":"v","text":"<voice> & more"},{"media_id":"v","text":"earlier"}]
+  },
+  {
+    "id":4, "date":"2026-07-02T02:00:00", "reply_to":2,"edit_hide":1,"edit_date":"2026-07-02T02:00:00",
+    "media_payload":{
+      "poll":{"question":"Which?","answers":[{"option":"a","text":"A & B"}],"results":{"total_voters":1}},
+      "contact":{"first_name":"First","last_name":"Last","phone_number":"<phone>"},
+      "dice":{"emoticon":"🎲","value":5},"game":{"title":"<title>"},"geo_live":{}
+    },
+    "snapshots":[{"kind":"poll","payload":{"results":{"total_voters":4,"results":[{"option":"a","voters":3}]}}}]
+  },
+  {"id":5,"date":"2026-07-02T03:00:00","raw":{"service_type":"service","action_type":"chat_edit_title"}}
+]
