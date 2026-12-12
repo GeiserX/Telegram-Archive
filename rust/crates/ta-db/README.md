@@ -36,26 +36,42 @@ with an optional `+asyncpg` suffix and SQLx connection parameters.
   index names, independent message and transcript search support, and the
   Alembic version. Refresh it after upgrading. The PostgreSQL probes follow
   the active search path. A legacy estimate follows the entrypoint's checks
-  through `018`. It never authorizes a stamp.
+  through `018`. Migration validates the layout separately before using it.
 - Call `db.migrate().await?` on a writable connection with other writers
   stopped. Empty databases get all 24 tables, indexes, search objects,
   default account 1 and Alembic bookkeeping. SQLite uses FTS5 when compiled
   in. PostgreSQL needs generated column support and permission to install
   `pg_trgm` if absent. Run migrations in one application schema.
-- A single transaction holds SQLite's immediate write lock or Python
-  Alembic's PostgreSQL advisory lock. Native upgrades from `022` through
-  `043` add missing columns and indexes, rebuild newly added FTS5 indexes,
-  seed avatar, reaction and custom emoji history, and repair sticker types.
-  Expected model columns and ordered primary keys are checked before
-  updating the existing version row. A stamped `044` is checked without
-  replaying backfills. This check does not audit every existing constraint,
-  trigger, column type or index definition.
-- Nonempty unstamped databases (including ORM-only installs) and revisions
-  before `022` require the original Python upgrade path on a backup copy.
-  This crate does not perform the pre-account key rewrite or convert viewer
-  grants. Unknown and multiple revisions are rejected on open and migration.
-  There is no downgrade or cross-engine copy. A malformed custom emoji
-  timestamp may abort an upgrade instead of substituting the current clock.
+- A single transaction covers the rewrite, data repairs, search indexes,
+  and final stamp. PostgreSQL takes the Alembic advisory lock and reshapes
+  keys in place. For a SQLite file that needs a key rewrite, stop readers
+  too. The migrator claims exclusive access and checks for free space of at
+  least three times the file and WAL size combined. It copies parents before
+  children, drops old children first, and checks foreign keys before commit.
+- Python never enforces foreign keys on SQLite, so archives can hold rows
+  whose parent is gone, such as members of a deleted folder. As in Python,
+  a SQLite upgrade runs with enforcement off and keeps those rows. The rebuild
+  may not add violations. The connection gets its previous setting back
+  after success or failure. File connections are closed rather than reused.
+  PostgreSQL keeps the existing reaction user key and does not re-check it.
+- Stamped single-account archives from `001` through `021` and supported
+  unstamped layouts upgrade directly to `044`. This includes the 005 media
+  backup, path correction, 019 phantom cleanup, null repairs, placeholder
+  chats for missing parents, account 1, random chat references and viewer
+  grant conversion. Malformed grant lists become empty grants. The original
+  `allowed_chat_ids` column is retained.
+- An unstamped account-aware ORM schema runs the pending data migrations,
+  preserving existing account rows, references and grants. As in Python,
+  a fully provisioned ORM schema with an empty account registry stays empty.
+  Viewer initialization never invokes this migration path.
+- Mixed key layouts, incomplete required tables, unknown revisions, ambiguous
+  stamps and unsupported single-account extensions are rejected. SQLite
+  rejects custom indexes, views, table triggers and new foreign key
+  violations during a legacy rebuild. Existing rollback rows are retained.
+  A stamped `044` is checked for model columns and ordered primary keys
+  without replaying backfills. The checks do not audit every column type,
+  constraint or index definition. There is no downgrade or cross-engine copy.
+  A malformed custom emoji timestamp may abort an upgrade.
 - The pools expose raw SQLx access. Consumers must bind values and preserve
   the account key in every scoped operation. The crate does not implement
   viewer authorization or the Python adapter's application queries.
@@ -68,5 +84,8 @@ test dependencies, PostgreSQL tools and `pg_trgm` installed. It creates an
 isolated socket-only cluster and temporary SQLite files, runs the otherwise
 ignored Rust fixture test, compares against the repository's ORM and Alembic
 schema snapshots, verifies synthetic rows and reopens results in Python.
-The fixtures cover fresh creation, ORM-only and Alembic head archives, and
-upgrades from `022`, `030` and a partial `040` on both engines.
+The fixtures cover fresh creation, ORM-only and Alembic head archives, all
+stamped revisions through `021`, every inferred rung from `002` to `018`,
+an unstamped `021`, and upgrades from `022`, `030` and a partial `040`.
+Use `python tests/parity.py --sqlite-only` to run just the SQLite comparison.
+Python is used only to build and check differential fixtures.

@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 import sqlalchemy as sa
+from legacy_cases import LEGACY, prepare, rows, violations
 
 CRATE = Path(__file__).resolve().parents[1]
 ROOT = CRATE.parents[2]
@@ -45,7 +46,7 @@ def seed(url, avatar=False):
     engine.dispose()
 
 
-def verify(url, seeded=False, avatar=False):
+def verify(url, seeded=False, avatar=False, carried=()):
     engine = sa.create_engine(url)
     with engine.begin() as conn:
         query = conn.exec_driver_sql
@@ -73,7 +74,8 @@ def verify(url, seeded=False, avatar=False):
         else:
             assert query("INSERT INTO accounts (label) VALUES ('next') RETURNING id").scalar_one() == 2
         if url.startswith("sqlite"):
-            assert query("PRAGMA foreign_key_check").all() == []
+            found = sorted((table, parent) for table, _, parent, _ in query("PRAGMA foreign_key_check"))
+            assert found == list(carried)
             assert (
                 query("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name LIKE '%_fts_%'").scalar_one()
                 == 6
@@ -90,18 +92,18 @@ def verify(url, seeded=False, avatar=False):
     engine.dispose()
 
 
-def exercise(directory):
+def exercise(directory, sqlite_only):
     parity = runpy.run_path(str(ROOT / "tests/test_schema_parity.py"))
     upgrade = parity["_build_alembic_schema"]
-    admin = sa.create_engine(f"postgresql://fixture@/postgres?host={directory}", isolation_level="AUTOCOMMIT")
-    with admin.connect() as conn:
-        for name in NAMES:
-            conn.exec_driver_sql(f'CREATE DATABASE "{name}"')
-    admin.dispose()
-    databases = [
-        {name: f"sqlite:///{directory}/{name}.db" for name in NAMES},
-        {name: f"postgresql://fixture@/{name}?host={directory}" for name in NAMES},
-    ]
+    names = (*NAMES, *LEGACY, "replay", *(f"oracle{rev:03}" for rev in range(1, 22)))
+    databases = [{name: f"sqlite:///{directory}/{name}.db" for name in names}]
+    if not sqlite_only:
+        admin = sa.create_engine(f"postgresql://fixture@/postgres?host={directory}", isolation_level="AUTOCOMMIT")
+        with admin.connect() as conn:
+            for name in names:
+                conn.exec_driver_sql(f'CREATE DATABASE "{name}"')
+        admin.dispose()
+        databases.append({name: f"postgresql://fixture@/{name}?host={directory}" for name in names})
     for urls in databases:
         parity["_build_orm_schema"](urls["orm"])
         upgrade(urls["alembic"])
@@ -115,15 +117,44 @@ def exercise(directory):
             for col in ["diarize", "job_stored_at", "copied_from_id"]:
                 conn.exec_driver_sql(f"ALTER TABLE media_transcripts DROP COLUMN {col}")
         engine.dispose()
-    (directory / "fixture-marker").touch()
+        for name, rev in LEGACY.items():
+            prepare(urls[name], rev, name.startswith("unstamped"), upgrade)
+        for rev in range(1, 22):
+            url = urls[f"oracle{rev:03}"]
+            prepare(url, rev, False, upgrade)
+            upgrade(url)
+        prepare(urls["replay"], 21, False, upgrade)
+        engine = sa.create_engine(urls["replay"])
+        with engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE alembic_version SET version_num='018'")
+        engine.dispose()
+        upgrade(urls["replay"])
+    (directory / "fixture-marker").write_text("\n".join((*NAMES[:-1], *LEGACY)))
     run("cargo", "test", "--test", "differential", "--", "--ignored")
     for urls in databases:
-        expected = parity["_snapshot"](urls["orm"])
-        for name in NAMES[1:]:
+        expected = parity["_snapshot"](urls["alembic"])
+        for name, rev in LEGACY.items():
+            url = urls[name]
+            reference = urls["replay" if name == "unstamped021" else f"oracle{rev:03}"]
+            diff = parity["_diff"](parity["_snapshot"](reference), parity["_snapshot"](url))
+            assert not diff, (name, diff)
+            assert rows(url) == rows(reference), name
+            carried = violations(reference)
+            if url.startswith("sqlite") and rev >= 6:
+                assert ("chat_folder_members", "chat_folders") in carried, name
+            verify(url, carried=carried)
+            upgrade(url)
+        for name in NAMES:
             url = urls[name]
             diff = parity["_diff"](expected, parity["_snapshot"](url))
             assert not diff, (name, diff)
-            verify(url, name in {"early", "avatar", "reference"}, name == "avatar")
+            if name == "orm":
+                engine = sa.create_engine(url)
+                with engine.connect() as conn:
+                    assert conn.exec_driver_sql("SELECT count(*) FROM accounts").scalar_one() == 0
+                engine.dispose()
+            else:
+                verify(url, name in {"early", "avatar", "reference"}, name == "avatar")
             upgrade(url)  # Python Alembic must reopen every Rust result.
         print(urls["fresh"].split(":")[0], "ORM, Alembic and Rust schemas and fixture rows agree")
 
@@ -133,11 +164,14 @@ def main():
         directory = Path(tmp)
         os.environ.update(TA_DB_FIXTURES=tmp, BACKUP_PATH=tmp, PGPASSFILE=str(directory / "unused"))
         os.environ.pop("DATABASE_URL", None)
+        if "--sqlite-only" in sys.argv:
+            exercise(directory, True)
+            return
         data = directory / "cluster"
         run("initdb", "-D", data, "-U", "fixture", "-A", "trust", "--no-locale", "-E", "UTF8")
         run("pg_ctl", "-D", data, "-l", directory / "pg.log", "-o", f"-h '' -k {tmp}", "-w", "start")
         try:
-            exercise(directory)
+            exercise(directory, False)
         finally:
             run("pg_ctl", "-D", data, "-m", "fast", "-w", "stop")
 

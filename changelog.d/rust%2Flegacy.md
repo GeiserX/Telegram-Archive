@@ -1,0 +1,1 @@
+- Upgrade early archives and resolve viewer settings without mutating the environment.
