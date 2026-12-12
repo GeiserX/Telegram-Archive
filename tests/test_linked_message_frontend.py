@@ -828,6 +828,7 @@ const activeTopicId = () => {
     return !topicId || topicId === 'all' ? null : topicId
 }
 const resetPendingMediaNotice = () => {}
+const explicitJumpRows = new WeakSet()
 const viewerFilterParams = () => '&hide_pending_media=1&hide_service=1'
 const messageWindowIsContiguous = ref(false)
 let newestMessageId = null

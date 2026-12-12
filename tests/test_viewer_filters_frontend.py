@@ -340,7 +340,8 @@ const upsertMessages = rows => {
 const clearMessageVersionsCache = () => {}, isVersionsPanelOpenFor = () => false, isEditPeekFor = () => false
 let chatVersion = 1, isRefreshing = false, deferredArrival = null, fail = false, calls = 0
 const range = n => Array.from({length:n}, (_,i) => ({id:i+1}))
-let eligible = []
+const explicitJumpRows = new WeakSet()
+let eligible = [], onSnapshot = null
 const fetch = async url => {
     const params = new URL(url, 'https://example.invalid').searchParams
     assert(params.get('topic_id') === '4' && url.includes(viewerFilterParams()), 'retain topic and filters')
@@ -348,6 +349,7 @@ const fetch = async url => {
     if (after != null) calls++
     const rows = after == null ? eligible.slice(-50) :
         eligible.filter(m => m.id > Number(after)).slice(0,Number(params.get('limit')))
+    if (after == null && onSnapshot) onSnapshot()
     return {ok: !(fail && after !== null), json: async () => rows.reverse()}
 }
 """
@@ -379,6 +381,25 @@ const fetch = async url => {
         assert(unseenMessageCount.value === eligible.length-loaded, 'each visible arrival counted once')
     }
     assert(calls >= 6, 'forward pagination exercised')
+    // A poll has read an empty page when a burst arrives behind one pending row.
+    chatVersion++
+    messages.value = []
+    eligible = []
+    unseenMessageCount.value = 0
+    const arrive = message => handleWebSocketMessage({type:'new_message', chat_ref:'r7', message})
+    arrive({id:1})
+    onSnapshot = () => {
+        onSnapshot = null
+        eligible = range(102).slice(1)
+        eligible.forEach(arrive)
+    }
+    await checkForNewMessages()
+    assert(!messages.value.length && deferredArrival?.id === 1, 'preserve arrivals during the empty snapshot')
+    await checkForNewMessages()
+    await checkForNewMessages()
+    assert(!deferredArrival && unseenMessageCount.value === 101, 'clear only the covered marker and count once')
+    assert(messages.value.length === 101 && eligible.every(row => messages.value.some(m => m.id === row.id)),
+        'recover the burst without displaying pending ID 1')
     const edit = {type:'edit', chat_ref:'r7', message_id:6, media:{downloaded:0}}
     eligible = []
     messages.value = [{id:6}]
@@ -393,6 +414,67 @@ const fetch = async url => {
     handleWebSocketMessage(edit)
     await new Promise(resolve => setImmediate(resolve))
     assert(messages.value.length === 1 && messages.value[0].id === 1, 'unrelated history retained')
+})().catch(e => { console.error(e); process.exit(1) })
+"""
+    )
+    _run_node(script)
+
+
+def test_explicit_jump_rows_survive_edits_and_filtered_polls() -> None:
+    script = (
+        _STORAGE
+        + r"""
+const selectedChat = {value:{ref:'r7'}}, messages = {value:[]}, pinnedMessages = {value:[]}
+const hidePendingMedia = {value:true}, viewingPinnedWindow = {value:false}, loading = {}, hasMoreNewer = {}
+const explicitJumpRows = new WeakSet(), messageWindowIsContiguous = {}, messageHighlight = {}
+const mediaRevision = {value:0}, unseenMessageCount = {value:0}, messagesContainer = {}
+const messagesScrollObserver = null, messagesNewerObserver = null
+const nextTick = async () => {}, setupMessagesScrollObserver = () => {}, startMessageRefresh = () => {}
+const resetMessagePagination = () => {}, scrollToMessage = async () => true
+const activeTopicId = () => null, viewerFilterParams = () => '&hide_pending_media=1'
+const clearMessageVersionsCache = () => {}, isVersionsPanelOpenFor = () => false, isEditPeekFor = () => false
+const messageFilterOn = () => false, messageSearchActive = () => false, isNearMessageBottom = () => false
+const newestLoadedMessageId = () => messages.value[0]?.id, messageIdKey = row => String(row.id)
+const sortedLoadedMessages = () => messages.value, oldestMessageFrom = rows => rows.at(-1)
+const compareMessagesDesc = (a,b) => b.id-a.id, syncPendingMediaNotice = () => {}, upsertMessages = () => {}
+let chatVersion = 0, newestMessageId, isRefreshing = false, deferredArrival = null, detached, checks = 0
+const fetch = async url => {
+    const params = new URL(url, 'https://example.invalid').searchParams
+    const response = rows => ({ok:true, json:async () => rows})
+    if (params.get('limit') === '1') {
+        checks++
+        return response([])
+    }
+    if (params.has('offset')) return response([{id:7},{id:5}])
+    if (params.has('before_id')) return response([{id:6},{id:5}])
+    return response(Array.from({length:detached ? 50 : 1}, (_,i) => ({id:7+i})).reverse())
+}
+"""
+        + "\n".join(
+            (
+                _lift("loadMessagesAroundId", asynchronous=True),
+                _lift("recheckEditedMedia", asynchronous=True),
+                _lift("handleWebSocketMessage"),
+                _lift("filteredArrivalGap", asynchronous=True),
+                _lift("checkForNewMessages", asynchronous=True),
+            )
+        )
+        + r"""
+;(async () => {
+    const edit = () => handleWebSocketMessage({type:'edit',chat_ref:'r7',message_id:6,new_text:'new caption'})
+    for (detached of [true,false]) {
+        assert(await loadMessagesAroundId(6), 'direct jump found its target')
+        assert(viewingPinnedWindow.value === detached, 'exercise both detached and live windows')
+        edit()
+        await new Promise(resolve => setImmediate(resolve))
+        await checkForNewMessages()
+        assert(messages.value.find(m => m.id === 6)?.text === 'new caption', 'keep the updated jump target')
+        assert(checks === 0, 'explicit target never requests a filtered recheck')
+    }
+    assert(await loadMessagesAroundId(6, null, true), 'search jump reloads the same ID')
+    edit()
+    await new Promise(resolve => setImmediate(resolve))
+    assert(checks === 1 && !messages.value.some(m => m.id === 6), 'search rows still obey display filters')
 })().catch(e => { console.error(e); process.exit(1) })
 """
     )

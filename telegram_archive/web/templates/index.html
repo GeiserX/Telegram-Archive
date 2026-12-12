@@ -11978,6 +11978,10 @@
                 // window always has an exit affordance (at scrollTop=0 the scroll-position
                 // heuristic alone would hide the button).
                 const viewingPinnedWindow = ref(false)
+                // Explicit jumps can include hidden rows even when they reach the live tail.
+                // Remember the loaded objects only, so later filtered loads of the same IDs
+                // and the rest of the timeline still obey the current switches.
+                const explicitJumpRows = new WeakSet()
 
                 // #268: is what is currently in `messages.value` a CONTIGUOUS slice of the
                 // chat's timeline — every message between its oldest and newest row present,
@@ -14731,9 +14735,11 @@
                                     // first possible gap even when the pane started empty.
                                     if (hidePendingMedia.value && !viewingPinnedWindow.value && !messageFilterOn() && !messageSearchActive()) {
                                         const id = Number(data.message.id)
-                                        if (deferredArrival?.version !== chatVersion || id < deferredArrival.id) {
-                                            deferredArrival = { version: chatVersion, id }
-                                        }
+                                        // Each arrival invalidates the in-flight poll's marker, even
+                                        // when it leaves the earliest possible gap unchanged.
+                                        const first = deferredArrival?.version === chatVersion
+                                            ? Math.min(deferredArrival.id, id) : id
+                                        deferredArrival = { version: chatVersion, id: first }
                                     }
                                 } else if (viewingPinnedWindow.value || messageFilterOn() || messageSearchActive()) {
                                     // Mirror the realtime-poll guard (#213): a detached jump window
@@ -14805,7 +14811,7 @@
                                 // Every edit frame is an applied edit, and every applied
                                 // edit keeps the version it replaced.
                                 editMsg.version_count = (Number(editMsg.version_count) || 0) + 1
-                                if (hidePendingMedia.value && messages.value.includes(editMsg)) {
+                                if (hidePendingMedia.value && messages.value.includes(editMsg) && !explicitJumpRows.has(editMsg)) {
                                     recheckEditedMedia(editMsg)
                                 }
                                 clearMessageVersionsCache(editMsg)
@@ -16618,6 +16624,9 @@
                         const afterFetchComplete = newer !== null
                         const afterRows = newer || []
                         messages.value = [...afterRows, ...windowRows]
+                        if (!instant && viewerFilterParams()) {
+                            for (const row of messages.value) explicitJumpRows.add(row)
+                        }
                         // The instant search jump keeps the selected transcript open.
                         const searchHighlight = instant ? messageHighlight.value : null
                         resetMessagePagination()
@@ -17398,7 +17407,7 @@
                         const serverOldest = oldestMessageFrom(latestMessages)
                         const deletedIds = serverOldest === null ? [] : ourNewestMessages
                             .filter(m => compareMessagesDesc(m, serverOldest) <= 0)
-                            .filter(m => !latestIds.has(messageIdKey(m)))
+                            .filter(m => !latestIds.has(messageIdKey(m)) && !explicitJumpRows.has(m))
                             .map(messageIdKey)
 
                         // Remove deleted messages
