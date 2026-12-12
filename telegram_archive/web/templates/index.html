@@ -14695,22 +14695,46 @@
                     }
                 }
 
+                let deferredArrival = null
+                const recheckEditedMedia = async (row) => {
+                    const version = chatVersion
+                    const revision = row.version_count
+                    const topic = activeTopicId()
+                    const topicParam = topic == null ? '' : `&topic_id=${topic}`
+                    try {
+                        // The nearest eligible row after id-1 must be this row if
+                        // it still passes the filters, even outside the newest page.
+                        const res = await fetch(
+                            `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?after_id=${row.id - 1}&limit=1${topicParam}${viewerFilterParams()}`,
+                            { credentials: 'include' }
+                        )
+                        if (!res.ok) return
+                        const rows = await res.json()
+                        if (chatVersion !== version || !hidePendingMedia.value || row.version_count !== revision ||
+                            activeTopicId() !== topic || !messages.value.includes(row)) return
+                        syncPendingMediaNotice(res)
+                        if (!rows.some(m => messageIdKey(m) === messageIdKey(row))) {
+                            messages.value = messages.value.filter(m => m !== row)
+                        }
+                    } catch (e) {
+                        console.warn('[Auto-refresh] Could not recheck edited media:', e)
+                    }
+                }
+
                 const handleWebSocketMessage = (data) => {
                     switch (data.type) {
                         case 'new_message':
                             // Add to messages if we're viewing that chat/topic (deduplicate by ID)
                             if (selectedChat.value?.ref === data.chat_ref && data.message?.id != null && messageBelongsToCurrentTopic(data.message)) {
                                 if (hidePendingMedia.value || (hideServiceMessages.value && serviceActionType(data.message))) {
-                                    // A realtime frame carries no complete media state (the
-                                    // notifier sends a bare row, text truncated), so the
-                                    // viewer cannot tell here whether this message has an
-                                    // actionable pending download. A service row's action_type
-                                    // IS present, but the filtered poll remains the single
-                                    // source of truth for hidden views: never insert the row
-                                    // and never count it unseen; checkForNewMessages() asks
-                                    // with hide_pending_media/hide_service and only its
-                                    // filtered answer may put the row on screen. The
-                                    // notification block below still runs.
+                                    // Bare frames lack the joined media state. Remember the
+                                    // first possible gap even when the pane started empty.
+                                    if (hidePendingMedia.value && !viewingPinnedWindow.value && !messageFilterOn() && !messageSearchActive()) {
+                                        const id = Number(data.message.id)
+                                        if (deferredArrival?.version !== chatVersion || id < deferredArrival.id) {
+                                            deferredArrival = { version: chatVersion, id }
+                                        }
+                                    }
                                 } else if (viewingPinnedWindow.value || messageFilterOn() || messageSearchActive()) {
                                     // Mirror the realtime-poll guard (#213): a detached jump window
                                     // must not grow live-tail rows (the near-bottom autoscroll below
@@ -14781,6 +14805,9 @@
                                 // Every edit frame is an applied edit, and every applied
                                 // edit keeps the version it replaced.
                                 editMsg.version_count = (Number(editMsg.version_count) || 0) + 1
+                                if (hidePendingMedia.value && messages.value.includes(editMsg)) {
+                                    recheckEditedMedia(editMsg)
+                                }
                                 clearMessageVersionsCache(editMsg)
                                 // An open history or peek reads the new versions at once.
                                 if (isVersionsPanelOpenFor(editMsg) || isEditPeekFor(editMsg)) {
@@ -17277,12 +17304,42 @@
 
                 // Check for new messages and deletions
                 let isRefreshing = false
+                const filteredArrivalGap = async (latest, version, topic, deferred) => {
+                    if (latest.length < 50) return []
+                    let cursor = newestLoadedMessageId()
+                    if (deferred?.version === version) cursor = Math.min(cursor ?? Infinity, deferred.id - 1)
+                    if (cursor == null) return []
+                    const boundary = Math.min(...latest.map(m => Number(m.id)))
+                    const topicParam = topic == null ? '' : `&topic_id=${topic}`
+                    const gap = []
+                    // after_id selects the nearest eligible rows, newest first.
+                    // Stop at the original snapshot even if more frames arrive.
+                    while (cursor + 1 < boundary) {
+                        const res = await fetch(
+                            `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?after_id=${cursor}&limit=50${topicParam}${viewerFilterParams()}`,
+                            { credentials: 'include' }
+                        )
+                        if (!res.ok) return null
+                        const rows = await res.json()
+                        if (chatVersion !== version || activeTopicId() !== topic || viewingPinnedWindow.value ||
+                            messageFilterOn() || messageSearchActive()) return null
+                        if (!rows.length) break
+                        const next = Math.max(...rows.map(m => Number(m.id)))
+                        if (!(next > cursor)) return null
+                        gap.push(...rows.filter(m => m.id > cursor && m.id < boundary))
+                        cursor = next
+                        if (rows.length < 50) break
+                    }
+                    return gap
+                }
+
                 const checkForNewMessages = async () => {
                     if (!selectedChat.value || isRefreshing || messageFilterOn() || messageSearchActive() || viewingPinnedWindow.value) return
 
                     isRefreshing = true
                     const myVersion = chatVersion
                     try {
+                        const deferred = hidePendingMedia.value ? deferredArrival : null
                         // Get latest messages (just first page)
                         // v6.2.12: Include topic_id filter when viewing a forum topic
                         let refreshUrl = `/api/chats/${encodeURIComponent(selectedChat.value.ref)}/messages?limit=50&offset=0${viewerFilterParams()}`
@@ -17306,6 +17363,11 @@
                         // chat/topic switch or after a search started mid-flight, and everything
                         // below mutates the live view.
                         if (chatVersion !== myVersion || messageFilterOn()) return
+                        const gap = hidePendingMedia.value
+                            ? await filteredArrivalGap(latestMessages, myVersion, topicId, deferred) : []
+                        if (!gap || chatVersion !== myVersion || activeTopicId() !== topicId ||
+                            viewingPinnedWindow.value || messageFilterOn() || messageSearchActive()) return
+                        if (deferred && deferredArrival === deferred) deferredArrival = null
                         syncPendingMediaNotice(res)
 
                         // NOTE: keep everything from here to the mutations synchronous (no await)
@@ -17314,7 +17376,7 @@
                         const existingIds = new Set(messages.value.map(messageIdKey).filter(k => k != null))
 
                         // Find new messages (in server response but not in our view)
-                        const newMessages = latestMessages.filter(m => !existingIds.has(messageIdKey(m)))
+                        const newMessages = latestMessages.concat(gap).filter(m => !existingIds.has(messageIdKey(m)))
 
                         // (soft-delete markers are refreshed by upsertMessages(latestMessages)
                         // below, which merges is_deleted/deleted_at in place on existing rows)
@@ -17347,6 +17409,8 @@
                         }
 
                         const shouldStickToBottom = isNearMessageBottom(messagesContainer.value)
+                        // Do not extend the deletion window with rows from the gap.
+                        if (gap.length) upsertMessages(gap)
                         upsertMessages(latestMessages)
 
                         // Add new messages
@@ -17587,6 +17651,7 @@
                     loading.value = false  // An invalidated in-flight load skips its own reset
                     messages.value = []
                     resetMessagePagination()
+                    if (messageFilterOn()) messageSearchIndex.value = 0
                     await loadMessages()
                     if (chatVersion !== myVersion) return
                     await nextTick()
