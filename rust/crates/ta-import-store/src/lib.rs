@@ -300,6 +300,16 @@ impl Storage for ImportStore {
             return Ok(());
         }
         self.write(async |tx| {
+            let account = checked::<_, i32>(key.account_id)?;
+            // Match the backup writer. In READ COMMITTED the count needs a
+            // fresh statement snapshot *after* any earlier writer commits.
+            // SQLite already holds the write lock from BEGIN IMMEDIATE.
+            if let Tx::Pg(conn) = tx {
+                sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+                    .bind(account)
+                    .fetch_one(&mut **conn)
+                    .await?;
+            }
             execute!(tx, "INSERT INTO sync_status(account_id,chat_id,last_message_id,message_count,last_sync_date)
                 VALUES($1,$2,$3,CAST((SELECT COUNT(*) FROM messages
                     WHERE account_id=$1 AND chat_id=$2) AS INTEGER),$4)
@@ -309,7 +319,7 @@ impl Storage for ImportStore {
                 last_sync_date=CASE WHEN excluded.last_message_id>sync_status.last_message_id
                     THEN excluded.last_sync_date ELSE sync_status.last_sync_date END,
                 message_count=excluded.message_count",
-                checked::<_, i32>(key.account_id)?, key.chat_id, last_message_id, Stamp::now());
+                account, key.chat_id, last_message_id, Stamp::now());
             Ok(())
         })
     }
