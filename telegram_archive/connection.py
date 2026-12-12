@@ -115,7 +115,8 @@ def copy_live_session(source: str, target: str) -> None:
     directory, is flushed to disk, and then replaces the target in one step.
     """
     target_dir = os.path.dirname(os.path.abspath(target))
-    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(target) + ".", suffix=".tmp", dir=target_dir)
+    # A short fixed prefix: the target name may already be near the name limit.
+    fd, tmp = tempfile.mkstemp(prefix=".tg-session-copy-", suffix=".tmp", dir=target_dir)
     os.close(fd)
     try:
         # mode=rw: never create an empty database where the source is missing.

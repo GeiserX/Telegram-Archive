@@ -78,6 +78,23 @@ def test_copy_replaces_the_target_and_leaves_no_temporary_file(tmp_path):
         holder.close()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows limits the whole path, not one name")
+def test_a_target_name_near_the_name_limit_works(tmp_path):
+    # 245 bytes: valid on a filesystem with a 255-byte name limit, and so is its
+    # -wal file, but a temporary name made from it would be too long.
+    live = str(tmp_path / ("a" * 223 + ".session"))
+    holder = _make_live_session(live)
+    try:
+        target = live + ".authenticated"
+        assert len(os.path.basename(target)) == 245
+
+        copy_live_session(live, target)
+
+        assert _rows(target) == [(2, FAKE_KEY)]
+    finally:
+        holder.close()
+
+
 def test_a_missing_source_raises_and_creates_nothing(tmp_path):
     missing = str(tmp_path / "missing.session")
     target = str(tmp_path / "missing.session.bak")
