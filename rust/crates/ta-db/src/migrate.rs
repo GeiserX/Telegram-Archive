@@ -70,6 +70,11 @@ pub async fn migrate(db: &Database) -> Result<()> {
             sqlx::query("SELECT pg_advisory_xact_lock(7483920165)")
                 .execute(&mut *tx)
                 .await?;
+            // Caller-supplied pools may use a different time zone. Archive
+            // timestamps are UTC even when the server default is local time.
+            sqlx::query("SET LOCAL TIME ZONE 'UTC'")
+                .execute(&mut *tx)
+                .await?;
             Session::Postgres(&mut tx).upgrade(true).await?;
             tx.commit().await?;
         }

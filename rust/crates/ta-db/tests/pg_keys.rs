@@ -64,6 +64,8 @@ async fn postgres_legacy_keys() {
     assert!(std::path::Path::new(&dir).join("cluster").is_dir());
 
     assert!(std::path::Path::new(&dir).join("fixture-marker").is_file());
+    external_user_table(&dir).await;
+    caller_timezone(&dir).await;
     // Control: a 020 archive without the reaction FK still drops orphans.
     let name = "pgkeys_020_absent";
     let (db, pool) = copy(&dir, "legacy020", name, "020").await;
@@ -154,4 +156,73 @@ async fn postgres_legacy_keys() {
         );
         db.close().await;
     }
+}
+
+async fn external_user_table(dir: &str) {
+    let (db, pool) = copy(dir, "legacy021", "pgkeys_external", "021").await;
+    db.migrate().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE SCHEMA restore;
+         CREATE TABLE restore.users (id BIGINT PRIMARY KEY);
+         INSERT INTO restore.users SELECT DISTINCT user_id FROM reactions WHERE user_id IS NOT NULL;
+         ALTER TABLE reactions DROP CONSTRAINT fk_reactions_user;
+         ALTER TABLE reactions ADD CONSTRAINT fk_reactions_user
+             FOREIGN KEY(user_id) REFERENCES restore.users(id) ON DELETE SET NULL;
+         DROP TABLE alembic_version;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(db.migrate().await, Err(Error::Legacy));
+    assert_eq!(count(&pool, "SELECT count(*) FROM pg_constraint WHERE conrelid='reactions'::regclass AND confrelid='restore.users'::regclass").await, 1);
+    assert!(
+        !db.capabilities()
+            .await
+            .unwrap()
+            .has_table("alembic_version")
+    );
+    db.close().await;
+}
+
+async fn caller_timezone(dir: &str) {
+    let (setup, _) = copy(dir, "legacy021", "pgkeys_timezone", "021").await;
+    setup.close().await;
+    let options = sqlx::postgres::PgConnectOptions::new()
+        .socket(dir)
+        .database("pgkeys_timezone")
+        .username("fixture");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "SET TIME ZONE 'America/New_York';
+         BEGIN;
+         SET LOCAL session_replication_role = replica;
+         INSERT INTO messages (id,chat_id,date,text,is_outgoing,is_pinned)
+             VALUES (18,-77,'2020-01-01','missing chat',0,0);
+         COMMIT;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let db = Database::Postgres(pool.clone());
+    db.migrate().await.unwrap();
+    let zone: String = sqlx::query_scalar("SHOW TIME ZONE")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(zone, "America/New_York");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM chats WHERE id=-77
+        AND created_at BETWEEN (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '5 minutes'
+                           AND (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')"
+        )
+        .await,
+        1
+    );
+    db.close().await;
 }
