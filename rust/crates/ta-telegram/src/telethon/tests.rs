@@ -564,6 +564,91 @@ fn a_session_name_ending_in_session_keeps_its_store_beside_the_file() {
     ] {
         assert_eq!(store_dir(Path::new(configured)), Path::new(store));
     }
+    // 9.x appends its backup suffixes to the configured name as it is.
+    for (configured, files) in [
+        (
+            "/d/work",
+            [
+                "/d/work.session",
+                "/d/work.session.authenticated",
+                "/d/work.session.bak",
+            ],
+        ),
+        (
+            "/d/work.session",
+            [
+                "/d/work.session",
+                "/d/work.session.session.authenticated",
+                "/d/work.session.session.bak",
+            ],
+        ),
+    ] {
+        assert_eq!(
+            telethon_files(Path::new(configured)),
+            files.map(PathBuf::from)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_session_name_ending_in_session_falls_back_to_the_backups_9x_wrote() {
+    let root = tempfile::tempdir().unwrap();
+    let configured = root.path().join("work.session");
+    let [live, golden, _] = telethon_files(&configured);
+    fs::write(&live, b"").unwrap();
+    let key = random_key();
+    telethon(
+        &golden,
+        Fixture {
+            version: 8,
+            dc: 2,
+            address: "149.154.167.51",
+            port: 443,
+            key: &key,
+        },
+    )
+    .await
+    .close()
+    .await
+    .unwrap();
+    let imported = import_if_missing(&configured).await.unwrap().unwrap();
+    assert_eq!(imported.auth_key_id, key_id(&key));
+    assert!(root.path().join("work").is_dir());
+    assert_eq!(fs::read(&live).unwrap(), b"");
+}
+
+#[test]
+fn a_test_session_on_ipv6_keeps_only_test_routes() {
+    let address: Ipv6Addr = "2001:67c:4e8:f002::e".parse().unwrap();
+    let options = dc_options(&Telethon {
+        dc_id: 2,
+        address: IpAddr::V6(address),
+        port: 443,
+        auth_key: Zeroizing::new([7; 256]),
+        state: None,
+        channels: vec![],
+    });
+    assert_eq!(options.len(), 3);
+    assert_eq!(options[&2].ipv6, SocketAddrV6::new(address, 443, 0, 0));
+    assert_eq!(options[&2].ipv4, v4(149, 154, 167, 40));
+    assert_eq!(options[&1].ipv4, v4(149, 154, 175, 10));
+    assert!(options[&2].auth_key.is_some() && options[&1].auth_key.is_none());
+}
+
+#[test]
+fn publishing_never_replaces_a_directory_created_meanwhile() {
+    let root = tempfile::tempdir().unwrap();
+    let (staged, store) = (root.path().join("staged"), root.path().join("store"));
+    fs::create_dir(&staged).unwrap();
+    fs::create_dir(&store).unwrap();
+    assert!(matches!(
+        publish(&staged, &store, root.path()),
+        Err(Error::File(e)) if e.kind() == std::io::ErrorKind::AlreadyExists
+    ));
+    assert!(staged.is_dir() && store.is_dir());
+    fs::remove_dir(&store).unwrap();
+    publish(&staged, &store, root.path()).unwrap();
+    assert!(!staged.exists() && store.is_dir());
 }
 
 #[tokio::test]
@@ -1200,10 +1285,28 @@ async fn an_imported_session_resumes_against_a_data_center_that_knows_only_its_k
     let key = random_key();
     let (port, _) = mock::start(key, mock::Reply::Authorized { phone: "15550100" }).await;
     let dir = mock_session(root.path(), "other", port, &key, None).await;
+    let [source, ..] = telethon_files(&dir);
+    let before = fs::read(&source).unwrap();
     assert!(matches!(
         crate::Account::resume(&dir, crate::Options::new(1), "15550199").await,
         Err(Error::WrongAccount)
     ));
+    // The import of the wrong login is undone, so a corrected phone or
+    // Telethon file is imported on the next start.
+    assert!(!dir.exists());
+    assert_eq!(fs::read(&source).unwrap(), before);
+    crate::Account::resume(&dir, crate::Options::new(1), "15550100")
+        .await
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+    // A store that was already there is never removed.
+    assert!(matches!(
+        crate::Account::resume(&dir, crate::Options::new(1), "15550199").await,
+        Err(Error::WrongAccount)
+    ));
+    assert!(dir.is_dir());
 
     // A login ended elsewhere fails closed, without a new key or a code.
     let key = random_key();

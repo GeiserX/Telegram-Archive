@@ -479,11 +479,22 @@ fn capture_decisions_match_python_for_every_combination_of_peer_flags() {
 fn account_path_aliases_and_whitelist_overrides() {
     let mut env = two();
     env.insert("TG_ACCOUNT_1_SESSION_NAME", "one");
-    for alias in ["./one", "dir/../one", "one.session", "./one.session"] {
+    for alias in [
+        "./one",
+        "dir/../one",
+        "one.session",
+        "./one.session",
+        "one.session.bak",
+        "one.session.authenticated",
+    ] {
         env.insert("TG_ACCOUNT_2_SESSION_NAME", alias);
         assert!(Config::from_map(&env).is_err());
     }
+    // The other way round: account 1 sits on account 2's 9.x backup.
+    env.insert("TG_ACCOUNT_1_SESSION_NAME", "two.session.bak");
     env.insert("TG_ACCOUNT_2_SESSION_NAME", "two");
+    assert!(Config::from_map(&env).is_err());
+    env.insert("TG_ACCOUNT_1_SESSION_NAME", "one");
     env.insert("CHAT_IDS", "7");
     env.insert("TG_ACCOUNT_1_CHAT_IDS", "none");
     let summary = Config::from_map(env).unwrap().summary().join(" ");

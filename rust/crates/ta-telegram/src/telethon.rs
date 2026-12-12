@@ -65,35 +65,38 @@ pub fn store_dir(session_path: &Path) -> PathBuf {
     }
 }
 
-/// Telethon names the file `<SESSION_NAME>.session` unless the name already
-/// ends in `.session`. 9.x also keeps `.session.authenticated` (written after
-/// each verified connect) and `.session.bak` (before each connect), and itself
-/// falls back to them when the main file lost its key.
-pub fn telethon_files(store_dir: &Path) -> [PathBuf; 3] {
-    let base = store_dir.as_os_str();
+/// The 9.x files for a configured session path, in the order 9.x itself
+/// tries them. Telethon names the live file `<SESSION_NAME>.session` unless
+/// the name already ends in `.session`. 9.x always appends
+/// `.session.authenticated` (written after each verified connect) and
+/// `.session.bak` (before each connect) to the configured name, and falls
+/// back to them when the live file lost its key.
+pub fn telethon_files(session_path: &Path) -> [PathBuf; 3] {
     let with = |suffix: &str| {
-        let mut name = OsString::from(base);
+        let mut name = OsString::from(session_path.as_os_str());
         name.push(suffix);
         PathBuf::from(name)
     };
-    [
-        with(".session"),
-        with(".session.authenticated"),
-        with(".session.bak"),
-    ]
+    let live = if store_dir(session_path) == session_path {
+        with(".session")
+    } else {
+        session_path.to_owned()
+    };
+    [live, with(".session.authenticated"), with(".session.bak")]
 }
 
-/// Import on first start: when `store_dir` does not exist yet and a 9.x
-/// Telethon session with an authorization key sits next to it, build the
-/// native store from that session. Returns `None` when a store already exists
+/// Import on first start: when the store for the configured `session_path`
+/// (see [`store_dir`]) does not exist yet and a 9.x Telethon session with an
+/// authorization key sits next to it, build the native store from it. Returns `None` when a store already exists
 /// or there is nothing to import, and `Error::Unauthorized` when every
 /// Telethon file there is logged out. Safe to call on every start.
-pub async fn import_if_missing(store_dir: &Path) -> Result<Option<Imported>> {
+pub async fn import_if_missing(session_path: &Path) -> Result<Option<Imported>> {
+    let store_dir = &store_dir(session_path);
     if exists(store_dir)? {
         return Ok(None);
     }
     let (mut damaged, mut keyless) = (None, false);
-    for source in telethon_files(store_dir) {
+    for source in telethon_files(session_path) {
         if !exists(&source)? {
             continue;
         }
@@ -392,21 +395,33 @@ const fn v4(a: u8, b: u8, c: u8, d: u8) -> SocketAddrV4 {
 
 // Telegram's test servers (https://core.telegram.org/api/auth#test-accounts).
 // Pair them so an imported test session never routes another DC to production.
-const TEST_DCS: [(i32, SocketAddrV4); 3] = [
-    (1, v4(149, 154, 175, 10)),
-    (2, v4(149, 154, 167, 40)),
-    (3, v4(149, 154, 175, 117)),
+const TEST_DCS: [(i32, SocketAddrV4, Ipv6Addr); 3] = [
+    (
+        1,
+        v4(149, 154, 175, 10),
+        Ipv6Addr::new(0x2001, 0xb28, 0xf23d, 0xf001, 0, 0, 0, 0xe),
+    ),
+    (
+        2,
+        v4(149, 154, 167, 40),
+        Ipv6Addr::new(0x2001, 0x67c, 0x4e8, 0xf002, 0, 0, 0, 0xe),
+    ),
+    (
+        3,
+        v4(149, 154, 175, 117),
+        Ipv6Addr::new(0x2001, 0xb28, 0xf23d, 0xf003, 0, 0, 0, 0xe),
+    ),
 ];
 
 fn dc_options(session: &Telethon) -> HashMap<i32, DcOption> {
-    let test = TEST_DCS
-        .iter()
-        .any(|(_, addr)| IpAddr::V4(*addr.ip()) == session.address);
+    let test = TEST_DCS.iter().any(|(_, ipv4, ipv6)| {
+        session.address == IpAddr::V4(*ipv4.ip()) || session.address == IpAddr::V6(*ipv6)
+    });
     let mut options = if test {
         TEST_DCS
             .iter()
-            .map(|&(id, ipv4)| {
-                let ipv6 = SocketAddrV6::new(ipv4.ip().to_ipv6_mapped(), 443, 0, 0);
+            .map(|&(id, ipv4, ipv6)| {
+                let ipv6 = SocketAddrV6::new(ipv6, 443, 0, 0);
                 (
                     id,
                     DcOption {
@@ -466,20 +481,42 @@ async fn write(session: &Telethon, staged: &Path) -> Result<Imported> {
 }
 
 fn publish(staged: &Path, store_dir: &Path, parent: &Path) -> Result<()> {
-    if exists(store_dir)? {
-        return Err(already_exists());
-    }
-    if let Err(e) = fs::rename(staged, store_dir) {
-        // Lost a race with another importer, which already published a store.
+    // Open the parent first, so nothing after the rename can fail the import.
+    #[cfg(unix)]
+    let parent = fs::File::open(parent)?;
+    #[cfg(not(unix))]
+    let _ = parent;
+    if let Err(e) = rename_new(staged, store_dir) {
+        // Lost a race with another importer or a new login.
         return Err(if exists(store_dir)? {
             already_exists()
         } else {
             e.into()
         });
     }
+    // Best effort: if the rename is lost in a crash, the next start imports
+    // again from the unchanged Telethon file.
     #[cfg(unix)]
-    fs::File::open(parent)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = parent;
+    let _ = parent.sync_all();
     Ok(())
+}
+
+// Never replace a directory another process created meanwhile, even an empty
+// one. Where the kernel has no such rename, check first.
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {}
+            #[cfg(target_vendor = "apple")]
+            Err(Errno::NOTSUP) => {}
+            result => return result.map_err(Into::into),
+        }
+    }
+    if to.symlink_metadata().is_ok() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(from, to)
 }
