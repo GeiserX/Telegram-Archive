@@ -1,0 +1,1 @@
+- Record profile photo history and queue custom emoji with the configured connection settings.
