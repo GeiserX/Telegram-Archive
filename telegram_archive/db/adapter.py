@@ -7672,6 +7672,11 @@ class DatabaseAdapter:
             await session.execute(
                 delete(Message).where(and_(Message.account_id == account_id, Message.chat_id == chat_id))
             )
+            # A native listener can record the last unchanged reaction observation.
+            # Match the literal prefix, including its final delimiter. These keys
+            # have no foreign key and must go with the messages on rollback too.
+            prefix = f"reaction_observed_us:{account_id}:{chat_id}:"
+            await session.execute(delete(Metadata).where(func.substr(Metadata.key, 1, len(prefix)) == prefix))
             # Delete sync status
             await session.execute(
                 delete(SyncStatus).where(and_(SyncStatus.account_id == account_id, SyncStatus.chat_id == chat_id))

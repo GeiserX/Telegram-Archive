@@ -248,7 +248,18 @@ class TestRemovalsTheOperatorAskedFor:
         await _seed(real_adapter, 1, 2)
         await _reconcile(real_adapter, [("👍", 2)], account_id=1)
         await _reconcile(real_adapter, [("👍", 5)], account_id=2)
+        removed = f"reaction_observed_us:1:{CHAT_ID}:1"
+        retained = [
+            f"reaction_observed_us:2:{CHAT_ID}:1",
+            f"reaction_observed_us:1:{CHAT_ID}0:1",
+            f"reactionXobservedYus:1:{CHAT_ID}:1",
+        ]
+        for key in [removed, *retained]:
+            await real_adapter.set_metadata(key, "stamp")
         await real_adapter.delete_chat_and_related_data(CHAT_ID, account_id=1)
+        assert await real_adapter.get_metadata(removed) is None
+        for key in retained:
+            assert await real_adapter.get_metadata(key) == "stamp"
 
         assert await _history(real_adapter, account_id=1) == []
         assert [(e, n) for e, n, *_ in await _history(real_adapter, account_id=2)] == [("👍", 5)]

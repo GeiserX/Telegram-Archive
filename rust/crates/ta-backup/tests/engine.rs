@@ -27,6 +27,7 @@ fn message(id: i64) -> Message {
 
 struct Transport {
     messages: Vec<Message>,
+    observations: Vec<NaiveDateTime>,
     offset: usize,
     interrupt: Option<usize>,
     starts: Vec<i64>,
@@ -38,6 +39,7 @@ impl Transport {
     fn new(messages: Vec<Message>) -> Self {
         Self {
             messages,
+            observations: vec![],
             offset: 0,
             interrupt: None,
             starts: vec![],
@@ -48,6 +50,12 @@ impl Transport {
 }
 
 impl Client for Transport {
+    fn history_observed_at(&self) -> NaiveDateTime {
+        self.observations
+            .get(self.offset.saturating_sub(1))
+            .copied()
+            .unwrap_or_else(time)
+    }
     async fn dialogs(&mut self, archived: bool) -> Result<Vec<User>> {
         Ok(if archived != self.archived_only {
             vec![]
@@ -369,6 +377,46 @@ async fn postgres_capture() {
         (SELECT COUNT(*) FROM message_versions),(SELECT COUNT(*) FROM reaction_history) FROM messages")
         .fetch_one(pool).await.unwrap();
     assert_eq!(row, ("revised".into(), 1, 1, 1, 1));
+    // The no-op survived a stale update and a soft delete. A physical
+    // purge removes it in the same transaction as the chat.
+    let marker = "SELECT value FROM metadata WHERE key='reaction_observed_us:1:44:7'";
+    let stored: String = sqlx::query_scalar(marker).fetch_one(pool).await.unwrap();
+    assert_eq!(
+        stored,
+        (time() + TimeDelta::microseconds(2))
+            .and_utc()
+            .timestamp_micros()
+            .to_string()
+    );
+    let mut tx = pool.begin().await.unwrap();
+    for sql in [
+        "DELETE FROM reactions WHERE account_id=1 AND chat_id=44",
+        "DELETE FROM messages WHERE account_id=1 AND chat_id=44",
+        "DELETE FROM sync_status WHERE account_id=1 AND chat_id=44",
+        "DELETE FROM chats WHERE account_id=1 AND id=44",
+    ] {
+        sqlx::query(sql).execute(&mut *tx).await.unwrap();
+    }
+    sqlx::query(ta_backup::PURGE_REACTION_OBSERVATIONS)
+        .bind(ta_backup::reaction_prefix(1, 44))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query(marker)
+            .fetch_optional(&mut *tx)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(marker)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        stored
+    );
     db.close().await;
 }
 
@@ -401,6 +449,7 @@ async fn unknown_history_snapshot_keeps_live_reactions() {
         .unwrap();
     }
     live.flush(time()).await.unwrap();
+    client.observations = vec![time() + TimeDelta::seconds(1); 3];
     a.sweep(
         &mut client,
         time() + TimeDelta::seconds(1),
@@ -534,6 +583,184 @@ async fn unchanged_and_empty_snapshots_block_delayed_flush_across_restart() {
 }
 
 #[tokio::test]
+async fn checkpoint_orders_buffered_pages_by_receipt_and_rolls_back_on_failure() {
+    let (_, pool, _dir, a) = setup().await;
+    let mut client = Transport::new(
+        [7, 8, 9]
+            .map(|id| Message {
+                reactions: Some(vec![("x".into(), 4)]),
+                ..message(id)
+            })
+            .into(),
+    );
+    let mut live = a.listener();
+    let chat = user(44);
+    let before = time() + TimeDelta::microseconds(1);
+    let unchanged = time() + TimeDelta::microseconds(2);
+    let after = time() + TimeDelta::microseconds(3);
+    for id in 7..=9 {
+        live.dispatch(
+            &mut client,
+            &chat,
+            Update::New(Message {
+                reactions: Some(vec![("x".into(), 3)]),
+                ..message(id)
+            }),
+            time(),
+        )
+        .await
+        .unwrap();
+    }
+    live.flush(time()).await.unwrap();
+    for id in 7..=9 {
+        live.dispatch(
+            &mut client,
+            &chat,
+            Update::Reactions(id, vec![("x".into(), 3)]),
+            unchanged,
+        )
+        .await
+        .unwrap();
+    }
+    live.flush(unchanged).await.unwrap();
+
+    // Rows 7 and 8 were buffered before the listener's no-op. Row 9 came
+    // from the next page after it. All three commit in one transaction.
+    client.observations = vec![before, before, after];
+    sqlx::query("CREATE TRIGGER reject_cursor BEFORE INSERT ON sync_status BEGIN SELECT RAISE(ABORT,'test'); END")
+        .execute(&pool).await.unwrap();
+    let batch = 3.try_into().unwrap();
+    assert!(matches!(
+        a.sweep(&mut client, time(), batch).await,
+        Err(Error::Database)
+    ));
+    let state: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM sync_status), (SELECT COUNT(*) FROM reactions WHERE count=3),
+         (SELECT COUNT(*) FROM reaction_history), (SELECT COUNT(*) FROM metadata
+         WHERE key GLOB 'reaction_observed_us:1:44:*' AND value=$1)",
+    )
+    .bind(unchanged.and_utc().timestamp_micros().to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, (0, 3, 3, 3));
+    sqlx::query("DROP TRIGGER reject_cursor")
+        .execute(&pool)
+        .await
+        .unwrap();
+    a.sweep(&mut client, time(), batch).await.unwrap();
+    assert_eq!(client.starts, [0, 0]);
+    let rows: Vec<(i64, i32)> =
+        sqlx::query_as("SELECT message_id,count FROM reactions ORDER BY message_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, [(7, 3), (8, 3), (9, 4)]);
+    let history: Vec<(i64, i32, NaiveDateTime)> = sqlx::query_as(
+        "SELECT message_id,count,observed_at FROM reaction_history WHERE source='backup'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(history, [(9, 4, after)]);
+    let markers: Vec<(String, String)> = sqlx::query_as(
+        "SELECT key,value FROM metadata WHERE key GLOB 'reaction_observed_us:*' ORDER BY key",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let expected = unchanged.and_utc().timestamp_micros().to_string();
+    assert_eq!(
+        markers,
+        [
+            ("reaction_observed_us:1:44:7".into(), expected.clone()),
+            ("reaction_observed_us:1:44:8".into(), expected),
+        ]
+    );
+    let cursor: i64 = sqlx::query_scalar("SELECT last_message_id FROM sync_status")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(cursor, 9);
+}
+
+#[tokio::test]
+async fn deleting_a_chat_removes_only_its_watermarks_and_rolls_back_together() {
+    let (db, pool, dir, a) = setup().await;
+    let b = Archive::open(db, dir.path().into(), 55, 2, "Second")
+        .await
+        .unwrap();
+    let mut client = Transport::new(vec![]);
+    for (archive, chat) in [(&a, 44), (&a, 440), (&b, 44)] {
+        let mut live = archive.listener();
+        for id in [7, 8] {
+            live.dispatch(
+                &mut client,
+                &user(chat),
+                Update::New(Message {
+                    reactions: Some(vec![]),
+                    ..message(id)
+                }),
+                time(),
+            )
+            .await
+            .unwrap();
+        }
+        live.flush(time()).await.unwrap();
+    }
+    // Underscores must match literally. A LIKE pattern would remove this key.
+    sqlx::query("INSERT INTO metadata(key,value) VALUES('reactionXobservedYus:1:44:7','other')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    for rollback in [true, false] {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("DELETE FROM messages WHERE account_id=1 AND chat_id=44")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM chats WHERE account_id=1 AND id=44")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(ta_backup::PURGE_REACTION_OBSERVATIONS)
+            .bind(ta_backup::reaction_prefix(1, 44))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let keys: Vec<String> =
+            sqlx::query_scalar("SELECT key FROM metadata WHERE key GLOB 'reaction*' ORDER BY key")
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(
+            keys,
+            [
+                "reactionXobservedYus:1:44:7",
+                "reaction_observed_us:1:440:7",
+                "reaction_observed_us:1:440:8",
+                "reaction_observed_us:2:44:7",
+                "reaction_observed_us:2:44:8",
+            ]
+        );
+        if rollback {
+            tx.rollback().await.unwrap();
+        } else {
+            tx.commit().await.unwrap();
+        }
+        let state: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM chats), (SELECT COUNT(*) FROM messages),
+             (SELECT COUNT(*) FROM metadata WHERE key GLOB 'reaction_observed_us:*')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state, if rollback { (3, 6, 6) } else { (2, 4, 4) });
+    }
+}
+
+#[tokio::test]
 async fn only_committed_complete_snapshots_advance_reaction_time() {
     let (_, pool, _dir, a) = setup().await;
     let mut client = Transport::new(vec![
@@ -563,6 +790,7 @@ async fn only_committed_complete_snapshots_advance_reaction_time() {
         .await
         .unwrap();
     new.flush(later).await.unwrap();
+    client.observations = vec![later; 3];
     a.sweep(&mut client, later, 3.try_into().unwrap())
         .await
         .unwrap();

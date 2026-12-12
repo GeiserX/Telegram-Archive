@@ -32,7 +32,22 @@ def test_restart_and_listener(tmp_path):
                 ]
                 assert db.execute("SELECT is_deleted FROM messages WHERE id=4").fetchone() == (1,)
                 assert db.execute("SELECT reply_to_msg_id FROM messages WHERE id=5").fetchone() == (1,)
-                assert db.execute("SELECT emoji, count FROM reactions").fetchall() == [("👍", 2)]
+                # The listener gets ahead of cursor 4. The next complete history
+                # read omits reactions on 5, so it must tombstone the live row.
+                removed = "2025-01-02 04:00:00.000000" if index >= 3 else None
+                assert db.execute(
+                    "SELECT message_id, emoji, count, removed_at FROM reactions ORDER BY message_id"
+                ).fetchall() == [(1, "👍", 2, None), (5, "✨", 3, removed)]
+                history = [(3, None, "listener", "2025-01-02 03:00:00.000000")]
+                if index >= 3:
+                    history.append((0, 3, "backup", removed))
+                assert (
+                    db.execute(
+                        "SELECT count, previous_count, source, observed_at FROM reaction_history "
+                        "WHERE message_id=5 ORDER BY id"
+                    ).fetchall()
+                    == history
+                )
             path, digest, downloaded = db.execute("SELECT file_path, content_hash, downloaded FROM media").fetchone()
             data = bytes.fromhex(fixture["history"][1]["document"]["hex"])
             assert downloaded == 1

@@ -68,6 +68,7 @@ enum Event {
 }
 
 struct Replay {
+    observed_at: chrono::NaiveDateTime,
     peer: User,
     history: Vec<Message>,
     files: HashMap<i64, (Vec<u8>, bool)>,
@@ -126,6 +127,7 @@ impl Replay {
             history,
             files,
             attempted: HashSet::new(),
+            observed_at: step.now.naive_utc(),
             through: step.through,
             offset: 0,
             interrupt_after: step.interrupt_after,
@@ -160,6 +162,9 @@ impl Replay {
 }
 
 impl Client for Replay {
+    fn history_observed_at(&self) -> chrono::NaiveDateTime {
+        self.observed_at
+    }
     async fn dialogs(&mut self, archived: bool) -> Result<Vec<User>> {
         self.trace.push(json!(["dialogs", u8::from(archived)]));
         Ok(if archived {
