@@ -104,7 +104,18 @@ def test_no_automatic_latest_or_unconditional_floating_tags(workflow):
         "type=raw,value=${{ inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' }}"
         in rules
     )
-    assert "DIGEST: ${{ steps.build.outputs.digest }}" in workflow
+    build_job, promote = workflow.split("  promote:\n", 1)
+    assert "concurrency:" not in build_job
+    assert "digest: ${{ steps.build.outputs.digest }}" in build_job
+    assert "needs: build-and-push" in promote
+    assert "DIGEST: ${{ needs.build-and-push.outputs.digest }}" in promote
+    role = "viewer" if "DOCKER_IMAGE: drumsergio/telegram-archive-viewer" in build_job else "backup"
+    assert f"group: release-aliases-{role}\n      queue: max" in promote
+    assert "release_aliases.py)" not in build_job
+    assert promote.index("release_aliases.py)") < promote.index("imagetools create")
+    if role == "viewer" and "      - 'telegram_archive/config.py'" in build_job:
+        for source in ("telegram_archive/status.py", "scripts/healthcheck_viewer.py"):
+            assert f"      - '{source}'" in build_job.split("jobs:", 1)[0]
     assert workflow.index("Verify pushed tags") < workflow.index("Promote the verified digest")
 
 
