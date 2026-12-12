@@ -1,0 +1,62 @@
+//! SQLx access to Python Telegram Archive databases. Opening and schema
+//! inspection never run migrations. Call [Database::migrate] explicitly.
+
+mod connect;
+mod migrate;
+mod schema;
+mod settings;
+mod viewer;
+
+pub use connect::connect;
+pub use migrate::{HEAD, migrate};
+pub use schema::Capabilities;
+use sqlx::{PgPool, SqlitePool};
+
+#[derive(Clone, Debug)]
+pub enum Database {
+    Sqlite(SqlitePool),
+    Postgres(PgPool),
+}
+
+impl Database {
+    pub async fn connect(url: &str) -> Result<Self> {
+        connect(url).await
+    }
+
+    pub async fn migrate(&self) -> Result<()> {
+        migrate(self).await
+    }
+
+    pub async fn close(&self) {
+        match self {
+            Self::Sqlite(pool) => pool.close().await,
+            Self::Postgres(pool) => pool.close().await,
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Driver messages can contain connection details or archive values. Keep
+/// both Display and Debug safe to log, including on constraint failures.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum Error {
+    #[error("invalid archive database URL")]
+    InvalidUrl,
+    #[error("could not open archive database")]
+    Open,
+    #[error("archive database operation failed")]
+    Sql,
+    #[error("unsupported or ambiguous Alembic revision")]
+    UnknownRevision,
+    #[error("unstamped or pre-022 archive requires the Python Alembic upgrade")]
+    Legacy,
+    #[error("database does not have the expected archive schema")]
+    Incompatible,
+}
+
+impl From<sqlx::Error> for Error {
+    fn from(_: sqlx::Error) -> Self {
+        Self::Sql
+    }
+}

@@ -1,0 +1,146 @@
+"""Differential test only. Run with the repository's Python environment.
+
+Requires initdb and pg_ctl on PATH. All databases, including the PostgreSQL
+cluster, are disposable. No existing database URL or service is used.
+"""
+
+import os
+import runpy
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import sqlalchemy as sa
+
+CRATE = Path(__file__).resolve().parents[1]
+ROOT = CRATE.parents[2]
+sys.path.insert(0, str(ROOT))
+NAMES = ("orm", "alembic", "fresh", "early", "avatar", "partial", "reference")
+
+
+def run(*args):
+    subprocess.run(args, cwd=CRATE, check=True)
+
+
+def seed(url, avatar=False):
+    engine = sa.create_engine(url)
+    with engine.begin() as conn:
+        for statement in [
+            "INSERT INTO accounts (label) VALUES ('other')",
+            """INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+               VALUES (1,-5000000000,'first','group',1),(2,-5000000000,'second','group',1)""",
+            """INSERT INTO messages (account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+               VALUES (1,-5000000000,1,'2020-01-01 00:00:00','orchard',0,0),
+                      (2,-5000000000,1,'2020-01-01 00:00:00','garden',0,0)""",
+            """INSERT INTO reactions (account_id,chat_id,message_id,emoji,count,created_at,removed_at)
+               VALUES (1,-5000000000,1,'custom_73',2,'2020-02-01 00:00:00.123456','2020-03-01 00:00:00'),
+                      (2,-5000000000,1,'custom_73',4,'2020-01-01 00:00:00.123456',NULL)""",
+            """INSERT INTO media (account_id,id,message_id,chat_id,type,file_name,downloaded)
+               VALUES (1,'m',1,-5000000000,'video','a_sticker.webm',1)""",
+        ]:
+            conn.exec_driver_sql(statement)
+        if avatar:
+            conn.exec_driver_sql("UPDATE chats SET avatar_photo_id=55 WHERE account_id=1")
+    engine.dispose()
+
+
+def verify(url, seeded=False, avatar=False):
+    engine = sa.create_engine(url)
+    with engine.begin() as conn:
+        query = conn.exec_driver_sql
+        assert query("SELECT version_num FROM alembic_version").scalar_one() == "044"
+        assert query("SELECT label FROM accounts WHERE id=1").scalar_one() == "default"
+        if seeded:
+            assert query(
+                "SELECT account_id,count,previous_count FROM reaction_history ORDER BY account_id,count"
+            ).all() == [(1, 0, 2), (1, 2, None), (2, 4, None)]
+            assert query("SELECT type FROM media").scalar_one() == "sticker"
+            assert (
+                str(query("SELECT first_seen FROM custom_emoji WHERE document_id=73").scalar_one())
+                == "2020-01-01 00:00:00.123456"
+            )
+            assert query("SELECT count(*) FROM avatar_history").scalar_one() == int(avatar)
+            if url.startswith("sqlite"):
+                assert query("SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'orch*'").scalar_one() == 1
+            else:
+                assert (
+                    query(
+                        "SELECT count(*) FROM messages WHERE text_search @@ to_tsquery('simple','orch:*')"
+                    ).scalar_one()
+                    == 1
+                )
+        else:
+            assert query("INSERT INTO accounts (label) VALUES ('next') RETURNING id").scalar_one() == 2
+        if url.startswith("sqlite"):
+            assert query("PRAGMA foreign_key_check").all() == []
+            assert (
+                query("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name LIKE '%_fts_%'").scalar_one()
+                == 6
+            )
+        else:
+            assert (
+                "gin_trgm_ops"
+                in query("SELECT indexdef FROM pg_indexes WHERE indexname='idx_messages_text_trgm'").scalar_one()
+            )
+            assert (
+                query("SELECT count(*) FROM pg_indexes WHERE indexdef LIKE '%%USING gin (text_search)%%'").scalar_one()
+                == 2
+            )
+    engine.dispose()
+
+
+def exercise(directory):
+    parity = runpy.run_path(str(ROOT / "tests/test_schema_parity.py"))
+    upgrade = parity["_build_alembic_schema"]
+    admin = sa.create_engine(f"postgresql://fixture@/postgres?host={directory}", isolation_level="AUTOCOMMIT")
+    with admin.connect() as conn:
+        for name in NAMES:
+            conn.exec_driver_sql(f'CREATE DATABASE "{name}"')
+    admin.dispose()
+    databases = [
+        {name: f"sqlite:///{directory}/{name}.db" for name in NAMES},
+        {name: f"postgresql://fixture@/{name}?host={directory}" for name in NAMES},
+    ]
+    for urls in databases:
+        parity["_build_orm_schema"](urls["orm"])
+        upgrade(urls["alembic"])
+        for name, revision in [("early", "022"), ("avatar", "030"), ("reference", "022")]:
+            upgrade(urls[name], revision)
+            seed(urls[name], name == "avatar")
+        upgrade(urls["reference"])
+        upgrade(urls["partial"], "040")
+        engine = sa.create_engine(urls["partial"])
+        with engine.begin() as conn:
+            for col in ["diarize", "job_stored_at", "copied_from_id"]:
+                conn.exec_driver_sql(f"ALTER TABLE media_transcripts DROP COLUMN {col}")
+        engine.dispose()
+    (directory / "fixture-marker").touch()
+    run("cargo", "test", "--test", "differential", "--", "--ignored")
+    for urls in databases:
+        expected = parity["_snapshot"](urls["orm"])
+        for name in NAMES[1:]:
+            url = urls[name]
+            diff = parity["_diff"](expected, parity["_snapshot"](url))
+            assert not diff, (name, diff)
+            verify(url, name in {"early", "avatar", "reference"}, name == "avatar")
+            upgrade(url)  # Python Alembic must reopen every Rust result.
+        print(urls["fresh"].split(":")[0], "ORM, Alembic and Rust schemas and fixture rows agree")
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="ta-db-", dir="/tmp") as tmp:
+        directory = Path(tmp)
+        os.environ.update(TA_DB_FIXTURES=tmp, BACKUP_PATH=tmp, PGPASSFILE=str(directory / "unused"))
+        os.environ.pop("DATABASE_URL", None)
+        data = directory / "cluster"
+        run("initdb", "-D", data, "-U", "fixture", "-A", "trust", "--no-locale", "-E", "UTF8")
+        run("pg_ctl", "-D", data, "-l", directory / "pg.log", "-o", f"-h '' -k {tmp}", "-w", "start")
+        try:
+            exercise(directory)
+        finally:
+            run("pg_ctl", "-D", data, "-m", "fast", "-w", "stop")
+
+
+if __name__ == "__main__":
+    main()
