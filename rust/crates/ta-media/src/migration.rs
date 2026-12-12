@@ -31,10 +31,11 @@ struct Link {
 
 type Links = HashMap<OsString, Vec<Link>>;
 
-// Index once by target basename, including aliases produced by content dedup.
-// If a folder cannot be inspected, no flat file is safe to remove.
-fn index_links(root: &Path, shared: &Path, mut dirs: HashSet<PathBuf>) -> io::Result<Links> {
-    let mut links = Links::new();
+fn link_dirs(
+    root: &Path,
+    shared: &Path,
+    mut dirs: HashSet<PathBuf>,
+) -> io::Result<HashSet<PathBuf>> {
     let root = root.canonicalize()?;
     dirs.insert(shared.to_owned());
     for dir in fs::read_dir(&root)? {
@@ -61,43 +62,72 @@ fn index_links(root: &Path, shared: &Path, mut dirs: HashSet<PathBuf>) -> io::Re
             dirs.insert(real);
         }
     }
+    Ok(dirs)
+}
+
+// Follow only named entries beyond the directories scanned in full. Multiple
+// aliases can converge on the same link, which must be swapped exactly once.
+fn index_links(
+    shared: &Path,
+    dirs: &HashSet<PathBuf>,
+    flat: &HashSet<PathBuf>,
+) -> io::Result<(Links, HashSet<PathBuf>)> {
+    let mut links = Links::new();
+    let mut followed = HashSet::new();
+    let mut to_sync = HashSet::new();
     for dir in dirs {
-        let mut has_shard_links = false;
-        for file in fs::read_dir(&dir)? {
+        for file in fs::read_dir(dir)? {
             let file = file?;
             if !file.file_type()?.is_symlink() {
                 continue;
             }
-            let original = fs::read_link(file.path())?;
-            let target = dir.join(&original);
-            let Some(name) = target.file_name() else {
-                continue;
-            };
-            let Some(folder) = target.parent() else {
-                continue;
-            };
-            match folder.canonicalize() {
-                Ok(real) if real == shared => {
-                    // A dangling alias can have a staging suffix. Only the
-                    // creator of a temporary link knows it is safe to remove.
-                    links.entry(name.to_owned()).or_default().push(Link {
-                        path: file.path(),
-                        original,
-                    });
+            let mut path = file.path();
+            loop {
+                let original = fs::read_link(&path)?;
+                let base = parent(&path)?;
+                let target = base.join(&original);
+                let Some(name) = target.file_name() else {
+                    break;
+                };
+                // Resolve directory redirects and ".." physically, but keep
+                // the final component even when it is itself a flat alias.
+                let folder = match parent(&target)?.canonicalize() {
+                    Ok(real) => real,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(e),
+                };
+                let next = folder.join(name);
+                let managed = base.starts_with(shared) || dirs.contains(base);
+                if folder == shared {
+                    if !flat.contains(&next) {
+                        break;
+                    }
+                    // Never swap an unmanaged alias that points back into the archive.
+                    if !managed {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    links
+                        .entry(name.to_owned())
+                        .or_default()
+                        .push(Link { path, original });
+                    break;
                 }
-                Ok(real) if real.starts_with(shared) => has_shard_links = true,
-                Ok(_) => (),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e),
+                // A previous run may have swapped this hop but stopped before
+                // syncing its directory. It no longer names the flat source.
+                if managed && folder.starts_with(shared) {
+                    to_sync.insert(base.to_owned());
+                }
+                if dirs.contains(&folder)
+                    || !entry(&next)?.is_some_and(|m| m.is_symlink())
+                    || !followed.insert(next.clone())
+                {
+                    break;
+                }
+                path = next;
             }
         }
-        // A previous run may have stopped after a swap but before its sync.
-        // Such links no longer appear in the flat source's reference list.
-        if has_shard_links {
-            sync_dir(&dir)?;
-        }
     }
-    Ok(links)
+    Ok((links, to_sync))
 }
 
 fn relink(links: &[Link], dest: &Path, created: bool) -> io::Result<()> {
@@ -257,16 +287,16 @@ fn run(root: &Path, report: &mut MigrationReport) -> io::Result<()> {
         }
     }
     if !flat.is_empty() {
-        let links = index_links(root, &shared, buckets)?;
+        let dirs = link_dirs(root, &shared, buckets)?;
+        let (links, to_sync) = index_links(&shared, &dirs, &flat)?;
+        for dir in to_sync {
+            sync_dir(&dir)?;
+        }
         // An alias becomes ready only after relink has switched it to its
         // target's permanent name. Failed dependencies and cycles stay flat.
         let mut ready = flat.clone();
-        for (name, references) in &links {
-            if flat.contains(&shared.join(name)) {
-                for link in references {
-                    ready.remove(&link.path);
-                }
-            }
+        for link in links.values().flatten() {
+            ready.remove(&link.path);
         }
         let mut ready: Vec<_> = ready.into_iter().collect();
         while let Some(path) = ready.pop() {
@@ -304,6 +334,143 @@ pub fn migrate_shared_media(root: &Path) -> MigrationReport {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    fn redirected_bucket(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let shared = root.join(SHARED);
+        let bucket = shared.join("nested/bucket");
+        fs::create_dir_all(&bucket).unwrap();
+        let flat = shared.join("x");
+        fs::write(&flat, b"data").unwrap();
+        let hash = compute_file_hash(&flat).unwrap();
+        symlink("nested/bucket", shared.join(&hash[..2])).unwrap();
+        fs::create_dir(root.join("7")).unwrap();
+        let chat = root.join("7/doc");
+        symlink(format!("../_shared/{}/other", &hash[..2]), &chat).unwrap();
+        (shared, bucket, chat)
+    }
+
+    #[test]
+    fn converging_bucket_aliases_relink_only_the_physical_hop_naming_each_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (shared, bucket, chat) = redirected_bucket(root);
+        let nested = shared.join("nested");
+        let hop = nested.join("intermediate");
+        symlink("../x", &hop).unwrap();
+        symlink("../intermediate", bucket.join("other")).unwrap();
+        symlink(&hop, bucket.join("second")).unwrap();
+
+        // ".." after a redirected directory must use its physical parent.
+        fs::create_dir_all(nested.join("deep/child")).unwrap();
+        symlink("deep/child", nested.join("via")).unwrap();
+        symlink("x", shared.join("alias")).unwrap();
+        symlink("through", nested.join("deep/intermediate")).unwrap();
+        symlink("../../alias", nested.join("deep/through")).unwrap();
+        let third = bucket.join("third");
+        symlink("../via/../intermediate", &third).unwrap();
+        assert_eq!(fs::read(&chat).unwrap(), b"data");
+        assert_eq!(fs::read(&third).unwrap(), b"data");
+
+        let report = migrate_shared_media(root);
+        assert_eq!(
+            (report.migrated, report.deferred, report.marker_written),
+            (2, 0, true)
+        );
+        assert!(!shared.join("x").exists());
+        assert!(!shared.join("alias").is_symlink());
+        assert_eq!(fs::read_link(&hop).unwrap(), Path::new("bucket/x"));
+        assert_eq!(
+            fs::read_link(bucket.join("other")).unwrap(),
+            Path::new("../intermediate")
+        );
+        assert_eq!(fs::read_link(bucket.join("second")).unwrap(), hop);
+        assert_eq!(
+            fs::read_link(&third).unwrap(),
+            Path::new("../via/../intermediate")
+        );
+        assert_eq!(
+            fs::read_link(nested.join("deep/through")).unwrap(),
+            Path::new("../bucket/alias")
+        );
+        for path in [chat, bucket.join("second"), third] {
+            assert_eq!(fs::read(path).unwrap(), b"data");
+        }
+    }
+
+    #[test]
+    fn retry_syncs_a_previously_swapped_indirect_link_before_adoption() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (shared, bucket, chat) = redirected_bucket(&root);
+        let flat = shared.join("x");
+        let dest = bucket.join("x");
+        let hops = shared.join("nested/hops");
+        fs::create_dir(&hops).unwrap();
+        symlink("../first", bucket.join("other")).unwrap();
+        symlink("hops/second", shared.join("nested/first")).unwrap();
+        symlink("../../x", hops.join("second")).unwrap();
+        fs::write(&dest, b"conflict").unwrap();
+        let report = migrate_shared_media(&root);
+        assert_eq!((report.deferred, report.marker_written), (1, false));
+        assert_eq!(fs::read(&chat).unwrap(), b"data");
+
+        // Resume between the last rename and its directory sync.
+        fs::write(&dest, b"data").unwrap();
+        fs::remove_file(hops.join("second")).unwrap();
+        symlink("../bucket/x", hops.join("second")).unwrap();
+        let dirs = link_dirs(&root, &shared, HashSet::from([bucket])).unwrap();
+        let (_, to_sync) = index_links(&shared, &dirs, &HashSet::from([flat.clone()])).unwrap();
+        assert!(to_sync.contains(&shared.join("nested")));
+        assert!(to_sync.contains(&hops));
+        let retry = migrate_shared_media(&root);
+        assert_eq!((retry.adopted, retry.marker_written), (1, true));
+        assert!(!flat.exists());
+        assert_eq!(fs::read(chat).unwrap(), b"data");
+    }
+
+    #[test]
+    fn dangling_and_cyclic_hops_are_left_intact_without_scanning_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (shared, bucket, chat) = redirected_bucket(root);
+        let nested = shared.join("nested");
+        symlink("../lost", bucket.join("other")).unwrap();
+        symlink("missing/file", nested.join("lost")).unwrap();
+        symlink("../absent", bucket.join("dangling")).unwrap();
+        symlink("../loop", bucket.join("cycle")).unwrap();
+        symlink("loop", nested.join("loop")).unwrap();
+        // A directory loop in an unrelated sibling must never be resolved.
+        symlink("loop/file", nested.join("unrelated")).unwrap();
+        assert!(migrate_shared_media(root).marker_written);
+        assert_eq!(
+            fs::read_link(nested.join("loop")).unwrap(),
+            Path::new("loop")
+        );
+        assert_eq!(
+            fs::read_link(bucket.join("dangling")).unwrap(),
+            Path::new("../absent")
+        );
+        fs::create_dir(nested.join("missing")).unwrap();
+        fs::write(nested.join("missing/file"), b"restored").unwrap();
+        assert_eq!(fs::read(chat).unwrap(), b"restored");
+    }
+
+    #[test]
+    fn unmanaged_hop_back_to_a_flat_source_defers_without_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (shared, bucket, chat) = redirected_bucket(root);
+        let hop = outside.path().join("hop");
+        let flat = shared.join("x");
+        symlink(&flat, &hop).unwrap();
+        symlink(&hop, bucket.join("other")).unwrap();
+        let report = migrate_shared_media(root);
+        assert_eq!((report.deferred, report.marker_written), (1, false));
+        assert_eq!(fs::read_link(hop).unwrap(), flat);
+        assert_eq!(fs::read(chat).unwrap(), b"data");
+        assert!(!bucket.join("x").exists());
+    }
 
     #[test]
     fn overlapping_migration_cannot_adopt_a_shard_during_rollback() {
