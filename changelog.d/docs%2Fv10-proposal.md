@@ -1,1 +1,1 @@
-- Propose the configuration system and the breaking changes for v10.0.0, with an automatic migration from 9.x. Nothing changes in the shipped applications.
+- Record the configuration, packaging and upgrade decisions for v10.0.0. The shipped applications keep their current behavior.

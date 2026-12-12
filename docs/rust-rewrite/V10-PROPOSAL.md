@@ -2,7 +2,7 @@
 
 v10.0.0 is the release that switches the backup and the viewer from Python to Rust. A major release is the one moment when we can fix things that need a breaking change. This page says which ones we fix, how each existing install moves across without manual work, and what we leave alone.
 
-Nothing here is built yet. Each section ends in a decision, and the [open questions](#open-questions) at the end need one word each.
+The [decisions](#decisions) define the 10.0 release. The [implementation plan](PLAN.md) tracks the remaining work and checks.
 
 ## Recommendation
 
@@ -127,7 +127,7 @@ Each target name is one that 9.14.2 already reads. A user who applies the rename
 | One boolean parser everywhere: `1/true/yes/on` and `0/false/no/off`, any case | 9.x reads `1` as false for `ALLOW_ANONYMOUS_VIEWER`, `TRUST_PROXY_HEADERS` and `DB_ECHO`. For those three, a value that 9.x read as false and v10 would read as true stops startup: "ALLOW_ANONYMOUS_VIEWER=1: 9.x read this as false. Write true or false." Silently opening the viewer on upgrade would be a security bug. This is the one deliberate new stop |
 | `SECURE_COOKIES` keeps three states | Only `true` and `false` force a value. Anything else means "detect from the request". A generic boolean would turn `0` into "off" where 9.x detected automatically |
 | Lists split on commas and new lines | In 9.x a new line inside a list was an error, so no working config changes meaning. Fixes [#32](https://github.com/GeiserX/Telegram-Archive/issues/32) |
-| `CHAT_TYPES=` keeps its 9.x meaning (no types), with a warning that names `none` | The rewrite plan requires parity for missing and empty values. The [open questions](#open-questions) ask whether to change this |
+| `CHAT_TYPES=` keeps its 9.x meaning (no types), with a warning that names `none` | The rewrite plan requires parity for missing and empty values. An empty selection must stay empty after an upgrade |
 | Silent fallbacks (`LOG_LEVEL`, `PUSH_NOTIFICATIONS`, `PARALLEL_DOWNLOAD_PART_SIZE_KB`, `DATABASE_TIMEOUT`) still fall back, now with a warning | It still starts. The user learns about the problem |
 | The viewer crash cases (`AUTH_SESSION_DAYS`, `MAX_WS_*`) and the generic `invalid literal for int()` errors become messages that name the variable and the entry | They stopped startup before. Now the message says what to fix |
 | The viewer checks only the settings it reads | A viewer no longer refuses to start over a `DELETION_MODE` it never uses |
@@ -587,7 +587,7 @@ Ranked by value against risk. Each item is something an existing install depends
 ### 14. Explicit API timestamps and booleans
 
 - Today: `stats_calculated_at` has no offset, `last_update_at` has one, and `active_since` is in the backup's local time with no offset (`docs/reference/api.md:166-188`). The share token response returns `"no_download": 1` where `/auth/token` returns `false`.
-- Change: every timestamp carries a UTC offset and every boolean is a JSON boolean. Update the viewer's own JavaScript in the same release. Do it in 10.0 only if the parity harness records it as a named difference. Otherwise leave it for 11.
+- Change: every timestamp carries a UTC offset and every boolean is a JSON boolean. Update the viewer's own JavaScript in the same release. Record each changed field in the parity harness and check the iOS client before switching.
 
 ### 15. Drop `/docs` and `/redoc`, and freeze `/openapi.json`
 
@@ -633,23 +633,21 @@ These are not design choices. Fix them before either branch becomes 10.0.0:
 | Crontab weekday numbering | Moves numeric-weekday backups by one day with no error |
 | Dropping old-archive migrations | Already ported. Dropping them strands 7.x installs |
 
-## Open questions
+## Decisions
 
-Each one is answerable in one word. The recommended answer comes first.
-
-1. Settings home: keep environment variables as the only source, with no file? *yes* / no
-2. Unraid tag: move the templates to `9` and make `latest` follow releases only, before the switch merges? *yes* / no
-3. Schema: freeze the schema at 044 for 10.0.x, so rollback stays a tag change? *yes* / no
-4. Logins: import Telethon sessions automatically on first start? *yes* / no
-5. Images: keep two published images built from one Dockerfile, or ship *two* / one?
-6. Empty `CHAT_TYPES`: keep the 9.x meaning (no types, with a warning), or use the default types? *keep* / default
-7. Ambiguous security booleans: stop startup when `ALLOW_ANONYMOUS_VIEWER=1` or similar would flip meaning? *yes* / no
-8. Old names: remove the 9.x names and command lines in v11? *yes* / no
-9. Preview release: ship a last 9.x minor that prints the v10 report as warnings? *yes* / no
-10. Python API: retire the import API and ship the binary on PyPI? *yes* / no
-11. Session tokens: hash viewer session tokens in 10.0? *yes* / no
-12. API types: normalise API timestamps and booleans in *10.0* (with a named parity difference) / 11?
-13. Chat selection: plan chat selection in the viewer for a 10.x minor? *yes* / no
+1. Keep settings in environment variables. Compose supplies shared settings from `.env` and backup credentials from `telegram.env`.
+2. Pin the Unraid templates to `9` and reserve `latest` for releases before switching the images.
+3. Keep database revision 044 throughout 10.0.x so 9.14.2 can reopen an upgraded archive.
+4. Require automatic login continuity on first start for existing Telethon users. Keep fresh sign-in available.
+5. Build both images from one Dockerfile and one binary. Run as UID 1000 with a root-owned `/app`. Default to `schedule` for backup and `viewer` for the viewer, each with its own health check.
+6. Keep an empty `CHAT_TYPES` selection empty and warn about it.
+7. Stop startup if a boolean such as `ALLOW_ANONYMOUS_VIEWER=1` would change meaning. Require an explicit choice.
+8. Translate 9.x names and commands with a notice throughout v10. Remove the aliases in v11.
+9. Ship a final 9.x minor that previews the same migration report as the Rust command.
+10. Distribute the Rust binary on PyPI. Python library callers must stay on 9.x or switch to the CLI.
+11. Store hashes of viewer session tokens in 10.0. A rollback may require a fresh viewer login.
+12. Use timestamps with explicit UTC offsets and JSON booleans in 10.0. Document each difference from 9.x and verify the iOS client.
+13. Plan viewer-based chat selection for a later 10.x minor.
 
 ## Appendix: every configuration input
 
