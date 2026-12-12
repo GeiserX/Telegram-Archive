@@ -93,7 +93,14 @@ impl Session<'_> {
     pub(super) async fn phantoms(&mut self, schema: &Capabilities, modern: bool) -> Result<()> {
         let prefix = if modern { "account_id," } else { "" };
         let predicate = include_str!("../sql/phantoms.sql");
-        for table in ["reactions", "media", "message_versions", "reaction_history"] {
+        for table in [
+            "reactions",
+            "media_versions",
+            "message_snapshots",
+            "media",
+            "message_versions",
+            "reaction_history",
+        ] {
             if schema.has_table(table) {
                 self.run(AssertSqlSafe(format!(
                     "DELETE FROM {table} WHERE ({prefix}message_id,chat_id)
