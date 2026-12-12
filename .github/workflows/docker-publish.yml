@@ -15,6 +15,7 @@ on:
       - 'telegram_archive/**'
       - 'src/**'
       - '.github/workflows/docker-publish.yml'
+      - '.github/scripts/release_aliases.py'
       # Exclude viewer-only changes
       - '!telegram_archive/web/**'
       - '!Dockerfile.viewer'
@@ -78,6 +79,10 @@ jobs:
           DISPATCH_TAG: ${{ github.event.inputs.tag }}
         run: |
           if [ -n "$DISPATCH_TAG" ]; then
+            if [[ ! "$DISPATCH_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9._-]+)?$ ]]; then
+              echo "::error::Choose a version tag such as v9.14.2"
+              exit 1
+            fi
             LINES=$(git ls-remote --exit-code --tags \
               "https://github.com/${{ github.repository }}" \
               "refs/tags/$DISPATCH_TAG" "refs/tags/$DISPATCH_TAG^{}") || {
@@ -130,6 +135,8 @@ jobs:
           echo "PostgreSQL leg ran."
 
   build-and-push:
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     runs-on: ubuntu-latest
     needs: test
     permissions:
@@ -163,14 +170,16 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.DOCKER_IMAGE }}
+          flavor: latest=false
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{raw}}
-            type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event.inputs.tag != '' }}
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=sha,prefix={{branch}}-,enable=${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+            type=semver,pattern={{version}},enable=${{ github.event_name == 'push' }}
+            type=semver,pattern={{raw}},enable=${{ github.event_name == 'push' }}
+            type=raw,value=edge,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+            type=raw,value=${{ inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' }}
+            type=sha,prefix=manual-,enable=${{ github.event_name == 'workflow_dispatch' && inputs.tag == '' }}
 
       - name: Build and push Docker image
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -188,11 +197,50 @@ jobs:
       # workflow stayed green: QEMU was set up, platforms: was not (#337).
       # Read every tag just pushed back from the registry and gate on it.
       - name: Verify pushed tags ship amd64 and arm64
+        shell: bash
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -eu
           for tag in $TAGS; do
+            docker buildx imagetools inspect --raw "$tag" \
+              | python3 .github/scripts/check_manifest_arches.py "$tag"
+          done
+
+  promote:
+    needs: build-and-push
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # Keep the versioned builds independent. Queue all release lines so
+    # a maintenance release cannot displace another pending promotion.
+    concurrency:
+      group: release-aliases-backup
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log into Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Promote the verified digest on its current release lines
+        shell: bash
+        env:
+          DIGEST: ${{ needs.build-and-push.outputs.digest }}
+        run: |
+          test -n "$DIGEST"
+          aliases=$(python3 .github/scripts/release_aliases.py)
+          for alias in $aliases; do
+            tag="$DOCKER_IMAGE:$alias"
+            docker buildx imagetools create --tag "$tag" "$DOCKER_IMAGE@$DIGEST"
             docker buildx imagetools inspect --raw "$tag" \
               | python3 .github/scripts/check_manifest_arches.py "$tag"
           done
