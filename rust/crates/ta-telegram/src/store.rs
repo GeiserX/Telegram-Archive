@@ -2,7 +2,6 @@
 use crate::Error;
 use grammers_session::{
     BoxFuture, Session, SessionData,
-    storages::MemorySession,
     types::{
         ChannelKind, ChannelState, DcOption, PeerAuth, PeerId, PeerInfo, PeerKind, UpdateState,
         UpdatesState,
@@ -11,8 +10,12 @@ use grammers_session::{
 use sqlx::{ConnectOptions, Connection, Row, SqliteConnection, sqlite::SqliteConnectOptions};
 use std::{
     fs::{self, File, OpenOptions},
+    net::SocketAddr,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::Mutex;
 
@@ -110,12 +113,24 @@ pub(crate) struct Store {
     db: Mutex<SqliteConnection>,
     defer_login: AtomicBool,
     // Only DC lookups are synchronous. Keep the potentially large peer cache on disk.
-    routing: MemorySession,
+    routing: RwLock<SessionData>,
     // Held until the last grammers handle (including the runner) releases the store.
     _lock: Lease,
 }
 
 impl Store {
+    /// Resolve only an unambiguous route from the current account. Grammers
+    /// refreshes these endpoints from help.getConfig as it connects.
+    pub(crate) fn dc_for(&self, target: SocketAddr) -> Option<i32> {
+        let data = self.routing.read().ok()?;
+        let mut matches = data
+            .dc_options
+            .values()
+            .filter(|dc| target == SocketAddr::V4(dc.ipv4) || target == SocketAddr::V6(dc.ipv6));
+        let id = matches.next()?.id;
+        matches.next().is_none().then_some(id)
+    }
+
     async fn connect(path: &Path, lock: File, fresh: bool) -> Result<Self> {
         let mut db = SqliteConnectOptions::new()
             .filename(path)
@@ -225,7 +240,7 @@ impl Store {
         Ok(Self {
             db: Mutex::new(db),
             defer_login: AtomicBool::new(false),
-            routing: MemorySession::from(data),
+            routing: RwLock::new(data),
             _lock: Lease(lock),
         })
     }
@@ -429,7 +444,7 @@ impl Session for Store {
     type Error = StoreError;
 
     fn home_dc_id(&self) -> Result<i32> {
-        self.routing.home_dc_id().map_err(|_| StoreError)
+        Ok(self.routing.read().map_err(|_| StoreError)?.home_dc)
     }
 
     fn set_home_dc_id(&self, id: i32) -> BoxFuture<'_, Result<()>> {
@@ -439,15 +454,19 @@ impl Session for Store {
                 .bind(id)
                 .execute(&mut *db)
                 .await?;
-            self.routing
-                .set_home_dc_id(id)
-                .await
-                .map_err(|_| StoreError)
+            self.routing.write().map_err(|_| StoreError)?.home_dc = id;
+            Ok(())
         })
     }
 
     fn dc_option(&self, id: i32) -> Result<Option<DcOption>> {
-        self.routing.dc_option(id).map_err(|_| StoreError)
+        Ok(self
+            .routing
+            .read()
+            .map_err(|_| StoreError)?
+            .dc_options
+            .get(&id)
+            .cloned())
     }
 
     fn set_dc_option(&self, option: &DcOption) -> BoxFuture<'_, Result<()>> {
@@ -462,9 +481,11 @@ impl Session for Store {
                 .execute(&mut *db)
                 .await?;
             self.routing
-                .set_dc_option(&dc)
-                .await
-                .map_err(|_| StoreError)
+                .write()
+                .map_err(|_| StoreError)?
+                .dc_options
+                .insert(dc.id, dc);
+            Ok(())
         })
     }
 

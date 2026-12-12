@@ -1,0 +1,1 @@
+- Support terminal QR sign-in, secondary data centers and verified CDN file transfers.
