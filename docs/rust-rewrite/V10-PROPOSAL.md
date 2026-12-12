@@ -30,7 +30,7 @@ What changes in v10:
 Outside configuration, these are the biggest wins, in order:
 
 1. Keep Unraid on 9.x until users choose v10.
-2. Add no schema change in 10.0, so rollback stays a tag change.
+2. Keep schema revision 044 so the 9.14.2 images can reopen the archive with the original 9.x configuration.
 3. Accept the 9.x command lines.
 4. Use one `auth` command for every first login.
 5. Import existing Telegram logins, so nobody signs in again.
@@ -509,7 +509,13 @@ For native installs starting outside the old checkout, use `--env-file /path/to/
 
 **Upgrade both containers together.** Stop both, change both tags, start both. A v10 backup with a 9.x viewer, or the reverse, is not supported. They share one database, one push secret and one push endpoint.
 
-**Rollback.** Stop both containers. Restore the 9.x compose file and env files, and set the tags back to 9.14.2. This works because 10.0 adds no schema revision, keeps the Telethon session files untouched, and every v10 name it asks users to write is one 9.14.2 reads. `config check --for 9` lists anything in the current settings that 9.14.2 would not read, such as a `_FILE` setting. Two v10 changes do not survive a rollback: viewer sessions end once (item 11), and v10-only settings are ignored.
+**Rollback.** Run `config check --for 9` in each 10.0 container before stopping it. Restore the 9.x Compose and environment files and pin both images to 9.14.2. The archive stays at revision 044. Expect to sign in to the viewer again. If you carry settings back by hand, resolve each warning before starting 9.x.
+
+| 10.0 setting | What 9.14.2 needs |
+| --- | --- |
+| A value supplied through `NAME_FILE` | Supply the setting through its original environment variable |
+| Global `CHAT_TYPES=none` | Write `CHAT_TYPES=` to keep the selection empty |
+| IDs separated by line breaks alone | Separate the IDs with commas |
 
 **Unraid.** The Community Applications templates are forms of environment variables, so they keep working. Before the release they move from `latest` to a `9` tag (item 1). When a user moves to `10`, the templates gain optional `_FILE` fields and the narrower viewer mount. The upgrade and rollback are rehearsed as two separate containers before release: UID 1000 folders, the backup alone holding sessions, one-off `auth`, no command set, and both `config check` runs. On Unraid the backup reaches the viewer through the configured `VIEWER_HOST`, not compose service names.
 
@@ -615,6 +621,8 @@ Ranked by value against risk. Each item is something an existing install depends
 
 - Today: `stats_calculated_at` has no offset, `last_update_at` has one, and `active_since` is in the backup's local time with no offset (`docs/reference/api.md:166-188`). The share token response returns `"no_download": 1` where `/auth/token` returns `false`.
 - Change: every timestamp carries a UTC offset and every boolean is a JSON boolean. Update the viewer's own JavaScript in the same release. Record each changed field in the parity harness and check the iOS client before switching.
+
+The iOS client at revision `01c778d` decoded chat and search fixtures with UTC dates. It rejected an entire message page when `edit_hide` was either `true` or `false`. Its `Message.editHide` expects an optional integer. Before switching, verify that the client accepts both 9.x integers and 10.0 booleans, preserves null, and displays the edit indicator correctly.
 
 ### 15. Drop `/docs` and `/redoc`, and freeze `/openapi.json`
 
