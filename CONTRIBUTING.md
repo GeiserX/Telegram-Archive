@@ -76,7 +76,9 @@ Examples:
 ### Release notes for parallel changes
 
 For each change that affects users or documentation, add a file under `changelog.d/`.
-Use the branch name with slashes replaced by hyphens and the `.md` extension.
+Use the branch name and the `.md` extension. Encode `%` as `%25` first, then
+`/` as `%2F`. For example, `fix/archive-viewer` gives `fix%2Farchive-viewer.md`
+and `fix/archive/viewer` gives `fix%2Farchive%2Fviewer.md`.
 Write one or more bullets without headings.
 
 In the release PR, move every pending bullet into the appropriate section of
