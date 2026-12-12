@@ -1,1 +1,1 @@
-- Check environment settings, account filters and backup timing in the Rust workspace.
+- Run capture, listening and maintenance through the native command line.
