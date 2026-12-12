@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::{Archive, Database, Error, Folder, Message, Prepared, Result, User};
+use crate::{
+    Archive, Database, Error, Folder, ForumTopic, HistoryMetadata, MediaMetadata, Message,
+    Prepared, Result, SenderProfile, SharedDialog, SharedKind, User,
+};
+use crate::{formatting::archive_json, media::FileRecord};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{NaiveDateTime as Time, Timelike};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Encode, Postgres, Sqlite, Transaction, Type, encode::IsNull, error::BoxDynError};
 use std::collections::{BTreeMap, BTreeSet};
@@ -88,6 +93,42 @@ macro_rules! rows {
     }};
 }
 
+struct CurrentMedia {
+    id: String,
+    recorded: bool,
+    kind: Option<String>,
+    file_id: Option<String>,
+}
+impl CurrentMedia {
+    fn conflicts(&self, kind: &str, file: &str) -> bool {
+        !(kind == "webpage" && self.kind.as_deref() == Some(kind))
+            && self.file_id.as_deref().is_some_and(|id| id != file)
+    }
+}
+
+pub(super) enum Origin<'a> {
+    Live(Option<&'a HistoryMetadata>),
+    New,
+    Backup(Option<&'a HistoryMetadata>),
+}
+
+pub(super) enum Edit {
+    Missing,
+    Existing,
+    Replaced,
+}
+
+struct Version<'a> {
+    account: i32,
+    chat: i64,
+    message: i64,
+    text: Option<&'a str>,
+    since: Time,
+    raw: &'a Value,
+    now: Time,
+    source: &'a str,
+}
+
 impl Tx {
     async fn begin(db: &Database) -> Result<Self> {
         Ok(match db {
@@ -159,15 +200,54 @@ impl Tx {
         &mut self,
         a: i32,
         peer: &User,
+        shared: Option<SharedDialog<'_>>,
         archived: Option<bool>,
         now: Time,
     ) -> Result<()> {
         let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
+        if let Some(d) = shared {
+            let kind = match d.kind {
+                SharedKind::Group => "group",
+                SharedKind::Channel => "channel",
+            };
+            // Listener observations only carry basic identity. Leave sweep
+            // fields and the stable opaque reference untouched on conflict.
+            run!(self,"INSERT INTO chats(account_id,id,ref,type,title,username,participants_count,is_forum,
+                is_archived,last_synced_message_id,created_at,updated_at)
+                VALUES($1,$2,$3,$4,$5,$6,$7,COALESCE($8,0),COALESCE($9,0),0,$10,$10)
+                ON CONFLICT(account_id,id) DO UPDATE SET type=excluded.type,title=excluded.title,
+                username=excluded.username,first_name=NULL,last_name=NULL,
+                participants_count=COALESCE(excluded.participants_count,chats.participants_count),
+                is_forum=COALESCE($8,chats.is_forum),is_archived=COALESCE($9,chats.is_archived),
+                updated_at=excluded.updated_at",
+                a,peer.id,token,kind,d.title,d.username,archived.and(d.participants),
+                archived.map(|_| i32::from(d.forum)),archived.map(i32::from),Stamp(now));
+            return Ok(());
+        }
         run!(self,"INSERT INTO chats(account_id,id,ref,type,first_name,is_archived,last_synced_message_id,created_at,updated_at)
             VALUES($1,$2,$3,'private',$4,COALESCE($5,0),0,$6,$6)
-            ON CONFLICT(account_id,id) DO UPDATE SET first_name=excluded.first_name,
+            ON CONFLICT(account_id,id) DO UPDATE SET first_name=COALESCE(NULLIF(excluded.first_name,''),chats.first_name),
             updated_at=excluded.updated_at,is_archived=COALESCE($5,chats.is_archived)",
             a,peer.id,token,&peer.first_name,archived.map(i32::from),Stamp(now));
+        Ok(())
+    }
+    pub(super) async fn topic(
+        &mut self,
+        a: i32,
+        chat: i64,
+        t: &ForumTopic,
+        now: Time,
+    ) -> Result<()> {
+        run!(self,"INSERT INTO forum_topics(account_id,chat_id,id,title,icon_color,icon_emoji_id,
+            is_closed,is_pinned,is_hidden,date,icon_emoji,created_at,updated_at)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12)
+            ON CONFLICT(account_id,chat_id,id) DO UPDATE SET title=excluded.title,
+            icon_color=excluded.icon_color,icon_emoji=CASE WHEN excluded.icon_emoji_id=forum_topics.icon_emoji_id
+            THEN COALESCE(excluded.icon_emoji,forum_topics.icon_emoji) ELSE excluded.icon_emoji END,
+            icon_emoji_id=excluded.icon_emoji_id,is_closed=excluded.is_closed,
+            is_pinned=excluded.is_pinned,is_hidden=excluded.is_hidden,date=excluded.date,updated_at=excluded.updated_at",
+            a,chat,t.id,&t.title,t.icon_color,t.icon_emoji_id,i32::from(t.closed),i32::from(t.pinned),
+            i32::from(t.hidden),Stamp(t.date),&t.icon_emoji,Stamp(now));
         Ok(())
     }
     pub(super) async fn sender(&mut self, user: &User, now: Time) -> Result<()> {
@@ -176,6 +256,35 @@ impl Tx {
             user.id,&user.first_name,Stamp(now));
         Ok(())
     }
+    pub(super) async fn profile(&mut self, id: i64, p: &SenderProfile, now: Time) -> Result<()> {
+        if id <= 0 {
+            return Err(Error::Invalid);
+        }
+        run!(self,"INSERT INTO users(id,first_name,last_name,username,phone,is_bot,account_deleted_at,created_at,updated_at)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$8)
+            ON CONFLICT(id) DO UPDATE SET
+            first_name=COALESCE(CASE WHEN excluded.account_deleted_at IS NOT NULL THEN users.first_name END,NULLIF(excluded.first_name,''),users.first_name),
+            last_name=COALESCE(CASE WHEN excluded.account_deleted_at IS NOT NULL THEN users.last_name END,NULLIF(excluded.last_name,''),users.last_name),
+            username=COALESCE(CASE WHEN excluded.account_deleted_at IS NOT NULL THEN users.username END,NULLIF(excluded.username,''),users.username),
+            phone=COALESCE(CASE WHEN excluded.account_deleted_at IS NOT NULL THEN users.phone END,NULLIF(excluded.phone,''),users.phone),
+            is_bot=excluded.is_bot,account_deleted_at=COALESCE(users.account_deleted_at,excluded.account_deleted_at),
+            updated_at=excluded.updated_at", id,&p.first,&p.last,&p.username,&p.phone,i32::from(p.bot),
+            p.deleted.then_some(Stamp(now)), Stamp(now));
+        Ok(())
+    }
+
+    pub(super) async fn has_reactions(&mut self, a: i32, chat: i64, id: i64) -> Result<bool> {
+        let row: Option<(i32,)> = rows!(
+            self,
+            fetch_optional,
+            "SELECT id FROM reactions WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 LIMIT 1",
+            a,
+            chat,
+            id
+        );
+        Ok(row.is_some())
+    }
+
     pub(super) async fn cursor(&mut self, a: i32, chat: i64) -> Result<i64> {
         let row: Option<(i64,)> = rows!(
             self,
@@ -208,102 +317,514 @@ impl Tx {
         owner: i64,
         now: Time,
         source: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let m = &item.message;
+        let fields = item.metadata.as_ref();
         let inserted=run!(self,"INSERT INTO messages(account_id,chat_id,id,sender_id,sender_name,date,text,reply_to_msg_id,
-            edit_date,edit_hide,raw_data,created_at,is_outgoing,is_pinned)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,0,$10,$11,$12,0) ON CONFLICT(account_id,chat_id,id) DO NOTHING",
-            a,chat,m.id,m.sender.id,&m.sender.first_name,Stamp(m.date),&m.text,m.reply_to,m.edit_date.map(Stamp),
-            r#"{"entities": []}"#,Stamp(now),i32::from(m.sender.id==owner));
+            edit_date,edit_hide,raw_data,created_at,is_outgoing,is_pinned,reply_to_top_id,reply_to_text,forward_from_id)
+            VALUES($1,$2,$3,$4,NULLIF($5,''),$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+            ON CONFLICT(account_id,chat_id,id) DO NOTHING",
+            a,chat,m.id,(m.sender.id!=0).then_some(m.sender.id),&m.sender.first_name,Stamp(m.date),&m.text,m.reply_to,m.edit_date.map(Stamp),
+            i32::from(fields.is_some_and(|f| f.hidden)),archive_json(&item.raw),Stamp(now),
+            i32::from(fields.map_or(m.sender.id==owner,|f|f.outgoing)),i32::from(fields.is_some_and(|f| f.pinned)),
+            fields.and_then(|f| f.top),fields.and_then(|f| f.quote.as_deref()),fields.and_then(|f| f.forward_from));
         if inserted == 0 {
-            self.edit(a, chat, m, now, source, false).await?;
+            let origin = if source == "backup" {
+                Origin::Backup(fields)
+            } else {
+                Origin::New
+            };
+            self.edit(a, chat, m, &item.raw, now, origin).await?;
+            if let Some(f) = fields {
+                run!(self,"UPDATE messages SET sender_name=COALESCE(NULLIF(sender_name,''),NULLIF($4,'')),
+                    sender_id=COALESCE(sender_id,$5), reply_to_msg_id=COALESCE(reply_to_msg_id,$6),
+                    reply_to_top_id=COALESCE(reply_to_top_id,$7),reply_to_text=COALESCE(reply_to_text,$8),
+                    forward_from_id=COALESCE(forward_from_id,$9)
+                    WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+                    a,chat,m.id,&m.sender.first_name,(m.sender.id!=0).then_some(m.sender.id),m.reply_to,f.top,&f.quote,f.forward_from);
+            }
         }
-        if let (Some(doc), Some(file)) = (&m.document, &item.file) {
-            let id = format!("{chat}_{}_document", m.id);
-            run!(self,"INSERT INTO media(account_id,id,chat_id,message_id,type,file_path,file_name,file_size,mime_type,
-                content_hash,downloaded,download_date,created_at,telegram_file_id)
-                VALUES($1,$2,$3,$4,'document',$5,$6,$7,$8,$9,1,$10,$10,$11)
-                ON CONFLICT(account_id,id) DO UPDATE SET file_path=excluded.file_path,file_name=excluded.file_name,
-                file_size=excluded.file_size,content_hash=excluded.content_hash,downloaded=1,download_date=excluded.download_date
-                WHERE media.chat_id=excluded.chat_id AND media.message_id=excluded.message_id
-                AND media.telegram_file_id=excluded.telegram_file_id AND media.downloaded=0",
-                a,id,chat,m.id,file.path.to_str().ok_or(Error::Storage)?,&file.name,file.size,&doc.mime_type,
-                &file.hash,Stamp(now),doc.id.to_string());
+        if fields.is_some() {
+            let mut emoji = ta_messages::custom_emoji_ids_from_entities(&item.raw["entities"]);
+            emoji.extend(
+                m.reactions
+                    .iter()
+                    .flatten()
+                    .filter_map(|(key, _)| ta_messages::custom_emoji_reaction_id(key)),
+            );
+            for id in emoji {
+                run!(
+                    self,
+                    "INSERT INTO custom_emoji(document_id,first_seen) VALUES($1,$2)
+                    ON CONFLICT(document_id) DO NOTHING",
+                    id,
+                    Stamp(now)
+                );
+            }
+        }
+        if let Some(media) = fields.and_then(|f| f.media.as_ref()) {
+            self.save_media(a, chat, m.id, media, item.file.as_ref(), now)
+                .await?;
+        } else if let Some(file) = &item.file {
+            self.save_file(a, chat, m, file, now).await?;
         } else if source == "backup"
             && let Some(doc) = &m.document
         {
-            // The history cursor can advance independently of the pending
-            // file. Never downgrade a complete or replaced attachment.
-            run!(self,"INSERT INTO media(account_id,id,chat_id,message_id,type,file_size,mime_type,
-                downloaded,created_at,telegram_file_id,download_attempts)
-                VALUES($1,$2,$3,$4,'document',$5,$6,0,$7,$8,1) ON CONFLICT(account_id,id) DO NOTHING",
-                a,format!("{chat}_{}_document",m.id),chat,m.id,i64::try_from(doc.size).map_err(|_| Error::Invalid)?,
-                &doc.mime_type,Stamp(now),doc.id.to_string());
+            // History can overlap a live insert. Keep the retry visible even
+            // when the dialog metadata has no attachment fields.
+            let pending = MediaMetadata {
+                kind: "document",
+                file_id: Some(doc.id),
+                size: Some(i64::try_from(doc.size).map_err(|_| Error::Invalid)?),
+                mime: Some(doc.mime_type.clone()),
+                ..Default::default()
+            };
+            self.save_media(a, chat, m.id, &pending, None, now).await?;
+            run!(self,"UPDATE media SET download_attempts=1 WHERE account_id=$1 AND chat_id=$2
+                AND message_id=$3 AND telegram_file_id=$4 AND downloaded=0 AND COALESCE(download_attempts,0)=0",
+                a,chat,m.id,doc.id.to_string());
+        }
+        Ok(inserted != 0)
+    }
+
+    pub(super) async fn save_file(
+        &mut self,
+        a: i32,
+        chat: i64,
+        m: &Message,
+        file: &FileRecord,
+        now: Time,
+    ) -> Result<()> {
+        let doc = m.document.as_ref().ok_or(Error::Invalid)?;
+        let media = MediaMetadata {
+            kind: "document",
+            file_id: Some(doc.id),
+            mime: Some(doc.mime_type.clone()),
+            ..Default::default()
+        };
+        self.save_media(a, chat, m.id, &media, Some(file), now)
+            .await
+    }
+
+    async fn current_media(
+        &mut self,
+        a: i32,
+        chat: i64,
+        message: i64,
+    ) -> Result<Option<CurrentMedia>> {
+        type Row = (String, Option<String>, Option<String>, Option<String>);
+        let row:Option<Row> = rows!(self,fetch_optional,
+            "SELECT id,type,telegram_file_id,file_name FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
+            ORDER BY downloaded DESC,id LIMIT 1",a,chat,message);
+        Ok(row.map(|(id, kind, file, name)| CurrentMedia {
+            id,
+            kind,
+            recorded: file.as_ref().is_some_and(|f| !f.is_empty()),
+            file_id: ta_messages::stored_media_file_id(file.as_deref(), name.as_deref())
+                .map(str::to_owned),
+        }))
+    }
+
+    pub(super) async fn save_media(
+        &mut self,
+        a: i32,
+        chat: i64,
+        message: i64,
+        media: &MediaMetadata,
+        file: Option<&FileRecord>,
+        now: Time,
+    ) -> Result<()> {
+        let file_id = media.file_id.map(|id| id.to_string());
+        let kind = media.kind;
+        let id = match self.current_media(a, chat, message).await? {
+            Some(row)
+                if row.recorded && file_id.as_ref().is_none_or(|id| row.conflicts(kind, id)) =>
+            {
+                // Never replace the winner of a concurrent edit. A filename
+                // guess alone cannot veto a freshly downloaded document.
+                if let (Some(file), Some(fid)) = (file, file_id.as_deref()) {
+                    let path = file.path.to_str().ok_or(Error::Storage)?;
+                    let prior: Option<(i64, i32)> = rows!(self,fetch_optional,
+                        "SELECT CAST(id AS BIGINT),downloaded FROM media_versions
+                         WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND telegram_file_id=$4
+                         ORDER BY downloaded DESC,id LIMIT 1",a,chat,message,fid);
+                    if let Some((id, downloaded)) = prior {
+                        if downloaded == 0 {
+                            run!(self,"UPDATE media_versions SET file_path=$3,file_name=$4,file_size=$5,
+                                content_hash=$6,downloaded=1,download_date=$7,mime_type=COALESCE($8,mime_type),
+                                width=COALESCE($9,width),height=COALESCE($10,height),duration=COALESCE($11,duration)
+                                WHERE account_id=$1 AND id=$2 AND downloaded=0",
+                                a,id,path,&file.name,file.size,&file.hash,Stamp(now),&media.mime,
+                                media.width,media.height,media.duration);
+                        }
+                    } else {
+                        let next = self
+                            .next_media_id(a, &format!("{chat}_{message}_{kind}"))
+                            .await?;
+                        run!(self,"INSERT INTO media_versions(account_id,chat_id,message_id,media_id,type,
+                            telegram_file_id,file_path,file_name,file_size,mime_type,width,height,duration,
+                            content_hash,downloaded,download_date,first_seen,date,captured_at,source)
+                            SELECT account_id,chat_id,id,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,1,$15,$15,date,$15,'backup'
+                            FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+                            a,chat,message,next,kind,fid,path,&file.name,file.size,&media.mime,media.width,
+                            media.height,media.duration,&file.hash,Stamp(now));
+                    }
+                }
+                return Ok(());
+            }
+            Some(row) => row.id,
+            None => {
+                let base = format!("{chat}_{message}_{kind}");
+                let used: Option<(String,)> = rows!(
+                    self,
+                    fetch_optional,
+                    "SELECT media_id FROM media_versions WHERE account_id=$1 AND media_id=$2
+                    UNION ALL SELECT id FROM media WHERE account_id=$1 AND id=$2 LIMIT 1",
+                    a,
+                    &base
+                );
+                if used.is_some() {
+                    self.next_media_id(a, &base).await?
+                } else {
+                    base
+                }
+            }
+        };
+        let path = file
+            .map(|f| f.path.to_str().ok_or(Error::Storage))
+            .transpose()?;
+        let affected=run!(self,"INSERT INTO media(account_id,id,chat_id,message_id,type,file_path,file_name,file_size,mime_type,
+            content_hash,downloaded,download_date,created_at,telegram_file_id,width,height,duration,skip_reason)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+            ON CONFLICT(account_id,id) DO UPDATE SET type=excluded.type,
+            file_path=COALESCE(excluded.file_path,media.file_path),
+            file_name=COALESCE(excluded.file_name,media.file_name),
+            file_size=COALESCE(excluded.file_size,media.file_size),
+            mime_type=COALESCE(excluded.mime_type,media.mime_type),
+            width=COALESCE(excluded.width,media.width),height=COALESCE(excluded.height,media.height),
+            duration=COALESCE(excluded.duration,media.duration),
+            content_hash=COALESCE(excluded.content_hash,media.content_hash),
+            downloaded=CASE WHEN excluded.downloaded=1 THEN 1 ELSE media.downloaded END,
+            download_date=CASE WHEN media.downloaded=1 AND media.content_hash=excluded.content_hash
+                AND media.file_path=excluded.file_path THEN COALESCE(media.download_date,excluded.download_date)
+                ELSE COALESCE(excluded.download_date,media.download_date) END,
+            skip_reason=excluded.skip_reason,telegram_file_id=COALESCE(excluded.telegram_file_id,media.telegram_file_id)
+            WHERE media.chat_id=excluded.chat_id AND media.message_id=excluded.message_id
+            AND (media.telegram_file_id=excluded.telegram_file_id OR NULLIF(media.telegram_file_id,'') IS NULL
+                 OR (media.type='webpage' AND excluded.type='webpage'))",
+            a,id,chat,message,kind,path,file.map(|f|f.name.as_str()).or(media.name.as_deref()),
+            file.map(|f|f.size).or(media.size),&media.mime,file.map(|f|&f.hash),i32::from(file.is_some()),
+            file.map(|_|Stamp(now)),Stamp(now),file_id,media.width,media.height,media.duration,media.skip_reason);
+        if affected != 1 {
+            return Err(Error::Database);
         }
         Ok(())
     }
 
-    /// Return false only for a missing parent, so live edits can backfill it.
+    async fn next_media_id(&mut self, account: i32, base: &str) -> Result<String> {
+        let prefix = format!("{base}_v");
+        // Check both tables. Cleanup may have left holes in the sequence.
+        let ids: Vec<(String,)> = rows!(self,fetch_all,
+            "SELECT id FROM media WHERE account_id=$1 AND id LIKE $2
+             UNION ALL SELECT media_id FROM media_versions WHERE account_id=$1 AND media_id LIKE $2",
+            account,format!("{prefix}%"));
+        let highest = ids
+            .iter()
+            .filter_map(|(id,)| id.strip_prefix(&prefix)?.parse::<u64>().ok())
+            .max()
+            .unwrap_or_default();
+        Ok(format!(
+            "{prefix}{}",
+            highest.checked_add(1).ok_or(Error::Invalid)?
+        ))
+    }
+
+    async fn replace_document(
+        &mut self,
+        v: &Version<'_>,
+        file_id: i64,
+        kind: &str,
+    ) -> Result<bool> {
+        let Some(row) = self.current_media(v.account, v.chat, v.message).await? else {
+            return Ok(false);
+        };
+        if !row.conflicts(kind, &file_id.to_string()) {
+            return Ok(false);
+        }
+        let id = row.id;
+        let next = self
+            .next_media_id(v.account, &format!("{}_{}_{kind}", v.chat, v.message))
+            .await?;
+        self.keep_version(v).await?;
+        run!(self,"INSERT INTO media_versions(account_id,chat_id,message_id,media_id,type,telegram_file_id,
+            file_path,file_name,file_size,mime_type,width,height,duration,content_hash,downloaded,download_date,
+            skip_reason,first_seen,date,captured_at,source)
+            SELECT account_id,chat_id,message_id,id,type,$8,file_path,file_name,file_size,mime_type,
+            width,height,duration,content_hash,downloaded,download_date,skip_reason,created_at,$5,$6,$7 FROM media
+            WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND id=$4",
+            v.account,v.chat,v.message,&id,Stamp(v.since),Stamp(v.now),v.source,row.file_id);
+        run!(self,"UPDATE media SET id=$5,type=$8,telegram_file_id=$6,file_path=NULL,file_name=NULL,
+            file_size=NULL,mime_type=NULL,width=NULL,height=NULL,duration=NULL,content_hash=NULL,downloaded=0,
+            download_attempts=0,download_date=NULL,skip_reason=NULL,created_at=$7
+            WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND id=$4",
+            v.account,v.chat,v.message,id,next,file_id.to_string(),Stamp(v.now),kind);
+        Ok(true)
+    }
+
+    async fn keep_version(&mut self, v: &Version<'_>) -> Result<()> {
+        let entities = v
+            .raw
+            .get("entities")
+            .filter(|e| e.as_array().is_some_and(|a| !a.is_empty()));
+        let rich = v.raw.get("rich_message").filter(|tree| tree.is_object());
+        let mut payload = json!({"chat_id":v.chat,"date":v.since.format("%FT%T%.6f").to_string(),
+            "message_id":v.message,"text":v.text});
+        // Try the frozen hash first. Same-second edits can retain identical
+        // text and date with different entities. Salt only that collision.
+        for salted in [false, true] {
+            if salted {
+                payload["entities"] = json!(entities);
+                payload.sort_all_objects();
+            }
+            let hash = hex::encode(Sha256::digest(payload.to_string()));
+            let inserted = run!(self,"INSERT INTO message_versions(account_id,chat_id,message_id,text,date,change_hash,
+                captured_at,source,entities,rich_message)
+                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(account_id,change_hash) DO NOTHING",
+                v.account,v.chat,v.message,v.text,Stamp(v.since),&hash,Stamp(v.now),v.source,
+                entities.map(archive_json),rich.map(archive_json));
+            if inserted > 0 || salted {
+                break;
+            }
+            let (prior, source): (Option<String>, Option<String>) = rows!(
+                self,
+                fetch_one,
+                "SELECT entities,source FROM message_versions WHERE account_id=$1 AND change_hash=$2",
+                v.account,
+                hash
+            );
+            let prior = prior.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            if source.is_none() || prior.as_ref() == entities {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    async fn merge_payloads(
+        &mut self,
+        a: i32,
+        chat: i64,
+        message: i64,
+        now: Time,
+        previous: &mut Value,
+        raw: &Value,
+    ) -> Result<()> {
+        let observed = ta_messages::observed_snapshot_states(raw);
+        let mut newest = json!({});
+        for (kind, _) in ta_messages::SNAPSHOT_RAW_KEYS {
+            if observed.get(kind).is_none() {
+                continue;
+            }
+            let prior:Option<(String,)>=rows!(self,fetch_optional,
+                "SELECT payload FROM message_snapshots WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
+                AND kind=$4 ORDER BY observed_at DESC,id DESC LIMIT 1",a,chat,message,kind);
+            if let Some((value,)) = prior {
+                newest[kind] = serde_json::from_str(&value).map_err(|_| Error::Invalid)?;
+            }
+        }
+        let plan = ta_messages::snapshot_plan(previous, &newest, &observed);
+        for (kind, payload) in plan.rows {
+            run!(self,"INSERT INTO message_snapshots(account_id,chat_id,message_id,kind,payload,observed_at,source)
+                VALUES($1,$2,$3,$4,$5,$6,'backup')",a,chat,message,kind,archive_json(&payload),Stamp(now));
+        }
+        let values = previous.as_object_mut().ok_or(Error::Invalid)?;
+        for (key, value) in plan.fills.as_object().ok_or(Error::Invalid)? {
+            values.insert(key.clone(), value.clone());
+        }
+        for (key, value) in raw.as_object().ok_or(Error::Invalid)? {
+            match key.as_str() {
+                "entities" | "rich_message" | "poll" | "webpage" => continue,
+                "geo_live" => {
+                    let merged =
+                        ta_messages::merge_geo_live(values.get(key).unwrap_or(&Value::Null), value);
+                    values.insert(key.clone(), merged);
+                }
+                _ => {
+                    values.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn edit(
         &mut self,
         a: i32,
         chat: i64,
         m: &Message,
+        raw: &Value,
         now: Time,
-        source: &str,
-        live: bool,
-    ) -> Result<bool> {
-        type StoredText = (Option<String>, Time, Option<Time>, Option<i32>);
+        origin: Origin<'_>,
+    ) -> Result<Edit> {
+        type StoredText = (
+            Option<String>,
+            Time,
+            Option<Time>,
+            Option<i32>,
+            Option<String>,
+        );
         let row: Option<StoredText> = rows!(
             self,
             fetch_optional,
-            "SELECT text,date,edit_date,edit_hide FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+            "SELECT text,date,edit_date,edit_hide,raw_data FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3",
             a,
             chat,
             m.id
         );
-        let Some((old, date, edited, hidden)) = row else {
-            return Ok(false);
+        let Some((old, date, edited, hidden, stored)) = row else {
+            return Ok(Edit::Missing);
         };
-        if old.as_deref() == Some(&m.text) {
-            return Ok(true);
-        }
-        let hydrate = !live && old.as_deref().unwrap_or_default().is_empty() && !m.text.is_empty();
-        let apply = hydrate || (m.edit_date >= edited && (live || m.edit_date.is_some()));
-        let (text, since) = if apply {
-            (
-                old.as_deref(),
-                if hidden == Some(1) {
-                    date
-                } else {
-                    edited.unwrap_or(date)
-                },
-            )
-        } else if source == "backup" && m.edit_date < edited {
-            (Some(m.text.as_str()), m.edit_date.unwrap_or(m.date))
+        let mut previous: Value = match stored {
+            Some(s) => serde_json::from_str(&s).map_err(|_| Error::Invalid)?,
+            None => json!({}),
+        };
+        let live = matches!(origin, Origin::Live(_));
+        let backup = matches!(origin, Origin::Backup(_));
+        let fields = match origin {
+            Origin::Backup(fields) | Origin::Live(fields) => fields,
+            _ => None,
+        };
+        let edit_hide = fields.is_some_and(|f| f.hidden);
+        let partial = raw["rich_message"]["part"] == true;
+        let v = Version {
+            account: a,
+            chat,
+            message: m.id,
+            text: old.as_deref(),
+            now,
+            since: if hidden == Some(1) {
+                date
+            } else {
+                edited.unwrap_or(date)
+            },
+            raw: &previous,
+            source: if backup { "backup" } else { "listener" },
+        };
+        let media = fields.and_then(|f| f.media.as_ref());
+        let replaced = if let Some(id) = media
+            .and_then(|f| f.file_id)
+            .or_else(|| m.document.as_ref().map(|d| d.id))
+            && m.edit_date.is_some()
+            && (m.edit_date > edited || (!edit_hide && m.edit_date == edited))
+        {
+            self.replace_document(&v, id, media.map_or("document", |f| f.kind))
+                .await?
         } else {
-            return Ok(true);
+            false
         };
-        // Hash identity excludes account (the unique key already contains it).
-        // Preserve sorted keys even if workspace features enable preserve_order.
-        let payload = serde_json::json!({"chat_id":chat,"date":since.format("%FT%T%.6f").to_string(),
-            "message_id":m.id,"text":text});
-        let hash = hex::encode(Sha256::digest(payload.to_string()));
-        run!(self,"INSERT INTO message_versions(account_id,chat_id,message_id,text,date,change_hash,captured_at,source)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(account_id,change_hash) DO NOTHING",
-            a,chat,m.id,text,Stamp(since),hash,Stamp(now),source);
+        let outcome = if replaced {
+            Edit::Replaced
+        } else {
+            Edit::Existing
+        };
+        let same_text = old.as_deref() == Some(&m.text);
+        let spans = previous
+            .get("entities")
+            .is_some_and(|e| e != &raw["entities"]);
+        let tree = previous
+            .get("rich_message")
+            .is_some_and(|t| t != &raw["rich_message"]);
+        let hydrate = !live && old.as_deref().unwrap_or_default().is_empty() && !m.text.is_empty();
+        let truncated = partial && old.as_deref().is_some_and(|s| s.starts_with(&m.text));
+        let apply = if truncated {
+            false
+        } else if same_text {
+            ((replaced || (!edit_hide && (spans || tree))) && m.edit_date > edited)
+                || (live && spans && m.edit_date.is_some() && m.edit_date == edited)
+        } else {
+            hydrate || (m.edit_date >= edited && (live || m.edit_date.is_some()))
+        };
+        // Both the media replacement and the message edit record the prior
+        // state. The unique hash collapses duplicate rows, but PostgreSQL
+        // consumes a sequence value on each insert attempt, as in Python.
         if apply {
+            self.keep_version(&v).await?;
+        } else if backup && !truncated && !same_text && m.edit_date < edited {
+            self.keep_version(&Version {
+                text: Some(&m.text),
+                since: if edit_hide {
+                    m.date
+                } else {
+                    m.edit_date.unwrap_or(m.date)
+                },
+                raw,
+                ..v
+            })
+            .await?;
+        }
+        let before = previous.clone();
+        if fields.is_some() {
+            self.merge_payloads(a, chat, m.id, now, &mut previous, raw)
+                .await?;
+        }
+        let values = previous.as_object_mut().ok_or(Error::Invalid)?;
+        if apply {
+            values.insert("entities".into(), raw["entities"].clone());
+            if let Some(tree) = raw.get("rich_message") {
+                values.insert("rich_message".into(), tree.clone());
+            } else {
+                values.shift_remove("rich_message");
+            }
             run!(
                 self,
-                "UPDATE messages SET text=$4,edit_date=$5,edit_hide=0 WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+                "UPDATE messages SET text=$4,edit_date=$5,edit_hide=$6,raw_data=$7
+                WHERE account_id=$1 AND chat_id=$2 AND id=$3",
                 a,
                 chat,
                 m.id,
                 &m.text,
-                m.edit_date.or(edited).map(Stamp)
+                m.edit_date.or(edited).map(Stamp),
+                i32::from(edit_hide),
+                archive_json(&previous)
             );
+        } else if fields.is_some() {
+            if same_text && !truncated && m.edit_date >= edited {
+                values
+                    .entry("entities")
+                    .or_insert_with(|| raw["entities"].clone());
+                if let Some(tree) = raw.get("rich_message")
+                    && (values
+                        .get("rich_message")
+                        .is_none_or(|old| old["part"] == true))
+                {
+                    values.insert("rich_message".into(), tree.clone());
+                }
+            }
+            if truncated && replaced && m.edit_date > edited {
+                run!(
+                    self,
+                    "UPDATE messages SET raw_data=$4,edit_date=$5,edit_hide=$6 WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+                    a,
+                    chat,
+                    m.id,
+                    archive_json(&previous),
+                    m.edit_date.map(Stamp),
+                    i32::from(edit_hide)
+                );
+            } else if previous != before || (hidden.is_none() && edited == m.edit_date) {
+                run!(
+                    self,
+                    "UPDATE messages SET raw_data=$4,edit_hide=COALESCE(edit_hide,$5)
+                    WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+                    a,
+                    chat,
+                    m.id,
+                    archive_json(&previous),
+                    (edited == m.edit_date).then_some(i32::from(edit_hide))
+                );
+            }
         }
-        Ok(true)
+        Ok(outcome)
     }
 
     // Purges take the same chat lock before deleting children. Lock every

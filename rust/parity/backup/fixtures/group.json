@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "owner": 101,
+  "peer": 303,
+  "dialog": {"kind": "group", "title": "Workshop", "participants_count": 3},
+  "senders": [
+    {"id": 303, "first_name": "Ada", "last_name": "Example", "username": "fixture_ada"},
+    {"id": 404, "first_name": "Helper", "username": "fixture_helper_bot", "bot": true}
+  ],
+  "history": [
+    {"id": 7, "date": "2025-07-01T09:00:00Z", "text": "Plan", "sender": 303},
+    {"id": 9, "date": "2025-07-01T09:01:00Z", "text": "Saved", "sender": 404, "reply_to": 7},
+    {"id": 12, "date": "2025-07-01T09:02:00Z", "text": "Thanks", "out": true, "reply_to": 9}
+  ],
+  "steps": [
+    {"name": "group-history", "now": "2025-07-01T09:01:30Z", "through": 9},
+    {"name": "group-resume", "now": "2025-07-01T09:03:00Z", "through": 12}
+  ]
+}
