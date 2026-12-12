@@ -519,6 +519,10 @@ class _WindowsJob:
             ctypes.c_void_p,
         )
         kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        for call in ("SetInformationJobObject", "AssignProcessToJobObject", "TerminateJobObject"):
+            getattr(kernel32, call).restype = wintypes.BOOL
+        kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.restype = wintypes.BOOL
         ntdll.NtResumeProcess.argtypes = (wintypes.HANDLE,)
         ntdll.NtResumeProcess.restype = ctypes.c_long
         self._ctypes, self._kernel32, self._ids = ctypes, kernel32, ProcessIds
@@ -543,19 +547,28 @@ class _WindowsJob:
         if not ok:
             raise PackagingError(f"{call} failed: {self._ctypes.WinError(self._ctypes.get_last_error())}")
 
+    def _open_handle(self):
+        if self.handle is None:
+            raise PackagingError("the job object is already closed")
+        return self.handle
+
     def members(self):
+        handle = self._open_handle()
         ids = self._ids()
         ok = self._kernel32.QueryInformationJobObject(
-            self.handle, 3, self._ctypes.byref(ids), self._ctypes.sizeof(ids), None
+            handle, 3, self._ctypes.byref(ids), self._ctypes.sizeof(ids), None
         )
         self._check(ok, "QueryInformationJobObject")
         return [f"pid {pid}" for pid in ids.ProcessIdList[: ids.NumberOfProcessIdsInList]]
 
     def terminate(self):
-        self._check(self._kernel32.TerminateJobObject(self.handle, 1), "TerminateJobObject")
+        self._check(self._kernel32.TerminateJobObject(self._open_handle(), 1), "TerminateJobObject")
 
     def close(self):
-        self._check(self._kernel32.CloseHandle(self.handle), "CloseHandle")
+        """Close the job once; closing it again does nothing."""
+        handle, self.handle = self.handle, None
+        if handle is not None:
+            self._check(self._kernel32.CloseHandle(handle), "CloseHandle")
 
 
 def _wait_until_empty(survivors, seconds):
@@ -576,21 +589,27 @@ class ProcessTree:
     session, and its process group is the tree.
     """
 
-    def __init__(self, args, **kwargs):
-        if os.name == "nt":
-            self.process = subprocess.Popen(args, creationflags=0x00000004, **kwargs)  # CREATE_SUSPENDED
+    def __init__(self, args, job=None, **kwargs):
+        """``job(pid)`` attaches a job to the started process. On Windows the default is a
+        job object, joined while the launcher is still suspended."""
+        self._job, self._closed = None, False
+        if job is None and os.name == "nt":
+            job = _WindowsJob
+            kwargs["creationflags"] = kwargs.get("creationflags", 0) | 0x00000004  # CREATE_SUSPENDED
+        elif os.name != "nt":
+            kwargs["start_new_session"] = True
+        self.process = subprocess.Popen(args, **kwargs)
+        if job is not None:
             try:
-                self._job = _WindowsJob(self.process.pid)
+                self._job = job(self.process.pid)
             except BaseException:
                 self.process.kill()
                 self.process.wait()
                 raise
-        else:
-            self.process = subprocess.Popen(args, start_new_session=True, **kwargs)
 
     def survivors(self):
         """Processes of this tree that are still running."""
-        if os.name == "nt":
+        if self._job is not None:
             return self._job.members()
         group = self.process.pid
         return [f"{pid} {command}" for pid, pgid, state, command in _ps() if pgid == group and "Z" not in state]
@@ -601,7 +620,7 @@ class ProcessTree:
         POSIX gets SIGTERM, then SIGKILL for whatever is still in the group after
         ``grace`` seconds, even when the launcher itself has already exited.
         """
-        if os.name == "nt":
+        if self._job is not None:
             self._job.terminate()
         else:
             with contextlib.suppress(ProcessLookupError):
@@ -617,7 +636,11 @@ class ProcessTree:
             raise PackagingError(f"pid {self.process.pid} did not exit after it was stopped") from error
         if left := _wait_until_empty(self.survivors, timeout):
             raise PackagingError("processes of the stopped program are still running:\n" + "\n".join(left))
-        if os.name == "nt":
+
+    def close(self):
+        """Release the job object after every check that reads it; a second call does nothing."""
+        if self._job is not None and not self._closed:
+            self._closed = True
             self._job.close()
 
 
@@ -678,7 +701,10 @@ def _probe_viewer(cli, work, env):
         try:
             viewer.stop()
         finally:
-            assert_none_running(Path(cli).parent.parent)
+            try:
+                assert_none_running(Path(cli).parent.parent)
+            finally:
+                viewer.close()
     print("viewer from packaged files: ok")
 
 
