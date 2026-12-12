@@ -50,18 +50,19 @@ struct Telethon {
 /// `SESSION_NAME=work.session` like `work`, so its file would sit exactly at
 /// the configured path. Drop that suffix so the store and the Telethon file
 /// never share a path: `work.session` keeps its store at `work`, beside
-/// `work.session`, the same as `SESSION_NAME=work`.
+/// `work.session`, the same as `SESSION_NAME=work`. A name that is only dots
+/// before the suffix (`.session`, `..session`) has no such base, so its store
+/// is `<name>.store`.
 pub fn store_dir(session_path: &Path) -> PathBuf {
-    match session_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_suffix(".session"))
-    {
-        // Only a real name: `.session` or `..session` keep the path as is.
-        Some(base) if !base.is_empty() && !base.chars().all(|c| c == '.') => {
-            session_path.with_file_name(base)
+    let Some(name) = session_path.file_name().and_then(|name| name.to_str()) else {
+        return session_path.to_owned();
+    };
+    match name.strip_suffix(".session") {
+        Some(base) if base.chars().all(|c| c == '.') => {
+            session_path.with_file_name(format!("{name}.store"))
         }
-        _ => session_path.to_owned(),
+        Some(base) => session_path.with_file_name(base),
+        None => session_path.to_owned(),
     }
 }
 

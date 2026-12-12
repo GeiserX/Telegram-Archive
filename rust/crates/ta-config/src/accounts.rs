@@ -130,14 +130,16 @@ pub(crate) fn parse_accounts(
             });
         // Telethon reads `x` and `x.session` as one file, and the native
         // store drops the suffix the same way, so they are one session.
+        // The same rule as ta-telegram's `telethon::store_dir`.
         let mut store = dir.join(&session_name);
-        if let Some(base) = store
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".session"))
-            .filter(|base| !base.chars().all(|c| c == '.'))
-        {
-            store = store.with_file_name(base);
+        if let Some(name) = store.file_name().and_then(|name| name.to_str()) {
+            store = match name.strip_suffix(".session") {
+                Some(base) if base.chars().all(|c| c == '.') => {
+                    store.with_file_name(format!("{name}.store"))
+                }
+                Some(base) => store.with_file_name(base),
+                None => store,
+            };
         }
         let store = crate::absolute(store)?;
         // 9.x keeps `<name>.session`, `.session.authenticated` and
