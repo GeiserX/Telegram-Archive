@@ -52,6 +52,22 @@ _PROBE = textwrap.dedent(
 )
 
 
+def _env(tmp_path, session_dir, **extra):
+    env = dict(
+        os.environ,
+        SESSION_DIR=session_dir,
+        BACKUP_PATH=str(tmp_path / "backups"),
+        DATABASE_DIR=str(tmp_path / "db"),
+        TELEGRAM_API_ID="12345",
+        TELEGRAM_API_HASH="0123456789abcdef0123456789abcdef",
+        TELEGRAM_PHONE="+15550100",
+    )
+    for name in ("DATABASE_URL", "DB_TYPE", "SESSION_NAME"):
+        env.pop(name, None)
+    env.update(extra)
+    return env
+
+
 def _python(code, *args, **kwargs):
     return subprocess.Popen(
         [sys.executable, "-c", code, *args],
@@ -139,28 +155,17 @@ def test_a_second_instance_refuses_to_start(tmp_path, command):
     session_dir = str(tmp_path / "session")
     holder = _start_holder(session_dir)
     try:
-        env = dict(
-            os.environ,
-            SESSION_DIR=session_dir,
-            BACKUP_PATH=str(tmp_path / "backups"),
-            DATABASE_DIR=str(tmp_path / "db"),
-            TELEGRAM_API_ID="12345",
-            TELEGRAM_API_HASH="0123456789abcdef0123456789abcdef",
-            TELEGRAM_PHONE="+15550100",
-        )
-        env.pop("DATABASE_URL", None)
-        env.pop("DB_TYPE", None)
         second = subprocess.run(
             [sys.executable, "-m", "telegram_archive", *command],
             cwd=REPO_ROOT,
-            env=env,
+            env=_env(tmp_path, session_dir),
             capture_output=True,
             text=True,
             timeout=120,
         )
         output = second.stdout + second.stderr
         assert second.returncode == 1
-        assert "Another Telegram Archive process is using this session directory" in output
+        assert "Another Telegram Archive process is using the session folder" in output
         assert "docker compose stop telegram-backup" in output
         # It stopped before any work: no startup summary, no scheduler or login
         # banner, and backfill-topics did not reach its cursor reset (an empty
@@ -182,10 +187,30 @@ def fresh_lock_state(monkeypatch):
     monkeypatch.setattr(session_lock, "_unavailable", set())
 
 
-@pytest.mark.parametrize("code", [errno.ENOLCK, errno.EOPNOTSUPP])
-def test_a_filesystem_that_cannot_lock_warns_once_and_continues(tmp_path, monkeypatch, caplog, fresh_lock_state, code):
+class _FakeWinError(OSError):
+    """An OSError as ctypes.WinError() raises it, on any platform."""
+
+    winerror = property(lambda self: self._winerror)
+
+    def __init__(self, winerror):
+        super().__init__(errno.EINVAL, f"Windows error {winerror}")
+        self._winerror = winerror
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(errno.ENOLCK, os.strerror(errno.ENOLCK)),
+        OSError(errno.EOPNOTSUPP, os.strerror(errno.EOPNOTSUPP)),
+        OSError(errno.ENOSYS, os.strerror(errno.ENOSYS)),
+        _FakeWinError(50),  # ERROR_NOT_SUPPORTED
+        _FakeWinError(1),  # ERROR_INVALID_FUNCTION
+    ],
+    ids=["ENOLCK", "EOPNOTSUPP", "ENOSYS", "winerror-50", "winerror-1"],
+)
+def test_a_filesystem_that_cannot_lock_warns_once_and_continues(tmp_path, monkeypatch, caplog, fresh_lock_state, error):
     def no_locks(fd):
-        raise OSError(code, os.strerror(code))
+        raise error
 
     monkeypatch.setattr(session_lock, "_try_lock", no_locks)
     session_dir = str(tmp_path / "session")
@@ -193,11 +218,137 @@ def test_a_filesystem_that_cannot_lock_warns_once_and_continues(tmp_path, monkey
     with caplog.at_level(logging.WARNING, logger="telegram_archive.session_lock"):
         assert session_lock.hold_session_lock(session_dir) is False
         assert session_lock.hold_session_lock(session_dir) is False
-        session_lock.hold_session_lock_or_exit(session_dir)  # never exits for this
+        session_lock.hold_session_locks_or_exit([os.path.join(session_dir, "account")])  # never exits
 
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert "Running without the lock" in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [PermissionError(errno.EACCES, os.strerror(errno.EACCES)), _FakeWinError(5)],
+    ids=["EACCES", "winerror-5"],
+)
+def test_any_other_lock_error_refuses_to_start(tmp_path, monkeypatch, caplog, fresh_lock_state, error):
+    def broken(fd):
+        raise error
+
+    monkeypatch.setattr(session_lock, "_try_lock", broken)
+    session_dir = str(tmp_path / "session")
+
+    with pytest.raises(session_lock.SessionLockError) as raised:
+        session_lock.hold_session_lock(session_dir)
+    assert not isinstance(raised.value, session_lock.SessionLockHeld)
+    assert session_dir in str(raised.value)
+
+    with caplog.at_level(logging.ERROR, logger="telegram_archive.session_lock"), pytest.raises(SystemExit) as exited:
+        session_lock.hold_session_locks_or_exit([os.path.join(session_dir, "account")])
+    assert exited.value.code == 1
+    assert session_dir in caplog.text
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0,
+    reason="needs POSIX file modes and a user that is not root",
+)
+def test_a_lock_file_this_user_cannot_open_refuses_to_start(tmp_path, fresh_lock_state):
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    lock_file = session_dir / session_lock.LOCK_FILE_NAME
+    lock_file.touch()
+    lock_file.chmod(0)
+    try:
+        with pytest.raises(session_lock.SessionLockError, match=re.escape(str(session_dir))):
+            session_lock.hold_session_lock(str(session_dir))
+    finally:
+        lock_file.chmod(0o600)
+
+
+# The documented Python API builds its own client: it must take the lock too.
+_RUN_BACKUP = textwrap.dedent(
+    """
+    import asyncio, sys
+    import telegram_archive.telegram_backup as telegram_backup
+
+    class NoClient:
+        def __init__(self, *args, **kwargs):
+            print("CLIENT BUILT", flush=True)
+            raise SystemExit(3)
+
+    telegram_backup.TelegramClient = NoClient
+    from telegram_archive import Config, run_backup
+    from telegram_archive.session_lock import SessionLockHeld
+    try:
+        asyncio.run(run_backup(Config()))
+    except SessionLockHeld:
+        print("REFUSED", flush=True)
+        sys.exit(1)
+    """
+)
+
+
+def test_run_backup_refuses_while_another_process_holds_the_lock(tmp_path):
+    session_dir = str(tmp_path / "session")
+    holder = _start_holder(session_dir)
+    try:
+        out = subprocess.run(
+            [sys.executable, "-c", _RUN_BACKUP],
+            cwd=REPO_ROOT,
+            env=_env(tmp_path, session_dir),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert "REFUSED" in out.stdout, (out.stdout, out.stderr[-2000:])
+        assert "CLIENT BUILT" not in out.stdout
+    finally:
+        _stop(holder)
+
+
+# scripts/auth_noninteractive.py, parked inside connect() while it holds its lock.
+_PARKED_SCRIPT = textwrap.dedent(
+    """
+    import asyncio, sys
+    import scripts.auth_noninteractive as script
+
+    class ParkedClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def connect(self):
+            print("ready", flush=True)
+            await asyncio.get_running_loop().run_in_executor(None, sys.stdin.read)
+            raise SystemExit(0)
+
+    script.TelegramClient = ParkedClient
+    sys.argv = ["auth_noninteractive.py", "send"]
+    asyncio.run(script.main())
+    """
+)
+
+
+def test_a_nested_session_name_gives_the_script_and_the_scheduler_one_lock(tmp_path):
+    session_dir = str(tmp_path / "session")
+    env = _env(tmp_path, session_dir, SESSION_NAME="work/account")
+    script = _python(_PARKED_SCRIPT, env=env)
+    try:
+        first = script.stdout.readline().strip()
+        assert first == "ready", (first, script.stderr.read() if script.poll() is not None else "")
+        # The lock lives in the folder that holds the .session file.
+        assert os.path.exists(os.path.join(session_dir, "work", session_lock.LOCK_FILE_NAME))
+        second = subprocess.run(
+            [sys.executable, "-m", "telegram_archive", "schedule"],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        assert second.returncode == 1
+        assert "Another Telegram Archive process is using the session folder" in second.stdout + second.stderr
+    finally:
+        _stop(script)
 
 
 # --- Interoperability with Rust's std::fs::File::try_lock(), which v10 uses ---

@@ -620,7 +620,7 @@ await run_backup(config, client=None, *, account_id=None)
 
 A coroutine that returns `None`.
 
-- Without `client`, it backs up every configured account in turn, each with its own session file. With one account, an error propagates. With several, it logs a failing account by its index and continues with the others. It raises `RuntimeError("all N configured accounts failed to back up")` only when every account failed.
+- Without `client`, it backs up every configured account in turn, each with its own session file. Each session's lock is taken first, as the commands do ([One client per session](../getting-started/telegram-login.md#one-client-per-session)). While another process holds it, the account fails with `SessionLockHeld`. With one account, an error propagates. With several, it logs a failing account by its index and continues with the others. It raises `RuntimeError("all N configured accounts failed to back up")` only when every account failed.
 - With `client`, an already connected and authorized Telethon `TelegramClient`, it backs up only that client's account.
 
 Unlike the `backup` command, it does not run the one-time move of `media/_shared`. It runs no gap-fill and starts no listener.

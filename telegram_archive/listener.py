@@ -84,6 +84,7 @@ from .message_utils import (
     utcnow_naive,
 )
 from .realtime import NotificationType, RealtimeNotifier
+from .session_lock import hold_session_lock_for
 from .telegram_backup import (
     _cache_telegram_video_thumb,
     _pre_generate_thumbnail,
@@ -588,6 +589,8 @@ class TelegramListener:
             logger.info("Connected")
         else:
             # Create new client
+            # Every client that owns a session holds its lock (library callers too).
+            hold_session_lock_for(self.account.session_path)
             logger.info(f"Using Telethon session database: {self.account.session_path}.session")
             self.client = TelegramClient(
                 self.account.session_path,
@@ -2742,9 +2745,9 @@ async def main() -> None:
     try:
         config = Config()
         setup_logging(config)
-        from .session_lock import hold_session_lock_or_exit
+        from .session_lock import hold_session_locks_or_exit
 
-        hold_session_lock_or_exit(config.session_dir)
+        hold_session_locks_or_exit(account.session_path for account in config.accounts)
         config.log_summary()
         config.log_listener_summary()
 
