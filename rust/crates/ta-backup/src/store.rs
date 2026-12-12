@@ -296,7 +296,7 @@ impl Tx {
         // Writers for this account are serialized, but their buffered snapshots
         // can arrive out of order. A count change already records the observation
         // in history. Only no-ops need a separate per-message watermark.
-        let key = format!("reaction_observed_us:{a}:{chat}:{id}");
+        let key = format!("{}{id}", crate::reaction_prefix(a, chat));
         let at = now.and_utc().timestamp_micros();
         let parent: Option<(Option<i64>,)> = rows!(
             self,
@@ -399,7 +399,26 @@ impl Tx {
             }
         }
         if !changed {
-            self.meta(&key, &at.to_string()).await?;
+            // SQLite holds the writer lock. On PostgreSQL a concurrent purge
+            // can delete the parent since our first read. Take the same key
+            // lock an FK would take, or skip the write if the parent is gone.
+            match self {
+                Self::Lite(_) => self.meta(&key, &at.to_string()).await?,
+                Self::Pg(c) => {
+                    sqlx::query(
+                        "INSERT INTO metadata(key,value)
+                         SELECT $1,$2 FROM messages WHERE account_id=$3 AND chat_id=$4 AND id=$5
+                         FOR KEY SHARE ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    )
+                    .bind(&key)
+                    .bind(at.to_string())
+                    .bind(a)
+                    .bind(chat)
+                    .bind(id)
+                    .execute(&mut **c)
+                    .await?;
+                }
+            }
         } else if watermark.is_some() {
             run!(self, "DELETE FROM metadata WHERE key=$1", &key);
         }

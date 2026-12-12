@@ -21,6 +21,7 @@
       {"kind": "edit", "id": 1, "text": "Late edit", "edit_date": "2025-01-01T01:01:00Z"},
       {"kind": "reaction", "id": 1, "emoji": "👍", "count": 1},
       {"kind": "reaction", "id": 1, "emoji": "👍", "count": 2},
+      {"kind": "reaction", "id": 5, "emoji": "✨", "count": 3},
       {"kind": "delete", "id": 4}
     ]},
     {"name": "overlap", "now": "2025-01-02T04:00:00Z", "through": 6},

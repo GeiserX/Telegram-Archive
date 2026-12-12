@@ -16,7 +16,11 @@ version 1 backup parity harness. It never opens a Telegram session.
    Return `Error::Interrupted` for cooperative cancellation. Supply UTC
    timestamps without a time zone. A history message with `reactions: None`
    leaves reactions unchanged. `Some(vec![])` clears them.
-3. Call `Archive::sweep` with the observation time and a nonzero batch size.
+   For a buffered transport, record UTC once when each history page arrives,
+   before enrichment. Return that stamp from `Client::history_observed_at`
+   for every message from the page. The default reads UTC on delivery and
+   is suitable for unbuffered results. Replay returns the step clock.
+3. Call `Archive::sweep` with the sweep start time and a nonzero batch size.
    Run one sweep per archive at a time. Each batch commits messages, media
    records, reactions and the high-water mark together. Sender observations
    and completed files can outlive an interrupted batch. No database
@@ -29,6 +33,9 @@ version 1 backup parity harness. It never opens a Telegram session.
    timestamp in `reaction_history`. Unchanged and empty observations that
    produce no change use one `reaction_observed_us:<account>:<chat>:<message>`
    metadata key (UTC microseconds since the Unix epoch) until the next change.
+   Delete the matching keys after deleting the chat's messages, before
+   committing the purge. Bind `reaction_prefix(account, chat)` to
+   `PURGE_REACTION_OBSERVATIONS` in the same transaction.
 
 ## Replay and tests
 
