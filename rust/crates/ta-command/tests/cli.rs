@@ -1,0 +1,737 @@
+use futures_executor::block_on;
+use std::{fs, path::Path};
+use ta_command::*;
+use tempfile::{TempDir, tempdir};
+
+const BIN: &str = "telegram-archive";
+
+#[derive(Default)]
+struct Recorder {
+    calls: Vec<String>,
+    unhealthy: bool,
+    rows: u64,
+    flood: Option<u64>,
+}
+
+impl Recorder {
+    fn record(&mut self, s: impl Into<String>) -> HandlerResult {
+        self.calls.push(s.into());
+        Ok(())
+    }
+}
+
+impl Handlers for Recorder {
+    async fn migrate(&mut self, env: &Environment) -> HandlerResult {
+        self.record(format!(
+            "migrate {}",
+            env.get("DATABASE_PATH").unwrap_or("default")
+        ))
+    }
+    async fn reset_chat_sync_cursor(&mut self, env: &Environment, id: i64) -> HandlerResult<u64> {
+        for key in ["DOWNLOAD_MEDIA", "SYNC_DELETIONS_EDITS", "VERIFY_MEDIA"] {
+            assert_eq!(env.get(key), Some("false"));
+        }
+        assert_eq!(env.get("CHAT_IDS").unwrap(), id.to_string());
+        self.record(format!("reset {id}"))?;
+        Ok(self.rows)
+    }
+    async fn migrate_shared_media(&mut self, _: Context<'_>) -> HandlerResult {
+        self.record("layout")
+    }
+    async fn auth(&mut self, ctx: Context<'_>, qr: bool) -> HandlerResult {
+        self.record(format!("auth {qr} {}", ctx.config.accounts.len()))
+    }
+    async fn backup(&mut self, ctx: Context<'_>) -> HandlerResult {
+        if let Some(ids) = ctx.env.get("CHAT_IDS") {
+            assert!(!ctx.config.media.download_media);
+            assert!(!ctx.config.verify_media);
+            assert!(!ctx.config.sync_deletions_edits);
+            assert!(ctx.config.filters.chat_ids.contains(&ids.parse().unwrap()));
+        }
+        self.record("backup")
+    }
+    async fn schedule(&mut self, _: Context<'_>) -> HandlerResult {
+        self.record("schedule")
+    }
+    async fn listener(&mut self, _: Context<'_>) -> HandlerResult {
+        self.record("listener")
+    }
+    async fn export(&mut self, _: Context<'_>, a: Export, w: Window) -> HandlerResult {
+        self.record(format!(
+            "export {} {:?} {:?} {:?}",
+            a.output,
+            a.chat_id,
+            w.start.is_some(),
+            w.end.is_some()
+        ))
+    }
+    async fn export_chat(
+        &mut self,
+        _: Context<'_>,
+        a: ExportChat,
+        _: Window,
+        html: Option<Html>,
+    ) -> HandlerResult {
+        self.record(format!(
+            "chat {} {:?} {} {} {}",
+            a.chat,
+            a.account,
+            html.is_some(),
+            a.output.unwrap_or_default(),
+            a.force
+        ))
+    }
+    async fn stats(&mut self, _: Context<'_>) -> HandlerResult {
+        self.record("stats")
+    }
+    async fn status(&mut self, _: Context<'_>, json: bool) -> HandlerResult<bool> {
+        self.record(format!("status {json}"))?;
+        Ok(!self.unhealthy)
+    }
+    async fn check_media(
+        &mut self,
+        _: Context<'_>,
+        repair: bool,
+        id: Option<i64>,
+    ) -> HandlerResult<MediaReport> {
+        self.record(format!("media {repair} {id:?}"))?;
+        Ok(MediaReport {
+            missing_files: 1,
+            ..Default::default()
+        })
+    }
+    async fn list_chats(&mut self, _: Context<'_>) -> HandlerResult {
+        self.record("list")
+    }
+    async fn import(&mut self, _: Context<'_>, a: Import) -> HandlerResult {
+        self.record(format!(
+            "import {} {:?} {} {} {}",
+            a.path, a.chat_id, a.dry_run, a.skip_media, a.merge
+        ))
+    }
+    async fn fill_gaps(&mut self, ctx: Context<'_>, id: Option<i64>) -> HandlerResult {
+        self.record(format!("gaps {id:?} {}", ctx.config.gap_threshold))
+    }
+    async fn merge(&mut self, _: Context<'_>, a: Merge) -> HandlerResult {
+        self.record(format!(
+            "merge {} {:?} {:?} {} {}",
+            a.source, a.source_media, a.account, a.add_missing_parents, a.dry_run
+        ))
+    }
+    async fn reclassify_round_videos(
+        &mut self,
+        _: Context<'_>,
+        id: Option<i64>,
+        dry: bool,
+    ) -> HandlerResult {
+        self.record(format!("round {id:?} {dry}"))
+    }
+    async fn backfill_details(
+        &mut self,
+        _: Context<'_>,
+        id: Option<i64>,
+        apply: bool,
+    ) -> HandlerResult<Option<u64>> {
+        self.record(format!("details {id:?} {apply}"))?;
+        Ok(self.flood)
+    }
+}
+
+struct Fixture {
+    root: TempDir,
+    env: Environment,
+    handler: Recorder,
+}
+
+impl Fixture {
+    fn new(extra: &[(&str, &str)]) -> Self {
+        let root = tempdir().unwrap();
+        let backup = root.path().join("backups");
+        let session = root.path().join("session");
+        let env = Environment::from_map(
+            [
+                ("BACKUP_PATH", backup.to_str().unwrap()),
+                ("SESSION_DIR", session.to_str().unwrap()),
+            ]
+            .into_iter()
+            .chain(extra.iter().copied()),
+        );
+        Self {
+            root,
+            env,
+            handler: Recorder::default(),
+        }
+    }
+    fn capture(&mut self, name: &str, args: &[&str]) -> (u8, String, String) {
+        let (mut out, mut err) = (vec![], vec![]);
+        let code = block_on(run(
+            name,
+            args.iter().copied(),
+            &mut self.env,
+            &mut self.handler,
+            &mut out,
+            &mut err,
+        ));
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+    fn expect(&mut self, name: &str, args: &[&str], code: u8) -> (String, String) {
+        let (got, out, err) = self.capture(name, args);
+        assert_eq!(got, code, "{name} {args:?}: {out} {err}");
+        (out, err)
+    }
+}
+
+const LOGIN: &[(&str, &str)] = &[
+    ("TELEGRAM_API_ID", "42"),
+    ("TELEGRAM_API_HASH", "fixture"),
+    ("TELEGRAM_PHONE", "fixture-phone"),
+];
+
+#[test]
+fn dispatch_every_command() {
+    let mut f = Fixture::new(LOGIN);
+    f.handler.rows = 2;
+    for (input, expected) in [
+        ("auth --qr", "auth true 1"),
+        ("backup", "layout,backup"),
+        ("schedule", "layout,schedule"),
+        (
+            "export -o - -c -10 -s 2026-01-01 -e 2026-02-01 --changed-since 2026-01-04",
+            "export - Some(-10) true true",
+        ),
+        (
+            "export-chat --chat=-ref --format html --account 4 --media gif,file --max-file-mb 3900 --no-players --from 2026-01-01 --to 2026-01-01 --changed-since 2026-01-01 -o chat.zip --force",
+            "chat -ref Some(4) true chat.zip true",
+        ),
+        ("stats", "stats"),
+        ("status --json", "status true"),
+        ("check-media --repair -c -8", "media true Some(-8)"),
+        ("list-chats", "list"),
+        (
+            "import -p ./folder --chat-id -123 --dry-run --skip-media --merge",
+            "import ./folder Some(-123) true true true",
+        ),
+        ("fill-gaps -c -50 -t 0", "gaps Some(-50) 0"),
+        ("migrate", "migrate default"),
+        (
+            "merge --source db --source-media media --account 04 --add-missing-parents --dry-run",
+            r#"merge db Some("media") Some("04") true true"#,
+        ),
+        (
+            "reclassify-round-videos -c -80 --dry-run",
+            "round Some(-80) true",
+        ),
+        (
+            "backfill-details --chat-id=+1_000 --apply",
+            "details Some(1000) true",
+        ),
+        (
+            "backfill-topics -c -1001234567890",
+            "reset -1001234567890,layout,backup",
+        ),
+    ] {
+        f.handler.calls.clear();
+        let (out, err) = f.expect(BIN, &input.split_whitespace().collect::<Vec<_>>(), 0);
+        assert_eq!(f.handler.calls.join(","), expected, "{input}");
+        assert!(!err.contains("fixture"));
+        if input == "migrate" {
+            assert_eq!(out, "Database schema is up to date.\n");
+        }
+    }
+}
+
+#[test]
+fn help_and_legacy_aliases_are_lazy() {
+    let mut f = Fixture::new(&[("TELEGRAM_API_ID", "malformed")]);
+    let (root, err) = f.expect(BIN, &[], 0);
+    assert!(root.contains("usage: telegram-archive"), "{root}");
+    assert!(err.is_empty());
+    for name in [
+        "telegram_archive",
+        "telegram_archive.__main__",
+        "src",
+        "src.__main__",
+    ] {
+        let (out, err) = f.expect(name, &["--help"], 0);
+        assert_eq!(out, root);
+        assert_eq!(
+            err.matches("the 'src' module name is deprecated").count(),
+            usize::from(name.starts_with("src"))
+        );
+    }
+    for cmd in [
+        "auth",
+        "backup",
+        "schedule",
+        "export",
+        "export-chat",
+        "stats",
+        "status",
+        "check-media",
+        "list-chats",
+        "import",
+        "fill-gaps",
+        "backfill-topics",
+        "migrate",
+        "merge",
+        "reclassify-round-videos",
+        "backfill-details",
+    ] {
+        assert!(root.contains(cmd));
+        for flag in ["-h", "--help"] {
+            let (out, err) = f.expect(BIN, &[cmd, flag], 0);
+            assert!(
+                out.contains(&format!("usage: telegram-archive {cmd}")),
+                "{out}"
+            );
+            assert!(err.is_empty());
+        }
+    }
+    let (_, err) = f.expect("src", &["no-such-command"], 2);
+    assert!(err.contains("invalid choice"), "{err}");
+    assert!(!f.root.path().join("backups").exists());
+    assert!(f.handler.calls.is_empty());
+}
+
+#[test]
+fn parser_errors_precede_configuration() {
+    let mut f = Fixture::new(&[]);
+    for input in [
+        "help",
+        "--version",
+        "backup --data-dir .",
+        "listener",
+        "config",
+        "viewer",
+        "exp",
+        "auth --qr=no",
+        "status -j",
+        "export",
+        "export -o",
+        "export --output - -c 1__0",
+        "export-chat",
+        "export-chat --chat -ref",
+        "export-chat --chat a --format pdf",
+        "export-chat --chat x --account label",
+        "export-chat --cha x",
+        "import",
+        "merge",
+        "backfill-topics",
+        "fill-gaps --threshold one",
+    ] {
+        let (out, err) = f.expect(BIN, &input.split_whitespace().collect::<Vec<_>>(), 2);
+        assert!(out.is_empty());
+        assert!(err.contains("usage:") && err.contains("error:"), "{err}");
+    }
+    assert!(f.handler.calls.is_empty());
+    assert!(!f.root.path().join("backups").exists());
+}
+
+#[test]
+fn aliases_repeats_and_defaults() {
+    let mut f = Fixture::new(LOGIN);
+    for (input, expected) in [
+        ("auth", "auth false 1"),
+        ("auth --q --qr", "auth true 1"),
+        ("status", "status false"),
+        (
+            "export --out a -ob --chat-id 1 -c-3",
+            "export b Some(-3) false false",
+        ),
+        ("export-chat --chat -10042", "chat -10042 None false  false"),
+        ("import --pa dir", "import dir None false false false"),
+        ("merge --source db", "merge db None None false false"),
+        ("fill-gaps", "gaps None 50"),
+        ("fill-gaps --thres 4 -t -2", "gaps None -2"),
+        ("backfill-details", "details None false"),
+        ("reclassify-round-videos", "round None false"),
+    ] {
+        f.expect(BIN, &input.split_whitespace().collect::<Vec<_>>(), 0);
+        assert_eq!(f.handler.calls.last().unwrap(), expected);
+    }
+}
+
+#[test]
+fn data_dir_precedence_and_creation() {
+    let mut f = Fixture::new(&[("DB_PATH", "fixed"), ("DATABASE_PATH", "explicit")]);
+    let dir = f
+        .root
+        .path()
+        .join("nested")
+        .join("absent")
+        .join("..")
+        .join("data");
+    let text = dir.to_str().unwrap();
+    f.expect(BIN, &["--data-dir", text, "export", "-h"], 0);
+    f.expect(BIN, &["--data-dir", text, "import"], 2);
+    assert!(!f.root.path().join("nested").exists());
+    f.expect(BIN, &["--data", text], 0);
+    let resolved = f.root.path().canonicalize().unwrap().join("nested/data");
+    for (key, sub) in [("BACKUP_PATH", "backups"), ("SESSION_DIR", "session")] {
+        assert_eq!(Path::new(f.env.get(key).unwrap()), resolved.join(sub));
+        assert!(resolved.join(sub).is_dir());
+    }
+    assert_eq!(f.env.get("DB_PATH"), Some("fixed"));
+    assert_eq!(f.env.get("DATABASE_PATH"), Some("explicit"));
+    f.expect(BIN, &["--data-dir", ""], 0);
+    assert_eq!(
+        Path::new(f.env.get("BACKUP_PATH").unwrap()),
+        resolved.join("backups")
+    );
+    let file = f.root.path().join("file");
+    fs::write(&file, "").unwrap();
+    f.expect(BIN, &["--data-dir", file.to_str().unwrap(), "migrate"], 1);
+    assert!(f.handler.calls.is_empty());
+}
+
+#[test]
+fn migration_skips_config_but_sees_dotenv_and_cli_overrides() {
+    let mut f = Fixture::new(&[("EMPTY", ""), ("TELEGRAM_API_ID", "bad")]);
+    let dir = f.root.path().join("child");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        f.root.path().join(".env"),
+        r#"
+# fixture only
+BACKUP_PATH=ignored
+export STEM="db name"
+DATABASE_PATH='${BACKUP_PATH}/${STEM}.sqlite'
+EMPTY=value
+REFERENCE=${EMPTY:-fallback} # masked
+FALLBACK=${UNSET:-yes}
+"#,
+    )
+    .unwrap();
+    f.env = f.env.with_dotenv_from(&dir);
+    f.expect(BIN, &["--help"], 0);
+    assert_eq!(f.env.get("STEM"), None);
+    f.expect(BIN, &["--data-dir", dir.to_str().unwrap(), "migrate"], 0);
+    assert_eq!(f.env.get("EMPTY"), Some(""));
+    assert_eq!(f.env.get("REFERENCE"), Some(""));
+    assert_eq!(f.env.get("FALLBACK"), Some("yes"));
+    assert_eq!(
+        f.handler.calls,
+        [format!(
+            "migrate {}/backups/db name.sqlite",
+            dir.canonicalize().unwrap().display()
+        )]
+    );
+    f.expect(BIN, &["stats"], 1);
+    assert_eq!(f.handler.calls.len(), 1);
+}
+
+#[test]
+fn direct_modules_and_restricted_export_parser() {
+    let mut f = Fixture::new(LOGIN);
+    for (name, call) in [
+        ("src.setup_auth", "auth false 1"),
+        ("telegram_archive.telegram_backup", "backup"),
+        ("src.scheduler", "schedule"),
+        ("telegram_archive.listener", "listener"),
+    ] {
+        let (_, err) = f.expect(name, &["--qr"], 0);
+        assert_eq!(f.handler.calls.last().unwrap(), call);
+        assert_eq!(
+            err.contains("ENABLE_LISTENER enabled"),
+            matches!(call, "listener" | "schedule")
+        );
+    }
+    let (help, _) = f.expect("src.export_backup", &[], 0);
+    assert!(help.contains("export") && help.contains("list-chats") && help.contains("stats"));
+    assert!(!help.contains("--data-dir"));
+    for argv in [
+        &["--data-dir", "data", "stats"][..],
+        &["auth"],
+        &["export-chat", "--chat", "a"],
+    ] {
+        f.expect("src.export_backup", argv, 2);
+    }
+    f.expect("src.export_backup", &["export", "-o", "out"], 0);
+    assert_eq!(
+        f.handler.calls.last().unwrap(),
+        "export out None false false"
+    );
+    f.expect("telegram_archive.export_backup", &["list-chats"], 0);
+    f.expect("src.export_backup", &["stats"], 0);
+    let (_, err) = f.expect("src.config", &[], 0);
+    assert!(err.contains("Phone configured: True"));
+    assert!(!err.contains("fixture-phone"));
+    let mut invalid = Fixture::new(&[("CHAT_TYPES", "invalid")]);
+    let (out, _) = invalid.expect("telegram_archive.config", &[], 0);
+    assert!(out.contains("Configuration error:"));
+    let mut off = Fixture::new(&[LOGIN, &[("ENABLE_LISTENER", "false")]].concat());
+    off.expect("src.listener", &[], 0);
+    assert_eq!(off.handler.calls, ["listener"]);
+}
+
+#[test]
+fn validate_credentials_only_on_telegram_paths() {
+    let mut f = Fixture::new(&[]);
+    for cmd in [
+        "auth",
+        "backup",
+        "schedule",
+        "reclassify-round-videos",
+        "backfill-details",
+        "fill-gaps",
+    ] {
+        f.expect(BIN, &[cmd], 1);
+    }
+    f.expect("src.listener", &[], 1);
+    assert!(f.handler.calls.is_empty());
+    for cmd in ["stats", "list-chats", "status"] {
+        f.expect(BIN, &[cmd], 0);
+    }
+    f.expect(BIN, &["merge", "--source", "x"], 0);
+    let mut invalid = Fixture::new(&[("ENABLE_LISTENER", "sometimes")]);
+    let (_, err) = invalid.expect(BIN, &["stats"], 1);
+    assert!(err.contains("ENABLE_LISTENER"));
+    let (_, err) = invalid.expect(BIN, &["check-media"], 1);
+    assert!(!err.contains("ENABLE_LISTENER"));
+    let mut indexed = Fixture::new(&[
+        ("TG_ACCOUNT_1_API_ID", "1"),
+        ("TG_ACCOUNT_1_API_HASH", "fixture"),
+        ("TG_ACCOUNT_1_PHONE_NUMBER", "fixture-phone"),
+    ]);
+    indexed.expect(BIN, &["auth"], 0);
+    let mut missing = Fixture::new(&[("TG_ACCOUNT_1_LABEL", "fixture-label")]);
+    let (_, err) = missing.expect(BIN, &["status"], 1);
+    assert!(!err.contains("fixture-label"));
+    assert!(missing.handler.calls.is_empty());
+}
+
+#[test]
+fn topic_reset_is_before_validation_and_stops_on_no_match() {
+    let mut f = Fixture::new(&[
+        ("VERIFY_MEDIA", "true"),
+        ("DOWNLOAD_MEDIA", "true"),
+        ("BATCH_SIZE", "bad"),
+    ]);
+    let (out, _) = f.expect(BIN, &["backfill-topics", "-c", "-5"], 1);
+    assert!(out.contains("not in the archive"));
+    f.handler.rows = 1;
+    let (_, err) = f.expect(BIN, &["backfill-topics", "-c", "-6"], 1);
+    assert!(err.contains("BATCH_SIZE"));
+    assert_eq!(f.handler.calls, ["reset -5", "reset -6"]);
+    assert_eq!(f.env.get("CHAT_IDS"), Some("-6"));
+}
+
+#[test]
+fn missing_handler_never_claims_success() {
+    struct Empty;
+    impl Handlers for Empty {}
+    let mut f = Fixture::new(LOGIN);
+    for args in [
+        &["migrate"][..],
+        &["stats"],
+        &["backup"],
+        &["backfill-topics", "-c", "10"],
+    ] {
+        let (mut out, mut err) = (vec![], vec![]);
+        let code = block_on(run(
+            BIN,
+            args.iter().copied(),
+            &mut f.env,
+            &mut Empty,
+            &mut out,
+            &mut err,
+        ));
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(String::from_utf8(err).unwrap().contains("unavailable"));
+    }
+}
+
+#[test]
+fn health_and_partial_report_exit_codes() {
+    let mut f = Fixture::new(LOGIN);
+    f.handler.unhealthy = true;
+    f.expect(BIN, &["status", "--json"], 1);
+    f.expect(BIN, &["check-media"], 1);
+    f.expect(BIN, &["check-media", "--repair"], 0);
+    f.handler.flood = Some(2);
+    f.expect(BIN, &["backfill-details"], 1);
+    f.handler.flood = Some(0);
+    f.expect(BIN, &["backfill-details", "--apply"], 0);
+    let report = MediaReport {
+        media_root_not_visible: true,
+        ..Default::default()
+    };
+    assert!(report.failed(true) && report.failed(false));
+    let report = MediaReport {
+        recover_failed: 1,
+        ..Default::default()
+    };
+    assert!(report.failed(true) && !report.failed(false));
+    let report = MediaReport {
+        truncated: 1,
+        ..Default::default()
+    };
+    assert!(!report.failed(true) && report.failed(false));
+}
+
+#[test]
+fn export_error_codes_and_boundaries() {
+    let mut f = Fixture::new(&[]);
+    for pair in [
+        ["--end-date", "2026-02-29"],
+        ["--start-date", "2025-01-01T10:00"],
+        ["--changed-since", ""],
+        ["--changed-since", "0001-01-01T00:00:00+01:00"],
+    ] {
+        f.expect(BIN, &["export", "-o", "-", pair[0], pair[1]], 1);
+    }
+    for options in [
+        &["--media", ""][..],
+        &["--max-file-mb", "1"],
+        &["--no-players"],
+        &["--format", "html", "-o", "-"],
+        &["--format", "html", "--media", "Photo"],
+        &["--format", "html", "--max-file-mb", "0"],
+        &["--format", "html", "--max-file-mb", "3901"],
+        &["--format", "html", "--max-file-mb", "00001"],
+        &["--format", "html", "--max-file-mb", "+1"],
+        &["--changed-since", "bad"],
+        &["--from", "2025-02-29"],
+        &["--to", " yesterday "],
+        &["--from", "2026-01-02", "--to", "2026-01-01"],
+    ] {
+        let (_, err) = f.expect(
+            BIN,
+            &[&["export-chat", "--chat", "name"][..], options].concat(),
+            2,
+        );
+        assert!(err.contains("Export refused:"), "{err}");
+    }
+    assert!(f.handler.calls.is_empty());
+    f.expect(BIN, &["export-chat", "--chat", "x", "--output", "-"], 0);
+    f.expect(
+        BIN,
+        &["export", "-o", "-", "-s", "2025-2-1", "-e", "2025-1-1"],
+        0,
+    );
+}
+
+#[test]
+fn single_chat_normalizes_dates_and_html_options() {
+    let Some(Command::ExportChat(args)) = parse([
+        "export-chat",
+        "--chat",
+        "x",
+        "--from",
+        "2026-01-01T01:30:00+02:00",
+        "--to",
+        "2026-01-01",
+        "--changed-since",
+        " 2025-02-03 12:15:00Z ",
+        "--format",
+        "html",
+        "--media",
+        "gif, file,,gif ",
+        "--no-players",
+        "--max-file-mb",
+        "0001",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    let window = args.window().unwrap();
+    let start = window.start.unwrap();
+    assert_eq!(start.date().to_string(), "2025-12-31");
+    assert_eq!(start.as_hms(), (23, 30, 0));
+    assert_eq!(window.end.unwrap().date().to_string(), "2026-01-02");
+    assert_eq!(window.changed_since.unwrap().as_hms(), (12, 15, 0));
+    let html = args.html().unwrap().unwrap();
+    assert_eq!(html.media.into_iter().collect::<Vec<_>>(), ["file", "gif"]);
+    assert_eq!(html.max_file_bytes, 1024 * 1024);
+    assert!(!html.players);
+    let Some(Command::ExportChat(args)) = parse([
+        "export-chat",
+        "--chat",
+        "@fixture",
+        "--format",
+        "html",
+        "--to",
+        "9999-12-31",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!()
+    };
+    let html = args.html().unwrap().unwrap();
+    assert_eq!(html.max_file_bytes, 50 * 1024 * 1024);
+    assert!(html.players && html.media.is_empty());
+    assert_eq!(
+        args.window().unwrap().end.unwrap().as_hms_micro(),
+        (23, 59, 59, 999999)
+    );
+}
+
+#[test]
+fn argparse_option_boundaries() {
+    let mut f = Fixture::new(&[]);
+    for args in [
+        &["--bad", "--help"][..],
+        &["export", "--wat", "-h"],
+        &["merge", "--source", "1", "--he"],
+        &["export", "-o", "-", "--help"],
+    ] {
+        let (out, _) = f.expect(BIN, args, 0);
+        assert!(out.contains("usage:"));
+    }
+    f.expect(BIN, &["--"], 2);
+    f.expect(BIN, &["stats", "--"], 2);
+    f.expect(BIN, &["--data-dir", "--", "stats"], 2);
+    f.expect(BIN, &["--", "stats"], 0);
+    f.expect(BIN, &["export", "--out", "-1a", "-c", "-1_000"], 0);
+    assert_eq!(
+        f.handler.calls,
+        ["stats", "export -1a Some(-1000) false false"]
+    );
+    let Some(Command::Export(args)) = parse(["export", "-o", "-", "-c", "9223372036854775808"])
+        .unwrap()
+        .command
+    else {
+        panic!()
+    };
+    assert_eq!(
+        args.chat_id.as_ref().unwrap().to_string(),
+        "9223372036854775808"
+    );
+    assert!(optional_id(args.chat_id.as_ref()).is_err());
+    assert_eq!(optional_id(None).unwrap(), None);
+}
+
+#[test]
+fn disabled_dotenv_and_repeated_startup() {
+    let mut f = Fixture::new(&[("PYTHON_DOTENV_DISABLED", "yes")]);
+    let path = f.root.path().join(".env");
+    fs::write(&path, "DELETION_MODE=bad").unwrap();
+    f.env = f.env.with_dotenv_from(f.root.path());
+    f.expect(BIN, &["status"], 0);
+    assert_eq!(f.env.get("DELETION_MODE"), None);
+    let mut f = Fixture::new(&[]);
+    let path = f.root.path().join(".env");
+    fs::write(
+        &path,
+        "DEVICE=synthetic\nTELEGRAM_DEVICE_MODEL=\"${DEVICE} # model\"\nLOG_LEVEL=WARNING\n",
+    )
+    .unwrap();
+    f.env = f.env.with_dotenv_from(f.root.path());
+    let (_, err) = f.expect(BIN, &["status"], 0);
+    assert!(err.is_empty());
+    assert_eq!(
+        f.env.get("TELEGRAM_DEVICE_MODEL"),
+        Some("synthetic # model")
+    );
+    fs::write(&path, "DELETION_MODE=bad").unwrap();
+    f.expect(BIN, &["status"], 0);
+    assert_eq!(f.env.get("DELETION_MODE"), None);
+}
