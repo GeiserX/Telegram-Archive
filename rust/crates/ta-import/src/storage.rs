@@ -1,0 +1,211 @@
+use crate::{Message, Result, media::Media};
+use std::collections::HashMap;
+
+pub const DEFAULT_ACCOUNT_ID: i64 = 1;
+
+/// A trusted login may adopt the migrated account. Never pass an untrusted
+/// export owner here. The exporter cannot establish account ownership.
+pub trait Accounts {
+    /// Lowest matching archive id, if multiple rows already exist.
+    fn find_owner(&mut self, telegram_user_id: i64) -> Result<Option<i64>>;
+    fn set_label(&mut self, id: i64, label: &str) -> Result<()>;
+    /// Atomically set owner and label on row 1 only if its owner is NULL.
+    fn claim_default(&mut self, telegram_user_id: i64, label: &str) -> Result<bool>;
+    fn create_account(&mut self, telegram_user_id: i64, label: &str) -> Result<i64>;
+}
+
+pub fn ensure_account(
+    db: &mut impl Accounts,
+    telegram_user_id: i64,
+    env_index: usize,
+    label: &str,
+) -> Result<i64> {
+    if let Some(id) = db.find_owner(telegram_user_id)? {
+        db.set_label(id, label)?;
+        return Ok(id);
+    }
+    if env_index == 1 && db.claim_default(telegram_user_id, label)? {
+        return Ok(DEFAULT_ACCOUNT_ID);
+    }
+    db.create_account(telegram_user_id, label)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChatKey {
+    pub account_id: i64,
+    pub chat_id: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Names {
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub title: Option<String>,
+}
+
+impl Names {
+    pub(crate) fn blank(&self) -> bool {
+        [&self.first_name, &self.last_name, &self.title]
+            .into_iter()
+            .all(|name| name.as_deref().is_none_or(|s| s.trim().is_empty()))
+    }
+}
+
+/// Only Some fields are written on conflict. Never replace captured user
+/// names, usernames, account-deleted state or opaque chat references.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatPatch {
+    pub kind: Option<&'static str>,
+    pub first_name: Option<String>,
+    pub title: Option<String>,
+}
+
+impl ChatPatch {
+    pub fn new(kind: &str, name: Option<String>, existing: Option<&Names>) -> Self {
+        let mut patch = Self::default();
+        let fill = existing.is_none_or(Names::blank);
+        if kind == "html_export" {
+            if existing.is_none() {
+                patch.title = name;
+            }
+            return patch;
+        }
+        patch.kind = Some(match kind {
+            "personal_chat" | "bot_chat" | "saved_messages" => "private",
+            "private_group" => "group",
+            "private_supergroup" | "public_supergroup" => "supergroup",
+            "private_channel" | "public_channel" => "channel",
+            _ => "unknown",
+        });
+        if matches!(kind, "personal_chat" | "bot_chat") {
+            if fill {
+                patch.first_name = name;
+            }
+        } else if fill || name.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            patch.title = name;
+        }
+        patch
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncStatus {
+    pub last_message_id: i64,
+    pub message_count: usize,
+}
+
+/// Storage operations are synchronous and durable on return. Scope all rows
+/// by the supplied account and chat. Users are global, metadata keys already
+/// include account scope. Serialize imports per account.
+pub trait Storage {
+    fn metadata(&mut self, key: &str) -> Result<Option<String>>;
+    fn set_metadata(&mut self, key: &str, value: &str) -> Result<()>;
+    fn has_messages(&mut self, key: ChatKey) -> Result<bool>;
+    fn chat_names(&mut self, key: ChatKey) -> Result<Option<Names>>;
+    fn upsert_chat(&mut self, key: ChatKey, patch: ChatPatch) -> Result<()>;
+    fn user_names(&mut self, id: i64) -> Result<Option<Names>>;
+    fn set_first_name(&mut self, id: i64, name: &str) -> Result<()>;
+    /// Upsert by (account, chat, id), using [`Message::merge_into`] on
+    /// conflict. Skip unchanged rows. Keep any unrelated archive columns.
+    fn upsert_messages(&mut self, key: ChatKey, messages: Vec<Message>) -> Result<()>;
+    /// Return all rows for this message, irrespective of id or type.
+    fn media_rows(&mut self, key: ChatKey, message_id: i64) -> Result<Vec<Media>>;
+    /// Upsert by (account, opaque media id), retaining unrelated columns.
+    fn upsert_media(&mut self, key: ChatKey, row: Media) -> Result<()>;
+    /// Atomically advance only if the incoming cursor is strictly greater.
+    /// Add the supplied count exactly once when the cursor advances.
+    fn advance_sync(&mut self, key: ChatKey, progress: SyncStatus) -> Result<()>;
+}
+
+/// In-memory implementation for small imports, tests and adapter examples.
+/// A durable adapter is required for cross-process resume.
+#[derive(Default)]
+pub struct MemoryStore {
+    pub metadata: HashMap<String, String>,
+    pub chats: HashMap<ChatKey, (Option<&'static str>, Names)>,
+    pub users: HashMap<i64, Names>,
+    pub messages: HashMap<ChatKey, HashMap<i64, Message>>,
+    pub media: HashMap<(ChatKey, i64), Vec<Media>>,
+    pub sync: HashMap<ChatKey, SyncStatus>,
+}
+
+impl Storage for MemoryStore {
+    fn metadata(&mut self, key: &str) -> Result<Option<String>> {
+        Ok(self.metadata.get(key).cloned())
+    }
+
+    fn set_metadata(&mut self, key: &str, value: &str) -> Result<()> {
+        self.metadata.insert(key.into(), value.into());
+        Ok(())
+    }
+
+    fn has_messages(&mut self, key: ChatKey) -> Result<bool> {
+        Ok(self.messages.get(&key).is_some_and(|rows| !rows.is_empty()))
+    }
+
+    fn chat_names(&mut self, key: ChatKey) -> Result<Option<Names>> {
+        Ok(self.chats.get(&key).map(|(_, names)| names.clone()))
+    }
+
+    fn upsert_chat(&mut self, key: ChatKey, patch: ChatPatch) -> Result<()> {
+        let (kind, names) = self.chats.entry(key).or_default();
+        if patch.kind.is_some() {
+            *kind = patch.kind;
+        }
+        if patch.first_name.is_some() {
+            names.first_name = patch.first_name;
+        }
+        if patch.title.is_some() {
+            names.title = patch.title;
+        }
+        Ok(())
+    }
+
+    fn user_names(&mut self, id: i64) -> Result<Option<Names>> {
+        Ok(self.users.get(&id).cloned())
+    }
+
+    fn set_first_name(&mut self, id: i64, name: &str) -> Result<()> {
+        self.users.entry(id).or_default().first_name = Some(name.into());
+        Ok(())
+    }
+
+    fn upsert_messages(&mut self, key: ChatKey, messages: Vec<Message>) -> Result<()> {
+        let rows = self.messages.entry(key).or_default();
+        for message in messages {
+            if let Some(old) = rows.get_mut(&message.id) {
+                message.merge_into(old);
+            } else {
+                rows.insert(message.id, message);
+            }
+        }
+        Ok(())
+    }
+
+    fn media_rows(&mut self, key: ChatKey, message_id: i64) -> Result<Vec<Media>> {
+        Ok(self
+            .media
+            .get(&(key, message_id))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn upsert_media(&mut self, key: ChatKey, row: Media) -> Result<()> {
+        let rows = self.media.entry((key, row.message_id)).or_default();
+        if let Some(old) = rows.iter_mut().find(|m| m.id == row.id) {
+            *old = row;
+        } else {
+            rows.push(row);
+        }
+        Ok(())
+    }
+
+    fn advance_sync(&mut self, key: ChatKey, progress: SyncStatus) -> Result<()> {
+        let status = self.sync.entry(key).or_default();
+        if progress.last_message_id > status.last_message_id {
+            status.last_message_id = progress.last_message_id;
+            status.message_count += progress.message_count;
+        }
+        Ok(())
+    }
+}
