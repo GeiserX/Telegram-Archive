@@ -2,7 +2,7 @@
 name = "ta-import-store"
 edition = "2024"
 license = "GPL-3.0-or-later"
-version = "0.1.0"
+version.workspace = true
 publish = false
 
 [dependencies]

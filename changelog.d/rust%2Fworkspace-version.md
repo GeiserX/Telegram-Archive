@@ -1,0 +1,1 @@
+- Keep every native package on the workspace version.

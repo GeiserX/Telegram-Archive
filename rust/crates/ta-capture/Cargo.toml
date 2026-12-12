@@ -1,6 +1,6 @@
 [package]
 name = "ta-capture"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
