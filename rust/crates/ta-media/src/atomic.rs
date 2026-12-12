@@ -30,7 +30,12 @@ pub(crate) fn hash_file(file: &mut File) -> io::Result<String> {
         }
         digest.update(&chunk[..read]);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    // digest 0.11 output no longer implements LowerHex.
+    Ok(digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 pub fn is_strict_prefix(old: &Path, complete: &Path) -> io::Result<bool> {
