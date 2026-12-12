@@ -1,6 +1,6 @@
 {
   "id": "/",
-  "name": "Telegram Archive",
+  "name": "TG Archive",
   "short_name": "TG Archive",
   "description": "View your Telegram backup archive",
   "start_url": "/",

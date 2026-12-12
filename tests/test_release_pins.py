@@ -18,11 +18,12 @@ from telegram_archive import __version__
 
 REPO = Path(__file__).resolve().parent.parent
 
-# A drumsergio/telegram-archive[-viewer] reference immediately followed by a
-# tag. Bare-name references (Docker Hub URLs, badge links, image tables)
-# carry no ":" and are exempt by construction; every tagged reference in the
-# covered files is whitespace-delimited.
-PIN = re.compile(r"drumsergio/telegram-archive(?:-viewer)?:(\S+)")
+# A drumsergio/tg-archive[-viewer] or, before 10.0.0, drumsergio/telegram-archive[-viewer]
+# reference immediately followed by a tag. Bare-name references (Docker Hub
+# URLs, badge links, image tables) carry no ":" and are exempt by
+# construction; every tagged reference in the covered files is
+# whitespace-delimited.
+PIN = re.compile(r"drumsergio/(tg-archive|telegram-archive)(?:-viewer)?:(\S+)")
 
 PINNED_FILES = (
     "docker-compose.yml",
@@ -31,9 +32,13 @@ PINNED_FILES = (
 
 
 def _pins(name: str) -> list[tuple[str, int, str]]:
+    return [(name, lineno, tag) for name, lineno, _, tag in _named_pins(name)]
+
+
+def _named_pins(name: str) -> list[tuple[str, int, str, str]]:
     text = (REPO / name).read_text(encoding="utf-8")
     return [
-        (name, lineno, match.group(1))
+        (name, lineno, match.group(1), match.group(2))
         for lineno, line in enumerate(text.splitlines(), start=1)
         for match in PIN.finditer(line)
     ]
@@ -57,3 +62,19 @@ def test_legacy_migration_script_stays_on_a_python_image():
     pins = _pins("scripts/migrate-sqlite-to-postgres.py")
     assert len(pins) == 2
     assert {tag for _, _, tag in pins} == {"9.14.2"}
+
+
+def test_no_pin_asks_the_new_names_for_a_9x_image():
+    """The tg-archive names start at 10.0.0; a 9.x tag there does not exist."""
+    files = (*PINNED_FILES, "scripts/migrate-sqlite-to-postgres.py")
+    wrong = [
+        (path, lineno, tag)
+        for file in files
+        for path, lineno, repo, tag in _named_pins(file)
+        if repo == "tg-archive" and not re.match(r"(?:[1-9][0-9]+)\.", tag)
+    ]
+    assert not wrong, f"drumsergio/tg-archive has no image before 10.0.0: {wrong}"
+
+
+def test_legacy_migration_script_names_the_old_repository():
+    assert {repo for _, _, repo, _ in _named_pins("scripts/migrate-sqlite-to-postgres.py")} == {"telegram-archive"}

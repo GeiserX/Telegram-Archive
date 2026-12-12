@@ -3,7 +3,7 @@
 # the CLI, "python -m telegram_archive", the Python API import, and
 # "telegram-archive migrate" against a throwaway SQLite database.
 #
-# Usage: .github/scripts/package_smoke.sh dist/telegram_archive-<version>-py3-none-any.whl
+# Usage: .github/scripts/package_smoke.sh dist/tg_archive-<version>-py3-none-any.whl
 set -euo pipefail
 
 if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
@@ -19,7 +19,7 @@ trap 'rm -rf "$WORK"' EXIT
 uv venv --quiet --python 3.14 "$WORK/venv"
 uv pip install --quiet --python "$WORK/venv/bin/python" "$WHEEL"
 PY="$WORK/venv/bin/python"
-CLI="$WORK/venv/bin/telegram-archive"
+CLI="$WORK/venv/bin/tg-archive"
 
 # An empty working directory and no PYTHONPATH, so a checkout's
 # telegram_archive/ can never stand in for the installed package.

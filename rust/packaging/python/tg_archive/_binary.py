@@ -17,7 +17,7 @@ def binary_path():
     path = _PACKAGE / "_bin" / name
     if not path.is_file():
         raise FileNotFoundError(
-            f"{path} is missing. This telegram-archive install is incomplete; reinstall the wheel for this platform."
+            f"{path} is missing. This tg-archive install is incomplete; reinstall the wheel for this platform."
         )
     return path
 
@@ -28,7 +28,7 @@ def web_dir():
 
 
 def main(argv=None):
-    """Console script ``telegram-archive``: run the program with these arguments."""
+    """Console script ``tg-archive`` (and the bridge's ``telegram-archive``): run the program."""
     args = sys.argv[1:] if argv is None else list(argv)
     path = str(binary_path())
     env = dict(os.environ)
@@ -57,7 +57,7 @@ async def run_backup(config=None, client=None, *, account_id=None, env_file=None
     A live Telegram client cannot be passed to the native program; ``client``
     and ``account_id`` raise ``TypeError`` with the upgrade link.
     """
-    from telegram_archive._retired import UPGRADE_URL
+    from tg_archive._retired import UPGRADE_URL
 
     if client is not None or account_id is not None:
         raise TypeError(

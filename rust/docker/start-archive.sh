@@ -18,7 +18,7 @@ refuse() {
     exit 2
 }
 
-viewer_refusal="This image runs the backup. Run the viewer and its config commands from the telegram-archive-viewer image."
+viewer_refusal="This image runs the backup. Run the viewer and its config commands from the tg-archive-viewer image."
 
 unsupported_python() {
     refuse "Unsupported Python command. This image has no Python. Use telegram-archive <command>, or python -m telegram_archive <command>."

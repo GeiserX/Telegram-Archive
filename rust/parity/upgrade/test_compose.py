@@ -168,9 +168,9 @@ class ComposeTest(unittest.TestCase):
         self.viewer = self.blocks["telegram-viewer"]
 
     def test_images_are_the_release(self):
-        self.assertIn(f"image: drumsergio/telegram-archive:{VERSION}", self.backup[1])
-        self.assertIn(f"image: drumsergio/telegram-archive-viewer:{VERSION}", self.viewer[1])
-        pins = re.findall(r"drumsergio/telegram-archive(?:-viewer)?:(\S+)", self.compose)
+        self.assertIn(f"image: drumsergio/tg-archive:{VERSION}", self.backup[1])
+        self.assertIn(f"image: drumsergio/tg-archive-viewer:{VERSION}", self.viewer[1])
+        pins = re.findall(r"drumsergio/tg-archive(?:-viewer)?:(\S+)", self.compose)
         self.assertGreaterEqual(len(pins), 3)
         self.assertEqual(set(pins), {VERSION})
 

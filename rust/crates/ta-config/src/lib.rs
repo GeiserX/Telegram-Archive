@@ -1,4 +1,4 @@
-//! Lazy Telegram Archive configuration. Call [Config::from_env] at startup,
+//! Lazy TG Archive configuration. Call [Config::from_env] at startup,
 //! then [Config::validate_credentials] only for Telegram operations. Use
 //! [Config::for_account] for capture decisions, including legacy account 1.
 //! Diagnostics contain field names and counts, never configured secrets.
@@ -246,7 +246,7 @@ impl Config {
 
         let telegram_proxy = TelegramProxy::parse(env)?;
         let telegram_device_model = match env.trimmed("TELEGRAM_DEVICE_MODEL") {
-            "" => "Telegram Archive",
+            "" => "TG Archive",
             v => v,
         }
         .to_owned();

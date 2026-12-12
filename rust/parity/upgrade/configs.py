@@ -484,8 +484,8 @@ def compose_combos(universe, source, text, dotenv_context):
     decommented = compose_services("\n".join(DECOMMENT.sub(r"\1", line) for line in text.splitlines()))
     result = Extraction()
     for name, service in decommented.items():
-        if "telegram-archive" not in service["image"]:
-            result.skipped.append(f"{source}: service {name} is not a Telegram Archive image")
+        if not any(name in service["image"] for name in ("tg-archive", "telegram-archive")):
+            result.skipped.append(f"{source}: service {name} is not a TG Archive image")
             continue
         commented_service = name not in active
         live = active.get(name, service)
@@ -1814,7 +1814,7 @@ def inventory(universe, extraction, cases):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--checkout", type=Path, default=default_checkout(), help="Telegram Archive checkout root")
+    parser.add_argument("--checkout", type=Path, default=default_checkout(), help="TG Archive checkout root")
     parser.add_argument("--candidate", type=Path, help="built ta-config example config_probe")
     parser.add_argument(
         "--python", type=Path, default=Path(sys.executable), help="Python 3.14 with the checkout's dependencies"
