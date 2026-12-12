@@ -12,13 +12,14 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
-from .scenarios import ASSETS, CALLBACK, DOCS, EPOCH, scenarios
+from . import postgres
+from .provider import provider
+from .scenarios import ASSETS, CALLBACK, DOCS, EPOCH, full_scenarios, scenarios
 from .wire import Peer, compare
 
-HERE = Path(__file__).resolve().parent
 PYTHON = [sys.executable, "-m", "rust.parity.viewer.reference"]
 HOST = "127.0.0.1"
 
@@ -33,11 +34,28 @@ def environment(home):
     }
 
 
-def prepare(root):
+def prepare(root, full, create):
+    command = [sys.executable, "-m", "rust.parity.viewer.fixtures"]
+    names = ["empty", "archive"]
+    if full:
+        command.append("--legacy")
+        names.append("legacy")
+    if create:
+        command.append("--postgresql")
+        for name in names:
+            create(name)
     subprocess.run(
-        [sys.executable, "-m", "rust.parity.viewer.fixtures"], env=environment(root), check=True, timeout=120
+        command,
+        env=environment(root) | {"BACKUP_PATH": str(root)},
+        check=True,
+        timeout=240,
     )
-    for name, counts in [("empty", (0, 0, 0)), ("archive", (2, 3, 3))]:
+    for name in names:
+        if create:
+            if not (root / name).is_dir():
+                raise ValueError(f"missing fixture {name}")
+            continue
+        counts = (0, 0, 0) if name == "empty" else (2, 3, 3)
         path = root / name / "archive.db"
         if not path.is_file():
             raise ValueError(f"missing fixture {name}")
@@ -49,17 +67,23 @@ def prepare(root):
                 raise ValueError(f"invalid fixture {name}: expected {counts}, got {actual}")
 
 
-def stop(child):
-    if child.poll() is None:
-        child.terminate()
-        try:
-            child.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.wait()
+@contextmanager
+def running(child):
+    try:
+        yield
+        if child.poll() is not None:
+            raise RuntimeError(f"viewer exited before teardown ({child.returncode})")
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
 
 
-def start(stack, command, home, source, password, key, callback):
+def start(stack, command, home, source, password, key, callback, overrides):
     home.mkdir()
     archive = shutil.copytree(source, home / "data")
     with socket.socket() as sock:
@@ -81,12 +105,15 @@ def start(stack, command, home, source, password, key, callback):
         "MEDIA_OPEN_CMD": "test -f %PATH%",
         "MEDIA_OPEN_PATH_CMD": "test -d %DIR%",
     }
+    env.update(overrides)
     if callback:
         env["TRANSCRIPTION_WEBHOOK_SECRET"] = "whsec_" + base64.b64encode(key).decode()
     log = stack.enter_context((home / "server.log").open("wb"))
     child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
-    stack.callback(stop, child)
-    return child, port
+    stack.enter_context(running(child))
+    # The OS can reissue a released ephemeral port until the first viewer binds.
+    ready(child, port)
+    return port
 
 
 def ready(child, port):
@@ -126,19 +153,40 @@ def inventory(routes, suite, callback):
     return discovered
 
 
-def exercise(root, scenario, suite, candidate, password, key, seen, passed, verbose):
+def push_environment():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    public = key.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+    return {
+        "PUSH_NOTIFICATIONS": "full",
+        "VAPID_PRIVATE_KEY": key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        ).decode(),
+        "VAPID_PUBLIC_KEY": base64.urlsafe_b64encode(public).rstrip(b"=").decode(),
+    }
+
+
+def exercise(root, scenario, suite, candidate, password, key, seen, passed, verbose, create):
     with ExitStack() as stack:
-        pair = []
-        for side, command in [("reference", PYTHON), ("candidate", candidate)]:
-            home = root / scenario.name / side
-            pair.append(start(stack, command, home, root / scenario.fixture, password, key, scenario.callback))
         peers = []
-        for child, port in pair:
-            ready(child, port)
-            peer = Peer(f"http://{HOST}:{port}", key)
+        overrides = push_environment() if scenario.name == "push" else {}
+        work = root / "runs" / scenario.fixture / scenario.name
+        work.mkdir(parents=True)
+        mock = None
+        if scenario.name == "oidc":
+            mock, overrides = stack.enter_context(provider(work, secrets.token_hex(32)))
+        for side, command in [("reference", PYTHON), ("candidate", candidate)]:
+            home = work / side
+            if create:
+                name = f"{scenario.fixture}_{scenario.name}_{side}"
+                overrides["DATABASE_URL"] = create(name, scenario.fixture)
+            port = start(stack, command, home, root / scenario.fixture, password, key, scenario.callback, overrides)
+            peer = Peer(f"http://{HOST}:{port}", key, mock)
             stack.callback(peer.close)
             peers.append(peer)
-        routes = json.loads((root / scenario.name / "reference/routes.json").read_text())
+        routes = json.loads((work / "reference/routes.json").read_text())
         operations = inventory(routes, suite, scenario.callback)
         if verbose and scenario.callback not in seen:
             for kind, method, path in routes:
@@ -165,6 +213,11 @@ REQUIRED = {
     "archive/transcription",
     "archive/realtime",
     "legacy/browse",
+    "archive/denials",
+    "archive/missing",
+    "archive/invalid",
+    "archive/push",
+    "archive/oidc",
 }
 
 
@@ -194,7 +247,6 @@ def gaps(seen, passed, self_check, completed=()):
 
 
 def run(root, candidate, full, verbose):
-    prepare(root)
     static = Path("telegram_archive/web/static")
     assets = {
         str(path.relative_to(static)) for path in static.rglob("*") if path.is_file() and not path.name.startswith(".")
@@ -203,26 +255,32 @@ def run(root, candidate, full, verbose):
         raise ValueError(f"static inventory changed: {sorted(assets ^ set(ASSETS))}")
     password = secrets.token_hex(16)
     key = secrets.token_bytes(32)
-    suite = list(scenarios(password))
+    suite = list(full_scenarios(password) if full else scenarios(password))
     passed = []
     seen = {}
     completed = set()
     failures = 0
-    total = sum(len(item.steps) for item in suite)
-    for item in suite:
-        (root / item.name).mkdir()
-        before = len(passed)
-        failed = 0
-        label = f"sqlite/{item.fixture}/{item.name}"
-        try:
-            exercise(root, item, suite, candidate or PYTHON, password, key, seen, passed, verbose)
-            completed.add(label)
-        except Exception as error:
-            failed = 1
-            failures += 1
-            print(f"FAIL {label} {error}", flush=True)
-        count = len(passed) - before
-        print(f"{label} passed={count} failed={failed} skipped={len(item.steps) - count - failed}", flush=True)
+    backends = ("sqlite", "postgresql") if full else ("sqlite",)
+    total = len(backends) * sum(len(item.steps) for item in suite)
+    for backend in backends:
+        directory = root / backend
+        directory.mkdir()
+        with ExitStack() as stack:
+            create = stack.enter_context(postgres.cluster(root, environment(root))) if backend == "postgresql" else None
+            prepare(directory, full, create)
+            for item in suite:
+                before = len(passed)
+                failed = 0
+                label = f"{backend}/{item.fixture}/{item.name}"
+                try:
+                    exercise(directory, item, suite, candidate or PYTHON, password, key, seen, passed, verbose, create)
+                    completed.add(label)
+                except Exception as error:
+                    failed = 1
+                    failures += 1
+                    print(f"FAIL {label} {error}", flush=True)
+                count = len(passed) - before
+                print(f"{label} passed={count} failed={failed} skipped={len(item.steps) - count - failed}", flush=True)
     missing = gaps(seen, passed, candidate is None, completed)
     print(
         f"passed={len(passed)}/{total} failures={failures} routes(off/on)={len(seen.get(False, ()))}/{len(seen.get(True, ()))}"
@@ -248,9 +306,9 @@ def main():
         flush=True,
     )
     try:
-        with tempfile.TemporaryDirectory(dir=HERE, prefix=".run-") as directory:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="archive-") as directory:
             return run(
-                Path(directory),
+                Path(directory).resolve(),
                 [str(args.binary.resolve(strict=True))] if args.binary else None,
                 args.full,
                 args.inventory,

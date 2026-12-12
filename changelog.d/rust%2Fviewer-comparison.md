@@ -1,0 +1,1 @@
+- Exercise the complete viewer comparison, isolated PostgreSQL integrations and dark-mode demo playback in CI.
