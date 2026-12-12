@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use chrono::{NaiveDateTime, TimeDelta};
+use ta_backup::{Archive, Client, Document, Error, Folder, Message, Result, Update, User};
+use ta_db::Database;
+
+fn user(id: i64) -> User {
+    User {
+        id,
+        first_name: format!("Synthetic {id}"),
+    }
+}
+fn time() -> NaiveDateTime {
+    "2024-02-03T04:05:06".parse().unwrap()
+}
+fn message(id: i64) -> Message {
+    Message {
+        id,
+        date: time(),
+        sender: user(44),
+        text: format!("item {id}"),
+        reply_to: None,
+        edit_date: None,
+        document: None,
+        reactions: None,
+    }
+}
+
+struct Transport {
+    messages: Vec<Message>,
+    offset: usize,
+    interrupt: Option<usize>,
+    starts: Vec<i64>,
+    transfers: usize,
+}
+
+impl Transport {
+    fn new(messages: Vec<Message>) -> Self {
+        Self {
+            messages,
+            offset: 0,
+            interrupt: None,
+            starts: vec![],
+            transfers: 0,
+        }
+    }
+}
+
+impl Client for Transport {
+    async fn dialogs(&mut self, archived: bool) -> Result<Vec<User>> {
+        Ok(if archived { vec![] } else { vec![user(44)] })
+    }
+    async fn history(&mut self, _: i64, after: i64) -> Result<()> {
+        self.starts.push(after);
+        self.offset = self.messages.partition_point(|m| m.id <= after);
+        Ok(())
+    }
+    async fn next_message(&mut self) -> Result<Option<Message>> {
+        if Some(self.offset) == self.interrupt {
+            return Err(Error::Interrupted);
+        }
+        let m = self.messages.get(self.offset).cloned();
+        self.offset += 1;
+        Ok(m)
+    }
+    async fn download(&mut self, _: i64, _: i64, _: &Document) -> Result<Vec<u8>> {
+        self.transfers += 1;
+        Ok(if self.transfers == 1 {
+            vec![1]
+        } else {
+            vec![1, 2, 3]
+        })
+    }
+    async fn pinned(&mut self, _: i64, _: usize) -> Result<Vec<i64>> {
+        Ok(vec![7])
+    }
+    async fn folders(&mut self) -> Result<Vec<Folder>> {
+        Ok(vec![Folder {
+            id: 4,
+            title: "One".into(),
+            chat_ids: vec![44, 45],
+        }])
+    }
+}
+
+async fn setup() -> (Database, sqlx::SqlitePool, tempfile::TempDir, Archive) {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = db.clone() else {
+        unreachable!()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let archive = Archive::open(db.clone(), dir.path().into(), 33, 1, "Synthetic")
+        .await
+        .unwrap();
+    (db, pool, dir, archive)
+}
+
+#[tokio::test]
+async fn interrupted_batch_resumes_from_last_commit() {
+    let (db, pool, dir, a) = setup().await;
+    let mut client = Transport::new(vec![message(7), message(10), message(14)]);
+    client.interrupt = Some(3);
+    let two = 2.try_into().unwrap();
+    assert!(matches!(
+        a.sweep(&mut client, time(), two).await,
+        Err(Error::Interrupted)
+    ));
+    let state: (i64, i64, String) = sqlx::query_as(
+        "SELECT last_message_id,(SELECT COUNT(*) FROM messages),
+        (SELECT value FROM metadata WHERE key='backup_in_progress') FROM sync_status",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, (10, 2, "0".into()));
+    client.interrupt = None;
+    let reopened = Archive::open(db, dir.path().into(), 33, 2, "Renamed")
+        .await
+        .unwrap();
+    assert_eq!(reopened.account_id(), a.account_id());
+    reopened.sweep(&mut client, time(), two).await.unwrap();
+    assert_eq!(client.starts, [0, 10]);
+    let state:(i64,i32,i64,i64)=sqlx::query_as("SELECT last_message_id,message_count,
+        (SELECT SUM(is_pinned) FROM messages),(SELECT COUNT(*) FROM chat_folder_members) FROM sync_status")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(state, (14, 3, 1, 1));
+}
+
+#[tokio::test]
+async fn cursor_and_rows_roll_back_together_on_failure() {
+    let (_, pool, _dir, a) = setup().await;
+    sqlx::query("CREATE TRIGGER reject_cursor BEFORE INSERT ON sync_status BEGIN SELECT RAISE(ABORT,'test'); END")
+        .execute(&pool).await.unwrap();
+    let mut client = Transport::new(vec![message(11)]);
+    assert!(matches!(
+        a.sweep(&mut client, time(), 1.try_into().unwrap()).await,
+        Err(Error::Database)
+    ));
+    let state: (i64, i64) =
+        sqlx::query_as("SELECT (SELECT COUNT(*) FROM messages),(SELECT COUNT(*) FROM sync_status)")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state, (0, 0));
+}
+
+#[tokio::test]
+async fn listener_versions_deletion_and_reactions_are_account_scoped() {
+    let (db, pool, dir, a) = setup().await;
+    let b = Archive::open(db, dir.path().into(), 55, 1, "Second")
+        .await
+        .unwrap();
+    assert_ne!(a.account_id(), b.account_id());
+    let mut client = Transport::new(vec![]);
+    let mut listener = a.listener();
+    let peer = user(44);
+    b.listener()
+        .dispatch(&mut client, &peer, Update::New(message(8)), time())
+        .await
+        .unwrap();
+    let later = time() + TimeDelta::seconds(2);
+    for event in [
+        Update::New(message(8)),
+        Update::New(message(8)),
+        Update::Edit(Message {
+            text: "β".into(),
+            edit_date: Some(later),
+            ..message(8)
+        }),
+        Update::Edit(Message {
+            text: "late".into(),
+            edit_date: Some(time()),
+            ..message(8)
+        }),
+        Update::Reactions(8, vec![("✨".into(), 1)]),
+        Update::Reactions(8, vec![("✨".into(), 3)]),
+        Update::Delete(8),
+    ] {
+        listener
+            .dispatch(&mut client, &peer, event, later)
+            .await
+            .unwrap();
+    }
+    listener.flush(later).await.unwrap();
+    for n in [3, 0, 2] {
+        listener
+            .dispatch(
+                &mut client,
+                &peer,
+                Update::Reactions(8, vec![("✨".into(), n)]),
+                later,
+            )
+            .await
+            .unwrap();
+        listener.flush(later).await.unwrap();
+    }
+    let rows: Vec<(String, i32)> =
+        sqlx::query_as("SELECT text,is_deleted FROM messages ORDER BY account_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, [("β".into(), 1), ("item 8".into(), 0)]);
+    let versions: Vec<(i32, String)> =
+        sqlx::query_as("SELECT account_id,text FROM message_versions")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(versions, [(a.account_id(), "item 8".into())]);
+    let history: Vec<(i32, Option<i32>)> =
+        sqlx::query_as("SELECT count,previous_count FROM reaction_history ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(history, [(3, None), (0, Some(3)), (2, Some(0))]);
+    let counts:(i64,i64)=sqlx::query_as("SELECT COUNT(*),(SELECT COUNT(*) FROM sync_status) FROM reactions WHERE removed_at IS NULL")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(counts, (1, 0));
+}
+
+#[tokio::test]
+async fn retries_short_writes_and_reuses_shared_content() {
+    let (_, pool, dir, a) = setup().await;
+    let mut client = Transport::new(
+        [7, 9, 11]
+            .map(|id| Message {
+                document: Some(Document {
+                    id: id.min(9),
+                    name: "../../CON.txt".into(),
+                    size: 3,
+                    mime_type: "text/plain".into(),
+                }),
+                ..message(id)
+            })
+            .into(),
+    );
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(client.transfers, 3);
+    let paths: Vec<String> = sqlx::query_scalar("SELECT file_path FROM media ORDER BY message_id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(paths.len(), 3);
+    for path in &paths {
+        assert_eq!(std::fs::read(path).unwrap(), [1, 2, 3]);
+        assert!(
+            std::path::Path::new(path).starts_with(dir.path().canonicalize().unwrap().join("44"))
+        );
+        assert!(path.ends_with("__CON.txt"));
+    }
+    #[cfg(unix)]
+    assert_eq!(
+        std::fs::canonicalize(&paths[0]).unwrap(),
+        std::fs::canonicalize(&paths[1]).unwrap()
+    );
+}
+
+/// Exercise the same write path on an isolated, socket-only PostgreSQL
+/// cluster. Never read a connection URL or reuse a server.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs initdb, pg_ctl and pg_trgm"]
+async fn postgres_capture() {
+    use std::process::Command;
+    struct Cluster(tempfile::TempDir);
+    impl Drop for Cluster {
+        fn drop(&mut self) {
+            let _ = Command::new("pg_ctl")
+                .arg("-D")
+                .arg(self.0.path().join("data"))
+                .args(["-m", "immediate", "-w", "stop"])
+                .status();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    assert!(
+        Command::new("initdb")
+            .arg("-D")
+            .arg(&data)
+            .args([
+                "--no-locale",
+                "-E",
+                "UTF8",
+                "-U",
+                "synthetic",
+                "-A",
+                "trust"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let socket = dir.path().canonicalize().unwrap();
+    assert!(
+        Command::new("pg_ctl")
+            .arg("-D")
+            .arg(&data)
+            .arg("-l")
+            .arg(dir.path().join("server.log"))
+            .arg("-o")
+            .arg(format!("-c listen_addresses='' -k '{}'", socket.display()))
+            .args(["-w", "start"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let _cluster = Cluster(dir);
+    let db = Database::connect(&format!(
+        "postgresql://synthetic@localhost/postgres?host={}&sslmode=disable",
+        socket.display()
+    ))
+    .await
+    .unwrap();
+    db.migrate().await.unwrap();
+    let a = Archive::open(db.clone(), socket.join("media"), 33, 1, "Synthetic")
+        .await
+        .unwrap();
+    let mut client = Transport::new(vec![Message {
+        document: Some(Document {
+            id: 88,
+            name: "one.bin".into(),
+            size: 3,
+            mime_type: "application/octet-stream".into(),
+        }),
+        ..message(7)
+    }]);
+    a.sweep(&mut client, time(), 2.try_into().unwrap())
+        .await
+        .unwrap();
+    let mut listener = a.listener();
+    for event in [
+        Update::Edit(Message {
+            text: "revised".into(),
+            edit_date: Some(time()),
+            ..message(7)
+        }),
+        Update::Reactions(7, vec![("✨".into(), 3)]),
+        Update::Delete(7),
+    ] {
+        listener
+            .dispatch(&mut client, &user(44), event, time())
+            .await
+            .unwrap();
+    }
+    listener.flush(time()).await.unwrap();
+    let Database::Postgres(pool) = &db else {
+        unreachable!()
+    };
+    let row:(String,i32,i64,i64,i64)=sqlx::query_as("SELECT text,is_deleted,(SELECT COUNT(*) FROM media),
+        (SELECT COUNT(*) FROM message_versions),(SELECT COUNT(*) FROM reaction_history) FROM messages")
+        .fetch_one(pool).await.unwrap();
+    assert_eq!(row, ("revised".into(), 1, 1, 1, 1));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn unknown_history_snapshot_keeps_live_reactions() {
+    let (_, pool, _dir, a) = setup().await;
+    let mut client = Transport::new(vec![
+        message(7),
+        Message {
+            reactions: Some(vec![]),
+            ..message(8)
+        },
+        Message {
+            reactions: Some(vec![("✨".into(), 4)]),
+            ..message(9)
+        },
+    ]);
+    let mut live = a.listener();
+    for id in 7..=9 {
+        live.dispatch(
+            &mut client,
+            &user(44),
+            Update::New(Message {
+                reactions: Some(vec![("✨".into(), 1)]),
+                ..message(id)
+            }),
+            time(),
+        )
+        .await
+        .unwrap();
+    }
+    live.flush(time()).await.unwrap();
+    a.sweep(
+        &mut client,
+        time() + TimeDelta::seconds(1),
+        2.try_into().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rows: Vec<(i64, i32)> = sqlx::query_as(
+        "SELECT message_id,count FROM reactions WHERE removed_at IS NULL ORDER BY message_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, [(7, 1), (9, 4)]);
+}

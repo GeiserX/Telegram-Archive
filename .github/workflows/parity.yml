@@ -20,7 +20,7 @@ jobs:
   reference:
     name: Python parity harness controls
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,3 +36,7 @@ jobs:
         run: uv run --no-sync python -m rust.parity.backup
       - name: Compare independent Python viewers
         run: uv run --no-sync python -m rust.parity.viewer --self-check --inventory
+      - name: Replay backup and listener traffic through the Rust writer
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked --bin rust-replay
+          uv run --no-sync python -m rust.parity.backup --candidate rust/target/debug/rust-replay
