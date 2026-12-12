@@ -1,0 +1,1 @@
+- Forward account events to local viewers and configured webhook destinations.
