@@ -1,0 +1,16 @@
+[package]
+name = "ta-config"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+chrono-tz = "0.10"
+mime_guess = "2"
+regex = "1"
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

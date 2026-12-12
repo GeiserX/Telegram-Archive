@@ -1,0 +1,324 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use crate::env::{Env, boolean, integer};
+use crate::filters::FILTER_NAMES;
+use crate::{AccountFilters, Config, ConfigError, Ids, Result};
+
+/// Environment position only. Resolve the archive account by identity after login.
+#[derive(Clone)]
+pub struct AccountConfig {
+    pub index: usize,
+    pub api_id: Option<i64>,
+    pub api_hash: Option<String>,
+    pub phone: Option<String>,
+    pub label: String,
+    pub session_name: String,
+    pub session_path: PathBuf,
+    pub filters: AccountFilters,
+}
+
+impl fmt::Debug for AccountConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountConfig")
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
+}
+
+pub struct AccountScopedConfig<'a> {
+    pub base: &'a Config,
+    pub account: &'a AccountConfig,
+    pub filters: AccountFilters,
+}
+
+impl std::ops::Deref for AccountScopedConfig<'_> {
+    type Target = AccountFilters;
+    fn deref(&self) -> &Self::Target {
+        &self.filters
+    }
+}
+
+impl AccountScopedConfig<'_> {
+    pub fn should_download_media_for_chat(&self, chat_id: i64) -> bool {
+        self.base.media.download_media && !self.skip_media_chat_ids.contains(&chat_id)
+    }
+
+    pub fn normalize_filter_ids(&mut self, existing: &Ids) -> (usize, usize) {
+        let (c, u) = self.filters.normalize_filter_ids(existing);
+        let (tc, tu) = self.base.skip_topic_ids.normalize(existing);
+        (c + tc, u + tu)
+    }
+}
+
+type Fields<'a> = BTreeMap<&'a str, &'a str>;
+
+pub(crate) fn parse_accounts(
+    env: &Env,
+    legacy: &AccountConfig,
+    dir: &Path,
+) -> Result<(Vec<AccountConfig>, bool)> {
+    const REQUIRED: [&str; 3] = ["API_ID", "API_HASH", "PHONE_NUMBER"];
+    let mut declared = BTreeMap::<usize, Fields>::new();
+    let mut overrides = BTreeMap::<usize, Fields>::new();
+    for (key, value) in &env.0 {
+        let Some(rest) = key.strip_prefix("TG_ACCOUNT_") else {
+            continue;
+        };
+        let invalid = || ConfigError::invalid(key, "unrecognized account variable");
+        let (number, suffix) = rest.split_once('_').ok_or_else(invalid)?;
+        if number.starts_with('0') || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let index = number.parse::<usize>().map_err(|_| invalid())?;
+        let fields = if FILTER_NAMES.contains(&suffix) {
+            &mut overrides
+        } else if REQUIRED.contains(&suffix) || matches!(suffix, "LABEL" | "SESSION_NAME") {
+            &mut declared
+        } else {
+            return Err(invalid());
+        };
+        let value = value.trim();
+        if !value.is_empty() {
+            fields.entry(index).or_default().insert(suffix, value);
+        }
+    }
+    let indexed = !declared.is_empty();
+    for (expected, actual) in (1..).zip(declared.keys()) {
+        if expected != *actual {
+            return Err(ConfigError::invalid(
+                format!("TG_ACCOUNT_{expected}_API_ID"),
+                "missing account, indexes must be contiguous starting at 1",
+            ));
+        }
+    }
+    let mut phones = BTreeMap::new();
+    let mut sessions = BTreeMap::new();
+    let mut accounts = vec![];
+    for (index, fields) in declared {
+        let name = |suffix: &str| format!("TG_ACCOUNT_{index}_{suffix}");
+        let missing: Vec<_> = REQUIRED
+            .iter()
+            .filter(|&&k| !fields.contains_key(k))
+            .map(|k| name(k))
+            .collect();
+        if !missing.is_empty() {
+            return Err(ConfigError::invalid(
+                missing.join(", "),
+                "missing required settings",
+            ));
+        }
+        let id = integer(&name("API_ID"), fields["API_ID"])?;
+        let phone = fields["PHONE_NUMBER"];
+        if let Some(owner) = phones.insert(phone, index) {
+            return Err(ConfigError::invalid(
+                format!("{}, TG_ACCOUNT_{owner}_PHONE_NUMBER", name("PHONE_NUMBER")),
+                "duplicate phone number",
+            ));
+        }
+        let session_name = fields
+            .get("SESSION_NAME")
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                if index == 1 {
+                    legacy.session_name.clone()
+                } else {
+                    format!("telegram_backup_account{index}")
+                }
+            });
+        if let Some(owner) = sessions.insert(session_name.clone(), index) {
+            return Err(ConfigError::invalid(
+                format!("{}, TG_ACCOUNT_{owner}_SESSION_NAME", name("SESSION_NAME")),
+                "accounts resolve to the same session file",
+            ));
+        }
+        accounts.push(AccountConfig {
+            index,
+            api_id: Some(id),
+            api_hash: Some(fields["API_HASH"].to_owned()),
+            phone: Some(phone.to_owned()),
+            label: fields
+                .get("LABEL")
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    if index == 1 {
+                        "default".into()
+                    } else {
+                        format!("account{index}")
+                    }
+                }),
+            session_path: dir.join(&session_name),
+            session_name,
+            filters: AccountFilters::default(),
+        });
+    }
+    if !indexed {
+        accounts.push(legacy.clone());
+    }
+    if let Some(orphan) = overrides.keys().find(|&&idx| idx > accounts.len()) {
+        return Err(ConfigError::invalid(
+            format!("TG_ACCOUNT_{orphan}_*"),
+            "filter override for an undeclared account",
+        ));
+    }
+    for (name, folders) in legacy.filters.folder_settings() {
+        let suffix = name.strip_prefix("GLOBAL_").unwrap_or(name);
+        if !folders.is_empty()
+            && accounts
+                .iter()
+                .filter(|a| {
+                    !overrides
+                        .get(&a.index)
+                        .is_some_and(|v| v.contains_key(suffix))
+                })
+                .count()
+                > 1
+        {
+            return Err(ConfigError::invalid(
+                name,
+                "folder IDs are account-specific, set indexed overrides for all but one account",
+            ));
+        }
+    }
+    for account in &mut accounts {
+        account.filters = legacy.filters.scoped(
+            account.index,
+            &overrides.remove(&account.index).unwrap_or_default(),
+        )?;
+    }
+    Ok((accounts, indexed))
+}
+
+#[derive(Clone)]
+pub enum TelegramProxy {
+    Socks5 {
+        addr: String,
+        port: u16,
+        rdns: bool,
+        auth: Option<(String, String)>,
+    },
+    MtProxy {
+        addr: String,
+        port: u16,
+        secret: String,
+    },
+}
+
+impl fmt::Debug for TelegramProxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Socks5 { rdns, .. } => f
+                .debug_struct("socks5")
+                .field("rdns", rdns)
+                .finish_non_exhaustive(),
+            Self::MtProxy { .. } => f.debug_struct("mtproxy").finish_non_exhaustive(),
+        }
+    }
+}
+
+impl TelegramProxy {
+    /// Randomized intermediate transport strips exactly one dd prefix.
+    pub fn mtproxy_transport_secret(&self) -> Option<String> {
+        match self {
+            Self::MtProxy { secret, .. } => Some(format!("dd{secret}")),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn parse(env: &Env) -> Result<Option<Self>> {
+        let kind = env.trimmed("TELEGRAM_PROXY_TYPE").to_lowercase();
+        let addr = env.trimmed("TELEGRAM_PROXY_ADDR").to_owned();
+        let raw_port = env.trimmed("TELEGRAM_PROXY_PORT");
+        let user = env.trimmed("TELEGRAM_PROXY_USERNAME");
+        let password = env.trimmed("TELEGRAM_PROXY_PASSWORD");
+        let secret = env.trimmed("TELEGRAM_PROXY_SECRET").to_lowercase();
+        if [kind.as_str(), &addr, raw_port, user, password, &secret]
+            .iter()
+            .all(|v| v.is_empty())
+        {
+            return Ok(None);
+        }
+        let missing: Vec<_> = [
+            "TELEGRAM_PROXY_TYPE",
+            "TELEGRAM_PROXY_ADDR",
+            "TELEGRAM_PROXY_PORT",
+        ]
+        .into_iter()
+        .filter(|k| env.trimmed(k).is_empty())
+        .collect();
+        if !missing.is_empty() {
+            return Err(ConfigError::invalid(
+                missing.join(", "),
+                "missing required proxy settings",
+            ));
+        }
+        if !matches!(kind.as_str(), "socks5" | "mtproxy") {
+            return Err(ConfigError::invalid(
+                "TELEGRAM_PROXY_TYPE",
+                "expected socks5 or mtproxy",
+            ));
+        }
+        let port = integer("TELEGRAM_PROXY_PORT", raw_port)?;
+        if !(1..=65535).contains(&port) {
+            return Err(ConfigError::invalid(
+                "TELEGRAM_PROXY_PORT",
+                "expected port 1 through 65535",
+            ));
+        }
+        let port = port as u16;
+        let rdns = boolean(
+            "TELEGRAM_PROXY_RDNS",
+            env.trimmed("TELEGRAM_PROXY_RDNS"),
+            false,
+        )?;
+        let auth = "TELEGRAM_PROXY_USERNAME, TELEGRAM_PROXY_PASSWORD";
+        let key = "TELEGRAM_PROXY_SECRET";
+        if kind == "mtproxy" {
+            if secret.is_empty() {
+                return Err(ConfigError::invalid(key, "required for MTProxy"));
+            }
+            if !user.is_empty() || !password.is_empty() {
+                return Err(ConfigError::invalid(auth, "invalid for MTProxy"));
+            }
+            if rdns {
+                return Err(ConfigError::invalid(
+                    "TELEGRAM_PROXY_RDNS",
+                    "must be false for MTProxy",
+                ));
+            }
+            if secret.len() > 32 && secret.starts_with("ee") {
+                return Err(ConfigError::invalid(key, "FakeTLS secrets are unsupported"));
+            }
+            let bare = if secret.len() == 34 {
+                secret.strip_prefix("dd").unwrap_or(&secret)
+            } else {
+                &secret
+            };
+            if bare.len() != 32 || !bare.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ConfigError::invalid(
+                    key,
+                    "expected 32 hexadecimal characters optionally prefixed by dd",
+                ));
+            }
+            Ok(Some(Self::MtProxy {
+                addr,
+                port,
+                secret: bare.to_owned(),
+            }))
+        } else {
+            if !secret.is_empty() {
+                return Err(ConfigError::invalid(key, "invalid for SOCKS5"));
+            }
+            if user.is_empty() != password.is_empty() {
+                return Err(ConfigError::invalid(auth, "must both be set together"));
+            }
+            Ok(Some(Self::Socks5 {
+                addr,
+                port,
+                rdns,
+                auth: (!user.is_empty()).then(|| (user.into(), password.into())),
+            }))
+        }
+    }
+}
