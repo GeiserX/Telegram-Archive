@@ -76,13 +76,30 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
         use std::os::unix::fs::OpenOptionsExt;
         files.mode(0o600);
     }
-    let lock = files.open(marker)?;
+    let lock = files.open(&marker)?;
     lock.try_lock().map_err(|_| Error::Store)?;
+    still_at(&lock, &marker)?;
     if fresh {
         files.open(&db)?;
     }
     // SQLite interprets relative names starting with "file:" as URIs.
     Ok((fs::canonicalize(dir)?.join(DATABASE), lock))
+}
+
+// The store may have been moved away between the open and the lock. Only a
+// lock on the marker still at its path guards the database at that path.
+pub(crate) fn still_at(lock: &File, marker: &Path) -> crate::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (held, current) = (lock.metadata()?, marker.symlink_metadata()?);
+        if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+            return Err(Error::Store);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (lock, marker);
+    Ok(())
 }
 
 // Keep diagnostics opaque even when grammers wraps the storage error.

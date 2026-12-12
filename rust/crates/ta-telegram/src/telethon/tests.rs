@@ -653,6 +653,21 @@ async fn a_discarded_store_leaves_its_path_while_still_locked() {
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_lock_on_a_marker_moved_away_guards_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("marker");
+    fs::write(&marker, b"").unwrap();
+    // Opened before a discard and a new import replaced the path.
+    let held = fs::File::open(&marker).unwrap();
+    store::still_at(&held, &marker).unwrap();
+    fs::rename(&marker, root.path().join("moved")).unwrap();
+    fs::write(&marker, b"").unwrap();
+    assert!(matches!(store::still_at(&held, &marker), Err(Error::Store)));
+    store::still_at(&fs::File::open(&marker).unwrap(), &marker).unwrap();
+}
+
 #[test]
 fn publishing_never_replaces_a_directory_created_meanwhile() {
     let root = tempfile::tempdir().unwrap();

@@ -165,11 +165,15 @@ fn staging(parent: &Path) -> Result<tempfile::TempDir> {
 /// Move a store this process holds open out of its path, into a private
 /// directory beside it that is deleted on drop. Call it while the store's
 /// lock is still held, so no other start can open the store by its path
-/// before the deletion. Returns `None`, and moves nothing, on any error.
-pub(crate) fn discard(store_dir: &Path) -> Option<tempfile::TempDir> {
-    let holder = staging(store_dir.parent()?).ok()?;
-    fs::rename(store_dir, holder.path().join("store")).ok()?;
-    Some(holder)
+/// before the deletion. On error nothing moves.
+pub(crate) fn discard(store_dir: &Path) -> Result<tempfile::TempDir> {
+    let parent = match store_dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let holder = staging(parent)?;
+    fs::rename(store_dir, holder.path().join("store"))?;
+    Ok(holder)
 }
 
 fn exists(path: &Path) -> Result<bool> {

@@ -435,7 +435,14 @@ impl Account {
             // Move it away while this process still holds its lock, so no
             // other start can open it before it is deleted.
             if matches!(e, Error::WrongAccount) && account.imported {
-                let moved = crate::telethon::discard(&crate::telethon::store_dir(dir));
+                let store = crate::telethon::store_dir(dir);
+                let moved = crate::telethon::discard(&store);
+                if moved.is_err() {
+                    eprintln!(
+                        "Could not remove the store imported from another account's Telethon session at {}. Delete it to import again.",
+                        store.display()
+                    );
+                }
                 let _ = account.shutdown().await;
                 drop(moved);
             }
