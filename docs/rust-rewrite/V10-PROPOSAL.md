@@ -181,11 +181,11 @@ Fix .env, run `telegram-archive config check`, then `docker compose up -d`.
 
 Secret values never appear in a message. Phone numbers are masked (`+34•••••994`).
 
-**Same database check.** A viewer can open a different database and display an empty archive ([#144](https://github.com/GeiserX/Telegram-Archive/issues/144)). The backup publishes its database identity independently in `BACKUP_PATH/.telegram-archive-database.json`, on the archive mount both containers share. After checking the schema it atomically replaces that file with the database kind, absolute SQLite path or PostgreSQL host, port and database name, and schema revision. Never write a URL, user, password or connection options. A failed publication warns and leaves capture running.
+**Same database check.** A viewer can open a different database and display an empty archive ([#144](https://github.com/GeiserX/Telegram-Archive/issues/144)). The backup publishes its database identity independently in `BACKUP_PATH/.telegram-archive-database.json`, on the archive mount both containers share. After checking the schema it atomically replaces that file with the database kind and schema revision. For SQLite, include the absolute path and, where available, the filesystem device and inode. For PostgreSQL, include the host, port and database name. Never write a URL, user, password or connection options. A failed publication warns and leaves capture running.
 
-The viewer reads that file at startup and compares it with the database it opened. A mismatch names the settings and mount to check. If the file is missing, unreadable or malformed, report that the backup location could not be verified. A missing marker does not establish that the viewer opened the wrong archive. The last successful publication can be stale after a move. Restart the backup first and compare again. The marker is advisory and never selects an archive.
+The viewer reads that file at startup and compares it with the database it opened. A mismatch names the settings and mount to check. Separate mounts can expose different files under the same SQLite path. Compare the device and inode too. If either side lacks file identity and the paths match, report that the location is unverified. If the file is missing, unreadable or malformed, report that the backup location could not be verified. A missing marker does not establish that the viewer opened the wrong archive. The last successful publication can be stale after a move. Restart the backup first and compare again. The marker is advisory and never selects an archive.
 
-`config check` reads only the file and compares the configured target and expected revision 044 offline. It never opens a database. Test two different databases under one archive mount, a copied archive, a missing marker and a read-only directory. No configuration command may create or replace the marker.
+`config check` compares the marker with the configured target and expected revision 044 offline. It can read filesystem metadata for an existing SQLite file. It never opens a database. Test identical paths backed by different files, two different databases under one archive mount, a copied archive, a missing marker and a read-only directory. No configuration command may create or replace the marker.
 
 ### Commands
 
@@ -370,8 +370,8 @@ services:
       - { path: .env, required: false }
       - { path: telegram.env, required: false }
     environment:
-      VIEWER_HOST: telegram-viewer
-      VIEWER_PORT: "8000"
+      VIEWER_HOST: ${VIEWER_HOST:-telegram-viewer}
+      VIEWER_PORT: ${VIEWER_PORT:-8000}
     volumes: ["./data:/data"]
 
   telegram-viewer:
@@ -451,8 +451,8 @@ services:
       - { path: .env, required: false }
       - { path: telegram.env, required: false }
     environment:
-      VIEWER_HOST: telegram-viewer
-      VIEWER_PORT: "8000"
+      VIEWER_HOST: ${VIEWER_HOST:-telegram-viewer}
+      VIEWER_PORT: ${VIEWER_PORT:-8000}
     secrets: [tg1_hash, tg2_hash, pg_password]
     volumes: ["./data:/data"]
     depends_on: [postgres]
@@ -495,7 +495,9 @@ The viewer mounts only its own and shared secrets. Its generated environment lis
 
 ## Migration
 
-**Before changing the two image tags**, run `config check --for 10` in the final 9.x minor. Write an explicit `true` or `false` for any flag whose meaning would change. For example, `ALLOW_ANONYMOUS_VIEWER=1` stops startup until you choose. Keep a backup and the old Compose and environment files. When the check passes, change both image tags to `10.0.0` and run `docker compose up -d`.
+**Before changing the two image tags**, run `config check --for 10` in the final 9.x minor. Write an explicit `true` or `false` for any flag whose meaning would change. For example, `ALLOW_ANONYMOUS_VIEWER=1` stops startup until you choose. Keep a backup and the old Compose and environment files. **Narrow the viewer mount before upgrading, even if you keep your 9.x Compose file.** Replace the viewer’s `./data:/data` with `./data/backups:/data/backups`. Mount any separate database directory at the same path in both containers. Keep the account directory outside every viewer mount. Both containers use UID 1000, so filesystem modes alone cannot separate them. Check the resolved mounts with `docker compose config` locally and keep its output private.
+
+Keep a custom `VIEWER_HOST` and `VIEWER_PORT` as the backup’s push destination. The viewer binds independently to `0.0.0.0:8000` in the stock stack. When the checks pass, change both image tags to `10.0.0` and run `docker compose up -d`.
 
 1. The old `command:` lines still run (item 3 in the ranked list).
 2. Every 9.x name is translated in memory on every start, with the 9.x precedence.
@@ -622,7 +624,7 @@ Ranked by value against risk. Each item is something an existing install depends
 - Today: `stats_calculated_at` has no offset, `last_update_at` has one, and `active_since` is in the backup's local time with no offset (`docs/reference/api.md:166-188`). The share token response returns `"no_download": 1` where `/auth/token` returns `false`.
 - Change: every timestamp carries a UTC offset and every boolean is a JSON boolean. Update the viewer's own JavaScript in the same release. Record each changed field in the parity harness and check the iOS client before switching.
 
-The iOS client at revision `01c778d` decoded chat and search fixtures with UTC dates. It rejected an entire message page when `edit_hide` was either `true` or `false`. Its `Message.editHide` expects an optional integer. Before switching, verify that the client accepts both 9.x integers and 10.0 booleans, preserves null, and displays the edit indicator correctly.
+The iOS client at `0892e19a` accepts 9.x integer flags and 10.0 booleans. Its message, chat and search checks passed with UTC timestamps. The edit indicator handled null and both encodings of true and false. iOS 0.2.6 with `0892e19a` must be live on the App Store before v10 ships.
 
 ### 15. Drop `/docs` and `/redoc`, and freeze `/openapi.json`
 

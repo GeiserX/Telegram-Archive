@@ -25,6 +25,11 @@ Each row names its prerequisites. Work on independent rows can proceed together.
 | M | Verify both images, the Python API bridge, performance and rollback | G, H, I, J, K, L | Candidate images and benchmarks in progress |
 | N | Propose the Dockerfile, documentation and release switch in its own PR | M and full parity gate | Awaiting evidence |
 
+## Release 10.0 prerequisites
+
+- iOS 0.2.6 with 0892e19a must be live on the App Store before v10 ships. The model check at that revision accepted UTC timestamps and both 9.x and 10.0 flags in chats, search results and messages. The edit indicator was correct for null, 0, 1, false and true. All four client compatibility tests passed.
+- [First-start compatibility](https://github.com/GeiserX/Telegram-Archive/pull/697) must land and pass the upgrade and rollback checks before the switch. The database stays at revision 044 through 10.0.x.
+
 ## Contracts
 
 These figures describe the reference at the pinned commit. The [test inventory](TESTS.md) lists all 243 modules and 8,213 collected cases. Collection alone gives no evidence of a pass.
