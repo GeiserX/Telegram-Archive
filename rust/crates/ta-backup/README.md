@@ -84,6 +84,13 @@ live download. A short download leaves that row pending. Concurrent late
 downloads cannot overwrite a different current file. A late download can
 fill an earlier version. A legacy filename can help identify a replacement
 but cannot on its own block a completed download.
+A live edit that adds the first attachment creates a pending row and no
+media version. A repeated edit retries a pending row that names the same
+file. A stored filename locates existing bytes only when it starts with the
+document ID. Otherwise the writer uses its own ID-scoped name. A partial live
+reaction list never removes reactions it omits. A history poll or preview
+received before the newest stored state of that kind adds no snapshot.
+Recovery rows commit only to the account and chat that prepared them.
 
 History transport errors stop the sweep. Optional topic and pin lookups
 leave prior values intact on request errors. Dropping a running sweep

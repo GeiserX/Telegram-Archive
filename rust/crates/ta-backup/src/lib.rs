@@ -139,6 +139,8 @@ pub struct SenderProfile {
 }
 
 /// Independent of download admission. Filtered edits can still replace media.
+/// With a document, file_id must be None or equal to the document ID.
+/// A stored name is reused only when it carries that ID as its prefix.
 #[derive(Default)]
 pub struct MediaMetadata {
     pub kind: &'static str,
@@ -202,13 +204,30 @@ pub trait Client {
 fn observations(
     client: &mut impl Client,
     message: &Message,
-) -> (serde_json::Value, Option<HistoryMetadata>) {
+) -> Result<(serde_json::Value, Option<HistoryMetadata>)> {
     let mut metadata = client.take_metadata();
+    // Every write keys the attachment by the document that is transferred.
+    if let (Some(doc), Some(media)) = (
+        &message.document,
+        metadata.as_mut().and_then(|f| f.media.as_mut()),
+    ) {
+        match media.file_id {
+            None => media.file_id = Some(doc.id),
+            Some(id) if id != doc.id => return Err(Error::Invalid),
+            Some(_) => {}
+        }
+    }
     let raw = match &mut metadata {
         Some(fields) => fields.raw.take(),
         None => client.formatting(message).raw(),
     };
-    (raw, metadata)
+    Ok((raw, metadata))
+}
+
+fn stored_name(metadata: Option<&HistoryMetadata>) -> Option<&str> {
+    metadata
+        .and_then(|f| f.media.as_ref())
+        .and_then(|m| m.name.as_deref())
 }
 
 pub struct Archive {
@@ -218,7 +237,10 @@ pub struct Archive {
     owner: i64,
 }
 
+/// Bound to the account and chat that prepared its file.
 pub struct Prepared {
+    account: i32,
+    chat: i64,
     message: Message,
     observed_at: NaiveDateTime,
     raw: serde_json::Value,
@@ -308,7 +330,7 @@ impl Archive {
                 }
                 cursor = message.id;
                 let observed_at = client.history_observed_at();
-                let (raw, metadata) = observations(client, &message);
+                let (raw, metadata) = observations(client, &message)?;
                 // Preserve the legacy client's eager sender behavior.
                 if metadata.is_none()
                     && message.sender.id > 0
@@ -319,15 +341,14 @@ impl Archive {
                     tx.commit().await?;
                     senders.insert(message.sender.id, message.sender.clone());
                 }
-                let name = metadata
-                    .as_ref()
-                    .and_then(|f| f.media.as_ref())
-                    .and_then(|m| m.name.as_deref());
+                let name = stored_name(metadata.as_ref());
                 let file = match self.document(client, chat, &message, 3, name).await {
                     Err(Error::ShortDownload) => None,
                     result => result?,
                 };
                 batch.push(Prepared {
+                    account: self.account,
+                    chat,
                     message,
                     observed_at,
                     raw,
@@ -410,18 +431,23 @@ impl Archive {
         client: &mut impl Client,
     ) -> Result<Prepared> {
         let observed_at = client.history_observed_at();
-        let raw = client.formatting(&message).raw();
-        let file = self.document(client, chat, &message, 3, None).await?;
+        // Clients without metadata keep the formatting fallback.
+        let (raw, metadata) = observations(client, &message)?;
+        let name = stored_name(metadata.as_ref());
+        let file = self.document(client, chat, &message, 3, name).await?;
         Ok(Prepared {
+            account: self.account,
+            chat,
             message,
             observed_at,
             raw,
             file,
-            metadata: None,
+            metadata,
         })
     }
 
     /// Commit one batch without updating the incremental sweep cursor.
+    /// Reject the whole batch if any row was prepared for another account or chat.
     pub async fn recover(&self, chat: i64, batch: &[Prepared], now: NaiveDateTime) -> Result<()> {
         self.write_batch(chat, batch, now, true)
             .await?
@@ -436,6 +462,12 @@ impl Archive {
         now: NaiveDateTime,
         recovery: bool,
     ) -> Result<Tx> {
+        if batch
+            .iter()
+            .any(|item| item.account != self.account || item.chat != chat)
+        {
+            return Err(Error::Invalid);
+        }
         let mut tx = self.writer().await?;
         tx.lock_chats(self.account, std::iter::once(chat)).await?;
         for item in batch {
@@ -499,16 +531,51 @@ pub struct Listener<'a> {
 struct Pending {
     at: NaiveDateTime,
     counts: Vec<(String, i32)>,
+    /// Omits reactions it did not list. It never removes stored reactions.
+    partial: bool,
 }
 
 impl Listener<'_> {
-    fn observe(&mut self, chat: i64, id: i64, counts: Vec<(String, i32)>, at: NaiveDateTime) {
+    fn observe(
+        &mut self,
+        chat: i64,
+        id: i64,
+        counts: Vec<(String, i32)>,
+        partial: bool,
+        at: NaiveDateTime,
+    ) {
+        // A partial snapshot never displaces a queued complete one.
         if self
             .pending
             .get(&(chat, id))
-            .is_none_or(|prior| prior.at <= at)
+            .is_none_or(|prior| prior.at <= at && (prior.partial || !partial))
         {
-            self.pending.insert((chat, id), Pending { at, counts });
+            self.pending.insert(
+                (chat, id),
+                Pending {
+                    at,
+                    counts,
+                    partial,
+                },
+            );
+        }
+    }
+
+    /// Apply the sweep's completeness rule before queuing a message snapshot.
+    fn observe_message(
+        &mut self,
+        chat: i64,
+        id: i64,
+        counts: Option<Vec<(String, i32)>>,
+        metadata: Option<&HistoryMetadata>,
+        at: NaiveDateTime,
+    ) {
+        let Some(counts) = counts else {
+            return;
+        };
+        let partial = metadata.is_some_and(|m| m.reactions_min);
+        if !(partial && counts.is_empty()) {
+            self.observe(chat, id, counts, partial, at);
         }
     }
 
@@ -523,15 +590,14 @@ impl Listener<'_> {
         let chat = peer.id;
         let (message, raw, metadata) = match event {
             Update::Reactions(id, counts) => {
-                self.observe(chat, id, counts, now);
+                self.observe(chat, id, counts, false, now);
                 return Ok(());
             }
             Update::Delete(id) => return db.delete(chat, id, now).await,
             Update::Edit(mut message) => {
-                if let Some(counts) = message.reactions.take() {
-                    self.observe(chat, message.id, counts, now);
-                }
-                let (raw, metadata) = observations(client, &message);
+                let counts = message.reactions.take();
+                let (raw, metadata) = observations(client, &message)?;
+                self.observe_message(chat, message.id, counts, metadata.as_ref(), now);
                 let mut tx = db.writer().await?;
                 let outcome = tx
                     .edit(
@@ -554,17 +620,11 @@ impl Listener<'_> {
                 match outcome {
                     store::Edit::Missing => (message, raw, metadata),
                     store::Edit::Existing => return Ok(()),
-                    store::Edit::Replaced => {
-                        // The empty replacement row is durable before transport
-                        // starts. Completion checks the file identity again.
+                    store::Edit::Replaced | store::Edit::Added | store::Edit::Pending => {
+                        // The empty row is durable before transport starts.
+                        // Completion checks the file identity again.
                         match db
-                            .document(
-                                client,
-                                chat,
-                                &message,
-                                1,
-                                media.and_then(|f| f.name.as_deref()),
-                            )
+                            .document(client, chat, &message, 1, stored_name(metadata.as_ref()))
                             .await
                         {
                             Ok(Some(file)) => {
@@ -592,10 +652,9 @@ impl Listener<'_> {
                 }
             }
             Update::New(mut message) => {
-                if let Some(counts) = message.reactions.take() {
-                    self.observe(chat, message.id, counts, now);
-                }
-                let (raw, metadata) = observations(client, &message);
+                let counts = message.reactions.take();
+                let (raw, metadata) = observations(client, &message)?;
+                self.observe_message(chat, message.id, counts, metadata.as_ref(), now);
                 (message, raw, metadata)
             }
         };
@@ -615,6 +674,8 @@ impl Listener<'_> {
             db.account,
             chat,
             &Prepared {
+                account: db.account,
+                chat,
                 message,
                 observed_at: now,
                 raw,
@@ -642,6 +703,10 @@ impl Listener<'_> {
         )
         .await?;
         for (&(chat, id), snapshot) in &self.pending {
+            // Same rule as the sweep: a partial list only fills an empty set.
+            if snapshot.partial && tx.has_reactions(self.archive.account, chat, id).await? {
+                continue;
+            }
             tx.reconcile(
                 self.archive.account,
                 chat,
