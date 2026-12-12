@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Compare independent offline backup runs at each restart boundary."""
+
+import argparse
+import difflib
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+REFERENCE = [sys.executable, "-B", "-m", "rust.parity.backup.reference"]
+DEFAULT_FIXTURE = Path(__file__).with_name("fixtures") / "history.json"
+DATABASE = "archive.sqlite"
+
+
+def encode(value):
+    # Compare serialized values so e.g. integer 1 cannot equal true or 1.0.
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+
+
+def cell(column, value, root):
+    if isinstance(value, bytes):
+        return {"blob": value.hex()}
+    if column == "file_path" and isinstance(value, str) and value.startswith(f"{root}/"):
+        return {"under_root": value.removeprefix(f"{root}/")}
+    return value
+
+
+def rows(root, refs):
+    database = root / DATABASE
+    if database.is_symlink() or not database.is_file():
+        raise ValueError(f"expected regular {DATABASE}")
+    with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as db:
+        # Exclude virtual FTS tables and their implementation-specific shadow pages.
+        tables = db.execute("""
+            SELECT name FROM pragma_table_list
+            WHERE schema='main' AND type='table' AND name NOT GLOB 'sqlite_*'
+        """)
+        for (table,) in tables:
+            quoted = table.replace('"', '""')
+            cursor = db.execute(f'SELECT * FROM "{quoted}"')
+            columns = [field[0] for field in cursor.description]
+            yield encode(["columns", table, sorted(columns)])
+            for row in cursor:
+                record = {key: cell(key, value, root) for key, value in zip(columns, row, strict=True)}
+                if table == "chats":
+                    # Bind a generated reference once per archive, across all restarts.
+                    identity = record["account_id"], record["id"]
+                    token = record["ref"]
+                    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{22}", token):
+                        raise ValueError("malformed chats.ref")
+                    if refs.setdefault(identity, token) != token or len(set(refs.values())) != len(refs):
+                        raise ValueError("changed or reused chats.ref")
+                    record["ref"] = identity
+                yield encode(["row", table, record])
+
+
+def disk(root):
+    for path in root.rglob("*"):
+        name = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            yield encode(["symlink", name, os.readlink(path)])
+        elif path.is_dir():
+            yield encode(["directory", name])
+        elif not path.is_file():
+            raise ValueError(f"unexpected file type at {name}")
+        elif name not in {DATABASE, DATABASE + "-wal", DATABASE + "-shm"}:
+            with path.open("rb") as stream:
+                yield encode(["sha256", name, hashlib.file_digest(stream, "sha256").hexdigest()])
+
+
+def snapshot(root, trace, refs):
+    return sorted(rows(root, refs)) + sorted(disk(root)) + [encode(["traffic", request]) for request in trace]
+
+
+def run(command, fixture, index, root, refs):
+    result = subprocess.run(
+        [*command, "--fixture", str(fixture), "--step", str(index), "--root", str(root)],
+        env={"HOME": str(root), "PATH": os.defpath, "TZ": "UTC", "PYTHON_DOTENV_DISABLED": "1"},
+        stdout=subprocess.PIPE,
+        check=True,
+        timeout=120,
+    )
+    trace = json.loads(result.stdout)
+    if not isinstance(trace, list):
+        raise ValueError("expected a JSON request array on stdout")
+    return snapshot(root, trace, refs)
+
+
+def compare(fixture, candidate):
+    data = json.loads(fixture.read_bytes())
+    if data["version"] != 1 or not data["steps"]:
+        raise ValueError("expected a nonempty version 1 replay")
+    failures = 0
+    with TemporaryDirectory() as tmp:
+        left, right = (Path(tmp).resolve() / name for name in ("reference", "candidate"))
+        left.mkdir()
+        right.mkdir()
+        left_refs, right_refs = {}, {}
+        for index, step in enumerate(data["steps"]):
+            label = f"sqlite/{fixture.name}/{step['name']}"
+            print(f"Running {label}", flush=True)
+            expected = run(REFERENCE, fixture, index, left, left_refs)
+            actual = run(candidate, fixture, index, right, right_refs)
+            if expected != actual:
+                failures += 1
+                print(*difflib.unified_diff(expected, actual, "python", label, n=1, lineterm=""), sep="\n")
+    print(f"Partial SQLite replay, {len(data['steps'])} checkpoints, {failures} different, 0 skipped")
+    return int(bool(failures))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fixture", type=Path, default=DEFAULT_FIXTURE)
+    parser.add_argument("--candidate", type=Path, help="offline executable (default runs Python twice)")
+    args = parser.parse_args()
+    candidate = [str(args.candidate.resolve())] if args.candidate else REFERENCE
+    return compare(args.fixture.resolve(), candidate)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
