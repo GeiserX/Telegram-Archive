@@ -99,7 +99,7 @@ fn bound(value: &str, upper: bool) -> Result<Option<PrimitiveDateTime>, Failure>
                 "Invalid from date. Use ISO 8601."
             })
         })?;
-    if upper && Date::parse(value, &Iso8601::DEFAULT).is_ok() {
+    if upper && !value.contains(['T', 't', ' ']) && Date::parse(value, &Iso8601::DEFAULT).is_ok() {
         return Ok(parsed
             .date()
             .next_day()
