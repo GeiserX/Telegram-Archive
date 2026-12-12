@@ -19,6 +19,7 @@ on:
       - 'telegram_archive/db/**'
       - 'src/**'
       - '.github/workflows/docker-publish-viewer.yml'
+      - '.github/scripts/release_aliases.py'
   workflow_dispatch:
     inputs:
       tag:
@@ -162,16 +163,6 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Choose release aliases
-        id: aliases
-        shell: bash
-        run: |
-          stable=false
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            stable=true
-          fi
-          echo "stable=$stable" >> "$GITHUB_OUTPUT"
-
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -181,14 +172,12 @@ jobs:
           tags: |
             type=semver,pattern={{version}},enable=${{ github.event_name == 'push' }}
             type=semver,pattern={{raw}},enable=${{ github.event_name == 'push' }}
-            type=semver,pattern={{major}},enable=${{ steps.aliases.outputs.stable == 'true' }}
-            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.aliases.outputs.stable == 'true' }}
-            type=raw,value=latest,enable=${{ steps.aliases.outputs.stable == 'true' }}
             type=raw,value=edge,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
             type=raw,value=${{ inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' }}
             type=sha,prefix=manual-,enable=${{ github.event_name == 'workflow_dispatch' && inputs.tag == '' }}
 
       - name: Build and push Docker image
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -207,11 +196,26 @@ jobs:
       # workflow stayed green: QEMU was set up, platforms: was not (#337).
       # Read every tag just pushed back from the registry and gate on it.
       - name: Verify pushed tags ship amd64 and arm64
+        shell: bash
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -eu
           for tag in $TAGS; do
+            docker buildx imagetools inspect --raw "$tag" \
+              | python3 .github/scripts/check_manifest_arches.py "$tag"
+          done
+
+      - name: Promote the verified digest on its current release lines
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          aliases=$(python3 .github/scripts/release_aliases.py)
+          for alias in $aliases; do
+            tag="$DOCKER_IMAGE:$alias"
+            docker buildx imagetools create --tag "$tag" "$DOCKER_IMAGE@$DIGEST"
             docker buildx imagetools inspect --raw "$tag" \
               | python3 .github/scripts/check_manifest_arches.py "$tag"
           done
