@@ -624,6 +624,81 @@ class TestMessagesEndpoint(_WebTestBase):
         self.assertEqual(resp.status_code, 500)
         self.assertEqual(resp.json(), {"detail": "Internal server error"})
 
+    async def test_viewer_filters_are_off_unless_asked_for(self):
+        """Without the params both display filters stay off and no pending-media lookup runs."""
+        self.mock_db.chat_has_actionable_pending_media = AsyncMock(return_value=True)
+        async with self._client() as client:
+            page = await client.get("/api/chats/1/messages?limit=50")
+            count = await client.get("/api/chats/1/messages/search-count?q=north")
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(count.status_code, 200)
+        page_kwargs = self.mock_db.get_messages_paginated.await_args.kwargs
+        count_kwargs = self.mock_db.count_messages_for_search.await_args.kwargs
+        for kwargs in (page_kwargs, count_kwargs):
+            self.assertIs(kwargs["hide_pending_media"], False)
+            self.assertIs(kwargs["hide_service"], False)
+        self.mock_db.chat_has_actionable_pending_media.assert_not_awaited()
+        self.assertNotIn("x-viewer-pending-media-hidden", page.headers)
+
+    async def test_viewer_filters_reach_page_and_count_with_the_retry_cap(self):
+        """Both filters reach the page and the count alike, with the configured attempt cap."""
+        self.mock_db.chat_has_actionable_pending_media = AsyncMock(return_value=False)
+        cap = web_main.config.max_media_download_attempts
+        async with self._client() as client:
+            page = await client.get(
+                "/api/chats/1/messages?limit=50&before_date=2025-06-15T12:00:00Z&before_id=9"
+                "&hide_pending_media=true&hide_service=1"
+            )
+            count = await client.get(
+                "/api/chats/1/messages/search-count?q=north&hide_pending_media=true&hide_service=true"
+            )
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(count.status_code, 200)
+        page_kwargs = self.mock_db.get_messages_paginated.await_args.kwargs
+        count_kwargs = self.mock_db.count_messages_for_search.await_args.kwargs
+        for kwargs in (page_kwargs, count_kwargs):
+            self.assertIs(kwargs["hide_pending_media"], True)
+            self.assertIs(kwargs["hide_service"], True)
+            self.assertEqual(kwargs["pending_media_max_attempts"], cap)
+
+    async def test_pending_media_header_only_when_the_chat_has_some(self):
+        """The notice header needs the filter on AND a pending row in the chat."""
+        self.mock_db.chat_has_actionable_pending_media = AsyncMock(return_value=True)
+        async with self._client() as client:
+            hidden = await client.get("/api/chats/1/messages?hide_pending_media=true")
+            service_only = await client.get("/api/chats/1/messages?hide_service=true")
+        self.assertEqual(hidden.status_code, 200)
+        self.assertEqual(hidden.headers.get("x-viewer-pending-media-hidden"), "1")
+        self.assertNotIn("x-viewer-pending-media-hidden", service_only.headers)
+        args, kwargs = self.mock_db.chat_has_actionable_pending_media.await_args
+        self.assertEqual(args, (1,))
+        self.assertEqual(kwargs["account_id"], 1)
+        self.assertEqual(kwargs["max_attempts"], web_main.config.max_media_download_attempts)
+        self.assertEqual(self.mock_db.chat_has_actionable_pending_media.await_count, 1)
+
+        self.mock_db.chat_has_actionable_pending_media = AsyncMock(return_value=False)
+        async with self._client() as client:
+            nothing_pending = await client.get("/api/chats/1/messages?hide_pending_media=true")
+        self.assertEqual(nothing_pending.status_code, 200)
+        self.assertNotIn("x-viewer-pending-media-hidden", nothing_pending.headers)
+
+    async def test_viewer_filters_reject_a_non_boolean(self):
+        """FastAPI's bool parsing: an unknown word is a 422, never a silent off."""
+        async with self._client() as client:
+            page = await client.get("/api/chats/1/messages?hide_service=maybe")
+            count = await client.get("/api/chats/1/messages/search-count?hide_pending_media=maybe")
+        self.assertEqual(page.status_code, 422)
+        self.assertEqual(count.status_code, 422)
+        self.mock_db.get_messages_paginated.assert_not_awaited()
+        self.mock_db.count_messages_for_search.assert_not_awaited()
+
+    async def test_pending_media_lookup_failure_is_a_503_not_a_header(self):
+        """The header lookup shares the page's error handling."""
+        self.mock_db.chat_has_actionable_pending_media = AsyncMock(side_effect=ConnectionRefusedError("conn refused"))
+        async with self._client() as client:
+            resp = await client.get("/api/chats/1/messages?hide_pending_media=true")
+        self.assertEqual(resp.status_code, 503)
+
 
 @_skip_unless_web
 class TestMessageVersionsEndpoint(_WebTestBase):
