@@ -19,6 +19,8 @@ import os
 import random
 import shutil
 import sqlite3
+import tempfile
+from pathlib import Path
 
 from telethon import TelegramClient
 from telethon.errors import FloodPremiumWaitError, FloodWaitError
@@ -96,6 +98,53 @@ async def _call_with_flood_retry(coro_fn, *args, **kwargs):
                 MAX_FLOOD_RETRIES,
             )
             await asyncio.sleep(sleep_duration)
+
+
+def copy_live_session(source: str, target: str) -> None:
+    """Copy a session database that a running client may hold open.
+
+    A plain file copy is unsafe here. It misses committed pages that are still
+    in ``-wal``. Its close also drops every POSIX lock this process holds on the
+    file, including the locks of the open Telethon connection. A process that
+    then opens and closes the session, with SQLite 3.45 to 3.47 at least, sees
+    no other user and removes ``-wal`` and ``-shm``. The next commit of this
+    process then goes to a deleted file and is lost when the process is killed.
+
+    SQLite's online backup API reads through SQLite, so it includes the WAL and
+    keeps the locks. The copy goes to a temporary file in the target's
+    directory, is flushed to disk, and then replaces the target in one step.
+    """
+    target_dir = os.path.dirname(os.path.abspath(target))
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(target) + ".", suffix=".tmp", dir=target_dir)
+    os.close(fd)
+    try:
+        # mode=rw: never create an empty database where the source is missing.
+        src = sqlite3.connect(Path(source).resolve().as_uri() + "?mode=rw", uri=True)
+        try:
+            dst = sqlite3.connect(tmp)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        # Same metadata as shutil.copy2 gave the target: mode bits and times.
+        shutil.copystat(source, tmp)
+        with open(tmp, "rb+") as f:
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    if os.name != "nt":
+        dir_fd = os.open(target_dir, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
 
 
 class TelegramConnection:
@@ -247,7 +296,7 @@ class TelegramConnection:
 
         # Tier 2: snapshot the current state before TelegramClient can modify it.
         if self._session_has_auth(session_file):
-            shutil.copy2(session_file, snapshot_file)
+            copy_live_session(session_file, snapshot_file)
 
         # Revive the SAME client object whenever we still have one. Callers hold
         # `connection.client` across long awaits — a backup keeps the client it
@@ -316,7 +365,7 @@ class TelegramConnection:
                 self._client.session._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         except Exception:
             pass
-        shutil.copy2(session_file, golden_file)
+        copy_live_session(session_file, golden_file)
 
         # Deliberately anonymous: the account's name and phone are PII and must
         # not reach the logs (the same rule that keeps chat ids and message text

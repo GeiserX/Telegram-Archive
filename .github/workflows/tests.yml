@@ -109,3 +109,35 @@ jobs:
           file: ./coverage.xml
           fail_ci_if_error: false
         continue-on-error: true
+
+  # The session copy test needs a second process whose SQLite removes -wal when
+  # it believes it is the last user of the file (3.45 to 3.47 do). The system
+  # Python of Ubuntu 24.04 links SQLite 3.45.1, so this job pins that runner and
+  # makes the test fail instead of skip when the old file copy loses nothing.
+  session-copy-old-sqlite:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --extra dev --no-install-project
+
+      - name: Show the SQLite version of the closing process
+        run: /usr/bin/python3 -c "import sqlite3; print(sqlite3.sqlite_version)"
+
+      - name: Run the session copy tests
+        env:
+          TG_ARCHIVE_TEST_CLOSER_PYTHON: /usr/bin/python3
+        run: uv run --no-sync python -m pytest tests/test_session_copy.py -v -rs

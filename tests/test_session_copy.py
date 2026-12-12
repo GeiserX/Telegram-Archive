@@ -1,0 +1,167 @@
+"""The session copies (.session.bak, .session.authenticated) of a live session.
+
+The running client keeps its Telethon session open in WAL mode, so a plain file
+copy loses data in two ways. These tests cover both, with synthetic data only.
+"""
+
+import os
+import sqlite3
+import stat
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+from telegram_archive.connection import copy_live_session
+
+FAKE_KEY = b"\x01" * 256
+
+# A Python interpreter whose SQLite library closes the session in a second
+# process. The second test needs one whose SQLite removes -wal when it thinks it
+# is the last user (seen with 3.45.1, 3.46.1 and 3.47.2). CI sets this to a
+# Python linked against such a version; elsewhere the test skips with a reason.
+CLOSER_ENV = "TG_ARCHIVE_TEST_CLOSER_PYTHON"
+
+
+def _make_live_session(path):
+    """A session database in WAL mode with one committed row still in -wal."""
+    conn = sqlite3.connect(path, isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA wal_autocheckpoint=0")
+    conn.execute("CREATE TABLE sessions (dc_id INTEGER PRIMARY KEY, auth_key BLOB)")
+    conn.execute("INSERT INTO sessions VALUES (2, ?)", (FAKE_KEY,))
+    return conn
+
+
+def _rows(path):
+    conn = sqlite3.connect(path)
+    try:
+        return conn.execute("SELECT dc_id, auth_key FROM sessions ORDER BY dc_id").fetchall()
+    finally:
+        conn.close()
+
+
+def test_copy_includes_a_commit_still_in_wal(tmp_path):
+    live = str(tmp_path / "account.session")
+    holder = _make_live_session(live)
+    try:
+        assert os.path.getsize(live + "-wal") > 0, "the commit must still be in -wal for this test"
+        target = str(tmp_path / "account.session.bak")
+
+        copy_live_session(live, target)
+
+        assert _rows(target) == [(2, FAKE_KEY)]
+        # The live session is still usable by its holder afterwards.
+        holder.execute("INSERT INTO sessions VALUES (4, ?)", (FAKE_KEY,))
+    finally:
+        holder.close()
+    assert [r[0] for r in _rows(live)] == [2, 4]
+
+
+def test_copy_replaces_the_target_and_leaves_no_temporary_file(tmp_path):
+    live = str(tmp_path / "account.session")
+    holder = _make_live_session(live)
+    try:
+        os.chmod(live, 0o600)
+        target = str(tmp_path / "account.session.authenticated")
+        with open(target, "wb") as f:
+            f.write(b"an older copy")
+
+        copy_live_session(live, target)
+
+        assert _rows(target) == [(2, FAKE_KEY)]
+        if os.name != "nt":
+            assert stat.S_IMODE(os.stat(target).st_mode) == 0o600
+        assert not [n for n in os.listdir(tmp_path) if n.endswith(".tmp")]
+    finally:
+        holder.close()
+
+
+def test_a_missing_source_raises_and_creates_nothing(tmp_path):
+    missing = str(tmp_path / "missing.session")
+    target = str(tmp_path / "missing.session.bak")
+
+    with pytest.raises(sqlite3.Error):
+        copy_live_session(missing, target)
+
+    assert os.listdir(tmp_path) == []
+
+
+# The holder runs in its own process, as the backup does: it copies its own open
+# session, a second process opens and closes the session, the holder commits once
+# more and is killed before it can close cleanly.
+_HOLDER = textwrap.dedent(
+    """
+    import os, shutil, sqlite3, subprocess, sys
+    from telegram_archive.connection import copy_live_session
+
+    live, target, copier, closer = sys.argv[1:5]
+    conn = sqlite3.connect(live, isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE sessions (dc_id INTEGER PRIMARY KEY, auth_key BLOB)")
+    conn.execute("INSERT INTO sessions VALUES (2, ?)", (b"\\x01" * 256,))
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    if copier == "file-copy":
+        shutil.copy2(live, target)
+    else:
+        copy_live_session(live, target)
+    subprocess.run(
+        [closer, "-c", "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('SELECT count(*) FROM sessions').fetchall(); c.close()", live],
+        check=True,
+    )
+    conn.execute("INSERT INTO sessions VALUES (4, ?)", (b"\\x01" * 256,))
+    os._exit(0)
+    """
+)
+
+
+def _closer_python():
+    configured = os.environ.get(CLOSER_ENV)
+    if configured:
+        return configured, True
+    if os.path.exists("/usr/bin/python3"):
+        return "/usr/bin/python3", False
+    return None, False
+
+
+def _sqlite_version_of(python):
+    out = subprocess.run(
+        [python, "-c", "import sqlite3; print(sqlite3.sqlite_version)"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return out.stdout.strip()
+
+
+def _commits_after_kill(tmp_path, copier, closer):
+    run_dir = tmp_path / copier
+    run_dir.mkdir()
+    live = str(run_dir / "account.session")
+    subprocess.run(
+        [sys.executable, "-c", _HOLDER, live, live + ".authenticated", copier, closer],
+        check=True,
+        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    )
+    return [r[0] for r in _rows(live)]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX lock semantics; Windows locks are per handle")
+def test_copy_keeps_the_holders_locks_so_a_later_commit_survives_a_kill(tmp_path):
+    closer, required = _closer_python()
+    if closer is None:
+        pytest.skip(f"no second Python to close the session; set {CLOSER_ENV}")
+    version = _sqlite_version_of(closer)
+
+    # Control: the plain file copy must lose the last commit with this closer,
+    # or the closer's SQLite keeps -wal and the test proves nothing.
+    if _commits_after_kill(tmp_path, "file-copy", closer) == [2, 4]:
+        message = f"SQLite {version} in the closing process keeps -wal, so the old file copy loses nothing here"
+        if required:
+            pytest.fail(message)
+        pytest.skip(message)
+
+    assert _commits_after_kill(tmp_path, "backup-api", closer) == [2, 4], (
+        f"the last commit was lost with SQLite {version} in the closing process"
+    )
