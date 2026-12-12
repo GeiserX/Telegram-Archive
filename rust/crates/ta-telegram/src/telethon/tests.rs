@@ -227,13 +227,15 @@ async fn update_state_and_channel_hashes_carry_over() {
         (state.pts, state.qts, state.date, state.seq),
         (1234, 56, 1_700_000_000, 78)
     );
-    // 888 has no access hash and 999 no pts: grammers could not catch them up.
-    // 555 was marked the pre-1.24 way, as the text "-100555".
+    // 555 was marked the pre-1.24 way, as the text "-100555". 888 has no
+    // cached hash but keeps its checkpoint, so the dialog walk cannot seed a
+    // newer head over it. 999 has no pts.
     assert_eq!(
         state.channels,
         vec![
             ChannelState { id: 555, pts: 12 },
-            ChannelState { id: 777, pts: 90 }
+            ChannelState { id: 777, pts: 90 },
+            ChannelState { id: 888, pts: 91 }
         ]
     );
     let peer = store.peer(PeerId::channel(777).unwrap()).await.unwrap();
@@ -378,6 +380,84 @@ async fn first_start_falls_back_like_9x_and_runs_once() {
         })
         .count();
     assert_eq!(leftovers, 0);
+}
+
+#[tokio::test]
+async fn an_empty_or_damaged_live_file_falls_back_to_the_9x_backups() {
+    let root = tempfile::tempdir().unwrap();
+    let key = random_key();
+    for (name, live) in [
+        ("empty", &b""[..]),
+        ("damaged", &b"SQLite format 3\0trunc"[..]),
+    ] {
+        let dir = root.path().join(name);
+        let [main, golden, _] = telethon_files(&dir);
+        fs::write(&main, live).unwrap();
+        telethon(
+            &golden,
+            Fixture {
+                version: 8,
+                dc: 4,
+                address: "149.154.167.91",
+                port: 443,
+                key: &key,
+            },
+        )
+        .await
+        .close()
+        .await
+        .unwrap();
+        let imported = import_if_missing(&dir).await.unwrap().unwrap();
+        assert_eq!(imported.auth_key_id, key_id(&key));
+        assert_eq!(fs::read(&main).unwrap(), live);
+    }
+    // With no usable backup the damage is reported, and nothing is created.
+    let dir = root.path().join("only-damaged");
+    let [main, ..] = telethon_files(&dir);
+    fs::write(&main, b"").unwrap();
+    assert!(matches!(
+        import_if_missing(&dir).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(!dir.exists());
+    // A logged-out session is not an error: resume asks for a login.
+    let dir = root.path().join("logged-out");
+    let [main, ..] = telethon_files(&dir);
+    telethon(
+        &main,
+        Fixture {
+            version: 8,
+            dc: 2,
+            address: "149.154.167.51",
+            port: 443,
+            key: &[],
+        },
+    )
+    .await
+    .close()
+    .await
+    .unwrap();
+    assert_eq!(import_if_missing(&dir).await.unwrap(), None);
+    assert!(!dir.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn staging_and_copied_keys_are_private_whatever_the_umask_and_source_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let holder = staging(root.path()).unwrap();
+    assert_eq!(
+        holder.path().metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let source = root.path().join("open.session");
+    fs::write(&source, b"key material").unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+    let copy = holder.path().join("copy");
+    private_copy(&source, &copy).unwrap();
+    assert_eq!(copy.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(&copy).unwrap(), b"key material");
 }
 
 #[cfg(unix)]
@@ -610,7 +690,8 @@ async fn sessions_written_by_telethon_round_trip() {
         checked += 1;
     }
     assert!(checked > 0, "no fixtures in {}", fixtures.display());
-    eprintln!("checked {checked} Telethon sessions");
+    // CI greps stdout for this line.
+    println!("checked {checked} Telethon sessions");
 }
 
 // The fixtures are flat objects of integers; avoid a JSON dependency.

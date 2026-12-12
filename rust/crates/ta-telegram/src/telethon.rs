@@ -72,14 +72,18 @@ pub async fn import_if_missing(store_dir: &Path) -> Result<Option<Imported>> {
     if exists(store_dir)? {
         return Ok(None);
     }
+    let mut unusable = None;
     for source in telethon_files(store_dir) {
         if !exists(&source)? {
             continue;
         }
         match import(&source, store_dir).await {
             Ok(imported) => return Ok(Some(imported)),
-            // Mirror 9.x: a file without a key falls through to its backups.
-            Err(Error::Unauthorized) => continue,
+            // Mirror 9.x: an empty, damaged or logged-out file falls through
+            // to its backups. Report the first reason if none can be used.
+            Err(e @ (Error::Unauthorized | Error::Invalid(_))) => {
+                unusable.get_or_insert(e);
+            }
             // Another process finished the same import first.
             Err(Error::File(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Ok(None);
@@ -87,7 +91,11 @@ pub async fn import_if_missing(store_dir: &Path) -> Result<Option<Imported>> {
             Err(e) => return Err(e),
         }
     }
-    Ok(None)
+    match unusable {
+        // A logged-out session needs a login, which resume reports anyway.
+        None | Some(Error::Unauthorized) => Ok(None),
+        Some(e) => Err(e),
+    }
 }
 
 /// Build a new native store at `store_dir` from the Telethon file `source`.
@@ -104,14 +112,23 @@ pub async fn import(source: &Path, store_dir: &Path) -> Result<Imported> {
     };
     // Private staging on the same file system, so the final rename is atomic
     // and the copied key never lands in a shared temporary directory.
-    let holder = tempfile::Builder::new()
-        .prefix(".ta-telethon-import-")
-        .tempdir_in(&parent)?;
+    let holder = staging(&parent)?;
     let session = read(source, holder.path()).await?;
     let staged = holder.path().join("store");
     let imported = write(&session, &staged).await?;
     publish(&staged, store_dir, &parent)?;
     Ok(imported)
+}
+
+fn staging(parent: &Path) -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".ta-telethon-import-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    Ok(builder.tempdir_in(parent)?)
 }
 
 fn exists(path: &Path) -> Result<bool> {
@@ -138,13 +155,30 @@ async fn read(source: &Path, scratch: &Path) -> Result<Telethon> {
     // A 9.x container sets WAL mode, so the newest key can still sit in the
     // log. Copy both; SQLite replays the log into the copy, not the original.
     let copy = scratch.join("telethon.sqlite");
-    fs::copy(source, &copy)?;
     let mut wal = source.as_os_str().to_owned();
     wal.push("-wal");
-    match fs::copy(&wal, scratch.join("telethon.sqlite-wal")) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+    let wal = PathBuf::from(wal);
+    // The upgrade stops 9.x first. If something still writes the file, the
+    // database and its log could be copied from different moments, so
+    // retry until both are unchanged across the copy, then give up.
+    let mut stable = false;
+    for _ in 0..3 {
+        let before = (stamp(source)?, stamp(&wal)?);
+        private_copy(source, &copy)?;
+        let _ = fs::remove_file(scratch.join("telethon.sqlite-wal"));
+        if before.1.is_some() {
+            private_copy(&wal, &scratch.join("telethon.sqlite-wal"))?;
+        }
+        if before == (stamp(source)?, stamp(&wal)?) {
+            stable = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    if !stable {
+        return Err(Error::Invalid(
+            "Telethon session still being written; stop 9.x first",
+        ));
     }
     let mut db = SqliteConnectOptions::new()
         .filename(&copy)
@@ -156,6 +190,31 @@ async fn read(source: &Path, scratch: &Path) -> Result<Telethon> {
     let result = parse(&mut db).await;
     let _ = db.close().await;
     result
+}
+
+type Stamp = Option<(u64, std::time::SystemTime)>;
+
+fn stamp(path: &Path) -> Result<Stamp> {
+    match fs::metadata(path) {
+        Ok(m) => Ok(Some((m.len(), m.modified()?))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Copy into a new file the owner alone can read, whatever the source mode.
+fn private_copy(from: &Path, to: &Path) -> Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let _ = fs::remove_file(to);
+    let mut out = options.open(to)?;
+    std::io::copy(&mut fs::File::open(from)?, &mut out)?;
+    Ok(())
 }
 
 async fn table(db: &mut SqliteConnection, name: &str) -> Result<bool> {
@@ -257,8 +316,6 @@ async fn updates(db: &mut SqliteConnection) -> Result<(Option<UpdatesState>, Vec
     let entities = table(db, "entities").await?;
     let mut peers = Vec::new();
     for &(id, pts, ..) in rows.iter().filter(|r| r.0 > 0 && r.1 > 0) {
-        // Catch-up needs the access hash. Without it grammers drops the
-        // channel anyway, and the dialog walk seeds it again before listening.
         let Some(dialog) = PeerId::channel(id).and_then(PeerId::bot_api_dialog_id) else {
             continue;
         };
@@ -279,16 +336,19 @@ async fn updates(db: &mut SqliteConnection) -> Result<(Option<UpdatesState>, Vec
         } else {
             None
         };
-        let Some(hash) = hash else { continue };
+        // Keep every checkpoint: the dialog walk caches missing hashes before
+        // catch-up, and a kept checkpoint stops it seeding a newer head.
         state.channels.push(ChannelState {
             id,
             pts: narrow(pts)?,
         });
-        peers.push(PeerInfo::Channel {
-            id,
-            auth: Some(PeerAuth::from_hash(hash)),
-            kind: None,
-        });
+        if let Some(hash) = hash {
+            peers.push(PeerInfo::Channel {
+                id,
+                auth: Some(PeerAuth::from_hash(hash)),
+                kind: None,
+            });
+        }
     }
     Ok((Some(state), peers))
 }
