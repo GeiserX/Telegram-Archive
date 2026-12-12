@@ -46,38 +46,22 @@ pub async fn migrate(db: &Database) -> Result<()> {
             let enforced: bool = sqlx::query_scalar("PRAGMA foreign_keys")
                 .fetch_one(&mut *conn)
                 .await?;
-            sqlx::raw_sql("PRAGMA foreign_keys=OFF")
-                .execute(&mut *conn)
-                .await?;
-            let outcome = upgrade_sqlite(&mut conn, exclusive, exclusive || file.is_empty()).await;
-            // Restore enforcement on every path. An in-memory archive keeps
-            // its only connection, so read the setting back as well.
-            let restored: Result<()> = async {
-                sqlx::raw_sql(if enforced {
-                    "PRAGMA foreign_keys=ON"
-                } else {
-                    "PRAGMA foreign_keys=OFF"
-                })
-                .execute(&mut *conn)
-                .await?;
-                let now: bool = sqlx::query_scalar("PRAGMA foreign_keys")
-                    .fetch_one(&mut *conn)
+            let mut guard = SqliteRestore {
+                conn: Some(conn),
+                enforced,
+                memory: file.is_empty(),
+            };
+            let conn = guard.conn.as_mut().unwrap();
+            let outcome = async {
+                sqlx::query("PRAGMA foreign_keys=OFF")
+                    .execute(&mut **conn)
                     .await?;
-                if now == enforced {
-                    Ok(())
-                } else {
-                    Err(Error::Sql)
-                }
+                upgrade_sqlite(conn, exclusive, exclusive || file.is_empty()).await
             }
             .await;
-            if restored.is_err() {
-                conn.close_on_drop();
-            }
+            let cleanup = guard.finish().await;
             outcome?;
-            restored?;
-            if exclusive {
-                conn.close().await?;
-            }
+            cleanup.map_err(|_| Error::CommittedCleanup)?;
         }
         Database::Postgres(pool) => {
             let mut tx = pool.begin().await?;
@@ -90,6 +74,67 @@ pub async fn migrate(db: &Database) -> Result<()> {
         }
     }
     Ok(())
+}
+
+type Pooled = sqlx::pool::PoolConnection<sqlx::Sqlite>;
+
+// Keep the connection checked out through rollback and pragma restoration.
+// Caller-owned pools need not have the release hook installed by connect().
+struct SqliteRestore {
+    conn: Option<Pooled>,
+    enforced: bool,
+    memory: bool,
+}
+
+impl SqliteRestore {
+    async fn finish(mut self) -> Result<()> {
+        if !self.memory {
+            // The file can be reopened. Closing also releases the WAL lock.
+            self.conn.take().unwrap().close().await?;
+            return Ok(());
+        }
+        let conn = self.conn.as_mut().unwrap();
+        let result = restore(conn, self.enforced).await;
+        if result.is_err() {
+            conn.close_on_drop();
+        }
+        self.conn.take();
+        result
+    }
+}
+
+async fn restore(conn: &mut Pooled, enforced: bool) -> Result<()> {
+    sqlx::query(if enforced {
+        "PRAGMA foreign_keys=ON"
+    } else {
+        "PRAGMA foreign_keys=OFF"
+    })
+    .execute(&mut **conn)
+    .await?;
+    let now: bool = sqlx::query_scalar("PRAGMA foreign_keys")
+        .fetch_one(&mut **conn)
+        .await?;
+    if now != enforced {
+        return Err(Error::Sql);
+    }
+    Ok(())
+}
+
+impl Drop for SqliteRestore {
+    fn drop(&mut self) {
+        if self.memory
+            && let Some(mut conn) = self.conn.take()
+        {
+            // The transaction's Drop queued rollback on this same SQLite
+            // worker. Its next command restores the caller's original setting.
+            let enforced = self.enforced;
+            tokio::spawn(async move {
+                if restore(&mut conn, enforced).await.is_err() {
+                    conn.close_on_drop();
+                }
+            });
+        }
+    }
 }
 
 // The caller turns foreign key enforcement off before this runs and
@@ -254,11 +299,20 @@ impl Session<'_> {
                 }
             }
             if rev < "025" {
-                self.run("DROP INDEX IF EXISTS idx_messages_chat_id")
-                    .await?;
+                self.run(if sqlite {
+                    "DROP INDEX IF EXISTS main.idx_messages_chat_id"
+                } else {
+                    "DROP INDEX IF EXISTS idx_messages_chat_id"
+                })
+                .await?;
             }
             if rev < "027" {
-                self.run("DROP INDEX IF EXISTS idx_messages_topic").await?;
+                self.run(if sqlite {
+                    "DROP INDEX IF EXISTS main.idx_messages_topic"
+                } else {
+                    "DROP INDEX IF EXISTS idx_messages_topic"
+                })
+                .await?;
             }
         } else {
             self.run(if sqlite {
@@ -463,5 +517,60 @@ impl Session<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_rebuild_restores_the_callers_only_connection() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql("PRAGMA foreign_keys=ON; CREATE TABLE keep(id INTEGER);")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let ready = tokio::sync::Notify::new();
+        // Drop the pending future with both a transaction and the override
+        // live. The pool has no release hook and no spare connection.
+        let pending = async {
+            let conn = pool.acquire().await.unwrap();
+            let mut guard = SqliteRestore {
+                conn: Some(conn),
+                enforced: true,
+                memory: true,
+            };
+            let conn = guard.conn.as_mut().unwrap();
+            sqlx::query("PRAGMA foreign_keys=OFF")
+                .execute(&mut **conn)
+                .await
+                .unwrap();
+            let mut tx = conn.begin().await.unwrap();
+            sqlx::query("INSERT INTO keep VALUES(1)")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            ready.notify_one();
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            () = pending => unreachable!(),
+            () = ready.notified() => {}
+        }
+        let active: bool = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(active);
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM keep")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
     }
 }

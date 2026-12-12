@@ -52,7 +52,9 @@ with an optional `+asyncpg` suffix and SQLx connection parameters.
   whose parent is gone, such as members of a deleted folder. As in Python,
   a SQLite upgrade runs with enforcement off and keeps those rows. The rebuild
   may not add violations. The connection gets its previous setting back
-  after success or failure. File connections are closed rather than reused.
+  after success, failure or cancellation. File connections are closed.
+  A `CommittedCleanup` error means the upgrade committed and only the
+  connection cleanup failed. Check the revision before retrying.
   PostgreSQL keeps the existing reaction user key and does not re-check it.
 - Stamped single-account archives from `001` through `021` and supported
   unstamped layouts upgrade directly to `044`. This includes the 005 media

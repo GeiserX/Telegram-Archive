@@ -502,3 +502,74 @@ async fn unstamped_initial_media_normalization_keeps_the_original_payload() {
         (None, 1)
     );
 }
+
+#[tokio::test]
+async fn reject_changed_index_semantics_before_rebuild() {
+    for ddl in [
+        "CREATE UNIQUE INDEX idx_media_type ON media(type)",
+        "CREATE INDEX idx_media_type ON media(type) WHERE downloaded=1",
+    ] {
+        let (db, pool) = fixture("sqlite::memory:").await;
+        sqlx::query(sqlx::AssertSqlSafe(ddl))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(db.migrate().await, Err(Error::Legacy));
+        let stored: String =
+            sqlx::query_scalar("SELECT sql FROM main.sqlite_schema WHERE name='idx_media_type'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, ddl);
+        assert_eq!(
+            db.capabilities().await.unwrap().revision.as_deref(),
+            Some("021")
+        );
+    }
+}
+
+#[tokio::test]
+async fn absent_key_cannot_grant_orphan_allowance() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let schema = include_str!("021.sql").replace(
+        ",\n\tCONSTRAINT fk_media_message FOREIGN KEY(message_id, chat_id) REFERENCES messages (id, chat_id) ON DELETE CASCADE", "");
+    assert!(!schema.contains("fk_media_message"));
+    sqlx::raw_sql(sqlx::AssertSqlSafe(schema))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(SEED).execute(pool).await.unwrap();
+    sqlx::raw_sql(ORPHANS).execute(pool).await.unwrap();
+    let before = counts(pool).await;
+    assert_eq!(db.migrate().await, Err(Error::Incompatible));
+    assert_eq!(counts(pool).await, before);
+    assert!(enforced(pool).await);
+    assert_eq!(
+        db.capabilities().await.unwrap().revision.as_deref(),
+        Some("021")
+    );
+}
+
+#[tokio::test]
+async fn attached_database_keeps_its_message_indexes() {
+    let (db, pool) = fixture("sqlite::memory:").await;
+    sqlx::raw_sql(
+        "ATTACH ':memory:' AS other;
+        CREATE TABLE other.messages(chat_id INTEGER, topic INTEGER);
+        CREATE INDEX other.idx_messages_chat_id ON messages(chat_id);
+        CREATE INDEX other.idx_messages_topic ON messages(topic);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    db.migrate().await.unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM other.sqlite_schema WHERE type='index'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 2);
+}
