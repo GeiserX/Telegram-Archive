@@ -310,6 +310,15 @@ class CheckExitCodes(Case):
         self.assertEqual(strict.code, 1, strict.text)
         self.assertIn("invalid under --strict", strict.out)
 
+    def test_session_name_requires_a_filename_before_startup(self):
+        default = self.config(["check"], self.backup_env())
+        self.assertEqual(default.code, 0, default.text)
+        for invalid in ("", "work/", ".", "..", "work/.", "work/.."):
+            with self.subTest(name=invalid):
+                result = self.config(["check"], self.backup_env(SESSION_NAME=invalid))
+                self.assertEqual(result.code, 1, result.text)
+                self.assertIn("SESSION_NAME", result.text)
+
     def test_backup_check_requires_credentials(self):
         result = self.config(["check"], self.base)
         self.assertEqual(result.code, 1, result.text)

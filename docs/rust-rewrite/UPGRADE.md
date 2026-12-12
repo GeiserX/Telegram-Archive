@@ -369,7 +369,18 @@ A separate `/data/backups` mount breaks cross-directory renames and hard
 links. For `export-chat`, pass `-o /data/backups/chat.json` or use `-o -`
 for JSON on stdout. The default working directory `/app` is unwritable.
 
-### Authorize each owner separately from the rehearsal
+### Check first-start failures
+
+Stop 9.x before starting 10.0. A Telethon file that is still being written
+stops import. An empty `SESSION_NAME`, a trailing slash or a final component
+of `.` or `..` stops startup. See the [rename note](https://github.com/GeiserX/Telegram-Archive/blob/06b497b/changelog.d/rust%252Ftelethon-session-import.md)
+if you previously used an empty name.
+
+A phone mismatch stops capture. Only the newly created store is discarded.
+Check the account mapping before restarting. The next start retries import.
+Record these outcomes separately from a successful database comparison.
+
+### Authorize owners who need a fresh login
 
 Proceed only when the owners approve connecting to Telegram.
 Keep all Telegram operations out of the offline rehearsal.
