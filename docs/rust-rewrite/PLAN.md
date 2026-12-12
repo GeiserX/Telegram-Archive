@@ -55,6 +55,11 @@ Compare every stored table and media file, view the upgraded archives and verify
 - For an unstamped legacy archive, inspect individual media paths even when other tables indicate a later revision. A converted row can otherwise hide older paths in the same archive. Leave a stamped 013 archive unchanged at this step.
 - Viewer and command-line exports share the poster cache. A read-only cache can still supply posters. If a generated poster cannot be saved, include it in the export from memory. No shared system temporary cache is required.
 
+## Release 10.0 prerequisites
+
+- iOS 0.2.6 with 0892e19a must be live on the App Store before v10 ships. The model check at that revision accepted UTC timestamps and both 9.x and 10.0 flags in chats, search results and messages. The edit indicator was correct for null, 0, 1, false and true. All four client compatibility tests passed.
+- [First-start compatibility](https://github.com/GeiserX/Telegram-Archive/pull/697) must land and pass the upgrade and rollback checks before the switch. The database stays at revision 044 through 10.0.x.
+
 ## Contracts
 
 These figures describe the reference at the pinned commit. The [test inventory](TESTS.md) lists all 243 modules and 8,213 collected cases. Collection alone gives no evidence of a pass.
