@@ -14,6 +14,17 @@ use std::{
 use store::Tx;
 use ta_db::Database;
 
+/// Match the entire account and chat components, including the final delimiter.
+pub fn reaction_prefix(account: i32, chat: i64) -> String {
+    format!("reaction_observed_us:{account}:{chat}:")
+}
+
+/// Execute inside the chat purge transaction, after deleting its messages.
+/// Bind [reaction_prefix] as the sole parameter. Literal comparison avoids
+/// treating underscores as wildcards or folding case on SQLite.
+pub const PURGE_REACTION_OBSERVATIONS: &str =
+    "DELETE FROM metadata WHERE substr(key,1,length(CAST($1 AS TEXT)))=CAST($1 AS TEXT)";
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("history interrupted")]
@@ -82,6 +93,12 @@ pub trait Client {
     fn dialogs(&mut self, archived: bool) -> impl Future<Output = Result<Vec<User>>> + Send;
     fn history(&mut self, peer: i64, after: i64) -> impl Future<Output = Result<()>> + Send;
     fn next_message(&mut self) -> impl Future<Output = Result<Option<Message>>> + Send;
+    /// UTC receipt time of the current history result, sampled before any
+    /// enrichment or download. Buffered clients must return the original
+    /// page's receipt time for every row. Replay uses the fixture clock.
+    fn history_observed_at(&self) -> NaiveDateTime {
+        chrono::Utc::now().naive_utc()
+    }
     fn download(
         &mut self,
         peer: i64,
@@ -101,6 +118,7 @@ pub struct Archive {
 
 struct Prepared {
     message: Message,
+    observed_at: NaiveDateTime,
     file: Option<media::FileRecord>,
 }
 
@@ -174,6 +192,7 @@ impl Archive {
                     return Err(Error::Invalid);
                 }
                 cursor = message.id;
+                let observed_at = client.history_observed_at();
                 // Sender enrichment survives cancellation of a partial batch.
                 if senders.get(&message.sender.id) != Some(&message.sender) {
                     let mut tx = self.writer().await?;
@@ -185,7 +204,11 @@ impl Archive {
                     Err(Error::ShortDownload) => None,
                     result => result?,
                 };
-                batch.push(Prepared { message, file });
+                batch.push(Prepared {
+                    message,
+                    file,
+                    observed_at,
+                });
                 if batch.len() == batch_size {
                     self.checkpoint(chat, &batch, now).await?;
                     batch.clear();
@@ -208,8 +231,15 @@ impl Archive {
             tx.insert(self.account, chat, item, self.owner, now, "backup")
                 .await?;
             if let Some(observed) = &item.message.reactions {
-                tx.reconcile(self.account, chat, item.message.id, observed, now, "backup")
-                    .await?;
+                tx.reconcile(
+                    self.account,
+                    chat,
+                    item.message.id,
+                    observed,
+                    item.observed_at,
+                    "backup",
+                )
+                .await?;
             }
         }
         tx.advance(
@@ -306,7 +336,11 @@ impl Listener<'_> {
         tx.insert(
             db.account,
             chat,
-            &Prepared { message, file },
+            &Prepared {
+                message,
+                file,
+                observed_at: now,
+            },
             db.owner,
             now,
             "listener",
