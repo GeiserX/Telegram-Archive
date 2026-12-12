@@ -122,6 +122,7 @@ impl Backup<'_> {
             |path| std::fs::remove_file(path),
             sync_directory,
         )
+        .await
     }
 
     // An iterator can consume its request on failure. Start each attempt
@@ -150,23 +151,30 @@ impl Backup<'_> {
 
 // Keep ownership until unlink succeeds. persist_noclobber can silently
 // discard a failed unlink after its hard-link fallback has published.
-fn publish(
+async fn publish(
     mut temp: TempPath,
     destination: &Path,
     bytes: u64,
     rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
     unlink: impl FnOnce(&Path) -> std::io::Result<()>,
-    sync: impl FnOnce(&Path) -> std::io::Result<()>,
+    sync: impl FnOnce(&Path) -> std::io::Result<()> + Send + 'static,
 ) -> Result<FileOutcome> {
     let parent = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    // Keep publication and cleanup synchronous so dropping the download
+    // cannot leave a worker about to rename a cancelled transfer. Only the
+    // durability barrier runs on the blocking pool, after publication.
+    let flush = || {
+        let parent = parent.to_path_buf();
+        tokio::task::spawn_blocking(move || sync(&parent))
+    };
     // A no-replace rename also works on filesystems without hard links (e.g. VFAT).
     let result = match rename(&temp, destination) {
         Ok(()) => {
             temp.disable_cleanup(true);
-            sync(parent)?;
+            flush().await.map_err(std::io::Error::other)??;
             return Ok(FileOutcome::Saved { bytes });
         }
         Err(e) if e.kind() == ErrorKind::Unsupported => std::fs::hard_link(&temp, destination),
@@ -184,7 +192,7 @@ fn publish(
     }
     temp.disable_cleanup(true);
     if matches!(outcome, FileOutcome::Saved { .. }) {
-        sync(parent)?;
+        flush().await.map_err(std::io::Error::other)??;
     }
     Ok(outcome)
 }
@@ -218,8 +226,8 @@ fn rename_new(_: &Path, _: &Path) -> std::io::Result<()> {
     Err(ErrorKind::Unsupported.into())
 }
 
-#[test]
-fn publication_saves_once_and_preserves_the_winner() {
+#[tokio::test]
+async fn publication_saves_once_and_preserves_the_winner() {
     for force_link in [false, true] {
         let parent = tempfile::tempdir().unwrap();
         let dest = parent.path().join("finished");
@@ -251,6 +259,7 @@ fn publication_saves_once_and_preserves_the_winner() {
                 },
                 sync_directory,
             )
+            .await
             .unwrap();
             assert!(attempted_rename);
             assert_eq!(outcome, expected);
@@ -260,15 +269,18 @@ fn publication_saves_once_and_preserves_the_winner() {
     }
 }
 
-#[test]
-fn publication_requires_a_durable_directory_entry() {
+#[tokio::test]
+async fn publication_requires_a_durable_directory_entry() {
     for force_link in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("complete");
         let temp = NamedTempFile::new_in(dir.path()).unwrap().into_temp_path();
         std::fs::write(&temp, b"first").unwrap();
         let staging = temp.to_path_buf();
-        let mut attempted_sync = false;
+        let runtime_thread = std::thread::current().id();
+        let expected_dir = dir.path().to_owned();
+        let expected_dest = dest.clone();
+        let (sent, received) = std::sync::mpsc::channel();
         let result = publish(
             temp,
             &dest,
@@ -281,22 +293,23 @@ fn publication_requires_a_durable_directory_entry() {
                 }
             },
             |path| std::fs::remove_file(path),
-            |parent| {
-                assert_eq!(parent, dir.path());
+            move |parent| {
+                assert_eq!(parent, expected_dir);
                 assert!(!staging.exists());
-                assert_eq!(std::fs::read(&dest).unwrap(), b"first");
-                attempted_sync = true;
+                assert_eq!(std::fs::read(&expected_dest).unwrap(), b"first");
+                sent.send(std::thread::current().id()).unwrap();
                 Err(ErrorKind::PermissionDenied.into())
             },
-        );
-        assert!(attempted_sync);
+        )
+        .await;
+        assert_ne!(received.try_recv().unwrap(), runtime_thread);
         assert!(result.is_err());
         assert_eq!(std::fs::read(&dest).unwrap(), b"first");
     }
 }
 
-#[test]
-fn publication_retains_cleanup_on_unlink_failure_and_never_replaces() {
+#[tokio::test]
+async fn publication_retains_cleanup_on_unlink_failure_and_never_replaces() {
     let parent = tempfile::tempdir().unwrap();
     let dest = parent.path().join("finished");
     for bytes in [b"first", b"later"] {
@@ -312,7 +325,8 @@ fn publication_retains_cleanup_on_unlink_failure_and_never_replaces() {
             |_, _| Err(ErrorKind::Unsupported.into()),
             |_| Err(ErrorKind::PermissionDenied.into()),
             sync_directory,
-        );
+        )
+        .await;
         assert!(matches!(result, Err(Error::CleanupPending(_))));
         assert!(staging.exists());
         drop(result);
