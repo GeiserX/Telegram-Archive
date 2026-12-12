@@ -1,0 +1,82 @@
+{
+  "export_date": "[..]",
+  "filters": {
+    "chat_id": null,
+    "start_date": "2026-03-01",
+    "end_date": "2026-03-01",
+    "changed_since": null
+  },
+  "statistics": {
+    "total_messages": 0,
+    "total_chats": 3,
+    "total_message_versions": 0,
+    "total_transcripts": 0,
+    "total_message_snapshots": 0
+  },
+  "chats": [
+    {
+      "id": 2002,
+      "account_id": 1,
+      "ref": "yw6ePtz32jxDRiGlmDrLNQ",
+      "type": "group",
+      "title": "Alignment Group",
+      "username": null,
+      "first_name": null,
+      "last_name": null,
+      "phone": null,
+      "description": null,
+      "participants_count": 12,
+      "is_forum": 1,
+      "is_archived": 0,
+      "avatar_photo_id": null,
+      "account_deleted_at": null,
+      "last_synced_message_id": 0,
+      "created_at": "[..]",
+      "updated_at": "[..]",
+      "last_message_date": "[..]"
+    },
+    {
+      "id": 3003,
+      "account_id": 1,
+      "ref": "KH3eIwKrs3tHSMlfdM7lSQ",
+      "type": "channel",
+      "title": "Alignment News",
+      "username": "alignnews",
+      "first_name": null,
+      "last_name": null,
+      "phone": null,
+      "description": null,
+      "participants_count": null,
+      "is_forum": 0,
+      "is_archived": 1,
+      "avatar_photo_id": null,
+      "account_deleted_at": null,
+      "last_synced_message_id": 0,
+      "created_at": "[..]",
+      "updated_at": "[..]",
+      "last_message_date": "[..]"
+    },
+    {
+      "id": 1001,
+      "account_id": 1,
+      "ref": "Vw4cel1cKYj-0Bpw2ZB98w",
+      "type": "private",
+      "title": null,
+      "username": "alice",
+      "first_name": "Alice",
+      "last_name": "Anderson",
+      "phone": null,
+      "description": null,
+      "participants_count": null,
+      "is_forum": 0,
+      "is_archived": 0,
+      "avatar_photo_id": null,
+      "account_deleted_at": null,
+      "last_synced_message_id": 0,
+      "created_at": "[..]",
+      "updated_at": "[..]",
+      "last_message_date": "[..]"
+    }
+  ],
+  "messages": []
+}

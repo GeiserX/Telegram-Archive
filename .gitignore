@@ -15,34 +15,15 @@
 backups/
 data/
 
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
+# Rust build output
+target/
 
-# Virtual environments
-venv/
-.venv
-.venv/
-ENV/
-env/
+# Local replay/acceptance fixtures and scratch space
+tmp/
+.worktrees/
+
+# Browser test dependencies
+tests/browser/node_modules
 
 # Local agent tooling state
 .omc/
@@ -63,12 +44,6 @@ Thumbs.db
 logs/
 docker_logs.txt
 error.log
-
-# MkDocs build output
-site/
-
-# Local viewer design rig (docs/design/rig)
-.ui-data/
 
 # Beads tracker data: never published from this public repository. The tracker syncs to a private Dolt remote;
 # only the scaffolding (config.yaml, README.md, hooks/, metadata.json, .gitignore) is committed.

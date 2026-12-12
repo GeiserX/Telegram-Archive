@@ -1,0 +1,474 @@
+{
+  "schema": "rust-anything/report@1",
+  "at": "2026-12-07T10:50:58Z",
+  "port": "fdaf9a9129c82184",
+  "crate_name": "message-utils-rs",
+  "unit": "telegram_archive/message_utils.py",
+  "language": "Python",
+  "language_id": "python",
+  "functions": [
+    "sanitize_media_filename",
+    "build_media_filename"
+  ],
+  "cases": 209,
+  "matched": 209,
+  "accepted": 0,
+  "comparison": "comparison: exact",
+  "speedup": 3.82990758318112,
+  "bench": [
+    {
+      "fn": "sanitize_media_filename",
+      "cases": 83,
+      "original_ns": 2986.714500978991,
+      "rust_ns": 755.759206096264,
+      "speedup": 3.9519392908308966
+    },
+    {
+      "fn": "build_media_filename",
+      "cases": 126,
+      "original_ns": 5514.1464679128685,
+      "rust_ns": 1485.6344899053543,
+      "speedup": 3.71164408566212
+    }
+  ],
+  "fallback_cases": 0,
+  "enabled": false,
+  "end_state": "scaffold",
+  "kept": [
+    {
+      "name": "utcnow_naive",
+      "file": "telegram_archive/message_utils.py",
+      "line": 23,
+      "reason": "takes nothing and reads the clock or randomness (`datetime.now`): one recorded case is one moment"
+    },
+    {
+      "name": "parse_utc_timestamp",
+      "file": "telegram_archive/message_utils.py",
+      "line": 28,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "account_deleted",
+      "file": "telegram_archive/message_utils.py",
+      "line": 46,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "sender_display_name",
+      "file": "telegram_archive/message_utils.py",
+      "line": 55,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "resolve_sender_display_name",
+      "file": "telegram_archive/message_utils.py",
+      "line": 73,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "compute_directory_size",
+      "file": "telegram_archive/message_utils.py",
+      "line": 95,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "fallback_media_filename",
+      "file": "telegram_archive/message_utils.py",
+      "line": 240,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "get_shared_file_path",
+      "file": "telegram_archive/message_utils.py",
+      "line": 277,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "resolve_shared_file_path",
+      "file": "telegram_archive/message_utils.py",
+      "line": 290,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "shared_link_target",
+      "file": "telegram_archive/message_utils.py",
+      "line": 318,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "broken_shared_link_target",
+      "file": "telegram_archive/message_utils.py",
+      "line": 343,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "place_copy",
+      "file": "telegram_archive/message_utils.py",
+      "line": 357,
+      "reason": "returns nothing: the recording only compares return values, so a port that does nothing would pass"
+    },
+    {
+      "name": "deduplicate_shared_file",
+      "file": "telegram_archive/message_utils.py",
+      "line": 386,
+      "reason": "async: calling it returns a coroutine, not its result"
+    },
+    {
+      "name": "compute_file_hash_cached",
+      "file": "telegram_archive/message_utils.py",
+      "line": 443,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "compute_file_hash_async",
+      "file": "telegram_archive/message_utils.py",
+      "line": 465,
+      "reason": "async: calling it returns a coroutine, not its result"
+    },
+    {
+      "name": "compute_file_hash",
+      "file": "telegram_archive/message_utils.py",
+      "line": 475,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "finalize_atomic_download",
+      "file": "telegram_archive/message_utils.py",
+      "line": 487,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "declared_document_size",
+      "file": "telegram_archive/message_utils.py",
+      "line": 537,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "check_complete_download",
+      "file": "telegram_archive/message_utils.py",
+      "line": 564,
+      "reason": "returns nothing: the recording only compares return values, so a port that does nothing would pass"
+    },
+    {
+      "name": "short_file_behind",
+      "file": "telegram_archive/message_utils.py",
+      "line": 580,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "ensure_prefix_of",
+      "file": "telegram_archive/message_utils.py",
+      "line": 605,
+      "reason": "returns nothing: the recording only compares return values, so a port that does nothing would pass"
+    },
+    {
+      "name": "replace_short_file",
+      "file": "telegram_archive/message_utils.py",
+      "line": 624,
+      "reason": "returns nothing: the recording only compares return values, so a port that does nothing would pass"
+    },
+    {
+      "name": "kept_beside_name",
+      "file": "telegram_archive/message_utils.py",
+      "line": 645,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "keep_beside",
+      "file": "telegram_archive/message_utils.py",
+      "line": 656,
+      "reason": "returns nothing: the recording only compares return values, so a port that does nothing would pass"
+    },
+    {
+      "name": "replace_short_file_or_keep_beside",
+      "file": "telegram_archive/message_utils.py",
+      "line": 669,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "download_and_shard_media",
+      "file": "telegram_archive/message_utils.py",
+      "line": 692,
+      "reason": "calls its parameter `download_coro`: a callable"
+    },
+    {
+      "name": "classify_media_type",
+      "file": "telegram_archive/message_utils.py",
+      "line": 916,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "extract_media_attributes",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1009,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "media_display_filename",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1087,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "extract_webpage_preview",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1117,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "extract_poll_results",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1142,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "extract_poll_state",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1171,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "extract_media_poll",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1201,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "is_youtube_url",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1219,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "is_youtube_preview_video",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1241,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "describe_exception",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1267,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "chat_title_for_log",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1314,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "chat_id_for_log",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1345,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "extract_topic_id",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1360,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "service_action_type",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1386,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "service_message_text",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1408,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "normalize_reaction_emoji",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1475,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "extract_reactions",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1503,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "normalize_configured_chat_ids",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1546,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "classify_extended_media",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1615,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "extract_extended_media_details",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1622,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "is_map_preview_name",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1792,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "payload_has_point",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1804,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "contact_payload_from_vcard",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1819,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "extract_media_payload",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1883,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "merge_geo_live",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1930,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "extract_forward_origin",
+      "file": "telegram_archive/message_utils.py",
+      "line": 1975,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "message_plain_text",
+      "file": "telegram_archive/message_utils.py",
+      "line": 2009,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "message_edit_hide",
+      "file": "telegram_archive/message_utils.py",
+      "line": 2034,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "message_seen_at",
+      "file": "telegram_archive/message_utils.py",
+      "line": 2044,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "media_read_date",
+      "file": "telegram_archive/message_utils.py",
+      "line": 2058,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "custom_emoji_reaction_id",
+      "file": "telegram_archive/message_utils.py",
+      "line": 2095,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "custom_emoji_ids_from_reactions",
+      "file": "telegram_archive/message_utils.py",
+      "line": 2101,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "custom_emoji_ids_from_entities",
+      "file": "telegram_archive/message_utils.py",
+      "line": 2111,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "custom_emoji_file_name",
+      "file": "telegram_archive/message_utils.py",
+      "line": 2131,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "serialize_message_entities",
+      "file": "telegram_archive/message_utils.py",
+      "line": 2137,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "message_entities",
+      "file": "telegram_archive/message_utils.py",
+      "line": 2181,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "rich_message_of",
+      "file": "telegram_archive/message_utils.py",
+      "line": 2259,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "render_rich_message",
+      "file": "telegram_archive/message_utils.py",
+      "line": 2489,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "message_rich_payload",
+      "file": "telegram_archive/message_utils.py",
+      "line": 2502,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "rich_message_payload",
+      "file": "telegram_archive/message_utils.py",
+      "line": 2508,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "downloadable_media_payload",
+      "file": "telegram_archive/message_utils.py",
+      "line": 2542,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "media_file_id",
+      "file": "telegram_archive/message_utils.py",
+      "line": 2557,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "stored_media_file_id",
+      "file": "telegram_archive/message_utils.py",
+      "line": 2595,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "media_download_allowed",
+      "file": "telegram_archive/message_utils.py",
+      "line": 2612,
+      "reason": "kept in Python for this hot-path unit port"
+    },
+    {
+      "name": "ShortDownloadError",
+      "file": "telegram_archive/message_utils.py",
+      "line": 518,
+      "reason": "class: inherits from Exception"
+    },
+    {
+      "name": "ShortFileMismatchError",
+      "file": "telegram_archive/message_utils.py",
+      "line": 528,
+      "reason": "class: inherits from Exception"
+    }
+  ],
+  "machine": "Intel(R) Xeon(R) CPU D-1581 @ 1.80GHz, 28 cores, Linux",
+  "markdown": "/home/hsy/project/nas/telegram-archive/rust/message-utils-rs/report/REPORT.md",
+  "svg": "/home/hsy/project/nas/telegram-archive/rust/message-utils-rs/report/card.svg"
+}

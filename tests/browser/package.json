@@ -1,0 +1,15 @@
+{
+  "name": "telegram-archive-browser-smoke",
+  "private": true,
+  "type": "module",
+  "description": "Playwright browser smoke test for the Rust viewer and the existing Vue frontend",
+  "scripts": {
+    "smoke": "node smoke.mjs",
+    "player-center": "node player-center.mjs",
+    "video-zoom": "node video-zoom.mjs",
+    "player-parity": "node player-parity.mjs"
+  },
+  "dependencies": {
+    "playwright": "1.63.0"
+  }
+}

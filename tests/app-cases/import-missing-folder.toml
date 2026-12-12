@@ -1,0 +1,5 @@
+bin.name = "telegram-archive"
+args = ["import", "-p", "/home/hsy/project/nas/telegram-archive/tmp/definitely-not-an-export"]
+env.add.BACKUP_PATH = "/home/hsy/project/nas/telegram-archive/tmp/align-data/backups"
+status.code = 1
+fs.sandbox = true

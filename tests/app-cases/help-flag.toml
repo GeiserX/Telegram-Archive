@@ -1,0 +1,4 @@
+bin.name = "telegram-archive"
+args = ["--help"]
+status.code = 0
+fs.sandbox = true

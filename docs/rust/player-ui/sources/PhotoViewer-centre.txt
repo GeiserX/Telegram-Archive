@@ -1,0 +1,88 @@
+Telegram Android PhotoViewer centre-control evidence
+========================================================
+
+Source: https://github.com/DrKLO/Telegram/blob/master/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java
+Master commit checked: 4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7 (2026-12-10)
+Fetched: https://raw.githubusercontent.com/DrKLO/Telegram/master/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java
+
+1. The centre button is a 64 dp disc with a 28 px play/pause glyph.
+   Line 2553:  private int size = dp(64);
+   Line 2576:  playPauseDrawable = new PlayPauseDrawable(28);
+
+2. When playback starts, the viewer uses PROGRESS_PAUSE (a pause glyph), but
+   its indexed alpha starts at 0 when the clip auto-started with the action bar
+   visible. A manually started clip, or one with hidden bars, keeps alpha 1.
+   Lines 10357-10361:
+       if ((videoPlayer != null ? videoPlayer.isPlaying() : photoViewerWebView.isPlaying()) && playbackState != ExoPlayer.STATE_ENDED) {
+           if (!isPlaying) {
+               isPlaying = true;
+               photoProgressViews[0].setBackgroundState(isCurrentVideo ? PROGRESS_NONE : PROGRESS_PAUSE, false, true);
+               photoProgressViews[0].setIndexedAlpha(1, !isCurrentVideo && (...) && ((playerAutoStarted && !playerWasPlaying) || !isActionBarVisible) ? 0f : 1f, false);
+
+3. Paused/ended switches the centre glyph to PROGRESS_PLAY at full alpha.
+   Lines 10365-10368:
+       } else if (isPlaying || playbackState == ExoPlayer.STATE_ENDED) {
+           if (currentEditMode != EDIT_MODE_PAINT) {
+               photoProgressViews[0].setIndexedAlpha(1, 1f, playbackState == ExoPlayer.STATE_ENDED);
+               photoProgressViews[0].setBackgroundState(PROGRESS_PLAY, false, ...);
+
+4. Showing/hiding the action bar also fades the centre pause glyph in/out while
+   playing.
+   Lines 13536-13539:
+       if (videoPlayerControlVisible && isPlaying) {
+           final ValueAnimator anim2 = ValueAnimator.ofFloat(photoProgressViews[0].animAlphas[1], show ? 1.0f : 0.0f);
+           anim2.addUpdateListener(a -> photoProgressViews[0].setIndexedAlpha(1, (float) a.getAnimatedValue(), false));
+           arrayList.add(anim2);
+
+Conclusion: the official viewer can draw a 64 dp pause disc over the clip while
+playing, at least when playback was started manually and the controls are up.
+This web viewer intentionally diverges: it never draws the disc during playback,
+because the user asked for an unobstructed picture. Pausing stays on the bottom
+bar and on a single tap on the clip; the centre play disc appears only while
+paused/blocked/ended.
+
+Double-tap zoom (same PhotoViewer.java)
+========================================
+
+onDoubleTap first tries the video seek branch. Only when that did not apply
+(middle third, a clip <=15 s, the last 10 s, hidden bars) does it continue:
+
+    private boolean canDoubleTapSeekVideo(MotionEvent e) {
+        ...
+        boolean forward = x >= width / 3 * 2;
+        long current = getCurrentVideoPosition();
+        long total = getVideoDuration();
+        return current != C.TIME_UNSET && total > 15 * 1000
+            && (!forward || total - current > 10000);
+    }
+
+    public boolean onDoubleTap(MotionEvent e) {
+        if ((videoPlayer != null ...) && videoPlayerControlVisible) {
+            ... if (canDoubleTapSeekVideo(e)) {
+                long old = current;
+                if (x >= width / 3 * 2) current += 10000;
+                else if (x < width / 3) current -= 10000;
+                if (old != current) {
+                    ... if (apply) { seekVideoOrWebTo(current); }
+                    return true;   // even a refused first-second backward tap is consumed
+                }
+            }
+        }
+        ...
+        if (scale == 1.0f) {
+            float atx = (e.getX() - getContainerViewWidth() / 2)
+                - ((e.getX() - getContainerViewWidth() / 2) - translationX) * (3.0f / scale);
+            float aty = (e.getY() - getContainerViewHeight() / 2)
+                - ((e.getY() - getContainerViewHeight() / 2) - translationY) * (3.0f / scale);
+            updateMinMax(3.0f);
+            ... clamp atx/aty ...
+            animateTo(3.0f, atx, aty, true);
+        } else {
+            animateTo(1.0f, 0, 0, true);
+        }
+        doubleTap = true;
+        return true;
+    }
+
+The official values are therefore 3x around the tapped point, with the next
+double tap returning to 1x. Pictures use the same branch and the same 3.0f.

@@ -1,0 +1,74 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "telegram-archive",
+  "run": [
+    "env",
+    "BACKUP_PATH=tmp/align-data/backups",
+    "VIEWER_USERNAME=admin",
+    "VIEWER_PASSWORD=testpass",
+    "VIEWER_TIMEZONE=Europe/Madrid",
+    "PYTHONPATH=/home/hsy/project/nas/telegram-archive:/home/hsy/project/nas/telegram-archive/tmp/ta-venv/lib/python3.14/site-packages",
+    "/home/hsy/.local/share/uv/python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14",
+    "-m",
+    "uvicorn",
+    "telegram_archive.web.main:app",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "{port}"
+  ],
+  "normalize": [
+    "timestamps",
+    "key-order"
+  ],
+  "normalizers": {
+    "cursor": "\"cursor\":\"[^\"]*\"",
+    "next_cursor": "\"next_cursor\":\"[^\"]*\""
+  },
+  "timeout_secs": 30,
+  "http": {
+    "fresh": [
+      "tmp/align-data/backups"
+    ],
+    "ready_request": "GET /api/health"
+  },
+  "recorded": [
+    "01-index",
+    "02-static-sw-js",
+    "03-api-auth-check",
+    "04-api-accounts",
+    "05-api-chats",
+    "06-api-chats",
+    "07-api-folders",
+    "08-api-archived-count",
+    "09-api-stats",
+    "10-api-status",
+    "11-api-changes",
+    "12-api-notifications-settings",
+    "13-api-push-config",
+    "14-api-transcription-status",
+    "15-api-admin-viewers",
+    "16-api-admin-chats",
+    "17-api-admin-tokens",
+    "18-api-admin-audit",
+    "19-api-admin-settings",
+    "20-api-search-messages",
+    "21-api-chats-kh3eiwkrs3thsmlfdm7lsq",
+    "22-api-chats-kh3eiwkrs3thsmlfdm7lsq-messages",
+    "23-api-chats-kh3eiwkrs3thsmlfdm7lsq-messages",
+    "24-api-chats-kh3eiwkrs3thsmlfdm7lsq-messages-search-count",
+    "25-api-chats-yw6eptz32jxdriglmdrlnq-pinned",
+    "26-api-chats-yw6eptz32jxdriglmdrlnq-media",
+    "27-api-chats-yw6eptz32jxdriglmdrlnq-media-counts",
+    "28-api-chats-yw6eptz32jxdriglmdrlnq-topics",
+    "29-api-chats-yw6eptz32jxdriglmdrlnq-stats",
+    "30-api-chats-yw6eptz32jxdriglmdrlnq-messages-5-versions",
+    "31-api-chats-yw6eptz32jxdriglmdrlnq-avatars",
+    "32-api-chats-yw6eptz32jxdriglmdrlnq-messages-by-date",
+    "33-api-chats-yw6eptz32jxdriglmdrlnq-messages-dates",
+    "34-api-chats-kh3eiwkrs3thsmlfdm7lsq-export",
+    "35-media-yw6eptz32jxdriglmdrlnq-2-photo",
+    "37-api-tags-23edited",
+    "38-nope"
+  ]
+}

@@ -1,59 +1,117 @@
-<p align="center">
-  <img src="https://raw.githubusercontent.com/GeiserX/Telegram-Archive/main/docs/images/banner.svg" alt="Telegram Archive" width="900"/>
-</p>
+# Telegram Archive
 
-<p align="center">
-  <a href="https://github.com/GeiserX/Telegram-Archive/releases"><img src="https://img.shields.io/github/v/release/GeiserX/Telegram-Archive?style=flat-square" alt="Release"></a>
-  <a href="https://github.com/GeiserX/Telegram-Archive/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/GeiserX/Telegram-Archive/tests.yml?style=flat-square&label=tests" alt="Tests"></a>
-  <a href="https://github.com/GeiserX/Telegram-Archive/blob/main/LICENSE"><img src="https://img.shields.io/github/license/GeiserX/Telegram-Archive?style=flat-square" alt="License"></a>
-  <a href="https://hub.docker.com/r/drumsergio/telegram-archive"><img src="https://img.shields.io/docker/pulls/drumsergio/telegram-archive?style=flat-square&logo=docker" alt="Docker Pulls"></a>
-  <a href="https://codecov.io/gh/GeiserX/Telegram-Archive"><img src="https://codecov.io/gh/GeiserX/Telegram-Archive/graph/badge.svg" alt="Coverage"></a>
-  <a href="https://owndata.club/projects/telegram-archive/"><img src="https://owndata.club/assets/badge/member.svg" alt="Member of OwnDataClub"></a>
-</p>
+Automated Telegram backup with a web viewer: incremental message and media
+archiving to SQLite or PostgreSQL, edit/deletion tracking, a real-time listener,
+search, and one-chat HTML export. The runtime is a single Rust binary; the web
+viewer is a Vue frontend served from `web/`.
 
-Telegram Archive backs up one or more Telegram accounts to a machine you host. It runs in Docker or from `pip`, and saves messages, media, edits and deletions to SQLite or PostgreSQL on your own disk. A web viewer, which never talks to Telegram, lets you read and search what it saved.
+This repository is **Rust-only**. The Python implementation that preceded it
+was removed from the working tree after the Rust port reached feature and
+behaviour parity. Its final source is preserved in git:
 
-Telegram Desktop's own export is a one-off file with no earlier versions and no deleted messages; this runs on a schedule, keeps earlier versions and deleted messages, and can import that export too.
-
-<p align="center"><img src="https://raw.githubusercontent.com/GeiserX/Telegram-Archive/main/docs/images/screenshots/chat-desktop.png" alt="A group chat in the viewer, with a pinned message, a four-photo album, replies and reactions" width="880"></p>
-
-## Features
-
-- Saves new messages, their media, edits and reactions the moment they happen, and runs a daily full pass that fetches only what is new to fill in anything the live connection missed.
-- Keeps every edit with its earlier text, and keeps every deleted message, marked as deleted, with its text and media.
-- Saves photos, videos, voice notes, stickers, documents and link previews once each, however many chats share them, and skips files over a size you set.
-- Reads like Telegram: chats, forum topics, folders, archived chats, reactions, pinned messages, polls and shared media, with search across every chat.
-- Shows what Telegram no longer does: a What changed feed of deletions, edits and new transcripts, and the earlier profile photos of every chat.
-- Backs up several accounts into one archive, and imports Telegram Desktop exports.
-- Turns voice messages into searchable text through a transcription server you run or rent.
-- Gives other people a login to chosen chats or a share link that opens one chat, and sends browser notifications for new messages.
-- Twelve themes, including one that follows the system light or dark setting, on a viewer that works on a phone.
-- Stays yours: SQLite or PostgreSQL on your disk, read-only containers with every capability dropped, for amd64 and arm64, or a plain `pip` install.
-
-## Quick start
-
-You need Docker Compose, and an `api_id` and `api_hash` for your account from [my.telegram.org/apps](https://my.telegram.org/apps).
-
-```bash
-curl -fsSLO https://raw.githubusercontent.com/GeiserX/Telegram-Archive/main/docker-compose.yml
-cat > .env <<'EOF'
-TELEGRAM_API_ID=12345678
-TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
-TELEGRAM_PHONE=+15551234567
-VIEWER_USERNAME=admin
-VIEWER_PASSWORD=choose-a-long-password
-VIEWER_TIMEZONE=Europe/London
-EOF
-mkdir -p data && sudo chown -R 1000:1000 data
-docker compose run --rm telegram-backup python -m telegram_archive auth
-docker compose up -d   # drumsergio/telegram-archive:9.14.2 and drumsergio/telegram-archive-viewer:9.14.2
+```text
+tag: python-final-9.13.0
 ```
 
-`auth` asks for the code Telegram sends you, and for your two-step password if you have one. Then open [http://127.0.0.1:8000](http://127.0.0.1:8000), sign in with the viewer username and password, and watch the first backup fill the chat list. [Run with Docker](https://geiserx.github.io/Telegram-Archive/getting-started/docker/) has every step, with the Podman and Colima notes, and [Install from PyPI](https://geiserx.github.io/Telegram-Archive/getting-started/pip/) runs the same thing from `pip install telegram-archive`.
+That tag is a behavioural reference and rollback history only; no Python
+runtime, package, test suite, Alembic migration or CI job is part of this
+repository anymore.
+
+## Layout
+
+```text
+Cargo.toml / Cargo.lock   Rust crate (package telegram-archive, 9.13.0)
+src/                     Rust implementation
+tests/                   Rust integration tests and recorded replay evidence
+web/                     viewer templates and static assets (no Python)
+tests/browser/           Playwright browser smoke tests
+scripts/                 operational shell/SQL helpers
+docs/rust/               Rust notes, operations, migrations and history
+docs/                    original product documentation (Markdown only)
+Dockerfile               self-contained Rust image
+docker-compose.yml       backup + viewer services
+```
+
+## Build
+
+```bash
+cargo build --release
+./target/release/telegram-archive --help
+```
+
+The binary needs the viewer assets. In development it finds them at `web/`;
+in a container `TA_ASSETS_DIR=/app/web`.
+
+## Run
+
+```bash
+BACKUP_PATH=/data/backups ./target/release/telegram-archive migrate
+BACKUP_PATH=/data/backups ./target/release/telegram-archive auth
+BACKUP_PATH=/data/backups ./target/release/telegram-archive schedule
+BACKUP_PATH=/data/backups ./target/release/telegram-archive viewer --port 8000
+```
+
+Authentication with Telegram:
+
+```bash
+BACKUP_PATH=/data/backups ./target/release/telegram-archive auth
+```
+
+The client uses grammers, not Telethon, but an existing Telethon
+`<name>.session` is imported read-only into a grammers `<name>.json` session on
+first use, so no re-login is needed. The Telethon file is never modified.
+
+## Docker
+
+```bash
+docker build -t telegram-archive:9.13.0-rust-only-local .
+docker compose up -d
+```
+
+The backup service runs `schedule`; the viewer service runs `viewer`. Both mount
+`./data` at `/data` and read the same database. See `docs/rust/OPERATIONS.md` for
+the full deployment notes.
+
+## Database schema
+
+The schema is frozen at Alembic revision **044**. SQLite and PostgreSQL snapshots
+live in `src/db/sql/`; the Rust binary creates a new database and stamps `044`,
+and refuses an archive stamped below it. Existing archives keep working
+unchanged. The Python migration chain was removed with the Python runtime, so
+future schema changes need a Rust-owned migration; see
+`docs/rust/MIGRATIONS.md`.
+
+## Verification
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --lib
+cargo build --release --bin telegram-archive
+```
+
+Recorded replay evidence:
+
+- `tests/app-cases/`: 28 CLI cases (full replay needs the uncommitted `tmp/`
+  fixtures; a clean checkout can replay the two help cases via
+  `scripts/replay-cli.sh --case help-flag`).
+- `tests/http-cases/`: 37 HTTP cases from the Python viewer, replayed against
+  Rust with `scripts/http-replay.sh` when the fixture is present.
+- `tests/browser/smoke.mjs`: real-Chromium smoke test (10/10 at cutover).
+
+Python parity results (CLI 28/28, HTTP 37/37, cli-parity 27/27, SQLite/PostgreSQL
+parity, export 6/6, browser 10/10) are historical evidence recorded before the
+Python tree was removed. The parity scripts that need Python are archived under
+`docs/rust/historical/` and are kept non-executable.
 
 ## Documentation
 
-The full documentation is at [geiserx.github.io/Telegram-Archive](https://geiserx.github.io/Telegram-Archive/).
+- `docs/rust/README.md` — port overview (historical note)
+- `docs/rust/OPERATIONS.md` — deployment and operations
+- `docs/rust/MIGRATIONS.md` — schema/upgrade policy
+- `docs/rust/HANDOFF.md` — cutover state and next steps
+- `docs/rust/DECISIONS.md`, `docs/rust/MAP.md` — design decisions and unit map
+- `docs/` — original product documentation (Markdown)
 
 - Get started: [Run with Docker](https://geiserx.github.io/Telegram-Archive/getting-started/docker/), [Run on Unraid](https://geiserx.github.io/Telegram-Archive/getting-started/unraid/), [Log in to Telegram](https://geiserx.github.io/Telegram-Archive/getting-started/telegram-login/), [Your first backup](https://geiserx.github.io/Telegram-Archive/getting-started/first-backup/), [Install from PyPI](https://geiserx.github.io/Telegram-Archive/getting-started/pip/)
 - Configuration: [Choosing chats](https://geiserx.github.io/Telegram-Archive/configuration/choosing-chats/), [Media downloads](https://geiserx.github.io/Telegram-Archive/configuration/media/), [Schedule and backup tuning](https://geiserx.github.io/Telegram-Archive/configuration/schedule/), [Multiple accounts](https://geiserx.github.io/Telegram-Archive/configuration/multiple-accounts/), [Real-time listener](https://geiserx.github.io/Telegram-Archive/configuration/listener/), [Event webhook](https://geiserx.github.io/Telegram-Archive/configuration/event-webhook/), [Voice transcription](https://geiserx.github.io/Telegram-Archive/configuration/transcription/), [SQLite and PostgreSQL](https://geiserx.github.io/Telegram-Archive/configuration/database/)
@@ -81,3 +139,5 @@ If you are self-hosting Telegram Archive or keeping an off-site copy of your arc
 ## License
 
 [GPL-3.0-or-later](https://github.com/GeiserX/Telegram-Archive/blob/main/LICENSE). Built on [Telethon](https://github.com/LonamiWebs/Telethon).
+The port was accelerated with `rust-anything`; its rules and migration notes are
+in `docs/rust/RULES.md` and `docs/rust/MIGRATIONS.md`.
