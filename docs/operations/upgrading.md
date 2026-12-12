@@ -39,8 +39,8 @@ Migrations only go forward. You cannot downgrade to an older release. To go back
 | Tag | What it is |
 |-----|------------|
 | `9.14.2`, `v9.14.2` | A release. The two names point at the same image. The backup and viewer images publish release tags for `linux/amd64` and `linux/arm64`. |
-| `9`, `9.14` | Follow stable releases within a major or minor line. Each alias first appears when that line publishes a release with the new tag policy. Verify both images exist before switching. |
-| `latest` | Follows stable releases, including new major versions. Pin a version to choose when you upgrade. |
+| `9`, `9.14` | Follow the highest stable version in a major or minor line. Each alias first appears when that line publishes a release with the new tag policy. Verify both images exist before switching. |
+| `latest` | Follows the highest stable release, including new major versions. Pin a version to choose when you upgrade. |
 | `edge` | Follows changes on `main` that affect the image. Use it only for testing. |
 | `dev` | Built from pull requests opened from the repository itself, `linux/amd64` only. It is a test image. |
 
