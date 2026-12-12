@@ -28,7 +28,7 @@ Each row names its prerequisites. Work on independent rows can proceed together.
 ## Release 10.0 prerequisites
 
 - iOS 0.2.6 with 0892e19a must be live on the App Store before v10 ships. The model check at that revision accepted UTC timestamps and both 9.x and 10.0 flags in chats, search results and messages. The edit indicator was correct for null, 0, 1, false and true. All four client compatibility tests passed.
-- [First-start compatibility](https://github.com/GeiserX/Telegram-Archive/pull/697) must land and pass the upgrade and rollback checks before the switch. The database stays at revision 044 through 10.0.x.
+- [First-start compatibility](https://github.com/GeiserX/Telegram-Archive/pull/697) landed on main at `06b497b`. The database stays at revision 044 through 10.0.x. Stop 9.x before starting 10.0. Import must stop if 9.x is still writing. Startup must reject an empty `SESSION_NAME`, a trailing slash, or a final component of `.` or `..`. A phone mismatch must stop capture, discard only the newly created store and retry import on the next start.
 
 ### Upgrade results from synthetic archives
 
