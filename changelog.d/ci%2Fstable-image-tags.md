@@ -1,0 +1,1 @@
+- Keep `latest` on stable releases of the backup and viewer. Use `edge` to try changes on `main`. Stable releases also publish major and minor image tags so you can stay on one release line.
