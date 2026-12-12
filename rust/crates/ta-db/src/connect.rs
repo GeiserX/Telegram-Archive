@@ -15,6 +15,45 @@ fn busy_timeout(seconds: f64) -> Duration {
     Duration::from_millis((secs * 1000.0).clamp(1.0, i32::MAX as f64) as u64)
 }
 
+/// Parse SQLAlchemy PostgreSQL URLs for both health probes and archive access.
+pub fn postgres_options(url: &str) -> Result<PgConnectOptions> {
+    let (scheme, rest) = url.split_once("://").ok_or(Error::InvalidUrl)?;
+    if !matches!(
+        scheme,
+        "postgres" | "postgresql" | "postgresql+asyncpg" | "postgres+asyncpg"
+    ) {
+        return Err(Error::InvalidUrl);
+    }
+    // The URL crate rejects userinfo without a hostname. SQLAlchemy allows
+    // this for Unix sockets. Only fill that syntactic gap if SQLx really
+    // selected a socket, so a bad path cannot silently fall back to TCP.
+    if let Some((authority, path)) = rest.split_once('/')
+        && authority.ends_with('@')
+        && !authority.contains(['?', '#'])
+    {
+        let opts = PgConnectOptions::from_str(&format!("postgresql://{authority}localhost/{path}"))
+            .map_err(|_| Error::InvalidUrl)?;
+        if opts.get_socket().is_none() {
+            return Err(Error::InvalidUrl);
+        }
+        return Ok(opts);
+    }
+    PgConnectOptions::from_str(&format!("postgresql://{rest}")).map_err(|_| Error::InvalidUrl)
+}
+
+#[test]
+fn sqlalchemy_socket_url_preserves_role_and_socket() {
+    let opts =
+        postgres_options("postgresql+asyncpg://test%20role@/archive?host=%2Ftmp%2Fpg").unwrap();
+    assert_eq!(opts.get_username(), "test role");
+    assert_eq!(opts.get_database(), Some("archive"));
+    assert_eq!(opts.get_socket().unwrap(), std::path::Path::new("/tmp/pg"));
+    assert!(postgres_options("postgresql://test@/archive").is_err());
+    let opts = postgres_options("postgres://test@db.invalid:5433/other").unwrap();
+    assert_eq!(opts.get_host(), "db.invalid");
+    assert_eq!(opts.get_port(), 5433);
+}
+
 /// Accept Python database URLs, including async driver names. In particular
 /// sqlite:///name is relative and sqlite:////dir/name is absolute. For a
 /// viewer that must never create a file, specify ?mode=ro.
@@ -30,9 +69,7 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
         "postgres" | "postgresql" | "postgresql+asyncpg" | "postgres+asyncpg"
             if rest.starts_with("//") =>
         {
-            let opts = PgConnectOptions::from_str(&format!("postgresql:{rest}"))
-                .map_err(|_| Error::InvalidUrl)?
-                .disable_statement_logging();
+            let opts = postgres_options(url)?.disable_statement_logging();
             PgPoolOptions::new()
                 .max_connections(15)
                 .connect_with(opts)
@@ -101,6 +138,19 @@ async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
     if memory {
         pool = pool
             .max_connections(1)
+            // Cancelling a migration can interrupt its explicit restore.
+            // Keep the in-memory database alive and restore enforcement
+            // before the pool lends out its single connection again.
+            .after_release(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("PRAGMA foreign_keys=ON")
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query_scalar("PRAGMA foreign_keys")
+                        .fetch_one(conn)
+                        .await
+                })
+            })
             .idle_timeout(None)
             .max_lifetime(None);
     }

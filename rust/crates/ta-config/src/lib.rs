@@ -6,6 +6,16 @@
 
 mod accounts;
 mod env;
+
+/// Read resolved defaults after calling `Config::from_env`.
+pub mod environment {
+    pub use crate::env::{var, var_os};
+
+    /// Load dotenv defaults before validating launch arguments, without opening storage.
+    pub fn load() -> crate::Result<()> {
+        crate::env::Env::process().map(|_| ())
+    }
+}
 mod filters;
 mod listener;
 mod media;

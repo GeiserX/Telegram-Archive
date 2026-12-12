@@ -132,6 +132,8 @@ fn dotenv_discovery_precedence_and_directory_creation() {
         fs::write("../telegram_archive/.env", "BATCH_SIZE=999").unwrap();
         assert_eq!(Config::from_env().unwrap().batch_size, 23);
         assert!(std::env::var_os("BATCH_SIZE").is_none());
+        assert_eq!(ta_config::environment::var("BATCH_SIZE").unwrap(), "23");
+        assert_eq!(ta_config::environment::var("ROOT").unwrap(), "process");
         return;
     }
     for scenario in ["valid", "invalid"] {
