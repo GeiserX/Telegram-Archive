@@ -144,11 +144,15 @@ pub(crate) fn parse_accounts(
         // `.session.bak` beside each account. Another account's store must
         // not sit on one of them.
         let configured = crate::absolute(dir.join(&session_name))?;
-        let legacy = [".session", ".session.authenticated", ".session.bak"].map(|suffix| {
+        let mut legacy = [".session", ".session.authenticated", ".session.bak"].map(|suffix| {
             let mut path = configured.clone().into_os_string();
             path.push(suffix);
             PathBuf::from(path)
         });
+        // A name ending in `.session` is Telethon's live file itself.
+        if store != configured {
+            legacy[0] = configured.clone();
+        }
         let clash = sessions.insert(store.clone(), index).or_else(|| {
             legacy
                 .iter()

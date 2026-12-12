@@ -635,6 +635,24 @@ fn a_test_session_on_ipv6_keeps_only_test_routes() {
     assert!(options[&2].auth_key.is_some() && options[&1].auth_key.is_none());
 }
 
+#[tokio::test]
+async fn a_discarded_store_leaves_its_path_while_still_locked() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("store");
+    let held = store::open(&dir, true).await.unwrap();
+    let moved = discard(&dir).unwrap();
+    // Nothing is left at the path for another start to open.
+    assert!(!dir.exists());
+    let inside = moved.path().join("store");
+    assert!(inside.is_dir());
+    // The moved store is still locked by this process.
+    assert!(store::open(&inside, false).await.is_err());
+    drop(held);
+    drop(store::open(&inside, false).await.unwrap());
+    drop(moved);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
 #[test]
 fn publishing_never_replaces_a_directory_created_meanwhile() {
     let root = tempfile::tempdir().unwrap();
