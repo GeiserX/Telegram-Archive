@@ -7,7 +7,8 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing
+from collections import Counter
+from contextlib import closing, nullcontext
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -29,6 +30,45 @@ def test_all_requires_readable_nonempty_fixture_directory(tmp_path, monkeypatch,
         harness.main()
     assert exc.value.code == 2
     assert "no bundled replay fixtures" in capsys.readouterr().err
+
+
+def test_all_replays_every_checkpoint_on_both_databases(tmp_path, monkeypatch):
+    # Freeze the required stories independently of the directory scan. Losing
+    # the final step of a fixture must fail even if the remaining rows match.
+    stories = {
+        "accounts": ["first-owner", "second-owner", "second-only", "first-resumes", "second-resumes"],
+        "channel": ["broadcast", "channel-updates"],
+        "forum": ["thread-history", "live-reply", "thread-overlap"],
+        "group": ["group-history", "group-resume"],
+        "history": ["interrupted", "resumed", "listener", "overlap", "caught-up"],
+        "replacement": ["original", "media-only", "caption-and-media", "stale-and-duplicate", "restart"],
+        "restart": ["before-first-commit", "at-commit", "buffered-file", "recover-file", "no-repeats"],
+        "rich": ["blocks-and-spans", "live-formatting", "same-second-edits", "rich-overlap"],
+        "shared_document": ["shared-file", "reuse-on-delivery", "overlap"],
+    }
+    candidate = tmp_path.resolve() / "replay"
+    monkeypatch.setattr(sys, "argv", ["backup", "--candidate", str(candidate), "--all", "--backend", "both"])
+    monkeypatch.setattr(harness.postgres, "cluster", lambda root: nullcontext(root))
+    calls = Counter()
+
+    def record(command, fixture, index, root, refs, socket):
+        step = json.loads(fixture.read_bytes())["steps"][index]["name"]
+        assert command in (harness.REFERENCE, [str(candidate)])
+        calls[fixture.stem, step, socket is not None, root.name, command == harness.REFERENCE] += 1
+        return []
+
+    monkeypatch.setattr(harness, "run", record)
+    assert harness.main() == 0
+    expected = Counter()
+    for story, steps in stories.items():
+        for step in steps:
+            for pg in (False, True):
+                expected[story, step, pg, "reference", True] += 1
+                expected[story, step, pg, "candidate", False] += 1
+                if story in {"channel", "forum", "group"}:
+                    expected[story, step, pg, "reference", True] += 1
+                    expected[story, step, pg, "candidate", True] += 1
+    assert calls == expected
 
 
 def test_restart_and_listener(tmp_path):
