@@ -6855,6 +6855,7 @@ class DatabaseAdapter:
         account_id: int,
         mark_removed: bool = True,
         source: str | None = None,
+        observed_at: datetime | None = None,
         _after_seq_reset: bool = False,
     ) -> str:
         """Reconcile a message's reactions against a fresh FULL snapshot (#219).
@@ -6887,6 +6888,9 @@ class DatabaseAdapter:
           that comes back both keep their earlier state. An emoji with a
           ``reactions`` row and no history first gets the baseline that row
           stands for (``_reaction_baseline``), the same one migration 037 seeds.
+
+        For a buffered listener snapshot, pass its original naive UTC
+        ``observed_at`` so the flush delay cannot advance the observation.
 
         Returns ``"reconciled"`` | ``"noop"`` | ``"no_message"``.
         """
@@ -6941,6 +6945,22 @@ class DatabaseAdapter:
 
             now = utcnow_naive()
             if source == "listener":
+                if observed_at is not None:
+                    now = observed_at
+                    # A changed snapshot records its timestamp in history
+                    # instead of metadata. A delayed flush must check both.
+                    newer = await session.scalar(
+                        select(ReactionHistory.id)
+                        .where(
+                            ReactionHistory.account_id == account_id,
+                            ReactionHistory.chat_id == chat_id,
+                            ReactionHistory.message_id == message_id,
+                            ReactionHistory.observed_at > now,
+                        )
+                        .limit(1)
+                    )
+                    if newer is not None:
+                        return "noop"
                 # The parent message lock serializes both writers. A native
                 # receipt can carry three more digits than a Python datetime.
                 key = f"reaction_observed_us:{account_id}:{chat_id}:{message_id}"
@@ -7078,6 +7098,7 @@ class DatabaseAdapter:
                         account_id=account_id,
                         mark_removed=mark_removed,
                         source=source,
+                        observed_at=observed_at,
                         _after_seq_reset=True,
                     )
                 raise

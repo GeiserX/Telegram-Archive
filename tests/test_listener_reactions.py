@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from telegram_archive.listener import TelegramListener
+from telegram_archive.listener import TelegramListener, _ReactionSnapshot
 
 TRACKED = -1001234567890
 
@@ -77,7 +77,7 @@ class TestReactionHandler:
     def test_buffers_snapshot(self):
         listener, handler, _db = _build()
         asyncio.run(handler(_event(reactions=_reactions(("👍", 2)))))
-        assert listener._reaction_pending[(TRACKED, 42)] == [{"emoji": "👍", "count": 2}]
+        assert listener._reaction_pending[(TRACKED, 42)].counts == [{"emoji": "👍", "count": 2}]
         assert listener.stats["reactions_received"] == 1
 
     def test_min_payload_not_buffered(self):
@@ -92,7 +92,10 @@ class TestReactionHandler:
         listener, handler, _db = _build()
         asyncio.run(handler(_event(reactions=_reactions(("❤️", 1), ("👍", 3)))))
         asyncio.run(handler(_event(reactions=_reactions(("👍", 3), is_min=True))))
-        assert listener._reaction_pending[(TRACKED, 42)] == [{"emoji": "❤️", "count": 1}, {"emoji": "👍", "count": 3}]
+        assert listener._reaction_pending[(TRACKED, 42)].counts == [
+            {"emoji": "❤️", "count": 1},
+            {"emoji": "👍", "count": 3},
+        ]
 
     def test_disabled_when_flag_false(self):
         listener, handler, _db = _build(listen_reactions=False)
@@ -104,7 +107,10 @@ class TestReactionHandler:
         asyncio.run(handler(_event(reactions=_reactions(("👍", 1)))))
         asyncio.run(handler(_event(reactions=_reactions(("👍", 5), ("🔥", 2)))))
         # Only the latest full snapshot is kept for that message.
-        assert listener._reaction_pending[(TRACKED, 42)] == [{"emoji": "👍", "count": 5}, {"emoji": "🔥", "count": 2}]
+        assert listener._reaction_pending[(TRACKED, 42)].counts == [
+            {"emoji": "👍", "count": 5},
+            {"emoji": "🔥", "count": 2},
+        ]
 
     def test_untracked_chat_skipped(self):
         listener, handler, _db = _build()
@@ -119,6 +125,17 @@ class TestReactionHandler:
         assert listener._reaction_pending == {}
         listener.config.should_skip_topic.assert_called_once_with(TRACKED, 7)
 
+    def test_flush_preserves_receipt_per_message(self):
+        listener, handler, db = _build()
+        listener._notify_update = AsyncMock()
+        asyncio.run(handler(_event(reactions=_reactions(("👍", 2)))))
+        asyncio.run(handler(_event(reactions=_reactions(("👍", 3)))))
+        received = listener._last_update_at.replace(tzinfo=None)
+        listener._last_update_at = datetime(2030, 1, 1)
+        asyncio.run(listener._flush_reactions())
+        assert db.reconcile_reactions.await_args.kwargs["observed_at"] == received
+        assert db.reconcile_reactions.await_args.args[2] == [{"emoji": "👍", "count": 3}]
+
     def test_flush_reconciles_and_notifies(self):
         listener, handler, db = _build()
         listener._notify_update = AsyncMock()
@@ -126,7 +143,13 @@ class TestReactionHandler:
         asyncio.run(listener._flush_reactions())
 
         db.reconcile_reactions.assert_awaited_once_with(
-            42, TRACKED, [{"emoji": "👍", "count": 3}], account_id=1, mark_removed=True, source="listener"
+            42,
+            TRACKED,
+            [{"emoji": "👍", "count": 3}],
+            account_id=1,
+            mark_removed=True,
+            source="listener",
+            observed_at=listener._last_update_at.replace(tzinfo=None),
         )
         listener._notify_update.assert_awaited_once()
         args = listener._notify_update.await_args[0]
@@ -212,14 +235,20 @@ class TestEditVectorReactions:
         listener, handlers, db = _build_all()
         db.update_message_text = AsyncMock(return_value=("noop", None))
         asyncio.run(handlers["on_message_edited"](_edit_event(reactions=_reactions(("👍", 2)))))
-        assert listener._reaction_pending[(TRACKED, 42)] == [{"emoji": "👍", "count": 2}]
+        assert listener._reaction_pending[(TRACKED, 42)].counts == [{"emoji": "👍", "count": 2}]
 
     def test_edit_with_reactions_flush_reconciles(self):
         listener, handlers, db = _build_all()
         asyncio.run(handlers["on_message_edited"](_edit_event(reactions=_reactions(("🔥", 1)))))
         asyncio.run(listener._flush_reactions())
         db.reconcile_reactions.assert_awaited_once_with(
-            42, TRACKED, [{"emoji": "🔥", "count": 1}], account_id=1, mark_removed=True, source="listener"
+            42,
+            TRACKED,
+            [{"emoji": "🔥", "count": 1}],
+            account_id=1,
+            mark_removed=True,
+            source="listener",
+            observed_at=listener._last_update_at.replace(tzinfo=None),
         )
 
     def test_edit_without_reactions_object_not_buffered(self):
@@ -235,15 +264,15 @@ class TestEditVectorReactions:
         # message's reactions were cleared -> buffer [] so the flush tombstones.
         listener, handlers, _db = _build_all()
         asyncio.run(handlers["on_message_edited"](_edit_event(reactions=_reactions())))
-        assert listener._reaction_pending[(TRACKED, 42)] == []
+        assert listener._reaction_pending[(TRACKED, 42)].counts == []
 
     def test_edit_overwrites_older_buffered_snapshot(self):
         # Edit capture-and-write is synchronous, so arrival order holds and a
         # newer edit snapshot replaces whatever was buffered.
         listener, handlers, _db = _build_all()
-        listener._reaction_pending[(TRACKED, 42)] = [{"emoji": "🔥", "count": 1}]
+        listener._reaction_pending[(TRACKED, 42)] = _ReactionSnapshot([{"emoji": "🔥", "count": 1}], datetime.now())
         asyncio.run(handlers["on_message_edited"](_edit_event(reactions=_reactions(("👍", 2)))))
-        assert listener._reaction_pending[(TRACKED, 42)] == [{"emoji": "👍", "count": 2}]
+        assert listener._reaction_pending[(TRACKED, 42)].counts == [{"emoji": "👍", "count": 2}]
 
     def test_edit_bypasses_the_deletion_guard(self):
         # Only deletions pass through the mass-operation guard. An edit in a
@@ -252,7 +281,7 @@ class TestEditVectorReactions:
         listener, handlers, db = _build_all()
         listener._protector.check_operation = MagicMock(return_value=(False, "rate limited"))
         asyncio.run(handlers["on_message_edited"](_edit_event(reactions=_reactions(("👍", 2)))))
-        assert listener._reaction_pending[(TRACKED, 42)] == [{"emoji": "👍", "count": 2}]
+        assert listener._reaction_pending[(TRACKED, 42)].counts == [{"emoji": "👍", "count": 2}]
         db.update_message_text.assert_awaited_once()
         listener._protector.check_operation.assert_not_called()
         assert listener.stats["operations_discarded"] == 0
@@ -295,7 +324,7 @@ class TestNewMessageReactions:
         listener, handlers, db = _build_all()
         asyncio.run(handlers["on_new_message"](_new_message_event(reactions=_reactions(("👍", 1)))))
         db.insert_message.assert_awaited_once()
-        assert listener._reaction_pending[(TRACKED, 77)] == [{"emoji": "👍", "count": 1}]
+        assert listener._reaction_pending[(TRACKED, 77)].counts == [{"emoji": "👍", "count": 1}]
 
     def test_new_message_min_payload_not_buffered(self):
         listener, handlers, _db = _build_all()
@@ -323,11 +352,11 @@ class TestNewMessageReactions:
         listener, handlers, db = _build_all()
 
         async def live_reaction_arrives_mid_insert(*_args, **_kwargs):
-            listener._reaction_pending[(TRACKED, 77)] = [{"emoji": "🔥", "count": 3}]
+            listener._reaction_pending[(TRACKED, 77)] = _ReactionSnapshot([{"emoji": "🔥", "count": 3}], datetime.now())
 
         db.insert_message = AsyncMock(side_effect=live_reaction_arrives_mid_insert)
         asyncio.run(handlers["on_new_message"](_new_message_event(reactions=_reactions(("👍", 1)))))
-        assert listener._reaction_pending[(TRACKED, 77)] == [{"emoji": "🔥", "count": 3}]
+        assert listener._reaction_pending[(TRACKED, 77)].counts == [{"emoji": "🔥", "count": 3}]
 
     def test_harvest_producers_bump_reactions_received(self):
         listener, handlers, _db = _build_all()

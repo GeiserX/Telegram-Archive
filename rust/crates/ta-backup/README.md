@@ -77,7 +77,12 @@ the process can leave the progress flag set until a subsequent sweep.
 
 Use one production backup process for each account. Stop it before switching
 runtimes. During a handoff, a Python listener and a native history page may
-overlap. The Python listener records an unchanged snapshot in the same
+overlap. The Python listener keeps the time it received each update through
+debouncing, including edits and messages that wait for storage. On PostgreSQL
+the native writer locks the chat, then the message. It reads timestamps in
+the next statement so it sees any confirmation committed during the wait.
+
+The Python listener records an unchanged snapshot in the same
 account, chat and message key that the native writer reads. Both compare
 UTC microseconds since the Unix epoch. A native receipt with finer precision
 keeps three fractional digits. The next whole-microsecond count change puts
