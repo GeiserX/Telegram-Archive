@@ -60,6 +60,14 @@ Compare every stored table and media file, view the upgraded archives and verify
 - iOS 0.2.6 with 0892e19a must be live on the App Store before v10 ships. The model check at that revision accepted UTC timestamps and both 9.x and 10.0 flags in chats, search results and messages. The edit indicator was correct for null, 0, 1, false and true. All four client compatibility tests passed.
 - [First-start compatibility](https://github.com/GeiserX/Telegram-Archive/pull/697) must land and pass the upgrade and rollback checks before the switch. The database stays at revision 044 through 10.0.x.
 
+### Upgrade results from synthetic archives
+
+- Source rounds 1 to 3 uncovered a SQLite lock held by an idle reader and problems preparing several historical fixtures. After the fixes, all 36 releases passed on both databases. A separate test confirmed an active reader still prevents an exclusive upgrade.
+- Round 4 found a comparison error when migration timestamps straddled the window used to identify generated values. Rounds 5 and 6 passed with viewer checks after migration and after Python reopened each copy.
+- Round 7 pinned the rollback program to Python 9.14.2. All 72 comparisons passed. The image workflow still has to repeat the full matrix twice with the published images and the two source builds. Source runs alone do not satisfy this requirement.
+- The configuration comparison passed 506 cases with the Python deployment files and 483 with the proposed 10.0 files. Both sets include the public issue examples with synthetic values. Separate CLI checks compare the two migration reports, including the exit code and diagnostics.
+- The first iOS check at `01c778d` failed on boolean edit flags. The corrected model kept every message and displayed its edit indicator correctly. The release prerequisite above remains open.
+
 ## Contracts
 
 These figures describe the reference at the pinned commit. The [test inventory](TESTS.md) lists all 243 modules and 8,213 collected cases. Collection alone gives no evidence of a pass.
