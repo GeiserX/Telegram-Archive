@@ -4,7 +4,7 @@ use crate::{
     atomic::{Staged, compute_file_hash, link_relative, place_copy, replace_prefix, sync_parents},
     layout::{
         SHARED, basename, entry, get_shared_file_path, parent, read_shared_target, require_inside,
-        resolve_shared_file_path, shared_candidates,
+        shared_candidates,
     },
 };
 use std::{
@@ -212,22 +212,8 @@ pub fn store_download(
         }
     }
 
-    // Keep unavailable and externally managed short entries untouched. A
-    // shared name (even a matching prefix) never authorizes reuse or repair.
-    if request.deduplicate
-        && short.is_none()
-        && let Some(found) = resolve_shared_file_path(&shared, request.name, None)
-        && !found.symlink_metadata()?.is_file()
-    {
-        require_inside(&shared, parent(&found)?)?;
-        match found.metadata() {
-            Ok(file) if file.is_file() && file.len() >= minimum => (),
-            Ok(file) if file.is_file() => return Ok(DownloadOutcome::Kept),
-            _ if missing.is_none() => return Ok(DownloadOutcome::Kept),
-            _ => (),
-        }
-    }
-
+    // Only the requested chat entry can identify a managed target here.
+    // Unrelated shared names are resolved after transfer using the digest.
     let dir = if request.deduplicate { &shared } else { &chat };
     let tmp = Staged::receive(dir, transfer)?;
     let actual = tmp.path.metadata()?.len();

@@ -106,10 +106,21 @@ pub(crate) fn basename(name: &str) -> Option<&str> {
 }
 
 pub fn kept_beside_name(name: &str, hash: &str) -> Option<String> {
-    let (stem, ext) = split_extension(basename(name)?);
+    let name = basename(name)?;
+    let (stem, ext) = split_extension(name);
     let prefix = hash
         .get(..16)
         .filter(|s| s.bytes().all(|c| c.is_ascii_hexdigit()))?;
+    // Keep the same alternate for publication and digest-based recovery.
+    // If even the extension leaves no room for a character of the stem,
+    // treat the entire basename as a stem and keep the digest intact.
+    let budget = 255 - 1 - prefix.len();
+    let end = stem.floor_char_boundary(budget.saturating_sub(ext.len()));
+    let (stem, ext) = if end == 0 {
+        (&name[..name.floor_char_boundary(budget)], "")
+    } else {
+        (&stem[..end], ext)
+    };
     Some(format!("{stem}.{prefix}{ext}"))
 }
 

@@ -2,8 +2,8 @@
 //! visible mount is evidence that a new download is required.
 use crate::{
     MediaKey, MediaRow, StorageAction, WriteOutcome,
-    atomic::{compute_file_hash, link_relative, place_copy},
-    headers::{CutShort, cut_short_state, image_header_size},
+    atomic::{compute_file_hash, hash_file, link_relative, place_copy},
+    headers::{CutShort, cut_short_state, image_header_size_from_file},
     layout::{
         SHARED, basename, broken_shared_link_target, chat_folder_alternates, entry, parent,
         require_inside, resolve_shared_file_path, resolve_stored_media_path, shared_candidates,
@@ -11,7 +11,8 @@ use crate::{
 };
 use std::{
     collections::HashSet,
-    fs, io,
+    fs,
+    io::{self, Seek},
     path::{Path, PathBuf},
 };
 
@@ -325,6 +326,19 @@ impl Report {
     }
 }
 
+// The winner of a restore race can still be present on the next scan.
+// Verify and probe one open file so a path replacement cannot mix the two.
+fn photo_dimensions(path: &Path, expected: Option<&str>) -> Option<(u32, u32)> {
+    let mut file = fs::File::open(path).ok()?;
+    if let Some(expected) = expected {
+        if hash_file(&mut file).ok()? != expected {
+            return None;
+        }
+        file.rewind().ok()?;
+    }
+    image_header_size_from_file(file)
+}
+
 /// Stream current rows in account order (recommended batch size BATCH_SIZE).
 /// No rows are consumed on an invisible mount. Read failures propagate to the
 /// caller. Individual write failures are counted and do not halt the scan.
@@ -412,7 +426,7 @@ pub fn check_media<E>(
             None => (),
         }
         if row.kind == "photo" && row.width.is_none() && row.height.is_none() {
-            let Some((width, height)) = image_header_size(&path) else {
+            let Some((width, height)) = photo_dimensions(&path, row.hash()) else {
                 report.dimensions_unreadable += 1;
                 continue;
             };
