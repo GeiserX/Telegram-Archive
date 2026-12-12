@@ -73,6 +73,21 @@ Examples:
 5. Run formatting: `ruff format --check .`
 6. Submit a PR with a clear description using the PR template
 
+### Release notes for parallel changes
+
+For each change that affects users or documentation, add a file under `changelog.d/`.
+Use the branch name with slashes replaced by hyphens and the `.md` extension.
+Write one or more bullets without headings.
+
+In the release PR, move every pending bullet into the appropriate section of
+[the changelog](docs/CHANGELOG.md) under `## [Unreleased]`. Add the PR numbers
+and remove the incorporated fragments in the same commit. Give the section its
+version and date, then restore an empty `## [Unreleased]` above it.
+
+Before tagging, check that `git ls-files 'changelog.d/*.md'` returns no files.
+The release script checks for the version heading. The release workflow reads
+only the versioned section in the changelog.
+
 ## Code Style
 
 - Follow PEP 8 guidelines (enforced by Ruff)
