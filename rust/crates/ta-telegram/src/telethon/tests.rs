@@ -449,50 +449,45 @@ async fn an_empty_or_damaged_live_file_falls_back_to_the_9x_backups() {
     assert!(!dir.exists());
 }
 
-#[test]
-fn a_file_still_being_written_stops_the_import_instead_of_using_a_backup() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+thread_local! {
+    /// Runs on the live file right after each copy, as a writer would.
+    pub(super) static DURING_COPY: std::cell::RefCell<Option<fn(&Path)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[tokio::test]
+async fn a_file_still_being_written_stops_the_import_instead_of_using_a_backup() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("busy");
     let [main, golden, _] = telethon_files(&dir);
     let key = random_key();
     for path in [&main, &golden] {
-        runtime.block_on(async {
-            telethon(
-                path,
-                Fixture {
-                    version: 8,
-                    dc: 2,
-                    address: "149.154.167.51",
-                    port: 443,
-                    key: &key,
-                },
-            )
-            .await
-            .close()
-            .await
-            .unwrap();
-        });
+        telethon(
+            path,
+            Fixture {
+                version: 8,
+                dc: 2,
+                address: "149.154.167.51",
+                port: 443,
+                key: &key,
+            },
+        )
+        .await
+        .close()
+        .await
+        .unwrap();
     }
-    // A running 9.x keeps writing the live file.
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (started, writing) = std::sync::mpsc::channel();
-    let writer = {
-        let (stop, main) = (stop.clone(), main.clone());
-        std::thread::spawn(move || {
-            use std::io::Write;
-            let mut file = fs::OpenOptions::new().append(true).open(main).unwrap();
+    // A running 9.x writes the live file during every copy attempt.
+    fn append(path: &Path) {
+        use std::io::Write;
+        if path.extension().is_some_and(|e| e == "session") {
+            let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
             file.write_all(&[0]).unwrap();
-            started.send(()).unwrap();
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                file.write_all(&[0]).unwrap();
-            }
-        })
-    };
-    writing.recv().unwrap();
-    let result = runtime.block_on(import_if_missing(&dir));
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    writer.join().unwrap();
+        }
+    }
+    DURING_COPY.with(|hook| *hook.borrow_mut() = Some(append));
+    let result = import_if_missing(&dir).await;
+    DURING_COPY.with(|hook| *hook.borrow_mut() = None);
     assert!(matches!(result, Err(Error::Invalid(BUSY))), "{result:?}");
     assert!(!dir.exists());
 }

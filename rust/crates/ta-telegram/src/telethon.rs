@@ -193,6 +193,8 @@ async fn read(source: &Path, scratch: &Path) -> Result<Telethon> {
     for _ in 0..3 {
         let before = (stamp(source)?, stamp(&wal)?);
         private_copy(source, &copy)?;
+        #[cfg(test)]
+        tests::DURING_COPY.with(|hook| hook.borrow().as_ref().map(|f| f(source)));
         let _ = fs::remove_file(scratch.join("telethon.sqlite-wal"));
         if before.1.is_some() {
             // A checkpoint can delete the log between the stamp and the
