@@ -1,0 +1,1 @@
+- Check the Rust search parser against the Python viewer for multilingual text, punctuation and word prefixes.
