@@ -42,11 +42,11 @@ Two independent reviews and the 9.14.2 comparison of commit `f6c97c7` informed t
 
 ### Upgrade verification
 
-Keep the existing environment names until a separate configuration decision. Collect process and dotenv input in `ta-config` and pass typed settings to consumers. Keep the loader independent of the archive, viewer and workers. Loading viewer settings must leave capture directories untouched.
+Translate the five legacy names until v11 and report each translation. Collect process and dotenv input in `ta-config` and pass typed settings to consumers. Keep the loader independent of the archive, viewer and workers. Loading viewer settings must leave capture directories untouched.
 
 Check the 35 releases that introduced the 44 migration revisions, plus 9.14.2, with synthetic archives on SQLite and PostgreSQL. The public backup registry has Linux amd64 images for 34 of those 36 versions. Tags for 3.0.0 and 7.18.0 are missing. Check those source tags separately and identify any substitute image explicitly. The 7.18.1 tag has the same database and Alembic sources as 7.18.0.
 
-Compare every stored table and media file, view the upgraded archives and verify rollback to Python. Include an interrupted transaction, partial and missing downloads, unwritable storage, documented configurations and 31 combinations of documented setting names found in public issue reports. Use synthetic values throughout. Require two consecutive clean rounds and record each result here. Keep production data outside the harness and CI.
+Compare every stored table and media file, view the upgraded archives and verify rollback to Python. Include an interrupted transaction, partial and missing downloads, unwritable storage, documented configurations and 30 combinations of setting names found in public issue reports. Use synthetic values throughout. Require two consecutive clean rounds and record each result here. Keep production data outside the harness and CI.
 
 ### Upgrade and export decisions
 
