@@ -194,6 +194,7 @@ let chatVersion = 0, chatSearchHitsSeq = 0, messageSearchCountSeq = 0, messageSe
 const showPinnedOnly = { value: false }
 const loading = { value: true }
 const messages = { value: [1] }
+const messageSearchIndex = { value: 5 }
 let filterOn = false
 let searchOn = false
 const messageFilterOn = () => filterOn
@@ -202,6 +203,7 @@ const resetPendingMediaNotice = () => calls.push('reset')
 const stopMessageRefresh = () => calls.push('stop')
 const resetMessagePagination = () => calls.push('page')
 const loadMessages = async () => {
+    if (filterOn) assert(messageSearchIndex.value === 0, "reset the selected result before loading")
     assert(chatSearchHitsSeq === chatVersion && messageSearchCountSeq === chatVersion &&
         messageSearchNavSeq === chatVersion, 'invalidate every search request before loading')
     calls.push('load')
@@ -313,3 +315,85 @@ def test_new_strings_are_translated_in_every_dictionary() -> None:
         data = json.loads((I18N_ROOT / f"{code}.json").read_text(encoding="utf-8"))
         for key in NEW_KEYS + ("Off", "Show all messages"):
             assert isinstance(data.get(key), str) and data[key].strip(), (code, key)
+
+
+def test_filtered_poll_recovers_bursts_and_rechecks_only_edited_rows() -> None:
+    script = (
+        _STORAGE
+        + r"""
+const selectedChat = { value: { ref: 'r7' } }
+const messages = { value: [] }, pinnedMessages = { value: [] }, messagesContainer = {}
+const hidePendingMedia = { value: true }, hideServiceMessages = { value: true }
+const notificationPermission = { value: 'denied' }, viewingPinnedWindow = { value: false }
+const unseenMessageCount = { value: 0 }, mediaRevision = { value: 0 }
+const messageFilterOn = () => false, messageSearchActive = () => false
+const viewerFilterParams = () => '&hide_pending_media=1&hide_service=1'
+const messageBelongsToCurrentTopic = () => true, activeTopicId = () => 4
+const messageIdKey = m => String(m.id), syncPendingMediaNotice = () => {}
+const newestLoadedMessageId = () => messages.value.length ? Math.max(...messages.value.map(m => m.id)) : null
+const sortedLoadedMessages = () => [...messages.value].sort((a,b) => b.id - a.id)
+const oldestMessageFrom = rows => rows.at(-1) ?? null, compareMessagesDesc = (a,b) => b.id - a.id
+const nextTick = async () => {}, isNearMessageBottom = () => false
+const upsertMessages = rows => {
+    for (const row of rows) if (!messages.value.some(m => m.id === row.id)) messages.value.push(row)
+}
+const clearMessageVersionsCache = () => {}, isVersionsPanelOpenFor = () => false, isEditPeekFor = () => false
+let chatVersion = 1, isRefreshing = false, deferredArrival = null, fail = false, calls = 0
+const range = n => Array.from({length:n}, (_,i) => ({id:i+1}))
+let eligible = []
+const fetch = async url => {
+    const params = new URL(url, 'https://example.invalid').searchParams
+    assert(params.get('topic_id') === '4' && url.includes(viewerFilterParams()), 'retain topic and filters')
+    const after = params.get('after_id')
+    if (after != null) calls++
+    const rows = after == null ? eligible.slice(-50) :
+        eligible.filter(m => m.id > Number(after)).slice(0,Number(params.get('limit')))
+    return {ok: !(fail && after !== null), json: async () => rows.reverse()}
+}
+"""
+        + _lift("filteredArrivalGap", asynchronous=True)
+        + "\n"
+        + _lift("recheckEditedMedia", asynchronous=True)
+        + "\n"
+        + _lift("handleWebSocketMessage")
+        + "\n"
+        + _lift("checkForNewMessages", asynchronous=True)
+        + r"""
+;(async () => {
+    for (const [loaded, last] of [[50,101], [0,167]]) {
+        chatVersion++
+        messages.value = range(loaded)
+        unseenMessageCount.value = 0
+        eligible = range(last).filter(m => loaded || m.id !== 77)
+        for (const message of range(last).slice(loaded)) {
+            handleWebSocketMessage({type:'new_message', chat_ref:'r7', message})
+        }
+        fail = true
+        await checkForNewMessages()
+        assert(messages.value.length === loaded && deferredArrival, 'failed page must leave the gap retryable')
+        fail = false
+        await checkForNewMessages()
+        await checkForNewMessages()
+        assert(messages.value.length === eligible.length && messages.value.some(m => m.id === 51), 'burst recovered')
+        if (!loaded) assert(!messages.value.some(m => m.id === 77), 'hidden row stays hidden')
+        assert(unseenMessageCount.value === eligible.length-loaded, 'each visible arrival counted once')
+    }
+    assert(calls >= 6, 'forward pagination exercised')
+    const edit = {type:'edit', chat_ref:'r7', message_id:6, media:{downloaded:0}}
+    eligible = []
+    messages.value = [{id:6}]
+    handleWebSocketMessage(edit)
+    await new Promise(resolve => setImmediate(resolve))
+    assert(messages.value.length === 0, 'sole edited row removed on an empty filtered result')
+    messages.value = [{id:1},{id:6}]
+    handleWebSocketMessage(edit)
+    chatVersion++
+    await new Promise(resolve => setImmediate(resolve))
+    assert(messages.value.length === 2, 'stale result ignored')
+    handleWebSocketMessage(edit)
+    await new Promise(resolve => setImmediate(resolve))
+    assert(messages.value.length === 1 && messages.value[0].id === 1, 'unrelated history retained')
+})().catch(e => { console.error(e); process.exit(1) })
+"""
+    )
+    _run_node(script)
