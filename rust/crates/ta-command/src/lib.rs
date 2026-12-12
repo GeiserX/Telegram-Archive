@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod args;
+mod decimal;
 mod environment;
 mod export;
 mod handlers;
@@ -36,7 +37,15 @@ pub async fn run(
     err: &mut dyn Write,
 ) -> u8 {
     let result = match startup(entry, args, env, out, err) {
-        Ok(Some(cmd)) => dispatch(cmd, env, handlers, out, err).await,
+        // backfill-topics overrides apply to this invocation only: its
+        // cursor reset and follow-up backup, never later commands on `env`.
+        Ok(Some(cmd)) => {
+            let local = match &cmd {
+                Command::BackfillTopics { chat_id } => Some(env.topics(chat_id.to_string())),
+                _ => None,
+            };
+            dispatch(cmd, local.as_ref().unwrap_or(&*env), handlers, out, err).await
+        }
         Ok(None) => return 0,
         Err(failure) => Err(failure),
     };
@@ -110,9 +119,6 @@ fn startup(
         }
         _ => return Err(unknown()),
     };
-    if let Command::BackfillTopics { chat_id } = &cmd {
-        env.topics(chat_id.to_string());
-    }
     env.load_defaults(err)?;
     Ok(Some(cmd))
 }

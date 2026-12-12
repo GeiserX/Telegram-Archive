@@ -75,17 +75,35 @@ impl Environment {
         fs::create_dir_all(session)
     }
 
-    pub(crate) fn topics(&mut self, chat_id: String) {
+    /// An invocation-local copy for backfill-topics. Both the cursor reset
+    /// and its follow-up backup see these overrides; later commands on the
+    /// caller's Environment do not.
+    pub(crate) fn topics(&self, chat_id: String) -> Self {
+        let mut values = self.values.clone();
         for key in ["DOWNLOAD_MEDIA", "SYNC_DELETIONS_EDITS", "VERIFY_MEDIA"] {
-            self.values.insert(key.into(), "false".into());
+            values.insert(key.into(), "false".into());
         }
-        self.values.insert("CHAT_IDS".into(), chat_id);
+        values.insert("CHAT_IDS".into(), chat_id);
+        Self {
+            values,
+            discover_from: None,
+        }
     }
 
+    // Keep discovery pending until it succeeds or is disabled, so a failed
+    // startup (unreadable or invalid UTF-8 .env) is retried by the next run.
     pub(crate) fn load_defaults(&mut self, err: &mut dyn io::Write) -> io::Result<()> {
-        let Some(start) = self.discover_from.take() else {
+        let Some(start) = self.discover_from.clone() else {
             return Ok(());
         };
+        let result = self.discover(start, err);
+        if result.is_ok() {
+            self.discover_from = None;
+        }
+        result
+    }
+
+    fn discover(&mut self, start: PathBuf, err: &mut dyn io::Write) -> io::Result<()> {
         if matches!(
             self.get("PYTHON_DOTENV_DISABLED")
                 .unwrap_or_default()
@@ -113,8 +131,12 @@ impl Environment {
     fn load_file(&mut self, path: &Path, err: &mut dyn io::Write) -> io::Result<()> {
         static ENTRY: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
+                // Group 3 is the assignment delimiter, so a bare key with an
+                // `=` in its comment stays bare. As in python-dotenv, the
+                // padding after `=` is consumed in full; an unquoted value
+                // never starts with whitespace or a quote.
                 r#"(?x)^ (?:export[\t\ ]+)? (?:'([^']+)'|([^'=\#\s][^=\#\s]*)) [\t\ ]*
-            (?:= [\t\ ]* (?: '((?:\\.|[^'\\])*)' | "((?:\\.|[^"\\])*)" | ([^'"\n][^\n]*)? ))?
+            (?:(=) [\s&&[^\n]]* (?: '((?:\\.|[^'\\])*)' | "((?:\\.|[^"\\])*)" | ([^'"\s][^\n]*)? ))?
             [\t\ ]* (?:\#[^\n]*)? (?:\n|$)"#,
             )
             .unwrap()
@@ -138,18 +160,18 @@ impl Environment {
             };
             lines = lines[m[0].len()..].trim_start();
             let name = m.get(1).or_else(|| m.get(2)).unwrap().as_str();
-            let value = if let Some(v) = m.get(3) {
+            let value = if let Some(v) = m.get(4) {
                 unescape(v.as_str(), false)
-            } else if let Some(v) = m.get(4) {
-                unescape(v.as_str(), true)
             } else if let Some(v) = m.get(5) {
+                unescape(v.as_str(), true)
+            } else if let Some(v) = m.get(6) {
                 let raw = v.as_str();
                 let end = raw
                     .match_indices('#')
                     .find(|(i, _)| m[0][..v.start() + *i].ends_with(char::is_whitespace))
                     .map_or(raw.len(), |(i, _)| i);
                 raw[..end].trim().to_owned()
-            } else if m[0].contains('=') {
+            } else if m.get(3).is_some() {
                 String::new()
             } else {
                 file.remove(name);

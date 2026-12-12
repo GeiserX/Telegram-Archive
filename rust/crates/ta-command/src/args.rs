@@ -1,4 +1,4 @@
-use crate::Integer;
+use crate::{Integer, decimal};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use std::ffi::OsString;
 
@@ -228,8 +228,9 @@ pub struct Merge {
 }
 
 fn integer(text: &str) -> Result<Integer, &'static str> {
-    let text = text.trim();
-    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    // As int(), accept Unicode decimal digits and count them after mapping.
+    let text: String = text.trim().chars().map(decimal::ascii).collect();
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(&text);
     if digits.bytes().filter(u8::is_ascii_digit).count() > 4300 {
         return Err("integer exceeds 4300 digits");
     }
@@ -314,7 +315,7 @@ fn matching_option<'a>(cmd: &'a clap::Command, word: &str) -> Option<&'a clap::A
 }
 
 // argparse treats a value starting with -[.]digit as positional even when
-// it has separators or a nonnumeric suffix.
+// it has separators or a nonnumeric suffix. Its \d is any Unicode decimal.
 fn looks_like_option(value: &str) -> bool {
     let Some(rest) = value.strip_prefix('-') else {
         return false;
@@ -322,7 +323,7 @@ fn looks_like_option(value: &str) -> bool {
     let numeric = rest
         .strip_prefix('.')
         .unwrap_or(rest)
-        .starts_with(|c: char| c.is_ascii_digit());
+        .starts_with(|c: char| decimal::ascii(c).is_ascii_digit());
     !rest.is_empty() && !numeric && !value.contains(' ')
 }
 
