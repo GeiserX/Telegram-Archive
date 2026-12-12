@@ -24,6 +24,9 @@ fn sticker_precedence_and_video_audio_flags() {
         (json!([decorated]), "document"),
         (json!([]), "document"),
         (json!([decorated, animated, video]), "animation"),
+        (json!([video, animated]), "animation"),
+        (json!([round, animated]), "video_note"),
+        (json!([video, animated, sticker]), "sticker"),
         (json!([animated]), "animation"),
         (json!([animated, round]), "video_note"),
         (
@@ -98,8 +101,11 @@ fn preview_card_and_download_are_independent() {
     assert_eq!(media_file_id(&m).unwrap(), "5");
     assert_eq!(extract_media_attributes(&m)["file_size"], 90000);
     assert!(is_youtube_preview_video(&m));
+    m["webpage"]["photo"] = json!({"id":4,"sizes":[{"size":17}]});
+    assert_eq!(media_file_id(&m).unwrap(), "5");
+    assert_eq!(declared_document_size(&json!({"media":m})), Some(90000));
+    assert_eq!(extract_media_attributes(&m)["file_size"], 90000);
     m["webpage"]["document"] = Value::Null;
-    m["webpage"]["photo"] = json!({"id":4});
     assert!(!is_youtube_preview_video(&m));
     assert_eq!(media_file_id(&m).unwrap(), "4");
     m["webpage"]["_"] = "WebPagePending".into();

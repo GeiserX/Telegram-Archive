@@ -11,7 +11,7 @@ use grammers_session::{
 use sqlx::{ConnectOptions, Connection, Row, SqliteConnection, sqlite::SqliteConnectOptions};
 use std::{
     fs::{self, File, OpenOptions},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use tokio::sync::Mutex;
 
@@ -19,6 +19,16 @@ const DATABASE: &str = "session.sqlite";
 const MARKER: &str = "ta-telegram-sqlx-v1";
 
 pub(crate) async fn open(dir: &Path, fresh: bool) -> crate::Result<Store> {
+    let dir = dir.to_owned();
+    let (path, lock) = tokio::task::spawn_blocking(move || prepare(&dir, fresh))
+        .await
+        .map_err(|_| Error::Store)??;
+    Store::connect(&path, lock, fresh)
+        .await
+        .map_err(|_| Error::Store)
+}
+
+fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
     let db = dir.join(DATABASE);
     let marker = dir.join(MARKER);
     if fresh {
@@ -68,9 +78,7 @@ pub(crate) async fn open(dir: &Path, fresh: bool) -> crate::Result<Store> {
         files.open(&db)?;
     }
     // SQLite interprets relative names starting with "file:" as URIs.
-    Store::connect(&fs::canonicalize(dir)?.join(DATABASE), lock, fresh)
-        .await
-        .map_err(|_| Error::Store)
+    Ok((fs::canonicalize(dir)?.join(DATABASE), lock))
 }
 
 // Keep diagnostics opaque even when grammers wraps the storage error.
