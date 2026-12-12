@@ -339,7 +339,7 @@ const upsertMessages = rows => {
 }
 const clearMessageVersionsCache = () => {}, isVersionsPanelOpenFor = () => false, isEditPeekFor = () => false
 let chatVersion = 1, isRefreshing = false, deferredArrival = null, fail = false, calls = 0
-const range = n => Array.from({length:n}, (_,i) => ({id:i+1}))
+const range = n => Array.from({length:n}, (_,i) => ({id:i+1,text:'plain '+(i+1)}))
 const explicitJumpRows = new WeakSet()
 let eligible = [], onSnapshot = null
 const fetch = async url => {
@@ -377,6 +377,8 @@ const fetch = async url => {
         await checkForNewMessages()
         await checkForNewMessages()
         assert(messages.value.length === eligible.length && messages.value.some(m => m.id === 51), 'burst recovered')
+        assert(eligible.every(row => messages.value.some(m => m.id === row.id && m.text === row.text)),
+            'all eligible text-only arrivals, including ID 51, are rendered')
         if (!loaded) assert(!messages.value.some(m => m.id === 77), 'hidden row stays hidden')
         assert(unseenMessageCount.value === eligible.length-loaded, 'each visible arrival counted once')
     }
@@ -438,6 +440,7 @@ const newestLoadedMessageId = () => messages.value[0]?.id, messageIdKey = row =>
 const sortedLoadedMessages = () => messages.value, oldestMessageFrom = rows => rows.at(-1)
 const compareMessagesDesc = (a,b) => b.id-a.id, syncPendingMediaNotice = () => {}, upsertMessages = () => {}
 let chatVersion = 0, newestMessageId, isRefreshing = false, deferredArrival = null, detached, checks = 0
+let verify = 'exists', probes = 0
 const fetch = async url => {
     const params = new URL(url, 'https://example.invalid').searchParams
     const response = rows => ({ok:true, json:async () => rows})
@@ -445,7 +448,14 @@ const fetch = async url => {
         checks++
         return response([])
     }
-    if (params.has('offset')) return response([{id:7},{id:5}])
+    if (params.has('offset')) {
+        if (params.has('hide_pending_media')) return response([{id:7},{id:5}])
+        probes++
+        if (verify === 'failed') return {ok:false}
+        if (verify === 'switched') chatVersion++
+        if (verify === 'outside') return response(Array.from({length:50}, (_,i) => ({id:100-i})))
+        return response(verify === 'exists' ? [{id:7},{id:6},{id:5}] : [{id:7},{id:5}])
+    }
     if (params.has('before_id')) return response([{id:6},{id:5}])
     return response(Array.from({length:detached ? 50 : 1}, (_,i) => ({id:7+i})).reverse())
 }
@@ -471,6 +481,15 @@ const fetch = async url => {
         assert(messages.value.find(m => m.id === 6)?.text === 'new caption', 'keep the updated jump target')
         assert(checks === 0, 'explicit target never requests a filtered recheck')
     }
+    assert(probes === 1, 'one unfiltered check in the live window only')
+    for (verify of ['failed', 'outside', 'switched']) {
+        await checkForNewMessages()
+        assert(messages.value.some(m => m.id === 6), 'no deletion on ambiguous or stale evidence')
+    }
+    verify = 'gone'
+    await checkForNewMessages()
+    assert(!messages.value.some(m => m.id === 6), 'drop a jump target hard-deleted while disconnected')
+    assert(messages.value.some(m => m.id === 7) && messages.value.some(m => m.id === 5), 'keep neighbors')
     assert(await loadMessagesAroundId(6, null, true), 'search jump reloads the same ID')
     edit()
     await new Promise(resolve => setImmediate(resolve))
