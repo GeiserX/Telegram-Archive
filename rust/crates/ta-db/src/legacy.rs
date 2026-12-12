@@ -23,24 +23,6 @@ const SCOPED: [&str; 9] = [
     "chat_folder_members",
 ];
 const MEDIA: [&str; 3] = ["media_id", "media_type", "media_path"];
-// The head SQLite keys before account_id: child, columns, parent, keys.
-const ORPHANS: [(&str, &str, &str, &str); 9] = [
-    ("chat_folder_members", "folder_id", "chat_folders", "id"),
-    ("chat_folder_members", "chat_id", "chats", "id"),
-    ("forum_topics", "chat_id", "chats", "id"),
-    ("messages", "chat_id", "chats", "id"),
-    ("sync_status", "chat_id", "chats", "id"),
-    ("media", "message_id,chat_id", "messages", "id,chat_id"),
-    (
-        "message_versions",
-        "message_id,chat_id",
-        "messages",
-        "id,chat_id",
-    ),
-    ("reactions", "message_id,chat_id", "messages", "id,chat_id"),
-    ("reactions", "user_id", "users", "id"),
-];
-
 // Table introduction, name, ordered key and remaining columns. A prefix
 // identifies columns added later. Guarded additions can already be present.
 fn validate_legacy(schema: &Capabilities, rev: &str) -> Result<()> {
@@ -136,13 +118,16 @@ impl Session<'_> {
             check_space(c).await?;
             // A rebuild must never silently discard user-defined behavior.
             let unsafe_layout: bool = sqlx::query_scalar(
-                "SELECT EXISTS (
+                r#"SELECT EXISTS (
                 SELECT 1 FROM main.sqlite_schema s WHERE type='view'
                 OR (type='trigger' AND tbl_name <> 'alembic_version')
+                OR (type='table' AND EXISTS (
+                   SELECT 1 FROM pragma_index_list(s.name,'main') i
+                   WHERE i.origin='c' AND (i."unique" OR i.partial)))
                 OR (name IN ('accounts','_messages_media_backup','alembic_version')
                     AND EXISTS (SELECT 1 FROM pragma_foreign_key_list(s.name,'main')))
                 OR (type='table' AND name NOT LIKE 'sqlite_%' AND EXISTS
-                   (SELECT 1 FROM pragma_table_xinfo(s.name,'main') x WHERE x.hidden<>0)))",
+                   (SELECT 1 FROM pragma_table_xinfo(s.name,'main') x WHERE x.hidden<>0)))"#,
             )
             .fetch_one(&mut **c)
             .await?;
@@ -195,7 +180,11 @@ impl Session<'_> {
                 UPDATE reactions SET user_id=NULL WHERE user_id IS NOT NULL
                 AND NOT EXISTS (SELECT 1 FROM users WHERE id=reactions.user_id)").await?;
         }
-        if rev < "013" {
+        if schema.revision.is_none() && rev <= "013" {
+            // An unstamped 013 estimate can come from one converted row
+            // while other rows still hold the stale folder.
+            self.run(include_str!("../sql/stale_paths.sql")).await?;
+        } else if rev < "013" {
             self.run(include_str!("../sql/paths.sql")).await?;
         }
         if rev < "019" {
@@ -240,7 +229,7 @@ impl Session<'_> {
             .await?;
         let refs = self.mint_refs().await?;
         if sqlite {
-            self.rebuild_sqlite(schema).await?;
+            self.rebuild_sqlite(schema, rev < "021").await?;
         } else {
             self.reshape_postgres(schema).await?;
         }
@@ -493,47 +482,44 @@ fn core(sql: &'static str) -> impl DoubleEndedIterator<Item = (&'static str, &'s
 }
 
 impl Session<'_> {
-    async fn rebuild_sqlite(&mut self, schema: &Capabilities) -> Result<()> {
+    async fn rebuild_sqlite(&mut self, schema: &Capabilities, run_021: bool) -> Result<()> {
         const DDL: &str = include_str!("../sql/sqlite_core.sql");
-        // Python never enforces foreign keys on SQLite, so an archive can
-        // hold rows whose parent is gone, e.g. folder members after a
-        // folder delete. Python 022 carries them over and fails only if the
-        // rebuild adds violations. Count them against the head keys first.
-        // migrate() runs this with enforcement off.
-        let checks = ORPHANS
-            .iter()
-            .filter(|(child, ..)| schema.has_table(child))
-            .map(|(child, cols, parent, keys)| {
-                let join = cols
-                    .split(',')
-                    .zip(keys.split(','))
-                    .map(|(c, k)| format!("p.{k}=c.{c}"))
-                    .collect::<Vec<_>>()
-                    .join(" AND ");
-                let present = cols
-                    .split(',')
-                    .map(|c| format!("c.{c} IS NOT NULL"))
-                    .collect::<Vec<_>>()
-                    .join(" AND ");
-                // A missing parent table is created empty by the rebuild.
-                let missing = if schema.has_table(parent) {
-                    format!(" AND NOT EXISTS (SELECT 1 FROM {parent} p WHERE {join})")
-                } else {
-                    String::new()
-                };
-                format!("(SELECT count(*) FROM {child} c WHERE {present}{missing})")
-            })
-            .collect::<Vec<_>>();
-        let baseline: i64 = if checks.is_empty() {
-            0
-        } else {
-            let Self::Sqlite(c) = self else {
-                unreachable!()
-            };
-            sqlx::query_scalar(AssertSqlSafe(format!("SELECT {}", checks.join(" + "))))
-                .fetch_one(&mut **c)
-                .await?
+        // Count violations of declared keys, not hypothetical keys. The
+        // validated layout has at most one key per child and parent pair.
+        // A missing legacy constraint therefore grants no allowance.
+        let Self::Sqlite(c) = self else {
+            unreachable!()
         };
+        let mut baseline = violations(c).await?;
+        if run_021 {
+            // Alembic adds two potentially orphaned relationships in 021,
+            // *before* taking the 022 baseline. SQLite accepts those rows
+            // with enforcement off. Our single rebuild combines both steps.
+            // The third (reactions -> messages) was cleaned above if absent.
+            for (child, parent, sql) in [
+                (
+                    "reactions",
+                    "users",
+                    "SELECT count(*) FROM reactions r WHERE user_id IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id=r.user_id)",
+                ),
+                (
+                    "media",
+                    "messages",
+                    "SELECT count(*) FROM media m WHERE m.message_id IS NOT NULL
+                    AND m.chat_id IS NOT NULL AND NOT EXISTS
+                    (SELECT 1 FROM messages p WHERE p.id=m.message_id AND p.chat_id=m.chat_id)",
+                ),
+            ] {
+                let declared:bool = sqlx::query_scalar(
+                    r#"SELECT EXISTS (SELECT 1 FROM pragma_foreign_key_list(?,'main') WHERE "table"=?)"#)
+                    .bind(child).bind(parent).fetch_one(&mut **c).await?;
+                if !declared {
+                    let count: i64 = sqlx::query_scalar(sql).fetch_one(&mut **c).await?;
+                    baseline.insert((child.to_owned(), parent.to_owned()), count);
+                }
+            }
+        }
         // SQLite rewrites old foreign keys on rename. Keep the old graph
         // intact until the new one is populated, then drop children first.
         for (table, _) in core(DDL) {
@@ -581,14 +567,10 @@ impl Session<'_> {
         let Self::Sqlite(c) = self else {
             unreachable!()
         };
-        // A "foreign key mismatch" fails the pragma itself and stays fatal.
-        // Rows only carried over are allowed. New violations are not.
-        let after = sqlx::query("PRAGMA main.foreign_key_check")
-            .fetch_all(&mut **c)
-            .await?
-            .len();
-        if !i64::try_from(after).is_ok_and(|after| after <= baseline) {
-            return Err(Error::Incompatible);
+        for (relationship, count) in violations(c).await? {
+            if count > baseline.get(&relationship).copied().unwrap_or_default() {
+                return Err(Error::Incompatible);
+            }
         }
         Ok(())
     }
@@ -727,13 +709,19 @@ impl Session<'_> {
     // Before 022 the same relationships exist without account_id, and early
     // revisions can omit some. Reject unexpected keys before replacing them.
     // Return whether 021 already installed the reaction-to-message FK.
+    // PostgreSQL also reports NOT VALID keys. The upgrade cannot carry one
+    // forward, and treating it as absent would delete rows it never checked,
+    // so any such key rejects the layout before anything changes.
     async fn validate_keys(&mut self, modern: bool) -> Result<bool> {
-        let keys: Vec<(String, String, String, String)> = match self {
-            Self::Sqlite(c) => {
-                sqlx::query_as(include_str!("../sql/sqlite_keys.sql"))
-                    .fetch_all(&mut **c)
-                    .await?
-            }
+        let keys: Vec<(String, String, String, String, bool)> = match self {
+            Self::Sqlite(c) => sqlx::query_as::<_, (String, String, String, String)>(include_str!(
+                "../sql/sqlite_keys.sql"
+            ))
+            .fetch_all(&mut **c)
+            .await?
+            .into_iter()
+            .map(|(t, cols, p, k)| (t, cols, p, k, true))
+            .collect(),
             Self::Postgres(c) => {
                 sqlx::query_as(include_str!("../sql/postgresql_keys.sql"))
                     .fetch_all(&mut **c)
@@ -795,9 +783,12 @@ impl Session<'_> {
             ("reactions", "user_id", "users", "id"),
         ];
         let mut found = BTreeSet::new();
-        for (table, cols, parent, target) in &keys {
+        for (table, cols, parent, target, valid) in &keys {
             if !SCOPED.contains(&table.as_str()) {
                 continue;
+            }
+            if !valid {
+                return Err(Error::Legacy);
             }
             let Some(pos) = expected.iter().position(|&(t, c, p, k)| {
                 let (c, k) = if modern {
@@ -821,6 +812,21 @@ impl Session<'_> {
         }
         Ok(keys
             .iter()
-            .any(|(t, _, p, _)| t == "reactions" && p == "messages"))
+            .any(|(t, _, p, _, _)| t == "reactions" && p == "messages"))
     }
+}
+
+// Aggregate in SQLite so orphan rows do not have to be buffered in memory.
+// A malformed key still fails the pragma itself and aborts the transaction.
+async fn violations(conn: &mut sqlx::SqliteConnection) -> Result<BTreeMap<(String, String), i64>> {
+    let rows: Vec<(String, String, i64)> = sqlx::query_as(
+        r#"SELECT "table", parent, COUNT(*) FROM pragma_foreign_key_check(NULL,'main')
+           GROUP BY "table", parent"#,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(child, parent, n)| ((child, parent), n))
+        .collect())
 }

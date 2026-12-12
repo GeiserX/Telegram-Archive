@@ -55,6 +55,8 @@ pub enum Error {
     Sql,
     #[error("unsupported or ambiguous Alembic revision")]
     UnknownRevision,
+    #[error("archive upgrade committed, but SQLite connection cleanup failed")]
+    CommittedCleanup,
     #[error("unsupported or ambiguous legacy archive")]
     Legacy,
     #[error("cannot verify sufficient free space for the SQLite archive rebuild")]

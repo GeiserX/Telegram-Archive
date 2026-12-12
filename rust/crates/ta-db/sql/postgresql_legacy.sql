@@ -29,12 +29,18 @@ BEGIN
         EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', item.tbl, item.conname);
     END LOOP;
     FOR item IN
-        SELECT conrelid::regclass AS tbl, conname FROM pg_constraint
-        WHERE (contype='p' AND conrelid IN (SELECT to_regclass(t) FROM (VALUES
+        SELECT k.conrelid::regclass AS tbl, k.conname FROM pg_constraint k
+        WHERE (k.contype='p' AND k.conrelid IN (SELECT to_regclass(t) FROM (VALUES
             ('chats'), ('chat_folders'), ('messages'), ('media'), ('sync_status'),
             ('chat_folder_members'), ('forum_topics')) AS names(t)))
-        OR (contype='u' AND (conrelid='reactions'::regclass AND conname='uq_reaction'
-            OR conrelid=to_regclass('message_versions') AND conname='uq_message_versions_change_hash'))
+        -- Match the legacy unique keys by table and ordered columns, as
+        -- validate_keys does, so a renamed constraint is replaced too.
+        OR (k.contype='u' AND (k.conrelid::regclass,
+            (SELECT string_agg(a.attname::text, ',' ORDER BY n)
+             FROM generate_subscripts(k.conkey,1) n
+             JOIN pg_attribute a ON a.attrelid=k.conrelid AND a.attnum=k.conkey[n]))
+            IN (('reactions'::regclass, 'message_id,chat_id,emoji,user_id'),
+                (to_regclass('message_versions'), 'change_hash')))
     LOOP
         EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', item.tbl, item.conname);
     END LOOP;
