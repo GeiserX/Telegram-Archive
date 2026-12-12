@@ -804,9 +804,12 @@ const resolveChatById = async (chatRef) => { await sleep(LOOKUP_MS); return CHAT
 let PROBE_MS = 0
 let PROBE = () => ({ ok: true, json: async () => [{ id: 42, reply_to_top_id: 7 }] })
 const WINDOWS = []
+const WINDOW_URLS = []
+const messageHighlight = ref(null)
 let WINDOW_MS = 0
 let WINDOW = () => ({ ok: true, json: async () => [{ id: 42 }, { id: 41 }, { id: 40 }] })
 const fetch = async (url) => {
+    WINDOW_URLS.push(url)
     const before = /before_id=(\\d+)/.exec(url)
     if (before) {
         const topic = /topic_id=(\\d+)/.exec(url)
@@ -824,6 +827,8 @@ const activeTopicId = () => {
     const topicId = selectedPaneTopic.value?.id
     return !topicId || topicId === 'all' ? null : topicId
 }
+const resetPendingMediaNotice = () => {}
+const viewerFilterParams = () => '&hide_pending_media=1&hide_service=1'
 const messageWindowIsContiguous = ref(false)
 let newestMessageId = null
 const newestLoadedMessageId = () => null
@@ -930,6 +935,20 @@ const chatSearchPanelOn = () => messageFilterOn()
             + "process.exit(0)\n})().catch((e) => { console.error(e); process.exit(1) })"
         )
         return _run_setup_program(html, declarations, prelude, epilogue)
+
+    def test_search_windows_keep_filters_but_direct_links_reach_hidden_messages(self) -> None:
+        for instant in (True, False):
+            out = self._run(
+                "",
+                "selectedChat.value = CHATS.target\n"
+                f"await loadMessagesAroundId(42, null, {json.dumps(instant)})\n"
+                "SEEN.urls = WINDOW_URLS\nSEEN.contiguous = messageWindowIsContiguous.value",
+            )
+            self.assertEqual(len(out["seen"]["urls"]), 2)
+            for url in out["seen"]["urls"]:
+                self.assertEqual("hide_service=1" in url, instant)
+                self.assertEqual("hide_pending_media=1" in url, instant)
+            self.assertEqual(out["seen"]["contiguous"], not instant)
 
     def test_a_chat_the_reader_opens_while_the_lookup_runs_stays_open(self) -> None:
         out = self._run(
