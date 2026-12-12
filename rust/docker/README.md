@@ -1,16 +1,17 @@
-# Rust candidate images
+# Docker images
 
-Use these images for isolated evaluation with synthetic data. Keep the
-Python deployment intact. See the [upgrade and rollback rehearsal](../../docs/rust-rewrite/UPGRADE.md)
-before evaluating an existing archive.
+One Dockerfile builds `drumsergio/telegram-archive` and
+`drumsergio/telegram-archive-viewer`. Releases publish both as `10.0.0`.
+To move a 9.x archive, follow [Upgrading to 10.0](../../docs/operations/upgrading.md#upgrading-to-100).
+[REHEARSAL.md](REHEARSAL.md) is the synthetic test recipe for that move.
 
 Use a checkout with the integrated Rust workspace, its committed
-`rust/Cargo.lock` and the backup and viewer image targets. Run both builds from the
+`rust/Cargo.lock` and both image targets. Run both builds from the
 repository root so the viewer can copy the existing frontend.
 
 ```sh
-docker buildx build --load -f rust/docker/Dockerfile --target backup -t ta-backup:local .
-docker buildx build --load -f rust/docker/Dockerfile --target viewer -t ta-viewer:local .
+docker buildx build --load --target backup -t ta-backup:local .
+docker buildx build --load --target viewer -t ta-viewer:local .
 ```
 
 ## Try a disposable archive
@@ -86,16 +87,9 @@ The backup wrapper accepts legacy `python -m telegram_archive` and
 and `python -m src.setup_auth` map to `auth`. These aliases also accept
 `python3`. Neither native image includes a Python interpreter.
 
-The viewer accepts the old `uvicorn` and `python -m uvicorn` commands for
-`telegram_archive.web.main:app` or `src.web.main:app`, with `--host` and
-`--port`. Both wrappers print a notice on stderr when translating a command.
-Remove custom `entrypoint` overrides so Docker runs the wrapper. Other Uvicorn
-flags fail with an explanation. Set `VIEWER_PORT` to match a custom port so
-the Docker health check uses it too. New installations can omit the command
-and set `VIEWER_HOST=0.0.0.0` and `VIEWER_PORT=8000` directly.
-
-For SQLite pushes from a separate backup container,
-set its destination to `VIEWER_HOST=telegram-viewer` on the shared network
+The viewer reads its address and port from `VIEWER_HOST` and
+`VIEWER_PORT`. The image defaults are `0.0.0.0` and `8000`. For SQLite
+pushes from a separate backup container, set its destination to `VIEWER_HOST=telegram-viewer` on the shared network
 and `VIEWER_PORT=8000`. Otherwise backup defaults to `localhost:8080`.
 Update both ports, the published mapping and any custom probe URL together.
 
@@ -120,7 +114,7 @@ number and no leading zeroes. Choose a fresh number for each publication.
 The workflow sets the version in its temporary checkout. For example,
 both images tagged `v10.0.0-rc.1` must print `telegram-archive 10.0.0-rc.1`
 when started with `--version`. The shipped Python version stays unchanged.
-Do not create a Git tag. Version tags can trigger the Python release workflows.
+Do not create a Git tag. Version tags trigger the release workflows.
 
 Leave **publish** unchecked for validation. The workflow runs locked workspace
 tests and the FFmpeg demo test, then gates publication on those results and

@@ -12,6 +12,7 @@ if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
 fi
 
 WHEEL="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+PROBE="$(cd "$(dirname "$0")" && pwd)/rollback_probe.py"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -52,6 +53,13 @@ else:
     sys.exit("the wheel must not ship the src compatibility package")
 print(f"Python API {telegram_archive.__version__}: ok")
 EOF
+
+# Exercise the installed Python adapter path in isolation. No native CLI,
+# checkout on sys.path, Telegram account or network connection is needed.
+env -i HOME="$WORK" PATH=/usr/bin:/bin PYTHON_DOTENV_DISABLED=1 \
+  BACKUP_PATH="$WORK/probe/backups" SESSION_DIR="$WORK/probe/session" \
+  TELEGRAM_API_ID=17 TELEGRAM_API_HASH=synthetic-only TELEGRAM_PHONE=+10001 \
+  "$PY" -I "$PROBE"
 
 "$CLI" migrate
 

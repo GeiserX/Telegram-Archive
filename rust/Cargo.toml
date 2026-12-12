@@ -6,4 +6,4 @@ resolver = "3"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
-version = "0.1.0"
+version = "10.0.0"

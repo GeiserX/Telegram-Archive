@@ -6,6 +6,18 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
 ## [Unreleased]
 
+## [10.0.0]
+
+[Upgrade to 10.0](https://github.com/GeiserX/Telegram-Archive/blob/v10.0.0/docs/operations/upgrading.md#upgrading-to-100)
+
+The backup and viewer now run as one native program. The two Docker images keep their existing names and start the appropriate command. SQLite and PostgreSQL stay at archive revision 044.
+
+### Changed
+
+- Run `telegram-archive config check` before starting either service. Use `config migrate` to preview the shared and backup-only environment files. The 9.x command aliases and renamed settings print a notice until v11.
+- The viewer returns UTC timestamps and JSON booleans. Update API clients before switching the server.
+- The PyPI package installs the native CLI and viewer. Applications that import the old Python classes or supply a Telethon client must stay on 9.x or call the CLI.
+
 ## [9.14.2] - 2026-12-11
 
 The demo archive looks like a real one: real-looking videos, sticker emoji, and a full location and poll. No database migration is needed.

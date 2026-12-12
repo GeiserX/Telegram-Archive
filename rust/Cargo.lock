@@ -4356,7 +4356,7 @@ dependencies = [
 
 [[package]]
 name = "ta-assets"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "chrono",
  "serde_json",
@@ -4373,7 +4373,7 @@ dependencies = [
 
 [[package]]
 name = "ta-backup"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4394,7 +4394,7 @@ dependencies = [
 
 [[package]]
 name = "ta-capture"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "chrono",
  "serde_json",
@@ -4412,7 +4412,7 @@ dependencies = [
 
 [[package]]
 name = "ta-cli"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4453,14 +4453,14 @@ dependencies = [
 
 [[package]]
 name = "ta-clock"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "chrono",
 ]
 
 [[package]]
 name = "ta-command"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "clap",
  "futures-executor",
@@ -4474,7 +4474,7 @@ dependencies = [
 
 [[package]]
 name = "ta-config"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "chrono-tz",
  "mime_guess",
@@ -4486,7 +4486,7 @@ dependencies = [
 
 [[package]]
 name = "ta-db"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4503,7 +4503,7 @@ dependencies = [
 
 [[package]]
 name = "ta-demo"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4524,7 +4524,7 @@ dependencies = [
 
 [[package]]
 name = "ta-export"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "clap",
  "crc32fast",
@@ -4541,7 +4541,7 @@ dependencies = [
 
 [[package]]
 name = "ta-import"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "hex",
  "jiff 0.2.46",
@@ -4558,7 +4558,7 @@ dependencies = [
 
 [[package]]
 name = "ta-import-store"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4576,7 +4576,7 @@ dependencies = [
 
 [[package]]
 name = "ta-jobs"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4597,7 +4597,7 @@ dependencies = [
 
 [[package]]
 name = "ta-listener"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4626,7 +4626,7 @@ dependencies = [
 
 [[package]]
 name = "ta-media"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "image",
  "mime_guess",
@@ -4639,7 +4639,7 @@ dependencies = [
 
 [[package]]
 name = "ta-media-db"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "futures-util",
  "serde_json",
@@ -4654,7 +4654,7 @@ dependencies = [
 
 [[package]]
 name = "ta-merge"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4675,7 +4675,7 @@ dependencies = [
 
 [[package]]
 name = "ta-messages"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "base64 0.22.1",
  "mime_guess",
@@ -4689,7 +4689,7 @@ dependencies = [
 
 [[package]]
 name = "ta-notify"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
@@ -4707,7 +4707,7 @@ dependencies = [
 
 [[package]]
 name = "ta-reconcile"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "chrono",
  "hex",
@@ -4725,7 +4725,7 @@ dependencies = [
 
 [[package]]
 name = "ta-schedule"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4741,7 +4741,7 @@ dependencies = [
 
 [[package]]
 name = "ta-scope"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "base64 0.22.1",
  "serde_json",
@@ -4750,14 +4750,14 @@ dependencies = [
 
 [[package]]
 name = "ta-search"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "unicode-general-category",
 ]
 
 [[package]]
 name = "ta-telegram"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -4785,7 +4785,7 @@ dependencies = [
 
 [[package]]
 name = "ta-thumbnails"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "image",
  "sha2 0.10.9",
@@ -4797,7 +4797,7 @@ dependencies = [
 
 [[package]]
 name = "ta-transcription"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4817,7 +4817,7 @@ dependencies = [
 
 [[package]]
 name = "ta-viewer"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "async-stream",
  "axum",
@@ -4850,7 +4850,7 @@ dependencies = [
 
 [[package]]
 name = "ta-viewer-access"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4874,7 +4874,7 @@ dependencies = [
 
 [[package]]
 name = "ta-viewer-admin"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "axum",
  "chrono",
@@ -4892,7 +4892,7 @@ dependencies = [
 
 [[package]]
 name = "ta-viewer-chats"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "axum",
  "chrono",
@@ -4908,7 +4908,7 @@ dependencies = [
 
 [[package]]
 name = "ta-viewer-events"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4939,7 +4939,7 @@ dependencies = [
 
 [[package]]
 name = "ta-viewer-export"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "async-stream",
  "axum",
@@ -4960,7 +4960,7 @@ dependencies = [
 
 [[package]]
 name = "ta-viewer-media"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "async-stream",
  "axum",
@@ -4988,7 +4988,7 @@ dependencies = [
 
 [[package]]
 name = "ta-viewer-messages"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "axum",
  "chrono",
@@ -5006,7 +5006,7 @@ dependencies = [
 
 [[package]]
 name = "ta-viewer-search"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "axum",
  "chrono",
@@ -5025,7 +5025,7 @@ dependencies = [
 
 [[package]]
 name = "ta-viewer-shape"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "axum",
  "chrono",
@@ -5039,7 +5039,7 @@ dependencies = [
 
 [[package]]
 name = "ta-viewer-stats"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5060,7 +5060,7 @@ dependencies = [
 
 [[package]]
 name = "ta-viewer-transcripts"
-version = "0.1.0"
+version = "10.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

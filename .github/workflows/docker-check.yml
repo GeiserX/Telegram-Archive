@@ -1,0 +1,64 @@
+name: Check Docker images
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.dockerignore'
+      - 'docker-compose.yml'
+      - 'rust/Cargo.toml'
+      - 'rust/Cargo.lock'
+      - 'rust/crates/**'
+      - 'rust/docker/**'
+      - '.github/workflows/rust-images.yml'
+      - '.github/workflows/docker-check.yml'
+      - 'Dockerfile'
+      - 'requirements.txt'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'scripts/**'
+      - 'telegram_archive/**'
+      - 'src/**'
+      - '.github/workflows/docker-publish*.yml'
+      - '.github/workflows/native-release.yml'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      BACKUP: localhost/telegram-archive:${{ matrix.arch }}
+      VIEWER: localhost/telegram-archive-viewer:${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build both images on native Linux runners
+        run: |
+          docker buildx build --platform "linux/$ARCH" --load --provenance=false \
+            --file Dockerfile --target backup --tag "$BACKUP" .
+          docker buildx build --platform "linux/$ARCH" --load --provenance=false \
+            --file Dockerfile --target viewer --tag "$VIEWER" .
+      - name: Build Python rollback images on the same architecture
+        run: |
+          docker buildx build --platform "linux/$ARCH" --load --target python-rollback \
+            --file Dockerfile --tag "$BACKUP-rollback" .
+          docker buildx build --platform "linux/$ARCH" --load --target python-viewer-rollback \
+            --file Dockerfile --tag "$VIEWER-rollback" .
+      - name: Check native images, migration and Python recovery on separate copies
+        run: bash rust/docker/smoke.sh --rollback

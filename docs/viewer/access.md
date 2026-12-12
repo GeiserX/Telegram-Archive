@@ -198,14 +198,17 @@ services:
       - "127.0.0.1:8001:8000"
     environment:
       BACKUP_PATH: /data/backups
+      DATABASE_URL: ${DATABASE_URL:-}
       DB_TYPE: ${DB_TYPE:-sqlite}
+      DATABASE_PATH: ${DATABASE_PATH:-}
+      DATABASE_DIR: ${DATABASE_DIR:-}
       DB_PATH: ${DB_PATH:-/data/backups/telegram_backup.db}
       DISPLAY_CHAT_IDS: "-1001234567890,-1009876543210"
       VIEWER_USERNAME: public_viewer
       VIEWER_PASSWORD: choose-another-long-password
       VIEWER_TIMEZONE: ${VIEWER_TIMEZONE:-Europe/Madrid}
     volumes:
-      - ./data:/data
+      - ./data/backups:/data/backups
     networks:
       - telegram-network
     read_only: true
@@ -217,7 +220,7 @@ services:
       - no-new-privileges:true
 ```
 
-With PostgreSQL, add the `POSTGRES_*` variables as well, the same as on `telegram-viewer`. Put a reverse proxy in front before you open the port to other machines. See [Exposing the viewer safely](exposing.md).
+For custom SQLite paths, copy the [extra database mount](../getting-started/docker.md#shared-settings) from the main viewer. With PostgreSQL, add the `POSTGRES_*` variables as well, the same as on `telegram-viewer`. Put a reverse proxy in front before you open the port to other machines. See [Exposing the viewer safely](exposing.md).
 
 ## How visibility combines
 

@@ -481,7 +481,10 @@ compare_inventory "$native_before"
 if [[ ${1:-} == --rollback ]]; then
     python_recovery() {
         copy_archive "$1" "$2"
-        # Leave both production startup paths intact, including Alembic.
+        # The published 9.x viewer predates the startup guard. Verify logout
+        # on the stopped copy before either Python application reopens it.
+        run -i --entrypoint python "$VIEWER-rollback" - --revoke-all < scripts/prepare_viewer_rollback.py
+        compare_inventory "$2"
         run "$BACKUP-rollback" python -m telegram_archive stats | grep -E '^Total messages: +409$'
         compare_inventory "$2"
         check_viewer "$VIEWER-rollback" normal

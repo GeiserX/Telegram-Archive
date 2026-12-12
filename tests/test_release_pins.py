@@ -5,7 +5,7 @@ was three releases ahead (#417): nothing made the pins move with a release,
 so they drifted until an arm64 user hit the one tag that could not run on
 his machine. A release bumps telegram_archive/__init__.py; these assertions make the
 same commit move every shipped pin with it, so the release PR goes red
-until compose, README and the migration helper all point at the release.
+until compose and README both point at the release. The one-off Python migration helper requires the final compatible Python image.
 
 docs/UPGRADING-8.0.md is deliberately not covered: it documents the one-off
 7.x -> 8.0 migration and its 8.0.1 pins are the point.
@@ -27,7 +27,6 @@ PIN = re.compile(r"drumsergio/telegram-archive(?:-viewer)?:(\S+)")
 PINNED_FILES = (
     "docker-compose.yml",
     "README.md",
-    "scripts/migrate-sqlite-to-postgres.py",
 )
 
 
@@ -52,3 +51,9 @@ def test_shipped_image_pins_match_the_released_version():
     assert not stale, (
         f"image pins must equal telegram_archive.__version__ ({__version__}); stale (file, line, tag): {stale}"
     )
+
+
+def test_legacy_migration_script_stays_on_a_python_image():
+    pins = _pins("scripts/migrate-sqlite-to-postgres.py")
+    assert len(pins) == 2
+    assert {tag for _, _, tag in pins} == {"9.14.2"}

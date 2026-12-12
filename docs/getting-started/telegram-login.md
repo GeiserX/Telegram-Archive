@@ -4,7 +4,7 @@ The backup talks to Telegram as your own account, so it needs a logged-in sessio
 
 ## Credentials
 
-You need three values in your `.env` file:
+Supply these three values to the backup process. Use `backup.env` for the [Rust Compose example](docker.md#rust-services) or `.env` for Python Compose.
 
 | Variable | What it is |
 |----------|------------|
@@ -22,7 +22,20 @@ TELEGRAM_PHONE=+15550100000
 
 To back up several accounts, declare them with the `TG_ACCOUNT_<N>_*` variables instead. See [Multiple accounts](../configuration/multiple-accounts.md).
 
+## Rust login
+
+Each owner must approve a new Telegram authorization before capture. If an owner cannot authorize, keep that installation on Python. Keep the existing Telethon files in place for rollback. Never copy, convert or mount them for Rust. Rehearse proxy settings on the isolated copy before switching.
+
+1. Stop the archive scheduler, listener and any other archive clients using these accounts. Give the backup a fresh, private `SESSION_DIR` such as `/data/session-native`. Keep it separate from the viewer and the archive mount. Omit `--data-dir` when setting a custom `SESSION_DIR`.
+2. Choose an unused `SESSION_NAME` without path separators, or distinct `TG_ACCOUNT_<N>_SESSION_NAME` values for [multiple accounts](../configuration/multiple-accounts.md). Let the command create each account directory.
+3. In a private terminal, run `docker compose run --rm telegram-backup auth` with the [Rust services](docker.md#rust-services) or `telegram-archive auth` with the [Rust executable](../reference/cli.md#rust-binaries). Append `--qr` to scan a QR code instead. Each owner completes their own prompts. Keep codes, passwords and QR images out of logs.
+4. Use the same settings for `backup` and `schedule`. Each private `SESSION_DIR/SESSION_NAME/` directory holds `session.sqlite` and a store marker. Keep directories at mode `0700` and files at `0600`. Only one running client may use a store.
+
+Rust `auth` tries every configured account in order and requires a fresh directory for each. If a login stops halfway, preserve the successful stores. Configure only the affected owner with an unused name for the retry, then restore the complete mapping before capture.
+
 ## Run the login
+
+The remaining steps describe the Python client and its Telethon session files, including the Python helper scripts and proxy options.
 
 === "Docker"
 
@@ -30,7 +43,7 @@ To back up several accounts, declare them with the `TG_ACCOUNT_<N>_*` variables 
     docker compose run --rm telegram-backup python -m telegram_archive auth
     ```
 
-=== "Native"
+=== "PyPI"
 
     ```bash
     telegram-archive --data-dir ./data auth
@@ -65,7 +78,7 @@ What else the command does:
 
 Before each command, the Docker image updates the database schema. It skips this step for `python -m telegram_archive auth` and `python -m src auth`, so the login starts at once.
 
-When it succeeds, the command tells you to run a `scheduler.py` file. That file does not exist. The real next step is `docker compose up -d`, or `telegram-archive --data-dir ./data schedule` for a native install.
+When it succeeds, the command tells you to run a `scheduler.py` file. That file does not exist. The real next step is `docker compose up -d`, or `telegram-archive --data-dir ./data schedule` for a PyPI install.
 
 ## Log in with a QR code
 
@@ -77,7 +90,7 @@ A QR login needs no code. You scan a QR code from a Telegram app that is already
     docker compose run --rm telegram-backup python -m telegram_archive auth --qr
     ```
 
-=== "Native"
+=== "PyPI"
 
     ```bash
     telegram-archive --data-dir ./data auth --qr
@@ -144,11 +157,11 @@ Limits of this script:
 
 ## Session files
 
-A session file holds the login. The backup reads it on every connection.
+For Rust account directories, see [Rust login](#rust-login). In Python, a session file holds the login. The backup reads it on every connection.
 
 | Setting | Default |
 |---------|---------|
-| `SESSION_DIR` | `session` next to `BACKUP_PATH`: `/data/session` in Docker, `PATH/session` for a native run with `--data-dir PATH`. |
+| `SESSION_DIR` | `session` next to `BACKUP_PATH`, usually `/data/session` in Docker or `PATH/session` for a PyPI run with `--data-dir PATH`. |
 | `SESSION_NAME` | `telegram_backup`. Used for the single account, and for account 1 unless `TG_ACCOUNT_1_SESSION_NAME` is set. |
 | Accounts 2 and up | `telegram_backup_account<N>`. Override with `TG_ACCOUNT_<N>_SESSION_NAME`. |
 
@@ -186,7 +199,7 @@ When the logs show `Session not authorized`, Telegram no longer accepts the sess
     docker compose up -d
     ```
 
-=== "Native"
+=== "PyPI"
 
     Stop the running `schedule` process first, then:
 
@@ -217,7 +230,7 @@ If the login cannot write the session file, the data directory usually does not 
 
 ## SOCKS5 or MTProxy transport
 
-The backup can reach Telegram through a SOCKS5 proxy or a Telegram MTProxy. Setting any of `TELEGRAM_PROXY_TYPE`, `TELEGRAM_PROXY_ADDR`, `TELEGRAM_PROXY_PORT`, `TELEGRAM_PROXY_USERNAME`, `TELEGRAM_PROXY_PASSWORD` or `TELEGRAM_PROXY_SECRET` turns the proxy on. From then on these rules apply, and startup stops if one is broken:
+Both implementations support SOCKS5 and MTProxy. Rust requires SOCKS5 credentials that work without URL escaping. Proxy failures stop the connection. Setting any of `TELEGRAM_PROXY_TYPE`, `TELEGRAM_PROXY_ADDR`, `TELEGRAM_PROXY_PORT`, `TELEGRAM_PROXY_USERNAME`, `TELEGRAM_PROXY_PASSWORD` or `TELEGRAM_PROXY_SECRET` turns the proxy on. From then on these rules apply, and startup stops if one is broken:
 
 - `TELEGRAM_PROXY_TYPE`, `TELEGRAM_PROXY_ADDR` and `TELEGRAM_PROXY_PORT` are required.
 - `TELEGRAM_PROXY_TYPE` must be `socks5` or `mtproxy`, in any letter case.
@@ -225,7 +238,7 @@ The backup can reach Telegram through a SOCKS5 proxy or a Telegram MTProxy. Sett
 - For SOCKS5, `TELEGRAM_PROXY_USERNAME` and `TELEGRAM_PROXY_PASSWORD` must be set together, or not at all. `TELEGRAM_PROXY_SECRET` is invalid.
 - For MTProxy, `TELEGRAM_PROXY_SECRET` is required and must be 32 hexadecimal characters, optionally prefixed with `dd`, in any letter case. A FakeTLS `ee` secret stops startup. Username and password are invalid, and `TELEGRAM_PROXY_RDNS` must be unset or false.
 
-For SOCKS5, `TELEGRAM_PROXY_RDNS=true` makes the proxy look up host names. It has no effect unless the proxy is already on. When the proxy is on, it accepts 1/true/yes/on and 0/false/no/off, and any other value stops startup.
+In Python, `TELEGRAM_PROXY_RDNS=true` makes the SOCKS5 proxy look up host names. Rust accepts the setting but has no separate remote DNS control. It has no effect unless the proxy is already on. When the proxy is on, it accepts 1/true/yes/on and 0/false/no/off, and any other value stops startup.
 
 ```ini
 TELEGRAM_PROXY_TYPE=socks5
@@ -244,6 +257,6 @@ TELEGRAM_PROXY_PORT=1443
 TELEGRAM_PROXY_SECRET=dd0123456789abcdef0123456789abcdef
 ```
 
-MTProxy uses Telethon's `ConnectionTcpMTProxyRandomizedIntermediate`, the transport for `dd` secrets, whether or not your secret carries the `dd` prefix. It does not speak FakeTLS, so proxies that accept only `ee` secrets cannot be used.
+In Python, MTProxy uses Telethon's `ConnectionTcpMTProxyRandomizedIntermediate`, the transport for `dd` secrets, whether or not your secret carries the `dd` prefix. It does not speak FakeTLS, so proxies that accept only `ee` secrets cannot be used.
 
 The selected transport applies to every Telegram connection: the login, the scheduled backup, the real-time listener and the helper scripts. The `python-socks` library needed by SOCKS5 ships in the image and in the PyPI package. Keep proxy secrets in a protected `.env`; do not put them in command arguments or logs.

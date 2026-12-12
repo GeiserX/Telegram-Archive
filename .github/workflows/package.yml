@@ -1,14 +1,13 @@
-name: Package
+name: Python rollback package
 
-# Builds the PyPI sdist and wheel and uses the installed wheel the way a pip
-# user would, so a packaging mistake (a missing migration, template or entry
-# point) fails here instead of on PyPI after a release.
+# Exercise the old Python package for rollback and differential tests only.
+# The public package comes from the native builds in wheels.yml.
 
 on:
   workflow_dispatch:
   push:
     branches: [main, master]
-    paths: ['telegram_archive/**', 'pyproject.toml', 'uv.lock', 'MANIFEST.in', 'README.md', 'LICENSE', '.github/scripts/check_dist.py', '.github/scripts/package_smoke.sh', '.github/workflows/package.yml']
+    paths: ['telegram_archive/**', 'pyproject.toml', 'uv.lock', 'MANIFEST.in', 'README.md', 'LICENSE', '.github/scripts/check_dist.py', '.github/scripts/package_smoke.sh', '.github/scripts/rollback_probe.py', '.github/workflows/package.yml']
   pull_request:
     branches: [main, master]
 

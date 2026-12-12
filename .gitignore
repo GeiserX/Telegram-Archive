@@ -1,5 +1,11 @@
-# Environment variables
+# Environment variables and secret files. Only the two examples are tracked.
 .env
+.env.*
+!.env.example
+*.env
+telegram.env.*
+!telegram.env.example
+secrets/
 
 # Session files (contain authentication tokens)
 *.session

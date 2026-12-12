@@ -8,6 +8,7 @@ on:
     paths:
       - '.github/workflows/rust-images.yml'
       - '.dockerignore'
+      - 'Dockerfile'
       - 'rust/**'
       - 'pyproject.toml'
       - 'telegram_archive/web/**'
@@ -107,9 +108,9 @@ jobs:
       - name: Build both image targets from one Dockerfile on native Linux runners
         run: |
           docker buildx build --platform "linux/$ARCH" --load --provenance=false \
-            --file rust/docker/Dockerfile --target backup --tag "$BACKUP" .
+            --file Dockerfile --target backup --tag "$BACKUP" .
           docker buildx build --platform "linux/$ARCH" --load --provenance=false \
-            --file rust/docker/Dockerfile --target viewer --tag "$VIEWER" .
+            --file Dockerfile --target viewer --tag "$VIEWER" .
       - name: Check one binary, both roles, entrypoints and generated archive through the viewer
         run: bash rust/docker/smoke.sh
       - name: Verify both binaries report the requested release candidate
