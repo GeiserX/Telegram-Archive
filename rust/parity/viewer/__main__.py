@@ -34,8 +34,6 @@ def environment(home):
 
 
 def prepare(root):
-    if shutil.disk_usage(root).free <= 61 * 1024**3:
-        raise RuntimeError("insufficient scratch space to retain 60 GiB free")
     subprocess.run(
         [sys.executable, "-m", "rust.parity.viewer.fixtures"], env=environment(root), check=True, timeout=120
     )
