@@ -24,6 +24,11 @@ version 1 backup parity harness. It never opens a Telegram session.
 4. Use `Archive::listener` for ordered events. Call `dispatch` for each event
    and `flush` periodically and before shutdown. A failed flush retains
    pending snapshots. Live events never advance the history cursor.
+   Reconciliation ignores observations older than the latest committed
+   snapshot for the account, chat and message. Count changes carry their
+   timestamp in `reaction_history`. Unchanged and empty observations that
+   produce no change use one `reaction_observed_us:<account>:<chat>:<message>`
+   metadata key (UTC microseconds since the Unix epoch) until the next change.
 
 ## Replay and tests
 

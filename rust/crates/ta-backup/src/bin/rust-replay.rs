@@ -118,9 +118,7 @@ impl Replay {
                 edit_date: item.edit_date.map(|t| t.naive_utc()),
                 reply_to: item.reply_to,
                 document,
-                // A v1 history read is authoritative. A live message
-                // without a reactions object conveys no snapshot.
-                reactions: step.through.map(|_| Vec::new()),
+                reactions: None,
             });
         }
         Ok(Self {
@@ -260,6 +258,26 @@ async fn replay(
         }
         listener.flush(now).await?;
     } else {
+        // V1 records omit the reactions object. As in Python's _commit_batch,
+        // only submit an implicit clear for messages with stored reaction rows.
+        // Replay has a single writer, so one probe covers the whole step.
+        const STORED: &str =
+            "SELECT DISTINCT message_id FROM reactions WHERE account_id=$1 AND chat_id=$2";
+        let Database::Sqlite(pool) = db else {
+            return Err(Error::Invalid);
+        };
+        let stored: HashSet<i64> = sqlx::query_scalar(STORED)
+            .bind(archive.account_id())
+            .bind(client.peer.id)
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect();
+        for message in &mut client.history {
+            if stored.contains(&message.id) {
+                message.reactions = Some(Vec::new());
+            }
+        }
         match archive.sweep(&mut client, now, 2.try_into().unwrap()).await {
             Ok(()) if step.interrupt_after.is_some() => return Err(Error::Invalid),
             Err(Error::Interrupted) if client.interrupted => {}

@@ -352,6 +352,16 @@ async fn postgres_capture() {
             .unwrap();
     }
     listener.flush(time()).await.unwrap();
+    // An unchanged observation at +2 must block the delayed change at +1.
+    for (offset, n) in [(2, 3), (1, 2)] {
+        let at = time() + TimeDelta::microseconds(offset);
+        let snapshot = Update::Reactions(7, vec![("✨".into(), n)]);
+        listener
+            .dispatch(&mut client, &user(44), snapshot, at)
+            .await
+            .unwrap();
+        listener.flush(at).await.unwrap();
+    }
     let Database::Postgres(pool) = &db else {
         unreachable!()
     };
@@ -425,6 +435,156 @@ async fn archived_only_sweep_keeps_history_after_three_short_downloads() {
     assert_eq!(client.transfers, 3);
     let state:(i64,i64,i32)=sqlx::query_as("SELECT last_message_id,(SELECT COUNT(*) FROM messages),(SELECT downloaded FROM media WHERE message_id=7) FROM sync_status WHERE chat_id=44").fetch_one(&pool).await.unwrap();
     assert_eq!(state, (9, 2, 0));
+}
+
+#[tokio::test]
+async fn unchanged_and_empty_snapshots_block_delayed_flush_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:///{}/archive.sqlite", dir.path().display());
+    let db = Database::connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    let a = Archive::open(db.clone(), dir.path().join("media"), 33, 1, "Synthetic")
+        .await
+        .unwrap();
+    let mut client = Transport::new(vec![
+        Message {
+            reactions: Some(vec![("x".into(), 3)]),
+            ..message(7)
+        },
+        message(8),
+    ]);
+    a.sweep(&mut client, time(), 2.try_into().unwrap())
+        .await
+        .unwrap();
+
+    let chat = user(44);
+    let earlier = time() + TimeDelta::microseconds(1);
+    let later = time() + TimeDelta::microseconds(2);
+    let mut old = a.listener();
+    let mut new = a.listener();
+    for (id, counts) in [(7, vec![("x".into(), 3)]), (8, vec![])] {
+        old.dispatch(
+            &mut client,
+            &chat,
+            Update::Reactions(id, vec![("x".into(), 2)]),
+            earlier,
+        )
+        .await
+        .unwrap();
+        new.dispatch(&mut client, &chat, Update::Reactions(id, counts), later)
+            .await
+            .unwrap();
+    }
+    new.flush(later).await.unwrap();
+    old.flush(later).await.unwrap();
+    db.close().await;
+
+    let db = Database::connect(&url).await.unwrap();
+    let a = Archive::open(db.clone(), dir.path().join("media"), 33, 1, "Synthetic")
+        .await
+        .unwrap();
+    let mut listener = a.listener();
+    for id in [7, 8] {
+        listener
+            .dispatch(
+                &mut client,
+                &chat,
+                Update::Reactions(id, vec![("x".into(), 1)]),
+                earlier,
+            )
+            .await
+            .unwrap();
+    }
+    listener.flush(later).await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let rows: Vec<(i64, i32)> =
+        sqlx::query_as("SELECT message_id,count FROM reactions WHERE removed_at IS NULL")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, [(7, 3)]);
+    let history: Vec<(i64, i32, Option<i32>)> =
+        sqlx::query_as("SELECT message_id,count,previous_count FROM reaction_history")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(history, [(7, 3, None)]);
+
+    // Equal times still follow delivery order. A change takes over the watermark.
+    listener
+        .dispatch(&mut client, &chat, Update::Reactions(7, vec![]), later)
+        .await
+        .unwrap();
+    listener.flush(later).await.unwrap();
+    let history: Vec<(i32, Option<i32>)> =
+        sqlx::query_as("SELECT count,previous_count FROM reaction_history ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(history, [(3, None), (0, Some(3))]);
+    let keys: Vec<String> =
+        sqlx::query_scalar("SELECT key FROM metadata WHERE key LIKE 'reaction_observed_us:%'")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(keys, ["reaction_observed_us:1:44:8"]);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn only_committed_complete_snapshots_advance_reaction_time() {
+    let (_, pool, _dir, a) = setup().await;
+    let mut client = Transport::new(vec![
+        Message {
+            reactions: Some(vec![]),
+            ..message(7)
+        },
+        message(8),
+        message(9),
+    ]);
+    let mut old = a.listener();
+    let mut new = a.listener();
+    let chat = user(44);
+    let later = time() + TimeDelta::seconds(1);
+    for id in 7..=9 {
+        old.dispatch(
+            &mut client,
+            &chat,
+            Update::Reactions(id, vec![("x".into(), 2)]),
+            time(),
+        )
+        .await
+        .unwrap();
+    }
+    // No parent yet. This observation must not block delivery for message 8.
+    new.dispatch(&mut client, &chat, Update::Reactions(8, vec![]), later)
+        .await
+        .unwrap();
+    new.flush(later).await.unwrap();
+    a.sweep(&mut client, later, 3.try_into().unwrap())
+        .await
+        .unwrap();
+
+    // Roll back the first watermark when the second snapshot overflows.
+    for event in [
+        Update::Reactions(9, vec![]),
+        Update::Reactions(8, vec![("x".into(), i32::MAX), ("x".into(), 1)]),
+    ] {
+        new.dispatch(&mut client, &chat, event, later)
+            .await
+            .unwrap();
+    }
+    assert!(matches!(new.flush(later).await, Err(Error::Invalid)));
+    old.flush(later).await.unwrap();
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT message_id FROM reactions WHERE removed_at IS NULL ORDER BY message_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ids, [8, 9]);
 }
 
 #[tokio::test]
