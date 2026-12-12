@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -626,6 +627,33 @@ class Upgrade(Fixture):
         )
         argv = ["upgrade", str(bad), str(self.bridge()), "--repo-root", str(self.repo)]
         self.assertEqual(W.main(argv), 1)
+
+
+class StopTree(unittest.TestCase):
+    """A launcher that starts the real program, like the Windows console script."""
+
+    def test_stop_tree_stops_the_program_the_launcher_started(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            ready = tmp / "ready"
+            (tmp / "program.py").write_text(
+                "import pathlib, sys, time\npathlib.Path(sys.argv[1]).write_text('up')\ntime.sleep(120)\n"
+            )
+            (tmp / "launcher.py").write_text(
+                "import subprocess, sys\nsubprocess.Popen([sys.executable, *sys.argv[1:]]).wait()\n"
+            )
+            launcher = W.start_tree([sys.executable, str(tmp / "launcher.py"), str(tmp / "program.py"), str(ready)])
+            try:
+                for _ in range(600):
+                    if ready.exists() or launcher.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists(), "the program never started")
+                # The check can fail: it sees the running program before the stop.
+                self.assertTrue(any("program.py" in line for line in W.running_from(tmp)))
+            finally:
+                W.stop_tree(launcher)
+            W.assert_none_running(tmp)
 
 
 if __name__ == "__main__":
