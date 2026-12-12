@@ -245,6 +245,38 @@ impl Store {
         Ok(())
     }
 
+    // Temporary, connection-local spill storage for the original live feed.
+    // Recovery relies only on the durable startup journal and checkpoints.
+    pub(crate) async fn spill(&self, bytes: &[u8]) -> Result<i64> {
+        let mut db = self.db.lock().await;
+        sqlx::query("CREATE TEMP TABLE IF NOT EXISTS live_feed (id INTEGER PRIMARY KEY, envelope BLOB NOT NULL)")
+            .execute(&mut *db).await?;
+        Ok(
+            sqlx::query("INSERT INTO temp.live_feed (envelope) VALUES (?)")
+                .bind(bytes)
+                .execute(&mut *db)
+                .await?
+                .last_insert_rowid(),
+        )
+    }
+
+    pub(crate) async fn original(&self, id: i64) -> Result<Vec<u8>> {
+        Ok(
+            sqlx::query_scalar("SELECT envelope FROM temp.live_feed WHERE id = ?")
+                .bind(id)
+                .fetch_one(&mut *self.db.lock().await)
+                .await?,
+        )
+    }
+
+    pub(crate) async fn discard_original(&self, id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM temp.live_feed WHERE id = ?")
+            .bind(id)
+            .execute(&mut *self.db.lock().await)
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn enqueue_late(&self, bytes: &[u8]) -> Result<()> {
         let mut db = self.db.lock().await;
         Self::enqueue(&mut db, bytes).await
