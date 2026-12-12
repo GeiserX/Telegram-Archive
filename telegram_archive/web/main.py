@@ -3835,6 +3835,8 @@ async def search_tag(
     chat_ref: str | None = None,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    hide_pending_media: bool = False,
+    hide_service: bool = False,
 ):
     """Messages using a #hashtag or $cashtag, newest first — the tag view.
 
@@ -3858,6 +3860,12 @@ async def search_tag(
             raise HTTPException(status_code=400, detail="scope=chat requires chat_ref")
         chat = await _resolve_chat_ref(chat_ref, user)
         kwargs.update(chat_id=chat.chat_id, account_id=chat.account_id)
+        if hide_pending_media or hide_service:
+            kwargs.update(
+                hide_pending_media=hide_pending_media,
+                hide_service=hide_service,
+                pending_media_max_attempts=config.max_media_download_attempts,
+            )
     elif scope == "mine":
         kwargs["outgoing_only"] = True
     try:

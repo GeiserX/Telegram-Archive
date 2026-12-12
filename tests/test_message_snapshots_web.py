@@ -58,6 +58,7 @@ async def _seed(adapter) -> None:
 
 async def _messages(main_mod, chat, user) -> list:
     return await main_mod.get_messages(
+        response=main_mod.Response(),
         chat=chat,
         user=user,
         limit=50,

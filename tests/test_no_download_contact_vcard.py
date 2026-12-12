@@ -63,6 +63,7 @@ async def _rows(main_mod, user) -> dict[str, dict]:
     """The contact message as each route that returns raw_data gives it to ``user``."""
     chat = _chat(main_mod)
     (page,) = await main_mod.get_messages(
+        response=main_mod.Response(),
         chat=chat,
         user=user,
         limit=50,

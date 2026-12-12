@@ -7924,6 +7924,9 @@ class DatabaseAdapter:
         offset: int = 0,
         scan_cap: int = 3000,
         fold_shared: bool = False,
+        hide_pending_media: bool = False,
+        hide_service: bool = False,
+        pending_media_max_attempts: int | None = None,
     ) -> dict[str, Any]:
         """Messages carrying ``tag`` (#hashtag / $CASHTAG) as a whole token, newest first.
 
@@ -7970,6 +7973,12 @@ class DatabaseAdapter:
         exhausted = False
 
         async with self.db_manager.async_session_factory() as session:
+            filters = []
+            if chat_id is not None and account_id is not None:
+                if hide_pending_media:
+                    filters.append(~self._pending_media_exists(pending_media_max_attempts))
+                if hide_service:
+                    filters.append(await self._service_message_flag(session) == 0)
             while len(matched) < needed and scanned < scan_cap:
                 stmt = (
                     select(
@@ -7990,7 +7999,7 @@ class DatabaseAdapter:
                         Chat.type.label("chat_type"),
                     )
                     .join(Chat, and_(Chat.account_id == Message.account_id, Chat.id == Message.chat_id))
-                    .where(Message.text.isnot(None))
+                    .where(Message.text.isnot(None), *filters)
                     .where(Message.text.ilike(f"%{escaped}%", escape="\\"))
                 )
                 if chat_id is not None:
