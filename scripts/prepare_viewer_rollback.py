@@ -36,7 +36,7 @@ import hashlib
 import os
 import sys
 from collections.abc import Mapping, Sequence
-from urllib.parse import quote, quote_plus, unquote, urlsplit
+from urllib.parse import quote, quote_plus, urlsplit
 
 EXPECTED_REVISION = "044"
 COMMAND = "--revoke-all"
@@ -99,62 +99,112 @@ def _to_async_url(url: str) -> str:
 _SQLITE_OPTIONS = frozenset({"timeout", "check_same_thread", "isolation_level", "cached_statements", "detect_types"})
 _TRUE = frozenset({"true", "1", "yes", "on"})
 _FALSE = frozenset({"false", "0", "no", "off"})
+_UNSUPPORTED = "this SQLite database setting is not supported here"
 
 
-def _sqlite_file(database: str | None, query: Mapping[str, object]) -> str:
-    """The absolute path of the file a SQLite URL names, or refuse the URL.
+def _file_uri(path: str) -> str:
+    """A SQLite URI for ``path`` as written: SQLite, not this script, resolves it."""
+    if os.path.isabs(path):
+        return "file://" + quote(path)
+    return "file:" + quote(path)
+
+
+def _viewer_uri(database: str | None, query: Mapping[str, object]) -> str:
+    """The file the viewer's SQLite URL names, as a SQLite URI without options.
 
     Accepts a plain path, or a ``file:`` URI with ``uri=true``. Refuses an
-    in-memory database, unknown query parameters and repeated ones.
+    in-memory database, unknown query parameters and repeated ones. The path
+    text is passed on unchanged; this script never resolves it itself.
     """
     unknown = set(query) - _SQLITE_OPTIONS - {"uri"}
     if unknown or any(not isinstance(value, str) for value in query.values()):
-        raise RollbackCheckFailed("this SQLite database setting is not supported here")
+        raise RollbackCheckFailed(_UNSUPPORTED)
     uri = str(query.get("uri", "false")).lower()
     if uri not in _TRUE | _FALSE:
-        raise RollbackCheckFailed("this SQLite database setting is not supported here")
+        raise RollbackCheckFailed(_UNSUPPORTED)
     if not database or database == ":memory:":
-        raise RollbackCheckFailed("this SQLite database setting is not supported here")
+        raise RollbackCheckFailed(_UNSUPPORTED)
     if uri in _FALSE:
         # Without uri=true SQLite reads "file:..." as a plain file name.
         if database.startswith("file:"):
-            raise RollbackCheckFailed("this SQLite database setting is not supported here")
-        return os.path.abspath(database)
+            raise RollbackCheckFailed(_UNSUPPORTED)
+        return _file_uri(database)
     parts = urlsplit(database)
-    if (
-        parts.scheme != "file"
-        or parts.netloc not in ("", "localhost")
-        or parts.query
-        or parts.fragment
-        or not parts.path
-    ):
-        raise RollbackCheckFailed("this SQLite database setting is not supported here")
-    return os.path.abspath(unquote(parts.path))
+    if parts.scheme != "file" or parts.netloc not in ("", "localhost") or parts.query or parts.fragment:
+        raise RollbackCheckFailed(_UNSUPPORTED)
+    return database
+
+
+def _main_file(conn) -> str:
+    """The file SQLite has open as the main database of ``conn``."""
+    for _, name, path in conn.execute("PRAGMA database_list").fetchall():
+        if name == "main" and path:
+            return path
+    raise RollbackCheckFailed(_UNSUPPORTED)
+
+
+def _identity(path: str) -> tuple[int, int]:
+    st = os.stat(path)
+    return st.st_dev, st.st_ino
+
+
+def _open_viewer_file(viewer_uri: str) -> tuple[str, tuple[int, int]]:
+    """Ask SQLite which file the viewer's URL opens, read-only, so nothing is created."""
+    import sqlite3
+
+    try:
+        conn = sqlite3.connect(f"{viewer_uri}?mode=ro", uri=True)
+    except sqlite3.Error:
+        raise RollbackCheckFailed("the SQLite database file does not exist") from None
+    try:
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+        path = _main_file(conn)
+        return path, _identity(path)
+    except sqlite3.Error:
+        raise RollbackCheckFailed("the SQLite database file does not exist") from None
+    finally:
+        conn.close()
 
 
 def _open_engine(url: str):
-    """An engine that can only reach an existing database."""
+    """An engine that can only reach the existing database the viewer opens."""
+    from sqlalchemy import event
     from sqlalchemy.engine import URL, make_url
     from sqlalchemy.ext.asyncio import create_async_engine
     from sqlalchemy.pool import NullPool
 
     parsed = make_url(url)
     backend = parsed.get_backend_name()
+    expected = None
     if backend == "sqlite":
-        path = _sqlite_file(parsed.database, parsed.query)
-        if not os.path.isfile(path):
-            raise RollbackCheckFailed("the SQLite database file does not exist")
+        path, expected = _open_viewer_file(_viewer_uri(parsed.database, parsed.query))
         # mode=rw: open the existing file, never create one. Connection
         # options the viewer passes in its URL, such as timeout, stay.
         options = {key: value for key, value in parsed.query.items() if key in _SQLITE_OPTIONS}
         parsed = URL.create(
             parsed.drivername,
-            database=f"file:{quote(path)}",
+            database=_file_uri(path),
             query={**options, "mode": "rw", "uri": "true"},
         )
     elif backend != "postgresql":
         raise RollbackCheckFailed("only SQLite and PostgreSQL are supported")
-    return create_async_engine(parsed, poolclass=NullPool, hide_parameters=True)
+    engine = create_async_engine(parsed, poolclass=NullPool, hide_parameters=True)
+    if expected is not None:
+
+        @event.listens_for(engine.sync_engine, "connect")
+        def _same_file(dbapi_connection, _record):
+            # Every connection, before any statement, must hold the file the
+            # viewer opens: same device and inode, whatever the path said.
+            cursor = dbapi_connection.cursor()
+            try:
+                cursor.execute("PRAGMA database_list")
+                files = [row[2] for row in cursor.fetchall() if row[1] == "main"]
+            finally:
+                cursor.close()
+            if len(files) != 1 or not files[0] or _identity(files[0]) != expected:
+                raise RollbackCheckFailed("the SQLite file opened is not the viewer's database")
+
+    return engine
 
 
 async def _read_state(conn) -> tuple[list[str], int, str]:

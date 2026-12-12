@@ -195,6 +195,8 @@ async def test_sqlite_file_uri_opens_the_same_file(archive, real_adapter):
         "?timeout=20&timeout=30",
         "?uri=maybe",
         "?mode=memory",
+        "?mode=memory&uri=true",
+        "?vfs=unix-none&uri=true",
     ],
 )
 async def test_unsupported_sqlite_options_change_nothing(archive, real_adapter, suffix, capsys):
@@ -214,12 +216,10 @@ async def test_unsupported_sqlite_options_change_nothing(archive, real_adapter, 
     [
         ":memory:",
         "file:{path}",  # without uri=true this names a different file
-        "file:{path}?mode=memory&uri=true",
         "file://remote-host{path}?uri=true",
-        "file:{path}?vfs=unix-none&uri=true",
     ],
 )
-def test_sqlite_file_refuses_other_targets(tmp_path, database):
+def test_sqlite_url_refuses_other_targets(tmp_path, database):
     target = tmp_path / "archive.db"
     target.touch()
     raw = "sqlite+aiosqlite:///" + database.format(path=target)
@@ -227,7 +227,71 @@ def test_sqlite_file_refuses_other_targets(tmp_path, database):
 
     parsed = make_url(raw)
     with pytest.raises(rollback.RollbackCheckFailed):
-        rollback._sqlite_file(parsed.database, parsed.query)
+        rollback._viewer_uri(parsed.database, parsed.query)
+
+
+def _sessions_in(path) -> int:
+    import sqlite3
+
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return conn.execute("SELECT COUNT(*) FROM viewer_sessions").fetchone()[0]
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("form", ["sqlite:///{text}", "sqlite:///file:{text}?uri=true"])
+async def test_a_symlink_before_dotdot_reaches_the_file_sqlite_opens(archive, real_adapter, tmp_path, form):
+    """``link/../x.db`` is resolved by the OS after the link, never as text."""
+    url = archive["DATABASE_URL"]
+    if not url.startswith("sqlite"):
+        pytest.skip("SQLite paths only")
+    real = Path(url.split(":///", 1)[1])
+    # root/link points at real.parent/sub, so root/link/../<name> is real.
+    (real.parent / "sub").mkdir()
+    (tmp_path / "root").mkdir()
+    (tmp_path / "root" / "link").symlink_to(real.parent / "sub", target_is_directory=True)
+    # A decoy where text normalisation would land: root/<name>.
+    import sqlite3
+
+    decoy = tmp_path / "root" / real.name
+    source, copy = sqlite3.connect(real), sqlite3.connect(decoy)
+    source.backup(copy)
+    source.close(), copy.close()
+    decoy_sessions = _sessions_in(decoy)
+    assert decoy_sessions == 3
+
+    text = f"{tmp_path}/root/link/../{real.name}"
+    assert await rollback.run(["--revoke-all"], {"DATABASE_URL": form.format(text=text)}) == 0
+
+    assert await real_adapter.load_all_sessions() == []
+    assert _sessions_in(decoy) == decoy_sessions
+
+
+async def test_a_different_file_at_open_time_changes_nothing(archive, real_adapter, monkeypatch):
+    """Every write connection must hold the file SQLite opened for the viewer's URL."""
+    url = archive["DATABASE_URL"]
+    if not url.startswith("sqlite"):
+        pytest.skip("SQLite paths only")
+    before = await _tokens(real_adapter)
+    real_open = rollback._open_viewer_file
+
+    def other_identity(viewer_uri):
+        path, (dev, ino) = real_open(viewer_uri)
+        return path, (dev, ino + 1)
+
+    monkeypatch.setattr(rollback, "_open_viewer_file", other_identity)
+
+    assert await rollback.run(["--revoke-all"], archive) == 1
+    assert await _tokens(real_adapter) == before
+
+
+async def test_missing_sqlite_file_uri_is_not_created(tmp_path):
+    target = tmp_path / "absent.db"
+
+    assert await rollback.run(["--revoke-all"], {"DATABASE_URL": f"sqlite:///file:{target}?uri=true"}) == 1
+
+    assert not target.exists()
 
 
 async def test_missing_sqlite_file_with_options_is_not_created(tmp_path):
