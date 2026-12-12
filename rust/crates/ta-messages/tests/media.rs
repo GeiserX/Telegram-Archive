@@ -202,3 +202,16 @@ fn portable_filename_budget_and_fallbacks() {
         "7.jpg"
     );
 }
+
+#[test]
+fn checked_filenames_require_room_for_the_entire_id() {
+    let id = "1234567890123456789";
+    assert!(try_build_media_filename(id, "a.jpg", 16).is_err());
+    assert!(try_build_media_filename("界", "a.jpg", 2).is_err());
+    assert_eq!(try_build_media_filename(id, "a.jpg", id.len()).unwrap(), id);
+    assert_eq!(
+        try_build_media_filename(id, "a.jpg", id.len() + 4).unwrap(),
+        format!("{id}.jpg")
+    );
+    assert_eq!(build_media_filename("a/b", "a.jpg", 2), "a_b");
+}

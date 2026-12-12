@@ -157,3 +157,30 @@ fn wire_text_wins_and_partial_tree_excludes_handles_at_every_level() {
     assert_eq!(message_entities(&message), None);
     assert_eq!(message_rich_payload(&message), None);
 }
+
+#[test]
+fn body_and_entities_always_come_from_the_same_source() {
+    let mut message = json!({"text":"x","rich_message":{"_":"RichMessage","blocks":[
+        {"_":"PageBlockTitle","text":"Title"}]}});
+    let check = |message: &Value, text: &str, spans: Value| {
+        let row = message_snapshot(message);
+        assert_eq!(message_plain_text(message), text);
+        assert_eq!(row["text"], text);
+        assert_eq!(json!(message_entities(message).unwrap_or_default()), spans);
+        assert_eq!(row["raw_data"]["entities"], spans);
+    };
+    check(&message, "x", json!([]));
+    assert_eq!(message_entities(&message), None);
+    message["entities"] = json!([{"_":"MessageEntityItalic","offset":0,"length":1}]);
+    check(
+        &message,
+        "x",
+        json!([{"type":"italic","offset":0,"length":1}]),
+    );
+    message["message"] = "".into();
+    check(
+        &message,
+        "Title",
+        json!([{"type":"bold","offset":0,"length":5}]),
+    );
+}

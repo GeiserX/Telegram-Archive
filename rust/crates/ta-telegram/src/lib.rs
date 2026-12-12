@@ -47,6 +47,8 @@ pub enum Error {
     WrongAccount,
     #[error("login cancelled")]
     Cancelled,
+    #[error("login code expired, restart login to request a new code")]
+    CodeExpired,
     #[error("login attempts exhausted")]
     Attempts,
     #[error("sign-up is not supported")]
@@ -93,6 +95,7 @@ impl From<InvocationError> for Error {
                     "FILE_REFERENCE_EXPIRED" | "FILE_REFERENCE_INVALID" | "FILEREF_UPGRADE_NEEDED",
                     _,
                 ) => Self::RefreshFile,
+                ("PHONE_CODE_EXPIRED", _) => Self::CodeExpired,
                 _ if e.code == 401 => Self::Unauthorized,
                 _ => Self::Rpc {
                     code: e.code,

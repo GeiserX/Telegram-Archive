@@ -2,6 +2,7 @@
 use crate::items;
 use serde_json::{Value, json};
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 pub const SNAPSHOT_RAW_KEYS: [(&str, &str); 2] = [("poll", "poll"), ("preview", "webpage")];
 
@@ -56,20 +57,28 @@ pub fn merge_poll_state(kept: &Value, incoming: &Value) -> Value {
     }
     let options = items(&tally["results"]);
     if !options.is_empty() {
-        let mut updated = options.to_vec();
-        for old in items(&results["results"])
+        // Only the incoming options have current counts. Keep quiz answers
+        // absent from this tally separately until their counts return.
+        let mut known: BTreeSet<_> = items(&results["results"])
             .iter()
             .filter(|old| old["correct"] == true)
-        {
-            if let Some(entry) = updated
-                .iter_mut()
-                .find(|entry| entry.is_object() && entry["option"] == old["option"])
-            {
+            .filter_map(|old| old["option"].as_str())
+            .chain(
+                items(&results["correct_options"])
+                    .iter()
+                    .filter_map(Value::as_str),
+            )
+            .collect();
+        let mut updated = options.to_vec();
+        for entry in &mut updated {
+            if entry["option"].as_str().is_some_and(|id| known.remove(id)) {
                 entry["correct"] = true.into();
-            } else {
-                // A partial tally may omit a known answer altogether.
-                updated.push(old.clone());
             }
+        }
+        if known.is_empty() {
+            results.as_object_mut().unwrap().remove("correct_options");
+        } else {
+            results["correct_options"] = json!(known);
         }
         results["results"] = updated.into();
     } else if results.get("results").is_none() {
@@ -100,7 +109,10 @@ pub fn snapshot_plan(archived: &Value, newest: &Value, observed: &Value) -> Snap
             continue;
         }
         let first = raw.as_deref().and_then(|r| r.get(key));
-        let kept = newest.get(kind).or(first).filter(|v| v.is_object());
+        let kept = newest
+            .get(kind)
+            .filter(|v| v.is_object())
+            .or_else(|| first.filter(|v| v.is_object()));
         let state = if kind == "poll" {
             merge_poll_state(kept.unwrap_or(&Value::Null), incoming)
         } else {

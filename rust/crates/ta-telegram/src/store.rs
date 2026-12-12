@@ -12,6 +12,7 @@ use sqlx::{ConnectOptions, Connection, Row, SqliteConnection, sqlite::SqliteConn
 use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 use tokio::sync::Mutex;
 
@@ -96,6 +97,7 @@ type Result<T> = std::result::Result<T, StoreError>;
 
 pub(crate) struct Store {
     db: Mutex<SqliteConnection>,
+    defer_login: AtomicBool,
     // Only DC lookups are synchronous. Keep the potentially large peer cache on disk.
     routing: MemorySession,
     // Held until the last grammers handle (including the runner) releases the store.
@@ -138,7 +140,7 @@ impl Store {
                 .await?;
             tx.commit().await?;
         } else {
-            // No initialization or migration on resume, including for an empty file.
+            // Validate the existing store before touching any auxiliary table.
             data.home_dc = sqlx::query_scalar("SELECT home_dc FROM ta_session WHERE version = 1")
                 .fetch_one(&mut db)
                 .await?;
@@ -164,11 +166,94 @@ impl Store {
                 data.dc_options.insert(dc.id, dc);
             }
         }
+        // Additive for existing v1 stores. A journal entry is a complete TL
+        // envelope, with peer tables, and has a stable identity until ack.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS startup (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, envelope BLOB NOT NULL
+             )",
+        )
+        .execute(&mut db)
+        .await?;
         Ok(Self {
             db: Mutex::new(db),
+            defer_login: AtomicBool::new(false),
             routing: MemorySession::from(data),
             _lock: lock,
         })
+    }
+
+    pub(crate) fn defer_login_checkpoint(&self) {
+        self.defer_login.store(true, Ordering::Release);
+    }
+
+    pub(crate) async fn initialize(
+        &self,
+        state: &UpdatesState,
+        envelopes: &[Vec<u8>],
+    ) -> Result<()> {
+        let mut db = self.db.lock().await;
+        Self::checkpoint(&mut db, state, envelopes).await?;
+        self.defer_login.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    async fn checkpoint(
+        db: &mut SqliteConnection,
+        state: &UpdatesState,
+        envelopes: &[Vec<u8>],
+    ) -> Result<()> {
+        let mut tx = db.begin().await?;
+        for bytes in envelopes {
+            Self::enqueue(&mut tx, bytes).await?;
+        }
+        sqlx::query("UPDATE ta_session SET pts = ?, qts = ?, date = ?, seq = ?")
+            .bind(state.pts)
+            .bind(state.qts)
+            .bind(state.date)
+            .bind(state.seq)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM channel").execute(&mut *tx).await?;
+        for channel in &state.channels {
+            sqlx::query("INSERT INTO channel (id, pts) VALUES (?, ?)")
+                .bind(channel.id)
+                .bind(channel.pts)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn enqueue(db: &mut SqliteConnection, bytes: &[u8]) -> Result<()> {
+        sqlx::query("INSERT INTO startup (envelope) VALUES (?)")
+            .bind(bytes)
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn enqueue_late(&self, bytes: &[u8]) -> Result<()> {
+        let mut db = self.db.lock().await;
+        Self::enqueue(&mut db, bytes).await
+    }
+
+    pub(crate) async fn pending(&self) -> Result<Option<(i64, Vec<u8>)>> {
+        Ok(
+            sqlx::query_as("SELECT id, envelope FROM startup ORDER BY id LIMIT 1")
+                .fetch_optional(&mut *self.db.lock().await)
+                .await?,
+        )
+    }
+
+    pub(crate) async fn acknowledge(&self, id: i64) -> Result<()> {
+        // Cancellation after SQLite committed the delete may retry the same id.
+        sqlx::query("DELETE FROM startup WHERE id = ?")
+            .bind(id)
+            .execute(&mut *self.db.lock().await)
+            .await?;
+        Ok(())
     }
 }
 
@@ -316,26 +401,14 @@ impl Session for Store {
     fn set_update_state(&self, update: UpdateState) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let mut db = self.db.lock().await;
+            // check_password can call this before identity verification.
+            // The verified account will read a fresh head and commit its inbox.
+            if self.defer_login.load(Ordering::Acquire) {
+                return Ok(());
+            }
             match update {
                 UpdateState::All(state) => {
-                    // An ack must never publish only part of a batch's checkpoints.
-                    let mut tx = db.begin().await?;
-                    sqlx::query("UPDATE ta_session SET pts = ?, qts = ?, date = ?, seq = ?")
-                        .bind(state.pts)
-                        .bind(state.qts)
-                        .bind(state.date)
-                        .bind(state.seq)
-                        .execute(&mut *tx)
-                        .await?;
-                    sqlx::query("DELETE FROM channel").execute(&mut *tx).await?;
-                    for channel in state.channels {
-                        sqlx::query("INSERT INTO channel (id, pts) VALUES (?, ?)")
-                            .bind(channel.id)
-                            .bind(channel.pts)
-                            .execute(&mut *tx)
-                            .await?;
-                    }
-                    tx.commit().await?;
+                    Self::checkpoint(&mut db, &state, &[]).await?;
                 }
                 UpdateState::Primary { pts, date, seq } => {
                     sqlx::query("UPDATE ta_session SET pts = ?, date = ?, seq = ?")
@@ -366,3 +439,46 @@ impl Session for Store {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn password_head_is_deferred_and_failed_baseline_rolls_back_envelopes() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("startup");
+        let store = open(&dir, true).await.unwrap();
+        store.defer_login_checkpoint();
+        let head = UpdatesState {
+            pts: 42,
+            seq: 19,
+            ..Default::default()
+        };
+        store
+            .set_update_state(UpdateState::All(head.clone()))
+            .await
+            .unwrap();
+        assert_eq!(store.updates_state().await.unwrap().pts, 0);
+        let mut bad = head.clone();
+        bad.channels = vec![ChannelState { id: 1, pts: 4 }; 2];
+        assert!(store.initialize(&bad, &[vec![1]]).await.is_err());
+        drop(store);
+        let store = open(&dir, false).await.unwrap();
+        assert_eq!(store.updates_state().await.unwrap().pts, 0);
+        assert!(store.pending().await.unwrap().is_none());
+        store.defer_login_checkpoint();
+        store.initialize(&head, &[vec![1], vec![2]]).await.unwrap();
+        store
+            .set_update_state(UpdateState::Channel { id: 2, pts: 5 })
+            .await
+            .unwrap();
+        assert_eq!(store.updates_state().await.unwrap().channels[0].pts, 5);
+        let first = store.pending().await.unwrap().unwrap().0;
+        store.acknowledge(first).await.unwrap();
+        store.acknowledge(first).await.unwrap();
+        drop(store);
+        let store = open(&dir, false).await.unwrap();
+        assert_eq!(store.pending().await.unwrap().unwrap().1, [2]);
+    }
+}
