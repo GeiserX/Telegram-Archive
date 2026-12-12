@@ -18,6 +18,7 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("ta_wheel", HERE.parent / "wheel.py")
@@ -367,31 +368,85 @@ class Installed(Fixture):
         self.assertEqual(log.read_text().splitlines()[:3], ["export", "--chat", "a b"])
 
 
-class StopTree(unittest.TestCase):
+class CleanEnv(unittest.TestCase):
+    def test_settings_that_can_point_the_smoke_at_real_data_are_removed(self):
+        redirects = {
+            "DATABASE_DIR": "/real/archive",
+            "DATABASE_URL_FILE": "/real/database-url",
+            "DATABASE_URL": "sqlite:////real/archive.db",
+            "DATABASE_PATH": "/real/archive.db",
+            "DB_PATH": "/real/archive.db",
+            "SQLITE_PATH": "/real/archive.db",
+            "POSTGRES_HOST": "db.invalid",
+            "ALEMBIC_CONFIG": "/real/alembic.ini",
+            "BACKUP_PATH": "/real/backups",
+            "MEDIA_PATH": "/real/media",
+            "SESSION_DIR": "/real/sessions",
+            "THUMBNAIL_CACHE_DIR": "/real/thumbnails",
+            "HEARTBEAT_FILE": "/real/heartbeat",
+            "CHAT_IDS_FILE": "/real/chat-ids",
+            "VIEWER_PASSWORD_FILE": "/real/password",
+            "TELEGRAM_API_HASH_FILE": "/real/api-hash",
+            "SSL_CERT_FILE": "/real/ca.pem",
+        }
+        with mock.patch.dict(os.environ, {**redirects, "KEEP_THIS_SETTING": "kept"}):
+            env = W.clean_env(BACKUP_PATH="/smoke/backups")
+        self.assertEqual(sorted(set(redirects) & set(env)), ["BACKUP_PATH"])
+        self.assertEqual(env["BACKUP_PATH"], "/smoke/backups")
+        self.assertEqual(env["KEEP_THIS_SETTING"], "kept")
+        self.assertIn("PATH", env)
+
+
+# The program ignores SIGTERM, so only escalation, the process group or the job
+# object can stop it once its launcher has gone.
+PROGRAM = """\
+import pathlib, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pathlib.Path(sys.argv[1]).write_text("up")
+time.sleep(120)
+"""
+LAUNCHER = "import subprocess, sys\nsubprocess.Popen([sys.executable, *sys.argv[1:]]).wait()\n"
+
+
+class ProcessCleanup(unittest.TestCase):
     """A launcher that starts the real program, like the Windows console script."""
 
-    def test_stop_tree_stops_the_program_the_launcher_started(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            ready = tmp / "ready"
-            (tmp / "program.py").write_text(
-                "import pathlib, sys, time\npathlib.Path(sys.argv[1]).write_text('up')\ntime.sleep(120)\n"
-            )
-            (tmp / "launcher.py").write_text(
-                "import subprocess, sys\nsubprocess.Popen([sys.executable, *sys.argv[1:]]).wait()\n"
-            )
-            launcher = W.start_tree([sys.executable, str(tmp / "launcher.py"), str(tmp / "program.py"), str(ready)])
-            try:
-                for _ in range(600):
-                    if ready.exists() or launcher.poll() is not None:
-                        break
-                    time.sleep(0.05)
-                self.assertTrue(ready.exists(), "the program never started")
-                # The check can fail: it sees the running program before the stop.
-                self.assertTrue(any("program.py" in line for line in W.running_from(tmp)))
-            finally:
-                W.stop_tree(launcher)
-            W.assert_none_running(tmp)
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        (self.tmp / "program.py").write_text(PROGRAM)
+        (self.tmp / "launcher.py").write_text(LAUNCHER)
+        self.ready = self.tmp / "ready"
+
+    def wait_until_ready(self, process):
+        for _ in range(600):
+            if self.ready.exists() or process.poll() is not None:
+                break
+            time.sleep(0.05)
+        self.assertTrue(self.ready.exists(), "the program never started")
+
+    def test_stop_reaches_a_program_that_ignores_sigterm_and_outlives_its_launcher(self):
+        args = [sys.executable, str(self.tmp / "launcher.py"), str(self.tmp / "program.py"), str(self.ready)]
+        tree = W.ProcessTree(args)
+        try:
+            self.wait_until_ready(tree.process)
+            self.assertGreaterEqual(len(tree.survivors()), 2)
+            self.assertTrue(any("program.py" in line for line in W.running_from(self.tmp)))
+        finally:
+            tree.stop()
+        self.assertEqual(tree.survivors(), [])
+        W.assert_none_running(self.tmp)
+
+    def test_leftover_check_fails_on_a_program_outside_any_tree(self):
+        # Positive control: an escaped program must fail the check.
+        escaped = subprocess.Popen([sys.executable, str(self.tmp / "program.py"), str(self.ready)])
+        try:
+            self.wait_until_ready(escaped)
+            with self.assertRaisesRegex(W.PackagingError, "still running"):
+                W.assert_none_running(self.tmp, grace=0)
+        finally:
+            escaped.kill()
+            escaped.wait()
 
 
 if __name__ == "__main__":
