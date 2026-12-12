@@ -18,18 +18,21 @@ that version, ``smoke`` runs the installed program and compares its output, and
 
 import argparse
 import base64
+import contextlib
 import csv
 import hashlib
 import io
 import json
 import os
 import re
+import signal
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 import urllib.request
 import zipfile
@@ -440,13 +443,67 @@ def _run(args, cwd, env, expect=0, timeout=120):
     return result.stdout
 
 
+def start_tree(args, **kwargs):
+    """Start a program that ``stop_tree`` can stop together with everything it starts."""
+    return subprocess.Popen(args, start_new_session=os.name != "nt", **kwargs)
+
+
+def stop_tree(process, timeout=30):
+    """Stop a process from ``start_tree`` and every process it started, then wait for it.
+
+    On Windows the console script is a launcher that starts Python, which starts
+    the program. Terminating the launcher leaves the program running with its
+    executable locked, so ``taskkill /T`` stops the tree while the launcher still
+    links it. On POSIX the program replaces the launcher; its process group gets
+    SIGTERM, then SIGKILL after ``timeout``.
+    """
+    if os.name == "nt":
+        if process.poll() is None:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True, check=False)
+    else:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGTERM)
+    try:
+        process.wait(timeout)
+    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            process.kill()
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+def running_from(root):
+    """Running processes whose program or command line lies under ``root``, one line each."""
+    roots = {os.path.normcase(str(Path(root))), os.path.normcase(str(Path(root).resolve()))}
+    if os.name == "nt":
+        script = (
+            "Get-CimInstance Win32_Process | ForEach-Object "
+            '{ "$($_.ProcessId) $($_.ExecutablePath) $($_.CommandLine)" }'
+        )
+        command = ["powershell", "-NoProfile", "-NonInteractive", "-Command", script]
+    else:
+        command = ["ps", "-A", "-o", "pid=", "-o", "args="]
+    listing = subprocess.run(command, capture_output=True, text=True, check=True).stdout
+    return [line.strip() for line in listing.splitlines() if any(r in os.path.normcase(line) for r in roots)]
+
+
+def assert_none_running(root, grace=10):
+    """Fail if a process started from ``root`` outlived its test, after ``grace`` seconds to exit."""
+    deadline = time.monotonic() + grace
+    while (left := running_from(root)) and time.monotonic() < deadline:
+        time.sleep(0.5)
+    if left:
+        raise PackagingError(f"processes from {root} are still running:\n" + "\n".join(left))
+
+
 def _probe_viewer(cli, work, env):
     """Start the installed viewer on a free port and fetch the page and the health check."""
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
     env = dict(env, ALLOW_ANONYMOUS_VIEWER="true", VIEWER_HOST="127.0.0.1", VIEWER_PORT=str(port))
-    viewer = subprocess.Popen(
+    viewer = start_tree(
         [str(cli), "viewer"], cwd=work, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
     )
     found, lines = threading.Event(), []
@@ -470,12 +527,8 @@ def _probe_viewer(cli, work, env):
             if response.status != 200 or "<html" not in response.read().decode("utf-8", "replace").lower():
                 raise PackagingError("viewer / did not serve the packaged page")
     finally:
-        viewer.terminate()
-        try:
-            viewer.wait(30)
-        except subprocess.TimeoutExpired:
-            viewer.kill()
-            viewer.wait()
+        stop_tree(viewer)
+    assert_none_running(Path(cli).parent.parent)
     print("viewer from packaged files: ok")
 
 
