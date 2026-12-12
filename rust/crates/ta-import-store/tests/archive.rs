@@ -422,7 +422,68 @@ async fn exercise(url: &str) {
         (SELECT last_message_id FROM sync_status WHERE chat_id=4)"
     );
     assert_eq!(status, (0, 0, 1));
+    if let Database::Postgres(pool) = &db {
+        concurrent_recount(pool).await;
+    }
     db.close().await;
+}
+
+// The import has backfilled ids 1 through 5. Hold the backup commit for
+// message 6 until the importer is waiting for this transaction. Without
+// the separate account lock, ON CONFLICT waits with a count of five.
+async fn concurrent_recount(pool: &sqlx::PgPool) {
+    use tokio::time::{Duration, sleep, timeout};
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM accounts WHERE id=2 FOR UPDATE")
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+            VALUES(2,7,6,CURRENT_TIMESTAMP,0,0);
+        UPDATE sync_status SET last_message_id=6,message_count=6 WHERE account_id=2 AND chat_id=7",
+    )
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+
+    let mut store = ImportStore::new(Database::Postgres(pool.clone()), Handle::current());
+    let import = tokio::task::spawn_blocking(move || {
+        store.advance_sync(
+            ChatKey {
+                account_id: 2,
+                chat_id: 7,
+            },
+            5,
+        )
+    });
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted
+                 AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            assert!(!import.is_finished(), "the recount did not wait for backup");
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the recount did not reach the writer lock");
+    writer.commit().await.unwrap();
+    import.await.unwrap().unwrap();
+    let status: (i64, i32) = sqlx::query_as(
+        "SELECT last_message_id,message_count FROM sync_status WHERE account_id=2 AND chat_id=7",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(status, (6, 6));
 }
 
 #[tokio::test]
