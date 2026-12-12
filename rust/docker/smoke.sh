@@ -209,7 +209,8 @@ for command in current "upgrade head"; do
         [[ $notice == 'The viewer never changes the database schema.'* ]]
     }
 done
- with identical files and no working database.
+
+# Check all heartbeat commands against the same files without a working database.
 probe=(-e DATABASE_URL=invalid://unused -e HEARTBEAT_FILE=/data/beat)
 for state in missing directory future stale fresh; do
     case $state in
