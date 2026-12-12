@@ -82,6 +82,15 @@ impl ChatScope {
     }
 }
 
+/// Identity resolved by the viewer before it dispatches a protected request.
+#[derive(Clone)]
+pub struct Principal {
+    pub username: String,
+    pub role: String,
+    pub scope: ChatScope,
+    pub no_download: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
