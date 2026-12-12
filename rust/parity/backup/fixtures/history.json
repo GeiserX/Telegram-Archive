@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "owner": 101,
+  "peer": 202,
+  "history": [
+    {"id": 1, "date": "2025-01-01T00:01:00Z", "text": "First draft"},
+    {"id": 2, "date": "2025-01-01T00:02:00Z", "text": "Attachment",
+     "document": {"id": 9007199254740993, "name": "sample.bin", "hex": "0001027f80ff", "short_once": true}},
+    {"id": 3, "date": "2025-01-01T00:03:00Z", "text": "Buffered at interruption", "out": true},
+    {"id": 4, "date": "2025-01-01T00:04:00Z", "text": "To be removed"},
+    {"id": 5, "date": "2025-01-01T00:05:00Z", "text": "Live reply", "reply_to": 1},
+    {"id": 6, "date": "2025-01-01T00:06:00Z", "text": "After restart"}
+  ],
+  "steps": [
+    {"name": "interrupted", "now": "2025-01-02T01:00:00Z", "through": 4, "interrupt_after": 3},
+    {"name": "resumed", "now": "2025-01-02T02:00:00Z", "through": 4},
+    {"name": "listener", "now": "2025-01-02T03:00:00Z", "updates": [
+      {"kind": "new", "id": 5},
+      {"kind": "new", "id": 5},
+      {"kind": "edit", "id": 1, "text": "Revised ✓", "edit_date": "2025-01-01T01:02:00Z"},
+      {"kind": "edit", "id": 1, "text": "Late edit", "edit_date": "2025-01-01T01:01:00Z"},
+      {"kind": "reaction", "id": 1, "emoji": "👍", "count": 1},
+      {"kind": "reaction", "id": 1, "emoji": "👍", "count": 2},
+      {"kind": "delete", "id": 4}
+    ]},
+    {"name": "overlap", "now": "2025-01-02T04:00:00Z", "through": 6},
+    {"name": "caught-up", "now": "2025-01-02T05:00:00Z", "through": 6}
+  ]
+}
