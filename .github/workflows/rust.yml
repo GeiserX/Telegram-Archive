@@ -65,8 +65,8 @@ jobs:
             uv run --no-project --python 3.12 --with "telethon==$version" python "$script" fixtures "$fixtures"
           done
           uv run --no-sync python "$script" fixtures "$fixtures"
-          TA_TELETHON_FIXTURES="$fixtures" cargo test --locked --manifest-path rust/Cargo.toml -p ta-telegram sessions_written_by_telethon -- --nocapture | tee "$RUNNER_TEMP/telethon.log"
-          grep -Fx 'checked 70 Telethon sessions' "$RUNNER_TEMP/telethon.log"
+          TA_TELETHON_FIXTURES="$fixtures" cargo test --locked --manifest-path rust/Cargo.toml -p ta-telegram sessions_written_by_telethon -- --nocapture 2>&1 | tee "$RUNNER_TEMP/telethon.log"
+          grep -E 'checked 70 Telethon sessions$' "$RUNNER_TEMP/telethon.log"
       - name: Check migrations with SQLite and a temporary PostgreSQL cluster
         working-directory: .
         run: |

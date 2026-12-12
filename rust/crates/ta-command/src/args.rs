@@ -350,7 +350,7 @@ fn looks_like_option(value: &str) -> bool {
 // parses values and enforces required options.
 fn normalize(root: &mut clap::Command, args: Vec<OsString>) -> Result<Vec<OsString>, clap::Error> {
     let help = args.iter().any(|a| a.to_str().is_some_and(is_help));
-    let mut subcommand = None;
+    let mut subcommand: Option<&clap::Command> = None;
     let mut result = Vec::with_capacity(args.len());
     let mut tokens = args.into_iter().peekable();
     while let Some(mut token) = tokens.next() {
@@ -373,9 +373,8 @@ fn normalize(root: &mut clap::Command, args: Vec<OsString>) -> Result<Vec<OsStri
                 "unrecognized arguments: --",
             ));
         }
-        if subcommand.is_none()
-            && let Some(sub) = root.find_subcommand(word)
-        {
+        // Descend into nested subcommands too (auth import-telethon).
+        if let Some(sub) = subcommand.unwrap_or(&*root).find_subcommand(word) {
             subcommand = Some(sub);
         } else if let Some(arg) = matching_option(subcommand.unwrap_or(root), word) {
             let separate = !word.contains('=') && (word.starts_with("--") || word.len() == 2);

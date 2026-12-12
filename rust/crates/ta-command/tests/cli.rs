@@ -351,6 +351,14 @@ fn parser_errors_precede_configuration() {
 }
 
 #[test]
+fn nested_auth_help_names_its_options() {
+    let mut f = Fixture::new(LOGIN);
+    let (out, _) = f.expect(BIN, &["auth", "import-telethon", "--help"], 0);
+    assert!(out.contains("--from") && out.contains("--account"), "{out}");
+    assert!(f.handler.calls.is_empty());
+}
+
+#[test]
 fn aliases_repeats_and_defaults() {
     let mut f = Fixture::new(LOGIN);
     for (input, expected) in [
