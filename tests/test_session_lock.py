@@ -184,7 +184,7 @@ def test_a_second_instance_refuses_to_start(tmp_path, command):
 @pytest.fixture
 def fresh_lock_state(monkeypatch):
     monkeypatch.setattr(session_lock, "_held", {})
-    monkeypatch.setattr(session_lock, "_unavailable", set())
+    monkeypatch.setattr(session_lock, "_warned", set())
 
 
 class _FakeWinError(OSError):
@@ -323,6 +323,9 @@ def test_run_backup_refuses_while_another_process_holds_the_lock(tmp_path):
         )
         assert "REFUSED" in out.stdout, (out.stdout, out.stderr[-2000:])
         assert "CLIENT BUILT" not in out.stdout
+        # It refused before any archive database work.
+        db_dir = tmp_path / "db"
+        assert not db_dir.exists() or os.listdir(db_dir) == []
     finally:
         _stop(holder)
 
@@ -549,6 +552,87 @@ def test_a_refused_connect_leaves_the_session_and_its_backups_untouched(tmp_path
         assert "CLIENT BUILT" not in out.stdout
         assert {name: (session_dir / name).read_bytes() for name in files} == before
         assert sorted(os.listdir(session_dir)) == sorted([*files, session_lock.LOCK_FILE_NAME])
+    finally:
+        _stop(holder)
+
+
+# Two threads ask for the lock at the same moment; the attempt is slowed so
+# both would pass the "already held?" check before either records its lock.
+_TWO_THREADS = textwrap.dedent(
+    """
+    import sys, threading, time
+    from telegram_archive import session_lock
+
+    real_try_lock = session_lock._try_lock
+
+    def slow_try_lock(fd):
+        time.sleep(0.5)
+        real_try_lock(fd)
+
+    session_lock._try_lock = slow_try_lock
+    start = threading.Barrier(2)
+    results = []
+
+    def take():
+        start.wait()
+        try:
+            results.append(str(session_lock.hold_session_lock(sys.argv[1])))
+        except Exception as e:
+            results.append(type(e).__name__)
+
+    threads = [threading.Thread(target=take) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    print(" ".join(sorted(results)), flush=True)
+    """
+)
+
+
+def test_two_threads_of_one_process_both_get_the_lock(tmp_path):
+    out = subprocess.run(
+        [sys.executable, "-c", _TWO_THREADS, str(tmp_path / "session")],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert out.stdout.strip() == "True True", (out.stdout, out.stderr[-2000:])
+
+
+# The first attempt hits ENOLCK (Linux: the kernel ran short of lock records for
+# a moment). The next call must try again, take the lock and keep it.
+_ENOLCK_ONCE = textwrap.dedent(
+    """
+    import errno, os, sys
+    from telegram_archive import session_lock
+
+    real_try_lock = session_lock._try_lock
+    calls = []
+
+    def enolck_once(fd):
+        calls.append(fd)
+        if len(calls) == 1:
+            raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+        real_try_lock(fd)
+
+    session_lock._try_lock = enolck_once
+    print(session_lock.hold_session_lock(sys.argv[1]), flush=True)
+    print(session_lock.hold_session_lock(sys.argv[1]), flush=True)
+    print("ready", flush=True)
+    sys.stdin.read()
+    """
+)
+
+
+def test_a_passing_enolck_does_not_turn_the_lock_off(tmp_path):
+    session_dir = str(tmp_path / "session")
+    holder = _python(_ENOLCK_ONCE, session_dir)
+    try:
+        lines = [holder.stdout.readline().strip() for _ in range(3)]
+        assert lines == ["False", "True", "ready"], (lines, holder.stderr.read() if holder.poll() is not None else "")
+        assert _probe(session_dir) == "held"
     finally:
         _stop(holder)
 

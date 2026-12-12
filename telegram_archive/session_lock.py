@@ -17,17 +17,27 @@ to 2**64 - 1. BSD ``flock`` belongs to the open file description, so another
 open and close of the file in this process does not drop it, unlike ``lockf``.
 
 A filesystem that cannot lock (some network mounts) gets one warning, and the
-process runs without the lock. Any other error, such as a lock file this user
-cannot open, stops the start: running beside a holder is what the lock is for.
+process runs without the lock. Each later call tries again, because ``ENOLCK``
+can also be a passing shortage of kernel lock records. Any other error, such as
+a lock file this user cannot open, stops the start: running beside a holder is
+what the lock is for.
 
-Limit: a child made with a bare ``fork()`` shares the lock, and keeps it if it
-outlives its parent. Telegram Archive starts its helpers with ``exec``, and the
-lock's descriptor is not inherited across ``exec``.
+Limits:
+
+- A child made with a bare ``fork()`` shares the lock, and keeps it if it
+  outlives its parent. Telegram Archive starts its helpers with ``exec``, and
+  the lock's descriptor is not inherited across ``exec``.
+- Deleting the lock file while a process holds it leaves that lock on a file
+  no other process can find. Leave the file in place.
+- On Windows a file ID can be missing or unstable (FAT, some network shares).
+  Two names for one folder may then not be known as one folder.
+- Volume GUID paths and verbatim ``\\\\?\\`` paths are not supported.
 """
 
 import errno
 import logging
 import os
+import threading
 from collections.abc import Iterable
 
 from .fs_paths import os_real_path
@@ -59,8 +69,12 @@ _UNSUPPORTED_WINERRORS = {1, 50}
 # The identity, not the path text: an alias, a symlink or another letter case
 # names the same folder, and a second lock on it would refuse this process.
 _held: dict[tuple, int] = {}
-# Lock folder identities where locking is not possible; warned about once.
-_unavailable: set[tuple] = set()
+# Lock folder identities whose filesystem could not lock; warned about once.
+# Not a decision: every call tries again (ENOLCK can be a passing shortage).
+_warned: set[tuple] = set()
+# One thread at a time through the lookup, the attempt and the record, or two
+# threads could both miss _held and the second would refuse its own process.
+_state_lock = threading.Lock()
 
 
 class SessionLockError(RuntimeError):
@@ -147,31 +161,30 @@ def hold_session_lock(lock_dir: str) -> bool:
     """
     folder = os_real_path(lock_dir)
     path = os.path.join(folder, LOCK_FILE_NAME)
-    try:
-        os.makedirs(folder, exist_ok=True)
-        key = _folder_key(folder)
-    except OSError as e:
-        raise _lock_error(path, folder, e) from e
-    if key in _held:
+    with _state_lock:
+        try:
+            os.makedirs(folder, exist_ok=True)
+            key = _folder_key(folder)
+        except OSError as e:
+            raise _lock_error(path, folder, e) from e
+        if key in _held:
+            return True
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as e:
+            raise _lock_error(path, folder, e) from e
+        try:
+            _try_lock(fd)
+        except BlockingIOError:
+            os.close(fd)
+            raise SessionLockHeld(HELD_MESSAGE.format(folder=folder)) from None
+        except OSError as e:
+            os.close(fd)
+            if _locking_unsupported(e):
+                return _warn_unavailable(key, e)
+            raise _lock_error(path, folder, e) from e
+        _held[key] = fd
         return True
-    if key in _unavailable:
-        return False
-    try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-    except OSError as e:
-        raise _lock_error(path, folder, e) from e
-    try:
-        _try_lock(fd)
-    except BlockingIOError:
-        os.close(fd)
-        raise SessionLockHeld(HELD_MESSAGE.format(folder=folder)) from None
-    except OSError as e:
-        os.close(fd)
-        if _locking_unsupported(e):
-            return _warn_unavailable(key, e)
-        raise _lock_error(path, folder, e) from e
-    _held[key] = fd
-    return True
 
 
 def hold_session_lock_for(session_path: str) -> bool:
@@ -210,7 +223,9 @@ def _lock_error(path: str, folder: str, error: OSError) -> SessionLockError:
 
 
 def _warn_unavailable(key: tuple, error: OSError) -> bool:
-    _unavailable.add(key)
+    if key in _warned:
+        return False
+    _warned.add(key)
     logger.warning(
         "Could not lock the session folder (%s: %s). Running without the lock: "
         "make sure no other Telegram Archive process uses this session.",
