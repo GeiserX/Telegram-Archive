@@ -7,7 +7,7 @@ pub(super) fn text(export_only: bool, name: &str) -> &'static str {
         (false, "telegram-archive") => {
             r#"usage: telegram-archive [-h] [--data-dir PATH] <command> ...
 
-TG Archive - Automated Telegram Backup
+Telegram Archive - Automated Telegram Backup
 
 positional arguments:
   <command>             Command to execute
@@ -82,16 +82,16 @@ DOCKER USAGE:
   Authentication (first time only):
     docker run -it --rm --env-file .env \
       -v ./data:/data \
-      drumsergio/tg-archive:<version> \
+      drumsergio/telegram-archive:<version> \
       python -m telegram_archive auth
 
   Start scheduled backups:
     docker run -d --env-file .env \
       -v ./data:/data \
-      drumsergio/tg-archive:<version> \
+      drumsergio/telegram-archive:<version> \
       python -m telegram_archive schedule
 
-For more information, visit: https://github.com/GeiserX/TG-Archive
+For more information, visit: https://github.com/GeiserX/Telegram-Archive
 "#
         }
         (false, "auth") => {

@@ -286,7 +286,7 @@ async fn exercise(db: Database) {
     let html = String::from_utf8(read("messages.html")).unwrap();
     let index = String::from_utf8(read("index.html")).unwrap();
     assert!(index.contains(&format!(
-        " UTC by TG Archive {}.</p>",
+        " UTC by Telegram-Archive {}.</p>",
         ta_export::APP_VERSION
     )));
     assert!(html.contains("👍 5"));

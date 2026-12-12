@@ -6,7 +6,7 @@ use std::ffi::OsString;
 #[derive(Parser)]
 #[command(
     name = "telegram-archive",
-    about = "TG Archive - Automated Telegram Backup"
+    about = "Telegram Archive - Automated Telegram Backup"
 )]
 pub struct Cli {
     /// Base data directory (default /data). Sets BACKUP_PATH and SESSION_DIR.

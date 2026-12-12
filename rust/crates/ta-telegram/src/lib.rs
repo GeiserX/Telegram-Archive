@@ -1,4 +1,4 @@
-//! Account-scoped Telegram reads and update batches for TG Archive.
+//! Account-scoped Telegram reads and update batches for Telegram Archive.
 //! See the crate README for store ownership and checkpoint rules.
 #![forbid(unsafe_code)]
 

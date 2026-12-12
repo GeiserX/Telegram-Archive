@@ -1,5 +1,5 @@
 /**
- * Service Worker for TG Archive Web Push Notifications.
+ * Service Worker for Telegram Archive Web Push Notifications.
  *
  * This enables push notifications even when the browser tab is closed.
  * The service worker runs in the background and handles:
@@ -38,7 +38,7 @@ self.addEventListener('push', (event) => {
     console.log('[SW] Push received');
 
     let payload = {
-        title: 'TG Archive',
+        title: 'Telegram Archive',
         body: 'New message received',
         icon: '/static/favicon.ico',
         badge: '/static/favicon.ico',

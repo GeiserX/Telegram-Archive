@@ -1,5 +1,5 @@
 """
-Web Push notifications for TG Archive viewer.
+Web Push notifications for Telegram Archive viewer.
 
 This module handles:
 - VAPID key generation and management

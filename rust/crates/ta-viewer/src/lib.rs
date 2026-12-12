@@ -1,4 +1,4 @@
-//! Public presentation routes and common HTTP policy for TG Archive.
+//! Public presentation routes and common HTTP policy for Telegram Archive.
 mod assets;
 mod docs;
 mod health;
