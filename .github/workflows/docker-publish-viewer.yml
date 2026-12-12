@@ -78,6 +78,10 @@ jobs:
           DISPATCH_TAG: ${{ github.event.inputs.tag }}
         run: |
           if [ -n "$DISPATCH_TAG" ]; then
+            if [[ ! "$DISPATCH_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9._-]+)?$ ]]; then
+              echo "::error::Choose a version tag such as v9.14.2"
+              exit 1
+            fi
             LINES=$(git ls-remote --exit-code --tags \
               "https://github.com/${{ github.repository }}" \
               "refs/tags/$DISPATCH_TAG" "refs/tags/$DISPATCH_TAG^{}") || {
@@ -158,17 +162,31 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      - name: Choose release aliases
+        id: aliases
+        shell: bash
+        run: |
+          stable=false
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            stable=true
+          fi
+          echo "stable=$stable" >> "$GITHUB_OUTPUT"
+
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.DOCKER_IMAGE }}
+          flavor: latest=false
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{raw}}
-            type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event.inputs.tag != '' }}
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=sha,prefix={{branch}}-,enable=${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+            type=semver,pattern={{version}},enable=${{ github.event_name == 'push' }}
+            type=semver,pattern={{raw}},enable=${{ github.event_name == 'push' }}
+            type=semver,pattern={{major}},enable=${{ steps.aliases.outputs.stable == 'true' }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.aliases.outputs.stable == 'true' }}
+            type=raw,value=latest,enable=${{ steps.aliases.outputs.stable == 'true' }}
+            type=raw,value=edge,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+            type=raw,value=${{ inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' }}
+            type=sha,prefix=manual-,enable=${{ github.event_name == 'workflow_dispatch' && inputs.tag == '' }}
 
       - name: Build and push Docker image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
