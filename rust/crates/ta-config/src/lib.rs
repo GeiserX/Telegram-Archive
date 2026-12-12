@@ -1,0 +1,504 @@
+//! Lazy Telegram Archive configuration. Call [Config::from_env] at startup,
+//! then [Config::validate_credentials] only for Telegram operations. Use
+//! [Config::for_account] for capture decisions, including legacy account 1.
+//! Diagnostics contain field names and counts, never configured secrets.
+#![forbid(unsafe_code)]
+
+mod accounts;
+mod env;
+mod filters;
+mod listener;
+mod media;
+mod services;
+mod viewer;
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+use std::{fs, io};
+
+pub use accounts::{AccountConfig, AccountScopedConfig, TelegramProxy};
+use env::{Env, integer};
+pub use filters::{
+    AccountFilters, ChatKind, ChatType, FolderIncludeSnapshot, Scope, TopicSkips,
+    normalize_chat_ids,
+};
+pub use listener::{DeletionMode, ListenerConfig};
+pub use media::MediaConfig;
+pub use services::{EventWebhook, Transcription};
+pub use viewer::{PushMode, ViewerConfig};
+
+pub type Ids = BTreeSet<i64>;
+pub type Result<T> = std::result::Result<T, ConfigError>;
+
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum ConfigError {
+    #[error("{name}: {reason}")]
+    Invalid { name: String, reason: &'static str },
+    #[error("Configuration filesystem error ({0})")]
+    Io(io::ErrorKind),
+}
+
+impl ConfigError {
+    fn invalid(name: impl Into<String>, reason: &'static str) -> Self {
+        Self::Invalid {
+            name: name.into(),
+            reason,
+        }
+    }
+}
+
+impl From<io::Error> for ConfigError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error.kind())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLevel {
+    NotSet,
+    Debug,
+    Info,
+    Warning,
+    Error,
+    Critical,
+}
+
+#[derive(Clone)]
+pub struct Config {
+    pub api_id: Option<i64>,
+    pub api_hash: Option<String>,
+    pub phone: Option<String>,
+    pub backup_path: PathBuf,
+    pub media_path: PathBuf,
+    pub database_path: PathBuf,
+    pub session_dir: PathBuf,
+    pub session_name: String,
+    pub session_path: PathBuf,
+    pub accounts: Vec<AccountConfig>,
+    pub indexed_accounts: bool,
+    pub telegram_proxy: Option<TelegramProxy>,
+    pub telegram_device_model: String,
+    pub log_level: LogLevel,
+    pub log_chat_titles: bool,
+    pub media: MediaConfig,
+    pub batch_size: i64,
+    pub checkpoint_interval: i64,
+    pub database_timeout: f64,
+    pub filters: AccountFilters,
+    pub whitelist_resolve_dialog_limit: i64,
+    pub exclude_delete_existing: bool,
+    pub skip_topic_ids: TopicSkips,
+    pub sync_deletions_edits: bool,
+    pub sync_deletions_edits_days: f64,
+    pub sync_deletions_edits_older_per_run: i64,
+    pub verify_media: bool,
+    pub fill_gaps: bool,
+    pub gap_threshold: i64,
+    pub listener: ListenerConfig,
+    pub event_webhook: EventWebhook,
+    pub transcription: Transcription,
+    pub follow_chat_migrations: bool,
+    pub deduplicate_media: bool,
+    pub viewer: ViewerConfig,
+    /// Nonfatal startup diagnostics for the caller to emit after logging setup.
+    pub warnings: Vec<&'static str>,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("account_count", &self.accounts.len())
+            .field("indexed_accounts", &self.indexed_accounts)
+            .field("warnings", &self.warnings)
+            .finish_non_exhaustive()
+    }
+}
+
+// Lexical abspath, including for paths that do not exist yet. Session names
+// are joined later and deliberately take no part in path normalization.
+fn absolute(path: impl AsRef<Path>) -> Result<PathBuf> {
+    let mut out = PathBuf::new();
+    for part in std::env::current_dir()?.join(path).components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => (),
+            _ => out.push(part),
+        }
+    }
+    Ok(out)
+}
+
+fn database_path(env: &Env, backup: &Path) -> Result<PathBuf> {
+    const FILE: &str = "telegram_backup.db";
+    if !env.raw("DATABASE_PATH").is_empty() {
+        absolute(env.raw("DATABASE_PATH"))
+    } else if !env.raw("DATABASE_DIR").is_empty() {
+        absolute(Path::new(env.raw("DATABASE_DIR")).join(FILE))
+    } else if !env.raw("DB_PATH").is_empty() {
+        absolute(env.raw("DB_PATH"))
+    } else {
+        Ok(backup.join(FILE))
+    }
+}
+
+fn create_dirs(
+    backup: &Path,
+    session: &Path,
+    database: &Path,
+    media: &Path,
+    download: bool,
+) -> Result<()> {
+    fs::create_dir_all(backup)?;
+    fs::create_dir_all(session)?;
+    if let Some(parent) = database.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if download {
+        fs::create_dir_all(media)?;
+    }
+    Ok(())
+}
+
+impl Config {
+    /// Read the process environment on every call. Discover the nearest .env
+    /// from the working directory once and create storage directories.
+    pub fn from_env() -> Result<Self> {
+        let (env, warnings) = Env::process()?;
+        Self::parse(&env, true, warnings)
+    }
+
+    /// Parse only the supplied values. Does not read dotenv or create directories.
+    pub fn from_map<K: AsRef<str>, V: AsRef<str>>(
+        values: impl IntoIterator<Item = (K, V)>,
+    ) -> Result<Self> {
+        let env = Env(values
+            .into_iter()
+            .map(|(k, v)| (k.as_ref().to_owned(), v.as_ref().to_owned()))
+            .collect());
+        Self::parse(&env, false, vec![])
+    }
+
+    fn parse(env: &Env, create: bool, mut warnings: Vec<&'static str>) -> Result<Self> {
+        let api_id = match env.trimmed("TELEGRAM_API_ID") {
+            "" => None,
+            v => Some(integer("TELEGRAM_API_ID", v)?),
+        };
+        let backup_path = absolute(env.get("BACKUP_PATH").unwrap_or("/data/backups"))?;
+        let media = MediaConfig::parse(env, &mut warnings)?;
+        let batch_size = env.int("BATCH_SIZE", 100)?;
+        let checkpoint_interval = env.int("CHECKPOINT_INTERVAL", 1)?.max(1);
+        let database_timeout = env.float("DATABASE_TIMEOUT", 60.).unwrap_or(60.);
+        let filters = AccountFilters::parse(env)?;
+        let whitelist_resolve_dialog_limit = env.int("WHITELIST_RESOLVE_DIALOG_LIMIT", 1000)?;
+        let exclude_delete_existing = env.flag("EXCLUDE_DELETE_EXISTING", false)?;
+        let skip_topic_ids = TopicSkips::parse(env.raw("SKIP_TOPIC_IDS"))?;
+        let session_name = env
+            .get("SESSION_NAME")
+            .unwrap_or("telegram_backup")
+            .to_owned();
+        let telegram_proxy = TelegramProxy::parse(env)?;
+        let telegram_device_model = match env.trimmed("TELEGRAM_DEVICE_MODEL") {
+            "" => "Telegram Archive",
+            v => v,
+        }
+        .to_owned();
+        let log_level = match env.raw("LOG_LEVEL").to_uppercase().as_str() {
+            "NOTSET" => LogLevel::NotSet,
+            "DEBUG" => LogLevel::Debug,
+            "WARN" | "WARNING" => LogLevel::Warning,
+            "ERROR" => LogLevel::Error,
+            "CRITICAL" | "FATAL" => LogLevel::Critical,
+            _ => LogLevel::Info,
+        };
+        let log_chat_titles = env.flag("LOG_CHAT_TITLES", false)?;
+        let session_dir = match env.get("SESSION_DIR") {
+            Some(v) => absolute(v)?,
+            None => absolute(
+                backup_path
+                    .parent()
+                    .unwrap_or(Path::new(""))
+                    .join("session"),
+            )?,
+        };
+        let legacy = AccountConfig {
+            index: 1,
+            api_id,
+            api_hash: env.get("TELEGRAM_API_HASH").map(str::to_owned),
+            phone: env.get("TELEGRAM_PHONE").map(str::to_owned),
+            label: "default".into(),
+            session_path: session_dir.join(&session_name),
+            session_name,
+            filters,
+        };
+        let (accounts, indexed_accounts) = accounts::parse_accounts(env, &legacy, &session_dir)?;
+        let database_path = database_path(env, &backup_path)?;
+        let media_path = backup_path.join("media");
+        if create {
+            create_dirs(
+                &backup_path,
+                &session_dir,
+                &database_path,
+                &media_path,
+                media.download_media,
+            )?;
+        }
+        Ok(Self {
+            api_id,
+            api_hash: legacy.api_hash,
+            phone: legacy.phone,
+            backup_path,
+            media_path,
+            database_path,
+            session_dir,
+            session_name: legacy.session_name,
+            session_path: legacy.session_path,
+            accounts,
+            indexed_accounts,
+            telegram_proxy,
+            telegram_device_model,
+            log_level,
+            log_chat_titles,
+            media,
+            batch_size,
+            checkpoint_interval,
+            database_timeout,
+            filters: legacy.filters,
+            whitelist_resolve_dialog_limit,
+            exclude_delete_existing,
+            skip_topic_ids,
+            sync_deletions_edits: env.flag("SYNC_DELETIONS_EDITS", false)?,
+            sync_deletions_edits_days: env.float("SYNC_DELETIONS_EDITS_DAYS", 0.)?.max(0.),
+            sync_deletions_edits_older_per_run: env
+                .int("SYNC_DELETIONS_EDITS_OLDER_PER_RUN", 0)?
+                .max(0),
+            verify_media: env.flag("VERIFY_MEDIA", false)?,
+            fill_gaps: env.flag("FILL_GAPS", false)?,
+            gap_threshold: env.int("GAP_THRESHOLD", 50)?,
+            listener: ListenerConfig::parse(env)?,
+            event_webhook: EventWebhook::parse(env, &mut warnings)?,
+            transcription: Transcription::parse(env, &mut warnings)?,
+            follow_chat_migrations: env.flag("FOLLOW_CHAT_MIGRATIONS", false)?,
+            deduplicate_media: env.flag("DEDUPLICATE_MEDIA", true)?,
+            viewer: ViewerConfig::parse(env, &mut warnings)?,
+            warnings,
+        })
+    }
+
+    pub fn ensure_directories(&self) -> Result<()> {
+        create_dirs(
+            &self.backup_path,
+            &self.session_dir,
+            &self.database_path,
+            &self.media_path,
+            self.media.download_media,
+        )
+    }
+
+    pub fn validate_credentials(&self) -> Result<()> {
+        if self.indexed_accounts
+            || (self.api_id.unwrap_or_default() != 0
+                && self.api_hash.as_ref().is_some_and(|s| !s.is_empty())
+                && self.phone.as_ref().is_some_and(|s| !s.is_empty()))
+        {
+            return Ok(());
+        }
+        Err(ConfigError::invalid(
+            "TELEGRAM_API_ID, TELEGRAM_API_HASH, TELEGRAM_PHONE",
+            "missing required Telegram credentials",
+        ))
+    }
+
+    pub fn account(&self, index: usize) -> Option<&AccountConfig> {
+        self.accounts.get(index.checked_sub(1)?)
+    }
+    pub fn filters_for(&self, index: usize) -> Option<&AccountFilters> {
+        Some(&self.account(index)?.filters)
+    }
+    pub fn for_account(&self, index: usize) -> Option<AccountScopedConfig<'_>> {
+        let account = self.account(index)?;
+        Some(AccountScopedConfig {
+            base: self,
+            account,
+            filters: account.filters.clone(),
+        })
+    }
+    /// Global decision before account overrides. Workers should call the
+    /// corresponding method on the view returned by [Self::for_account].
+    pub fn should_backup_chat(&self, id: i64, kind: ChatKind) -> bool {
+        self.filters.should_backup_chat(id, kind)
+    }
+
+    pub fn should_download_media_for_chat(&self, id: i64) -> bool {
+        self.media.download_media && !self.filters.skip_media_chat_ids.contains(&id)
+    }
+    pub fn should_skip_topic(&self, chat: i64, topic: Option<i64>) -> bool {
+        self.skip_topic_ids.should_skip_topic(chat, topic)
+    }
+    pub fn normalize_filter_ids(&mut self, existing: &Ids) -> (usize, usize) {
+        let (c, u) = self.filters.normalize_filter_ids(existing);
+        let (tc, tu) = self.skip_topic_ids.normalize(existing);
+        (c + tc, u + tu)
+    }
+}
+
+/// Client metadata without a Telegram dependency. The caller supplies the
+/// running OS and application version, which can differ from this crate's.
+pub struct TelegramClientSettings<'a> {
+    pub device_model: &'a str,
+    pub system_version: String,
+    pub app_version: &'a str,
+    pub lang_code: &'static str,
+    pub system_lang_code: &'static str,
+    pub flood_sleep_threshold: u32,
+    pub proxy: Option<&'a TelegramProxy>,
+}
+
+impl Config {
+    pub fn telegram_client_settings<'a>(
+        &'a self,
+        system: &str,
+        release: &str,
+        app_version: &'a str,
+    ) -> TelegramClientSettings<'a> {
+        let release = release.split('-').next().unwrap_or_default();
+        let system_version = format!("{system} {release}");
+        TelegramClientSettings {
+            device_model: &self.telegram_device_model,
+            system_version: match system_version.trim() {
+                "" => "Unknown",
+                v => v,
+            }
+            .to_owned(),
+            app_version,
+            lang_code: "en",
+            system_lang_code: "en",
+            flood_sleep_threshold: 0,
+            proxy: self.telegram_proxy.as_ref(),
+        }
+    }
+
+    /// Redacted messages for capture processes, independent of the logging backend.
+    pub fn summary(&self) -> Vec<String> {
+        let mut lines = vec!["Configuration loaded successfully".into()];
+        if self.indexed_accounts {
+            lines.push(format!(
+                "Multi-account capture with {} configured accounts",
+                self.accounts.len()
+            ));
+        }
+        if self.filters.whitelist_mode() {
+            lines.push(format!(
+                "WHITELIST restricts capture to {} chats",
+                self.filters.chat_ids.len()
+            ));
+        }
+        if self.sync_deletions_edits {
+            let days = self.sync_deletions_edits_window();
+            lines.push(if days > 0. {
+                format!("SYNC_DELETIONS_EDITS checks the last {days} days")
+            } else {
+                "SYNC_DELETIONS_EDITS checks ALL messages".into()
+            });
+            let budget = self.sync_deletions_edits_older_budget();
+            if budget > 0 {
+                lines.push(format!("SYNC_DELETIONS_EDITS_OLDER_PER_RUN={budget}"));
+            }
+        }
+        if self.log_chat_titles {
+            lines.push("LOG_CHAT_TITLES exposes chat titles and replay identifiers in logs".into());
+        }
+        if self.verify_media {
+            lines.push("VERIFY_MEDIA enabled".into());
+        }
+        if self.media.parallel_download_enabled {
+            lines.push(format!(
+                "PARALLEL_DOWNLOAD enabled with {} connections",
+                self.media.parallel_download_connections
+            ));
+        }
+        if self.transcription.enabled {
+            let status = if self.transcription.url.is_empty() {
+                "no server configured"
+            } else {
+                "server configured"
+            };
+            lines.push(format!("TRANSCRIPTION enabled, {status}"));
+        } else {
+            lines.push("TRANSCRIPTION disabled".into());
+        }
+        if self.follow_chat_migrations {
+            lines.push("FOLLOW_CHAT_MIGRATIONS enabled".into());
+        }
+        if !self.viewer.display_chat_ids.is_empty() {
+            lines.push(format!(
+                "Viewer restricted to {} chats",
+                self.viewer.display_chat_ids.len()
+            ));
+        }
+        if self.exclude_delete_existing {
+            lines.push("EXCLUDE_DELETE_EXISTING deletes excluded archive rows and files".into());
+        }
+        if self.media.skip_media_delete_existing {
+            lines.push("SKIP_MEDIA_DELETE_EXISTING deletes existing skipped media".into());
+        }
+        if self.media.youtube_videos_delete_existing {
+            let notice = if self.media.download_youtube_videos {
+                "YOUTUBE_VIDEOS_DELETE_EXISTING ignored while DOWNLOAD_YOUTUBE_VIDEOS is enabled"
+            } else {
+                "YOUTUBE_VIDEOS_DELETE_EXISTING deletes saved YouTube previews"
+            };
+            lines.push(notice.into());
+        }
+        if let Some(proxy) = &self.telegram_proxy {
+            lines.push(format!("Telegram proxy enabled {proxy:?}"));
+        }
+        lines
+    }
+
+    /// Additional diagnostics only for a scheduler or standalone listener.
+    pub fn listener_summary(&self) -> Vec<String> {
+        let mut lines = vec![];
+        let listener = &self.listener;
+        if listener.enable_listener {
+            lines.push(format!(
+                "ENABLE_LISTENER enabled, LISTEN_EDITS={}, LISTEN_NEW_MESSAGES={}, LISTEN_CHAT_ACTIONS={}",
+                listener.listen_edits, listener.listen_new_messages, listener.listen_chat_actions
+            ));
+            lines.push(
+                if !listener.listen_deletions {
+                    "LISTEN_DELETIONS=false, archive protected"
+                } else if listener.deletion_mode == DeletionMode::Hard {
+                    "LISTEN_DELETIONS enabled, DELETION_MODE=hard removes messages"
+                } else {
+                    "LISTEN_DELETIONS enabled, DELETION_MODE=soft marks messages deleted"
+                }
+                .into(),
+            );
+            lines.push(format!(
+                "Mass deletion protection limits {} deletions in {}s",
+                listener.mass_operation_threshold, listener.mass_operation_window_seconds
+            ));
+        }
+        let hook = &self.event_webhook;
+        if hook.enabled {
+            lines.push("EVENT_WEBHOOK enabled".into());
+            if !listener.enable_listener {
+                lines.push("EVENT_WEBHOOK_ENABLED has no effect with ENABLE_LISTENER=false".into());
+            } else {
+                if hook.events.contains("message_deleted") && !listener.listen_deletions {
+                    lines.push(
+                        "message_deleted webhooks cannot fire with LISTEN_DELETIONS=false".into(),
+                    );
+                }
+                if hook.events.contains("message_edited") && !listener.listen_edits {
+                    lines
+                        .push("message_edited webhooks cannot fire with LISTEN_EDITS=false".into());
+                }
+            }
+        }
+        lines
+    }
+}
