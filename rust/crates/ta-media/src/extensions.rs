@@ -6,7 +6,7 @@ use crate::{
         compute_file_hash, marker, place_copy, rename_new, swap_link, sync_dir, sync_parents,
     },
     layout::{
-        SHARED, basename, entry, parent, read_shared_target, real_dir, relative_to, require_inside,
+        SHARED, basename, entry, parent, read_shared_target, real_dir, relative_to,
         resolve_stored_media_path,
     },
 };
@@ -129,9 +129,18 @@ impl LinkRows {
             // A clean name alone cannot verify the bytes on retry.
             if let Some(hash) = expected
                 && let Some(blob) = read_shared_target(path, shared)?
-                && (!blob.symlink_metadata()?.is_file() || compute_file_hash(&blob)? != hash)
             {
-                return Err(io::ErrorKind::InvalidData.into());
+                // Migration can preserve a flat symlink inside the new shard.
+                // Hash the resolved regular file only within managed storage.
+                let real = blob.canonicalize()?;
+                if !real.starts_with(real_dir(shared)?)
+                    && !real.starts_with(real_dir(parent(shared)?)?)
+                {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                if !real.metadata()?.is_file() || compute_file_hash(&real)? != hash {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
             }
             // One flush covers all already-clean links in this directory.
             if synced.insert(dir.to_owned()) {
@@ -234,11 +243,16 @@ impl ExtensionReport {
             return Ok(());
         };
         let dir = parent(&path)?;
-        require_inside(root, dir)?;
+        // Absolute rows can belong to a different media tree. Only a known
+        // outside parent is irrelevant. An I/O error still blocks the sweep.
+        let physical = real_dir(dir)?;
+        if !physical.starts_with(real_dir(root)?) {
+            return Ok(());
+        }
         if entry(&path)?.is_some_and(|m| m.is_symlink()) {
             if shared.is_some() {
                 // Resolve directory aliases, never the final (possibly dangling) link.
-                let link = dir.canonicalize()?.join(name);
+                let link = physical.join(name);
                 links.entry(link).or_default().observe(row, name);
             }
         } else if let Some(clean) = row.file_name.as_deref()
