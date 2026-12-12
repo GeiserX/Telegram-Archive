@@ -95,13 +95,24 @@ impl From<sqlx::Error> for StoreError {
 
 type Result<T> = std::result::Result<T, StoreError>;
 
+// Release the lease before a caller can reopen the store. Relying on the
+// final close can leave a lock alive while another descriptor still refers
+// to the same open file description. Keep this field last in Store.
+struct Lease(File);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub(crate) struct Store {
     db: Mutex<SqliteConnection>,
     defer_login: AtomicBool,
     // Only DC lookups are synchronous. Keep the potentially large peer cache on disk.
     routing: MemorySession,
     // Held until the last grammers handle (including the runner) releases the store.
-    _lock: File,
+    _lock: Lease,
 }
 
 impl Store {
@@ -179,7 +190,7 @@ impl Store {
             db: Mutex::new(db),
             defer_login: AtomicBool::new(false),
             routing: MemorySession::from(data),
-            _lock: lock,
+            _lock: Lease(lock),
         })
     }
 
@@ -443,6 +454,21 @@ mod tests;
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reopen_after_drop_does_not_wait_for_a_duplicated_descriptor() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("reopen");
+        let store = open(&dir, true).await.unwrap();
+        let duplicate = store._lock.0.try_clone().unwrap();
+        assert!(open(&dir, false).await.is_err());
+        drop(store);
+        let reopened = open(&dir, false).await.unwrap();
+        drop(duplicate);
+        assert!(open(&dir, false).await.is_err());
+        drop(reopened);
+    }
 
     #[tokio::test]
     async fn password_head_is_deferred_and_failed_baseline_rolls_back_envelopes() {
