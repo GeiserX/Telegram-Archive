@@ -116,7 +116,19 @@ async fn preserve_account_rows_refs_and_grants() {
 
 #[tokio::test]
 async fn late_failure_restores_legacy_schema_and_rows() {
-    let (db, pool) = fixture("sqlite::memory:").await;
+    assert_late_rollback("sqlite::memory:").await;
+    let dir = tempfile::tempdir().unwrap();
+    assert_late_rollback(&format!("sqlite:///{}/late.db", dir.path().display())).await;
+}
+
+async fn assert_late_rollback(url: &str) {
+    let (db, pool) = fixture(url).await;
+    if url != "sqlite::memory:" {
+        sqlx::query("PRAGMA journal_mode=WAL")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     sqlx::raw_sql("CREATE TRIGGER deny BEFORE UPDATE ON alembic_version BEGIN SELECT RAISE(ABORT,'failure'); END;")
         .execute(&pool).await.unwrap();
     assert_eq!(db.migrate().await, Err(Error::Sql));
@@ -404,6 +416,49 @@ async fn file_rebuild_releases_wal_lock() {
         reopened.capabilities().await.unwrap().revision.as_deref(),
         Some(HEAD)
     );
+}
+
+#[tokio::test]
+async fn immediately_upgrade_a_reopened_wal_archive() {
+    for extra_readers in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:///{}/reopen.db", dir.path().display());
+        let (writer, pool) = fixture(&url).await;
+        sqlx::query("PRAGMA journal_mode=WAL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        writer.close().await;
+        let db = Database::connect(&url).await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        assert_eq!(
+            db.capabilities().await.unwrap().revision.as_deref(),
+            Some("021")
+        );
+        if extra_readers {
+            let mut first = pool.acquire().await.unwrap();
+            let mut second = pool.acquire().await.unwrap();
+            for conn in [&mut first, &mut second] {
+                sqlx::query("SELECT id FROM chats")
+                    .fetch_one(&mut **conn)
+                    .await
+                    .unwrap();
+                conn.return_to_pool().await;
+            }
+        }
+        db.migrate().await.unwrap();
+        assert_eq!(
+            db.capabilities().await.unwrap().revision.as_deref(),
+            Some(HEAD)
+        );
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE text='orchard'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
 }
 
 #[tokio::test]
