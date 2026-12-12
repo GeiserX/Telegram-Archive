@@ -1,0 +1,1 @@
+- Record the configuration, packaging and upgrade decisions for v10.0.0. The shipped applications keep their current behavior.

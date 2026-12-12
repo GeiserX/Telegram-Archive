@@ -2,6 +2,14 @@
 
 This page walks through the web viewer screen by screen. For signing in and sharing, see [Logins, viewer accounts and share links](access.md). For colours, see [Themes and wallpaper](themes.md). For notifications, see [Live updates and notifications](live-updates.md).
 
+## Filter the chat timeline
+
+Open **Main menu** and choose **Hide messages with pending media** or **Hide service messages**. Both switches start off. This browser remembers them. Changing either switch reloads the chat at the newest messages.
+
+The first switch hides a message while its attachment is waiting for another download attempt. Skipped files stay visible. A brief notice lets you show all messages again. The second switch hides events such as someone joining a group. It works on SQLite and PostgreSQL 16 or later. On earlier PostgreSQL releases, service events remain visible.
+
+Both switches apply to the timeline and searches inside a chat. A direct link can still open a hidden message. Global search, exports, folder membership and the backup keep all messages.
+
 ## Layout
 
 The viewer has three panes:

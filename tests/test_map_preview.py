@@ -883,6 +883,7 @@ async def _page(main_mod, chat, user):
     return {
         row["id"]: row
         for row in await main_mod.get_messages(
+            response=main_mod.Response(),
             chat=chat,
             user=user,
             limit=50,
