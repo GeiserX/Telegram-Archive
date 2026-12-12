@@ -479,7 +479,7 @@ fn capture_decisions_match_python_for_every_combination_of_peer_flags() {
 fn account_path_aliases_and_whitelist_overrides() {
     let mut env = two();
     env.insert("TG_ACCOUNT_1_SESSION_NAME", "one");
-    for alias in ["./one", "dir/../one"] {
+    for alias in ["./one", "dir/../one", "one.session", "./one.session"] {
         env.insert("TG_ACCOUNT_2_SESSION_NAME", alias);
         assert!(Config::from_map(&env).is_err());
     }

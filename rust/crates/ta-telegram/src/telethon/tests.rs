@@ -420,7 +420,7 @@ async fn an_empty_or_damaged_live_file_falls_back_to_the_9x_backups() {
         Err(Error::Invalid(_))
     ));
     assert!(!dir.exists());
-    // A logged-out session is not an error: resume asks for a login.
+    // Only logged-out files: resume reports that a login is needed.
     let dir = root.path().join("logged-out");
     let [main, ..] = telethon_files(&dir);
     telethon(
@@ -437,7 +437,63 @@ async fn an_empty_or_damaged_live_file_falls_back_to_the_9x_backups() {
     .close()
     .await
     .unwrap();
-    assert_eq!(import_if_missing(&dir).await.unwrap(), None);
+    assert!(matches!(
+        import_if_missing(&dir).await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(!dir.exists());
+    assert!(matches!(
+        crate::Account::resume(&dir, crate::Options::new(1), "15550100").await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(!dir.exists());
+}
+
+#[test]
+fn a_file_still_being_written_stops_the_import_instead_of_using_a_backup() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("busy");
+    let [main, golden, _] = telethon_files(&dir);
+    let key = random_key();
+    for path in [&main, &golden] {
+        runtime.block_on(async {
+            telethon(
+                path,
+                Fixture {
+                    version: 8,
+                    dc: 2,
+                    address: "149.154.167.51",
+                    port: 443,
+                    key: &key,
+                },
+            )
+            .await
+            .close()
+            .await
+            .unwrap();
+        });
+    }
+    // A running 9.x keeps writing the live file.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (started, writing) = std::sync::mpsc::channel();
+    let writer = {
+        let (stop, main) = (stop.clone(), main.clone());
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new().append(true).open(main).unwrap();
+            file.write_all(&[0]).unwrap();
+            started.send(()).unwrap();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                file.write_all(&[0]).unwrap();
+            }
+        })
+    };
+    writing.recv().unwrap();
+    let result = runtime.block_on(import_if_missing(&dir));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writer.join().unwrap();
+    assert!(matches!(result, Err(Error::Invalid(BUSY))), "{result:?}");
     assert!(!dir.exists());
 }
 
@@ -505,6 +561,10 @@ fn a_session_name_ending_in_session_keeps_its_store_beside_the_file() {
             "/data/session/telegram_backup",
         ),
         ("/data/session/.session", "/data/session/.session"),
+        ("/data/session/..session", "/data/session/..session"),
+        ("/data/session/...session", "/data/session/...session"),
+        ("work.session", "work"),
+        ("x.session", "x"),
         ("/data/session/a.session.bak", "/data/session/a.session.bak"),
     ] {
         assert_eq!(store_dir(Path::new(configured)), Path::new(store));

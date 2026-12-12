@@ -57,7 +57,10 @@ pub fn store_dir(session_path: &Path) -> PathBuf {
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_suffix(".session"))
     {
-        Some(base) if !base.is_empty() => session_path.with_file_name(base),
+        // Only a real name: `.session` or `..session` keep the path as is.
+        Some(base) if !base.is_empty() && !base.chars().all(|c| c == '.') => {
+            session_path.with_file_name(base)
+        }
         _ => session_path.to_owned(),
     }
 }
@@ -83,23 +86,28 @@ pub fn telethon_files(store_dir: &Path) -> [PathBuf; 3] {
 /// Import on first start: when `store_dir` does not exist yet and a 9.x
 /// Telethon session with an authorization key sits next to it, build the
 /// native store from that session. Returns `None` when a store already exists
-/// or there is nothing to import. Safe to call on every start.
+/// or there is nothing to import, and `Error::Unauthorized` when every
+/// Telethon file there is logged out. Safe to call on every start.
 pub async fn import_if_missing(store_dir: &Path) -> Result<Option<Imported>> {
     if exists(store_dir)? {
         return Ok(None);
     }
-    let mut unusable = None;
+    let (mut damaged, mut keyless) = (None, false);
     for source in telethon_files(store_dir) {
         if !exists(&source)? {
             continue;
         }
         match import(&source, store_dir).await {
             Ok(imported) => return Ok(Some(imported)),
+            // A file still being written is not damage: stop, never fall
+            // back to an older backup while 9.x may still be running.
+            Err(Error::Invalid(BUSY)) => return Err(Error::Invalid(BUSY)),
             // Mirror 9.x: an empty, damaged or logged-out file falls through
-            // to its backups. Report the first reason if none can be used.
-            Err(e @ (Error::Unauthorized | Error::Invalid(_))) => {
-                unusable.get_or_insert(e);
+            // to its backups. Report the first damage if none can be used.
+            Err(e @ Error::Invalid(_)) => {
+                damaged.get_or_insert(e);
             }
+            Err(Error::Unauthorized) => keyless = true,
             // Another process finished the same import first.
             Err(Error::File(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Ok(None);
@@ -107,12 +115,16 @@ pub async fn import_if_missing(store_dir: &Path) -> Result<Option<Imported>> {
             Err(e) => return Err(e),
         }
     }
-    match unusable {
-        // A logged-out session needs a login, which resume reports anyway.
-        None | Some(Error::Unauthorized) => Ok(None),
-        Some(e) => Err(e),
+    match (damaged, keyless) {
+        (Some(e), _) => Err(e),
+        // Only logged-out files: the account needs a new login.
+        (None, true) => Err(Error::Unauthorized),
+        (None, false) => Ok(None),
     }
 }
+
+/// Why an import stops instead of trying the 9.x backups.
+const BUSY: &str = "Telethon session still being written; stop 9.x first";
 
 /// Build a new native store at `store_dir` from the Telethon file `source`.
 /// Refuses an existing `store_dir` with `ErrorKind::AlreadyExists`, and a file
@@ -183,7 +195,12 @@ async fn read(source: &Path, scratch: &Path) -> Result<Telethon> {
         private_copy(source, &copy)?;
         let _ = fs::remove_file(scratch.join("telethon.sqlite-wal"));
         if before.1.is_some() {
-            private_copy(&wal, &scratch.join("telethon.sqlite-wal"))?;
+            // A checkpoint can delete the log between the stamp and the
+            // copy. The stamps then differ, so the attempt is retried.
+            match private_copy(&wal, &scratch.join("telethon.sqlite-wal")) {
+                Err(Error::File(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                other => other?,
+            }
         }
         if before == (stamp(source)?, stamp(&wal)?) {
             stable = true;
@@ -192,9 +209,7 @@ async fn read(source: &Path, scratch: &Path) -> Result<Telethon> {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     if !stable {
-        return Err(Error::Invalid(
-            "Telethon session still being written; stop 9.x first",
-        ));
+        return Err(Error::Invalid(BUSY));
     }
     let mut db = SqliteConnectOptions::new()
         .filename(&copy)
