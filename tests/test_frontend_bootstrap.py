@@ -2721,6 +2721,7 @@ const selectedMessage = { value: null }
 const previewFallback = { value: {} }
 const hidePendingMedia = { value: false }
 const hideServiceMessages = { value: false }
+const explicitJumpRows = new WeakSet()
 const viewerFilterParams = () => ''
 const resetPendingMediaNotice = () => {}
 const syncPendingMediaNotice = () => {}
@@ -3516,6 +3517,7 @@ const selectedMessage = ref(null)
 const previewFallback = ref({})
 const hidePendingMedia = { value: false }
 const hideServiceMessages = { value: false }
+const explicitJumpRows = new WeakSet()
 const viewerFilterParams = () => ''
 const resetPendingMediaNotice = () => {}
 const syncPendingMediaNotice = () => {}
