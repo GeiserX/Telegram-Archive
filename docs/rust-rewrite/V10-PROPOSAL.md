@@ -243,7 +243,7 @@ LISTEN_NEW_MESSAGES_MEDIA=false
 LISTEN_REACTIONS=false
 ```
 
-**A preview in 9.x.** A last 9.x minor prints the same report as warnings and adds `config check --for 10`, so users see what will change before they take the major.
+**A preview in 9.x.** The last 9.x minor includes `config migrate` and `config check --for 10`. Compare its migration report with the Rust command on the same settings before publishing that minor. Both commands run on request and leave the archive untouched.
 
 ### Rust implementation
 
@@ -495,7 +495,7 @@ The viewer mounts only its own and shared secrets. Its generated environment lis
 
 ## Migration
 
-**A 9.x user changes the two image tags to `10.0.0` and runs `docker compose up -d`.** Nothing else is required:
+**Before changing the two image tags**, run `config check --for 10` in the final 9.x minor. Write an explicit `true` or `false` for any flag whose meaning would change. For example, `ALLOW_ANONYMOUS_VIEWER=1` stops startup until you choose. Keep a backup and the old Compose and environment files. When the check passes, change both image tags to `10.0.0` and run `docker compose up -d`.
 
 1. The old `command:` lines still run (item 3 in the ranked list).
 2. Every 9.x name is translated in memory on every start, with the 9.x precedence.
@@ -546,7 +546,7 @@ Ranked by value against risk. Each item is something an existing install depends
 ### 1. Keep Unraid on 9.x until users choose v10
 
 - Today: `latest` is rebuilt from every push to `main` (`.github/workflows/docker-publish.yml:170`), and the Unraid templates install `latest` (`docs/getting-started/unraid.md:43-47`). Merging the switch would ship unreleased v10 to every Unraid install that auto-updates. No tag means "stay on 9".
-- Change: publish floating `9` and `9.14` tags on releases. `latest` follows releases only. Move the Unraid templates to `9` before the switch lands. Publish an `edge` tag for `main` builds.
+- Change: publish `edge` from `main`. The highest stable release owns `latest`. Each major and minor tag follows the highest stable version in that line. A later 9.x patch can update `9` while `latest` stays on 10.x. Publish the last 9.x minor first. Verify that both images under `9` include linux/amd64 and linux/arm64, then move the Unraid templates to `9` before the switch lands.
 - Impact and migration: automatic through Community Applications. Compose users already pin versions.
 
 ### 2. Add no schema revision in 10.0
