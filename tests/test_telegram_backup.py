@@ -30,6 +30,67 @@ from telegram_archive.message_utils import _text_with_entities_to_string, extrac
 from telegram_archive.telegram_backup import TelegramBackup
 
 
+async def test_buffered_history_preserves_newer_listener_reactions(real_adapter, monkeypatch):
+    """A listener update can land while the rest of a received page waits for processing."""
+    from sqlalchemy import select
+    from telethon.requestiter import RequestIter
+    from telethon.tl.types import Message, MessageReactions, PeerChat, ReactionCount, ReactionEmoji
+
+    from telegram_archive.db.models import Account, Reaction, ReactionHistory
+
+    received = datetime(2026, 9, 1, 12, 0)
+    observed = datetime(2026, 9, 1, 12, 1)
+    finished = datetime(2026, 9, 1, 12, 5)
+    clock = [received]
+    monkeypatch.setattr("telegram_archive.telegram_backup.utcnow_naive", lambda: clock[0])
+    async with real_adapter.db_manager.async_session_factory() as session:
+        await session.merge(Account(id=1, label="fixture"))
+        await session.commit()
+    await real_adapter.upsert_chat({"id": -7, "type": "group", "title": "fixture"}, account_id=1)
+    await real_adapter.insert_message(
+        {"id": 2, "chat_id": -7, "date": received, "text": "two", "raw_data": {}}, account_id=1
+    )
+
+    class Page(RequestIter):
+        async def _load_next_chunk(self):
+            for mid in (1, 2, 3):
+                self.buffer.append(
+                    Message(
+                        id=mid,
+                        peer_id=PeerChat(7),
+                        date=received,
+                        message=str(mid),
+                        reactions=MessageReactions(results=[ReactionCount(reaction=ReactionEmoji("👍"), count=3)]),
+                    )
+                )
+            return True
+
+        async def __anext__(self):
+            message = await super().__anext__()
+            if message.id == 2:
+                clock[0] = finished
+                await real_adapter.reconcile_reactions(
+                    2, -7, [{"emoji": "👍", "count": 5}], account_id=1, source="listener", observed_at=observed
+                )
+            return message
+
+    config = MagicMock(batch_size=2)
+    config.should_skip_topic.return_value = False
+    client = MagicMock()
+    client.iter_messages = lambda *_args, **_kwargs: Page(client, limit=3)
+    backup = TelegramBackup(config, real_adapter, client, account_id=1)
+    assert await backup._fill_gap_range(PeerChat(7), -7, 0, 4) == 3
+    async with real_adapter.db_manager.async_session_factory() as session:
+        current = await session.execute(select(Reaction.message_id, Reaction.count).order_by(Reaction.message_id))
+        assert current.all() == [(1, 3), (2, 5), (3, 3)]
+        history = await session.execute(
+            select(ReactionHistory.message_id, ReactionHistory.observed_at, ReactionHistory.source).order_by(
+                ReactionHistory.message_id
+            )
+        )
+        assert history.all() == [(1, received, "backup"), (2, observed, "listener"), (3, received, "backup")]
+
+
 class TestMediaTypeDetection(unittest.TestCase):
     """Test media type detection for animations/stickers."""
 
