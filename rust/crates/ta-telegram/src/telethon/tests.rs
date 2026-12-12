@@ -1,0 +1,1032 @@
+use super::*;
+use sha1::{Digest, Sha1};
+use std::collections::BTreeMap;
+
+// Telethon's SQLiteSession DDL by schema version (telethon/sessions/sqlite.py,
+// `_upgrade_database`): 5 added sessions.takeout_id, 7 added entities.date,
+// 8 added sessions.tmp_auth_key. update_state exists from version 4.
+fn ddl(version: i64) -> String {
+    let mut sessions =
+        "dc_id integer primary key, server_address text, port integer, auth_key blob".to_owned();
+    if version >= 5 {
+        sessions.push_str(", takeout_id integer");
+    }
+    if version >= 8 {
+        sessions.push_str(", tmp_auth_key blob");
+    }
+    let mut entities =
+        "id integer primary key, hash integer not null, username text, phone integer, name text"
+            .to_owned();
+    if version >= 7 {
+        entities.push_str(", date integer");
+    }
+    let mut sql = format!(
+        "CREATE TABLE version (version integer primary key);
+         INSERT INTO version VALUES ({version});
+         CREATE TABLE sessions ({sessions});
+         CREATE TABLE entities ({entities});"
+    );
+    if version >= 4 {
+        sql.push_str(
+            "CREATE TABLE update_state (id integer primary key, pts integer, qts integer, date integer, seq integer);",
+        );
+    }
+    sql
+}
+
+fn random_key() -> [u8; 256] {
+    let mut key = [0; 256];
+    getrandom::fill(&mut key).unwrap();
+    key
+}
+
+fn key_id(key: &[u8]) -> u64 {
+    u64::from_le_bytes(Sha1::digest(key)[12..20].try_into().unwrap())
+}
+
+async fn connect(path: &Path) -> SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap()
+}
+
+struct Fixture<'a> {
+    version: i64,
+    dc: i32,
+    address: &'a str,
+    port: i64,
+    key: &'a [u8],
+}
+
+async fn telethon(path: &Path, f: Fixture<'_>) -> SqliteConnection {
+    let mut db = connect(path).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(ddl(f.version)))
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let extra = match f.version {
+        ..=4 => "",
+        5..=7 => ", NULL",
+        _ => ", NULL, x''",
+    };
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO sessions VALUES (?, ?, ?, ?{extra})"
+    )))
+    .bind(f.dc)
+    .bind(f.address)
+    .bind(f.port)
+    .bind(f.key)
+    .execute(&mut db)
+    .await
+    .unwrap();
+    db
+}
+
+async fn native(dir: &Path) -> (i32, BTreeMap<i32, DcOption>, UpdatesState, store::Store) {
+    let store = store::open(dir, false).await.unwrap();
+    let home = store.home_dc_id().unwrap();
+    let mut dcs = BTreeMap::new();
+    for id in 1..=5 {
+        if let Some(dc) = store.dc_option(id).unwrap() {
+            dcs.insert(id, dc);
+        }
+    }
+    let state = store.updates_state().await.unwrap();
+    (home, dcs, state, store)
+}
+
+fn listing(dir: &Path) -> Vec<(OsString, Vec<u8>, std::time::SystemTime)> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_file())
+        .map(|p| {
+            let modified = p.metadata().unwrap().modified().unwrap();
+            (
+                p.file_name().unwrap().to_owned(),
+                fs::read(&p).unwrap(),
+                modified,
+            )
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+#[tokio::test]
+async fn every_schema_version_and_data_center_keeps_the_key_and_route() {
+    let root = tempfile::tempdir().unwrap();
+    let mut case = 0;
+    for version in 1..=8 {
+        for (dc, address, port) in [
+            (1, "149.154.175.53", 443),
+            (2, "149.154.167.51", 443),
+            (3, "149.154.175.100", 443),
+            (4, "149.154.167.91", 443),
+            (5, "91.108.56.130", 443),
+            (2, "2001:67c:4e8:f002::a", 443),
+            (2, "149.154.167.40", 80),
+        ] {
+            case += 1;
+            let key = random_key();
+            let source = root.path().join(format!("case{case}.session"));
+            telethon(
+                &source,
+                Fixture {
+                    version,
+                    dc,
+                    address,
+                    port,
+                    key: &key,
+                },
+            )
+            .await
+            .close()
+            .await
+            .unwrap();
+            let before = fs::read(&source).unwrap();
+            let dir = root.path().join(format!("case{case}"));
+            let imported = import(&source, &dir).await.unwrap();
+            assert_eq!(imported.dc_id, dc);
+            assert_eq!(imported.auth_key_id, key_id(&key));
+            assert!(!imported.update_state);
+            let (home, dcs, state, _store) = native(&dir).await;
+            assert_eq!(home, dc);
+            let option = &dcs[&dc];
+            assert_eq!(option.auth_key, Some(key));
+            assert_eq!(
+                grammers_crypto::AuthKey::from_bytes(option.auth_key.unwrap()).key_id(),
+                key_id(&key).to_le_bytes()
+            );
+            match address.parse::<IpAddr>().unwrap() {
+                IpAddr::V4(ip) => assert_eq!(option.ipv4, SocketAddrV4::new(ip, port as u16)),
+                IpAddr::V6(ip) => {
+                    assert_eq!(option.ipv6, SocketAddrV6::new(ip, port as u16, 0, 0));
+                    // IPv4 keeps grammers' known route to the same DC.
+                    assert_eq!(option.ipv4.port(), 443);
+                    assert!(!option.ipv4.ip().is_unspecified());
+                }
+            }
+            // Only the home DC carries a key. Test servers stay among test servers.
+            assert_eq!(dcs.values().filter(|d| d.auth_key.is_some()).count(), 1);
+            let test = address == "149.154.167.40";
+            assert_eq!(dcs.len(), 5);
+            if test {
+                assert_eq!(dcs[&1].ipv4, TEST_DCS[0].1);
+                assert_eq!(dcs[&3].ipv4, TEST_DCS[2].1);
+            } else {
+                assert_eq!(dcs[&1].ipv4.ip(), &Ipv4Addr::new(149, 154, 175, 53));
+            }
+            assert_eq!(state.pts, 0, "no update state means a fresh baseline");
+            assert_eq!(fs::read(&source).unwrap(), before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn update_state_and_channel_hashes_carry_over() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("acct.session");
+    let key = random_key();
+    let mut db = telethon(
+        &source,
+        Fixture {
+            version: 8,
+            dc: 4,
+            address: "149.154.167.91",
+            port: 443,
+            key: &key,
+        },
+    )
+    .await;
+    // Python's datetime.timestamp() stores a REAL date for the account row.
+    sqlx::raw_sql(
+        "INSERT INTO update_state VALUES (0, 1234, 56, 1700000000.75, 78);
+         INSERT INTO update_state VALUES (777, 90, 0, 1700000001, 0);
+         INSERT INTO update_state VALUES (888, 91, 0, 1700000001, 0);
+         INSERT INTO update_state VALUES (999, 0, 0, 1700000001, 0);
+         INSERT INTO entities VALUES (0, 4242, NULL, NULL, NULL, 1);
+         INSERT INTO entities VALUES (-1000000000777, 5555, 'chan', NULL, 'Channel', 1);
+         INSERT INTO entities VALUES (-1000000000999, 6666, NULL, NULL, NULL, 1);
+         INSERT INTO update_state VALUES (555, 12, 0, 1700000001, 0);
+         INSERT INTO entities VALUES (-100555, 4444, NULL, NULL, NULL, 1);",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+    let dir = root.path().join("acct");
+    let imported = import(&source, &dir).await.unwrap();
+    assert!(imported.update_state);
+    let (home, _, state, store) = native(&dir).await;
+    assert_eq!(home, 4);
+    assert_eq!(
+        (state.pts, state.qts, state.date, state.seq),
+        (1234, 56, 1_700_000_000, 78)
+    );
+    // 888 has no access hash and 999 no pts: grammers could not catch them up.
+    // 555 was marked the pre-1.24 way, as the text "-100555".
+    assert_eq!(
+        state.channels,
+        vec![
+            ChannelState { id: 555, pts: 12 },
+            ChannelState { id: 777, pts: 90 }
+        ]
+    );
+    let peer = store.peer(PeerId::channel(777).unwrap()).await.unwrap();
+    assert!(matches!(
+        peer,
+        Some(PeerInfo::Channel { id: 777, auth: Some(auth), kind: None }) if auth.hash() == 5555
+    ));
+    assert!(
+        store
+            .peer(PeerId::channel(888).unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // The resume path journals nothing and keeps the imported head.
+    assert!(store.pending().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn an_account_head_of_zero_takes_a_fresh_baseline() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("acct.session");
+    let key = random_key();
+    let mut db = telethon(
+        &source,
+        Fixture {
+            version: 4,
+            dc: 2,
+            address: "149.154.167.51",
+            port: 443,
+            key: &key,
+        },
+    )
+    .await;
+    sqlx::raw_sql("INSERT INTO update_state VALUES (777, 90, 0, 0, 0)")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    let dir = root.path().join("acct");
+    assert!(!import(&source, &dir).await.unwrap().update_state);
+    let (_, _, state, _store) = native(&dir).await;
+    assert_eq!(state, UpdatesState::default());
+}
+
+#[tokio::test]
+async fn a_key_still_in_the_write_ahead_log_is_imported_and_the_original_is_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let sessions = root.path().join("session");
+    fs::create_dir(&sessions).unwrap();
+    let source = sessions.join("telegram_backup.session");
+    let key = random_key();
+    let mut db = connect(&source).await;
+    sqlx::raw_sql("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(ddl(8)))
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sessions VALUES (2, '149.154.167.51', 443, ?, NULL, x'')")
+        .bind(&key[..])
+        .execute(&mut db)
+        .await
+        .unwrap();
+    // Keep the writer open, as a live 9.x container would: the key exists
+    // only in telegram_backup.session-wal.
+    let before = listing(&sessions);
+    assert!(
+        before
+            .iter()
+            .any(|(n, ..)| n == "telegram_backup.session-wal")
+    );
+    let dir = sessions.join("telegram_backup");
+    let imported = import_if_missing(&dir).await.unwrap().unwrap();
+    assert_eq!(imported.auth_key_id, key_id(&key));
+    assert_eq!(native(&dir).await.1[&2].auth_key, Some(key));
+    // Same files, same bytes, same times. Only the new store directory appeared.
+    assert_eq!(listing(&sessions), before);
+    let names: Vec<_> = fs::read_dir(&sessions)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| !n.to_string_lossy().starts_with("telegram_backup.session"))
+        .collect();
+    assert_eq!(names, ["telegram_backup"]);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn first_start_falls_back_like_9x_and_runs_once() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("telegram_backup");
+    // Nothing to import: no store and no error, so resume reports login.
+    assert_eq!(import_if_missing(&dir).await.unwrap(), None);
+    assert!(!dir.exists());
+    let [live, golden, snapshot] = telethon_files(&dir);
+    // The live file lost its key; the golden copy from the last verified
+    // connect still has one. The older snapshot must not win.
+    let key = random_key();
+    let stale = random_key();
+    for (path, key) in [
+        (&live, &[][..]),
+        (&golden, &key[..]),
+        (&snapshot, &stale[..]),
+    ] {
+        telethon(
+            path,
+            Fixture {
+                version: 7,
+                dc: 1,
+                address: "149.154.175.53",
+                port: 443,
+                key,
+            },
+        )
+        .await
+        .close()
+        .await
+        .unwrap();
+    }
+    let imported = import_if_missing(&dir).await.unwrap().unwrap();
+    assert_eq!(imported.auth_key_id, key_id(&key));
+    // Idempotent: a later start, or a manual import, never replaces the store.
+    let marker = fs::read(dir.join("session.sqlite")).unwrap();
+    assert_eq!(import_if_missing(&dir).await.unwrap(), None);
+    assert!(matches!(
+        import(&snapshot, &dir).await,
+        Err(Error::File(e)) if e.kind() == std::io::ErrorKind::AlreadyExists
+    ));
+    assert_eq!(fs::read(dir.join("session.sqlite")).unwrap(), marker);
+    assert_eq!(native(&dir).await.1[&1].auth_key, Some(key));
+    // No staging directory is left behind.
+    let leftovers = fs::read_dir(root.path())
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ta-")
+        })
+        .count();
+    assert_eq!(leftovers, 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_imported_store_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("acct");
+    let [source, ..] = telethon_files(&dir);
+    let key = random_key();
+    telethon(
+        &source,
+        Fixture {
+            version: 8,
+            dc: 2,
+            address: "149.154.167.51",
+            port: 443,
+            key: &key,
+        },
+    )
+    .await
+    .close()
+    .await
+    .unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+    import_if_missing(&dir).await.unwrap().unwrap();
+    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    for entry in fs::read_dir(&dir).unwrap() {
+        let mode = entry.unwrap().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+    }
+    assert_eq!(
+        source.metadata().unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+}
+
+#[tokio::test]
+async fn several_accounts_import_their_own_sessions() {
+    let root = tempfile::tempdir().unwrap();
+    let mut keys = Vec::new();
+    for (name, dc) in [
+        ("telegram_backup", 2),
+        ("telegram_backup_account2", 4),
+        ("custom", 5),
+    ] {
+        let key = random_key();
+        let [source, ..] = telethon_files(&root.path().join(name));
+        telethon(
+            &source,
+            Fixture {
+                version: 8,
+                dc,
+                address: "149.154.167.51",
+                port: 443,
+                key: &key,
+            },
+        )
+        .await
+        .close()
+        .await
+        .unwrap();
+        keys.push((name, dc, key));
+    }
+    for (name, dc, key) in keys {
+        let dir = root.path().join(name);
+        let imported = import_if_missing(&dir).await.unwrap().unwrap();
+        assert_eq!((imported.dc_id, imported.auth_key_id), (dc, key_id(&key)));
+        assert_eq!(native(&dir).await.1[&dc].auth_key, Some(key));
+    }
+}
+
+#[tokio::test]
+async fn unusable_files_are_refused_without_leaving_a_store() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("acct");
+    let source = root.path().join("source.session");
+    // Not SQLite at all.
+    fs::write(&source, b"not a database").unwrap();
+    assert!(matches!(
+        import(&source, &dir).await,
+        Err(Error::Invalid(_))
+    ));
+    fs::remove_file(&source).unwrap();
+    // A key of the wrong length.
+    telethon(
+        &source,
+        Fixture {
+            version: 8,
+            dc: 2,
+            address: "149.154.167.51",
+            port: 443,
+            key: &[7; 255],
+        },
+    )
+    .await
+    .close()
+    .await
+    .unwrap();
+    assert!(matches!(
+        import(&source, &dir).await,
+        Err(Error::Invalid(_))
+    ));
+    fs::remove_file(&source).unwrap();
+    // Two keyed rows leave the account ambiguous.
+    let mut db = telethon(
+        &source,
+        Fixture {
+            version: 8,
+            dc: 2,
+            address: "149.154.167.51",
+            port: 443,
+            key: &random_key(),
+        },
+    )
+    .await;
+    sqlx::query("INSERT INTO sessions VALUES (4, '149.154.167.91', 443, ?, NULL, x'')")
+        .bind(&random_key()[..])
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    assert!(matches!(
+        import(&source, &dir).await,
+        Err(Error::Invalid(_))
+    ));
+    fs::remove_file(&source).unwrap();
+    // A bad address or port.
+    for (address, port) in [
+        ("not-an-ip", 443),
+        ("149.154.167.51", 0),
+        ("149.154.167.51", 70000),
+    ] {
+        telethon(
+            &source,
+            Fixture {
+                version: 6,
+                dc: 2,
+                address,
+                port,
+                key: &random_key(),
+            },
+        )
+        .await
+        .close()
+        .await
+        .unwrap();
+        assert!(matches!(
+            import(&source, &dir).await,
+            Err(Error::Invalid(_))
+        ));
+        fs::remove_file(&source).unwrap();
+    }
+    // Logged out: Telethon writes an empty key.
+    telethon(
+        &source,
+        Fixture {
+            version: 8,
+            dc: 2,
+            address: "149.154.167.51",
+            port: 443,
+            key: &[],
+        },
+    )
+    .await
+    .close()
+    .await
+    .unwrap();
+    assert!(matches!(
+        import(&source, &dir).await,
+        Err(Error::Unauthorized)
+    ));
+    // No partial store, no staging leftovers.
+    assert!(!dir.exists());
+    let names: Vec<_> = fs::read_dir(root.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["source.session"]);
+}
+
+/// Sessions written by a real Telethon: run
+/// `python rust/crates/ta-telegram/tests/telethon_fixtures.py fixtures DIR`
+/// and set `TA_TELETHON_FIXTURES=DIR`. Skipped when unset.
+#[tokio::test]
+async fn sessions_written_by_telethon_round_trip() {
+    let Some(fixtures) = std::env::var_os("TA_TELETHON_FIXTURES") else {
+        eprintln!("TA_TELETHON_FIXTURES unset; skipping the Telethon round trip");
+        return;
+    };
+    let fixtures = PathBuf::from(fixtures);
+    let out = tempfile::tempdir().unwrap();
+    let mut checked = 0;
+    for entry in fs::read_dir(&fixtures).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let expect = flat_json(&fs::read_to_string(&path).unwrap());
+        let source = path.with_extension("session");
+        let before = fs::read(&source).unwrap();
+        let dir = out.path().join(path.file_stem().unwrap());
+        let imported = import(&source, &dir).await.unwrap();
+        assert_eq!(
+            i64::from(imported.dc_id),
+            expect["dc_id"],
+            "{}",
+            path.display()
+        );
+        assert_eq!(
+            imported.auth_key_id as i64,
+            expect["auth_key_id"],
+            "{}",
+            path.display()
+        );
+        let (home, dcs, state, _store) = native(&dir).await;
+        assert_eq!(i64::from(home), expect["dc_id"]);
+        assert_eq!(
+            grammers_crypto::AuthKey::from_bytes(dcs[&home].auth_key.unwrap()).key_id(),
+            (expect["auth_key_id"] as u64).to_le_bytes()
+        );
+        assert_eq!(i64::from(state.pts), expect["pts"]);
+        assert_eq!(
+            state.channels.len() as i64,
+            expect["channels"],
+            "{}",
+            path.display()
+        );
+        assert_eq!(fs::read(&source).unwrap(), before);
+        checked += 1;
+    }
+    assert!(checked > 0, "no fixtures in {}", fixtures.display());
+    eprintln!("checked {checked} Telethon sessions");
+}
+
+// The fixtures are flat objects of integers; avoid a JSON dependency.
+fn flat_json(text: &str) -> BTreeMap<String, i64> {
+    text.trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .split(',')
+        .filter(|pair| !pair.trim().is_empty())
+        .map(|pair| {
+            let (k, v) = pair.split_once(':').unwrap();
+            (
+                k.trim().trim_matches('"').to_owned(),
+                v.trim().parse().unwrap(),
+            )
+        })
+        .collect()
+}
+
+use crate::tl;
+
+/// A loopback data center that knows only the imported key. It decrypts each
+/// MTProto 2.0 packet with that key and answers the calls a resume makes, so
+/// the test proves the client reuses the key instead of logging in again.
+mod mock {
+    use super::*;
+    use crate::tl::{Identifiable, Serializable};
+    use grammers_mtproto::{
+        DequeBuffer,
+        transport::{self, Full, Transport},
+    };
+    use sha2::Sha256;
+    use std::sync::{Arc, Mutex};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
+    const RPC_RESULT: u32 = 0xf35c6d01;
+    const CONTAINER: u32 = 0x73f1f8dc;
+    const MSGS_ACK: u32 = 0x62d6b459;
+    const INVOKE_WITH_LAYER: u32 = 0xda9b0d0d;
+
+    #[derive(Default)]
+    pub(super) struct Seen {
+        pub key_ids: Vec<u64>,
+        /// Unencrypted packets: a client would send these to create a new key.
+        pub plain: usize,
+        pub requests: Vec<u32>,
+    }
+
+    #[derive(Clone)]
+    pub(super) enum Reply {
+        Authorized {
+            phone: &'static str,
+        },
+        /// The key is known but its login was ended (Settings > Devices).
+        Revoked,
+    }
+
+    pub(super) async fn start(key: [u8; 256], reply: Reply) -> (u16, Arc<Mutex<Seen>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let shared = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(serve(socket, key, reply.clone(), shared.clone()));
+            }
+        });
+        (port, seen)
+    }
+
+    fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        for part in parts {
+            hasher.update(part);
+        }
+        hasher.finalize().into()
+    }
+
+    // https://core.telegram.org/mtproto/description, x = 0 from the client.
+    fn aes(key: &[u8; 256], msg_key: &[u8], x: usize) -> ([u8; 32], [u8; 32]) {
+        let a = sha256(&[msg_key, &key[x..x + 36]]);
+        let b = sha256(&[&key[40 + x..76 + x], msg_key]);
+        let mut k = [0; 32];
+        let mut iv = [0; 32];
+        k[..8].copy_from_slice(&a[..8]);
+        k[8..24].copy_from_slice(&b[8..24]);
+        k[24..].copy_from_slice(&a[24..]);
+        iv[..8].copy_from_slice(&b[..8]);
+        iv[8..24].copy_from_slice(&a[8..24]);
+        iv[24..].copy_from_slice(&b[24..]);
+        (k, iv)
+    }
+
+    fn u32_at(b: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+    }
+
+    fn i64_at(b: &[u8], at: usize) -> i64 {
+        i64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+    }
+
+    fn config() -> Vec<u8> {
+        tl::enums::Config::Config(tl::types::Config {
+            default_p2p_contacts: false,
+            preload_featured_stickers: false,
+            revoke_pm_inbox: false,
+            blocked_mode: false,
+            force_try_ipv6: false,
+            date: 1_700_000_000,
+            expires: 1_900_000_000,
+            test_mode: true,
+            this_dc: 2,
+            dc_options: Vec::new(),
+            dc_txt_domain_name: String::new(),
+            chat_size_max: 200,
+            megagroup_size_max: 200_000,
+            forwarded_count_max: 100,
+            online_update_period_ms: 210_000,
+            offline_blur_timeout_ms: 5_000,
+            offline_idle_timeout_ms: 30_000,
+            online_cloud_timeout_ms: 300_000,
+            notify_cloud_delay_ms: 30_000,
+            notify_default_delay_ms: 1_500,
+            push_chat_period_ms: 60_000,
+            push_chat_limit: 2,
+            edit_time_limit: 172_800,
+            revoke_time_limit: i32::MAX,
+            revoke_pm_time_limit: i32::MAX,
+            rating_e_decay: 2_419_200,
+            stickers_recent_limit: 200,
+            channels_read_media_period: 604_800,
+            tmp_sessions: None,
+            call_receive_timeout_ms: 20_000,
+            call_ring_timeout_ms: 90_000,
+            call_connect_timeout_ms: 30_000,
+            call_packet_timeout_ms: 10_000,
+            me_url_prefix: String::new(),
+            autoupdate_url_prefix: None,
+            gif_search_username: None,
+            venue_search_username: None,
+            img_search_username: None,
+            static_maps_provider: None,
+            caption_length_max: 1024,
+            message_length_max: 4096,
+            webfile_dc_id: 4,
+            suggested_lang_code: None,
+            lang_pack_version: None,
+            base_lang_pack_version: None,
+            reactions_default: None,
+            autologin_token: None,
+        })
+        .to_bytes()
+    }
+
+    fn me(phone: &str) -> Vec<u8> {
+        let user = tl::types::User {
+            is_self: true,
+            contact: false,
+            mutual_contact: false,
+            deleted: false,
+            bot: false,
+            bot_chat_history: false,
+            bot_nochats: false,
+            verified: false,
+            restricted: false,
+            min: false,
+            bot_inline_geo: false,
+            support: false,
+            scam: false,
+            apply_min_photo: false,
+            fake: false,
+            bot_attach_menu: false,
+            premium: false,
+            attach_menu_enabled: false,
+            bot_can_edit: false,
+            close_friend: false,
+            stories_hidden: false,
+            stories_unavailable: false,
+            contact_require_premium: false,
+            bot_business: false,
+            bot_has_main_app: false,
+            bot_forum_view: false,
+            bot_forum_can_manage_topics: false,
+            bot_can_manage_bots: false,
+            bot_guestchat: false,
+            bot_guard: false,
+            bot_forum_sidebar: false,
+            id: 4242,
+            access_hash: Some(1),
+            first_name: Some("Synthetic".into()),
+            last_name: None,
+            username: None,
+            phone: Some(phone.into()),
+            photo: None,
+            status: None,
+            bot_info_version: None,
+            restriction_reason: None,
+            bot_inline_placeholder: None,
+            lang_code: None,
+            emoji_status: None,
+            usernames: None,
+            stories_max_id: None,
+            color: None,
+            profile_color: None,
+            bot_active_users: None,
+            bot_verification_icon: None,
+            send_paid_messages_stars: None,
+            linked_community_id: None,
+        };
+        vec![tl::enums::User::from(user)].to_bytes()
+    }
+
+    fn rpc_error(code: i32, message: &str) -> Vec<u8> {
+        tl::enums::RpcError::from(tl::types::RpcError {
+            error_code: code,
+            error_message: message.into(),
+        })
+        .to_bytes()
+    }
+
+    async fn serve(mut socket: TcpStream, key: [u8; 256], reply: Reply, seen: Arc<Mutex<Seen>>) {
+        let key_id = grammers_crypto::AuthKey::from_bytes(key).key_id();
+        let mut framing = Full::new();
+        let mut input = Vec::new();
+        let mut sent = 0i64;
+        loop {
+            let mut chunk = [0; 16 * 1024];
+            match socket.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => input.extend_from_slice(&chunk[..n]),
+            }
+            loop {
+                let offset = match framing.unpack(&mut input) {
+                    Ok(offset) => offset,
+                    Err(transport::Error::MissingBytes) => break,
+                    Err(_) => return,
+                };
+                let packet = input[offset.data_range.clone()].to_vec();
+                input.drain(..offset.next_offset);
+                let id = u64::from_le_bytes(packet[..8].try_into().unwrap());
+                seen.lock().unwrap().key_ids.push(id);
+                if id == 0 {
+                    seen.lock().unwrap().plain += 1;
+                    return;
+                }
+                if packet[..8] != key_id {
+                    return;
+                }
+                let msg_key = &packet[8..24];
+                let (k, iv) = aes(&key, msg_key, 0);
+                let mut plain = packet[24..].to_vec();
+                grammers_crypto::aes::ige_decrypt(&mut plain, &k, &iv);
+                assert_eq!(&sha256(&[&key[88..120], &plain])[8..24], msg_key);
+                let header = plain[..16].to_vec();
+                let len = u32_at(&plain, 28) as usize;
+                let body = &plain[32..32 + len];
+                let mut messages = Vec::new();
+                if u32_at(body, 0) == CONTAINER {
+                    let mut at = 8;
+                    for _ in 0..u32_at(body, 4) {
+                        let size = u32_at(body, at + 12) as usize;
+                        messages.push((i64_at(body, at), body[at + 16..at + 16 + size].to_vec()));
+                        at += 16 + size;
+                    }
+                } else {
+                    messages.push((i64_at(&plain, 16), body.to_vec()));
+                }
+                for (msg_id, body) in messages {
+                    let ctor = u32_at(&body, 0);
+                    let result = match ctor {
+                        MSGS_ACK => continue,
+                        INVOKE_WITH_LAYER => config(),
+                        _ => {
+                            seen.lock().unwrap().requests.push(ctor);
+                            match (&reply, ctor) {
+                                (Reply::Revoked, _) => rpc_error(401, "AUTH_KEY_UNREGISTERED"),
+                                (
+                                    Reply::Authorized { phone },
+                                    tl::functions::users::GetUsers::CONSTRUCTOR_ID,
+                                ) => me(phone),
+                                (_, tl::functions::updates::GetState::CONSTRUCTOR_ID) => {
+                                    tl::enums::updates::State::State(tl::types::updates::State {
+                                        pts: 77,
+                                        qts: 1,
+                                        date: 1_700_000_000,
+                                        seq: 1,
+                                        unread_count: 0,
+                                    })
+                                    .to_bytes()
+                                }
+                                _ => rpc_error(400, "MOCK_UNSUPPORTED"),
+                            }
+                        }
+                    };
+                    sent += 1;
+                    let mut out = header.clone();
+                    let server_id = (1_700_000_000i64 << 32) | (sent << 2) | 1;
+                    out.extend_from_slice(&server_id.to_le_bytes());
+                    out.extend_from_slice(&((sent as i32) * 2 + 1).to_le_bytes());
+                    let content = [
+                        &RPC_RESULT.to_le_bytes()[..],
+                        &msg_id.to_le_bytes(),
+                        &result,
+                    ]
+                    .concat();
+                    out.extend_from_slice(&(content.len() as i32).to_le_bytes());
+                    out.extend_from_slice(&content);
+                    let mut padding = 16 - out.len() % 16;
+                    if padding < 12 {
+                        padding += 16;
+                    }
+                    out.extend(std::iter::repeat_n(0u8, padding));
+                    let msg_key: [u8; 16] =
+                        sha256(&[&key[96..128], &out])[8..24].try_into().unwrap();
+                    let (k, iv) = aes(&key, &msg_key, 8);
+                    grammers_crypto::aes::ige_encrypt(&mut out, &k, &iv);
+                    let mut frame = DequeBuffer::with_capacity(out.len() + 24, 16);
+                    frame.extend_back(&key_id);
+                    frame.extend_back(&msg_key);
+                    frame.extend_back(&out);
+                    framing.pack(&mut frame);
+                    if socket.write_all(&frame[..]).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn mock_session(
+    root: &Path,
+    name: &str,
+    port: u16,
+    key: &[u8; 256],
+    pts: Option<i32>,
+) -> PathBuf {
+    let dir = root.join(name);
+    let [source, ..] = telethon_files(&dir);
+    let mut db = telethon(
+        &source,
+        Fixture {
+            version: 8,
+            dc: 2,
+            address: "127.0.0.1",
+            port: port.into(),
+            key,
+        },
+    )
+    .await;
+    if let Some(pts) = pts {
+        sqlx::query("INSERT INTO update_state VALUES (0, ?, 3, 1700000000, 4)")
+            .bind(pts)
+            .execute(&mut db)
+            .await
+            .unwrap();
+    }
+    db.close().await.unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn an_imported_session_resumes_against_a_data_center_that_knows_only_its_key() {
+    use tl::Identifiable;
+    let get_users = tl::functions::users::GetUsers::CONSTRUCTOR_ID;
+    let get_state = tl::functions::updates::GetState::CONSTRUCTOR_ID;
+    let root = tempfile::tempdir().unwrap();
+    for saved in [None, Some(50)] {
+        let key = random_key();
+        let (port, seen) = mock::start(key, mock::Reply::Authorized { phone: "15550100" }).await;
+        let dir = mock_session(root.path(), &format!("acct{port}"), port, &key, saved).await;
+        let [source, ..] = telethon_files(&dir);
+        let before = fs::read(&source).unwrap();
+        let account = crate::Account::resume(&dir, crate::Options::new(1), "+1 555 0100")
+            .await
+            .expect("an imported session resumes without a login");
+        let tl::enums::User::User(me) = account.me() else {
+            panic!("no account")
+        };
+        assert_eq!(me.phone.as_deref(), Some("15550100"));
+        account.shutdown().await.unwrap();
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.plain, 0, "no new key exchange");
+            assert!(!seen.key_ids.is_empty());
+            assert!(seen.key_ids.iter().all(|id| *id == key_id(&key)));
+            assert!(seen.requests.contains(&get_users));
+            // A carried-over head resumes catch-up; none takes a fresh baseline.
+            assert_eq!(seen.requests.contains(&get_state), saved.is_none());
+        }
+        let (home, dcs, state, _store) = native(&dir).await;
+        assert_eq!(home, 2);
+        assert_eq!(dcs[&2].auth_key, Some(key));
+        assert_eq!(state.pts, saved.unwrap_or(77));
+        assert_eq!(fs::read(&source).unwrap(), before);
+    }
+
+    // The configured phone still decides, as for any resume.
+    let key = random_key();
+    let (port, _) = mock::start(key, mock::Reply::Authorized { phone: "15550100" }).await;
+    let dir = mock_session(root.path(), "other", port, &key, None).await;
+    assert!(matches!(
+        crate::Account::resume(&dir, crate::Options::new(1), "15550199").await,
+        Err(Error::WrongAccount)
+    ));
+
+    // A login ended elsewhere fails closed, without a new key or a code.
+    let key = random_key();
+    let (port, seen) = mock::start(key, mock::Reply::Revoked).await;
+    let dir = mock_session(root.path(), "revoked", port, &key, None).await;
+    assert!(matches!(
+        crate::Account::resume(&dir, crate::Options::new(1), "15550100").await,
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(seen.lock().unwrap().plain, 0);
+}

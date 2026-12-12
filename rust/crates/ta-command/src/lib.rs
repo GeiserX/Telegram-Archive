@@ -9,7 +9,7 @@ mod environment;
 mod export;
 mod handlers;
 
-pub use args::{Cli, Command, Export, ExportChat, Format, Import, Merge, parse};
+pub use args::{AuthAction, Cli, Command, Export, ExportChat, Format, Import, Merge, parse};
 pub use environment::Environment;
 pub use export::{Html, Window};
 pub use handlers::{Context, Failure, Handlers, MediaReport, Result as HandlerResult};
@@ -82,7 +82,10 @@ fn startup(
     }
     // These modules invoke main directly and do not parse argv.
     let cmd = match module {
-        "setup_auth" => Command::Auth { qr: false },
+        "setup_auth" => Command::Auth {
+            qr: false,
+            action: None,
+        },
         "telegram_backup" => Command::Backup,
         "scheduler" => Command::Schedule,
         "listener" => Command::Listener,
@@ -278,7 +281,11 @@ async fn dispatch(
     };
     match cmd {
         Command::Config => Ok(()),
-        Command::Auth { qr } => handlers.auth(ctx, qr).await,
+        Command::Auth {
+            action: Some(AuthAction::ImportTelethon { from, account }),
+            ..
+        } => handlers.import_telethon(ctx, from, account).await,
+        Command::Auth { qr, action: None } => handlers.auth(ctx, qr).await,
         Command::Backup => handlers.backup(ctx).await,
         Command::Schedule => handlers.schedule(ctx).await,
         Command::Listener => handlers.listener(ctx).await,

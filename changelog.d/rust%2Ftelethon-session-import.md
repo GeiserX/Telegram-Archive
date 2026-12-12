@@ -1,0 +1,1 @@
+- Keep each 9.x login when moving to the Rust port. The first start reads the existing Telethon session file and leaves it unchanged, so going back to 9.14.2 still works. `auth import-telethon --from <file>` does the same by hand.

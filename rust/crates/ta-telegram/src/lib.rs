@@ -10,6 +10,7 @@ mod pages;
 mod retry;
 pub use retry::{Backoff, Retry};
 mod store;
+pub mod telethon;
 mod updates;
 
 pub use account::{Account, Options, Prompt};

@@ -297,6 +297,24 @@ async fn interactive<L: Login, F: Future<Output = Option<String>>>(
     Err(Error::Attempts)
 }
 
+// One line per import, without key material or the phone number. 9.x logs
+// the same session file name at startup.
+async fn adopt_telethon(dir: &Path) -> Result<()> {
+    if let Some(imported) = crate::telethon::import_if_missing(dir).await? {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy();
+        let state = if imported.update_state {
+            "with its update state"
+        } else {
+            "without saved update state"
+        };
+        eprintln!(
+            "Imported the 9.x Telethon session of {name} (data center {}, {state}). The Telethon file is unchanged.",
+            imported.dc_id
+        );
+    }
+    Ok(())
+}
+
 // A silent peer must not delay reporting a rejected identity indefinitely.
 async fn reject_login(error: Error, sign_out: impl Future) -> Error {
     if matches!(error, Error::WrongAccount) {
@@ -397,7 +415,10 @@ impl Account {
         code_hash(reply)
     }
 
-    /// Resume only. An unauthorized store never triggers a new code.
+    /// Resume only. An unauthorized store never triggers a new code. On the
+    /// first start after an upgrade from 9.x, a missing store is imported once
+    /// from the Telethon session beside it (`<dir>.session`), which is left
+    /// untouched. The phone check below still applies to the imported login.
     pub async fn resume(dir: &Path, options: Options, phone: &str) -> Result<Self> {
         let mut account = Self::start(dir, options, phone, false).await?;
         account.verify(phone).await?;
@@ -412,6 +433,9 @@ impl Account {
             return Err(Error::Invalid("API ID"));
         }
         options.validate_proxy()?;
+        if !fresh {
+            adopt_telethon(dir).await?;
+        }
         let session = Arc::new(crate::store::open(dir, fresh).await?);
         let routing = Arc::downgrade(&session);
         let bridge = options
