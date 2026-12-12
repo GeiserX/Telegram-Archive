@@ -379,6 +379,43 @@ class TestBackupCheckpointing(unittest.TestCase):
         msg.action = None
         return msg
 
+    def test_page_receipts_survive_slow_first_message_and_batch_boundaries(self):
+        from telethon.requestiter import RequestIter
+
+        messages = [self._make_message(i) for i in range(1, 5)]
+        start = datetime(2026, 9, 1, 12, 0)
+        later = datetime(2026, 9, 1, 12, 5)
+        clock = [start]
+
+        class Pages(RequestIter):
+            async def _load_next_chunk(self):
+                if self.left == 4:
+                    self.buffer.extend(messages[:3])
+                    return False
+                self.buffer.append(messages[3])
+                return True
+
+        async def slow(message, chat):
+            clock[0] = later
+            return {"id": message.id, "chat_id": chat, "reactions": [], "_reactions_observed_at": clock[0]}
+
+        self.backup.client.iter_messages = lambda *_args, **_kwargs: Pages(self.backup.client, limit=4)
+        self.backup._process_message = slow
+        self.backup._sync_pinned_messages = AsyncMock()
+        for gap in (False, True):
+            self.backup._commit_batch = AsyncMock()
+            clock[0] = start
+            with (
+                self.subTest(gap=gap),
+                unittest.mock.patch("telegram_archive.telegram_backup.utcnow_naive", side_effect=lambda: clock[0]),
+            ):
+                if gap:
+                    self._run(self.backup._fill_gap_range(self._make_dialog().entity, 100, 0, 5))
+                else:
+                    self._run(self.backup._backup_dialog(self._make_dialog(), 100))
+                rows = [row for call in self.backup._commit_batch.await_args_list for row in call.args[0]]
+                self.assertEqual([row["_reactions_observed_at"] for row in rows], [start, start, start, later])
+
     def test_checkpoint_after_every_batch(self):
         """With checkpoint_interval=1, sync_status updates after every batch."""
         messages = [self._make_message(i) for i in range(1, 5)]
