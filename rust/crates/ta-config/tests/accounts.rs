@@ -499,6 +499,15 @@ fn account_path_aliases_and_whitelist_overrides() {
         env.insert("TG_ACCOUNT_2_SESSION_NAME", two);
         assert!(Config::from_map(&env).is_err(), "{one} and {two}");
     }
+    // A trailing separator would put Telethon's file inside a directory.
+    env.insert("TG_ACCOUNT_1_SESSION_NAME", ".session/");
+    env.insert("TG_ACCOUNT_2_SESSION_NAME", ".session/.session.session");
+    assert!(Config::from_map(&env).is_err());
+    env.insert("TG_ACCOUNT_1_SESSION_NAME", "one/");
+    env.insert("TG_ACCOUNT_2_SESSION_NAME", "two");
+    assert!(Config::from_map(&env).is_err());
+    assert!(Config::from_map([("SESSION_NAME", "work/")]).is_err());
+    assert!(Config::from_map([("SESSION_NAME", "work")]).is_ok());
     // A dot-only name keeps its store at `<name>.store`.
     env.insert("TG_ACCOUNT_1_SESSION_NAME", ".session");
     env.insert("TG_ACCOUNT_2_SESSION_NAME", ".session.store");
