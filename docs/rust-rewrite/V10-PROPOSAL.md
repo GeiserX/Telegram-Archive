@@ -19,7 +19,7 @@ A file would fix none of these. It would also hurt the users with the least room
 
 What changes in v10:
 
-1. **The compose file stops restating settings.** Both services read env files. Telegram credentials go in `telegram.env`, which only the backup reads. The viewer mounts only `./data/backups`, so it never sees the Telegram session files.
+1. **The compose file stops restating settings.** The backup reads both environment files. Compose passes only registry-approved names from the project environment to the viewer. Telegram credentials go in `telegram.env`, which only the backup reads. The viewer mounts only `./data/backups`, so it never sees the Telegram session files.
 2. **9.x settings keep working.** v10 translates every 9.x name in memory on every start, prints one grouped report of what it translated, and writes nothing. Old names are removed in v11.
 3. **The image accepts the 9.x command lines.** `python -m telegram_archive schedule`, `uvicorn …` and the other forms in every existing compose file map to the new binary. Without this, every stock install crash-loops on upgrade.
 4. **One parser per type, and every problem at once.** Each error names the variable, says what is wrong and says what to write. Whatever started on 9.x still starts, with a warning. The one exception is a security switch whose meaning would silently flip.
@@ -91,7 +91,7 @@ None of these needs a configuration file to fix. Each needs better delivery, par
 Low to high:
 
 1. Built-in defaults.
-2. Native installs only: `./.env` in the working directory, or `--env-file PATH`. It never overrides the process environment. This replaces the 9.x walk-up from the package directory, which never looks in the working directory. Containers skip this step.
+2. Native installs use an explicit `--env-file PATH` or `./.env`. Process values still win. In 10.x, also look for the 9.x checkout root above the executable and working directory, identified by `telegram_archive/config.py` and `pyproject.toml`. If its `.env` differs from the selected file, name the skipped path in the startup report and in `config check`. When neither file is found, warn native users to specify the old checkout's absolute path. A binary installed elsewhere cannot discover an unrelated checkout. An explicit path disables discovery. Containers skip discovery entirely.
 3. The process environment. In Docker this is everything compose delivers through `env_file:` and `environment:`.
 4. `NAME_FILE` for a setting that allows it. The value is the file's content.
 5. Command-line flags of the command that runs.
@@ -181,7 +181,11 @@ Fix .env, run `telegram-archive config check`, then `docker compose up -d`.
 
 Secret values never appear in a message. Phone numbers are masked (`+34•••••994`).
 
-**Same database check.** The most reported failure is a viewer that opens a different database from the backup (#10, [#144](https://github.com/GeiserX/Telegram-Archive/issues/144)). The backup writes a non-secret identity of the database it opened to `app_settings`: the kind, the SQLite path or the PostgreSQL host and name, and the schema revision. The viewer compares that with its own choice. On a mismatch it says so at startup and in `config check`, instead of showing an empty archive.
+**Same database check.** A viewer can open a different database and display an empty archive ([#144](https://github.com/GeiserX/Telegram-Archive/issues/144)). The backup publishes its database identity independently in `BACKUP_PATH/.telegram-archive-database.json`, on the archive mount both containers share. After checking the schema it atomically replaces that file with the database kind, absolute SQLite path or PostgreSQL host, port and database name, and schema revision. Never write a URL, user, password or connection options. A failed publication warns and leaves capture running.
+
+The viewer reads that file at startup and compares it with the database it opened. A mismatch names the settings and mount to check. If the file is missing, unreadable or malformed, report that the backup location could not be verified. A missing marker does not establish that the viewer opened the wrong archive. The last successful publication can be stale after a move. Restart the backup first and compare again. The marker is advisory and never selects an archive.
+
+`config check` reads only the file and compares the configured target and expected revision 044 offline. It never opens a database. Test two different databases under one archive mount, a copied archive, a missing marker and a read-only directory. No configuration command may create or replace the marker.
 
 ### Commands
 
@@ -195,7 +199,7 @@ telegram-archive config docs
 
 - **`config check`** validates the settings of that container's role and prints the report. Exit 0 means valid, warnings included. 1 means errors. 2 means a command-line mistake. `--strict` turns warnings into errors. `--for 9` lists the v10-only settings that would stop a rollback to 9.14.2, such as a `_FILE` setting.
 - **`config show`** prints the effective settings and where each came from. It shows values that differ from the default, and `--all` shows every setting. Secrets show `<set>` and their source. Lists show a count. With invalid input it prints the errors and withholds the settings.
-- **`config migrate`** prints a cleaned `.env` and `telegram.env` to standard output: renames applied, ignored names removed, values equal to the default removed, grouped and commented. It never writes a file.
+- **`config migrate`** prints two templates on standard output. It applies renames, omits ignored and default settings, and groups the rest by purpose. It prints only commented placeholders for inline secrets and file inputs. In a private editor, move each original secret line to the indicated file, or put its value in a protected file and supply the matching `NAME_FILE` path. Keep paths to mounted files valid inside the relevant container. The command never prints secret values or writes files.
 - **`config docs`** prints the reference page from the table, so `docs/reference/environment-variables.md` is generated and cannot drift.
 
 None of these creates a directory, connects to a database, opens a session, contacts Telegram or creates a secret. Two defects in the current Rust branches break this rule, and we fix them first:
@@ -218,6 +222,7 @@ Each start prints one report after logging is set up. In 9.x a startup summary o
 
 ```text
 config: 9.x settings found. Everything below still works in 10.x; old names stop working in 11.0.
+  warning   Skipped /old/checkout/.env. Use --env-file /old/checkout/.env to select it.
   renamed   INCLUDE_CHAT_IDS -> GLOBAL_INCLUDE_CHAT_IDS (value kept)
   renamed   DATABASE_DIR=/data/db -> write DB_PATH=/data/db/telegram_backup.db
             (DB_PATH=/data/backups/telegram_backup.db is ignored while DATABASE_DIR is set, as in 9.x)
@@ -345,9 +350,7 @@ TELEGRAM_PHONE=+15551234567
 VIEWER_USERNAME=admin
 VIEWER_PASSWORD=choose-a-long-password
 VIEWER_TIMEZONE=Europe/London
-# Any setting from the reference works here. Lists may span lines:
-# GROUPS_INCLUDE_CHAT_IDS="-1001234567890
-#   -1009876543210"
+# Only shared and viewer settings belong here. Put backup secrets in telegram.env.
 ```
 
 ```yaml
@@ -366,17 +369,27 @@ services:
     env_file:
       - { path: .env, required: false }
       - { path: telegram.env, required: false }
+    environment:
+      VIEWER_HOST: telegram-viewer
+      VIEWER_PORT: "8000"
     volumes: ["./data:/data"]
 
   telegram-viewer:
     <<: *hardening
     image: drumsergio/telegram-archive-viewer:10.0.0
     ports: ["127.0.0.1:8000:8000"]
-    env_file: [{ path: .env, required: false }]
+    environment:  # generated viewer allowlist, abridged
+      VIEWER_HOST: 0.0.0.0
+      VIEWER_PORT: "8000"
+      VIEWER_USERNAME:
+      VIEWER_PASSWORD:
+      VIEWER_TIMEZONE:
     volumes: ["./data/backups:/data/backups"]   # the archive only, never the sessions
 ```
 
-No `command:` (each image has its default), no restated defaults, no allowlist. First run: `mkdir -p data/backups data/session && sudo chown -R 1000:1000 data`, then `docker compose run --rm telegram-backup auth`, then `docker compose up -d`.
+Each image supplies its own command. The two address pairs describe the Compose network. The backup sends SQLite updates to `telegram-viewer:8000`. The viewer listens on `0.0.0.0:8000`. The generated viewer list includes shared settings, viewer settings and their supported file inputs. Empty YAML entries pass through only supplied project values. CI compares this list with the registry, renders the two services with synthetic settings and checks their delivered environments.
+
+On first run, create `data/backups` and `data/session` for UID 1000, run `docker compose run --rm telegram-backup auth`, then `docker compose up -d`.
 
 #### Two accounts, PostgreSQL, secrets in files, today (9.14.2)
 
@@ -437,6 +450,9 @@ services:
     env_file:
       - { path: .env, required: false }
       - { path: telegram.env, required: false }
+    environment:
+      VIEWER_HOST: telegram-viewer
+      VIEWER_PORT: "8000"
     secrets: [tg1_hash, tg2_hash, pg_password]
     volumes: ["./data:/data"]
     depends_on: [postgres]
@@ -445,7 +461,16 @@ services:
     <<: *hardening
     image: drumsergio/telegram-archive-viewer:10.0.0
     ports: ["127.0.0.1:8000:8000"]
-    env_file: [{ path: .env, required: false }]
+    environment:  # generated viewer allowlist, abridged
+      VIEWER_HOST: 0.0.0.0
+      VIEWER_PORT: "8000"
+      DB_TYPE:
+      POSTGRES_HOST:
+      POSTGRES_USER:
+      POSTGRES_DB:
+      POSTGRES_PASSWORD_FILE:
+      VIEWER_USERNAME:
+      VIEWER_PASSWORD_FILE:
     secrets: [pg_password, viewer_password]
     volumes: ["./data/backups:/data/backups"]
     depends_on: [postgres]
@@ -466,7 +491,7 @@ secrets:
   viewer_password: { file: ./secrets/viewer_password }
 ```
 
-The viewer's `secrets:` list cannot include a Telegram hash by accident, and it does not mount the sessions. That replaces the hand-kept allowlist of 9.x. The backup reads `VIEWER_PASSWORD_FILE` from `.env` but never opens it, because only the viewer uses that setting.
+The viewer mounts only its own and shared secrets. Its generated environment list excludes backup-only names even when a legacy `.env` contains them. The backup sees the viewer password file setting but never opens it.
 
 ## Migration
 
@@ -478,7 +503,9 @@ The viewer's `secrets:` list cannot include a Telegram hash by accident, and it 
 4. Existing Telegram logins are imported, and the old session files stay as they were (item 5).
 5. The database schema stays at revision 044 (item 2), so 9.14.2 can still open the archive.
 
-**Adopting the new compose file is optional and separate.** `config migrate` prints the cleaned `.env` and `telegram.env`. The user compares `config show` before and after, then switches.
+**Adopting the new compose file is optional and separate.** Run `config migrate` on the backup. Move all `TELEGRAM_*`, `TG_ACCOUNT_*`, proxy credentials, transcription provider keys and backup webhook secrets to `telegram.env`. Put only shared and viewer settings in `.env`. Fill the commented placeholders privately before switching. Compare `config show` and run `config check` in each container. Test the viewer environment with an unsplit 9.x file and verify that even then no backup-only name or file reference reaches it.
+
+For native installs starting outside the old checkout, use `--env-file /path/to/checkout/.env` before the command. Check the reported source before enabling scheduled runs. A warning about a skipped checkout file applies to optional settings too.
 
 **Upgrade both containers together.** Stop both, change both tags, start both. A v10 backup with a 9.x viewer, or the reverse, is not supported. They share one database, one push secret and one push endpoint.
 
@@ -852,9 +879,9 @@ One row per name or pattern on `main` (9.14.2). "First read at" is the first pla
 | VERIFY_MEDIA | bool | `false` | backup | telegram_archive/config.py:1023 | env reference | — |
 | VIEWER_CHAT_BACKGROUND | str | empty, the theme's own wallpaper | viewer | telegram_archive/web/main.py:823 | env reference | — |
 | VIEWER_DEFAULT_THEME | str | empty, Match system | viewer | telegram_archive/web/main.py:822 | env reference | — |
-| VIEWER_HOST | str | `localhost`; compose: `telegram-viewer` | backup | telegram_archive/realtime.py:245 | env reference | CONFLICT |
+| VIEWER_HOST | str | `localhost`; compose destination `telegram-viewer`, bind `0.0.0.0` | both | telegram_archive/realtime.py:245 | env reference | CONFLICT |
 | VIEWER_PASSWORD | str | empty | viewer | telegram_archive/web/main.py:835 | env reference | SECRET, CONFLICT |
-| VIEWER_PORT | int | `8080`; compose: `8000` | backup | telegram_archive/realtime.py:246 | env reference | CONFLICT |
+| VIEWER_PORT | int | `8080`; compose destination and bind `8000` | both | telegram_archive/realtime.py:246 | env reference | CONFLICT |
 | VIEWER_TIMEZONE | str | `Europe/Madrid` | viewer | telegram_archive/config.py:1261 | env reference | — |
 | VIEWER_USERNAME | str | empty | viewer | telegram_archive/web/main.py:834 | env reference | CONFLICT |
 | WHITELIST_RESOLVE_DIALOG_LIMIT | int | `1000` | backup | telegram_archive/config.py:858 | env reference | — |
