@@ -5,6 +5,8 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sqlx::AssertSqlSafe;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod guard;
+
 const GRANTS: [&str; 4] = [
     "viewer_accounts",
     "viewer_sessions",
@@ -141,20 +143,12 @@ impl Session<'_> {
             if unsafe_layout {
                 return Err(Error::Legacy);
             }
-            let indexes: Vec<String> = sqlx::query_scalar(
-                "SELECT name FROM main.sqlite_schema
-                WHERE type='index' AND sql IS NOT NULL",
-            )
-            .fetch_all(&mut **c)
+            guard::indexes(c).await?;
+            guard::table_rules(c, |table| {
+                table != "accounts"
+                    && core(include_str!("../sql/sqlite_core.sql")).any(|(name, _)| name == table)
+            })
             .await?;
-            if indexes.iter().any(|i| {
-                i != "idx_messages_chat_id"
-                    && !include_str!("../sql/indexes.sql")
-                        .lines()
-                        .any(|l| l.split_ascii_whitespace().nth(5) == Some(i))
-            }) {
-                return Err(Error::Legacy);
-            }
         }
         if schema.has_table("accounts") {
             // A viewer may have created an empty registry. Never guess which
@@ -187,8 +181,9 @@ impl Session<'_> {
                 UPDATE reactions SET user_id=NULL WHERE user_id IS NOT NULL
                 AND NOT EXISTS (SELECT 1 FROM users WHERE id=reactions.user_id)").await?;
         }
-        if rev < "013" || schema.revision.is_none() && rev == "013" {
-            // A single converted row can make an unstamped archive look like 013.
+        if rev < "013" || schema.revision.is_none() {
+            // An unstamped revision is an estimate. Converted rows or later
+            // columns say nothing about the remaining paths, so check them.
             let sql = include_str!("../sql/paths.sql");
             if sqlite {
                 self.run(sql).await?;

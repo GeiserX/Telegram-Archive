@@ -132,6 +132,7 @@ def exercise(directory, sqlite_only):
     (directory / "fixture-marker").write_text("\n".join((*NAMES[:-1], *LEGACY)))
     if not sqlite_only:
         run("cargo", "test", "--test", "pg_keys", "--", "--ignored")
+        run("cargo", "test", "--test", "paths", "--", "--ignored")
     run("cargo", "test", "--test", "differential", "--", "--ignored")
     for urls in databases:
         expected = parity["_snapshot"](urls["alembic"])
