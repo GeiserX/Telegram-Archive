@@ -89,6 +89,26 @@ async def _reconcile(adapter, observed: list[tuple[str, int]], message_id: int =
 
 
 class TestTheHistoryKeepsEveryState:
+    async def test_debounced_receipt_never_advances_to_flush_time(self, real_adapter):
+        await _seed(real_adapter, 1)
+        key = f"reaction_observed_us:1:{CHAT_ID}:1"
+
+        async def flush(minute, count):
+            return await real_adapter.reconcile_reactions(
+                1, CHAT_ID, [{"emoji": "👍", "count": count}], account_id=1, source="listener", observed_at=_at(minute)
+            )
+
+        with patch("telegram_archive.db.adapter.utcnow_naive", return_value=_at(9)):
+            assert await flush(1, 3) == "reconciled"
+            assert await flush(2, 3) == "noop"
+            micros = (_at(2) - datetime(1970, 1, 1)) // timedelta(microseconds=1)
+            assert await real_adapter.get_metadata(key) == str(micros)
+            assert await flush(1, 1) == "noop"
+            assert await flush(3, 2) == "reconciled"
+            assert await flush(2, 3) == "noop"
+        assert await real_adapter.get_metadata(key) is None
+        assert [(row[1], row[3]) for row in await _history(real_adapter)] == [(3, _at(1)), (2, _at(3))]
+
     async def test_listener_confirmation_orders_native_pages_without_inventing_history(self, real_adapter, clock):
         await _seed(real_adapter, 1)
         key = f"reaction_observed_us:1:{CHAT_ID}:1"
