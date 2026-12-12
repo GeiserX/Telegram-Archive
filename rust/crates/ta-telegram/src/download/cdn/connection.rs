@@ -460,6 +460,15 @@ t6N/byY9Nw9p21Og3AoXSL2q/2IJ1WRUhebgAdGVMlV1fkuOQoEzR7EdpqtQD9Cs
         assert!(address(&[route(true)], 7).is_err());
         assert_eq!(address(&[route(true)], 6).unwrap().port(), 443);
         assert!(public_key("invalid").is_none());
+        // A 2047-bit modulus occupies the same number of octets and limbs.
+        let mut short = [0xab; 256];
+        short[0] = 0x7f;
+        let short = PublicKey::new(
+            BoxedUint::from_be_slice(&short, 2048).unwrap(),
+            BoxedUint::from(65537u32),
+        )
+        .unwrap();
+        assert!(public_key(&short.to_pkcs1_pem(LineEnding::LF).unwrap()).is_none());
         let n = BoxedUint::from_be_slice(&[0xab; 256], 2048).unwrap();
         let key = PublicKey::new(n, BoxedUint::from(65537u32)).unwrap();
         let pem = key.to_pkcs1_pem(LineEnding::LF).unwrap();
