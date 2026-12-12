@@ -17376,12 +17376,39 @@
                             ? await filteredArrivalGap(latestMessages, myVersion, topicId, deferred) : []
                         if (!gap || chatVersion !== myVersion || activeTopicId() !== topicId ||
                             viewingPinnedWindow.value || messageFilterOn() || messageSearchActive()) return
+                        // A filtered page cannot distinguish a hidden jump target from
+                        // a hard deletion missed while disconnected. Read one unfiltered
+                        // window for all missing jump rows, scoped to the same topic.
+                        // Its contents are only evidence of existence, never new arrivals.
+                        const latestIds = new Set(latestMessages.map(messageIdKey).filter(Boolean))
+                        const jumped = sortedLoadedMessages().slice(0, 50).filter(m =>
+                            explicitJumpRows.has(m) && !latestIds.has(messageIdKey(m)))
+                        const vanished = new Set()
+                        if (jumped.length) {
+                            let visible = latestMessages
+                            if (viewerFilterParams()) {
+                                const url = refreshUrl.replace(viewerFilterParams(), '')
+                                const check = await fetch(url, { credentials: 'include' })
+                                visible = check.ok ? await check.json() : null
+                                if (chatVersion !== myVersion || activeTopicId() !== topicId ||
+                                    viewingPinnedWindow.value || messageFilterOn() || messageSearchActive()) return
+                            }
+                            if (Array.isArray(visible)) {
+                                const ids = new Set(visible.map(messageIdKey))
+                                const oldest = oldestMessageFrom(visible)
+                                for (const row of jumped) {
+                                    if (!ids.has(messageIdKey(row)) &&
+                                        (visible.length < 50 || (oldest && compareMessagesDesc(row, oldest) <= 0))) {
+                                        vanished.add(row)
+                                    }
+                                }
+                            }
+                        }
                         if (deferred && deferredArrival === deferred) deferredArrival = null
                         syncPendingMediaNotice(res)
 
                         // NOTE: keep everything from here to the mutations synchronous (no await)
                         // — it must operate on one consistent messages.value snapshot.
-                        const latestIds = new Set(latestMessages.map(messageIdKey).filter(Boolean))
                         const existingIds = new Set(messages.value.map(messageIdKey).filter(k => k != null))
 
                         // Find new messages (in server response but not in our view)
@@ -17410,6 +17437,9 @@
                             .filter(m => !latestIds.has(messageIdKey(m)) && !explicitJumpRows.has(m))
                             .map(messageIdKey)
 
+                        for (const row of vanished) {
+                            if (messages.value.includes(row)) deletedIds.push(messageIdKey(row))
+                        }
                         // Remove deleted messages
                         if (deletedIds.length > 0) {
                             const deletedSet = new Set(deletedIds)
