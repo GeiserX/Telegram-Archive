@@ -1,0 +1,1 @@
+- Propose the configuration system and the breaking changes for v10.0.0, with an automatic migration from 9.x. Nothing changes in the shipped applications.
