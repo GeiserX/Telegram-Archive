@@ -293,9 +293,21 @@ impl Store {
 
     // Only retire heads the relay actually adopted. A failed seed can
     // leave additional guards which must still rewind on the next open.
-    pub(crate) async fn finish_startup(&self, account: bool, ids: &[i64]) -> Result<()> {
+    pub(crate) async fn finish_startup(
+        &self,
+        account: bool,
+        ids: &[i64],
+        captured: usize,
+    ) -> Result<()> {
         let mut db = self.db.lock().await;
         let mut tx = db.begin().await?;
+        if captured == 0 {
+            // An empty relay cannot strand an update for an unseen channel.
+            // Only a channel list can resolve an earlier interruption.
+            sqlx::query("DELETE FROM startup_guard WHERE kind = 'discovering'")
+                .execute(&mut *tx)
+                .await?;
+        }
         if account {
             sqlx::query("DELETE FROM startup_guard WHERE kind = 'account'")
                 .execute(&mut *tx)
