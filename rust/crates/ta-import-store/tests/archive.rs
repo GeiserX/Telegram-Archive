@@ -51,7 +51,7 @@ const EXPORT: &str = r#"{
   "chats":{"list":[
     {"id":4,"type":"personal_chat","name":"First","messages":[{"id":1,"date_unixtime":"3"}]},
     {"id":5,"type":"private_group","name":"Group","messages":[
-      {"id":1,"from_id":"user9","from":" One ","date_unixtime":"0","text":"café","file":"file.bin","mime_type":"test/data","width":34},
+      {"id":1,"from_id":"user9","from":" One ","date_unixtime":"0","text":"café","file":"file.bin","mime_type":"test/data","width":34,"height":22,"duration_seconds":8},
       {"id":2,"from_id":"user8","from":"Two","date_unixtime":"3","text":"second"},
       {"id":3,"date_unixtime":"4","text":"third"},
       {"id":4,"date_unixtime":"5","text":"fourth"}
@@ -148,7 +148,7 @@ async fn exercise(url: &str) {
 
     run!(db, "UPDATE messages SET is_pinned=1,is_deleted=1,reply_to_top_id=7,reply_to_msg_id=6,
             edit_date='1970-01-01 00:00:01.000000',edit_hide=1,
-            raw_data='{\"entities\":[{\"type\":\"bold\"}],\"rich_message\":{\"a\":1},\"poll\":{\"id\":3},\"obsolete\":true}'
+            raw_data='{\"entities\":[{\"type\":\"bold\"}],\"rich_message\":{\"a\":1},\"poll\":{\"id\":3},\"grouped_id\":123}'
             WHERE account_id=2 AND chat_id=-5 AND id=1;
         UPDATE users SET last_name='Kept',username='original' WHERE id=8;
         UPDATE media SET content_hash='keep',telegram_file_id='opaque',skip_reason='oversize' WHERE account_id=2;
@@ -166,7 +166,7 @@ async fn exercise(url: &str) {
         (summary.total_media, summary.details[0].skipped_media),
         (1, 1)
     );
-    assert!(!root.join("-5/import_-5_2_file.bin").exists());
+    assert!(!root.join("account_2_-5/import_-5_2_file.bin").exists());
     type Current = (
         String,
         String,
@@ -190,11 +190,11 @@ async fn exercise(url: &str) {
         (
             current.2, current.3, current.4, current.5, current.6, current.7, current.8
         ),
-        (None, None, 7, 1, 1, 1, None)
+        (Some(9), Some(6), 7, 1, 1, 1, None)
     );
     assert_eq!(
         serde_json::from_str::<Value>(&current.9).unwrap(),
-        json!({"poll":{"id":3},"forward_from_name":"source"})
+        json!({"poll":{"id":3},"forward_from_name":"source","grouped_id":123})
     );
     let (poll,): (String,) = one!(
         db,
@@ -257,6 +257,18 @@ async fn exercise(url: &str) {
         assert_eq!(loaded.width, Some(34));
         assert_eq!(loaded.mime_type.as_deref(), Some("test/data"));
         assert!(loaded.download_date.is_some());
+        assert_eq!((loaded.height, loaded.duration), (Some(22), Some(8)));
+        // Simulate another writer committing between preflight and publish.
+        assert!(store.media_rows(key, 3).unwrap().is_empty());
+        let mut competing = loaded.clone();
+        competing.message_id = 3;
+        competing.id = "-5_3_document".into();
+        store.upsert_media(key, competing.clone()).unwrap();
+        competing.id = "import_-5_3".into();
+        assert!(!store.publish_media(key, competing).unwrap());
+        let rows = store.media_rows(key, 3).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "-5_3_document");
         assert!(
             !store
                 .has_messages(ChatKey {
@@ -274,7 +286,7 @@ async fn exercise(url: &str) {
     );
     assert_eq!(retained, ("keep".into(), "opaque".into(), None));
 
-    // A best-effort version failure must not poison the PostgreSQL transaction.
+    // A rejected version rolls back even earlier writes in the same batch.
     run!(
         db,
         "CREATE UNIQUE INDEX fail_history ON message_versions(account_id)"
@@ -282,11 +294,33 @@ async fn exercise(url: &str) {
     fs::write(
         dir.join("result.json"),
         r#"{"id":5,"type":"private_group","messages":[
+        {"id":5,"date_unixtime":"6","text":"also rolled back"},
         {"id":1,"date_unixtime":"0","text":"latest","edited_unixtime":"6"},
         {"id":1,"date_unixtime":"0","text":"older","edited_unixtime":"5"}
     ]}"#,
     )
     .unwrap();
+    assert!(matches!(
+        import(&db, dir, &root, &opts).await,
+        Err(Error::Storage(_))
+    ));
+    let (still_current, count): (String, i64) = one!(
+        db,
+        "SELECT text,(SELECT COUNT(*) FROM messages WHERE account_id=2 AND chat_id=-5)
+        FROM messages WHERE account_id=2 AND chat_id=-5 AND id=1"
+    );
+    assert_eq!(still_current, "revision");
+    assert_eq!(count, 4);
+    let (marker,): (String,) = one!(
+        db,
+        "SELECT value FROM metadata WHERE key='import_progress_account_2'"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&marker).unwrap()["started"],
+        -5
+    );
+    run!(db, "DROP INDEX fail_history");
+    opts.merge = false;
     import(&db, dir, &root, &opts).await.unwrap();
     let (latest,): (String,) = one!(
         db,
@@ -294,7 +328,50 @@ async fn exercise(url: &str) {
     );
     assert_eq!(latest, "latest");
     let (versions,): (i64,) = one!(db, "SELECT COUNT(*) FROM message_versions");
-    assert_eq!(versions, 1);
+    assert_eq!(versions, 2);
+    let (revision,): (String,) = one!(
+        db,
+        "SELECT text FROM message_versions WHERE text='revision'"
+    );
+    assert_eq!(revision, "revision");
+    let cursor: (i64, i32) = one!(
+        db,
+        "SELECT last_message_id,message_count FROM sync_status WHERE account_id=2 AND chat_id=-5"
+    );
+    assert_eq!(cursor, (5, 5));
+    // Replace an absent file with a differently named one lacking attributes.
+    fs::remove_file(root.join(&path)).unwrap();
+    fs::write(dir.join("new.bin"), b"new").unwrap();
+    fs::write(
+        dir.join("result.json"),
+        r#"{"id":5,"type":"private_group","messages":[
+        {"id":1,"date_unixtime":"0","text":"latest","file":"new.bin"}
+    ]}"#,
+    )
+    .unwrap();
+    opts.merge = true;
+    assert_eq!(import(&db, dir, &root, &opts).await.unwrap().total_media, 1);
+    type Attributes = (
+        String,
+        Option<String>,
+        Option<i32>,
+        Option<i32>,
+        Option<i32>,
+    );
+    let attributes: Attributes = one!(
+        db,
+        "SELECT file_path,mime_type,width,height,duration FROM media WHERE id='import_-5_1' AND account_id=2"
+    );
+    assert_eq!(
+        attributes,
+        (
+            "account_2_-5/import_-5_1_new.bin".into(),
+            None,
+            None,
+            None,
+            None
+        )
+    );
     run!(db,"INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES(1,-5,'other','group',9);
         INSERT INTO messages(account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
             VALUES(1,-5,2,8,CURRENT_TIMESTAMP,'other',0,0);
@@ -376,5 +453,64 @@ async fn same_second_formatting_collision_and_no_op_replay() {
     import(&db, dir.path(), &root, &opts).await.unwrap();
     let (cursors,): (i64,) = one!(db, "SELECT COUNT(*) FROM sync_status");
     assert_eq!(cursors, 0);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn unchanged_text_advances_edit_time_without_versioning_or_dropping_metadata() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let opts = Options {
+        merge: true,
+        ..Default::default()
+    };
+    run!(db, "INSERT INTO chats(id,ref,type,title,last_synced_message_id) VALUES(-4,'stable','group','Existing',0);
+        INSERT INTO messages(chat_id,id,text,date,edit_date,sender_id,reply_to_msg_id,is_pinned,is_outgoing,raw_data)
+        VALUES(-4,1,'A','1970-01-01 00:00:00.000000','1970-01-01 00:00:03.000000',8,7,0,0,
+          '{\"grouped_id\":42,\"entities\":[{}],\"rich_message\":{\"bold\":true},\"contact\":{\"first_name\":\"known\"}}'),
+          (-4,2,'','1970-01-01 00:00:00.000000','1970-01-01 00:00:05.000000',8,7,0,0,'{}');");
+    let path = dir.path().join("result.json");
+    for messages in [
+        r#"[{"id":1,"date_unixtime":0,"edited_unixtime":5,"text":"A"},
+            {"id":2,"date_unixtime":0,"edited_unixtime":2,"text":"filled"}]"#,
+        r#"[{"id":1,"date_unixtime":0,"edited_unixtime":4,"text":"B","forwarded_from":"source","contact_information":{}},
+            {"id":2,"date_unixtime":0,"edited_unixtime":4,"text":"older","from_id":"user9","reply_to_message_id":1}]"#,
+    ] {
+        fs::write(
+            &path,
+            format!(r#"{{"id":4,"type":"private_group","messages":{messages}}}"#),
+        )
+        .unwrap();
+        import(&db, dir.path(), dir.path(), &opts).await.unwrap();
+    }
+    let (text, edit, sender, reply, raw): (String, String, i64, i64, String) = one!(
+        db,
+        "SELECT text,edit_date,sender_id,reply_to_msg_id,raw_data FROM messages WHERE id=1"
+    );
+    assert_eq!(
+        (text.as_str(), edit.as_str(), sender, reply),
+        ("A", "1970-01-01 00:00:05.000000", 8, 7)
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw).unwrap(),
+        json!({
+            "grouped_id":42,"entities":[{}],"rich_message":{"bold":true},
+            "contact":{"first_name":"known"},"forward_from_name":"source"
+        })
+    );
+    let row: (String, String, i64, i64) = one!(
+        db,
+        "SELECT text,edit_date,sender_id,reply_to_msg_id FROM messages WHERE id=2"
+    );
+    assert_eq!(
+        row,
+        ("filled".into(), "1970-01-01 00:00:05.000000".into(), 9, 1)
+    );
+    let (versions, title): (i64, String) = one!(
+        db,
+        "SELECT (SELECT COUNT(*) FROM message_versions WHERE message_id=1),title FROM chats WHERE id=-4"
+    );
+    assert_eq!((versions, title), (0, "Existing".into()));
     db.close().await;
 }

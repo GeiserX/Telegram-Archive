@@ -11,9 +11,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use db::{Sql, Stamp, Tx, checked, execute, rows, storage_error, transaction};
 use std::path::Path;
 use ta_db::Database;
-use ta_import::{
-    Accounts, ChatKey, ChatPatch, Message, Names, Result, Storage, SyncStatus, media::Media,
-};
+use ta_import::{Accounts, ChatKey, ChatPatch, Message, Names, Result, Storage, media::Media};
 pub use ta_import::{Options, Summary};
 use tokio::runtime::Handle;
 
@@ -293,18 +291,23 @@ impl Storage for ImportStore {
         self.write(async |tx| media::save(tx, key, &row).await)
     }
 
-    fn advance_sync(&mut self, key: ChatKey, progress: SyncStatus) -> Result<()> {
-        if progress.last_message_id <= 0 {
+    fn publish_media(&mut self, key: ChatKey, row: Media) -> Result<bool> {
+        self.write(async |tx| media::publish(tx, key, &row).await)
+    }
+
+    fn advance_sync(&mut self, key: ChatKey, last_message_id: i64) -> Result<()> {
+        if last_message_id <= 0 {
             return Ok(());
         }
         self.write(async |tx| {
             execute!(tx, "INSERT INTO sync_status(account_id,chat_id,last_message_id,message_count,last_sync_date)
-                VALUES($1,$2,$3,$4,$5) ON CONFLICT(account_id,chat_id) DO UPDATE SET
+                VALUES($1,$2,$3,CAST((SELECT COUNT(*) FROM messages
+                    WHERE account_id=$1 AND chat_id=$2) AS INTEGER),$4)
+                ON CONFLICT(account_id,chat_id) DO UPDATE SET
                 last_message_id=excluded.last_message_id,last_sync_date=excluded.last_sync_date,
-                message_count=sync_status.message_count+excluded.message_count
+                message_count=excluded.message_count
                 WHERE excluded.last_message_id>sync_status.last_message_id",
-                checked::<_, i32>(key.account_id)?, key.chat_id, progress.last_message_id,
-                checked::<_, i32>(progress.message_count)?, Stamp::now());
+                checked::<_, i32>(key.account_id)?, key.chat_id, last_message_id, Stamp::now());
             Ok(())
         })
     }
