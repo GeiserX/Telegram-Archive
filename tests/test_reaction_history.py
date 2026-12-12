@@ -109,6 +109,67 @@ class TestTheHistoryKeepsEveryState:
         assert await real_adapter.get_metadata(key) is None
         assert [(row[1], row[3]) for row in await _history(real_adapter)] == [(3, _at(1)), (2, _at(3))]
 
+    async def test_backup_receipt_written_late_yields_to_a_newer_listener_receipt(self, real_adapter):
+        """The backup receives 3 at minute 1 and persists after the media of
+        its batch, at minute 9. The listener received 2 at minute 2. Either
+        write order ends at 2, and history keeps 3 as the earlier state."""
+        await _seed(real_adapter, 1, messages=(1, 2))
+
+        async def write(message_id, minute, count, source):
+            return await real_adapter.reconcile_reactions(
+                message_id,
+                CHAT_ID,
+                [{"emoji": "👍", "count": count}],
+                account_id=1,
+                source=source,
+                observed_at=_at(minute),
+            )
+
+        with patch("telegram_archive.db.adapter.utcnow_naive", return_value=_at(9)):
+            # Backup first: the later listener flush still applies.
+            assert await write(1, 1, 3, "backup") == "reconciled"
+            assert await write(1, 2, 2, "listener") == "reconciled"
+            # Listener first: the late backup write is older and is ignored.
+            assert await write(2, 2, 2, "listener") == "reconciled"
+            assert await write(2, 1, 3, "backup") == "noop"
+            # A listener receipt older than the backup's is still rejected.
+            assert await write(1, 0, 5, "listener") == "noop"
+
+        for message_id in (1, 2):
+            assert await real_adapter.get_reactions(message_id, CHAT_ID, account_id=1) == [
+                {"emoji": "👍", "user_id": None, "count": 2}
+            ]
+        assert [(r[1], r[3], r[4]) for r in await _history(real_adapter, 1)] == [
+            (3, _at(1), "backup"),
+            (2, _at(2), "listener"),
+        ]
+        assert [(r[1], r[3], r[4]) for r in await _history(real_adapter, 2)] == [(2, _at(2), "listener")]
+
+    async def test_unchanged_backup_receipt_orders_later_flushes_without_stamping_empty_messages(self, real_adapter):
+        await _seed(real_adapter, 1, messages=(1, 2))
+        key = f"reaction_observed_us:1:{CHAT_ID}:1"
+
+        async def write(message_id, minute, observed, source):
+            return await real_adapter.reconcile_reactions(
+                message_id, CHAT_ID, observed, account_id=1, source=source, observed_at=_at(minute)
+            )
+
+        with patch("telegram_archive.db.adapter.utcnow_naive", return_value=_at(9)):
+            assert await write(1, 1, [{"emoji": "👍", "count": 3}], "backup") == "reconciled"
+            assert await real_adapter.get_metadata(key) is None
+            # The same count seen again changes nothing but is newer evidence.
+            assert await write(1, 4, [{"emoji": "👍", "count": 3}], "backup") == "noop"
+            micros = (_at(4) - datetime(1970, 1, 1)) // timedelta(microseconds=1)
+            assert await real_adapter.get_metadata(key) == str(micros)
+            assert await write(1, 3, [{"emoji": "👍", "count": 1}], "listener") == "noop"
+            # An empty snapshot of a message without reactions adds no key.
+            assert await write(2, 4, [], "backup") == "noop"
+            assert await real_adapter.get_metadata(f"reaction_observed_us:1:{CHAT_ID}:2") is None
+            # A newer change supersedes the stamp with a history row.
+            assert await write(1, 5, [{"emoji": "👍", "count": 1}], "listener") == "reconciled"
+        assert await real_adapter.get_metadata(key) is None
+        assert [(r[1], r[3]) for r in await _history(real_adapter, 1)] == [(3, _at(1)), (1, _at(5))]
+
     async def test_listener_confirmation_orders_native_pages_without_inventing_history(self, real_adapter, clock):
         await _seed(real_adapter, 1)
         key = f"reaction_observed_us:1:{CHAT_ID}:1"

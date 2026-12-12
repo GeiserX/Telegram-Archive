@@ -200,6 +200,27 @@ class TestResweepReactions:
         assert all(c.kwargs.get("mark_removed") is True for c in b.db.reconcile_reactions.await_args_list)
         b.client.get_messages.assert_not_awaited()
 
+    async def test_both_paths_pass_the_response_time(self):
+        """A resweep reconcile carries when its response arrived, so it is
+        ordered against listener receipts by that time, not by write time."""
+        received = datetime(2026, 7, 18, 12, 0)
+        b = _backup()
+        b.db.get_message_ids_since = AsyncMock(return_value=[10])
+        b.client.return_value = SimpleNamespace(
+            updates=[UpdateMessageReactions(peer=PeerChannel(123), msg_id=10, reactions=_reactions(("👍", 3)))]
+        )
+        with patch("telegram_archive.telegram_backup.utcnow_naive", return_value=received):
+            await b._resweep_reactions(MagicMock(), CHAT)
+        assert b.db.reconcile_reactions.await_args.kwargs["observed_at"] == received
+
+        b = _backup()
+        b.db.get_message_ids_since = AsyncMock(return_value=[10])
+        b.client.side_effect = RuntimeError("MSG_ID_INVALID")
+        b.client.get_messages = AsyncMock(return_value=[SimpleNamespace(id=10, reactions=_reactions(("👍", 2)))])
+        with patch("telegram_archive.telegram_backup.utcnow_naive", return_value=received):
+            await b._resweep_reactions(MagicMock(), CHAT)
+        assert b.db.reconcile_reactions.await_args.kwargs["observed_at"] == received
+
     async def test_skips_min_payload(self):
         b = _backup()
         b.db.get_message_ids_since = AsyncMock(return_value=[10])
@@ -329,6 +350,21 @@ class TestPiggybackReconcile:
         assert args.args[0] == 10
         assert args.args[2] == [{"emoji": "👍", "count": 4}]
         assert args.kwargs.get("mark_removed") is True
+
+    async def test_synced_reactions_keep_the_fetch_time(self):
+        """Edits and replaced media run between the fetch and the reconcile:
+        the reconcile still carries the time the batch arrived."""
+        clock = iter([datetime(2026, 7, 18, 12, 0), datetime(2026, 7, 18, 12, 5)])
+        b = _backup()
+        b.db.get_messages_sync_data = AsyncMock(return_value={10: None})
+        remote = SimpleNamespace(id=10, edit_date=None, message="x", reactions=_reactions(("👍", 4)))
+        b.client.get_messages = AsyncMock(return_value=[remote])
+        b._keep_snapshots = AsyncMock(side_effect=lambda *a: next(clock))
+
+        with patch("telegram_archive.telegram_backup.utcnow_naive", side_effect=lambda: next(clock)):
+            await b._sync_message_batch(CHAT, MagicMock(), [10], {10: None}, set())
+
+        assert b.db.reconcile_reactions.await_args.kwargs["observed_at"] == datetime(2026, 7, 18, 12, 0)
 
     async def test_skips_min_payload_on_synced_message(self):
         b = _backup()
