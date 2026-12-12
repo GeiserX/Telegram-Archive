@@ -2883,6 +2883,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ta-media-db"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "serde_json",
+ "sqlx",
+ "ta-db",
+ "ta-media",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "ta-merge"
 version = "0.1.0"
 dependencies = [
