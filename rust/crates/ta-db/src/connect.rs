@@ -138,19 +138,6 @@ async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
     if memory {
         pool = pool
             .max_connections(1)
-            // Cancelling a migration can interrupt its explicit restore.
-            // Keep the in-memory database alive and restore enforcement
-            // before the pool lends out its single connection again.
-            .after_release(|conn, _| {
-                Box::pin(async move {
-                    sqlx::query("PRAGMA foreign_keys=ON")
-                        .execute(&mut *conn)
-                        .await?;
-                    sqlx::query_scalar("PRAGMA foreign_keys")
-                        .fetch_one(conn)
-                        .await
-                })
-            })
             .idle_timeout(None)
             .max_lifetime(None);
     }

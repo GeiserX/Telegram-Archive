@@ -68,7 +68,7 @@ async fn preserve_account_rows_refs_and_grants() {
             .unwrap();
     assert_eq!(types, ["supergroup", "group", "private", "private"]);
     let grants: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT allowed_accounts,allowed_chat_refs FROM viewer_accounts
+        "SELECT allowed_accounts,allowed_chat_refs FROM (SELECT allowed_accounts, allowed_chat_refs FROM viewer_accounts ORDER BY id)
         UNION ALL SELECT allowed_accounts,allowed_chat_refs FROM viewer_sessions
         UNION ALL SELECT allowed_accounts,allowed_chat_refs FROM viewer_tokens
         UNION ALL SELECT allowed_accounts,allowed_chat_refs FROM push_subscriptions",
@@ -193,24 +193,6 @@ async fn enforced(pool: &sqlx::SqlitePool) -> bool {
         .fetch_one(pool)
         .await
         .unwrap()
-}
-
-#[tokio::test]
-async fn interrupted_pragma_change_does_not_leak_to_next_borrower() {
-    let (_, pool) = fixture("sqlite::memory:").await;
-    let mut conn = pool.acquire().await.unwrap();
-    sqlx::query("PRAGMA foreign_keys=OFF")
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    // Dropping a migration future here skips its normal restore path.
-    drop(conn);
-    assert!(enforced(&pool).await);
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM messages")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(rows, 1);
 }
 
 #[tokio::test]
@@ -355,12 +337,27 @@ async fn unstamped_orm_runs_cleanup_without_rekeying_or_crossing_accounts() {
             (1,3,2,CURRENT_TIMESTAMP,0,0,'{"action_type":"user_joined"}'),
             (2,3,2,CURRENT_TIMESTAMP,0,0,'{"action_type": "userXjoined"}');
         INSERT INTO media(account_id,id,chat_id,message_id,downloaded) VALUES(1,'a',2,3,0),(2,'a',2,3,0);
+        INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,observed_at)
+            VALUES(1,2,3,'g',1,CURRENT_TIMESTAMP),(2,2,3,'g',1,CURRENT_TIMESTAMP);
         INSERT INTO metadata VALUES ('cached_stats','123'),('stats_calculated_at','456'),('keep','789');"#).execute(pool).await.unwrap();
     db.migrate().await.unwrap();
     assert_eq!(
         db.capabilities().await.unwrap().revision.as_deref(),
         Some(HEAD)
     );
+    for query in [
+        "SELECT account_id FROM messages",
+        "SELECT account_id FROM reaction_history",
+        "SELECT account_id FROM media",
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(query))
+                .fetch_all(pool)
+                .await
+                .unwrap(),
+            [2]
+        );
+    }
     let row:(i64,String,String)=sqlx::query_as("SELECT m.account_id,c.ref,a.id FROM messages m
         JOIN chats c ON c.account_id=m.account_id AND c.id=m.chat_id JOIN media a ON a.account_id=m.account_id")
         .fetch_one(pool).await.unwrap();
@@ -572,4 +569,39 @@ async fn attached_database_keeps_its_message_indexes() {
             .await
             .unwrap();
     assert_eq!(count, 2);
+}
+
+#[tokio::test]
+async fn rejects_extra_global_unique_constraint_before_rebuild() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let ddl = include_str!("021.sql");
+    let (prefix, users) = ddl.split_once("CREATE TABLE \"users\" (").unwrap();
+    let ddl = format!(
+        "{prefix}CREATE TABLE \"users\" ({}",
+        users.replacen("username VARCHAR(255),", "username VARCHAR(255) UNIQUE,", 1)
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(ddl))
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(matches!(db.migrate().await, Err(Error::Legacy)));
+    assert_eq!(
+        db.capabilities().await.unwrap().revision.as_deref(),
+        Some("021")
+    );
+}
+
+#[tokio::test]
+async fn migration_preserves_disabled_foreign_keys_in_memory() {
+    let (db, pool) = fixture("sqlite::memory:").await;
+    sqlx::query("PRAGMA foreign_keys=OFF")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!enforced(&pool).await);
+    db.migrate().await.unwrap();
+    assert!(!enforced(&pool).await);
 }

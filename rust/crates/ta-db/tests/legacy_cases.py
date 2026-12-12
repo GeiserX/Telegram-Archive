@@ -84,9 +84,9 @@ def rows(url):
             query(f"SELECT {columns} FROM {table} ORDER BY 1,2").all()
             for table, columns in [
                 ("accounts", "id,label"),
-                ("messages", "id,account_id,chat_id,text,is_outgoing,is_pinned,raw_data"),
+                ("messages", "id,account_id,chat_id,date,text,is_outgoing,is_pinned,raw_data"),
                 ("media", "id,account_id,message_id,chat_id,type,file_path,downloaded"),
-                ("message_versions", "id,account_id,message_id,chat_id,text,change_hash"),
+                ("message_versions", "id,account_id,message_id,chat_id,date,text,change_hash"),
                 ("reactions", "id,account_id,message_id,chat_id,emoji,count,user_id"),
                 ("chat_folder_members", "folder_id,account_id,chat_id"),
                 ("reaction_history", "message_id,account_id,chat_id,emoji,count"),

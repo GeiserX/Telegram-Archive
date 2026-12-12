@@ -93,7 +93,7 @@ impl Session<'_> {
     pub(super) async fn phantoms(&mut self, schema: &Capabilities, modern: bool) -> Result<()> {
         let prefix = if modern { "account_id," } else { "" };
         let predicate = include_str!("../sql/phantoms.sql");
-        for table in ["reactions", "media", "message_versions"] {
+        for table in ["reactions", "media", "message_versions", "reaction_history"] {
             if schema.has_table(table) {
                 self.run(AssertSqlSafe(format!(
                     "DELETE FROM {table} WHERE ({prefix}message_id,chat_id)
@@ -180,12 +180,17 @@ impl Session<'_> {
                 UPDATE reactions SET user_id=NULL WHERE user_id IS NOT NULL
                 AND NOT EXISTS (SELECT 1 FROM users WHERE id=reactions.user_id)").await?;
         }
-        if schema.revision.is_none() && rev <= "013" {
-            // An unstamped 013 estimate can come from one converted row
-            // while other rows still hold the stale folder.
-            self.run(include_str!("../sql/stale_paths.sql")).await?;
-        } else if rev < "013" {
-            self.run(include_str!("../sql/paths.sql")).await?;
+        if rev < "013" || schema.revision.is_none() && rev == "013" {
+            // A single converted row can make an unstamped archive look like 013.
+            let sql = include_str!("../sql/paths.sql");
+            if sqlite {
+                self.run(sql).await?;
+            } else {
+                self.run(AssertSqlSafe(
+                    sql.replace("instr(rest, '/')", "strpos(rest, '/')"),
+                ))
+                .await?;
+            }
         }
         if rev < "019" {
             self.phantoms(schema, false).await?;
@@ -315,6 +320,10 @@ impl Session<'_> {
 
     async fn align(&mut self, schema: &Capabilities) -> Result<()> {
         // A previously unusable token must stay revoked.
+        let timestamp = match self {
+            Self::Sqlite(_) => "CURRENT_TIMESTAMP",
+            Self::Postgres(_) => "(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')",
+        };
         for (table, columns) in Self::alignment() {
             let mut changes = Vec::new();
             let mut nulls = Vec::new();
@@ -324,15 +333,15 @@ impl Session<'_> {
                 .filter(|c| schema.has_column(table, c))
             {
                 let fill = match col {
-                    "created_at" | "updated_at" | "last_sync_date" => "CURRENT_TIMESTAMP",
+                    "created_at" | "updated_at" | "last_sync_date" => timestamp,
                     "is_revoked" | "count" => "1",
                     _ => "0",
                 };
                 changes.push(format!("{col}=COALESCE({col},{fill})"));
                 nulls.push(format!("{col} IS NULL"));
                 alter.push(format!("ALTER COLUMN {col} SET NOT NULL"));
-                if fill == "CURRENT_TIMESTAMP" {
-                    alter.push(format!("ALTER COLUMN {col} SET DEFAULT now()"));
+                if fill == timestamp {
+                    alter.push(format!("ALTER COLUMN {col} SET DEFAULT {timestamp}"));
                 }
             }
             if !changes.is_empty() {
@@ -785,6 +794,22 @@ impl Session<'_> {
         let mut found = BTreeSet::new();
         for (table, cols, parent, target, valid) in &keys {
             if !SCOPED.contains(&table.as_str()) {
+                // The SQLite rebuild also replaces global tables. Only these
+                // three constraints survive in the replacement definitions.
+                if !modern
+                    && matches!(self, Self::Sqlite(_))
+                    && core(include_str!("../sql/sqlite_core.sql"))
+                        .any(|(name, _)| name == table && name != "accounts")
+                    && !(parent.is_empty()
+                        && matches!(
+                            (table.as_str(), cols.as_str()),
+                            ("viewer_accounts", "username")
+                                | ("viewer_tokens", "token_hash")
+                                | ("push_subscriptions", "endpoint")
+                        ))
+                {
+                    return Err(Error::Legacy);
+                }
                 continue;
             }
             if !valid {
