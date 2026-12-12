@@ -148,7 +148,7 @@ impl Archive {
     ) -> Result<()> {
         let regular = client.dialogs(false).await?;
         let archived = client.dialogs(true).await?;
-        if regular.is_empty() {
+        if regular.is_empty() && archived.is_empty() {
             return Ok(());
         }
         let mut seen = HashSet::new();
@@ -181,7 +181,10 @@ impl Archive {
                     tx.commit().await?;
                     senders.insert(message.sender.id, message.sender.clone());
                 }
-                let file = self.document(client, chat, &message, 3).await?;
+                let file = match self.document(client, chat, &message, 3).await {
+                    Err(Error::ShortDownload) => None,
+                    result => result?,
+                };
                 batch.push(Prepared { message, file });
                 if batch.len() == batch_size {
                     self.checkpoint(chat, &batch, now).await?;
@@ -238,10 +241,25 @@ pub enum Update {
 
 pub struct Listener<'a> {
     archive: &'a Archive,
-    pending: IndexMap<(i64, i64), Vec<(String, i32)>>,
+    pending: IndexMap<(i64, i64), Pending>,
+}
+
+struct Pending {
+    at: NaiveDateTime,
+    counts: Vec<(String, i32)>,
 }
 
 impl Listener<'_> {
+    fn observe(&mut self, chat: i64, id: i64, counts: Vec<(String, i32)>, at: NaiveDateTime) {
+        if self
+            .pending
+            .get(&(chat, id))
+            .is_none_or(|prior| prior.at <= at)
+        {
+            self.pending.insert((chat, id), Pending { at, counts });
+        }
+    }
+
     pub async fn dispatch(
         &mut self,
         client: &mut impl Client,
@@ -253,13 +271,13 @@ impl Listener<'_> {
         let chat = peer.id;
         let message = match event {
             Update::Reactions(id, counts) => {
-                self.pending.insert((chat, id), counts);
+                self.observe(chat, id, counts, now);
                 return Ok(());
             }
             Update::Delete(id) => return db.delete(chat, id, now).await,
             Update::Edit(mut message) => {
                 if let Some(counts) = message.reactions.take() {
-                    self.pending.insert((chat, message.id), counts);
+                    self.observe(chat, message.id, counts, now);
                 }
                 let mut tx = db.writer().await?;
                 let found = tx
@@ -273,7 +291,7 @@ impl Listener<'_> {
             }
             Update::New(mut message) => {
                 if let Some(counts) = message.reactions.take() {
-                    self.pending.entry((chat, message.id)).or_insert(counts);
+                    self.observe(chat, message.id, counts, now);
                 }
                 message
             }
@@ -299,14 +317,21 @@ impl Listener<'_> {
 
     /// Preserve first arrival order while retaining only the newest snapshot.
     /// Leave the queue intact if the transaction fails.
-    pub async fn flush(&mut self, now: NaiveDateTime) -> Result<()> {
+    pub async fn flush(&mut self, _now: NaiveDateTime) -> Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
         let mut tx = self.archive.writer().await?;
-        for (&(chat, id), counts) in &self.pending {
-            tx.reconcile(self.archive.account, chat, id, counts, now, "listener")
-                .await?;
+        for (&(chat, id), snapshot) in &self.pending {
+            tx.reconcile(
+                self.archive.account,
+                chat,
+                id,
+                &snapshot.counts,
+                snapshot.at,
+                "listener",
+            )
+            .await?;
         }
         tx.commit().await?;
         self.pending.clear();
