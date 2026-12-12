@@ -438,9 +438,10 @@ impl Account {
                 let store = crate::telethon::store_dir(dir);
                 let moved = crate::telethon::discard(&store);
                 if moved.is_err() {
+                    // Only the session name, as for the import line.
+                    let name = store.file_name().unwrap_or_default().to_string_lossy();
                     eprintln!(
-                        "Could not remove the store imported from another account's Telethon session at {}. Delete it to import again.",
-                        store.display()
+                        "Could not remove the store {name} imported from another account's Telethon session. Delete it to import again."
                     );
                 }
                 let _ = account.shutdown().await;
