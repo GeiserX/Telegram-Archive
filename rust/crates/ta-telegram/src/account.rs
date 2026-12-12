@@ -426,6 +426,8 @@ impl Account {
     }
 
     async fn start(dir: &Path, options: Options, phone: &str, fresh: bool) -> Result<Self> {
+        // Callers pass the configured session path; see telethon::store_dir.
+        let dir = &crate::telethon::store_dir(dir);
         if digits(phone).is_empty() {
             return Err(Error::Invalid("phone"));
         }

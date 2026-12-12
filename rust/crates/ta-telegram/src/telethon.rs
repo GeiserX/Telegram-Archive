@@ -46,6 +46,22 @@ struct Telethon {
     channels: Vec<PeerInfo>,
 }
 
+/// The native store for a configured session path. Telethon treats
+/// `SESSION_NAME=work.session` like `work`, so its file would sit exactly at
+/// the configured path. Drop that suffix so the store and the Telethon file
+/// never share a path: `work.session` keeps its store at `work`, beside
+/// `work.session`, the same as `SESSION_NAME=work`.
+pub fn store_dir(session_path: &Path) -> PathBuf {
+    match session_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".session"))
+    {
+        Some(base) if !base.is_empty() => session_path.with_file_name(base),
+        _ => session_path.to_owned(),
+    }
+}
+
 /// Telethon names the file `<SESSION_NAME>.session` unless the name already
 /// ends in `.session`. 9.x also keeps `.session.authenticated` (written after
 /// each verified connect) and `.session.bak` (before each connect), and itself
