@@ -13,7 +13,7 @@ import textwrap
 
 import pytest
 
-from telegram_archive.connection import copy_live_session
+from telegram_archive.connection import _sqlite_rw_uri, copy_live_session
 
 FAKE_KEY = b"\x01" * 256
 
@@ -99,10 +99,42 @@ def test_a_missing_source_raises_and_creates_nothing(tmp_path):
     missing = str(tmp_path / "missing.session")
     target = str(tmp_path / "missing.session.bak")
 
-    with pytest.raises(sqlite3.Error):
+    with pytest.raises(FileNotFoundError):
         copy_live_session(missing, target)
 
     assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("path", "windows", "uri"),
+    [
+        ("/data/session/a b#?%.session", False, "file:///data/session/a%20b%23%3F%25.session?mode=rw"),
+        ("C:\\data\\x.session", True, "file:///C:/data/x.session?mode=rw"),
+        ("\\\\nas\\share\\x.session", True, "file:////nas/share/x.session?mode=rw"),
+        ("\\\\?\\UNC\\nas\\share\\x.session", True, "file:////nas/share/x.session?mode=rw"),
+        ("\\\\?\\C:\\data\\x.session", True, "file:///C:/data/x.session?mode=rw"),
+    ],
+)
+def test_the_source_uri_has_no_authority(path, windows, uri):
+    assert _sqlite_rw_uri(path, windows=windows) == uri
+
+
+@pytest.mark.skipif(os.name != "nt", reason="UNC paths exist only on Windows")
+def test_a_windows_unc_path_works(tmp_path):
+    drive, rest = os.path.splitdrive(str(tmp_path))
+    unc_dir = "\\\\localhost\\" + drive.rstrip(":") + "$" + rest
+    if not os.path.isdir(unc_dir):
+        pytest.skip(f"the administrative share {unc_dir!r} is not reachable here")
+    live = str(tmp_path / "account.session")
+    holder = _make_live_session(live)
+    try:
+        target = unc_dir + "\\account.session.bak"
+
+        copy_live_session(unc_dir + "\\account.session", target)
+
+        assert _rows(str(tmp_path / "account.session.bak")) == [(2, FAKE_KEY)]
+    finally:
+        holder.close()
 
 
 # The holder runs in its own process, as the backup does: it copies its own open

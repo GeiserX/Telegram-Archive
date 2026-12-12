@@ -14,13 +14,14 @@ Architecture:
 """
 
 import asyncio
+import errno
 import logging
 import os
 import random
 import shutil
 import sqlite3
 import tempfile
-from pathlib import Path
+from urllib.parse import quote
 
 from telethon import TelegramClient
 from telethon.errors import FloodPremiumWaitError, FloodWaitError
@@ -100,6 +101,25 @@ async def _call_with_flood_retry(coro_fn, *args, **kwargs):
             await asyncio.sleep(sleep_duration)
 
 
+def _sqlite_rw_uri(path: str, windows: bool = os.name == "nt") -> str:
+    """A ``file:`` URI that opens an existing database read-write, never creating it.
+
+    ``path`` must be absolute. The URI has an empty authority, so a Windows UNC
+    path ``\\\\server\\share\\x`` becomes ``file:////server/share/x``: SQLite
+    refuses a host in the authority unless it is built with
+    SQLITE_ALLOW_URI_AUTHORITY, and CPython's Windows build is not.
+    """
+    if windows:
+        if path.startswith("\\\\?\\UNC\\"):
+            path = "\\\\" + path[8:]
+        elif path.startswith("\\\\?\\"):
+            path = path[4:]
+        path = path.replace("\\", "/")
+        if not path.startswith("/"):
+            path = "/" + path  # C:/x -> /C:/x; //server/share/x stays as it is
+    return "file://" + quote(path, safe="/:") + "?mode=rw"
+
+
 def copy_live_session(source: str, target: str) -> None:
     """Copy a session database that a running client may hold open.
 
@@ -113,14 +133,22 @@ def copy_live_session(source: str, target: str) -> None:
     SQLite's online backup API reads through SQLite, so it includes the WAL and
     keeps the locks. The copy goes to a temporary file in the target's
     directory, is flushed to disk, and then replaces the target in one step.
+
+    Limits: the copy is one backup step, so it holds a read transaction on the
+    source until it ends. In rollback-journal mode a writer waits for it (in WAL
+    mode it does not). Windows cannot flush a directory, so there the rename is
+    not flushed separately.
     """
+    source = os.path.abspath(source)
+    if not os.path.isfile(source):
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), source)
     target_dir = os.path.dirname(os.path.abspath(target))
     # A short fixed prefix: the target name may already be near the name limit.
     fd, tmp = tempfile.mkstemp(prefix=".tg-session-copy-", suffix=".tmp", dir=target_dir)
     os.close(fd)
     try:
         # mode=rw: never create an empty database where the source is missing.
-        src = sqlite3.connect(Path(source).resolve().as_uri() + "?mode=rw", uri=True)
+        src = sqlite3.connect(_sqlite_rw_uri(source), uri=True)
         try:
             dst = sqlite3.connect(tmp)
             try:

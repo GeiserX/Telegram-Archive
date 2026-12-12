@@ -141,3 +141,39 @@ jobs:
         env:
           TG_ARCHIVE_TEST_CLOSER_PYTHON: /usr/bin/python3
         run: uv run --no-sync python -m pytest tests/test_session_copy.py -v -rs
+
+  # The session copy opens its source through a file: URI. A Windows UNC path
+  # needs an empty URI authority, which only a Windows run can prove.
+  session-copy-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --extra dev --no-install-project
+
+      # The UNC test skips when the administrative share is unreachable. Here
+      # that would leave the job green while proving nothing.
+      - name: Run the session copy tests
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m pytest tests/test_session_copy.py -v -rs | tee session-copy.log
+          if grep -q "SKIPPED.*administrative share" session-copy.log; then
+            echo "::error::The UNC path test was skipped."
+            exit 1
+          fi
