@@ -72,6 +72,12 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
             let opts = postgres_options(url)?.disable_statement_logging();
             PgPoolOptions::new()
                 .max_connections(15)
+                .after_connect(|conn, _| {
+                    Box::pin(async move {
+                        sqlx::query("SET TIME ZONE 'UTC'").execute(conn).await?;
+                        Ok(())
+                    })
+                })
                 .connect_with(opts)
                 .await
                 .map(Database::Postgres)
