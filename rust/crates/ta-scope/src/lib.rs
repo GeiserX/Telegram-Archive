@@ -3,6 +3,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The intersection of the display filter, account grants and chat grants.
+/// An absent grant (`None`) imposes no restriction. A present empty grant
+/// (`Some("[]")`) permits no rows.
+///
+/// ```
+/// use ta_scope::ChatScope;
+/// let scope = ChatScope::from_columns([7], Some("[2]"), None, false);
+/// assert!(scope.allows(2, 7, "room"));
+/// assert!(!scope.allows(1, 7, "room"));
+/// assert!(!scope.allows(2, 8, "other"));
+/// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct ChatScope {
     ids: Option<BTreeSet<i64>>,
@@ -19,6 +30,29 @@ pub struct Chat<'a> {
     pub kind: &'a str,
 }
 
+// Python integers have unbounded precision. Ignore valid integers which
+// cannot match an archive key. Other JSON types still invalidate the grant.
+fn account_ids(raw: &str) -> BTreeSet<i64> {
+    let Ok(values) = serde_json::from_str::<Vec<&serde_json::value::RawValue>>(raw) else {
+        return BTreeSet::new();
+    };
+    let mut ids = BTreeSet::new();
+    for value in values {
+        let token = value.get();
+        if !token
+            .trim_start_matches('-')
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+        {
+            return BTreeSet::new();
+        }
+        if let Ok(id) = token.parse::<i64>() {
+            ids.insert(id);
+        }
+    }
+    ids
+}
+
 impl ChatScope {
     /// Convert stored JSON grants. An invalid member invalidates the entire list.
     /// A remaining legacy grant with neither modern field means migration is incomplete.
@@ -29,8 +63,7 @@ impl ChatScope {
         has_legacy_grant: bool,
     ) -> Self {
         let ids: BTreeSet<_> = display_ids.into_iter().collect();
-        let mut accounts =
-            allowed_accounts.map(|raw| serde_json::from_str(raw).unwrap_or_default());
+        let mut accounts = allowed_accounts.map(account_ids);
         let mut refs = allowed_chat_refs.map(|raw| serde_json::from_str(raw).unwrap_or_default());
         if has_legacy_grant && accounts.is_none() && refs.is_none() {
             accounts = Some(BTreeSet::new());
@@ -58,10 +91,12 @@ impl ChatScope {
         self.refs.as_ref()
     }
 
+    /// True only when no active filter restricts this caller.
     pub fn unrestricted(&self) -> bool {
         self.ids.is_none() && self.accounts.is_none() && self.refs.is_none()
     }
 
+    /// A row is visible only when every active filter permits it.
     pub fn allows(&self, account_id: i64, chat_id: i64, chat_ref: &str) -> bool {
         self.ids.as_ref().is_none_or(|ids| ids.contains(&chat_id))
             && self
@@ -210,5 +245,21 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn retain_representable_ids_but_reject_mixed_types() {
+    for v in [
+        "9223372036854775808",
+        "-9223372036854775809",
+        "100000000000000000000000000000000000",
+    ] {
+        let scope = ChatScope::from_columns([], Some(&format!("[1,{v}]")), None, false);
+        assert!(scope.allows(1, 7, "room"));
+        assert!(!scope.allows(2, 7, "room"));
+    }
+    for raw in ["[1,null]", "[1,2.0]", "[1,1e999]", "[1,true]"] {
+        assert!(!ChatScope::from_columns([], Some(raw), None, false).allows(1, 7, "room"));
     }
 }

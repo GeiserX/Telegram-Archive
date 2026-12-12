@@ -127,7 +127,7 @@ pub(crate) fn parse_accounts(
                     format!("telegram_backup_account{index}")
                 }
             });
-        if let Some(owner) = sessions.insert(session_name.clone(), index) {
+        if let Some(owner) = sessions.insert(crate::absolute(dir.join(&session_name))?, index) {
             return Err(ConfigError::invalid(
                 format!("{}, TG_ACCOUNT_{owner}_SESSION_NAME", name("SESSION_NAME")),
                 "accounts resolve to the same session file",

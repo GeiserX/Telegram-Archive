@@ -57,6 +57,8 @@ pub enum Backend {
 #[async_trait]
 pub trait StatusSource: Sync {
     type Error;
+    /// Read all backup health fields from one query or transaction snapshot.
+    async fn backup_snapshot(&self) -> Result<(Backup, Option<String>), Self::Error>;
     async fn metadata(&self, key: &str) -> Result<Option<String>, Self::Error>;
     async fn account_ids(&self) -> Result<Vec<i64>, Self::Error>;
     async fn media(&self, max_attempts: i64) -> Result<Media, Self::Error>;
@@ -69,12 +71,10 @@ pub async fn collect_status<S: StatusSource>(
     max_attempts: i64,
     now: DateTime<Utc>,
 ) -> Result<Status, S::Error> {
+    let (backup, stats_calculated_at) = db.backup_snapshot().await?;
     Ok(Status {
-        backup: Backup {
-            last_run: db.metadata("last_backup_time").await?,
-            in_progress: db.metadata("backup_in_progress").await?.as_deref() == Some("1"),
-        },
-        stats_calculated_at: db.metadata("stats_calculated_at").await?,
+        backup,
+        stats_calculated_at,
         listeners: listener_states(db, None, now).await?,
         media: db.media(max_attempts).await?,
         database: db.database().await,

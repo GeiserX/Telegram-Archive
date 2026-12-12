@@ -1364,6 +1364,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "sqlx",
+ "ta-config",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1378,6 +1379,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "iana-time-zone",
+ "regex",
  "serde",
  "serde_json",
  "thiserror",

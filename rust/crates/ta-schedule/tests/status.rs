@@ -17,13 +17,21 @@ struct Source {
 #[async_trait]
 impl StatusSource for Source {
     type Error = ();
+    async fn backup_snapshot(&self) -> Result<(Backup, Option<String>), ()> {
+        Ok((
+            Backup {
+                last_run: Some("2026-01-15T06:00:00Z".into()),
+                in_progress: self.running,
+            },
+            Some("2026-01-15T06:00:00".into()),
+        ))
+    }
     async fn metadata(&self, key: &str) -> Result<Option<String>, ()> {
         Ok(Some(
             match key {
-                "last_backup_time" => "2026-01-15T06:00:00Z",
-                "backup_in_progress" if self.running => "1",
-                "backup_in_progress" => "true",
-                "stats_calculated_at" => "2026-01-15T06:00:00",
+                "last_backup_time" | "backup_in_progress" | "stats_calculated_at" => {
+                    panic!("split health read")
+                }
                 "listener_active_since" => "2026-01-14T18:00:00",
                 "listener_heartbeat" if self.broken_key => return Err(()),
                 "listener_heartbeat" => "2026-01-15T07:26:59.999999",

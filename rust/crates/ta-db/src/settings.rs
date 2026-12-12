@@ -6,9 +6,11 @@ use url::Url;
 impl Database {
     /// DATABASE_URL takes priority over DB_TYPE. The config parser has already
     /// resolved DATABASE_PATH, DATABASE_DIR, DB_PATH and BACKUP_PATH in order.
-    pub async fn from_env(sqlite_file: &Path) -> Result<Self> {
-        let url = archive_url(sqlite_file, |key| std::env::var(key).ok())?;
-        Self::connect(&url).await
+    pub async fn from_config(config: &ta_config::Config) -> Result<Self> {
+        let url = archive_url(&config.database_path, |key| {
+            config.database_option(key).map(str::to_owned)
+        })?;
+        crate::connect::with_timeout(&url, config.database_timeout).await
     }
 }
 
@@ -96,5 +98,31 @@ mod tests {
         let url = archive_url(&path, |_| None).unwrap();
         Database::connect(&url).await.unwrap().close().await;
         assert!(path.is_file());
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn resolved_sqlite_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    for flag in ["0", "false"] {
+        let file = dir.path().join(format!("archive-{flag}.db"));
+        let url = format!("sqlite:///{}?immutable={flag}", file.display());
+        let config = ta_config::Config::from_map([
+            ("DATABASE_URL", url.as_str()),
+            ("DATABASE_TIMEOUT", "2"),
+        ])
+        .unwrap();
+        let Database::Sqlite(pool) = Database::from_config(&config).await.unwrap() else {
+            panic!()
+        };
+        assert!(file.is_file());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("PRAGMA busy_timeout")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            2000
+        );
     }
 }
