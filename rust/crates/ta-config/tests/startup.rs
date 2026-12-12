@@ -83,14 +83,13 @@ fn paths_preserve_empty_and_alias_precedence() {
     let c = Config::from_map([
         ("BACKUP_PATH", ""),
         ("SESSION_DIR", ""),
-        ("SESSION_NAME", ""),
         ("DATABASE_PATH", "x/../db"),
         ("DATABASE_DIR", "unused"),
         ("DB_PATH", "other"),
     ])
     .unwrap();
     assert_eq!(c.backup_path, cwd);
-    assert_eq!(c.session_path, cwd);
+    assert_eq!(c.session_path, cwd.join("telegram_backup"));
     assert_eq!(c.database_path, cwd.join("db"));
     let c = Config::from_map([
         ("DATABASE_DIR", "store"),

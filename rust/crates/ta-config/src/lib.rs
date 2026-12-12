@@ -133,11 +133,9 @@ impl fmt::Debug for Config {
 // resolves (`.`, `..`), and no store path could sit beside the file.
 pub(crate) const FILE_NAME: &str = "must end in a file name";
 
-// An empty name stays allowed, as in 9.x, which then uses `<dir>/.session`.
+// An empty name is refused too: 9.x then used `<dir>/.session`, which no
+// store path can sit beside.
 pub(crate) fn ends_in_file_name(name: &str) -> bool {
-    if name.is_empty() {
-        return true;
-    }
     let last = name.rsplit(std::path::is_separator).next().unwrap_or("");
     !matches!(last, "" | "." | "..")
 }

@@ -1,1 +1,2 @@
 - Keep each 9.x login when moving to the Rust port. The first start reads the existing Telethon session file and leaves it unchanged, so going back to 9.14.2 still works. `auth import-telethon --from <file>` does the same by hand.
+- `SESSION_NAME` must now end in a file name. An empty value, or one ending in `/`, `.` or `..`, stops startup with a clear error. With an empty value 9.x kept its login in `<SESSION_DIR>/.session`; rename that file to `<SESSION_DIR>/telegram_backup.session` and leave `SESSION_NAME` unset.
