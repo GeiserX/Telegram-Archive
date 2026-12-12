@@ -206,7 +206,7 @@ This prints cached figures. They are all zero until the first backup has complet
 
 ## Reporting a bug
 
-Open a bug report at [github.com/GeiserX/TG-Archive/issues](https://github.com/GeiserX/TG-Archive/issues). Questions and feature requests have their own forms. Before you file a bug, have these ready:
+Open a bug report at [github.com/GeiserX/Telegram-Archive/issues](https://github.com/GeiserX/Telegram-Archive/issues). Questions and feature requests have their own forms. Before you file a bug, have these ready:
 
 - The version tag of both images, as pinned in `docker-compose.yml` or shown by `docker compose images`. For a pip install, the output of `pip show telegram-archive`.
 - The log lines around the failure, from `docker compose logs telegram-backup` or `telegram-viewer`.
