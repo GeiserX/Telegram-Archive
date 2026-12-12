@@ -5,12 +5,15 @@
 mod account;
 mod download;
 mod messages;
+mod mtproxy;
 mod pages;
+mod retry;
+pub use retry::{Backoff, Retry};
 mod store;
 mod updates;
 
 pub use account::{Account, Options, Prompt};
-pub use download::{Download, FileOutcome};
+pub use download::{Download, DownloadOptions, FileOutcome, Parallel};
 pub use grammers_client::{
     session::{
         types::{ChannelState, PeerId, PeerRef},
@@ -51,6 +54,8 @@ pub enum Error {
     CodeExpired,
     #[error("login attempts exhausted")]
     Attempts,
+    #[error("QR login expired, run login again when the phone is ready")]
+    QrExpired,
     #[error("sign-up is not supported")]
     SignUp,
     #[error("paid login challenges are unsupported")]
@@ -71,7 +76,7 @@ pub enum Error {
     Protocol,
     #[error("file reference expired, refresh the source message")]
     RefreshFile,
-    #[error("CDN redirects are unsupported")]
+    #[error("CDN download unavailable or integrity check failed")]
     Cdn,
     #[error("file empty, truncated, or larger than allowed")]
     Size,
@@ -111,45 +116,6 @@ impl From<InvocationError> for Error {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Retry {
-    pub retries: u8,
-    pub max_wait: Duration,
-}
-
-impl Default for Retry {
-    fn default() -> Self {
-        Self {
-            retries: 5,
-            max_wait: Duration::from_secs(3600),
-        }
-    }
-}
-
-impl Retry {
-    pub const ONCE: Self = Self {
-        retries: 0,
-        max_wait: Duration::ZERO,
-    };
-
-    async fn wait(self, failure: u8, error: Error) -> Result<()> {
-        if failure >= self.retries {
-            return Err(error);
-        }
-        let minimum = match error {
-            Error::Flood { seconds, .. } => Duration::from_secs(seconds.into()),
-            Error::Disconnected => Duration::ZERO,
-            _ => return Err(error),
-        };
-        if minimum > self.max_wait {
-            return Err(error);
-        }
-        let backoff = Duration::from_secs((2_u64 << failure.min(8)).min(300));
-        tokio::time::sleep(minimum.max(backoff).min(self.max_wait)).await;
-        Ok(())
-    }
-}
-
 // Keep the test boundary below TL serialization. Only read operations use this
 // retry loop. In particular a failed sendCode is never automatically replayed.
 trait Wire: Sync {
@@ -174,6 +140,13 @@ impl Backup<'_> {
     /// Use ONCE for background work (e.g. reaction sweeps) that should defer on flood.
     pub fn with_retry(mut self, retry: Retry) -> Self {
         self.retry = retry;
+        self
+    }
+
+    /// Retry a short server wait on this page or chunk without exponential
+    /// escalation. Copies of the reader keep independent operation thresholds.
+    pub fn with_short_floods(mut self, seconds: i64) -> Self {
+        self.retry.backoff.short_wait = Duration::from_secs(seconds.max(0) as u64);
         self
     }
 
@@ -204,6 +177,18 @@ impl Backup<'_> {
             let sent = self.wire.send(dc, request.to_bytes());
             let failure = match tokio::time::timeout(Duration::from_secs(60), sent).await {
                 Ok(Ok(bytes)) => return R::Return::from_bytes(&bytes).map_err(|_| Error::Protocol),
+                // Only an unregistered foreign key permits a media authorization exchange.
+                Ok(Err(InvocationError::Rpc(e)))
+                    if e.code == 401
+                        && e.name == "AUTH_KEY_UNREGISTERED"
+                        && dc != self.session.home_dc_id().map_err(|_| Error::Store)? =>
+                {
+                    return Err(Error::Rpc {
+                        code: e.code,
+                        name: e.name,
+                        value: e.value,
+                    });
+                }
                 Ok(Err(e)) => self.read_error(e),
                 Err(_) => Error::Disconnected,
             };
