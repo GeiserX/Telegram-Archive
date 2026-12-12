@@ -100,10 +100,7 @@ impl Target {
     pub fn database_url(self) -> ta_db::Result<String> {
         let url = match self {
             Self::Url(url) => url,
-            Self::File(file) => {
-                let url = Url::from_file_path(file).map_err(|_| ta_db::Error::InvalidUrl)?;
-                format!("sqlite:///{}", url.path())
-            }
+            Self::File(file) => ta_db::sqlite_url(&file)?,
         };
         Ok(url)
     }
