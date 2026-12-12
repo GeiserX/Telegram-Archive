@@ -670,6 +670,28 @@ time.sleep(120)
 LAUNCHER = "import subprocess, sys\nsubprocess.Popen([sys.executable, *sys.argv[1:]]).wait()\n"
 
 
+class JobDouble:
+    """Stands in for the Windows job object on every OS; any use after close fails."""
+
+    def __init__(self, pid):
+        self.pid, self.closes = pid, 0
+
+    def _check_open(self):
+        if self.closes:
+            raise W.PackagingError("the job object is already closed")
+
+    def members(self):
+        self._check_open()
+        return []
+
+    def terminate(self):
+        self._check_open()
+
+    def close(self):
+        self._check_open()
+        self.closes += 1
+
+
 class ProcessCleanup(unittest.TestCase):
     """A launcher that starts the real program, like the Windows console script."""
 
@@ -690,6 +712,7 @@ class ProcessCleanup(unittest.TestCase):
     def test_stop_reaches_a_program_that_ignores_sigterm_and_outlives_its_launcher(self):
         args = [sys.executable, str(self.tmp / "launcher.py"), str(self.tmp / "program.py"), str(self.ready)]
         tree = W.ProcessTree(args)
+        self.addCleanup(tree.close)
         try:
             self.wait_until_ready(tree.process)
             self.assertGreaterEqual(len(tree.survivors()), 2)
@@ -698,6 +721,22 @@ class ProcessCleanup(unittest.TestCase):
             tree.stop()
         self.assertEqual(tree.survivors(), [])
         W.assert_none_running(self.tmp)
+
+    def test_the_job_stays_open_for_every_check_and_closes_once(self):
+        jobs = []
+
+        def attach(pid):
+            jobs.append(JobDouble(pid))
+            return jobs[-1]
+
+        tree = W.ProcessTree([sys.executable, "-c", "pass"], job=attach)
+        tree.stop(grace=0)
+        self.assertEqual(tree.survivors(), [])
+        tree.close()
+        tree.close()
+        self.assertEqual(jobs[0].closes, 1)
+        with self.assertRaisesRegex(W.PackagingError, "already closed"):
+            tree.survivors()
 
     def test_leftover_check_fails_on_a_program_outside_any_tree(self):
         # Positive control: an escaped program must fail the check.
