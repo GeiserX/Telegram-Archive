@@ -1,0 +1,34 @@
+[package]
+name = "ta-viewer-events"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+ta-config = { path = "../ta-config" }
+ta-notify = { path = "../ta-notify" }
+subtle = "2"
+ta-clock = { path = "../ta-clock" }
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+chrono = "0.4"
+futures-util = "0.3"
+hkdf = "0.12"
+p256 = { version = "0.13", features = ["ecdh", "pem"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+ring = "0.17"
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "chrono", "derive"] }
+ta-db = { path = "../ta-db" }
+ta-scope = { path = "../ta-scope" }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+url = "2"
+
+[dev-dependencies]
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+tokio-tungstenite = "0.29"
+tower = { version = "0.5", features = ["util"] }

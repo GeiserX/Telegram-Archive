@@ -1,0 +1,932 @@
+use super::*;
+use axum::{
+    Extension,
+    body::{Body, to_bytes},
+    http::{HeaderMap, Request},
+};
+use serde_json::{Value, json};
+use sqlx::SqlitePool;
+use ta_scope::{ChatScope, Principal};
+use tower::ServiceExt;
+
+fn settings() -> Settings {
+    Settings {
+        mode: "full".into(),
+        contact: "mailto:viewer@example.invalid".into(),
+        keys: None,
+        configured: HashSet::from(["operator".into()]),
+        display: Some(HashSet::new()),
+        origins: HashSet::from(["*".into(), "https://allowed.invalid".into()]),
+        proxy_header: String::new(),
+        lifetime: Duration::from_secs(86400),
+        connections: 1,
+        subscriptions: 1,
+    }
+}
+
+fn user(name: &str) -> Principal {
+    Principal {
+        username: name.to_owned(),
+        role: "viewer".into(),
+        scope: ChatScope::from_columns([], None, None, false),
+        no_download: false,
+    }
+}
+
+async fn fixture() -> (Arc<App>, SqlitePool) {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = db.clone() else {
+        unreachable!()
+    };
+    sqlx::raw_sql("INSERT INTO chats(account_id,id,ref,type,title,last_synced_message_id)
+        VALUES(1,7,'one','private','Room',0),(2,7,'two','private',NULL,0),(1,8,'three','private',NULL,0);
+        INSERT INTO viewer_accounts(username,password_hash,salt,allowed_accounts) VALUES
+        ('reader','x','x','[1]'), ('other','x','x',NULL);").execute(&pool).await.unwrap();
+    (App::new(db, settings()), pool)
+}
+
+async fn request(
+    app: &Arc<App>,
+    principal: Option<Principal>,
+    path: &str,
+    data: &str,
+) -> (u16, Value) {
+    let mut req = Request::builder()
+        .method(if path.ends_with("config") {
+            "GET"
+        } else {
+            "POST"
+        })
+        .uri(path)
+        .header("User-Agent", "a".repeat(520))
+        .body(Body::from(data.to_owned()))
+        .unwrap();
+    if let Some(user) = principal {
+        req.extensions_mut().insert(user);
+    }
+    let result = routes(app.clone()).oneshot(req).await.unwrap();
+    let status = result.status().as_u16();
+    let bytes = to_bytes(result.into_body(), 8192).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+const SUB: &str = "/api/push/subscribe";
+const UNSUB: &str = "/api/push/unsubscribe";
+// A numeric address exercises validation without DNS. These tests never
+// start the delivery task or connect to a push endpoint.
+const ENDPOINT: &str = "https://93.184.216.34/example";
+fn body() -> Value {
+    json!({"endpoint":ENDPOINT,"keys":{"p256dh":"synthetic","auth":"fixture"}})
+}
+
+#[tokio::test]
+async fn config_and_endpoint_validation() {
+    let (app, _) = fixture().await;
+    let (_, config) = request(&app, None, "/api/push/config", "").await;
+    assert_eq!(config["enabled"], true);
+    let restarted = App::new(app.db.clone(), settings());
+    assert_eq!(
+        request(&restarted, None, "/api/push/config", "").await.1,
+        config
+    );
+    let basic = App::new(
+        app.db.clone(),
+        Settings {
+            mode: "basic".into(),
+            ..settings()
+        },
+    );
+    assert_eq!(
+        request(&basic, None, "/api/push/config", "").await.1,
+        json!({"mode":"basic","enabled":false,"vapid_public_key":null})
+    );
+    assert_eq!(
+        request(&basic, Some(user("reader")), SUB, "{}").await.0,
+        400
+    );
+    assert_eq!(request(&app, None, SUB, "{}").await.0, 401);
+    for path in [SUB, UNSUB] {
+        assert_eq!(
+            request(&app, Some(user("reader")), path, "[").await.1["detail"],
+            "Invalid JSON"
+        );
+        assert_eq!(request(&app, Some(user("reader")), path, "{}").await.0, 400);
+    }
+    for raw in [
+        "http://example.invalid",
+        "https://user@public.invalid",
+        "https://a.local",
+        "https://localhost.",
+        "https://127.1",
+        "https://[::1]",
+        "https://[::ffff:192.168.1.1]",
+        "https://169.254.1.1",
+        "https://10.8.8.8",
+        "https://224.0.0.1",
+    ] {
+        let mut data = body();
+        data["endpoint"] = raw.into();
+        assert_eq!(
+            request(&app, Some(user("reader")), SUB, &data.to_string())
+                .await
+                .1["detail"],
+            "Invalid subscription endpoint"
+        );
+    }
+    let mut data = body();
+    data["chat_id"] = 7.into();
+    assert_eq!(
+        request(&app, Some(user("reader")), SUB, &data.to_string())
+            .await
+            .0,
+        400
+    );
+}
+
+#[tokio::test]
+async fn scoped_upsert_owner_delete_and_prune() {
+    let (app, pool) = fixture().await;
+    let mut data = body();
+    let first = app.resolve("one").await.unwrap().unwrap();
+    let second = app.resolve("two").await.unwrap().unwrap();
+    for hidden in ["two", "absent"] {
+        data["chat_ref"] = hidden.into();
+        assert_eq!(
+            request(&app, Some(user("reader")), SUB, &data.to_string()).await,
+            (404, json!({"detail":"Chat not found"}))
+        );
+    }
+    data["chat_ref"] = "one".into();
+    let mut reader = user("reader");
+    reader.scope = ChatScope::from_columns([], Some("[1]"), None, false);
+    assert_eq!(
+        request(&app, Some(reader), SUB, &data.to_string()).await,
+        (200, json!({"status":"subscribed","chat_ref":"one"}))
+    );
+    let row:(String,String,String,i32)=sqlx::query_as("SELECT allowed_accounts,allowed_chat_refs,allowed_chat_ids,length(user_agent) FROM push_subscriptions")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(row, ("[1]".into(), r#"["one"]"#.into(), "[]".into(), 500));
+    assert!(push::recipients(&app, &second).await.unwrap().is_empty());
+    let original = push::recipients(&app, &first).await.unwrap().pop().unwrap();
+    assert!(original.current(&app, &first).await.unwrap());
+    assert_eq!(
+        request(&app, Some(user("other")), UNSUB, &data.to_string())
+            .await
+            .1["status"],
+        "unsubscribed"
+    );
+    assert!(original.current(&app, &first).await.unwrap());
+    assert_eq!(
+        request(&app, Some(user("other")), SUB, &body().to_string())
+            .await
+            .1["chat_ref"],
+        Value::Null
+    );
+    assert!(!original.current(&app, &first).await.unwrap());
+    original.prune(&app, 410).await;
+    let next = push::recipients(&app, &second)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    next.prune(&app, 500).await;
+    assert!(next.current(&app, &second).await.unwrap());
+    next.prune(&app, 403).await;
+    assert!(!next.current(&app, &second).await.unwrap());
+    request(&app, Some(user("reader")), SUB, &data.to_string()).await;
+    assert_eq!(
+        request(&app, Some(user("reader")), UNSUB, &data.to_string())
+            .await
+            .0,
+        200
+    );
+    assert!(push::recipients(&app, &first).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn push_liveness_grants_and_fail_closed_lookup() {
+    let (app, pool) = fixture().await;
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    sqlx::raw_sql("INSERT INTO viewer_tokens(id,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
+       VALUES (4,'x','x','operator','[]','[1]');
+       INSERT INTO push_subscriptions(endpoint,p256dh,auth,username,allowed_accounts,allowed_chat_ids) VALUES
+       ('A','k','a','operator',NULL,NULL),('B','k','a','reader','[1]','[]'),('C','k','a',NULL,NULL,NULL),
+       ('D','k','a','token:token:4','[1]',NULL),('E','k','a','deleted',NULL,NULL),
+       ('F','k','a','reader',NULL,'[7]'),('G','k','a',NULL,'not-json',NULL);").execute(&pool).await.unwrap();
+    assert_eq!(push::recipients(&app, &chat).await.unwrap().len(), 4);
+    sqlx::raw_sql("UPDATE viewer_accounts SET allowed_chat_refs='[]'; UPDATE viewer_tokens SET expires_at='2001-01-01 00:00:00';").execute(&pool).await.unwrap();
+    assert_eq!(push::recipients(&app, &chat).await.unwrap().len(), 2);
+    sqlx::raw_sql("UPDATE viewer_accounts SET is_active=0,allowed_chat_refs=NULL; UPDATE viewer_tokens SET expires_at=NULL,is_revoked=1;").execute(&pool).await.unwrap();
+    assert_eq!(push::recipients(&app, &chat).await.unwrap().len(), 2);
+    sqlx::query("DROP TABLE viewer_tokens")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(push::recipients(&app, &chat).await.is_err());
+}
+
+#[tokio::test]
+async fn exact_token_and_session_revocation() {
+    let (app, pool) = fixture().await;
+    sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
+       VALUES (1,'shared','a','x','operator','[]','[1]'),(2,'shared','b','x','operator','[]','[2]');
+       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ('mock','token:shared','token',1,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("cookie", "x=1; viewer_auth=mock".parse().unwrap());
+    let identity = access::Identity::new(
+        &app,
+        Principal {
+            role: "token".into(),
+            ..user("token:shared")
+        },
+        &headers,
+    );
+    let current = identity.refresh(&app).await.unwrap().unwrap();
+    assert!(current.allows(&app.resolve("one").await.unwrap().unwrap()));
+    assert!(!current.allows(&app.resolve("two").await.unwrap().unwrap()));
+    sqlx::query("UPDATE viewer_tokens SET is_revoked=1 WHERE id=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(identity.refresh(&app).await.unwrap().is_none());
+    sqlx::raw_sql("UPDATE viewer_tokens SET is_revoked=0; DELETE FROM viewer_sessions")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(identity.refresh(&app).await.unwrap().is_none());
+}
+
+const INSERT: &str = r#"INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned,text,raw_data,sender_name)
+    VALUES (1,7,5,CURRENT_TIMESTAMP,0,0,'hello','{"contact":{"vcard":"private","name":"stub"},"entities":[{"document_id":9007199254740993}]}','  Sender '),
+           (2,7,5,CURRENT_TIMESTAMP,0,0,NULL,NULL,NULL);
+    INSERT INTO media(account_id,chat_id,message_id,id,type,file_path,downloaded)
+    VALUES(1,7,5,'7_5_photo_v2','photo','media/photo.jpg',1);"#;
+
+#[tokio::test]
+async fn offline_polling_frames_and_redaction() {
+    let (app, pool) = fixture().await;
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    let empty = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    sqlx::raw_sql(INSERT).execute(&pool).await.unwrap();
+    let initial = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let events = feed::changes(&chat, &empty, &initial);
+    assert_eq!(events.len(), 1);
+    let msg = &events[0]["message"];
+    assert_eq!(msg["media"]["url"], "/media/one/5_photo?v=2");
+    assert_eq!(
+        msg["raw_data"]["entities"][0]["document_id"],
+        "9007199254740993"
+    );
+    assert!(msg.get("chat_id").is_none());
+    let limited = feed::frame(events[0].clone(), true);
+    assert!(
+        limited["message"]["raw_data"]["contact"]
+            .get("vcard")
+            .is_none()
+    );
+    assert_eq!(limited["message"]["media"]["file_path"], Value::Null);
+    assert_eq!(limited["message"]["media"]["no_download"], true);
+    assert_eq!(msg["raw_data"]["contact"]["vcard"], "private");
+    sqlx::raw_sql(r#"UPDATE messages SET text='new',is_pinned=1,raw_data='{"entities":[]}' WHERE account_id=1;
+      UPDATE media SET file_path='new.jpg';
+      INSERT INTO reactions(account_id,chat_id,message_id,emoji,count) VALUES(1,7,5,'ok',2),(2,7,5,'other',3);
+      INSERT INTO media_transcripts(account_id,media_id,status,text,created_at,requested_at)
+        VALUES(1,'7_5_photo_v2','done','never sent',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);"#).execute(&pool).await.unwrap();
+    let after = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let events = feed::changes(&chat, &initial, &after);
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0]["entities"], json!([]));
+    assert_eq!(
+        feed::frame(events[0].clone(), true)["media"]["url"],
+        Value::Null
+    );
+    assert_eq!(
+        events[1],
+        json!({"type":"pin","chat_ref":"one","message_ids":[5],"pinned":true})
+    );
+    assert_eq!(events[2]["reactions"], json!([{"emoji":"ok","count":2}]));
+    assert_eq!(
+        events[3],
+        json!({"type":"transcript","chat_ref":"one","message_id":5,"transcript_id":1,"status":"done"})
+    );
+    sqlx::query("UPDATE messages SET is_deleted=1, deleted_at=CURRENT_TIMESTAMP")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let deleted = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    assert_eq!(
+        feed::changes(&chat, &after, &deleted)[0]["deletion_mode"],
+        "soft"
+    );
+    assert_eq!(
+        feed::changes(&chat, &after, &empty)[0]["deletion_mode"],
+        "hard"
+    );
+    assert!(feed::changes(&chat, &after, &after).is_empty());
+}
+
+// A listener-style notification payload for account 1.
+fn live(message: Value) -> Value {
+    json!({"type":"new_message","account_id":1,"chat_id":7,"data":{"message":message}})
+}
+
+// Drain what `notify` queued. These tests never call `push::start` with
+// queued notices, so nothing reaches a push service.
+fn queued(app: &App) -> Vec<push::Notice> {
+    let mut guard = app.push.rx.lock().unwrap();
+    let rx = guard.as_mut().unwrap();
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+#[tokio::test]
+async fn push_follows_live_new_message_events_only() {
+    let (app, pool) = fixture().await;
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    // Backups, imports and listener backfills write rows without a
+    // notification. They must not produce a push.
+    sqlx::raw_sql(INSERT).execute(&pool).await.unwrap();
+    assert!(queued(&app).is_empty());
+    for (kind, data) in [
+        ("edit", json!({"message_id":5,"new_text":"x"})),
+        ("pin", json!({"message_ids":[5]})),
+        ("reaction", json!({"message_id":5,"reactions":[]})),
+        ("delete", json!({"message_id":5})),
+        (
+            "transcript",
+            json!({"message_id":5,"transcript_id":1,"status":"done"}),
+        ),
+    ] {
+        let payload = json!({"type":kind,"account_id":1,"chat_id":7,"data":data});
+        push::notify(&app, &chat, &feed::incoming(&chat, &payload).unwrap());
+    }
+    assert!(queued(&app).is_empty());
+    // The bridge passes the frame `feed::incoming` built, media reshaped.
+    let message = json!({"id":5,"text":"hello","sender_name":"  Sender ",
+        "media":{"type":"photo","file_path":"media/photo.jpg"}});
+    let frame = feed::incoming(&chat, &live(message)).unwrap();
+    push::notify(&app, &chat, &frame);
+    let notices = queued(&app);
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].chat == chat);
+    assert_eq!(notices[0].message_id, 5);
+    assert_eq!(notices[0].text, "hello");
+    assert_eq!(notices[0].sender.as_deref(), Some("Sender"));
+    for mode in ["basic", "off"] {
+        let other = App::new(
+            app.db.clone(),
+            Settings {
+                mode: mode.into(),
+                ..settings()
+            },
+        );
+        push::notify(&other, &chat, &frame);
+        assert!(queued(&other).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn push_queue_is_bounded_and_never_waits() {
+    let (app, _) = fixture().await;
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    let frame = feed::incoming(&chat, &live(json!({"id":1,"text":"x"}))).unwrap();
+    // `notify` is synchronous: a burst past the bound drops the newest
+    // notices instead of growing memory or waiting.
+    for _ in 0..push::QUEUE + 50 {
+        push::notify(&app, &chat, &frame);
+    }
+    assert_eq!(queued(&app).len(), push::QUEUE);
+    // Once the receiver is gone, a notice is dropped and no task starts.
+    app.push.rx.lock().unwrap().take();
+    push::notify(&app, &chat, &frame);
+    assert!(push::start(&app).is_none());
+}
+
+#[tokio::test]
+async fn push_worker_starts_once_and_ends_with_the_app() {
+    let (app, _) = fixture().await;
+    let worker = push::start(&app).unwrap();
+    assert!(push::start(&app).is_none());
+    drop(app);
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn push_payload_matches_python_sender_title_and_preview() {
+    let (app, pool) = fixture().await;
+    sqlx::raw_sql(
+        "INSERT INTO users(id,username,first_name,last_name,is_bot) VALUES
+         (40,'handle','Ada',NULL,0),(41,'only',NULL,'  ',0);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let one = app.resolve("one").await.unwrap().unwrap();
+    let two = app.resolve("two").await.unwrap().unwrap();
+    let hundred = "x".repeat(100);
+    let notice = |chat: &access::Chat, message: Value| {
+        push::Notice::from_event(chat, &feed::incoming(chat, &live(message)).unwrap())
+    };
+
+    let first = notice(
+        &one,
+        json!({"id":5,"text":"🌐".repeat(101),"sender_name":"  Sender "}),
+    )
+    .unwrap()
+    .render(&app)
+    .await
+    .unwrap();
+    assert_eq!(first["title"], "Room");
+    assert_eq!(first["body"], format!("Sender: {}...", "🌐".repeat(100)));
+    assert_eq!(first["tag"], "chat-one");
+    assert_eq!(first["icon"], "/static/favicon.ico");
+    assert_eq!(
+        first["data"],
+        json!({"type":"new_message","chat_ref":"one","message_id":5,"url":"/?chat=one&msg=5"})
+    );
+
+    for (chat, message, title, body) in [
+        // No chat title falls back; empty text is media; first and last
+        // name follow a blank sender name.
+        (
+            &two,
+            json!({"id":6,"text":"","sender_name":" ","first_name":"Ada","last_name":"Lovelace","username":"x"}),
+            "Telegram",
+            "Ada Lovelace: [Media]",
+        ),
+        (
+            &one,
+            json!({"id":7,"text":null,"username":"user"}),
+            "Room",
+            "user: [Media]",
+        ),
+        (&one, json!({"id":8,"text":false}), "Room", "[Media]"),
+        (
+            &one,
+            json!({"id":9,"text":hundred}),
+            "Room",
+            hundred.as_str(),
+        ),
+        // Only a frame without any name reads the sender row.
+        (&one, json!({"text":"hi","sender_id":40}), "Room", "Ada: hi"),
+        (
+            &one,
+            json!({"text":"hi","sender_id":41}),
+            "Room",
+            "only: hi",
+        ),
+        (&one, json!({"text":"hi","sender_id":99}), "Room", "hi"),
+        (
+            &one,
+            json!({"text":"hi","sender_name":"Bob","sender_id":40}),
+            "Room",
+            "Bob: hi",
+        ),
+    ] {
+        let payload = notice(chat, message).unwrap().render(&app).await.unwrap();
+        assert_eq!(
+            (payload["title"].as_str(), payload["body"].as_str()),
+            (Some(title), Some(body))
+        );
+    }
+    // A missing id is 0, as `message.get("id", 0)`.
+    let zero = notice(&one, json!({"text":"hi"}))
+        .unwrap()
+        .render(&app)
+        .await
+        .unwrap();
+    assert_eq!(zero["data"]["url"], "/?chat=one&msg=0");
+
+    // Shapes Python cannot read send no push there either.
+    for message in [
+        json!(null),
+        json!({"id":1,"text":5}),
+        json!({"id":"1","text":"x"}),
+    ] {
+        assert!(notice(&one, message).is_none());
+    }
+    let pin = feed::incoming(&one, &json!({"type":"pin","chat_id":7,"data":{}})).unwrap();
+    assert!(push::Notice::from_event(&one, &pin).is_none());
+}
+
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+
+type Socket = WebSocketStream<tokio::io::DuplexStream>;
+
+// Complete the actual Hyper upgrade over in-memory duplex I/O.
+async fn open_socket(app: &Arc<App>, origin: &str) -> Result<Socket, u16> {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let router = routes(app.clone()).layer(Extension(user("reader")));
+    tokio::spawn(async move {
+        let _ = hyper::server::conn::http1::Builder::new()
+            .serve_connection(
+                hyper_util::rt::TokioIo::new(server),
+                hyper_util::service::TowerToHyperService::new(router),
+            )
+            .with_upgrades()
+            .await;
+    });
+    let mut req = "ws://viewer.invalid/ws/updates"
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert("origin", origin.parse().unwrap());
+    match tokio_tungstenite::client_async(req, client).await {
+        Ok((socket, _)) => Ok(socket),
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            Err(response.status().as_u16())
+        }
+        Err(e) => panic!("unexpected handshake result {e}"),
+    }
+}
+
+async fn receive(socket: &mut Socket) -> Message {
+    tokio::time::timeout(Duration::from_secs(6), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+}
+
+async fn exchange(socket: &mut Socket, value: Value) -> Value {
+    socket.send(Message::text(value.to_string())).await.unwrap();
+    serde_json::from_str(receive(socket).await.into_text().unwrap().as_str()).unwrap()
+}
+
+#[tokio::test]
+async fn socket_protocol_origin_limits_and_live_revocation() {
+    let (app, pool) = fixture().await;
+    assert_eq!(
+        open_socket(&app, "https://different.invalid")
+            .await
+            .unwrap_err(),
+        403
+    );
+    let mut ws = open_socket(&app, "https://viewer.invalid").await.unwrap();
+    assert_eq!(
+        exchange(&mut ws, json!({"action":"ping"})).await,
+        json!({"type":"pong"})
+    );
+    let mut extra = open_socket(&app, "https://allowed.invalid").await.unwrap();
+    let Message::Close(Some(rejected)) = receive(&mut extra).await else {
+        panic!()
+    };
+    assert_eq!(u16::from(rejected.code), 1013);
+    let sub = |name: &str| json!({"action":"subscribe","chat_ref":name});
+    assert_eq!(
+        exchange(&mut ws, sub("two")).await,
+        json!({"type":"subscribe_denied","chat_ref":"two"})
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            exchange(&mut ws, sub("one")).await,
+            json!({"type":"subscribed","chat_ref":"one"})
+        );
+    }
+    assert_eq!(
+        exchange(&mut ws, sub("three")).await["reason"],
+        "subscription_limit"
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            exchange(&mut ws, json!({"action":"unsubscribe","chat_ref":"one"})).await["type"],
+            "unsubscribed"
+        );
+    }
+    assert_eq!(exchange(&mut ws, sub("one")).await["type"], "subscribed");
+    sqlx::query("UPDATE viewer_accounts SET no_download=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(INSERT).execute(&pool).await.unwrap();
+    let event: Value =
+        serde_json::from_str(receive(&mut ws).await.into_text().unwrap().as_str()).unwrap();
+    assert_eq!(event["type"], "new_message");
+    assert_eq!(event["message"]["media"]["no_download"], true);
+    sqlx::raw_sql("UPDATE viewer_accounts SET is_active=0; UPDATE messages SET text='withheld';")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let Message::Close(Some(revoked)) = receive(&mut ws).await else {
+        panic!()
+    };
+    assert_eq!(u16::from(revoked.code), 4001);
+    assert_eq!(revoked.reason, "Session revoked");
+}
+
+#[tokio::test]
+async fn independent_receiver_opens_record_and_checks_vapid_signature() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
+    use p256::{
+        PublicKey, SecretKey,
+        ecdsa::{Signature, VerifyingKey, signature::Verifier},
+        elliptic_curve::sec1::ToEncodedPoint,
+    };
+    use ring::{aead, hkdf};
+    let (app, _) = fixture().await;
+    let keys = app.keys().await.unwrap();
+    let header = keys.authorization("https://example.invalid", &app.settings.contact);
+    let (jwt, public) = header
+        .strip_prefix("vapid t=")
+        .unwrap()
+        .split_once(", k=")
+        .unwrap();
+    let (signed, sig) = jwt.rsplit_once('.').unwrap();
+    let key = VerifyingKey::from_sec1_bytes(&b64.decode(public).unwrap()).unwrap();
+    key.verify(
+        signed.as_bytes(),
+        &Signature::from_slice(&b64.decode(sig).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let claims: Value =
+        serde_json::from_slice(&b64.decode(signed.split_once('.').unwrap().1).unwrap()).unwrap();
+    assert_eq!(claims["aud"], "https://example.invalid");
+    assert_eq!(claims["sub"], "mailto:viewer@example.invalid");
+
+    let peer = SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let client = peer.public_key().to_encoded_point(false);
+    let auth = [42u8; 16];
+    let mut body = vapid::encrypt(&b64.encode(client), &b64.encode(auth), b"example").unwrap();
+    assert_eq!(body[16..21], [0, 0, 16, 0, 65]);
+    let server = PublicKey::from_sec1_bytes(&body[21..86]).unwrap();
+    let shared = p256::ecdh::diffie_hellman(peer.to_nonzero_scalar(), server.as_affine());
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &auth).extract(shared.raw_secret_bytes());
+    let mut ikm = [0; 32];
+    let info = [
+        b"WebPush: info\x00".as_slice(),
+        client.as_bytes(),
+        &body[21..86],
+    ]
+    .concat();
+    prk.expand(&[&info], hkdf::HKDF_SHA256)
+        .unwrap()
+        .fill(&mut ikm)
+        .unwrap();
+    let material = hkdf::Salt::new(hkdf::HKDF_SHA256, &body[..16]).extract(&ikm);
+    let key = aead::LessSafeKey::new(
+        material
+            .expand(&[b"Content-Encoding: aes128gcm\x00"], &aead::AES_128_GCM)
+            .unwrap()
+            .into(),
+    );
+    struct NonceLength;
+    impl hkdf::KeyType for NonceLength {
+        fn len(&self) -> usize {
+            12
+        }
+    }
+    let mut iv = [0; 12];
+    material
+        .expand(&[b"Content-Encoding: nonce\x00"], NonceLength)
+        .unwrap()
+        .fill(&mut iv)
+        .unwrap();
+    let nonce = aead::Nonce::assume_unique_for_key(iv);
+    assert_eq!(
+        key.open_in_place(nonce, aead::Aad::empty(), &mut body[86..])
+            .unwrap(),
+        b"example\x02"
+    );
+    assert!(vapid::encrypt("bad", "bad", b"").is_none());
+}
+
+#[tokio::test]
+async fn window_edges_do_not_replay_or_skip_a_burst() {
+    let (app, pool) = fixture().await;
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    sqlx::query(
+        "WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM n WHERE id<260)
+        INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+        SELECT 1,7,id,CURRENT_TIMESTAMP,0,0 FROM n",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let initial = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    assert_eq!(initial.len(), 256);
+    sqlx::query("DELETE FROM messages WHERE id=20")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let refill = feed::snapshot(&app.db, &chat, Some(260)).await.unwrap();
+    let delta = feed::changes(&chat, &initial, &refill);
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0]["message_id"], 20);
+    sqlx::query(
+        "WITH RECURSIVE n(id) AS (SELECT 261 UNION ALL SELECT id+1 FROM n WHERE id<560)
+        INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+        SELECT 1,7,id,CURRENT_TIMESTAMP,0,0 FROM n",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let page = feed::snapshot(&app.db, &chat, Some(260)).await.unwrap();
+    let tail = feed::snapshot(&app.db, &chat, Some(516)).await.unwrap();
+    let mut events = feed::changes(&chat, &refill, &page);
+    events.extend(feed::changes(&chat, &page, &tail));
+    assert_eq!(events.len(), 300);
+    for (offset, event) in events.iter().enumerate() {
+        assert_eq!(event["type"], "new_message");
+        assert_eq!(event["message"]["id"], 261 + offset);
+    }
+}
+
+#[tokio::test]
+async fn current_grants_bound_global_snapshots_and_display_limits_apply() {
+    let (app, pool) = fixture().await;
+    let mut reader = user("reader");
+    reader.scope = ChatScope::from_columns([], Some("[1,2]"), Some(r#"["one","two"]"#), false);
+    assert_eq!(
+        request(&app, Some(reader), SUB, &body().to_string())
+            .await
+            .0,
+        200
+    );
+    sqlx::query("UPDATE viewer_accounts SET allowed_accounts=NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let second = app.resolve("two").await.unwrap().unwrap();
+    assert!(push::recipients(&app, &second).await.unwrap().is_empty());
+    let restricted = App::new(
+        app.db.clone(),
+        Settings {
+            display: Some(HashSet::from([8])),
+            ..settings()
+        },
+    );
+    let first = app.resolve("one").await.unwrap().unwrap();
+    assert!(
+        push::recipients(&restricted, &first)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut data = body();
+    data["chat_ref"] = "one".into();
+    assert_eq!(
+        request(&restricted, Some(user("reader")), SUB, &data.to_string())
+            .await
+            .0,
+        404
+    );
+}
+
+#[tokio::test]
+async fn edits_pair_in_either_order_only_within_the_same_account() {
+    use tokio_stream::wrappers::BroadcastStream;
+
+    async fn next(stream: &mut BroadcastStream<feed::Batch>) -> feed::Batch {
+        tokio::time::timeout(Duration::from_secs(6), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+
+    let (app, pool) = fixture().await;
+    sqlx::raw_sql(INSERT).execute(&pool).await.unwrap();
+    let one = app.resolve("one").await.unwrap().unwrap();
+    let two = app.resolve("two").await.unwrap().unwrap();
+    let mut first = app.feeds.subscribe(&app.db, one).await.unwrap();
+    let mut second = app.feeds.subscribe(&app.db, two).await.unwrap();
+    let notify = |account, text| {
+        json!({
+            "type":"edit","account_id":account,"chat_id":7,
+            "data":{"message_id":5,"new_text":text,"edit_date":"2024-01-03T12:00:00.000000Z","edit_hide":0}
+        })
+    };
+
+    // Ambiguous legacy events must not leak into either feed.
+    bridge::deliver(&app, notify(None, "ambiguous"))
+        .await
+        .unwrap();
+    bridge::deliver(&app, notify(Some(1), "after"))
+        .await
+        .unwrap();
+    let early = next(&mut first).await;
+    assert_eq!(early[0]["chat_ref"], "one");
+    assert_eq!(early[0]["new_text"], "after");
+
+    // Pin is a barrier in the same poll batch. It must survive filtering.
+    sqlx::query(
+        "UPDATE messages SET text='after',edit_date='2024-01-03 12:00:00.000000',
+        edit_hide=0,is_pinned=1 WHERE chat_id=7 AND id=5",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let polled = next(&mut first).await;
+    assert_eq!(polled.len(), 1);
+    assert_eq!(polled[0]["type"], "pin");
+    let other = next(&mut second).await;
+    assert_eq!(other.len(), 2);
+    assert_eq!(other[0]["type"], "edit");
+    assert_eq!(other[0]["chat_ref"], "two");
+    assert_eq!(other[0]["new_text"], "after");
+    assert_eq!(other[1]["type"], "pin");
+
+    bridge::deliver(&app, notify(Some(2), "after"))
+        .await
+        .unwrap();
+    bridge::deliver(&app, notify(Some(2), "only in notification"))
+        .await
+        .unwrap();
+    assert_eq!(
+        next(&mut second).await[0]["new_text"],
+        "only in notification"
+    );
+}
+
+#[tokio::test]
+async fn only_an_unscoped_notification_can_fall_back_to_a_unique_chat() {
+    let (app, _) = fixture().await;
+    let chat = app.resolve("three").await.unwrap().unwrap();
+    let mut stream = app.feeds.subscribe(&app.db, chat).await.unwrap();
+    for (account, text) in [
+        (json!("invalid"), "malformed"),
+        (json!(2), "wrong account"),
+        (Value::Null, "legacy"),
+    ] {
+        let payload = json!({"type":"edit","account_id":account,"chat_id":8,
+            "data":{"message_id":5,"new_text":text}});
+        bridge::deliver(&app, payload).await.unwrap();
+    }
+    let batch = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch[0]["new_text"], "legacy");
+}
+
+#[tokio::test]
+async fn polling_distinguishes_message_content_from_metadata() {
+    let (app, pool) = fixture().await;
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    sqlx::raw_sql(INSERT).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE media SET downloaded=0,file_path=NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = feed::snapshot(&app.db, &chat, None).await.unwrap();
+
+    sqlx::raw_sql(
+        r#"UPDATE messages SET edit_hide=1,edit_date='2024-01-04 12:00:00'
+        WHERE account_id=1 AND chat_id=7 AND id=5;
+        INSERT INTO reactions(account_id,chat_id,message_id,emoji,count) VALUES(1,7,5,'ok',1);"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let hidden = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let events = feed::changes(&chat, &before, &hidden);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["type"], "reaction");
+
+    sqlx::query("UPDATE media SET downloaded=1,file_path='photo.jpg'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let downloaded = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    assert!(feed::changes(&chat, &hidden, &downloaded).is_empty());
+
+    sqlx::query(
+        r#"UPDATE messages SET edit_hide=0,
+        raw_data='{"entities":[{"document_id":9007199254740993}],"poll":{"closed":true}}'
+        WHERE account_id=1"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let metadata = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    assert!(feed::changes(&chat, &downloaded, &metadata).is_empty());
+
+    sqlx::query(r#"UPDATE messages SET raw_data='{"entities":[]}' WHERE account_id=1"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let formatted = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let events = feed::changes(&chat, &metadata, &formatted);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["type"], "edit");
+    assert_eq!(events[0]["entities"], json!([]));
+
+    sqlx::query("UPDATE media SET id='7_5_photo_v3',file_path=NULL,downloaded=0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let replaced = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let events = feed::changes(&chat, &formatted, &replaced);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["type"], "edit");
+    assert_eq!(events[0]["media"]["downloaded"], false);
+    assert!(events[0]["media"]["url"].is_null());
+}
