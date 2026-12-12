@@ -245,3 +245,173 @@ async fn path_repair_keeps_numeric_root_and_nested_components() {
         assert_eq!(rows[3].1, "/mnt/42/media/-1000000000042/42/c");
     }
 }
+
+// Chat folder ranking, run directly on a bare media table in both dialects.
+// (id, chat, stored, repaired)
+const RANKING: [(&str, i64, &str, &str); 9] = [
+    // A marked ID in the backup root is not the chat folder.
+    (
+        "root_marked",
+        -1000000000042,
+        "/mnt/media/-1000000000042/data/media/42/a",
+        "/mnt/media/-1000000000042/data/media/-1000000000042/a",
+    ),
+    (
+        "root_plain",
+        -1000000000042,
+        "/mnt/data/media/42/a",
+        "/mnt/data/media/-1000000000042/a",
+    ),
+    // An old ID under a media directory in the root stays.
+    (
+        "root_old",
+        -42,
+        "/mnt/files/42/media/42/b",
+        "/mnt/files/42/media/-42/b",
+    ),
+    (
+        "root_old_done",
+        -42,
+        "/mnt/files/42/media/-42/c",
+        "/mnt/files/42/media/-42/c",
+    ),
+    // Relative to the media root: the first component is the chat folder.
+    ("relative", -1000000000042, "42/d", "-1000000000042/d"),
+    (
+        "relative_nested",
+        -1000000000042,
+        "-1000000000042/42/e",
+        "-1000000000042/42/e",
+    ),
+    (
+        "files_nested",
+        -1000000000042,
+        "files/-1000000000042/42/f",
+        "files/-1000000000042/42/f",
+    ),
+    // No boundary: the folder that holds the file is the chat folder.
+    (
+        "unbounded",
+        -1000000000042,
+        "/srv/-1000000000042/data/42/g",
+        "/srv/-1000000000042/data/-1000000000042/g",
+    ),
+    (
+        "unbounded_done",
+        -42,
+        "/srv/42/data/-42/h",
+        "/srv/42/data/-42/h",
+    ),
+];
+
+fn ranking_seed() -> String {
+    let rows: Vec<String> = RANKING
+        .iter()
+        .map(|(id, chat, stored, _)| format!("('{id}',{chat},'{stored}')"))
+        .collect();
+    format!(
+        "CREATE TABLE media(id TEXT PRIMARY KEY, chat_id BIGINT, file_path TEXT);
+        INSERT INTO media VALUES {};",
+        rows.join(",")
+    )
+}
+
+fn ranking_want() -> Vec<(String, String)> {
+    let mut want: Vec<_> = RANKING
+        .iter()
+        .map(|(id, _, _, path)| (id.to_string(), path.to_string()))
+        .collect();
+    want.sort();
+    want
+}
+
+#[tokio::test]
+async fn path_repair_ranks_the_chat_folder_on_sqlite() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let Database::Sqlite(pool) = db.clone() else {
+        unreachable!()
+    };
+    sqlx::raw_sql(sqlx::AssertSqlSafe(ranking_seed()))
+        .execute(&pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        sqlx::raw_sql(include_str!("../sql/paths.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(paths(&pool).await, ranking_want());
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable cluster from tests/parity.py"]
+async fn path_repair_ranks_the_chat_folder_on_postgres() {
+    let dir = std::env::var("TA_DB_FIXTURES").unwrap();
+    assert!(std::path::Path::new(&dir).join("cluster").is_dir());
+    let url = |name: &str| format!("postgresql+asyncpg:///{name}?host={dir}&user=fixture");
+    let admin = Database::connect(&url("postgres")).await.unwrap();
+    let Database::Postgres(pool) = &admin else {
+        unreachable!()
+    };
+    assert!(std::path::Path::new(&dir).join("fixture-marker").is_file());
+    sqlx::query("CREATE DATABASE paths_ranking")
+        .execute(pool)
+        .await
+        .unwrap();
+    admin.close().await;
+    let db = Database::connect(&url("paths_ranking")).await.unwrap();
+    let Database::Postgres(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(sqlx::AssertSqlSafe(ranking_seed()))
+        .execute(pool)
+        .await
+        .unwrap();
+    // The dialect rewrite legacy.rs applies before 013.
+    let sql = include_str!("../sql/paths.sql").replace("instr(rest, '/')", "strpos(rest, '/')");
+    for _ in 0..2 {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
+            .execute(pool)
+            .await
+            .unwrap();
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT id,file_path FROM media ORDER BY id COLLATE \"C\"")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, ranking_want());
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn unstamped_archive_past_013_still_repairs_stale_paths() {
+    let (db, pool) = archive_012(None).await;
+    // The 014 soft-delete columns make the estimate skip the path scan.
+    sqlx::raw_sql(
+        "ALTER TABLE messages ADD COLUMN is_deleted INTEGER DEFAULT 0 NOT NULL;
+        ALTER TABLE messages ADD COLUMN deleted_at DATETIME;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        db.capabilities().await.unwrap().legacy_revision,
+        Some("014")
+    );
+    db.migrate().await.unwrap();
+    assert_eq!(
+        db.capabilities().await.unwrap().revision.as_deref(),
+        Some(HEAD)
+    );
+    let want = [
+        ("basic", "files/-42/d"),
+        ("basic_done", "files/-42/e"),
+        ("done", "files/-1000000000042/b"),
+        ("nested", "files/-1000000000042/42/c"),
+        ("stale", "files/-1000000000042/a"),
+    ]
+    .map(|(id, path)| (id.to_owned(), path.to_owned()));
+    assert_eq!(paths(&pool).await, want);
+}
