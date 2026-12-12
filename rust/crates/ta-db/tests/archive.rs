@@ -302,3 +302,41 @@ async fn unrelated_database_is_not_provisioned() {
     assert!(!schema.has_table("accounts"));
     assert!(!schema.has_table("alembic_version"));
 }
+
+#[tokio::test]
+async fn unstamped_phantoms_remove_only_their_own_history() {
+    let db = connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        r#"INSERT INTO accounts (label) VALUES ('second');
+           INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+               VALUES (1,-7,'one','group',0),(2,-7,'two','group',0);
+           INSERT INTO messages (account_id,chat_id,id,date,raw_data,is_outgoing,is_pinned)
+               VALUES (1,-7,9,CURRENT_TIMESTAMP,'{"action_type":"user_left"}',0,0),
+                      (2,-7,9,CURRENT_TIMESTAMP,'{}',0,0);
+           INSERT INTO message_snapshots(account_id,chat_id,message_id,kind,payload,observed_at)
+               SELECT account_id,chat_id,id,'webpage','{}',CURRENT_TIMESTAMP FROM messages;
+           INSERT INTO media_versions(account_id,chat_id,message_id,media_id,downloaded,date,captured_at)
+               SELECT account_id,chat_id,id,'same',0,date,CURRENT_TIMESTAMP FROM messages;
+           DROP TABLE alembic_version;"#,
+    ).execute(pool).await.unwrap();
+    db.migrate().await.unwrap();
+    for sql in [
+        "SELECT account_id FROM messages",
+        "SELECT account_id FROM message_snapshots",
+        "SELECT account_id FROM media_versions",
+    ] {
+        let survivors: Vec<i32> = sqlx::query_scalar(sql).fetch_all(pool).await.unwrap();
+        assert_eq!(survivors, [2], "{sql}");
+    }
+    assert!(
+        sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
