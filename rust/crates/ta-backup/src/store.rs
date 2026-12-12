@@ -293,38 +293,34 @@ impl Tx {
         now: Time,
         source: &str,
     ) -> Result<()> {
-        // The account write lock serializes commits, but a buffered
-        // observation may predate another writer's committed change.
-        let newer: Option<(i32,)> = rows!(
+        // Writers for this account are serialized, but their buffered snapshots
+        // can arrive out of order. A count change already records the observation
+        // in history. Only no-ops need a separate per-message watermark.
+        let key = format!("reaction_observed_us:{a}:{chat}:{id}");
+        let at = now.and_utc().timestamp_micros();
+        let parent: Option<(Option<i64>,)> = rows!(
             self,
             fetch_optional,
-            "SELECT 1 FROM reaction_history WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND observed_at>$4 LIMIT 1",
+            "SELECT (SELECT CAST(value AS BIGINT) FROM metadata WHERE key=$1)
+             FROM messages WHERE account_id=$2 AND chat_id=$3 AND id=$4
+             AND NOT EXISTS (SELECT 1 FROM reaction_history
+                 WHERE account_id=$2 AND chat_id=$3 AND message_id=$4 AND observed_at>$5)",
+            &key,
             a,
             chat,
             id,
             Stamp(now)
         );
-        if newer.is_some() {
+        let Some((watermark,)) = parent else {
+            return Ok(());
+        };
+        if watermark.is_some_and(|last| last > at) {
             return Ok(());
         }
         type Prior = (i32, String, i32, Option<Time>, Option<Time>);
         let prior:Vec<Prior>=rows!(self,fetch_all,
             "SELECT id,emoji,count,removed_at,created_at FROM reactions WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
             ORDER BY created_at,id",a,chat,id);
-        if counts.is_empty() && prior.is_empty() {
-            return Ok(());
-        }
-        let parent: Option<(i64,)> = rows!(
-            self,
-            fetch_optional,
-            "SELECT id FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3",
-            a,
-            chat,
-            id
-        );
-        if parent.is_none() {
-            return Ok(());
-        }
         let mut desired = BTreeMap::<&str, i32>::new();
         for (emoji, n) in counts {
             if *n > 0 && !emoji.is_empty() {
@@ -345,6 +341,7 @@ impl Tx {
                 );
             }
         }
+        let mut changed = false;
         seen.extend(desired.keys().copied());
         for emoji in seen {
             let n = desired.get(emoji).copied().unwrap_or(0);
@@ -396,9 +393,15 @@ impl Tx {
                 }
             }
             if previous != Some(n) {
+                changed = true;
                 run!(self,"INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,previous_count,observed_at,source)
                     VALUES($1,$2,$3,$4,$5,$6,$7,$8)",a,chat,id,emoji,n,previous,Stamp(now),source);
             }
+        }
+        if !changed {
+            self.meta(&key, &at.to_string()).await?;
+        } else if watermark.is_some() {
+            run!(self, "DELETE FROM metadata WHERE key=$1", &key);
         }
         Ok(())
     }
