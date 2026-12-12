@@ -17,7 +17,10 @@ pub fn compute_file_hash(path: &Path) -> io::Result<String> {
     if !path.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let mut file = File::open(path)?;
+    hash_file(&mut File::open(path)?)
+}
+
+pub(crate) fn hash_file(file: &mut File) -> io::Result<String> {
     let mut digest = Sha256::new();
     let mut chunk = [0; 65536];
     loop {
@@ -94,7 +97,9 @@ pub(crate) fn sync_parents(path: &Path) -> io::Result<()> {
         return absolute.ancestors().skip(1).try_for_each(sync_dir);
     }
 
-    let mut pending = vec![real, absolute];
+    // A trailing slash or "/." makes lstat follow the final link. Strip
+    // these on every queued path, retaining ".." for physical traversal.
+    let mut pending = vec![real, absolute.components().collect()];
     let mut visited = std::collections::HashSet::new();
     while let Some(path) = pending.pop() {
         for child in path.ancestors() {
@@ -104,7 +109,7 @@ pub(crate) fn sync_parents(path: &Path) -> io::Result<()> {
                 break;
             }
             if child.symlink_metadata()?.is_symlink() {
-                pending.push(dir.join(fs::read_link(child)?));
+                pending.push(dir.join(fs::read_link(child)?).components().collect());
             }
             sync_dir(dir)?;
         }
@@ -307,6 +312,29 @@ mod tests {
     }
 
     #[test]
+    fn directory_suffix_on_link_target_does_not_hide_an_intermediate_hop() {
+        for target in ["staging/hop/.", "staging/hop/"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            for name in ["staging", "other", "objects"] {
+                fs::create_dir(root.join(name)).unwrap();
+            }
+            symlink("../objects", root.join("other/bridge")).unwrap();
+            symlink("../other/bridge", root.join("staging/hop")).unwrap();
+            symlink(target, root.join("media")).unwrap();
+            fail_next_sync(&root.join("staging/../other"));
+            let dest = root.join("media/file");
+            assert_eq!(
+                write_new(&dest, |_| panic!()).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert!(!dest.exists());
+            write_new(&dest, |file| file.write_all(b"data")).unwrap();
+            assert_eq!(fs::read(root.join("objects/file")).unwrap(), b"data");
+        }
+    }
+
+    #[test]
     fn retry_must_sync_both_existing_link_and_managed_target() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -402,6 +430,42 @@ mod tests {
             WriteOutcome::Changed
         });
         assert_eq!((report.deferred, report.repaired), (1, 1));
+    }
+
+    #[test]
+    fn extension_swap_and_already_repointed_retry_must_sync_before_sealing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let chat = root.join("7");
+        let shared = root.join("_shared");
+        fs::create_dir(&chat).unwrap();
+        fs::create_dir(&shared).unwrap();
+        let old = shared.join("photo.jpg.3.1234");
+        fs::write(&old, b"photo").unwrap();
+        let link = chat.join("photo.jpg");
+        symlink("../_shared/photo.jpg.3.1234", &link).unwrap();
+        let repair = || {
+            repair_media_extensions(
+                &root,
+                std::iter::empty::<Result<MediaRow, ()>>(),
+                |_, _| panic!(),
+            )
+        };
+        for _ in 0..2 {
+            fail_next_sync(&chat);
+            let report = repair();
+            assert_eq!(
+                (report.deferred, report.repaired, report.marker_written),
+                (1, 0, false)
+            );
+            assert_eq!(
+                fs::read_link(&link).unwrap(),
+                Path::new("../_shared/photo.jpg")
+            );
+            assert_eq!(fs::read(&link).unwrap(), b"photo");
+            assert!(old.exists());
+        }
+        assert!(repair().marker_written);
     }
 
     #[test]

@@ -341,44 +341,50 @@ fn concurrent_truncated_winner_queues_refetch_in_both_repair_paths() {
 }
 
 #[test]
-fn concurrent_photo_winner_supplies_its_own_dimensions() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    let source = put(root, "9/version", b"saved");
-    let mut item = row("7/photo.jpg");
-    item.kind = "photo".into();
-    item.content_hash = Some(compute_file_hash(&source).unwrap());
+fn concurrent_photo_winner_only_supplies_dimensions_for_matching_content() {
     let mut jpeg = Vec::new();
     image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
         .encode(&[0; 18], 3, 2, image::ExtendedColorType::Rgb8)
         .unwrap();
-    let report = check_media(
-        root,
-        [Ok::<_, ()>(item)],
-        CheckOptions {
-            repair: true,
-            chat_id: None,
-        },
-        |_| {
-            put(root, "7/photo.jpg", &jpeg);
-            vec![source.clone()]
-        },
-        |_, action| {
-            assert_eq!(
-                action,
-                StorageAction::FillDimensions {
-                    width: 3,
-                    height: 2
-                }
-            );
-            WriteOutcome::Changed
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        (report.present, report.restored, report.dimensions_filled),
-        (1, 0, 1)
-    );
+    for matches in [false, true] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let source = put(root, "9/version", if matches { &jpeg } else { b"saved" });
+        let mut item = row("7/photo.jpg");
+        item.kind = "photo".into();
+        item.content_hash = Some(compute_file_hash(&source).unwrap());
+        for retry in [false, true] {
+            let report = check_media(
+                root,
+                [Ok::<_, ()>(item.clone())],
+                CheckOptions {
+                    repair: true,
+                    chat_id: None,
+                },
+                |_| {
+                    assert!(!retry);
+                    put(root, "7/photo.jpg", &jpeg);
+                    vec![source.clone()]
+                },
+                |_, action| {
+                    assert!(matches);
+                    assert_eq!(
+                        action,
+                        StorageAction::FillDimensions {
+                            width: 3,
+                            height: 2
+                        }
+                    );
+                    WriteOutcome::Changed
+                },
+            )
+            .unwrap();
+            assert_eq!((report.present, report.restored), (1, 0));
+            assert_eq!(report.dimensions_filled, usize::from(matches));
+            assert_eq!(report.dimensions_unreadable, usize::from(!matches));
+            assert_eq!(fs::read(root.join("7/photo.jpg")).unwrap(), jpeg);
+        }
+    }
 }
 
 #[test]
@@ -977,6 +983,8 @@ fn sharding_scans_contained_redirects_once_and_defers_unscannable_chats() {
     symlink("7", root.join("8")).unwrap();
     symlink("../../_shared/file", root.join("7/doc")).unwrap();
     let outside = tempdir().unwrap();
+    let notes = put(outside.path(), "notes", b"unrelated");
+    symlink(&notes, root.join("notes")).unwrap();
     for target in [outside.path(), Path::new("unavailable")] {
         symlink(target, root.join("9")).unwrap();
         let report = migrate_shared_media(root);
@@ -990,8 +998,76 @@ fn sharding_scans_contained_redirects_once_and_defers_unscannable_chats() {
         (1, 0, true)
     );
     assert!(!flat.exists());
+    assert_eq!(fs::read_link(root.join("notes")).unwrap(), notes);
+    assert_eq!(fs::read(notes).unwrap(), b"unrelated");
     for alias in ["7/doc", "8/doc"] {
         assert_eq!(fs::read(root.join(alias)).unwrap(), b"data");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn redirected_bucket_preserves_relative_shard_links_and_relinks_its_aliases() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let object = put(root, "objects/file", b"data");
+    let shared = root.join(SHARED);
+    let bucket = shared.join("nested/bucket");
+    fs::create_dir_all(&bucket).unwrap();
+    let hash = compute_file_hash(&object).unwrap();
+    symlink("nested/bucket", shared.join(&hash[..2])).unwrap();
+    let flat = shared.join("pointer");
+    symlink("../objects/file", &flat).unwrap();
+    fs::create_dir(root.join("7")).unwrap();
+    let chat = root.join("7/doc");
+    symlink("../_shared/pointer", &chat).unwrap();
+    let alias = bucket.join("alias");
+    symlink("../../pointer", &alias).unwrap();
+    let report = migrate_shared_media(root);
+    assert_eq!(
+        (report.migrated, report.deferred, report.marker_written),
+        (1, 0, true)
+    );
+    assert!(!flat.is_symlink());
+    let shard = bucket.join("pointer");
+    assert_eq!(
+        fs::read_link(&shard).unwrap(),
+        Path::new("../../../objects/file")
+    );
+    for path in [&chat, &alias, &shard] {
+        assert_eq!(path.canonicalize().unwrap(), object.canonicalize().unwrap());
+        assert_eq!(fs::read(path).unwrap(), b"data");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn redirected_shard_cannot_adopt_a_link_back_to_the_flat_source() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let object = put(root, "objects/file", b"data");
+    let shared = root.join(SHARED);
+    let bucket = shared.join("nested/bucket");
+    fs::create_dir_all(&bucket).unwrap();
+    let hash = compute_file_hash(&object).unwrap();
+    symlink("nested/bucket", shared.join(&hash[..2])).unwrap();
+    symlink("../objects/file", shared.join("pointer")).unwrap();
+    symlink("../../pointer", bucket.join("intermediate")).unwrap();
+    fs::create_dir(root.join("7")).unwrap();
+    let chat = root.join("7/doc");
+    symlink("../_shared/pointer", &chat).unwrap();
+    for target in ["../../pointer", "intermediate"] {
+        let shard = bucket.join("pointer");
+        symlink(target, &shard).unwrap();
+        let report = migrate_shared_media(root);
+        assert_eq!((report.deferred, report.marker_written), (1, false));
+        assert_eq!(
+            fs::read_link(&chat).unwrap(),
+            Path::new("../_shared/pointer")
+        );
+        assert_eq!(fs::read(&chat).unwrap(), b"data");
+        assert_eq!(fs::read(&shard).unwrap(), b"data");
+        fs::remove_file(shard).unwrap();
     }
 }
 
@@ -1044,6 +1120,54 @@ fn extension_repair_retries_failed_storage_and_preserves_account_and_relative_pa
     let retry = repair_media_extensions(root, [Ok::<_, ()>(item)], |_, _| WriteOutcome::Changed);
     assert_eq!((retry.repaired, retry.marker_written), (1, true));
     assert!(repair_media_extensions(root, [Err(())], |_, _| panic!()).already_complete);
+}
+
+#[test]
+fn extension_adoption_defers_wrong_digest_until_matching_retry() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let clean = put(root, "7/a.jpg", b"wrong");
+    let expected = put(root, "9/photo", b"photo");
+    let mut item = row("7/a.jpg.3.1234");
+    item.file_name = Some("a.jpg".into());
+    item.content_hash = Some(compute_file_hash(&expected).unwrap());
+    let report = repair_media_extensions(root, [Ok::<_, ()>(item.clone())], |_, _| panic!());
+    assert_eq!(
+        (report.repaired, report.deferred, report.marker_written),
+        (0, 1, false)
+    );
+    assert_eq!(fs::read(&clean).unwrap(), b"wrong");
+    fs::write(clean, b"photo").unwrap();
+    let retry = repair_media_extensions(root, [Ok::<_, ()>(item)], |_, action| {
+        assert_eq!(action, StorageAction::Repoint("7/a.jpg".into()));
+        WriteOutcome::Changed
+    });
+    assert_eq!((retry.repaired, retry.marker_written), (1, true));
+}
+
+#[cfg(unix)]
+#[test]
+fn orphan_sweep_does_not_override_a_known_link_digest_mismatch() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let clean = put(root, "_shared/aa/a.jpg", b"wrong");
+    let expected = put(root, "9/photo", b"photo");
+    let mut item = row("7/a.jpg");
+    item.content_hash = Some(compute_file_hash(&expected).unwrap());
+    let original = "../_shared/aa/a.jpg.3.1234";
+    fs::create_dir(root.join("7")).unwrap();
+    let link = root.join("7/a.jpg");
+    symlink(original, &link).unwrap();
+    let report = repair_media_extensions(root, [Ok::<_, ()>(item.clone())], |_, _| panic!());
+    assert_eq!(
+        (report.repaired, report.deferred, report.marker_written),
+        (0, 1, false)
+    );
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new(original));
+    fs::write(clean, b"photo").unwrap();
+    let retry = repair_media_extensions(root, [Ok::<_, ()>(item)], |_, _| panic!());
+    assert_eq!((retry.repaired, retry.marker_written), (1, true));
+    assert_eq!(fs::read(link).unwrap(), b"photo");
 }
 
 #[cfg(unix)]
@@ -1223,6 +1347,56 @@ fn concurrent_same_bucket_and_basename_preserve_both_digests() {
 }
 
 #[test]
+fn long_collision_names_fit_one_component_and_remain_recoverable() {
+    let prefix = "0123456789abcdef";
+    for len in [238, 239, 255] {
+        let name = "x".repeat(len);
+        assert_eq!(
+            kept_beside_name(&name, prefix).unwrap(),
+            format!("{}.{prefix}", "x".repeat(238))
+        );
+    }
+    let long_extension = format!("a.{}", "x".repeat(253));
+    let alternate = kept_beside_name(&long_extension, prefix).unwrap();
+    assert!(alternate.len() <= 255 && alternate.ends_with(prefix));
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    // The 234-byte stem budget splits the final multi-byte character.
+    let stem = "x".repeat(233);
+    let name = format!("{stem}🍉.bin");
+    let primary = put(root, &format!("_shared/be/{name}"), b"000572");
+    let result = store_download(
+        root,
+        Download {
+            name: &name,
+            ..request(true)
+        },
+        |tmp| {
+            fs::write(tmp, b"abcdef")?;
+            Ok(None)
+        },
+        |_, _| None,
+    )
+    .unwrap();
+    let DownloadOutcome::Stored(file) = result else {
+        panic!()
+    };
+    let digest = file.content_hash.unwrap();
+    let alternate = root.join(format!("_shared/be/{stem}.{}.bin", &digest[..16]));
+    assert_eq!(file.shared.as_ref(), Some(&alternate));
+    assert_eq!(fs::read(primary).unwrap(), b"000572");
+    assert_eq!(fs::read(&file.path).unwrap(), b"abcdef");
+    fs::remove_file(file.path).unwrap();
+    let mut item = row(&format!("7/{name}"));
+    item.content_hash = Some(digest);
+    let Inspection::Restorable(copy) = inspect_media_row(root, &item, |_| panic!()) else {
+        panic!()
+    };
+    assert_eq!(copy.source, alternate);
+}
+
+#[test]
 fn concurrent_prefix_repairs_keep_both_outputs_or_accept_identical_winner() {
     for other in [b"abcdef", b"ab1234"] {
         let dir = tempdir().unwrap();
@@ -1314,6 +1488,36 @@ fn short_shared_name_is_untouched_and_chat_winner_must_match_download() {
 
 #[cfg(unix)]
 #[test]
+fn dangling_shared_name_only_protects_a_chat_referencing_it() {
+    for name in ["_shared/doc.bin", "_shared/be/doc.bin"] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let unrelated = root.join(name);
+        fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+        symlink("offline", &unrelated).unwrap();
+        fs::create_dir(root.join("7")).unwrap();
+        let chat = root.join("7/doc.bin");
+        symlink(Path::new("..").join(name), &chat).unwrap();
+        assert_eq!(
+            store_download(root, request(true), |_| panic!(), |_, _| panic!()).unwrap(),
+            DownloadOutcome::Kept
+        );
+        fs::remove_file(&chat).unwrap();
+        let file = store(root, true, b"abcdef");
+        let digest = file.content_hash.unwrap();
+        let expected = if name == "_shared/doc.bin" {
+            "doc.bin".to_owned()
+        } else {
+            format!("doc.{}.bin", &digest[..16])
+        };
+        assert_eq!(file.shared.unwrap(), root.join("_shared/be").join(expected));
+        assert_eq!(fs::read(chat).unwrap(), b"abcdef");
+        assert_eq!(fs::read_link(unrelated).unwrap(), Path::new("offline"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn externally_managed_short_files_are_neither_accepted_nor_replaced() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -1321,9 +1525,11 @@ fn externally_managed_short_files_are_neither_accepted_nor_replaced() {
     fs::create_dir(root.join("_shared")).unwrap();
     let link = root.join("_shared/doc.bin");
     symlink("../objects/doc", &link).unwrap();
+    let fresh = store(root, true, b"abcdef");
+    assert_eq!(fs::read(&fresh.path).unwrap(), b"abcdef");
+    assert_eq!(fs::read(&object).unwrap(), b"ab");
+    fs::remove_file(&fresh.path).unwrap();
     let download = || store_download(root, request(true), |_| panic!(), |_, _| panic!()).unwrap();
-    assert_eq!(download(), DownloadOutcome::Kept);
-    fs::create_dir(root.join("7")).unwrap();
     symlink("../_shared/doc.bin", root.join("7/doc.bin")).unwrap();
     assert_eq!(download(), DownloadOutcome::Kept);
     assert!(link.is_symlink());
