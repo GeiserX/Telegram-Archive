@@ -506,8 +506,25 @@ fn account_path_aliases_and_whitelist_overrides() {
     env.insert("TG_ACCOUNT_1_SESSION_NAME", "one/");
     env.insert("TG_ACCOUNT_2_SESSION_NAME", "two");
     assert!(Config::from_map(&env).is_err());
-    assert!(Config::from_map([("SESSION_NAME", "work/")]).is_err());
+    for bad in ["work/", ".", "..", "a/.", "x.session/..", ""] {
+        let legacy = Config::from_map([("SESSION_NAME", bad)]);
+        // An empty value falls back to the default name.
+        assert_eq!(legacy.is_err(), !bad.is_empty(), "{bad:?}");
+        env.insert("TG_ACCOUNT_2_SESSION_NAME", "two");
+        env.insert("TG_ACCOUNT_1_SESSION_NAME", bad);
+        assert_eq!(Config::from_map(&env).is_err(), !bad.is_empty(), "{bad:?}");
+    }
     assert!(Config::from_map([("SESSION_NAME", "work")]).is_ok());
+    // Round 8's pair: `.` would put its live file at `..session`.
+    env.insert("TG_ACCOUNT_1_SESSION_NAME", ".");
+    env.insert("TG_ACCOUNT_2_SESSION_NAME", "..session.session");
+    assert!(Config::from_map(&env).is_err());
+    // An unused legacy name does not stop indexed accounts.
+    env.insert("SESSION_NAME", "work/");
+    env.insert("TG_ACCOUNT_1_SESSION_NAME", "one");
+    env.insert("TG_ACCOUNT_2_SESSION_NAME", "two");
+    assert!(Config::from_map(&env).is_ok());
+    env.remove("SESSION_NAME");
     // A dot-only name keeps its store at `<name>.store`.
     env.insert("TG_ACCOUNT_1_SESSION_NAME", ".session");
     env.insert("TG_ACCOUNT_2_SESSION_NAME", ".session.store");
