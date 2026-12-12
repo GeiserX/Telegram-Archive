@@ -1,0 +1,616 @@
+use std::{num::NonZeroU32, sync::Arc};
+
+use axum::{
+    Extension, Router,
+    body::{Body, to_bytes},
+    http::{HeaderMap, Request},
+};
+use ring::pbkdf2;
+use serde_json::{Value, json};
+use sqlx::SqlitePool;
+use ta_db::Database;
+use ta_scope::{ChatScope, Principal};
+use ta_viewer_admin::{LiveSessions, Revocation, router};
+use tower::ServiceExt;
+
+fn master() -> Principal {
+    Principal {
+        username: "operator".into(),
+        role: "master".into(),
+        scope: ChatScope::from_columns([], None, None, false),
+        no_download: false,
+    }
+}
+
+async fn setup() -> (SqlitePool, Router) {
+    let db = Database::connect("sqlite:///:memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    (pool.clone(), router(db).layer(Extension(master())))
+}
+
+async fn send(
+    app: &Router,
+    method: &str,
+    path: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+    status: u16,
+) -> (HeaderMap, Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(format!("/api/admin/{path}"));
+    for (key, value) in headers {
+        req = req.header(*key, *value);
+    }
+    let res = app
+        .clone()
+        .oneshot(req.body(Body::from(body.to_owned())).unwrap())
+        .await
+        .unwrap();
+    let (parts, body) = res.into_parts();
+    let bytes = to_bytes(body, 1 << 20).await.unwrap();
+    assert_eq!(
+        parts.status.as_u16(),
+        status,
+        "{method} {path}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    (parts.headers, serde_json::from_slice(&bytes).unwrap())
+}
+
+async fn call(app: &Router, method: &str, path: &str, body: Value, status: u16) -> Value {
+    send(app, method, path, &body.to_string(), &[], status)
+        .await
+        .1
+}
+
+async fn get(app: &Router, path: &str) -> Value {
+    call(app, "GET", path, Value::Null, 200).await
+}
+
+async fn session(pool: &SqlitePool, key: &str, name: &str, source: Option<i32>) {
+    sqlx::query("INSERT INTO viewer_sessions (token, username, role, source_token_id, created_at, last_accessed)
+        VALUES ($1, $2, $3, $4, 1, 1)")
+        .bind(key).bind(name).bind(if source.is_some() {"token"} else if name=="operator" {"master"} else {"viewer"})
+        .bind(source).execute(pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO push_subscriptions (endpoint, username, p256dh, auth)
+        VALUES ($1,$2,'fixture','fixture') ON CONFLICT(endpoint) DO NOTHING",
+    )
+    .bind(format!("https://push.invalid/{name}"))
+    .bind(name)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn sessions(pool: &SqlitePool) -> Vec<String> {
+    sqlx::query_scalar("SELECT token FROM viewer_sessions ORDER BY token")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+async fn owners(pool: &SqlitePool) -> Vec<String> {
+    sqlx::query_scalar("SELECT username FROM push_subscriptions ORDER BY username")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+fn verify(secret: &str, salt: &[u8], digest: &str) {
+    pbkdf2::verify(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        NonZeroU32::new(600_000).unwrap(),
+        salt,
+        secret.as_bytes(),
+        &hex::decode(digest).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn auth_precedes_queries_and_body_validation_on_every_route() {
+    let (pool, app) = setup().await;
+    let bare = router(Database::Sqlite(pool.clone()));
+    let viewer = bare.clone().layer(Extension(Principal {
+        role: "viewer".into(),
+        ..master()
+    }));
+    let token = bare.clone().layer(Extension(Principal {
+        role: "token".into(),
+        ..master()
+    }));
+    for (method, path) in [
+        ("GET", "viewers"),
+        ("POST", "viewers"),
+        ("PUT", "viewers/1"),
+        ("DELETE", "viewers/1"),
+        ("GET", "tokens"),
+        ("POST", "tokens"),
+        ("PUT", "tokens/1"),
+        ("DELETE", "tokens/1"),
+        ("GET", "chats"),
+        ("GET", "audit"),
+        ("POST", "sessions/end-all"),
+        ("GET", "settings"),
+        ("PUT", "settings/key"),
+    ] {
+        send(&bare, method, path, "", &[], 401).await;
+        for restricted in [&viewer, &token] {
+            assert_eq!(
+                send(restricted, method, path, "", &[], 403).await.1["detail"],
+                "Admin access required"
+            );
+        }
+        send(&app, method, path, "", &[("X-Viewer-Only", "TrUe")], 403).await;
+    }
+}
+
+#[tokio::test]
+async fn picker_preserves_copies_and_intersects_grants() {
+    let (pool, app) = setup().await;
+    sqlx::raw_sql("INSERT INTO chats (account_id,id,ref,type,title,username,first_name,last_name,last_synced_message_id)
+        VALUES (1,7,'one','channel','first',NULL,NULL,NULL,0),
+               (2,7,'two','channel',NULL,NULL,'Second','Copy',0),
+               (2,8,'three','private',NULL,'fallback',NULL,NULL,0),
+               (2,9,'four','private',NULL,NULL,NULL,NULL,0);
+        INSERT INTO messages(account_id,id,chat_id,date,is_outgoing,is_pinned)
+        VALUES (1,1,7,'2024-01-01 00:00:00',0,0);").execute(&pool).await.unwrap();
+    let rows = get(&app, "chats").await["chats"].clone();
+    assert_eq!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["title"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["first", "9", "fallback", "Second Copy"]
+    );
+    let restricted = router(Database::Sqlite(pool)).layer(Extension(Principal {
+        scope: ChatScope::from_columns([], Some("[2]"), Some(r#"["one","two"]"#), false),
+        ..master()
+    }));
+    assert_eq!(get(&restricted, "chats").await["chats"], json!([rows[3]]));
+    call(&restricted, "GET", "viewers", Value::Null, 403).await;
+    call(&restricted, "POST", "sessions/end-all", json!({}), 403).await;
+}
+
+#[tokio::test]
+async fn viewer_grants_round_trip_and_revoke_on_partial_updates_or_delete() {
+    let (pool, app) = setup().await;
+    let data = json!({"username":" reader ","password":" fixture-password ","allowed_accounts":["2",1,1],
+        "allowed_chat_refs":["z","a","z"],"no_download":true});
+    assert_eq!(
+        call(&app, "POST", "viewers", data.clone(), 200).await,
+        json!({"id":1,"username":"reader","allowed_accounts":[1,2],"allowed_chat_refs":["a","z"],"no_download":1,"is_active":1})
+    );
+    call(&app, "POST", "viewers", data, 409).await;
+    let (salt, digest, legacy): (String, String, String) =
+        sqlx::query_as("SELECT salt,password_hash,allowed_chat_ids FROM viewer_accounts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(legacy, "[]");
+    assert_eq!(salt.len(), 64);
+    verify("fixture-password", salt.as_bytes(), &digest);
+    let row = &get(&app, "viewers").await["viewers"][0];
+    assert_eq!(row["created_by"], "operator");
+    assert!(row.get("salt").is_none() && row.get("password_hash").is_none());
+
+    session(&pool, "reader-1", "reader", None).await;
+    session(&pool, "other-1", "other", None).await;
+    let updated = call(
+        &app,
+        "PUT",
+        "viewers/1",
+        json!({"allowed_accounts":null}),
+        200,
+    )
+    .await;
+    assert_eq!(
+        updated,
+        json!({"id":1,"username":"reader","allowed_accounts":null,"allowed_chat_refs":["a","z"],"is_active":1})
+    );
+    assert_eq!(sessions(&pool).await, ["other-1"]);
+    assert_eq!(owners(&pool).await, ["other"]);
+    let legacy = "SELECT allowed_chat_ids FROM viewer_accounts";
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(legacy)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        "[]"
+    );
+    call(
+        &app,
+        "PUT",
+        "viewers/1",
+        json!({"allowed_chat_refs":null,"is_active":false}),
+        200,
+    )
+    .await;
+    assert!(
+        sqlx::query_scalar::<_, Option<String>>(legacy)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    call(
+        &app,
+        "PUT",
+        "viewers/1",
+        json!({"allowed_accounts":[]}),
+        200,
+    )
+    .await;
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(legacy)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        "[]"
+    );
+    sqlx::query("UPDATE viewer_accounts SET allowed_chat_refs='broken', allowed_accounts='[true]'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let row = &get(&app, "viewers").await["viewers"][0];
+    assert_eq!(row["allowed_accounts"], json!([]));
+    assert_eq!(row["allowed_chat_refs"], json!([]));
+    for field in [
+        json!({}),
+        json!({"password":"short"}),
+        json!({"allowed_accounts":[{}]}),
+        json!({"allowed_chat_refs":[""]}),
+    ] {
+        call(&app, "PUT", "viewers/1", field, 400).await;
+    }
+    session(&pool, "password-change", "reader", None).await;
+    call(
+        &app,
+        "PUT",
+        "viewers/1",
+        json!({"password":"new-fixture-password"}),
+        200,
+    )
+    .await;
+    let (next_salt, next_digest): (String, String) =
+        sqlx::query_as("SELECT salt, password_hash FROM viewer_accounts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_ne!(salt, next_salt);
+    verify("new-fixture-password", next_salt.as_bytes(), &next_digest);
+    assert_eq!(sessions(&pool).await, ["other-1"]);
+
+    session(&pool, "reader-2", "reader", None).await;
+    call(&app, "DELETE", "viewers/1", Value::Null, 200).await;
+    assert_eq!(sessions(&pool).await, ["other-1"]);
+    assert_eq!(owners(&pool).await, ["other"]);
+    call(&app, "DELETE", "viewers/1", Value::Null, 404).await;
+    call(&app, "PUT", "viewers/1", json!({}), 404).await;
+}
+
+#[tokio::test]
+async fn token_is_returned_once_and_access_edits_revoke_only_its_sessions() {
+    let (pool, app) = setup().await;
+    let created = call(
+        &app,
+        "POST",
+        "tokens",
+        json!({"label":" shared ","allowed_chat_refs":["b","a","a"],
+        "expires_at":"2030-02-01T01:00:00+03:00","allowed_accounts":[1],"no_download":true}),
+        200,
+    )
+    .await;
+    assert_eq!(created["label"], "shared");
+    assert_eq!(created["expires_at"], "2030-01-31T22:00:00");
+    assert_eq!(created["allowed_chat_refs"], json!(["a", "b"]));
+    let secret = created["token"].as_str().unwrap();
+    assert_eq!(secret.len(), 64);
+    let (salt, digest, legacy): (String, String, String) =
+        sqlx::query_as("SELECT token_salt,token_hash,allowed_chat_ids FROM viewer_tokens")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    verify(secret, &hex::decode(&salt).unwrap(), &digest);
+    assert_eq!(legacy, "[]");
+    let listed = get(&app, "tokens").await;
+    let row = &listed["tokens"][0];
+    assert_eq!(row["no_download"], 1);
+    assert!(row["allowed_accounts"].is_null());
+    for private in ["token", "token_salt", "token_hash"] {
+        assert!(row.get(private).is_none());
+    }
+    assert!(!get(&app, "audit").await.to_string().contains(secret));
+    session(&pool, "first", "token:shared", Some(1)).await;
+    session(&pool, "second", "token:other", Some(2)).await;
+    let updated = call(&app, "PUT", "tokens/1", json!({"label":"  "}), 200).await;
+    assert!(updated["label"].is_null());
+    assert_eq!(sessions(&pool).await, ["first", "second"]);
+    for field in [
+        json!({"no_download":true}),
+        json!({"allowed_chat_refs":["other"]}),
+        json!({"is_revoked":true}),
+    ] {
+        call(&app, "PUT", "tokens/1", field, 200).await;
+        assert_eq!(sessions(&pool).await, ["second"]);
+        assert_eq!(owners(&pool).await, ["token:other"]);
+        session(&pool, "first", "token:shared", Some(1)).await;
+    }
+    call(&app, "DELETE", "tokens/1", Value::Null, 200).await;
+    assert_eq!(sessions(&pool).await, ["second"]);
+    assert_eq!(owners(&pool).await, ["token:other"]);
+    call(&app, "DELETE", "tokens/1", Value::Null, 404).await;
+    call(&app, "PUT", "tokens/1", json!({"label":"x"}), 404).await;
+}
+
+#[tokio::test]
+async fn invalid_grants_and_malformed_requests_are_rejected() {
+    let (_, app) = setup().await;
+    for (method, path) in [
+        ("POST", "viewers"),
+        ("PUT", "viewers/1"),
+        ("POST", "tokens"),
+        ("PUT", "tokens/1"),
+    ] {
+        assert_eq!(
+            send(&app, method, path, "{", &[], 400).await.1["detail"],
+            "Invalid JSON"
+        );
+        assert_eq!(
+            call(&app, method, path, json!({"allowed_chat_ids":[]}), 400).await["detail"],
+            "allowed_chat_ids is no longer accepted; send allowed_chat_refs"
+        );
+    }
+    for field in [
+        json!(null),
+        json!([]),
+        json!([3]),
+        json!([""]),
+        json!(["x".repeat(65)]),
+    ] {
+        call(
+            &app,
+            "POST",
+            "tokens",
+            json!({"allowed_chat_refs":field}),
+            400,
+        )
+        .await;
+        call(
+            &app,
+            "PUT",
+            "tokens/1",
+            json!({"allowed_chat_refs":field}),
+            400,
+        )
+        .await;
+    }
+    call(
+        &app,
+        "POST",
+        "tokens",
+        json!({"allowed_chat_refs":["a"],"expires_at":"later"}),
+        400,
+    )
+    .await;
+    call(&app, "PUT", "tokens/1", json!({"expires_at":null}), 400).await;
+    call(
+        &app,
+        "POST",
+        "viewers",
+        json!({"username":"ab","password":"fixture-password"}),
+        400,
+    )
+    .await;
+    call(
+        &app,
+        "POST",
+        "viewers",
+        json!({"username":"reader","password":"short"}),
+        400,
+    )
+    .await;
+    call(&app, "DELETE", "viewers/bad", Value::Null, 422).await;
+    call(&app, "DELETE", "tokens/bad", Value::Null, 422).await;
+}
+
+#[tokio::test]
+async fn settings_upsert_and_audit_filters() {
+    let (_, app) = setup().await;
+    assert_eq!(
+        call(&app, "PUT", "settings/sample", json!({"value":true}), 200).await,
+        json!({"key":"sample","value":"True"})
+    );
+    call(&app, "PUT", "settings/sample", json!({"value":42}), 200).await;
+    call(&app, "PUT", "settings/theme", json!({"value":"dark"}), 200).await;
+    assert_eq!(
+        get(&app, "settings").await,
+        json!({"settings":{"sample":"42","theme":"dark"}})
+    );
+    call(&app, "PUT", "settings/sample", json!({"value":null}), 400).await;
+    call(
+        &app,
+        "PUT",
+        &format!("settings/{}", "z".repeat(256)),
+        json!({"value":0}),
+        400,
+    )
+    .await;
+    let audit = get(
+        &app,
+        "audit?username=operator&action=setting_updated&limit=1&offset=1",
+    )
+    .await;
+    assert_eq!(audit["limit"], 1);
+    assert_eq!(audit["offset"], 1);
+    assert_eq!(audit["logs"].as_array().unwrap().len(), 1);
+    assert_eq!(audit["logs"][0]["action"], "setting_updated:sample");
+    assert_eq!(audit["logs"][0]["endpoint"], "/api/admin/settings/sample");
+    assert_eq!(get(&app, "audit?username=other").await["logs"], json!([]));
+    assert_eq!(get(&app, "audit?action=other").await["logs"], json!([]));
+    for query in ["limit=0", "limit=501", "offset=-1", "limit=bad"] {
+        call(&app, "GET", &format!("audit?{query}"), Value::Null, 422).await;
+    }
+}
+
+const END: &str = "sessions/end-all";
+const COOKIE: &[(&str, &str)] = &[("cookie", "misc=sample; viewer_auth=current")];
+
+#[tokio::test]
+async fn end_all_validates_first_and_clears_cookie_even_if_audit_fails() {
+    let (pool, app) = setup().await;
+    session(&pool, "current", "operator", None).await;
+    session(&pool, "other", "reader", None).await;
+    session(&pool, "share", "token:one", Some(1)).await;
+    for body in ["{", "[]", r#"{"keep_current":"yes"}"#] {
+        send(&app, "POST", END, body, COOKIE, 400).await;
+    }
+    send(
+        &app,
+        "POST",
+        &format!("{END}?keep_current=maybe"),
+        "",
+        COOKIE,
+        422,
+    )
+    .await;
+    assert_eq!(sessions(&pool).await.len(), 3);
+    let (headers, response) = send(
+        &app,
+        "POST",
+        &format!("{END}?keep_current=true"),
+        "not JSON",
+        COOKIE,
+        200,
+    )
+    .await;
+    assert_eq!(
+        response,
+        json!({"success":true,"ended":2,"current_session_ended":false})
+    );
+    assert!(!headers.contains_key("set-cookie"));
+    assert_eq!(sessions(&pool).await, ["current"]);
+    assert_eq!(owners(&pool).await, ["operator"]);
+    assert_eq!(
+        get(&app, "audit").await["logs"][0]["action"],
+        "sessions_ended_all:kept_current"
+    );
+    sqlx::query("DROP TABLE viewer_audit_log")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (headers, response) = send(&app, "POST", END, "", COOKIE, 200).await;
+    assert_eq!(
+        response,
+        json!({"success":true,"ended":1,"current_session_ended":true})
+    );
+    assert_eq!(headers["clear-site-data"], "\"cache\"");
+    assert!(
+        headers["set-cookie"]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+    assert!(sessions(&pool).await.is_empty());
+    assert!(owners(&pool).await.is_empty());
+}
+
+#[tokio::test]
+async fn proxy_cannot_keep_another_users_session() {
+    let (pool, app) = setup().await;
+    session(&pool, "current", "reader", None).await;
+    let (headers, response) =
+        send(&app, "POST", END, r#"{"keep_current":true}"#, COOKIE, 200).await;
+    assert_eq!(
+        response,
+        json!({"success":true,"ended":1,"current_session_ended":false})
+    );
+    assert!(!headers.contains_key("set-cookie"));
+    assert!(sessions(&pool).await.is_empty());
+    assert_eq!(
+        get(&app, "audit").await["logs"][0]["action"],
+        "sessions_ended_all"
+    );
+}
+
+struct Cache;
+impl LiveSessions for Cache {
+    fn revoke(&self, target: Revocation<'_>) -> Vec<(String, String)> {
+        assert!(matches!(
+            target,
+            Revocation::All {
+                keep: Some(("current", "operator"))
+            }
+        ));
+        vec![
+            ("duplicate".into(), "reader".into()),
+            ("memory".into(), "operator".into()),
+        ]
+    }
+}
+
+#[tokio::test]
+async fn cached_and_persistent_sessions_are_counted_once_per_key() {
+    let (pool, app) = setup().await;
+    let cache: Arc<dyn LiveSessions> = Arc::new(Cache);
+    let app = app.layer(Extension(cache));
+    session(&pool, "current", "operator", None).await;
+    session(&pool, "duplicate", "reader", None).await;
+    let response = send(&app, "POST", END, r#"{"keep_current":true}"#, COOKIE, 200)
+        .await
+        .1;
+    assert_eq!(
+        response,
+        json!({"success":true,"ended":2,"current_session_ended":false})
+    );
+    assert_eq!(sessions(&pool).await, ["current"]);
+    assert!(owners(&pool).await.is_empty());
+}
+
+#[tokio::test]
+async fn picker_reads_archives_before_account_deletion_tracking() {
+    let (pool, app) = setup().await;
+    sqlx::raw_sql(
+        "ALTER TABLE chats DROP COLUMN account_deleted_at;
+        INSERT INTO chats (account_id, id, ref, type, phone, last_synced_message_id)
+        VALUES (2, 99, 'fixture', 'private', 'not-for-picker', 0);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let row = &get(&app, "chats").await["chats"][0];
+    assert_eq!(row.get("account_deleted_at"), Some(&Value::Null));
+    assert!(row.get("phone").is_none());
+}
+
+#[tokio::test]
+async fn failed_revocation_rolls_back_access_changes_without_exposing_driver_errors() {
+    let (pool, app) = setup().await;
+    sqlx::raw_sql(
+        "INSERT INTO viewer_accounts (username, password_hash, salt)
+        VALUES ('reader', 'fixture', 'fixture');
+        CREATE TRIGGER refuse_delete BEFORE DELETE ON viewer_sessions
+        BEGIN SELECT RAISE(ABORT, 'fixture driver detail'); END;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    session(&pool, "current", "reader", None).await;
+    let result = call(&app, "PUT", "viewers/1", json!({"is_active":false}), 500).await;
+    assert_eq!(result, json!({"detail":"Internal server error"}));
+    assert_eq!(get(&app, "viewers").await["viewers"][0]["is_active"], 1);
+    assert_eq!(sessions(&pool).await, ["current"]);
+    assert_eq!(owners(&pool).await, ["reader"]);
+    assert!(
+        get(&app, "audit").await["logs"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
