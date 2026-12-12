@@ -109,13 +109,19 @@ def _file_uri(path: str) -> str:
     return "file:" + quote(path)
 
 
-def _viewer_uri(database: str | None, query: Mapping[str, object]) -> str:
-    """The file the viewer's SQLite URL names, as a SQLite URI without options.
+def _viewer_uri(url) -> str:
+    """The file the viewer's SQLite URL opens, as a SQLite URI without options.
 
     Accepts a plain path, or a ``file:`` URI with ``uri=true``. Refuses an
-    in-memory database, unknown query parameters and repeated ones. The path
-    text is passed on unchanged; this script never resolves it itself.
+    in-memory database, unknown query parameters and repeated ones. The file
+    name is the one SQLAlchemy's own SQLite dialect hands to ``sqlite3`` for
+    this URL, so the script reads the URL exactly as the viewer does: a plain
+    path goes through SQLAlchemy's normalisation, a URI does not.
     """
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    query, database = url.query, url.database
     unknown = set(query) - _SQLITE_OPTIONS - {"uri"}
     if unknown or any(not isinstance(value, str) for value in query.values()):
         raise RollbackCheckFailed(_UNSUPPORTED)
@@ -124,15 +130,18 @@ def _viewer_uri(database: str | None, query: Mapping[str, object]) -> str:
         raise RollbackCheckFailed(_UNSUPPORTED)
     if not database or database == ":memory:":
         raise RollbackCheckFailed(_UNSUPPORTED)
-    if uri in _FALSE:
+    if uri in _FALSE and database.startswith("file:"):
         # Without uri=true SQLite reads "file:..." as a plain file name.
-        if database.startswith("file:"):
-            raise RollbackCheckFailed(_UNSUPPORTED)
-        return _file_uri(database)
-    parts = urlsplit(database)
-    if parts.scheme != "file" or parts.netloc not in ("", "localhost") or parts.query or parts.fragment:
         raise RollbackCheckFailed(_UNSUPPORTED)
-    return database
+    if uri in _TRUE:
+        parts = urlsplit(database)
+        if parts.scheme != "file" or parts.netloc not in ("", "localhost") or parts.query or parts.fragment:
+            raise RollbackCheckFailed(_UNSUPPORTED)
+    # Creating an engine opens nothing; it only builds the dialect.
+    args, kwargs = create_async_engine(url, poolclass=NullPool).dialect.create_connect_args(url)
+    if len(args) != 1 or not isinstance(args[0], str):
+        raise RollbackCheckFailed(_UNSUPPORTED)
+    return args[0] if kwargs.get("uri") else _file_uri(args[0])
 
 
 def _main_file(conn) -> str:
@@ -177,7 +186,7 @@ def _open_engine(url: str):
     backend = parsed.get_backend_name()
     expected = None
     if backend == "sqlite":
-        path, expected = _open_viewer_file(_viewer_uri(parsed.database, parsed.query))
+        path, expected = _open_viewer_file(_viewer_uri(parsed))
         # mode=rw: open the existing file, never create one. Connection
         # options the viewer passes in its URL, such as timeout, stay.
         options = {key: value for key, value in parsed.query.items() if key in _SQLITE_OPTIONS}

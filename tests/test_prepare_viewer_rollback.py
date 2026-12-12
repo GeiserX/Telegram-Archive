@@ -225,9 +225,8 @@ def test_sqlite_url_refuses_other_targets(tmp_path, database):
     raw = "sqlite+aiosqlite:///" + database.format(path=target)
     from sqlalchemy.engine import make_url
 
-    parsed = make_url(raw)
     with pytest.raises(rollback.RollbackCheckFailed):
-        rollback._viewer_uri(parsed.database, parsed.query)
+        rollback._viewer_uri(make_url(raw))
 
 
 def _sessions_in(path) -> int:
@@ -241,8 +240,14 @@ def _sessions_in(path) -> int:
 
 
 @pytest.mark.parametrize("form", ["sqlite:///{text}", "sqlite:///file:{text}?uri=true"])
-async def test_a_symlink_before_dotdot_reaches_the_file_sqlite_opens(archive, real_adapter, tmp_path, form):
-    """``link/../x.db`` is resolved by the OS after the link, never as text."""
+async def test_a_symlink_before_dotdot_reaches_the_file_the_viewer_opens(archive, real_adapter, tmp_path, form):
+    """``link/../x.db`` names the file the viewer's own SQLAlchemy opens.
+
+    SQLAlchemy normalises a plain path as text, so it names root/x.db; a
+    ``file:`` URI goes to SQLite unchanged, and the OS resolves ``..`` after
+    the link, so it names the real archive. The script must follow the viewer
+    in both cases.
+    """
     url = archive["DATABASE_URL"]
     if not url.startswith("sqlite"):
         pytest.skip("SQLite paths only")
@@ -251,21 +256,30 @@ async def test_a_symlink_before_dotdot_reaches_the_file_sqlite_opens(archive, re
     (real.parent / "sub").mkdir()
     (tmp_path / "root").mkdir()
     (tmp_path / "root" / "link").symlink_to(real.parent / "sub", target_is_directory=True)
-    # A decoy where text normalisation would land: root/<name>.
+    # The other candidate: root/<name>, where text normalisation lands.
     import sqlite3
 
-    decoy = tmp_path / "root" / real.name
-    source, copy = sqlite3.connect(real), sqlite3.connect(decoy)
+    other = tmp_path / "root" / real.name
+    source, copy = sqlite3.connect(real), sqlite3.connect(other)
     source.backup(copy)
     source.close(), copy.close()
-    decoy_sessions = _sessions_in(decoy)
-    assert decoy_sessions == 3
+    assert _sessions_in(other) == 3
+    viewer_url = form.format(text=f"{tmp_path}/root/link/../{real.name}")
+    from sqlalchemy import create_engine
 
-    text = f"{tmp_path}/root/link/../{real.name}"
-    assert await rollback.run(["--revoke-all"], {"DATABASE_URL": form.format(text=text)}) == 0
+    viewer_engine = create_engine(viewer_url)
+    with viewer_engine.connect() as conn:
+        viewer_file = Path(conn.exec_driver_sql("PRAGMA database_list").fetchall()[0][2])
+    viewer_engine.dispose()
+    expected = real if form.endswith("uri=true") else other
+    assert viewer_file.resolve() == expected.resolve()
+    untouched = other if expected == real else real
+    left = _sessions_in(untouched)
 
-    assert await real_adapter.load_all_sessions() == []
-    assert _sessions_in(decoy) == decoy_sessions
+    assert await rollback.run(["--revoke-all"], {"DATABASE_URL": viewer_url}) == 0
+
+    assert _sessions_in(expected) == 0
+    assert _sessions_in(untouched) == left == 3
 
 
 async def test_a_different_file_at_open_time_changes_nothing(archive, real_adapter, monkeypatch):
