@@ -1,6 +1,8 @@
 //! Shared visibility rules for HTTP, push and live updates.
 //! An empty grant is a denial. Only the operator's empty display filter is inert.
 
+pub mod query;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The intersection of the display filter, account grants and chat grants.
