@@ -12,6 +12,7 @@ mod viewer;
 pub use connect::{connect, postgres_options, read_stamp};
 pub use migrate::{HEAD, migrate};
 pub use schema::Capabilities;
+pub use settings::sqlite_url;
 use sqlx::{PgPool, SqlitePool};
 
 #[derive(Clone, Debug)]
