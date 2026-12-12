@@ -45,7 +45,7 @@ pub enum Event {
     Owner(i64),
     Begin(ChatMeta),
     Message(Value),
-    End,
+    End(ChatMeta),
 }
 
 /// Walk either Desktop JSON shape. An error from the callback immediately
@@ -130,10 +130,7 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
         let Node(sink, kind) = self;
-        let mut meta = ChatMeta {
-            name: Some("Unknown".to_owned()),
-            ..Default::default()
-        };
+        let mut meta = ChatMeta::default();
         let mut started = false;
         let mut full = false;
         let mut deferred = None;
@@ -206,14 +203,14 @@ impl<'de> Visitor<'de> for Node<'_, '_> {
             }
         }
         if let Some(file) = deferred {
-            sink.send(Event::Begin(meta))?;
+            sink.send(Event::Begin(meta.clone()))?;
             for msg in serde_json::Deserializer::from_reader(BufReader::new(file)).into_iter() {
                 let value = msg.map_err(|e| sink.fail(e.into()))?;
                 sink.send(Event::Message(value))?;
             }
         }
         if started {
-            sink.send(Event::End)?;
+            sink.send(Event::End(meta))?;
         }
         Ok(())
     }

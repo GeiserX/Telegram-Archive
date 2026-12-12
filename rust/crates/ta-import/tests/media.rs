@@ -79,7 +79,7 @@ fn imported_bytes_natural_keys_and_adoption_are_scoped() {
     let file = lookup(&mut db, key(), "1_video").unwrap().unwrap();
     assert_eq!(file.id, "import_4_1");
     assert_eq!(file.viewer_key().as_deref(), Some("1_video"));
-    assert_eq!(file.file_path, "4/import_4_1_item.bin");
+    assert_eq!(file.file_path, "account_1_4/import_4_1_item.bin");
     let abs = media.join(&file.file_path);
     assert_eq!(fs::read(&abs).unwrap(), b"test");
     assert!(file.reusable(&media));
@@ -161,8 +161,8 @@ fn missing_unsafe_and_unwritable_files_leave_messages_intact() {
     messages
         .push(json!({"id":8,"date_unixtime":1,"file":"files/item.bin","file_name":"../CON.bin"}));
     write(root, messages);
-    fs::create_dir_all(media.join("4")).unwrap();
-    let existing = media.join("4/import_4_7_item.bin");
+    fs::create_dir_all(media.join("account_1_4")).unwrap();
+    let existing = media.join("account_1_4/import_4_7_item.bin");
     fs::write(&existing, b"kept").unwrap();
     let mut db = MemoryStore::default();
     let summary = import(&mut db, root, &media, &Options::default()).unwrap();
@@ -209,17 +209,17 @@ fn rejects_symlinked_control_source_components_and_destination() {
     symlink(root.join("files"), root.join("link")).unwrap();
     symlink(root.join("files/item.bin"), root.join("linked.bin")).unwrap();
     fs::create_dir(&media).unwrap();
-    symlink(outside.path(), media.join("4")).unwrap();
+    symlink(outside.path(), media.join("account_1_4")).unwrap();
     assert_eq!(
         import(&mut db, root, &media, &options).unwrap().total_media,
         0
     );
     assert!(!outside.path().join("import_4_1_item.bin").exists());
-    fs::remove_file(media.join("4")).unwrap();
-    fs::create_dir(media.join("4")).unwrap();
+    fs::remove_file(media.join("account_1_4")).unwrap();
+    fs::create_dir(media.join("account_1_4")).unwrap();
     symlink(
         outside.path().join("missing"),
-        media.join("4/import_4_1_item.bin"),
+        media.join("account_1_4/import_4_1_item.bin"),
     )
     .unwrap();
     assert_eq!(
@@ -229,7 +229,7 @@ fn rejects_symlinked_control_source_components_and_destination() {
         0
     );
     assert!(!outside.path().join("missing").exists());
-    fs::remove_file(media.join("4/import_4_1_item.bin")).unwrap();
+    fs::remove_file(media.join("account_1_4/import_4_1_item.bin")).unwrap();
     assert_eq!(
         import(&mut MemoryStore::default(), root, &media, &options)
             .unwrap()
@@ -281,4 +281,51 @@ fn unpaired_surrogate_in_a_filename_does_not_lose_the_batch() {
     let summary = import(&mut db, root, &root.join("media"), &Options::default()).unwrap();
     assert_eq!(summary.total_messages, 2);
     assert_eq!(db.media[&(key(), 2)][0].file_name, "import_4_2_good-😀.bin");
+}
+
+#[test]
+fn shared_root_separates_accounts_and_keeps_legacy_paths() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    let mut db = MemoryStore::default();
+    write(root, vec![row(1)]);
+    let mut opts = Options {
+        chat_id_override: Some(4),
+        ..Default::default()
+    };
+    import(&mut db, root, &media, &opts).unwrap();
+    let mut first = db.media[&(key(), 1)][0].clone();
+    fs::write(root.join("files/item.bin"), b"second").unwrap();
+    opts.account_id = 2;
+    assert_eq!(import(&mut db, root, &media, &opts).unwrap().total_media, 1);
+    let other = ChatKey {
+        account_id: 2,
+        ..key()
+    };
+    let second = db.media[&(other, 1)][0].clone();
+    assert_eq!(first.id, second.id);
+    assert_ne!(first.file_path, second.file_path);
+    assert_eq!(fs::read(media.join(&first.file_path)).unwrap(), b"test");
+    assert_eq!(fs::read(media.join(&second.file_path)).unwrap(), b"second");
+
+    let legacy = format!("4/{}", first.file_name);
+    fs::create_dir(media.join("4")).unwrap();
+    fs::rename(media.join(&first.file_path), media.join(&legacy)).unwrap();
+    first.file_path = legacy;
+    db.upsert_media(key(), first.clone()).unwrap();
+    opts.account_id = 1;
+    opts.merge = true;
+    assert_eq!(import(&mut db, root, &media, &opts).unwrap().total_media, 1);
+    assert_eq!(db.media[&(key(), 1)][0], first);
+
+    let moved = ChatKey {
+        chat_id: 7,
+        ..key()
+    };
+    first.message_id = 2;
+    db.upsert_media(moved, first.clone()).unwrap();
+    assert!(db.media_rows(key(), 1).unwrap().is_empty());
+    assert_eq!(db.media_rows(moved, 2).unwrap(), vec![first]);
+    assert_eq!(db.media_rows(other, 1).unwrap(), vec![second]);
 }

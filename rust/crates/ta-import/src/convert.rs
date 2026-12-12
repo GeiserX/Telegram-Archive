@@ -217,9 +217,11 @@ impl Message {
         let changed = old.text != self.text;
         let fill = old.text.is_empty() && !self.text.is_empty();
         let edited = self.edit_date.is_some() && self.edit_date >= old.edit_date;
+        // Even identical text can establish a newer edit. Filling an empty
+        // capture from an older export must not move that boundary back.
+        old.edit_date = old.edit_date.max(self.edit_date);
         if changed && (fill || edited) {
             old.text = self.text;
-            old.edit_date = self.edit_date.or(old.edit_date);
             old.raw_data.remove("entities");
             old.raw_data.remove("rich_message");
         }

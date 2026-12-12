@@ -87,12 +87,7 @@ pub(super) async fn upsert(tx: &mut Tx, account: i32, chat: i64, m: &Message) ->
     // JSON blob. Apply the database-specific cases outside merge_into.
     incoming.raw_data.clear();
     incoming.merge_into(&mut merged);
-    let null_edit =
-        text.is_none() && m.text.is_empty() && edited.is_some_and(|t| Some(t.0) >= edit);
-    if null_edit {
-        merged.edit_date = m.edit_date;
-    }
-    let changed = null_edit || merged.text != text.as_deref().unwrap_or_default();
+    let changed = merged.text != text.as_deref().unwrap_or_default();
     let new_edit = merged.edit_date.map(Stamp::from_civil).transpose()?;
     let new_outgoing = i32::from(merged.is_outgoing.unwrap_or(false));
     let old = match raw.as_deref() {
@@ -119,13 +114,12 @@ pub(super) async fn upsert(tx: &mut Tx, account: i32, chat: i64, m: &Message) ->
             .any(|(s,)| serde_json::from_str::<Object>(s).is_ok());
     }
     let replacement = extras(old.as_ref(), &m.raw_data, changed, fill_poll);
-    // Desktop supplies sender and reply IDs even when null. Direction is
-    // optional, and every column outside this projection stays untouched.
     if !changed
         && sent.0 == date
-        && m.sender_id == sender_id
+        && new_edit.map(|t| t.0) == edit
+        && merged.sender_id == sender_id
         && merged.sender_name == sender_name
-        && m.reply_to_msg_id == reply
+        && merged.reply_to_msg_id == reply
         && new_outgoing == outgoing
         && replacement.is_none()
     {
@@ -145,12 +139,7 @@ pub(super) async fn upsert(tx: &mut Tx, account: i32, chat: i64, m: &Message) ->
             since,
             raw: old.as_ref(),
         };
-        execute!(tx, "SAVEPOINT import_version");
-        if version.record(tx).await.is_err() {
-            execute!(tx, "ROLLBACK TO SAVEPOINT import_version");
-            eprintln!("Could not record a message version. Message update continues.");
-        }
-        execute!(tx, "RELEASE SAVEPOINT import_version");
+        version.record(tx).await?;
     }
     let new_hide = if new_edit.map(|t| t.0) == edit {
         hide
@@ -164,13 +153,13 @@ pub(super) async fn upsert(tx: &mut Tx, account: i32, chat: i64, m: &Message) ->
     };
     execute!(tx, "UPDATE messages SET date=$4,sender_id=$5,sender_name=$6,text=$7,reply_to_msg_id=$8,
         edit_date=$9,edit_hide=$10,raw_data=$11,is_outgoing=$12 WHERE account_id=$1 AND chat_id=$2 AND id=$3",
-        account, chat, m.id, sent, m.sender_id, &merged.sender_name, new_text, m.reply_to_msg_id,
+        account, chat, m.id, sent, merged.sender_id, &merged.sender_name, new_text, merged.reply_to_msg_id,
         new_edit, new_hide, replacement.as_ref().or(raw.as_ref()), new_outgoing);
     Ok(())
 }
 
-// A non-empty import replaces ordinary extras, but never a richer captured
-// card. Keep formatting with its text. A poll can only fill a missing capture.
+// Desktop observes only a few fields. Keep unrelated archive metadata,
+// captured cards and formatting that still belongs to the current text.
 fn extras(
     old: Option<&Object>,
     incoming: &Object,
@@ -192,46 +181,25 @@ fn extras(
         "unsupported",
         "webpage",
     ];
-    let empty = |o: &Object| {
-        o.is_empty()
-            || (o.len() == 1
-                && o.get("entities")
-                    .and_then(Value::as_array)
-                    .is_some_and(Vec::is_empty))
-    };
-    let mut out = if empty(incoming) {
-        if !changed {
-            return None;
-        }
-        old?.clone()
-    } else {
-        let mut out = incoming.clone();
-        out.remove("poll");
-        out.remove("webpage");
-        if let Some(old) = old {
-            for key in PROTECTED {
-                if let Some(value) = old.get(key) {
-                    out.insert(key.into(), value.clone());
-                }
-            }
-            if !changed {
-                for key in ["entities", "rich_message"] {
-                    if let Some(value) = old.get(key) {
-                        out.insert(key.into(), value.clone());
-                    }
-                }
+    let old = old?;
+    let mut out = old.clone();
+    for (key, value) in incoming {
+        match key.as_str() {
+            "webpage" => continue,
+            "poll" if !fill_poll => continue,
+            "entities" | "rich_message" if changed || old.contains_key(key) => continue,
+            "entities" if value.as_array().is_some_and(Vec::is_empty) => continue,
+            name if PROTECTED.contains(&name) && old.contains_key(key) => continue,
+            _ => {
+                out.insert(key.clone(), value.clone());
             }
         }
-        if empty(&out) { old?.clone() } else { out }
-    };
+    }
     if changed {
         out.remove("entities");
         out.remove("rich_message");
     }
-    if fill_poll {
-        out.insert("poll".into(), incoming["poll"].clone());
-    }
-    (Some(&out) != old).then(|| serde_json::to_string(&out).expect("JSON object"))
+    (&out != old).then(|| serde_json::to_string(&out).expect("JSON object"))
 }
 
 struct Version<'a> {
@@ -264,17 +232,20 @@ impl Version<'_> {
                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(account_id,change_hash) DO NOTHING",
                 self.account, self.chat, self.id, self.text, Stamp(self.since), &hash, Stamp::now(),
                 entities.map(Value::to_string), Message::VERSION_SOURCE, rich.map(Value::to_string));
-            if added != 0 || formatted {
+            if added != 0 {
                 break;
             }
-            let stored: Option<(Option<String>,)> = rows!(
+            // A suppressed write is safe only when the version exists.
+            let (saved, source): (Option<String>, Option<String>) = rows!(
                 tx,
-                fetch_optional,
-                "SELECT entities FROM message_versions WHERE account_id=$1 AND change_hash=$2 AND source IS NOT NULL",
+                fetch_one,
+                "SELECT entities,source FROM message_versions WHERE account_id=$1 AND change_hash=$2",
                 self.account,
                 &hash
             );
-            let Some((saved,)) = stored else { break };
+            if formatted || source.is_none() {
+                break;
+            }
             let saved = saved
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()));

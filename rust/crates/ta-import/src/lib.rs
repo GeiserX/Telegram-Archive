@@ -5,7 +5,7 @@
 //! calls are synchronous. Run on a blocking worker in async applications.
 //! [`stream_export`] and [`convert_message`] are available independently.
 //! An export owner determines direction only. The caller chooses the archive
-//! account, and should use a separate media root per account.
+//! account. New attachments use an account-qualified directory.
 //!
 //! ```
 //! use ta_import::{MemoryStore, Options, import};
@@ -24,8 +24,9 @@
 //!
 //! Regular exports require memory for the current message, a batch of up to
 //! 500 converted rows by default, the current chat's sender ids, and summary
-//! and checkpoint entries per chat. [`MemoryStore`] additionally retains all
-//! rows. Use durable [`Storage`] for large imports and process restarts.
+//! and checkpoint entries per chat and failed attachment. [`MemoryStore`]
+//! also retains all rows. Use durable [`Storage`] across process restarts.
+//! Write runs stage result.json in an anonymous file while hashing it.
 //! If id or type is absent before messages, an anonymous temporary file
 //! holds that chat until the parser can rule out a late identity field.
 //! Media copies require hard links within the selected media root. Missing
@@ -54,6 +55,8 @@ pub enum Error {
     NoChats,
     #[error("chat id/type appeared after messages")]
     LateIdentity,
+    #[error("missing chat id. Provide a chat ID override with --chat-id")]
+    MissingId,
     #[error("chat id is out of range")]
     InvalidId,
     #[error("chat already has messages. Enable merge to import into it")]

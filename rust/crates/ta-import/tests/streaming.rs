@@ -47,11 +47,18 @@ struct Faults {
     fail_batch: usize,
     fail_after_sync: bool,
     reads: usize,
+    media_reads: Vec<(ChatKey, i64)>,
+    backup_wins: bool,
+    fail_publication: bool,
+    change_export: Option<(std::path::PathBuf, String)>,
 }
 
 impl Storage for Faults {
     fn metadata(&mut self, k: &str) -> Result<Option<String>> {
         self.reads += 1;
+        if let Some((path, data)) = self.change_export.take() {
+            fs::write(path, data)?;
+        }
         self.db.metadata(k)
     }
     fn set_metadata(&mut self, k: &str, v: &str) -> Result<()> {
@@ -83,12 +90,24 @@ impl Storage for Faults {
         self.db.upsert_messages(k, m)
     }
     fn media_rows(&mut self, k: ChatKey, id: i64) -> Result<Vec<Media>> {
+        self.media_reads.push((k, id));
         self.db.media_rows(k, id)
     }
     fn upsert_media(&mut self, k: ChatKey, m: Media) -> Result<()> {
         self.db.upsert_media(k, m)
     }
-    fn advance_sync(&mut self, k: ChatKey, s: SyncStatus) -> Result<()> {
+    fn publish_media(&mut self, k: ChatKey, m: Media) -> Result<bool> {
+        if self.fail_publication {
+            return Err(Error::Storage("interrupted publication".into()));
+        }
+        if self.backup_wins {
+            let mut competing = m.clone();
+            competing.id = "backup".into();
+            self.db.upsert_media(k, competing)?;
+        }
+        self.db.publish_media(k, m)
+    }
+    fn advance_sync(&mut self, k: ChatKey, s: i64) -> Result<()> {
         self.db.advance_sync(k, s)
     }
 }
@@ -284,8 +303,7 @@ fn single_chat_dates_cursor_and_unknown_direction() {
         assert_eq!(summary.details[0].max_message_id, first + 1);
         assert_eq!(db.messages[&key(id)][&first].is_outgoing, None);
     }
-    assert_eq!(db.sync.len(), 1);
-    assert_eq!(db.sync[&key(4)].last_message_id, 2);
+    assert!(db.sync.is_empty());
 }
 
 #[test]
@@ -335,7 +353,7 @@ fn nested_arrays_and_missing_or_late_owner() {
     stream_export(&data[..], |event| {
         events.push(match event {
             Event::Begin(_) => '[',
-            Event::End => ']',
+            Event::End(_) => ']',
             Event::Owner(_) => 'o',
             Event::Message(_) => 'm',
         });
@@ -365,7 +383,7 @@ fn callback_can_stop_before_next_read() {
 }
 
 #[test]
-fn fingerprint_matches_legacy_size_and_prefix_sha256_and_rewinds() {
+fn fingerprint_hashes_the_whole_file_and_rewinds() {
     use std::io::Seek;
     let tmp = tempdir().unwrap();
     let path = tmp.path().join("result.json");
@@ -373,7 +391,7 @@ fn fingerprint_matches_legacy_size_and_prefix_sha256_and_rewinds() {
     let mut file = fs::File::open(&path).unwrap();
     assert_eq!(
         fingerprint(&mut file).unwrap(),
-        "3:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
     assert_eq!(file.stream_position().unwrap(), 0);
     let mut bytes = vec![0; 1024 * 1024 + 1];
@@ -381,7 +399,7 @@ fn fingerprint_matches_legacy_size_and_prefix_sha256_and_rewinds() {
     let start = fingerprint(&mut file).unwrap();
     *bytes.last_mut().unwrap() = 1;
     fs::write(&path, &bytes).unwrap();
-    assert_eq!(fingerprint(&mut file).unwrap(), start);
+    assert_ne!(fingerprint(&mut file).unwrap(), start);
     bytes[0] = 1;
     fs::write(&path, &bytes).unwrap();
     assert_ne!(fingerprint(&mut file).unwrap(), start);
@@ -405,4 +423,309 @@ fn default_batch_flushes_before_a_truncated_tail() {
     assert_eq!(faults.batches, 1);
     assert_eq!(faults.db.messages.values().next().unwrap().len(), 500);
     assert!(faults.db.sync.is_empty());
+}
+
+#[test]
+fn overlap_recounts_rows_and_invalid_middle_message_keeps_previous_cursor() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let opts = Options {
+        account_id: 2,
+        merge: true,
+        ..Default::default()
+    };
+    let mut db = MemoryStore::default();
+    for (messages, last, count) in [
+        (json!([message(1)]), 1, 1),
+        (json!([message(1), {"id":2}, message(3)]), 1, 1),
+        (
+            json!([message(1), message(2), message(3), message(3)]),
+            3,
+            3,
+        ),
+        (
+            json!([message(1), message(2), message(3), message(4)]),
+            4,
+            4,
+        ),
+    ] {
+        fs::write(
+            root.join("result.json"),
+            json!({"id":4,"messages":messages}).to_string(),
+        )
+        .unwrap();
+        import(&mut db, root, root, &opts).unwrap();
+        assert_eq!(
+            db.sync[&key(4)],
+            SyncStatus {
+                last_message_id: last,
+                message_count: count
+            }
+        );
+    }
+}
+
+#[test]
+fn omitted_and_late_names_and_missing_chat_id() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let path = root.join("result.json");
+    let mut opts = Options {
+        account_id: 2,
+        merge: true,
+        ..Default::default()
+    };
+    let mut db = MemoryStore::default();
+    fs::write(&path, r#"{"messages":[{"id":1,"date_unixtime":0}]}"#).unwrap();
+    assert!(matches!(
+        import(&mut db, root, root, &opts),
+        Err(Error::MissingId)
+    ));
+    assert!(db.metadata.is_empty() && db.chats.is_empty());
+    opts.chat_id_override = Some(4);
+    assert_eq!(
+        import(&mut db, root, root, &opts).unwrap().total_messages,
+        1
+    );
+    opts.chat_id_override = None;
+    for (data, title, observed) in [
+        (
+            r#"{"id":5,"type":"private_group","name":"Existing","messages":[]}"#,
+            "Existing",
+            Some("Existing"),
+        ),
+        (
+            r#"{"id":5,"type":"private_group","messages":[]}"#,
+            "Existing",
+            None,
+        ),
+        (
+            r#"{"id":5,"type":"private_group","messages":[
+            {"id":1,"date_unixtime":0,"from_id":"user9"},
+            {"id":2,"date_unixtime":1,"from_id":"user9","from":"  "},
+            {"id":3,"date_unixtime":2,"from_id":"user9","from":" Later "},
+            {"id":4,"date_unixtime":3,"from_id":"user9","from":"Other"}
+        ],"name":"Late"}"#,
+            "Late",
+            Some("Late"),
+        ),
+    ] {
+        fs::write(&path, data).unwrap();
+        let summary = import(&mut db, root, root, &opts).unwrap();
+        assert_eq!(summary.details[0].chat_name.as_deref(), observed);
+        assert_eq!(db.chats[&key(-5)].1.title.as_deref(), Some(title));
+    }
+    assert_eq!(db.users[&9].first_name.as_deref(), Some("Later"));
+}
+
+#[test]
+fn only_full_matching_staged_input_grants_resume() {
+    use sha2::{Digest, Sha256};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let path = root.join("result.json");
+    let data = format!(
+        r#"{{"padding":"{}","id":4,"type":"personal_chat","messages":[
+        {{"id":1,"date_unixtime":0,"edited_unixtime":5,"text":"first"}},
+        {{"id":2,"date_unixtime":0,"text":"next"}}
+    ]}}"#,
+        "x".repeat(1024 * 1024)
+    );
+    let modified = data.replace("first", "other");
+    fs::write(&path, &data).unwrap();
+    let mut opts = Options {
+        account_id: 2,
+        batch_size: 1,
+        ..Default::default()
+    };
+    let mut db = Faults {
+        fail_batch: 2,
+        ..Default::default()
+    };
+    assert!(matches!(
+        import(&mut db, root, root, &opts),
+        Err(Error::Storage(_))
+    ));
+    let marker = marker_key(2);
+    let saved = db.db.metadata[&marker].clone();
+    fs::write(&path, &modified).unwrap();
+    assert!(matches!(
+        import(&mut db, root, root, &opts),
+        Err(Error::AlreadyImported)
+    ));
+    assert_eq!(db.db.messages[&key(4)][&1].text, "first");
+    let legacy = format!(
+        "{}:{}",
+        data.len(),
+        hex::encode(Sha256::digest(&data.as_bytes()[..1024 * 1024]))
+    );
+    db.db
+        .set_metadata(
+            &marker,
+            &json!({"started":4,"fingerprint":legacy}).to_string(),
+        )
+        .unwrap();
+    assert!(matches!(
+        import(&mut db, root, root, &opts),
+        Err(Error::AlreadyImported)
+    ));
+
+    db.db.set_metadata(&marker, &saved).unwrap();
+    fs::write(&path, &data).unwrap();
+    opts.chat_id_override = Some(4);
+    assert!(matches!(
+        import(&mut db, root, root, &opts),
+        Err(Error::AlreadyImported)
+    ));
+    opts.chat_id_override = None;
+    db.change_export = Some((path, modified));
+    assert_eq!(
+        import(&mut db, root, root, &opts).unwrap().total_messages,
+        2
+    );
+    assert_eq!(db.db.messages[&key(4)][&1].text, "first");
+    opts.merge = true;
+    import(&mut db, root, root, &opts).unwrap();
+    assert_eq!(db.db.messages[&key(4)][&1].text, "other");
+}
+
+#[test]
+fn recover_only_failed_attachments_without_losing_the_next_started_chat() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    fs::write(root.join("ok.bin"), b"ok").unwrap();
+    fs::write(root.join("result.json"), r#"{"chats":{"list":[
+        {"id":4,"type":"personal_chat","messages":[
+            {"id":1,"date_unixtime":0,"file":"lost.bin"},
+            {"id":2,"date_unixtime":1,"file":"ok.bin"},
+            {"id":3,"date_unixtime":2,"file":"../excluded"},
+            {"id":4,"date_unixtime":3,"file":"(File not included. Change data exporting settings to download.)"}]},
+        {"id":5,"type":"personal_chat","messages":[
+            {"id":1,"date_unixtime":0},{"id":2,"date_unixtime":1},{"id":3,"date_unixtime":2}]}
+    ]}}"#).unwrap();
+    let opts = Options {
+        account_id: 2,
+        batch_size: 2,
+        ..Default::default()
+    };
+    let mut db = Faults {
+        fail_batch: 4,
+        ..Default::default()
+    };
+    assert!(matches!(
+        import(&mut db, root, &media, &opts),
+        Err(Error::Storage(_))
+    ));
+    let marker: Value = serde_json::from_str(&db.db.metadata[&marker_key(2)]).unwrap();
+    assert_eq!(marker["completed"], json!([4]));
+    assert_eq!(marker["started"], 5);
+    assert_eq!(marker["retry_media"], json!({"4":[1]}));
+    assert_eq!(db.db.messages[&key(5)].len(), 2);
+    db.media_reads.clear();
+    fs::write(root.join("lost.bin"), b"found").unwrap();
+    let summary = import(&mut db, root, &media, &opts).unwrap();
+    assert_eq!(
+        (summary.total_messages, summary.total_media, db.batches),
+        (3, 1, 6)
+    );
+    assert_eq!(db.media_reads, vec![(key(4), 1)]);
+    assert_eq!(db.db.media[&(key(4), 1)][0].file_size, 5);
+    assert_eq!(db.db.sync[&key(4)].message_count, 4);
+    assert!(db.db.metadata[&marker_key(2)].is_empty());
+}
+
+#[test]
+fn backup_winning_during_copy_does_not_publish_count_or_retry() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let opts = setup(root);
+    let mut db = Faults {
+        backup_wins: true,
+        ..Default::default()
+    };
+    let summary = import(&mut db, root, &root.join("media"), &opts).unwrap();
+    assert_eq!(
+        (summary.total_media, summary.details[1].skipped_media),
+        (0, 1)
+    );
+    let rows = db.db.media_rows(key(-5), 2).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "backup");
+    assert!(db.db.metadata[&marker_key(2)].is_empty());
+}
+
+#[test]
+fn replay_checks_the_entire_staged_input_before_any_writes() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let path = root.join("result.json");
+    let mut opts = Options {
+        account_id: 2,
+        batch_size: 1,
+        ..Default::default()
+    };
+    fs::write(&path, r#"{"id":4,"type":"personal_chat","messages":[{"id":1,"date_unixtime":0,"text":"initial"},"#).unwrap();
+    let mut db = Faults::default();
+    assert!(matches!(
+        import(&mut db, root, root, &opts),
+        Err(Error::Json(_))
+    ));
+    assert_eq!(db.batches, 1);
+    let marker = db.db.metadata[&marker_key(2)].clone();
+    for merge in [false, true] {
+        opts.merge = merge;
+        assert!(matches!(
+            import(&mut db, root, root, &opts),
+            Err(Error::Json(_))
+        ));
+        assert_eq!(db.batches, 1);
+        assert_eq!(db.db.metadata[&marker_key(2)], marker);
+    }
+    fs::write(&path, r#"{"id":4,"type":"personal_chat","messages":[{"id":1,"date_unixtime":0,"edited_unixtime":4,"text":"changed"}]} garbage"#).unwrap();
+    assert!(matches!(
+        import(&mut db, root, root, &opts),
+        Err(Error::Json(_))
+    ));
+    assert_eq!(db.batches, 1);
+    assert_eq!(db.db.messages[&key(4)][&1].text, "initial");
+}
+
+#[test]
+fn recovery_verifies_published_bytes_then_retries_only_the_missing_row() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let opts = setup(root);
+    let media = root.join("media");
+    let file = media.join("account_2_-5/import_-5_2_sample.bin");
+    let mut db = Faults {
+        fail_publication: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        import(&mut db, root, &media, &opts),
+        Err(Error::Storage(_))
+    ));
+    assert_eq!(fs::read(&file).unwrap(), b"synthetic");
+    assert!(db.db.media.is_empty());
+
+    db.fail_publication = false;
+    fs::write(root.join("sample.bin"), b"different").unwrap();
+    let result = import(&mut db, root, &media, &opts).unwrap();
+    assert_eq!(result.total_media, 0);
+    assert!(db.db.media.is_empty());
+    assert_eq!(fs::read(&file).unwrap(), b"synthetic");
+    let batches = db.batches;
+    fs::write(root.join("sample.bin"), b"synthetic").unwrap();
+    let mut skip = opts.clone();
+    skip.skip_media = true;
+    assert_eq!(import(&mut db, root, &media, &skip).unwrap().total_media, 0);
+    assert!(db.db.media.is_empty());
+    let result = import(&mut db, root, &media, &opts).unwrap();
+    assert_eq!(
+        (result.total_messages, result.total_media, db.batches),
+        (0, 1, batches)
+    );
+    assert!(db.db.media[&(key(-5), 2)][0].reusable(&media));
+    assert!(db.db.metadata[&marker_key(2)].is_empty());
 }
