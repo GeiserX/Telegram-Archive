@@ -6889,8 +6889,11 @@ class DatabaseAdapter:
           ``reactions`` row and no history first gets the baseline that row
           stands for (``_reaction_baseline``), the same one migration 037 seeds.
 
-        For a buffered listener snapshot, pass its original naive UTC
-        ``observed_at`` so the flush delay cannot advance the observation.
+        Pass the naive UTC ``observed_at`` at which a snapshot was received
+        (a buffered listener snapshot, or a backup page held through media
+        downloads and batch persistence), so slow processing cannot advance
+        the observation. Any write with ``observed_at`` then ignores a snapshot
+        older than the newest history row or no-op stamp kept for the message.
 
         Returns ``"reconciled"`` | ``"noop"`` | ``"no_message"``.
         """
@@ -6944,7 +6947,10 @@ class DatabaseAdapter:
                 desired[emoji] = desired.get(emoji, 0) + count
 
             now = utcnow_naive()
-            if source == "listener":
+            # Listener confirmations and timed backup receipts share one
+            # freshness order, so neither overwrites a newer receipt.
+            ordered = source == "listener" or observed_at is not None
+            if ordered:
                 if observed_at is not None:
                     now = observed_at
                     # A changed snapshot records its timestamp in history
@@ -7056,18 +7062,23 @@ class DatabaseAdapter:
                     )
                     history_written = True
 
-            if source == "listener":
+            if ordered:
                 # Native history pages may have been received before this
                 # confirmation. A no-op has no history row to order them by.
+                # A backup sees an empty snapshot for most messages: it adds
+                # no stamp unless the message has reactions or already one.
+                stamped = False
                 if not history_written:
-                    if previous is None:
-                        session.add(Metadata(key=key, value=str(micros)))
-                    else:
+                    if previous is not None:
                         previous.value = str(micros)
+                        stamped = True
+                    elif source == "listener" or by_emoji or desired:
+                        session.add(Metadata(key=key, value=str(micros)))
+                        stamped = True
                 else:
                     # History now supplies the observation time.
                     await session.execute(delete(Metadata).where(Metadata.key == key))
-                if not changed and not history_written:
+                if stamped and not changed:
                     await session.commit()
 
             if not changed and not history_written:

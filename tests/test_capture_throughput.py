@@ -8,6 +8,7 @@ distinct profile, re-write on change, and never memoize a failed upsert.
 
 import asyncio
 import unittest
+from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from telethon.tl.types import User
@@ -57,6 +58,24 @@ class TestCommitBatchReactionProbe(unittest.TestCase):
         self.backup.db.get_message_ids_with_reaction_rows.assert_awaited_once_with(-100500, [2], account_id=1)
         self.backup.db.reconcile_reactions.assert_awaited_once_with(
             1, -100500, [{"emoji": "👍", "count": 2}], mark_removed=True, account_id=1, source="backup"
+        )
+
+    def test_reconcile_carries_the_receipt_time(self):
+        """The batch commits after its media downloads: reactions keep the
+        time the message was received, so a listener event received while
+        the batch was in flight stays newer."""
+        received = datetime(2026, 9, 1, 12, 0)
+        batch = [{"id": 1, "reactions": [{"emoji": "👍", "count": 2}], "_reactions_observed_at": received}]
+        self._run(self.backup._commit_batch(batch, -100500))
+
+        self.backup.db.reconcile_reactions.assert_awaited_once_with(
+            1,
+            -100500,
+            [{"emoji": "👍", "count": 2}],
+            mark_removed=True,
+            account_id=1,
+            source="backup",
+            observed_at=received,
         )
 
     def test_empty_snapshot_with_stored_rows_still_reconciles(self):
