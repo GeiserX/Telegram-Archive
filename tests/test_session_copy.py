@@ -105,6 +105,48 @@ def test_a_missing_source_raises_and_creates_nothing(tmp_path):
     assert os.listdir(tmp_path) == []
 
 
+def _link_dir(link, target):
+    """A directory symlink; on Windows without the symlink right, a junction."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+
+
+def _session_with_key(path, key):
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE sessions (dc_id INTEGER PRIMARY KEY, auth_key BLOB)")
+    conn.execute("INSERT INTO sessions VALUES (2, ?)", (key,))
+    conn.commit()
+    conn.close()
+
+
+def test_a_path_through_a_symlink_and_dotdot_copies_the_file_the_os_opens(tmp_path):
+    # Two different sessions. POSIX follows link first, so link/.. is other/;
+    # Windows drops ".." first, so there it is tmp_path. Either way the copy
+    # must be the database that SQLite (and Telethon) open through that path.
+    (tmp_path / "other" / "child").mkdir(parents=True)
+    _session_with_key(str(tmp_path / "account.session"), b"\x01" * 16)
+    _session_with_key(str(tmp_path / "other" / "account.session"), b"\x02" * 16)
+    _link_dir(tmp_path / "link", tmp_path / "other" / "child")
+    through_link = os.path.join(str(tmp_path), "link", "..")
+    source = os.path.join(through_link, "account.session")
+    target = os.path.join(through_link, "account.session.bak")
+    truth = _rows(source)
+    if os.name != "nt":
+        assert truth == _rows(str(tmp_path / "other" / "account.session"))
+
+    copy_live_session(source, target)
+
+    assert _rows(target) == truth
+    leftovers = [name for name in os.listdir(tmp_path) + os.listdir(tmp_path / "other") if name.endswith(".tmp")]
+    assert leftovers == []
+
+
 @pytest.mark.parametrize(
     ("path", "windows", "uri"),
     [

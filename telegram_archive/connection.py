@@ -28,6 +28,7 @@ from telethon.errors import FloodPremiumWaitError, FloodWaitError
 
 from . import LOGIN_DOCS_URL
 from .config import AccountConfig, Config
+from .fs_paths import os_real_path
 from .update_state import remember_saved_state
 
 logger = logging.getLogger(__name__)
@@ -137,12 +138,16 @@ def copy_live_session(source: str, target: str) -> None:
     Limits: the copy is one backup step, so it holds a read transaction on the
     source until it ends. In rollback-journal mode a writer waits for it (in WAL
     mode it does not). Windows cannot flush a directory, so there the rename is
-    not flushed separately.
+    not flushed separately. Both paths are taken as real paths, as the operating
+    system opens them, so a target that is a symlink gets the copy at the file it
+    points to, as ``shutil.copy2`` did.
     """
-    source = os.path.abspath(source)
+    # The files the operating system opens: symlinks first, then "..".
+    source = os_real_path(source)
     if not os.path.isfile(source):
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), source)
-    target_dir = os.path.dirname(os.path.abspath(target))
+    target = os_real_path(target)
+    target_dir = os.path.dirname(target)
     # A short fixed prefix: the target name may already be near the name limit.
     fd, tmp = tempfile.mkstemp(prefix=".tg-session-copy-", suffix=".tmp", dir=target_dir)
     os.close(fd)
