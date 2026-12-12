@@ -50,8 +50,23 @@ pub fn sanitize_media_filename(name: &str) -> String {
     }
 }
 
-/// Preserve the ID and extension, reserving 40 bytes for the temporary suffix.
+/// Like the Python helper, keep the complete ID even if the configured limit
+/// is smaller. Use [`try_build_media_filename`] for a strict filesystem limit.
 pub fn build_media_filename(file_id: &str, original_name: &str, name_max_bytes: usize) -> String {
+    try_build_media_filename(file_id, original_name, name_max_bytes)
+        .unwrap_or_else(|_| file_id.replace(['/', '\\'], "_"))
+}
+
+/// Preserve the ID and extension, reserving 40 bytes for the temporary suffix.
+/// Reject limits too small for the ID itself, measured in UTF-8 bytes.
+pub fn try_build_media_filename(
+    file_id: &str,
+    original_name: &str,
+    name_max_bytes: usize,
+) -> Result<String, &'static str> {
+    if file_id.len() > name_max_bytes {
+        return Err("filename byte limit is too small for the file ID");
+    }
     let name = sanitize_media_filename(original_name);
     let id = file_id.replace(['/', '\\'], "_");
     let split = name
@@ -67,19 +82,19 @@ pub fn build_media_filename(file_id: &str, original_name: &str, name_max_bytes: 
         stem
     };
     if !stem.is_empty() {
-        return format!("{id}_{stem}{extension}");
+        return Ok(format!("{id}_{stem}{extension}"));
     }
     // Match the legacy short-name fallback even on very small filesystems.
     let digest = Sha1::digest(name.as_bytes());
     let prefix = u32::from_be_bytes(digest[..4].try_into().unwrap());
     let fallback = format!("{id}_{prefix:08x}{extension}");
-    if budget > 0 || fallback.len() <= name_max_bytes {
+    Ok(if budget > 0 || fallback.len() <= name_max_bytes {
         fallback
     } else if id.len() + extension.len() <= name_max_bytes {
         format!("{id}{extension}")
     } else {
         id
-    }
+    })
 }
 
 pub fn fallback_media_filename(

@@ -198,7 +198,14 @@ async fn ambiguous_replies_never_confirm_deletions() {
     let other = PeerId::chat(2).unwrap().to_ambient_ref();
     let mock = Mock::new([
         messages(vec![empty(1)]),
-        messages(vec![service(chat(), 2), empty(1)]),
+        messages(vec![
+            service(chat(), 2),
+            t::MessageEmpty {
+                id: 1,
+                peer_id: Some(chat().id.into()),
+            }
+            .into(),
+        ]),
         messages(vec![empty(1), service(other, 2)]),
         messages(vec![empty(1), service(chat(), 1)]),
         Ok(Messages::NotModified(t::messages::MessagesNotModified { count: 2 }).to_bytes()),
@@ -358,6 +365,47 @@ async fn folders_advance_by_peer_and_message_together() {
     assert_eq!(mock.request::<messages::GetDialogs>(2).folder_id, Some(0));
 }
 
+fn topic_page(count: i32, topics: Vec<enums::ForumTopic>) -> Response {
+    Ok(
+        enums::messages::ForumTopics::Topics(t::messages::ForumTopics {
+            order_by_create_date: false,
+            count,
+            topics,
+            messages: vec![service(chat(), 5)],
+            chats: vec![],
+            users: vec![],
+            pts: 1,
+        })
+        .to_bytes(),
+    )
+}
+
+#[tokio::test]
+async fn topic_paging_uses_the_first_total_even_after_deletions() {
+    let topics = |ids: std::ops::RangeInclusive<i32>| {
+        ids.rev()
+            .map(|id| t::ForumTopicDeleted { id }.into())
+            .collect()
+    };
+    for later_count in [151, 250] {
+        let mock = Mock::new([
+            topic_page(250, topics(151..=250)),
+            topic_page(later_count, topics(51..=150)),
+            topic_page(later_count, topics(1..=50)),
+        ]);
+        let backup = mock.backup();
+        let first = backup.topics(TopicCursor::first(chat())).await.unwrap();
+        let second = backup.topics(first.next.unwrap()).await.unwrap();
+        let third = backup.topics(second.next.unwrap()).await.unwrap();
+        assert_eq!(
+            mock.request::<messages::GetForumTopics>(1).offset_topic,
+            151
+        );
+        assert_eq!(mock.request::<messages::GetForumTopics>(2).offset_topic, 51);
+        assert!(third.next.is_none());
+    }
+}
+
 #[tokio::test]
 async fn topic_paging_keeps_deleted_tail_and_last_live_message_date() {
     let topic = t::ForumTopic {
@@ -384,23 +432,9 @@ async fn topic_paging_keeps_deleted_tail_and_last_live_message_date() {
         notify_settings: settings(),
         draft: None,
     };
-    let page = |topics| {
-        Ok(
-            enums::messages::ForumTopics::Topics(t::messages::ForumTopics {
-                order_by_create_date: false,
-                count: 3,
-                topics,
-                messages: vec![service(chat(), 5)],
-                chats: vec![],
-                users: vec![],
-                pts: 1,
-            })
-            .to_bytes(),
-        )
-    };
     let mock = Mock::new([
-        page(vec![topic.into(), t::ForumTopicDeleted { id: 2 }.into()]),
-        page(vec![t::ForumTopicDeleted { id: 1 }.into()]),
+        topic_page(3, vec![topic.into(), t::ForumTopicDeleted { id: 2 }.into()]),
+        topic_page(3, vec![t::ForumTopicDeleted { id: 1 }.into()]),
     ]);
     let first = mock
         .backup()
@@ -596,6 +630,57 @@ fn chunk(bytes: Vec<u8>) -> Response {
         bytes,
     })
     .to_bytes())
+}
+
+#[tokio::test(start_paused = true)]
+async fn secondary_download_retries_the_same_chunk_after_flood_and_disconnect() {
+    let mock = Mock::new([]);
+    let mut attempts = [
+        rpc(420, "FLOOD_WAIT_3"),
+        Err(InvocationError::Io(io::ErrorKind::ConnectionReset.into())),
+        Ok(vec![7]),
+    ]
+    .into_iter();
+    let start = tokio::time::Instant::now();
+    let bytes = mock
+        .backup()
+        .secondary_chunk(2 * 512 * 1024, |index| {
+            assert_eq!(index, 2);
+            std::future::ready(attempts.next().unwrap().map(Some))
+        })
+        .await
+        .unwrap();
+    assert_eq!(bytes, [7]);
+    assert_eq!(start.elapsed(), Duration::from_secs(7));
+}
+
+#[tokio::test(start_paused = true)]
+async fn secondary_download_respects_one_shot_and_retry_limit() {
+    let mock = Mock::new([]);
+    for retry in [
+        Retry::ONCE,
+        Retry {
+            retries: 1,
+            ..Retry::default()
+        },
+    ] {
+        let start = tokio::time::Instant::now();
+        let mut calls = 0;
+        let result = mock
+            .backup()
+            .with_retry(retry)
+            .secondary_chunk(0, |_| {
+                calls += 1;
+                std::future::ready(rpc(420, "FLOOD_WAIT_3").map(Some))
+            })
+            .await;
+        assert!(matches!(result, Err(Error::Flood { seconds: 3, .. })));
+        assert_eq!(calls, retry.retries + 1);
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(3 * u64::from(retry.retries))
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -85,15 +85,15 @@ impl Backup<'_> {
                 // Bound its internal migration loop and resume at this offset.
                 Err(Error::Unauthorized) if dc != home => {
                     let client = &self.account.ok_or(Error::Unauthorized)?.client;
-                    let index = i32::try_from(bytes / CHUNK as u64).map_err(|_| Error::Size)?;
-                    let mut iter = client
-                        .iter_download(&Remote(&source.location, dc))
-                        .chunk_size(CHUNK)
-                        .skip_chunks(index);
-                    timeout(Duration::from_secs(60), iter.next())
-                        .await
-                        .map_err(|_| Error::Disconnected)??
-                        .unwrap_or_default()
+                    self.secondary_chunk(bytes, |index| async move {
+                        client
+                            .iter_download(&Remote(&source.location, dc))
+                            .chunk_size(CHUNK)
+                            .skip_chunks(index)
+                            .next()
+                            .await
+                    })
+                    .await?
                 }
                 Err(e) => return Err(e),
             };
@@ -115,6 +115,29 @@ impl Backup<'_> {
         file.sync_all().await?;
         drop(file);
         publish(temp, destination, bytes, |path| std::fs::remove_file(path))
+    }
+
+    // An iterator can consume its request on failure. Start each attempt
+    // with a fresh iterator at the first chunk not yet written.
+    pub(super) async fn secondary_chunk<F>(
+        &self,
+        bytes: u64,
+        mut attempt: impl FnMut(i32) -> F,
+    ) -> Result<Vec<u8>>
+    where
+        F: Future<Output = grammers_client::Result<Option<Vec<u8>>>>,
+    {
+        let index = i32::try_from(bytes / CHUNK as u64).map_err(|_| Error::Size)?;
+        let mut failures = 0;
+        loop {
+            let failure = match timeout(Duration::from_secs(60), attempt(index)).await {
+                Ok(Ok(chunk)) => return Ok(chunk.unwrap_or_default()),
+                Ok(Err(error)) => self.read_error(error),
+                Err(_) => Error::Disconnected,
+            };
+            self.retry.wait(failures, failure).await?;
+            failures += 1;
+        }
     }
 }
 

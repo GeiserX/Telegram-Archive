@@ -54,6 +54,71 @@ fn poll_bytes_flags_hidden_and_bad_results() {
 }
 
 #[test]
+fn tallies_require_nonnegative_integer_counts_and_an_optional_total() {
+    for invalid in [json!("bad"), json!(true), json!(1.5), json!(-1)] {
+        assert_eq!(
+            extract_poll_results(&json!({"total_voters":invalid,"results":[]})),
+            None
+        );
+        assert_eq!(
+            extract_poll_results(&json!({"results":[{"option":[0],"voters":invalid}]})),
+            None
+        );
+    }
+    for bad in [json!({"option":[0]}), json!({"option":[0],"voters":null})] {
+        assert_eq!(extract_poll_results(&json!({"results":[bad]})), None);
+    }
+    assert_eq!(
+        extract_poll_results(&json!({"total_voters":null,"results":[]})),
+        Some(json!({"total_voters":null,"results":[]}))
+    );
+    assert_eq!(
+        extract_poll_state(
+            &Value::Null,
+            &json!({"results":[{"option":[0],"voters":0}]})
+        ),
+        Some(
+            json!({"results":{"total_voters":null,"results":[{"option":"AA==","voters":0,"correct":null}]}})
+        )
+    );
+}
+
+#[test]
+fn invalid_results_alone_do_not_claim_the_first_capture() {
+    let mut media =
+        json!({"_":"MessageMediaPoll","results":{"results":[{"option":[256],"voters":1}]}});
+    assert_eq!(extract_media_poll(&media), None);
+    let raw = &message_snapshot(&json!({"media":media}))["raw_data"];
+    assert!(raw.get("poll").is_none());
+    let plan = snapshot_plan(&json!({}), &json!({}), &observed_snapshot_states(raw));
+    assert!(plan.rows.is_empty());
+    assert_eq!(plan.fills, json!({}));
+
+    media["poll"] = json!({"question":"Q","answers":[{"option":[0],"text":"A"}]});
+    let full = extract_media_poll(&media).unwrap();
+    assert_eq!(full["question"], "Q");
+    assert_eq!(full.get("results"), Some(&Value::Null));
+}
+
+#[test]
+fn malformed_latest_rows_fall_back_to_valid_first_captures() {
+    let raw = json!({"webpage":{"title":"First"},"poll":poll(3,1)});
+    let observed = observed_snapshot_states(&raw);
+    let malformed = json!({"preview":null,"poll":[]});
+    let plan = snapshot_plan(&raw, &malformed, &observed);
+    assert!(plan.rows.is_empty());
+    assert_eq!(plan.fills, json!({}));
+    let latest = json!({"preview":{"title":"Newer"}});
+    assert_eq!(
+        snapshot_plan(&raw, &latest, &observed).rows,
+        vec![("preview", raw["webpage"].clone())]
+    );
+    let plan = snapshot_plan(&json!({"webpage":null,"poll":"bad"}), &malformed, &observed);
+    assert_eq!(plan.fills, json!({}));
+    assert_eq!(plan.rows.len(), 2);
+}
+
+#[test]
 fn changed_vote_counts_are_compared_to_the_newest_row() {
     let first = json!({"poll":poll(3,1)});
     let newer = json!({"poll":poll(5,2)});
@@ -120,14 +185,14 @@ fn partial_tallies_keep_hidden_counts_and_known_correct_answers() {
         json!({"option":"AA==","voters":6,"correct":true})
     );
     assert_eq!(merged["question"], "Demo question?");
-    let partial = json!({"results":{"results":[{"option":"AQ==","voters":2}]}});
+    let partial = json!({"results":{"total_voters":1,"results":[{"option":"AQ==","voters":1}]}});
     let state = merge_poll_state(&first, &partial);
-    assert_eq!(
-        state["results"]["results"],
-        json!([
-            {"option":"AQ==","voters":2}, {"option":"AA==","voters":3,"correct":true}
-        ])
-    );
+    assert_eq!(state["results"]["results"], partial["results"]["results"]);
+    assert_eq!(state["results"]["total_voters"], 1);
+    assert_eq!(state["results"]["correct_options"], json!(["AA=="]));
+    assert_eq!(merge_poll_state(&state, &partial), state);
+    let restored = merge_poll_state(&state, &json!({"results":update["results"]}));
+    assert_eq!(restored, merged);
     let plan = snapshot_plan(&json!({"poll":first}), &json!({}), &json!({"poll":partial}));
     assert_eq!(plan.rows, vec![("poll", state)]);
 }
@@ -206,6 +271,22 @@ fn live_history_is_monotonic_deduplicated_and_stoppable() {
     assert_eq!(stopped["period"], 60);
     assert_eq!(stopped["at"], new["at"]);
     assert_eq!(stopped["earlier"], merged["earlier"]);
+}
+
+#[test]
+fn live_history_compares_whole_points_and_keeps_ties_in_encounter_order() {
+    let a = json!({"lat":1,"long":2,"at":"2026-03-01T12:00:00","heading":90});
+    let b = json!({"lat":1,"long":2,"at":"2026-03-01T12:00:00","heading":45});
+    let legacy = json!({"lat":0,"long":1});
+    let top = json!({"lat":3,"long":4,"at":"2026-03-01T12:01:00"});
+    let mut stored = a.clone();
+    stored["earlier"] = json!([a, null, top]);
+    let mut incoming = top.clone();
+    incoming["earlier"] = json!([b, legacy, a, b]);
+    assert_eq!(
+        merge_geo_live(&stored, &incoming)["earlier"],
+        json!([legacy, a, b])
+    );
 }
 
 #[test]

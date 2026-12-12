@@ -6,11 +6,8 @@ use grammers_client::{
         ConnectionParams, NoRetries, SenderPoolFatHandle, UpdatesConfiguration, UpdatesReceiver,
     },
 };
-use grammers_session::{
-    Session,
-    types::{ChannelState, UpdateState},
-};
-use std::{path::Path, sync::Arc};
+use grammers_session::{Session, types::ChannelState};
+use std::{path::Path, sync::Arc, time::Duration};
 use tokio::{sync::Mutex, task::JoinHandle};
 use zeroize::Zeroizing;
 
@@ -118,6 +115,14 @@ fn code_hash(reply: tl::enums::auth::SentCode) -> Result<Zeroizing<String>> {
     }
 }
 
+fn code_failure<T>(error: grammers_client::InvocationError) -> Result<Step<T>> {
+    if error.is("PHONE_CODE_INVALID") || error.is("PHONE_CODE_EMPTY") {
+        Ok(Step::RetryCode)
+    } else {
+        Err(error.into())
+    }
+}
+
 impl Login for PhoneLogin<'_> {
     type Token = PasswordToken;
 
@@ -146,7 +151,6 @@ impl Login for PhoneLogin<'_> {
         match self.client.invoke(&request).await {
             Ok(tl::enums::auth::Authorization::Authorization(_)) => Ok(Step::Done),
             Ok(tl::enums::auth::Authorization::SignUpRequired(_)) => Err(Error::SignUp),
-            Err(e) if e.is("PHONE_CODE_*") => Ok(Step::RetryCode),
             Err(e) if e.is("SESSION_PASSWORD_NEEDED") => {
                 let password = self
                     .client
@@ -154,7 +158,7 @@ impl Login for PhoneLogin<'_> {
                     .await?;
                 Ok(Step::Password(PasswordToken::new(password.into())))
             }
-            Err(e) => Err(e.into()),
+            Err(e) => code_failure(e),
         }
     }
 }
@@ -185,6 +189,14 @@ async fn interactive<L: Login, F: Future<Output = Option<String>>>(
         }
     }
     Err(Error::Attempts)
+}
+
+// A silent peer must not delay reporting a rejected identity indefinitely.
+async fn reject_login(error: Error, sign_out: impl Future) -> Error {
+    if matches!(error, Error::WrongAccount) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), sign_out).await;
+    }
+    error
 }
 
 /// One account owns a single sender pool. Borrow backup handles freely and
@@ -224,10 +236,7 @@ impl Account {
         )
         .await?;
         if let Err(e) = account.verify(phone).await {
-            if matches!(e, Error::WrongAccount) {
-                let _ = account.client.sign_out().await;
-            }
-            return Err(e);
+            return Err(reject_login(e, account.client.sign_out()).await);
         }
         Ok(account)
     }
@@ -284,22 +293,25 @@ impl Account {
             return Err(Error::Invalid("phone"));
         }
         let params = options.params()?;
-        let session = crate::store::open(dir, fresh).await?;
+        let session = Arc::new(crate::store::open(dir, fresh).await?);
         // Snapshot before any connection can receive updates or login can
         // replace an empty checkpoint with a more recent server head.
         let needs_baseline = session.updates_state().await.map_err(|_| Error::Store)?.pts == 0;
+        if needs_baseline {
+            session.defer_login_checkpoint();
+        }
         let SenderPool {
             runner,
             updates,
             handle,
-        } = SenderPool::with_configuration(Arc::new(session), options.api_id, params);
+        } = SenderPool::with_configuration(session.clone(), options.api_id, params);
         let client = Client::new(handle.clone());
         let runner = tokio::spawn(runner.run());
         Ok(Self {
             client,
             handle,
             runner: Some(runner),
-            updates: Mutex::new(Some(Inbox::new(updates))),
+            updates: Mutex::new(Some(Inbox::durable(updates, session))),
             needs_baseline,
             retry: options.retry,
             me: tl::types::UserEmpty { id: 0 }.into(),
@@ -358,28 +370,11 @@ impl Account {
     /// Never move a persisted checkpoint forward to the latest dialog head.
     pub async fn listen(&self, channels: &[ChannelState]) -> Result<Listener<'_>> {
         let mut slot = self.updates.lock().await;
-        if slot.is_none() {
-            return Err(Error::Invalid("second listener"));
-        }
         let session = &self.handle.session;
-        let mut state = session.updates_state().await.map_err(|_| Error::Store)?;
-        let mut changed = false;
-        let mut known: std::collections::HashSet<_> = state.channels.iter().map(|c| c.id).collect();
-        for c in channels {
-            if known.insert(c.id) {
-                if crate::PeerId::channel(c.id).is_none() || c.pts <= 0 {
-                    return Err(Error::Invalid("channel state"));
-                }
-                state.channels.push(c.clone());
-                changed = true;
-            }
-        }
-        if changed {
-            session
-                .set_update_state(UpdateState::All(state))
-                .await
-                .map_err(|_| Error::Store)?;
-        }
+        slot.as_mut()
+            .ok_or(Error::Invalid("second listener"))?
+            .seed(self.backup(), channels)
+            .await?;
         Inbox::attach(&mut slot, self.backup(), |rx| {
             UpdatesReceiver::create(
                 self.handle.thin.clone(),
@@ -435,13 +430,43 @@ mod tests {
         assert_eq!(code_hash(ordinary.into()).unwrap().as_str(), "synthetic");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn rejecting_login_bounds_cleanup_and_preserves_the_original_error() {
+        let start = tokio::time::Instant::now();
+        let error = reject_login(Error::WrongAccount, std::future::pending::<()>()).await;
+        assert!(matches!(error, Error::WrongAccount));
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        let error = reject_login(Error::Store, async { panic!("unexpected sign-out") }).await;
+        assert!(matches!(error, Error::Store));
+    }
+
+    #[tokio::test]
+    async fn expiration_ends_the_challenge_immediately() {
+        let mut prompts = 0;
+        let result = interactive(FakeLogin, |_| {
+            prompts += 1;
+            ready(Some("expired".into()))
+        })
+        .await;
+        assert!(matches!(result, Err(Error::CodeExpired)));
+        assert_eq!(prompts, 1);
+    }
+
     struct FakeLogin;
 
     impl Login for FakeLogin {
         type Token = bool;
         async fn submit(&self, token: Option<bool>, answer: &str) -> Result<Step<bool>> {
             Ok(match (token, answer) {
-                (None, "invalid") => Step::RetryCode,
+                (None, "expired" | "invalid") => {
+                    return code_failure(grammers_client::InvocationError::Rpc(
+                        tl::types::RpcError {
+                            error_code: 400,
+                            error_message: format!("PHONE_CODE_{}", answer.to_ascii_uppercase()),
+                        }
+                        .into(),
+                    ));
+                }
                 (None, "code") => Step::Password(false),
                 (Some(false), "invalid") => Step::Password(true),
                 (Some(true), " padded ") => Step::Done,

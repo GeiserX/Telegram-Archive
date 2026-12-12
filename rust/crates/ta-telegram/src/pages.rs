@@ -48,6 +48,7 @@ pub struct TopicCursor {
     id: i32,
     topic: i32,
     seen: usize,
+    initial_count: Option<i32>,
     pages: u8,
 }
 
@@ -59,6 +60,7 @@ impl TopicCursor {
             id: 0,
             topic: 0,
             seen: 0,
+            initial_count: None,
             pages: 0,
         }
     }
@@ -170,10 +172,13 @@ impl Backup<'_> {
             .await?;
         let ForumTopics::Topics(r) = &raw;
         cache(self.session, &r.users, &r.chats).await?;
+        // Deleting topics already seen can shrink later counts without
+        // reducing the number of topics still beyond the cursor.
+        let initial_count = cursor.initial_count.unwrap_or(r.count);
         let seen = cursor.seen + r.topics.len();
         let next = match r.topics.last() {
             None => None,
-            Some(_) if r.count > 0 && seen >= r.count as usize => None,
+            Some(_) if initial_count > 0 && seen >= initial_count as usize => None,
             Some(last) => {
                 if last.id() == cursor.topic {
                     return Err(Error::Reply("repeated topic page"));
@@ -210,6 +215,7 @@ impl Backup<'_> {
                     date,
                     topic: last.id(),
                     seen,
+                    initial_count: Some(initial_count),
                     pages: cursor.pages + 1,
                     ..cursor
                 })
