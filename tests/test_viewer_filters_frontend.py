@@ -438,7 +438,9 @@ const clearMessageVersionsCache = () => {}, isVersionsPanelOpenFor = () => false
 const messageFilterOn = () => false, messageSearchActive = () => false, isNearMessageBottom = () => false
 const newestLoadedMessageId = () => messages.value[0]?.id, messageIdKey = row => String(row.id)
 const sortedLoadedMessages = () => messages.value, oldestMessageFrom = rows => rows.at(-1)
-const compareMessagesDesc = (a,b) => b.id-a.id, syncPendingMediaNotice = () => {}, upsertMessages = () => {}
+const applied = []
+const compareMessagesDesc = (a,b) => b.id-a.id, syncPendingMediaNotice = () => {}
+const upsertMessages = rows => applied.push(...rows.map(m => m.id))
 let chatVersion = 0, newestMessageId, isRefreshing = false, deferredArrival = null, detached, checks = 0
 let verify = 'exists', probes = 0
 const fetch = async url => {
@@ -449,14 +451,22 @@ const fetch = async url => {
         return response([])
     }
     if (params.has('offset')) {
-        if (params.has('hide_pending_media')) return response([{id:7},{id:5}])
+        if (params.has('hide_pending_media')) {
+            if (['network','malformed','stale'].includes(verify))
+                return response(Array.from({length:50}, (_,i) => ({id:59-i})))
+            return response([{id:7},{id:5}])
+        }
         probes++
+        if (verify === 'network') throw new TypeError('offline')
+        if (verify === 'stale') { chatVersion++; throw new TypeError('offline') }
+        if (verify === 'malformed') return {ok:true, json:async () => JSON.parse('{')}
         if (verify === 'failed') return {ok:false}
         if (verify === 'switched') chatVersion++
         if (verify === 'outside') return response(Array.from({length:50}, (_,i) => ({id:100-i})))
         return response(verify === 'exists' ? [{id:7},{id:6},{id:5}] : [{id:7},{id:5}])
     }
     if (params.has('before_id')) return response([{id:6},{id:5}])
+    if (params.get('after_id') === '7') return response([{id:9},{id:8}])
     return response(Array.from({length:detached ? 50 : 1}, (_,i) => ({id:7+i})).reverse())
 }
 """
@@ -485,6 +495,15 @@ const fetch = async url => {
     for (verify of ['failed', 'outside', 'switched']) {
         await checkForNewMessages()
         assert(messages.value.some(m => m.id === 6), 'no deletion on ambiguous or stale evidence')
+    }
+    for (verify of ['network', 'malformed', 'stale']) {
+        applied.length = 0
+        const previous = probes
+        await checkForNewMessages()
+        assert(probes === previous + 1, 'exercise the unfiltered existence probe')
+        assert(messages.value.some(m => m.id === 6), 'a failed probe cannot prove deletion')
+        const expected = verify === 'stale' ? [] : Array.from({length:52}, (_,i) => i+8)
+        assert(applied.sort((a,b) => a-b).join() === expected.join(), verify + ': apply only current page and gap')
     }
     verify = 'gone'
     await checkForNewMessages()

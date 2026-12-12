@@ -17388,8 +17388,14 @@
                             let visible = latestMessages
                             if (viewerFilterParams()) {
                                 const url = refreshUrl.replace(viewerFilterParams(), '')
-                                const check = await fetch(url, { credentials: 'include' })
-                                visible = check.ok ? await check.json() : null
+                                try {
+                                    const check = await fetch(url, { credentials: 'include' })
+                                    visible = check.ok ? await check.json() : null
+                                } catch {
+                                    // Keep jump targets on an inconclusive check. The filtered
+                                    // page and recovered arrivals are still usable.
+                                    visible = null
+                                }
                                 if (chatVersion !== myVersion || activeTopicId() !== topicId ||
                                     viewingPinnedWindow.value || messageFilterOn() || messageSearchActive()) return
                             }
