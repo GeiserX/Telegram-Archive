@@ -616,6 +616,25 @@ async def stats_calculation_scheduler():
             await asyncio.sleep(3600)
 
 
+def _refuse_foreign_session_rows(rows: list[dict[str, Any]]) -> None:
+    """Stop startup if viewer_sessions holds a row this viewer did not write.
+
+    A direct downgrade from v10 leaves hashed session rows behind. This viewer
+    compares the cookie with the stored token as is, so such a row would let
+    anyone who read the stored value sign in with it. The message names no
+    token and no user.
+    """
+    for row in rows:
+        token = row.get("token")
+        if not isinstance(token, str) or not _SESSION_TOKEN_RE.fullmatch(token):
+            raise RuntimeError(
+                "viewer_sessions holds rows that this viewer did not write, for example "
+                "from a v10 viewer. Refusing to start so they cannot become logins. "
+                "Stop every container, then run scripts/prepare_viewer_rollback.py "
+                "--revoke-all in the viewer container before starting it."
+            )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     """Manage application lifecycle - initialize and cleanup database."""
@@ -624,6 +643,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     db_manager = await init_database()
     db = DatabaseAdapter(db_manager)
     logger.info("Database connection established")
+
+    # Before anything writes: a database a newer viewer used must not hand its
+    # session rows to this one. Read errors stop startup too (fail closed).
+    session_rows = await db.load_all_sessions()
+    _refuse_foreign_session_rows(session_rows)
 
     # Normalize display chat IDs (auto-correct missing -100 prefix)
     await _normalize_display_chat_ids()
@@ -640,7 +664,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     # Restore persistent sessions from database
     if AUTH_ENABLED:
         try:
-            rows = await db.load_all_sessions()
+            rows = session_rows
             now = time.time()
             restored = 0
             for row in rows:
@@ -851,6 +875,12 @@ OIDC_CONFIG = oidc.OIDCConfig.from_env()
 AUTH_SESSION_DAYS = int(os.getenv("AUTH_SESSION_DAYS", "30"))
 AUTH_SESSION_SECONDS = AUTH_SESSION_DAYS * 24 * 60 * 60
 _MAX_SESSIONS_PER_USER = 10
+# Every viewer_sessions token a 9.x viewer writes is secrets.token_urlsafe(32):
+# 43 characters of the URL-safe alphabet, unchanged since sessions moved to the
+# database in 7.1.0. A row of any other shape was written by something else,
+# for example a v10 viewer that stores SHA-256 of the cookie. Restoring such a
+# row would turn a stored digest into a working cookie.
+_SESSION_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 _SESSION_CLEANUP_INTERVAL = 900  # 15 minutes
 # A cached session is checked against viewer_sessions again once this old, so a
 # session ended by another viewer process stops working here too.

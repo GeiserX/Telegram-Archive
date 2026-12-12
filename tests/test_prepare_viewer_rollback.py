@@ -1,0 +1,250 @@
+"""scripts/prepare_viewer_rollback.py on real SQLite and PostgreSQL engines.
+
+The script runs inside the 9.14.2 viewer before a rollback from v10. It must
+delete every viewer session, leave share links and the archive alone, refuse
+any revision other than 044, create nothing, and print no value. Every fixture
+here is synthetic.
+"""
+
+import importlib.util
+import os
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+from sqlalchemy import text
+
+from telegram_archive.db.base import DatabaseManager
+
+_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "prepare_viewer_rollback.py"
+
+
+def _load_script():
+    spec = importlib.util.spec_from_file_location("prepare_viewer_rollback", _SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+rollback = _load_script()
+
+# A 9.x cookie (token_urlsafe(32), 43 characters) and the tagged digest a
+# v10 viewer stores instead. Both are made up.
+V9_TOKEN = "synthetic-9x-session-token".ljust(43, "a")
+V10_ROW = "sha256:" + "a" * 43
+SHARE_SESSION = "synthetic-share-session-token".ljust(43, "b")
+
+
+async def _set_revisions(manager, *revisions):
+    async with manager.engine.begin() as conn:
+        await conn.execute(
+            text("CREATE TABLE IF NOT EXISTS alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)")
+        )
+        await conn.execute(text("DELETE FROM alembic_version"))
+        for revision in revisions:
+            await conn.execute(text("INSERT INTO alembic_version (version_num) VALUES (:v)"), {"v": revision})
+
+
+@pytest.fixture
+async def archive(real_db, real_adapter):
+    """A synthetic archive at revision 044 with sessions, a share link and a chat."""
+    await _set_revisions(real_db, "044")
+    now = time.time()
+    link = await real_adapter.create_viewer_token(
+        label="synthetic link",
+        token_hash="f" * 64,
+        token_salt="e" * 64,
+        created_by="synthetic-admin",
+        allowed_chat_ids="[]",
+    )
+    await real_adapter.upsert_chat({"id": 900701, "type": "group", "title": "synthetic chat"}, account_id=1)
+    await real_adapter.save_session(V9_TOKEN, "synthetic-admin", "master", None, now, now)
+    await real_adapter.save_session(V10_ROW, "synthetic-viewer", "viewer", None, now, now)
+    await real_adapter.save_session(
+        SHARE_SESSION, "token:synthetic", "token", "[]", now, now, source_token_id=link["id"]
+    )
+    try:
+        yield {"DATABASE_URL": real_db.database_url}
+    finally:
+        async with real_db.engine.begin() as conn:
+            await conn.execute(text("DROP TABLE IF EXISTS alembic_version"))
+
+
+async def _tokens(adapter):
+    return sorted(row["token"] for row in await adapter.load_all_sessions())
+
+
+async def test_revokes_every_session_and_keeps_share_links_and_archive(archive, real_adapter, capsys):
+    links_before = await real_adapter.get_all_viewer_tokens()
+    chats_before = await real_adapter.get_chat_count()
+
+    assert await rollback.run(["--revoke-all"], archive) == 0
+
+    assert await real_adapter.load_all_sessions() == []
+    assert await real_adapter.get_all_viewer_tokens() == links_before
+    assert await real_adapter.get_chat_count() == chats_before == 1
+    out, err = capsys.readouterr()
+    assert "revoked" in out and err == ""
+    for value in (V9_TOKEN, V10_ROW, SHARE_SESSION, "synthetic-admin", archive["DATABASE_URL"]):
+        assert value not in out
+
+
+async def test_second_run_on_an_empty_table_passes(archive, real_adapter):
+    assert await rollback.run(["--revoke-all"], archive) == 0
+    assert await rollback.run(["--revoke-all"], archive) == 0
+    assert await real_adapter.load_all_sessions() == []
+
+
+@pytest.mark.parametrize("revisions", [("043",), ("045",), (), ("044", "043")])
+async def test_refuses_any_revision_but_044_and_changes_nothing(archive, real_db, real_adapter, revisions, capsys):
+    await _set_revisions(real_db, *revisions)
+    before = await _tokens(real_adapter)
+
+    assert await rollback.run(["--revoke-all"], archive) == 1
+
+    assert await _tokens(real_adapter) == before == sorted([V9_TOKEN, V10_ROW, SHARE_SESSION])
+    assert "Do not start the viewer" in capsys.readouterr().err
+
+
+async def test_refuses_a_database_without_alembic_version(archive, real_db, real_adapter):
+    async with real_db.engine.begin() as conn:
+        await conn.execute(text("DROP TABLE alembic_version"))
+
+    assert await rollback.run(["--revoke-all"], archive) == 1
+    assert len(await _tokens(real_adapter)) == 3
+
+
+@pytest.mark.parametrize("argv", [[], ["--revoke"], ["--revoke-all", "--yes"], ["revoke-all"]])
+async def test_unknown_command_touches_nothing(archive, real_adapter, argv):
+    assert await rollback.run(argv, archive) == 2
+    assert len(await _tokens(real_adapter)) == 3
+
+
+async def test_post_commit_check_fails_when_a_session_comes_back(archive, real_adapter, monkeypatch, capsys):
+    """The failing check: a viewer still running writes a row after the commit."""
+    original_verify = rollback.verify
+
+    async def viewer_writes_after_commit(engine, links_before):
+        now = time.time()
+        await real_adapter.save_session(V9_TOKEN, "synthetic-admin", "master", None, now, now)
+        await original_verify(engine, links_before)
+
+    monkeypatch.setattr(rollback, "verify", viewer_writes_after_commit)
+
+    assert await rollback.run(["--revoke-all"], archive) == 1
+    err = capsys.readouterr().err
+    assert "not empty after the commit" in err and V9_TOKEN not in err
+
+
+async def test_post_commit_check_fails_when_a_share_link_changes(archive, real_adapter, monkeypatch):
+    original_verify = rollback.verify
+
+    async def link_changes_after_commit(engine, links_before):
+        link = (await real_adapter.get_all_viewer_tokens())[0]
+        await real_adapter.update_viewer_token(link["id"], is_revoked=1)
+        await original_verify(engine, links_before)
+
+    monkeypatch.setattr(rollback, "verify", link_changes_after_commit)
+
+    assert await rollback.run(["--revoke-all"], archive) == 1
+
+
+async def test_verify_alone_rejects_a_leftover_row(archive, real_adapter):
+    """verify() can go red on its own, without the run around it."""
+    engine = rollback._open_engine(archive["DATABASE_URL"])
+    try:
+        async with engine.connect() as conn:
+            _, _, links = await rollback._read_state(conn)
+        with pytest.raises(rollback.RollbackCheckFailed):
+            await rollback.verify(engine, links)
+    finally:
+        await engine.dispose()
+
+
+async def test_missing_sqlite_file_is_not_created(tmp_path, capsys):
+    target = tmp_path / "absent" / "telegram_backup.db"
+
+    assert await rollback.run(["--revoke-all"], {"DB_PATH": str(target)}) == 1
+
+    assert not target.parent.exists()
+    assert str(tmp_path) not in capsys.readouterr().err
+
+
+_DB_ENV = (
+    "DATABASE_URL",
+    "DB_TYPE",
+    "DATABASE_PATH",
+    "DATABASE_DIR",
+    "DB_PATH",
+    "BACKUP_PATH",
+    "POSTGRES_HOST",
+    "POSTGRES_PORT",
+    "POSTGRES_USER",
+    "POSTGRES_PASSWORD",
+    "POSTGRES_DB",
+)
+
+
+def _parity_cases(root: str) -> list[dict[str, str]]:
+    return [
+        {"BACKUP_PATH": f"{root}/backups"},
+        {"DB_PATH": f"{root}/custom/archive.db"},
+        {"DATABASE_DIR": f"{root}/v2dir"},
+        {"DATABASE_PATH": f"{root}/v2/full.db", "DB_PATH": f"{root}/ignored.db"},
+        {"DATABASE_PATH": "", "DB_PATH": f"{root}/fallback.db"},
+        {"DB_TYPE": "SQLite", "BACKUP_PATH": f"{root}/b"},
+        {"DATABASE_URL": f"sqlite:///{root}/url.db"},
+        {"DATABASE_URL": "postgres://u:p@db:5432/archive"},
+        {"DATABASE_URL": "postgresql://u:p@db/archive"},
+        {"DATABASE_URL": "postgresql+asyncpg://u:p@db/archive"},
+        {"DB_TYPE": "postgresql"},
+        {
+            "DB_TYPE": "postgres",
+            "POSTGRES_HOST": "pg",
+            "POSTGRES_PORT": "6543",
+            "POSTGRES_USER": "us er",
+            "POSTGRES_PASSWORD": "p@ss/w:rd",
+            "POSTGRES_DB": "arch",
+        },
+    ]
+
+
+def test_database_url_matches_the_viewer(monkeypatch, tmp_path):
+    """The script opens the database the 9.14.2 viewer opens, for every setting it reads."""
+    for case in _parity_cases(str(tmp_path)):
+        for name in _DB_ENV:
+            monkeypatch.delenv(name, raising=False)
+        for name, value in case.items():
+            monkeypatch.setenv(name, value)
+        assert rollback.resolve_database_url(dict(os.environ)) == DatabaseManager()._build_database_url(), case
+
+
+def test_url_resolution_creates_no_directory(tmp_path):
+    target = tmp_path / "never" / "made"
+    rollback.resolve_database_url({"BACKUP_PATH": str(target)})
+    assert not target.exists()
+
+
+# The startup guard of this 9.x viewer, on rows a real engine stored.
+try:
+    os.environ.setdefault("BACKUP_PATH", tempfile.mkdtemp(prefix="ta_test_rollback_"))
+    from telegram_archive.web import main as web_main
+except ImportError:  # pragma: no cover - web extras missing locally
+    web_main = None
+
+
+@pytest.mark.skipif(web_main is None, reason="viewer dependencies not importable")
+async def test_viewer_refuses_v10_rows_until_the_script_ran(archive, real_adapter):
+    with pytest.raises(RuntimeError, match="did not write"):
+        web_main._refuse_foreign_session_rows(await real_adapter.load_all_sessions())
+
+    assert await rollback.run(["--revoke-all"], archive) == 0
+    web_main._refuse_foreign_session_rows(await real_adapter.load_all_sessions())
+
+
+@pytest.mark.skipif(web_main is None, reason="viewer dependencies not importable")
+async def test_viewer_accepts_its_own_rows(archive, real_adapter):
+    async with real_adapter.db_manager.engine.begin() as conn:
+        await conn.execute(text("DELETE FROM viewer_sessions WHERE token = :t"), {"t": V10_ROW})
+    web_main._refuse_foreign_session_rows(await real_adapter.load_all_sessions())
