@@ -524,6 +524,15 @@ For native installs starting outside the old checkout, use `--env-file /path/to/
     ```
 
     The script uses the restored viewer’s database settings to revoke all viewer logins. It starts the 9.14.2 viewer only after confirming the change committed and the session table is empty. It leaves share links and archived messages intact. If the check fails, keep both services stopped and correct the reported problem. Do not start an old viewer directly on a database that 10.0 has used.
+
+    For a native installation, stop both applications, activate the 9.14.2 Python environment and export the restored viewer’s database settings. The helper reads the process environment. It does not load a local `.env` file. From the 9.14.2 checkout, run the helper before starting the viewer.
+
+    ```sh
+    python - --revoke-all < /path/to/v10/scripts/prepare_viewer_rollback.py
+    ```
+
+    Start the viewer only if the command exits with status 0. A failed check may mean the database is missing, the revision differs from 044 or another viewer is still writing. Confirm the database and stop any remaining writers before retrying. Do not change the revision stamp by hand.
+
 6. Everyone must sign in to the viewer again. Check the archive and access rules before restarting the backup. The archive stays at revision 044.
 
 | 10.0 setting | What 9.14.2 needs |
