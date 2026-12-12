@@ -1,0 +1,23 @@
+[package]
+name = "ta-import-store"
+edition = "2024"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+chrono = "0.4"
+hex = "0.4"
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+rand = "0.9"
+serde_json = "1"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "chrono"] }
+ta-db = { path = "../ta-db" }
+ta-import = { path = "../ta-import" }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
