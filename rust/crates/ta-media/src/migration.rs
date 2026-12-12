@@ -1,6 +1,9 @@
 //! One-time flat-to-sharded migration. Run before starting archive writers.
 use crate::{
-    atomic::{compute_file_hash, ensure_dir, marker, place_copy, swap_link, symlink, sync_dir},
+    atomic::{
+        compute_file_hash, ensure_dir, marker, place_copy, swap_link, symlink, sync_dir,
+        sync_parents,
+    },
     layout::{SHARED, entry, parent, relative_to, require_inside},
 };
 use std::{
@@ -28,35 +31,39 @@ struct Link {
 
 type Links = HashMap<OsString, Vec<Link>>;
 
-// tempfile's .tmpXXXXXX.relink and Python's <name>.<uuid hex>.relink.
-fn temporary_link(name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".relink") else {
-        return false;
-    };
-    stem.strip_prefix(".tmp")
-        .is_some_and(|id| id.len() == 6 && id.bytes().all(|c| c.is_ascii_alphanumeric()))
-        || stem.rsplit_once('.').is_some_and(|(base, id)| {
-            !base.is_empty() && id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())
-        })
-}
-
 // Index once by target basename, including aliases produced by content dedup.
 // If a folder cannot be inspected, no flat file is safe to remove.
 fn index_links(root: &Path, shared: &Path) -> io::Result<Links> {
     let mut links = Links::new();
-    let mut dirs = vec![shared.to_owned()];
-    for dir in fs::read_dir(root)? {
+    let root = root.canonicalize()?;
+    let mut dirs = HashSet::from([shared.to_owned()]);
+    for dir in fs::read_dir(&root)? {
         let dir = dir?;
-        if !dir.file_type()?.is_dir() || dir.file_name().as_encoded_bytes().starts_with(b"_") {
+        if dir.file_name().as_encoded_bytes().starts_with(b"_") {
             continue;
         }
-        dirs.push(dir.path());
+        let kind = dir.file_type()?;
+        if kind.is_dir() {
+            dirs.insert(dir.path());
+        } else if kind.is_symlink() {
+            // Downloads allow chat folders redirected anywhere inside the
+            // archive. Inspect each physical directory exactly once.
+            let path = dir.path();
+            let real = path.canonicalize()?;
+            if !real.starts_with(&root) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            if real.metadata()?.is_dir() {
+                sync_parents(&path)?;
+                dirs.insert(real);
+            }
+        }
     }
     // An interrupted run can also have left a shard referring to a flat entry.
     for dir in fs::read_dir(shared)? {
         let dir = dir?;
         if dir.file_name().len() == 2 && dir.file_type()?.is_dir() {
-            dirs.push(dir.path());
+            dirs.insert(dir.path());
         }
     }
     for dir in dirs {
@@ -76,15 +83,8 @@ fn index_links(root: &Path, shared: &Path) -> io::Result<Links> {
             };
             match folder.canonicalize() {
                 Ok(real) if real == shared => {
-                    // A live chat alias may have the same suffix as a staging link.
-                    // Only clean dangling links to absent flat entries we manage.
-                    if !dir.starts_with(shared)
-                        && file.file_name().to_str().is_some_and(temporary_link)
-                        && entry(&target)?.is_none()
-                    {
-                        fs::remove_file(file.path())?;
-                        continue;
-                    }
+                    // A dangling alias can have a staging suffix. Only the
+                    // creator of a temporary link knows it is safe to remove.
                     links.entry(name.to_owned()).or_default().push(Link {
                         path: file.path(),
                         original,
@@ -170,12 +170,29 @@ fn migrate_one(shared: &Path, src: &Path, links: &[Link]) -> io::Result<bool> {
     Ok(created)
 }
 
+// Lock a stable entry before inspecting the marker or taking a snapshot.
+// Otherwise another run could adopt a new shard before its creator rolls back.
+fn migration_lock(shared: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    let lock = fs::File::open(shared)?;
+    #[cfg(not(unix))]
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(shared.join(".ta-migrate.lock"))?;
+    lock.try_lock().map_err(io::Error::other)?;
+    Ok(lock)
+}
+
 fn run(root: &Path, report: &mut MigrationReport) -> io::Result<()> {
     let shared = root.join(SHARED);
     if entry(&shared)?.is_none() {
         return Ok(());
     }
     let shared = shared.canonicalize()?;
+    let _lock = migration_lock(&shared)?;
     let seal = shared.join(SHARD_MARKER);
     if seal.try_exists()? {
         report.already_complete = true;
@@ -241,6 +258,37 @@ pub fn migrate_shared_media(root: &Path) -> MigrationReport {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_migration_cannot_adopt_a_shard_during_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let shared = root.join(SHARED);
+        fs::create_dir(&shared).unwrap();
+        fs::create_dir(root.join("7")).unwrap();
+        let flat = shared.join("file");
+        fs::write(&flat, b"data").unwrap();
+        let alias = root.join("7/doc");
+        symlink("../_shared/file", &alias).unwrap();
+
+        let lock = migration_lock(&shared).unwrap();
+        let bucket = shared.join(&compute_file_hash(&flat).unwrap()[..2]);
+        fs::create_dir(&bucket).unwrap();
+        fs::hard_link(&flat, bucket.join("file")).unwrap();
+        let other = migrate_shared_media(root);
+        assert_eq!(
+            (other.deferred, other.adopted, other.marker_written),
+            (1, 0, false)
+        );
+        assert!(flat.exists());
+        assert_eq!(fs::read_link(&alias).unwrap(), Path::new("../_shared/file"));
+        drop(lock);
+
+        let retry = migrate_shared_media(root);
+        assert_eq!((retry.adopted, retry.marker_written), (1, true));
+        assert!(!flat.exists());
+        assert_eq!(fs::read(alias).unwrap(), b"data");
+    }
 
     #[test]
     fn a_link_changed_after_indexing_rolls_back_earlier_swaps() {

@@ -76,29 +76,44 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
 
 pub(crate) fn ensure_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    // Another publisher can have created any component without syncing its
-    // parent yet. Cover both the path we used and any redirected ancestors.
-    #[cfg(unix)]
-    {
-        let absolute = std::path::absolute(if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir
-        })?;
-        let real = absolute.canonicalize()?;
-        for ancestor in absolute.ancestors().skip(1) {
-            sync_dir(ancestor)?;
-        }
-        if real != absolute {
-            for ancestor in real
-                .ancestors()
-                .skip(1)
-                .take_while(|p| !absolute.starts_with(p))
-            {
-                sync_dir(ancestor)?;
+    sync_parents(dir)
+}
+
+// Another publisher can have created any component without syncing its
+// parent yet. A link's target can traverse directories that appear in
+// neither the requested path nor the final canonical path.
+#[cfg(unix)]
+pub(crate) fn sync_parents(path: &Path) -> io::Result<()> {
+    let absolute = std::path::absolute(if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    })?;
+    let real = absolute.canonicalize()?;
+    if real == absolute {
+        return absolute.ancestors().skip(1).try_for_each(sync_dir);
+    }
+
+    let mut pending = vec![real, absolute];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(path) = pending.pop() {
+        for child in path.ancestors() {
+            let Some(dir) = child.parent() else { break };
+            // Track entries, since two links can share the same parent.
+            if !visited.insert(child.to_owned()) {
+                break;
             }
+            if child.symlink_metadata()?.is_symlink() {
+                pending.push(dir.join(fs::read_link(child)?));
+            }
+            sync_dir(dir)?;
         }
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_parents(_: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -242,7 +257,12 @@ impl Staged {
 mod tests {
     use super::*;
     use crate::{
-        download::{DeclaredSize, Download, DownloadError, store_download},
+        MediaKey, MediaRow, StorageAction, WriteOutcome,
+        download::{
+            DeclaredSize, Download, DownloadError, DownloadOutcome, Publication, StoredFile,
+            store_download,
+        },
+        extensions::repair_media_extensions,
         migration::migrate_shared_media,
     };
 
@@ -267,25 +287,121 @@ mod tests {
     }
 
     #[test]
-    fn shared_name_reuse_propagates_sync_failure_after_link_creation() {
-        let root = tempfile::tempdir().unwrap();
-        let shared = root.path().join("_shared");
-        fs::create_dir(&shared).unwrap();
-        fs::write(shared.join("doc"), b"data").unwrap();
-        let chat = root.path().join("7");
-        fail_next_sync(&chat);
-        let request = Download {
+    fn intermediate_symlink_parent_must_sync_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let staging = root.join("staging");
+        fs::create_dir(&staging).unwrap();
+        fs::create_dir(root.join("objects")).unwrap();
+        symlink("../objects", staging.join("hop")).unwrap();
+        symlink("staging/hop", root.join("media")).unwrap();
+        fail_next_sync(&staging);
+        let path = root.join("media/file");
+        assert_eq!(
+            write_new(&path, |_| panic!()).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(!path.exists());
+        write_new(&path, |f| f.write_all(b"data")).unwrap();
+        assert_eq!(fs::read(root.join("objects/file")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn retry_must_sync_both_existing_link_and_managed_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let chat = root.join("7");
+        let request = || Download {
             account_id: 2,
             chat_id: 7,
             name: "doc",
             declared: DeclaredSize::Document(4),
             deduplicate: true,
         };
+        let download = || {
+            store_download(
+                &root,
+                request(),
+                |tmp| {
+                    fs::write(tmp, b"data")?;
+                    Ok(None)
+                },
+                |_, _| None,
+            )
+        };
+        fail_next_sync(&chat);
         assert!(matches!(
-            store_download(root.path(), request, |_| panic!(), |_, _| panic!()),
+            download(),
             Err(DownloadError::Io(io::ErrorKind::PermissionDenied))
         ));
-        assert!(chat.join("doc").is_symlink());
+        let link = chat.join("doc");
+        assert!(link.is_symlink());
+        let target = link.canonicalize().unwrap();
+        let retry = || store_download(&root, request(), |_| panic!(), |_, _| panic!());
+        for failed_dir in [chat.as_path(), target.parent().unwrap()] {
+            fail_next_sync(failed_dir);
+            assert!(matches!(
+                retry(),
+                Err(DownloadError::Io(io::ErrorKind::PermissionDenied))
+            ));
+        }
+        assert!(matches!(
+            retry().unwrap(),
+            DownloadOutcome::Stored(StoredFile {
+                publication: Publication::Existing,
+                ..
+            })
+        ));
+
+        // An identical blob left by a concurrent publisher also needs a sync
+        // before we can attach it to a new chat entry.
+        fs::remove_file(&link).unwrap();
+        fail_next_sync(target.parent().unwrap());
+        assert!(matches!(
+            download(),
+            Err(DownloadError::Io(io::ErrorKind::PermissionDenied))
+        ));
+        assert!(!link.is_symlink());
+    }
+
+    #[test]
+    fn private_extension_rename_and_adoption_sync_before_repoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        symlink("offline", root.join("_shared")).unwrap();
+        let chat = root.join("7");
+        fs::create_dir(&chat).unwrap();
+        fs::write(chat.join("a.jpg.3.1234"), b"photo").unwrap();
+        let item = MediaRow {
+            key: MediaKey {
+                account_id: 2,
+                id: "synthetic".into(),
+            },
+            chat_id: 7,
+            kind: "photo".into(),
+            file_name: Some("a.jpg".into()),
+            file_path: Some("7/a.jpg.3.1234".into()),
+            file_size: None,
+            content_hash: None,
+            downloaded: true,
+            skip_reason: None,
+            width: None,
+            height: None,
+        };
+        for _ in 0..2 {
+            fail_next_sync(&chat);
+            let report =
+                repair_media_extensions(root, [Ok::<_, ()>(item.clone())], |_, _| panic!());
+            // One deferral for offline storage, one for the failed sync.
+            assert_eq!((report.deferred, report.repaired), (2, 0));
+            assert_eq!(fs::read(chat.join("a.jpg")).unwrap(), b"photo");
+            assert!(!chat.join("a.jpg.3.1234").exists());
+        }
+        let report = repair_media_extensions(root, [Ok::<_, ()>(item)], |_, action| {
+            assert_eq!(action, StorageAction::Repoint("7/a.jpg".into()));
+            WriteOutcome::Changed
+        });
+        assert_eq!((report.deferred, report.repaired), (1, 1));
     }
 
     #[test]

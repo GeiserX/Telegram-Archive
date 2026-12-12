@@ -296,6 +296,92 @@ fn concurrent_winner_is_present_without_claiming_a_restore() {
 }
 
 #[test]
+fn concurrent_truncated_winner_queues_refetch_in_both_repair_paths() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let source = put(root, "9/version", b"saved");
+    let mut item = row("7/movie.mp4");
+    item.content_hash = Some(compute_file_hash(&source).unwrap());
+    let mut bytes = b"\0\0\0\x08ftyp\0\0\0\0mdat".to_vec();
+    bytes.resize(CUT_SHORT_GRAIN as usize, 0);
+    let publish = |_: &str| {
+        put(root, "7/movie.mp4", &bytes);
+        vec![source.clone()]
+    };
+    let refetch = |_: &MediaKey, action| {
+        assert_eq!(action, StorageAction::RefetchKeepingPath);
+        WriteOutcome::Changed
+    };
+    assert_eq!(
+        repair_media_row(root, &item, true, publish, refetch),
+        RepairOutcome::Refetch
+    );
+    fs::remove_file(root.join("7/movie.mp4")).unwrap();
+    let report = check_media(
+        root,
+        [Ok::<_, ()>(item)],
+        CheckOptions {
+            repair: true,
+            chat_id: None,
+        },
+        publish,
+        refetch,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            report.truncated,
+            report.refetch,
+            report.present,
+            report.restored
+        ),
+        (1, 1, 0, 0)
+    );
+    assert_eq!(fs::read(root.join("7/movie.mp4")).unwrap(), bytes);
+}
+
+#[test]
+fn concurrent_photo_winner_supplies_its_own_dimensions() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let source = put(root, "9/version", b"saved");
+    let mut item = row("7/photo.jpg");
+    item.kind = "photo".into();
+    item.content_hash = Some(compute_file_hash(&source).unwrap());
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode(&[0; 18], 3, 2, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    let report = check_media(
+        root,
+        [Ok::<_, ()>(item)],
+        CheckOptions {
+            repair: true,
+            chat_id: None,
+        },
+        |_| {
+            put(root, "7/photo.jpg", &jpeg);
+            vec![source.clone()]
+        },
+        |_, action| {
+            assert_eq!(
+                action,
+                StorageAction::FillDimensions {
+                    width: 3,
+                    height: 2
+                }
+            );
+            WriteOutcome::Changed
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (report.present, report.restored, report.dimensions_filled),
+        (1, 0, 1)
+    );
+}
+
+#[test]
 fn hash_twins_are_verified_distinct_bounded_and_do_not_replace_winners() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -695,6 +781,41 @@ fn shorter_existing_bytes_must_be_an_exact_prefix_or_both_survive() {
 }
 
 #[test]
+fn shared_basename_and_size_do_not_identify_a_download() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let original = store(root, true, b"abcdef");
+    let mut other = request(true);
+    other.account_id = 3;
+    other.chat_id = 8;
+    let result = store_download(
+        root,
+        other,
+        |tmp| {
+            fs::write(tmp, b"uvwxyz")?;
+            Ok(None)
+        },
+        |account, digest| {
+            assert_eq!(account, 3);
+            assert_ne!(Some(digest), original.content_hash.as_deref());
+            None
+        },
+    )
+    .unwrap();
+    let DownloadOutcome::Stored(file) = result else {
+        panic!()
+    };
+    assert_eq!(file.path, root.join("8/doc.bin"));
+    assert_ne!(file.shared, original.shared);
+    assert_eq!(fs::read(&file.path).unwrap(), b"uvwxyz");
+    assert_eq!(
+        file.content_hash,
+        Some(compute_file_hash(&file.path).unwrap())
+    );
+    assert_eq!(fs::read(original.path).unwrap(), b"abcdef");
+}
+
+#[test]
 fn dedup_reuses_only_verified_same_account_downloads() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -818,12 +939,16 @@ fn sharding_preserves_renamed_links_relative_links_and_partial_files() {
     assert_eq!(report.migrated, 2);
     assert!(report.marker_written);
     assert!(!flat.exists());
-    assert!(!root.join("7/.tmpABC123.relink").is_symlink());
-    assert!(
-        !root
-            .join("7/old.0123456789abcdef0123456789abcdef.relink")
-            .is_symlink()
-    );
+    // Both staging conventions can also be legitimate archive names.
+    put(root, "_shared/lost", b"recovered");
+    for alias in [
+        ".tmpABC123.relink",
+        "old.0123456789abcdef0123456789abcdef.relink",
+    ] {
+        let link = root.join("7").join(alias);
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("../_shared/lost"));
+        assert_eq!(fs::read(link).unwrap(), b"recovered");
+    }
     for name in [
         "alias",
         "file",
@@ -839,6 +964,35 @@ fn sharding_preserves_renamed_links_relative_links_and_partial_files() {
     assert!(root.join("_shared/unfinished.part").exists());
     assert!(root.join("_shared/.hidden").exists());
     assert!(migrate_shared_media(root).already_complete);
+}
+
+#[cfg(unix)]
+#[test]
+fn sharding_scans_contained_redirects_once_and_defers_unscannable_chats() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let flat = put(root, "_shared/file", b"data");
+    fs::create_dir_all(root.join("objects/nested")).unwrap();
+    symlink("objects/nested", root.join("7")).unwrap();
+    symlink("7", root.join("8")).unwrap();
+    symlink("../../_shared/file", root.join("7/doc")).unwrap();
+    let outside = tempdir().unwrap();
+    for target in [outside.path(), Path::new("unavailable")] {
+        symlink(target, root.join("9")).unwrap();
+        let report = migrate_shared_media(root);
+        assert_eq!((report.deferred, report.marker_written), (1, false));
+        assert!(flat.exists());
+        fs::remove_file(root.join("9")).unwrap();
+    }
+    let report = migrate_shared_media(root);
+    assert_eq!(
+        (report.migrated, report.deferred, report.marker_written),
+        (1, 0, true)
+    );
+    assert!(!flat.exists());
+    for alias in ["7/doc", "8/doc"] {
+        assert_eq!(fs::read(root.join(alias)).unwrap(), b"data");
+    }
 }
 
 #[cfg(unix)]
@@ -1032,6 +1186,43 @@ fn concurrent_ingest_publishes_one_blob_without_exposing_a_flat_name() {
 }
 
 #[test]
+fn concurrent_same_bucket_and_basename_preserve_both_digests() {
+    let dir = tempdir().unwrap();
+    let mut other = request(true);
+    other.account_id = 3;
+    other.chat_id = 8;
+    // Both SHA-256 values start with be.
+    let [a, b] = overlapping_downloads(dir.path(), request(true), other, b"000572");
+    assert_ne!(a.shared, b.shared);
+    for (file, expected, account, chat) in [(a, b"abcdef", 2, 7), (b, b"000572", 3, 8)] {
+        let blob = file.shared.unwrap();
+        assert_eq!(blob.parent().unwrap(), dir.path().join("_shared/be"));
+        assert_eq!(fs::read(&file.path).unwrap(), expected);
+        assert_eq!(fs::read(&blob).unwrap(), expected);
+        assert_eq!(file.content_hash, Some(compute_file_hash(&blob).unwrap()));
+        let mut item = row(&format!("{chat}/doc.bin"));
+        item.key.account_id = account;
+        item.chat_id = chat;
+        item.content_hash = file.content_hash;
+        assert_eq!(
+            deduplicate_shared_file(
+                &dir.path().join(SHARED),
+                item.key.account_id,
+                item.hash().unwrap(),
+                &item
+            ),
+            Some(blob.clone())
+        );
+        fs::remove_file(&file.path).unwrap();
+        let Inspection::Restorable(copy) = inspect_media_row(dir.path(), &item, |_| panic!())
+        else {
+            panic!()
+        };
+        assert_eq!(copy.source, blob);
+    }
+}
+
+#[test]
 fn concurrent_prefix_repairs_keep_both_outputs_or_accept_identical_winner() {
     for other in [b"abcdef", b"ab1234"] {
         let dir = tempdir().unwrap();
@@ -1087,7 +1278,7 @@ fn report_matches_count_only_terminal_contract() {
 }
 
 #[test]
-fn short_shared_lookup_checks_a_chat_winner_before_reporting_its_hash() {
+fn short_shared_name_is_untouched_and_chat_winner_must_match_download() {
     for winner in [b"abcdef", b"123456"] {
         let dir = tempdir().unwrap();
         let root = dir.path();
@@ -1117,6 +1308,7 @@ fn short_shared_lookup_checks_a_chat_winner_before_reporting_its_hash() {
             ));
         }
         assert_eq!(fs::read(root.join("7/doc.bin")).unwrap(), winner);
+        assert_eq!(fs::read(root.join("_shared/doc.bin")).unwrap(), b"ab");
     }
 }
 

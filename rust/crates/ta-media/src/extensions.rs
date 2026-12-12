@@ -2,7 +2,7 @@
 //! basename or the chat link's own basename can authorize a rename.
 use crate::{
     MediaKey, MediaRow, StorageAction, WriteOutcome,
-    atomic::{compute_file_hash, marker, place_copy, rename_new, swap_link},
+    atomic::{compute_file_hash, marker, place_copy, rename_new, swap_link, sync_parents},
     layout::{
         SHARED, basename, entry, parent, read_shared_target, real_dir, relative_to, require_inside,
         resolve_stored_media_path,
@@ -41,22 +41,22 @@ fn adopt_or_publish(old: &Path, clean: &Path, preserve_aliases: bool) -> io::Res
         if !current.is_file() {
             return Ok(false);
         }
-        return match original {
-            None => Ok(true),
-            Some(m) if m.is_file() => Ok(compute_file_hash(old)? == compute_file_hash(clean)?),
-            Some(_) => Ok(false),
-        };
-    }
-    if !original.is_some_and(|m| m.is_file()) {
+        if let Some(old_entry) = original
+            && (!old_entry.is_file() || compute_file_hash(old)? != compute_file_hash(clean)?)
+        {
+            return Ok(false);
+        }
+    } else if !original.is_some_and(|m| m.is_file()) {
         return Ok(false);
-    }
-    if preserve_aliases {
+    } else if preserve_aliases {
         // Hash deduplication may have attached this very blob under arbitrary
         // chat names. Keep the old entry valid even across interrupted sweeps.
         place_copy(old, clean)?;
     } else {
         rename_new(old, clean)?;
     }
+    // A prior rename may have succeeded just before a failed directory sync.
+    sync_parents(clean)?;
     Ok(true)
 }
 

@@ -5,9 +5,8 @@ use crate::{
     atomic::{compute_file_hash, link_relative, place_copy},
     headers::{CutShort, cut_short_state, image_header_size},
     layout::{
-        SHARED, basename, broken_shared_link_target, chat_folder_alternates, entry,
-        get_shared_file_path, parent, require_inside, resolve_shared_file_path,
-        resolve_stored_media_path, shared_candidates,
+        SHARED, basename, broken_shared_link_target, chat_folder_alternates, entry, parent,
+        require_inside, resolve_shared_file_path, resolve_stored_media_path, shared_candidates,
     },
 };
 use std::{
@@ -129,9 +128,6 @@ pub fn inspect_media_row(
         .as_deref()
         .and_then(basename)
         .unwrap_or(path_name);
-    let expected = row
-        .hash()
-        .and_then(|hash| get_shared_file_path(&shared, name, Some(hash)));
     let mut alternates = Vec::new();
     if let Some(dir) = path.parent()
         && let Some(folder) = dir.file_name().and_then(|n| n.to_str())
@@ -148,9 +144,8 @@ pub fn inspect_media_row(
     let mut check = |candidate: &PathBuf| {
         candidate != &target && seen.insert(candidate.clone()) && matches_copy(row, name, candidate)
     };
-    let source = if row.hash().is_some() {
-        expected
-            .into_iter()
+    let source = if let Some(hash) = row.hash() {
+        shared_candidates(&shared, name, Some(hash))
             .chain(shared_candidates(&shared, name, None))
             .find(&mut check)
     } else {
@@ -246,7 +241,7 @@ pub fn repair_media_row(
         Inspection::Kept => return RepairOutcome::Kept,
         Inspection::Restorable(copy) => match restore_from_copy(root, &copy) {
             Ok(RestoreOutcome::Restored) => (Some(copy.path), RepairOutcome::Restored),
-            Ok(RestoreOutcome::ConcurrentWinner) => return RepairOutcome::Present,
+            Ok(RestoreOutcome::ConcurrentWinner) => (Some(copy.path), RepairOutcome::Present),
             Err(_) => (Some(copy.path), RepairOutcome::Missing),
         },
         Inspection::Missing { path, .. } => (path, RepairOutcome::Missing),
@@ -386,10 +381,7 @@ pub fn check_media<E>(
                         report.restored += 1;
                         (copy.path, true)
                     }
-                    Ok(RestoreOutcome::ConcurrentWinner) => {
-                        report.present += 1;
-                        continue;
-                    }
+                    Ok(RestoreOutcome::ConcurrentWinner) => (copy.path, false),
                     Err(_) => {
                         report.restore_failed += 1;
                         continue;
