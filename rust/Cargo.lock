@@ -2328,6 +2328,7 @@ version = "0.1.0"
 dependencies = [
  "grammers-client",
  "grammers-session",
+ "rustix",
  "sqlx",
  "tempfile",
  "thiserror 2.0.21",
