@@ -4349,6 +4349,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "ta-viewer"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "axum",
+ "futures-core",
+ "httpdate",
+ "md5",
+ "mime_guess",
+ "rand 0.10.5",
+ "serde_json",
+ "sqlx",
+ "ta-clock",
+ "ta-config",
+ "ta-db",
+ "ta-viewer-access",
+ "ta-viewer-admin",
+ "ta-viewer-chats",
+ "ta-viewer-events",
+ "ta-viewer-export",
+ "ta-viewer-media",
+ "ta-viewer-messages",
+ "ta-viewer-search",
+ "ta-viewer-stats",
+ "ta-viewer-transcripts",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tower-http",
+]
+
+[[package]]
 name = "ta-viewer-access"
 version = "0.1.0"
 dependencies = [
@@ -4838,10 +4870,12 @@ dependencies = [
  "futures-util",
  "http",
  "http-body",
+ "http-body-util",
  "pin-project-lite",
  "tower",
  "tower-layer",
  "tower-service",
+ "tracing",
  "url",
 ]
 
