@@ -1,6 +1,6 @@
-# Contributing to Telegram-Archive
+# Contributing to TG Archive
 
-Thank you for considering contributing to Telegram-Archive!
+Thank you for considering contributing to TG Archive!
 
 ## Quick Start
 
@@ -8,8 +8,8 @@ Thank you for considering contributing to Telegram-Archive!
 2. Clone your fork:
 
    ```bash
-   git clone https://github.com/YOUR_USERNAME/Telegram-Archive.git
-   cd Telegram-Archive
+   git clone https://github.com/YOUR_USERNAME/TG-Archive.git
+   cd TG-Archive
    ```
 
 3. Install dependencies:
@@ -171,7 +171,7 @@ src/                    # Old package name, kept for Docker compose files; not i
 
 ## Reporting Bugs
 
-Please use the [GitHub issue tracker](https://github.com/GeiserX/Telegram-Archive/issues) with the bug report template. Include:
+Please use the [GitHub issue tracker](https://github.com/GeiserX/TG-Archive/issues) with the bug report template. Include:
 
 - Clear description
 - Steps to reproduce

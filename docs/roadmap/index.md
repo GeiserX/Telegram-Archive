@@ -1,6 +1,6 @@
 # Roadmap
 
-This page lists what Telegram Archive does not do yet, written as what you will get once it lands. Entries have no dates and no target versions, and none is promised for a particular release. Some entries are partly built; those say what works today. The last section lists roadmap items that shipped in recent releases, and the [changelog](https://github.com/GeiserX/Telegram-Archive/blob/main/docs/CHANGELOG.md) has everything else.
+This page lists what TG Archive does not do yet, written as what you will get once it lands. Entries have no dates and no target versions, and none is promised for a particular release. Some entries are partly built; those say what works today. The last section lists roadmap items that shipped in recent releases, and the [changelog](https://github.com/GeiserX/TG-Archive/blob/main/docs/CHANGELOG.md) has everything else.
 
 ## Security
 
@@ -56,7 +56,7 @@ This page lists what Telegram Archive does not do yet, written as what you will 
 
 ## Suggest a feature
 
-Search the [open issues](https://github.com/GeiserX/Telegram-Archive/issues) first, then open a feature request if yours is not there. To build something yourself, read [Development](../development.md).
+Search the [open issues](https://github.com/GeiserX/TG-Archive/issues) first, then open a feature request if yours is not there. To build something yourself, read [Development](../development.md).
 
 ## Recently shipped
 
