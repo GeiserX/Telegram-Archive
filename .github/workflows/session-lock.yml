@@ -43,6 +43,15 @@ jobs:
       - name: Show the Rust compiler
         run: rustc --version
 
+      # A second name for one folder that realpath() keeps as written, so the
+      # lock test proves the lock knows a folder by its identity, not its path.
+      - name: Bind-mount a second name for one folder
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "$RUNNER_TEMP/lock-folder" "$RUNNER_TEMP/lock-folder-alias"
+          sudo mount --bind "$RUNNER_TEMP/lock-folder" "$RUNNER_TEMP/lock-folder-alias"
+          echo "TG_ARCHIVE_TEST_LOCK_ALIAS=$RUNNER_TEMP/lock-folder:$RUNNER_TEMP/lock-folder-alias" >> "$GITHUB_ENV"
+
       # A skipped Rust test would leave the job green while proving nothing.
       - name: Run the session lock tests
         run: |

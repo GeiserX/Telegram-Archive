@@ -4,10 +4,11 @@ Two processes that write one Telethon session can lose or corrupt the login. A
 process that opens a session first takes an exclusive, non-blocking OS lock on
 ``.tg-archive.lock`` in the folder that holds the ``.session`` file, and keeps
 it until it exits. That folder is ``SESSION_DIR``, or a subfolder of it when
-``SESSION_NAME`` names one. The kernel
-releases the lock when the process dies, so a stale lock cannot exist. The file
-is never a PID or presence file: only the lock on it means something, and the
-file itself is left in place.
+``SESSION_NAME`` names one, taken as its real path: symlinks are followed before
+``..``, as the operating system does when it opens the file (on Windows ``..``
+is lexical, and so is the real path). The kernel releases the lock when the
+process dies, so a stale lock cannot exist. The file is never a PID or presence
+file: only the lock on it means something, and the file itself is left in place.
 
 The lock is the same one Rust's ``std::fs::File::try_lock()`` takes, so other
 programs can check it: ``flock(LOCK_EX | LOCK_NB)`` on POSIX, and on Windows
@@ -28,6 +29,8 @@ import errno
 import logging
 import os
 from collections.abc import Iterable
+
+from .fs_paths import os_real_path
 
 logger = logging.getLogger(__name__)
 
@@ -52,10 +55,12 @@ _UNSUPPORTED_ERRNOS = {
 # Windows: ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED.
 _UNSUPPORTED_WINERRORS = {1, 50}
 
-# Lock file path -> open descriptor, kept open for the life of the process.
-_held: dict[str, int] = {}
-# Lock file paths where locking is not possible; warned about once.
-_unavailable: set[str] = set()
+# Lock folder identity -> open descriptor, kept open for the life of the process.
+# The identity, not the path text: an alias, a symlink or another letter case
+# names the same folder, and a second lock on it would refuse this process.
+_held: dict[tuple, int] = {}
+# Lock folder identities where locking is not possible; warned about once.
+_unavailable: set[tuple] = set()
 
 
 class SessionLockError(RuntimeError):
@@ -125,8 +130,11 @@ def session_lock_dir(session_path: str) -> str:
     """The folder that holds ``<session_path>.session``, where its lock lives.
 
     ``session_path`` is the Telethon session path (``AccountConfig.session_path``).
+    The folder is the real one, resolved the way the operating system opens the
+    file: symlinks first, then ``..``.
     """
-    return os.path.dirname(os.path.abspath(session_path))
+    session_file = session_path if session_path.endswith(".session") else session_path + ".session"
+    return os.path.dirname(os_real_path(session_file))
 
 
 def hold_session_lock(lock_dir: str) -> bool:
@@ -137,14 +145,18 @@ def hold_session_lock(lock_dir: str) -> bool:
     another process holds it and ``SessionLockError`` when the lock file cannot
     be used for any other reason. A second call in the same process is a no-op.
     """
-    folder = os.path.abspath(lock_dir)
+    folder = os_real_path(lock_dir)
     path = os.path.join(folder, LOCK_FILE_NAME)
-    if path in _held:
-        return True
-    if path in _unavailable:
-        return False
     try:
         os.makedirs(folder, exist_ok=True)
+        key = _folder_key(folder)
+    except OSError as e:
+        raise _lock_error(path, folder, e) from e
+    if key in _held:
+        return True
+    if key in _unavailable:
+        return False
+    try:
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     except OSError as e:
         raise _lock_error(path, folder, e) from e
@@ -156,9 +168,9 @@ def hold_session_lock(lock_dir: str) -> bool:
     except OSError as e:
         os.close(fd)
         if _locking_unsupported(e):
-            return _warn_unavailable(path, e)
+            return _warn_unavailable(key, e)
         raise _lock_error(path, folder, e) from e
-    _held[path] = fd
+    _held[key] = fd
     return True
 
 
@@ -177,6 +189,14 @@ def hold_session_locks_or_exit(session_paths: Iterable[str]) -> None:
         raise SystemExit(1) from None
 
 
+def _folder_key(folder: str) -> tuple:
+    """The folder's identity: device and inode (the file ID on Windows)."""
+    st = os.stat(folder)
+    if st.st_ino:
+        return ("inode", st.st_dev, st.st_ino)
+    return ("path", os.path.normcase(folder))
+
+
 def _locking_unsupported(error: OSError) -> bool:
     winerror = getattr(error, "winerror", None)
     if winerror is not None:
@@ -189,8 +209,8 @@ def _lock_error(path: str, folder: str, error: OSError) -> SessionLockError:
     return SessionLockError(ERROR_MESSAGE.format(path=path, error=reason, folder=folder))
 
 
-def _warn_unavailable(path: str, error: OSError) -> bool:
-    _unavailable.add(path)
+def _warn_unavailable(key: tuple, error: OSError) -> bool:
+    _unavailable.add(key)
     logger.warning(
         "Could not lock the session folder (%s: %s). Running without the lock: "
         "make sure no other Telegram Archive process uses this session.",
