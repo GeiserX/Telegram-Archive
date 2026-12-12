@@ -6388,6 +6388,8 @@ async def run_backup(config: Config, client: TelegramClient | None = None, *, ac
     failed = 0
     for account in config.accounts:
         try:
+            # Before any archive database work: a refused account changes nothing.
+            hold_session_lock_for(account.session_path)
             backup = await TelegramBackup.create(
                 config.for_account(account.index), account=account, account_resolver=_account_row_resolver(account)
             )
