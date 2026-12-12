@@ -4,6 +4,7 @@
 import base64
 import hashlib
 import hmac
+import inspect
 import json
 import re
 from dataclasses import replace
@@ -161,10 +162,11 @@ class Peer:
         if cookie := self.client.cookies.get("viewer_auth"):
             headers["Cookie"] = f"viewer_auth={cookie}"
         url = str(self.client.base_url.copy_with(scheme="ws", path=case.url))
+        # Older synchronous clients have neither proxy discovery nor keepalive.
+        params = inspect.signature(connect).parameters
+        options = {key: None for key in ("proxy", "ping_interval") if key in params}
         try:
-            self.socket = connect(
-                url, additional_headers=headers, proxy=None, open_timeout=30, close_timeout=2, ping_interval=None
-            )
+            self.socket = connect(url, additional_headers=headers, open_timeout=30, close_timeout=2, **options)
         except InvalidStatus as error:
             expect(error.response.status_code, case.status)
             return {"status": error.response.status_code, "body": bytes(error.response.body)}
