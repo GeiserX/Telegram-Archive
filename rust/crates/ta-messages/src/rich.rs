@@ -62,23 +62,21 @@ pub fn message_plain_text(message: &Value) -> String {
 }
 
 pub fn message_entities(message: &Value) -> Option<Vec<Value>> {
-    serialize_message_entities(&message["entities"]).or_else(|| {
-        let spans = render_rich_message(rich_message_of(message)?).1;
-        (!spans.is_empty()).then_some(spans)
-    })
+    let spans = message_content(message).1;
+    (!spans.is_empty()).then_some(spans)
 }
 
 pub(crate) fn message_content(message: &Value) -> (String, Vec<Value>) {
     let raw = wire_text(message);
-    let entities = serialize_message_entities(&message["entities"]);
-    if let Some(rich) = rich_message_of(message) {
-        let (text, spans) = render_rich_message(rich);
-        return (
-            if raw.is_empty() { text } else { raw.to_owned() },
-            entities.unwrap_or(spans),
-        );
+    if raw.is_empty()
+        && let Some(rich) = rich_message_of(message)
+    {
+        return render_rich_message(rich);
     }
-    (raw.to_owned(), entities.unwrap_or_default())
+    (
+        raw.to_owned(),
+        serialize_message_entities(&message["entities"]).unwrap_or_default(),
+    )
 }
 
 fn inline_type(name: &str) -> Option<&'static str> {

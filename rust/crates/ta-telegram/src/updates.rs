@@ -1,12 +1,19 @@
-use crate::{Backup, Error, PeerId, Result, cache, tl};
+use crate::{Backup, ChannelState, Error, PeerId, Result, cache, store::Store, tl};
 use grammers_client::sender::UpdatesReceiver;
 use grammers_session::{
     types::{UpdateState, UpdatesState},
     updates::{MessageBoxes, UpdateAndPeers, UpdatesLike},
 };
-use std::collections::VecDeque;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    future::poll_fn,
+    pin::pin,
+    sync::Arc,
+    task::Poll,
+};
 use tl::{
-    enums::{Message, Update},
+    Deserializable, Serializable,
+    enums::{Message, Update, Updates},
     types,
 };
 use tokio::sync::mpsc;
@@ -73,17 +80,222 @@ pub fn classify(update: &Update) -> Event<'_> {
     }
 }
 
+// Only heads established by this startup can cover previously unseen events.
+// Never bypass normal difference recovery for an existing checkpoint.
+#[derive(Default)]
+struct Baseline {
+    account: i32,
+    channels: HashMap<i64, i32>,
+}
+
+impl Baseline {
+    fn covers(&self, update: &Update) -> bool {
+        let channel = |m| match crate::messages::origin(m) {
+            Some(tl::enums::Peer::Channel(c)) => Some(c.channel_id),
+            _ => None,
+        };
+        let (id, pts) = match update {
+            Update::DeleteMessages(u) => return u.pts > 0 && u.pts <= self.account,
+            Update::DeleteChannelMessages(u) => (Some(u.channel_id), u.pts),
+            Update::PinnedChannelMessages(u) => (Some(u.channel_id), u.pts),
+            Update::NewChannelMessage(u) => (channel(&u.message), u.pts),
+            Update::EditChannelMessage(u) => (channel(&u.message), u.pts),
+            Update::ChannelWebPage(u) => (Some(u.channel_id), u.pts),
+            _ => return false,
+        };
+        pts > 0
+            && id
+                .and_then(|id| self.channels.get(&id))
+                .is_some_and(|head| pts <= *head)
+    }
+
+    // Leave the original envelope on the normal path for unrelated events,
+    // sequence bookkeeping, gap detection and checkpoints past these heads.
+    fn covered(&self, incoming: &UpdatesLike) -> Option<Vec<u8>> {
+        let UpdatesLike::Updates(raw) = incoming else {
+            return None;
+        };
+        let events = match raw {
+            Updates::Updates(u) => &u.updates,
+            Updates::Combined(u) => &u.updates,
+            Updates::UpdateShort(u) if self.covers(&u.update) => return Some(raw.to_bytes()),
+            _ => return None,
+        };
+        if !events.iter().any(|u| self.covers(u)) {
+            return None;
+        }
+        let mut selected = raw.clone();
+        match &mut selected {
+            Updates::Updates(u) => u.updates.retain(|u| self.covers(u)),
+            Updates::Combined(u) => u.updates.retain(|u| self.covers(u)),
+            _ => unreachable!(),
+        }
+        Some(selected.to_bytes())
+    }
+}
+
+fn decode(bytes: &[u8]) -> Result<UpdateAndPeers> {
+    let raw = Updates::from_bytes(bytes).map_err(|_| Error::Store)?;
+    // Each startup envelope has no earlier local sequence to compare against.
+    let first = match &raw {
+        Updates::Updates(u) => u.seq,
+        Updates::Combined(u) => u.seq_start,
+        _ => 0,
+    };
+    let mut boxes = MessageBoxes::load(UpdatesState {
+        seq: first.saturating_sub(1).max(0),
+        ..Default::default()
+    });
+    boxes
+        .process_updates(UpdatesLike::Updates(raw))
+        .map_err(|_| Error::Store)
+}
+
 pub(crate) struct Inbox {
     live: mpsc::Receiver<UpdatesLike>,
-    early: VecDeque<UpdateAndPeers>,
+    store: Option<Arc<Store>>,
+    baseline: Baseline,
+    early: Vec<Vec<u8>>,
+    held: Vec<UpdatesLike>,
+    saved: usize,
 }
 
 impl Inbox {
     pub(crate) fn new(live: mpsc::Receiver<UpdatesLike>) -> Self {
         Self {
             live,
-            early: VecDeque::new(),
+            store: None,
+            baseline: Baseline::default(),
+            early: Vec::new(),
+            held: Vec::new(),
+            saved: 0,
         }
+    }
+
+    pub(crate) fn durable(live: mpsc::Receiver<UpdatesLike>, store: Arc<Store>) -> Self {
+        Self {
+            store: Some(store),
+            ..Self::new(live)
+        }
+    }
+
+    // Called only for accounts with no checkpoint before the pool started.
+    pub(crate) async fn initialize(&mut self, backup: Backup<'_>) -> Result<()> {
+        let mut state = backup
+            .session
+            .updates_state()
+            .await
+            .map_err(|_| Error::Store)?;
+        let tl::enums::updates::State::State(initial) =
+            backup.read(&tl::functions::updates::GetState {}).await?;
+        if initial.pts <= 0 {
+            return Err(Error::Reply("missing initial update state"));
+        }
+        state.pts = initial.pts;
+        state.qts = initial.qts;
+        state.date = initial.date;
+        state.seq = initial.seq;
+        self.baseline.account = initial.pts;
+        for _ in 0..self.live.len() {
+            let Ok(update) = self.live.try_recv() else {
+                break;
+            };
+            self.retain_early(update);
+        }
+        if let Some(store) = &self.store {
+            store
+                .initialize(&state, &self.early)
+                .await
+                .map_err(|_| Error::Store)?;
+            self.early.clear();
+        } else {
+            // The synthetic in-memory session has no backing database.
+            backup
+                .session
+                .set_update_state(UpdateState::All(state))
+                .await
+                .map_err(|_| Error::Store)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retain_early(&mut self, update: UpdatesLike) {
+        if let UpdatesLike::Updates(raw) = update
+            && !matches!(raw, Updates::TooLong)
+        {
+            self.early.push(raw.to_bytes());
+        }
+    }
+
+    pub(crate) async fn seed(
+        &mut self,
+        backup: Backup<'_>,
+        channels: &[ChannelState],
+    ) -> Result<()> {
+        let mut state = backup
+            .session
+            .updates_state()
+            .await
+            .map_err(|_| Error::Store)?;
+        let mut known: HashSet<_> = state.channels.iter().map(|c| c.id).collect();
+        let mut added = HashMap::new();
+        for c in channels {
+            if known.insert(c.id) {
+                if PeerId::channel(c.id).is_none() || c.pts <= 0 {
+                    return Err(Error::Invalid("channel state"));
+                }
+                state.channels.push(c.clone());
+                added.insert(c.id, c.pts);
+            }
+        }
+        if added.is_empty() && self.baseline.account == 0 && self.baseline.channels.is_empty() {
+            return Ok(());
+        }
+        // Keep the snapshot in the slot until attach succeeds, even if the
+        // transaction or receiver creation is cancelled and listen is retried.
+        for _ in 0..self.live.len() {
+            let Ok(update) = self.live.try_recv() else {
+                break;
+            };
+            self.held.push(update);
+        }
+        // A retry may supply additional channels. Only these channels need
+        // another pass over the portion already journaled by an earlier call.
+        let changed = !added.is_empty();
+        let mut heads = Baseline {
+            account: 0,
+            channels: added,
+        };
+        let mut buffered: Vec<_> = self.held[..self.saved]
+            .iter()
+            .filter_map(|u| heads.covered(u))
+            .collect();
+        heads.account = self.baseline.account;
+        heads.channels.extend(&self.baseline.channels);
+        buffered.extend(
+            self.held[self.saved..]
+                .iter()
+                .filter_map(|u| heads.covered(u)),
+        );
+        if !changed && buffered.is_empty() {
+            return Ok(());
+        }
+        if let Some(store) = &self.store {
+            store
+                .initialize(&state, &buffered)
+                .await
+                .map_err(|_| Error::Store)?;
+        } else {
+            backup
+                .session
+                .set_update_state(UpdateState::All(state))
+                .await
+                .map_err(|_| Error::Store)?;
+            self.early.extend(buffered);
+        }
+        self.baseline = heads;
+        self.saved = self.held.len();
+        Ok(())
     }
 
     pub(crate) async fn attach<'a, E, F>(
@@ -98,9 +310,42 @@ impl Inbox {
         // checkpoint read. Give it a disposable channel until that succeeds.
         let (tx, rx) = mpsc::channel(1);
         let receiver = create(rx).await.map_err(|_| Error::Store)?;
-        let Self { mut live, early } = slot.take().ok_or(Error::Invalid("second listener"))?;
+        let Self {
+            mut live,
+            early,
+            held,
+            store,
+            baseline,
+            ..
+        } = slot.take().ok_or(Error::Invalid("second listener"))?;
+        let queued = early.into_iter().map(|bytes| (0, bytes)).collect();
+        let (notify, late) = mpsc::channel(1);
+        let journal = store.as_ref().map(Arc::downgrade);
         tokio::spawn(async move {
+            for update in held {
+                if tx.send(update).await.is_err() {
+                    return;
+                }
+            }
             while let Some(update) = live.recv().await {
+                // An event may trail the GetState/dialog reply even after the
+                // drain. Journal it before grammers can discard it as old.
+                if let Some(bytes) = baseline.covered(&update) {
+                    let signal = match &journal {
+                        Some(weak) => {
+                            let Some(db) = weak.upgrade() else { return };
+                            db.enqueue_late(&bytes)
+                                .await
+                                .map(|()| Wake::Journal)
+                                .map_err(|_| Error::Store)
+                        }
+                        None => Ok(Wake::Memory(bytes)),
+                    };
+                    let failed = signal.is_err();
+                    if notify.send(signal).await.is_err() || failed {
+                        return;
+                    }
+                }
                 if tx.send(update).await.is_err() {
                     break;
                 }
@@ -109,59 +354,18 @@ impl Inbox {
         Ok(Listener {
             receiver,
             backup,
-            early,
+            replay: store.is_some(),
+            store,
+            early: queued,
+            late,
             pending: None,
         })
     }
+}
 
-    // Called only for accounts that had no checkpoint before the pool started.
-    // GetState can already include events in the socket queue, including while
-    // grammers was completing password login. Deliver those envelopes directly
-    // before starting difference recovery from the new checkpoint.
-    pub(crate) async fn initialize(&mut self, backup: Backup<'_>) -> Result<()> {
-        let mut state = backup
-            .session
-            .updates_state()
-            .await
-            .map_err(|_| Error::Store)?;
-        if state.pts == 0 {
-            let tl::enums::updates::State::State(initial) =
-                backup.read(&tl::functions::updates::GetState {}).await?;
-            if initial.pts <= 0 {
-                return Err(Error::Reply("missing initial update state"));
-            }
-            state.pts = initial.pts;
-            state.qts = initial.qts;
-            state.date = initial.date;
-            state.seq = initial.seq;
-            backup
-                .session
-                .set_update_state(UpdateState::All(state))
-                .await
-                .map_err(|_| Error::Store)?;
-        }
-        // Bound this snapshot even when the sender continuously adds events.
-        for _ in 0..self.live.len() {
-            let Ok(update) = self.live.try_recv() else {
-                break;
-            };
-            // There is no earlier sequence to compare against. Decode each
-            // envelope independently so an arbitrary first seq is accepted.
-            let first = match &update {
-                UpdatesLike::Updates(tl::enums::Updates::Updates(u)) => u.seq,
-                UpdatesLike::Updates(tl::enums::Updates::Combined(u)) => u.seq_start,
-                _ => 0,
-            };
-            let mut boxes = MessageBoxes::load(UpdatesState {
-                seq: first.saturating_sub(1).max(0),
-                ..Default::default()
-            });
-            if let Ok(batch) = boxes.process_updates(update) {
-                self.early.push_back(batch);
-            }
-        }
-        Ok(())
-    }
+enum Wake {
+    Journal,
+    Memory(Vec<u8>),
 }
 
 /// Keep whole update envelopes together. A checkpoint for one message from
@@ -169,20 +373,52 @@ impl Inbox {
 pub struct Listener<'a> {
     receiver: UpdatesReceiver,
     backup: Backup<'a>,
-    early: VecDeque<UpdateAndPeers>,
+    store: Option<Arc<Store>>,
+    replay: bool,
+    early: VecDeque<(i64, Vec<u8>)>,
+    late: mpsc::Receiver<Result<Wake>>,
     pending: Option<UpdateAndPeers>,
 }
 
 impl Listener<'_> {
     /// Repeats the current batch until ack succeeds, including after cancellation.
     pub async fn batch(&mut self) -> Result<&UpdateAndPeers> {
-        if self.pending.is_none() {
-            self.pending = self.early.pop_front();
-        }
         let mut failures = 0;
         while self.pending.is_none() {
-            match self.receiver.next().await {
-                Ok(batch) => self.pending = Some(batch),
+            // Read one row at a time. Keep a failed read retryable and avoid
+            // an extra SQLite query on ordinary live batches once drained.
+            if self.replay && self.early.is_empty() {
+                let store = self.store.as_ref().ok_or(Error::Store)?;
+                match store.pending().await.map_err(|_| Error::Store)? {
+                    Some(row) => self.early.push_back(row),
+                    None => self.replay = false,
+                }
+            }
+            if let Some((_, bytes)) = self.early.front() {
+                self.pending = Some(decode(bytes)?);
+                break;
+            }
+            // A covered deletion must wake a listener waiting in next(), even
+            // when grammers suppresses the only event on the live connection.
+            let mut next = pin!(self.receiver.next());
+            let result = poll_fn(|cx| {
+                if let Poll::Ready(Some(item)) = self.late.poll_recv(cx) {
+                    return Poll::Ready(Ok(Some(item)));
+                }
+                next.as_mut().poll(cx).map(|result| {
+                    result.map(|batch| {
+                        self.pending = Some(batch);
+                        None
+                    })
+                })
+            })
+            .await;
+            match result {
+                Ok(Some(item)) => match item? {
+                    Wake::Journal => self.replay = true,
+                    Wake::Memory(bytes) => self.early.push_back((0, bytes)),
+                },
+                Ok(None) => {}
                 Err(error) => {
                     self.backup
                         .retry
@@ -202,11 +438,232 @@ impl Listener<'_> {
         if self.pending.is_none() {
             return Err(Error::Invalid("no pending batch"));
         }
-        self.receiver
-            .sync_update_state()
-            .await
-            .map_err(|_| Error::Store)?;
+        if let Some((id, _)) = self.early.front() {
+            if let Some(store) = &self.store {
+                store.acknowledge(*id).await.map_err(|_| Error::Store)?;
+            }
+            self.early.pop_front();
+        } else {
+            self.receiver
+                .sync_update_state()
+                .await
+                .map_err(|_| Error::Store)?;
+        }
         self.pending = None;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Retry, Wire, store};
+    use grammers_client::sender::{SenderPool, UpdatesConfiguration};
+    use grammers_session::{BoxFuture, Session, storages::erase};
+    use std::time::Duration;
+
+    struct Head;
+    impl Wire for Head {
+        fn send(&self, _: i32, _: Vec<u8>) -> BoxFuture<'_, grammers_client::Result<Vec<u8>>> {
+            let reply = tl::enums::updates::State::State(types::updates::State {
+                pts: 42,
+                qts: 0,
+                date: 123,
+                seq: 19,
+                unread_count: 0,
+            });
+            Box::pin(std::future::ready(Ok(reply.to_bytes())))
+        }
+    }
+
+    fn deletion(id: i32, pts: i32) -> Update {
+        types::UpdateDeleteMessages {
+            messages: vec![id],
+            pts,
+            pts_count: 1,
+        }
+        .into()
+    }
+
+    fn channel_deletion(channel_id: i64, pts: i32) -> Update {
+        types::UpdateDeleteChannelMessages {
+            channel_id,
+            messages: vec![7],
+            pts,
+            pts_count: 1,
+        }
+        .into()
+    }
+
+    fn envelope(updates: Vec<Update>) -> UpdatesLike {
+        UpdatesLike::Updates(Updates::Updates(types::Updates {
+            updates,
+            users: vec![types::UserEmpty { id: 3 }.into()],
+            chats: vec![types::ChatEmpty { id: 4 }.into()],
+            date: 123,
+            seq: 19,
+        }))
+    }
+
+    #[tokio::test]
+    async fn startup_replays_until_ack_including_deletions_after_the_drain() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("journal");
+        {
+            let db = Arc::new(store::open(&dir, true).await.unwrap());
+            let session = erase(db.clone());
+            let backup = Backup {
+                wire: &Head,
+                session: &*session,
+                retry: Retry::ONCE,
+                account: None,
+            };
+            let (tx, rx) = mpsc::channel(2);
+            let mut inbox = Inbox::durable(rx, db.clone());
+            tx.try_send(envelope(vec![deletion(7, 42)])).unwrap();
+            inbox.initialize(backup).await.unwrap();
+            assert_eq!(db.updates_state().await.unwrap().pts, 42);
+            tx.try_send(envelope(vec![deletion(8, 42)])).unwrap();
+            inbox.seed(backup, &[]).await.unwrap();
+        }
+        // Stop once before the first ack, then once between the two acks.
+        for (id, ack) in [(7, false), (7, true), (8, true)] {
+            let db = Arc::new(store::open(&dir, false).await.unwrap());
+            let pool = SenderPool::new(db.clone(), 1);
+            drop(pool.runner);
+            let session = pool.handle.session;
+            let backup = Backup {
+                wire: &Head,
+                session: &*session,
+                retry: Retry::ONCE,
+                account: None,
+            };
+            let mut slot = Some(Inbox::durable(pool.updates, db));
+            let mut listener = Inbox::attach(&mut slot, backup, |rx| {
+                UpdatesReceiver::create(
+                    pool.handle.thin,
+                    session.clone(),
+                    rx,
+                    UpdatesConfiguration { catch_up: true },
+                )
+            })
+            .await
+            .unwrap();
+            for _ in 0..2 {
+                let (events, users, chats) = listener.batch().await.unwrap();
+                assert_eq!((events.len(), users.len(), chats.len()), (1, 1, 1));
+                assert!(
+                    matches!(classify(&events[0].0), Event::Delete { channel: None, ids } if ids == [id])
+                );
+            }
+            if ack {
+                listener.ack().await.unwrap();
+            }
+        }
+        let db = store::open(&dir, false).await.unwrap();
+        assert!(db.pending().await.unwrap().is_none());
+        assert_eq!(db.updates_state().await.unwrap().seq, 19);
+    }
+
+    #[tokio::test]
+    async fn dialog_seed_journals_only_newly_covered_channel_events() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("dialogs");
+        {
+            let db = Arc::new(store::open(&dir, true).await.unwrap());
+            db.set_update_state(UpdateState::All(UpdatesState {
+                pts: 42,
+                channels: vec![ChannelState { id: 1, pts: 2 }],
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+            let session = erase(db.clone());
+            let backup = Backup {
+                wire: &Head,
+                session: &*session,
+                retry: Retry::ONCE,
+                account: None,
+            };
+            let (tx, rx) = mpsc::channel(1);
+            let mut inbox = Inbox::durable(rx, db);
+            tx.try_send(envelope(vec![
+                deletion(1, 42),
+                channel_deletion(1, 4),
+                channel_deletion(2, 4),
+                channel_deletion(2, 5),
+            ]))
+            .unwrap();
+            let channels = [
+                ChannelState { id: 1, pts: 9 },
+                ChannelState { id: 2, pts: 4 },
+            ];
+            inbox.seed(backup, &channels).await.unwrap();
+            inbox.seed(backup, &channels).await.unwrap();
+            assert_eq!(inbox.held.len(), 1);
+        }
+        let db = store::open(&dir, false).await.unwrap();
+        assert_eq!(
+            db.updates_state().await.unwrap().channels,
+            [
+                ChannelState { id: 1, pts: 2 },
+                ChannelState { id: 2, pts: 4 },
+            ]
+        );
+        let (id, bytes) = db.pending().await.unwrap().unwrap();
+        let (events, users, chats) = decode(&bytes).unwrap();
+        db.acknowledge(id).await.unwrap();
+        assert!(db.pending().await.unwrap().is_none());
+        assert_eq!((events.len(), users.len(), chats.len()), (1, 1, 1));
+        assert!(
+            matches!(&events[0].0, Update::DeleteChannelMessages(u) if u.channel_id == 2 && u.pts == 4)
+        );
+    }
+
+    #[tokio::test]
+    async fn late_covered_deletion_wakes_listener_and_stays_durable_until_ack() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Arc::new(store::open(&root.path().join("live"), true).await.unwrap());
+        let pool = SenderPool::new(db.clone(), 1);
+        let session = pool.handle.session;
+        let backup = Backup {
+            wire: &Head,
+            session: &*session,
+            retry: Retry::ONCE,
+            account: None,
+        };
+        let (tx, rx) = mpsc::channel(1);
+        let mut inbox = Inbox::durable(rx, db.clone());
+        inbox.initialize(backup).await.unwrap();
+        let mut slot = Some(inbox);
+        let mut listener = Inbox::attach(&mut slot, backup, |rx| {
+            UpdatesReceiver::create(
+                pool.handle.thin,
+                session.clone(),
+                rx,
+                UpdatesConfiguration { catch_up: true },
+            )
+        })
+        .await
+        .unwrap();
+        // Hold the runner without starting it. The only possible source is the local inbox.
+        tx.try_send(envelope(vec![deletion(9, 42), deletion(10, 43)]))
+            .unwrap();
+        let batch = tokio::time::timeout(Duration::from_secs(5), listener.batch())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.0.len(), 1);
+        assert!(matches!(
+            classify(&batch.0[0].0),
+            Event::Delete {
+                channel: None,
+                ids: [9]
+            }
+        ));
+        assert!(db.pending().await.unwrap().is_some());
+        listener.ack().await.unwrap();
+        assert!(db.pending().await.unwrap().is_none());
+        drop(pool.runner);
     }
 }

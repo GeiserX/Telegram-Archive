@@ -1,6 +1,7 @@
 use crate::{classify_extended_media, items, kind, marked_peer_id, parse_utc_timestamp};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 pub const LIVE_LOCATION_FOREVER: i64 = 0x7fff_ffff;
 pub const MAP_PREVIEW_TYPES: &[&str] = &["geo", "venue", "geo_live"];
@@ -48,24 +49,28 @@ pub fn extract_poll_results(results: &Value) -> Option<Value> {
     if !object.contains_key("results") && !object.contains_key("total_voters") {
         return None;
     }
+    let total = &results["total_voters"];
+    if !total.is_null() && !total.is_u64() {
+        return None;
+    }
     let mut counts = vec![];
     if !results["results"].is_null() {
         for count in results["results"].as_array()? {
             counts.push(json!({
                 "option": option_bytes(&count["option"])?,
-                "voters": count.get("voters")?,
+                "voters": count["voters"].as_u64()?,
                 "correct": count["correct"],
             }));
         }
     }
-    Some(json!({"total_voters":results["total_voters"], "results":counts}))
+    Some(json!({"total_voters":total, "results":counts}))
 }
 
 /// A null poll represents a results-only UpdateMessagePoll.
 pub fn extract_poll_state(poll: &Value, results: &Value) -> Option<Value> {
     let results = extract_poll_results(results);
     if poll.is_null() {
-        return Some(json!({"results":results}));
+        return results.map(|tally| json!({"results":tally}));
     }
     let mut answers = vec![];
     for answer in poll["answers"].as_array()? {
@@ -145,8 +150,6 @@ pub fn extract_media_payload(
     seen_at: Option<&str>,
 ) -> Option<(&'static str, Value)> {
     match kind(media) {
-        // A broken media wrapper must not stand in for an observed poll.
-        "MessageMediaPoll" if media["poll"].is_null() && media["results"].is_null() => None,
         "MessageMediaPoll" => Some(("poll", extract_media_poll(media)?)),
         "MessageMediaGeo" => {
             let geo = &media["geo"];
@@ -219,13 +222,14 @@ pub fn merge_geo_live(stored: &Value, incoming: &Value) -> Value {
     }
     let top = position(&merged);
     let mut earlier = vec![];
+    let mut seen = HashSet::new();
     let older_point = older.map(position);
     for p in items(&stored["earlier"])
         .iter()
         .chain(items(&incoming["earlier"]))
         .chain(&older_point)
     {
-        if p.is_object() && p != &top && !earlier.contains(p) {
+        if p.is_object() && p != &top && seen.insert(p) {
             earlier.push(p.clone());
         }
     }
