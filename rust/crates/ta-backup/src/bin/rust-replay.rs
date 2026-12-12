@@ -677,7 +677,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod replay_record_tests {
     use super::*;
     #[tokio::test]
     async fn private_owner_and_reused_document_keep_their_record_flags() {
