@@ -146,8 +146,15 @@ pub fn inspect_media_row(
         candidate != &target && seen.insert(candidate.clone()) && matches_copy(row, name, candidate)
     };
     let source = if let Some(hash) = row.hash() {
-        shared_candidates(&shared, name, Some(hash))
-            .chain(shared_candidates(&shared, name, None))
+        // A short, conflicting chat file and an occupied bucket can each
+        // add a suffix. The stored path carries the first one, even when
+        // Telegram's original file_name does not. Verify every candidate.
+        std::iter::once(name)
+            .chain((name != path_name).then_some(path_name))
+            .flat_map(|base| {
+                shared_candidates(&shared, base, Some(hash))
+                    .chain(shared_candidates(&shared, base, None))
+            })
             .find(&mut check)
     } else {
         // Name and size alone only qualify the legacy first shared entry.
