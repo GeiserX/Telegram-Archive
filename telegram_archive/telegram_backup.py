@@ -661,7 +661,7 @@ async def absorb_media_floods(client, threshold):
             logger.debug("Media flood absorption restored")
 
 
-async def iter_messages_with_flood_retry(client, entity, *, min_id=0, **kwargs):
+async def iter_messages_with_flood_retry(client, entity, *, min_id=0, with_receipt=False, **kwargs):
     """Wrap ``client.iter_messages`` so FloodWaitError is logged and retried.
 
     With ``flood_sleep_threshold=0`` on the client, every flood-wait bubbles up
@@ -701,8 +701,20 @@ async def iter_messages_with_flood_retry(client, entity, *, min_id=0, **kwargs):
     retries = 0
     while True:
         try:
-            async for msg in client.iter_messages(entity, min_id=resume_from, **kwargs):
-                yield msg
+            messages = client.iter_messages(entity, min_id=resume_from, **kwargs)
+            previous_page = received_at = None
+            async for msg in messages:
+                if with_receipt:
+                    # Telethon 1.x RequestIter replaces its buffer on each RPC.
+                    # The first yield follows the response without another await.
+                    # Keep the list itself so object ID reuse cannot join pages.
+                    page = getattr(messages, "buffer", None)
+                    if not isinstance(page, list) or page is not previous_page:
+                        previous_page = page
+                        received_at = utcnow_naive()
+                    yield msg, received_at
+                else:
+                    yield msg
                 if getattr(msg, "id", None) is not None:
                     resume_from = max(resume_from, msg.id)
                 retries = 0
@@ -3270,7 +3282,9 @@ class TelegramBackup:
         # Loaded lazily: a dialog with no failures must not pay for a read.
         failures: dict | None = None
 
-        async for message in iter_messages_with_flood_retry(self.client, entity, min_id=last_message_id, reverse=True):
+        async for message, received_at in iter_messages_with_flood_retry(
+            self.client, entity, min_id=last_message_id, reverse=True, with_receipt=True
+        ):
             # Skip messages belonging to excluded forum topics
             if self.config.should_skip_topic(chat_id, extract_topic_id(message)):
                 if not cursor_frozen:
@@ -3279,6 +3293,8 @@ class TelegramBackup:
 
             try:
                 msg_data = await self._process_message(message, chat_id)
+                if "reactions" in msg_data:
+                    msg_data["_reactions_observed_at"] = received_at
             except Exception as e:
                 logger.debug(f"Message could not be processed: {type(e).__name__}")
                 if failures is None:
@@ -3487,8 +3503,8 @@ class TelegramBackup:
         # is simply left in the gap and re-attempted on the next scan.
         failed_messages = 0
 
-        async for message in iter_messages_with_flood_retry(
-            self.client, entity, min_id=gap_start, max_id=gap_end, reverse=True
+        async for message, received_at in iter_messages_with_flood_retry(
+            self.client, entity, min_id=gap_start, max_id=gap_end, reverse=True, with_receipt=True
         ):
             # Skip messages belonging to excluded forum topics
             if self.config.should_skip_topic(chat_id, extract_topic_id(message)):
@@ -3496,6 +3512,8 @@ class TelegramBackup:
 
             try:
                 msg_data = await self._process_message(message, chat_id)
+                if "reactions" in msg_data:
+                    msg_data["_reactions_observed_at"] = received_at
             except Exception as e:
                 failed_messages += 1
                 logger.debug(f"Gap-fill: message could not be processed: {type(e).__name__}")
@@ -4414,8 +4432,8 @@ class TelegramBackup:
             message: Message object from Telegram
             chat_id: Chat identifier
         """
-        # Before the rich-text fetch and media download: the reactions below
-        # are as Telegram sent them, not as of this message's batch commit.
+        # Standalone callers have no history page. History and gap filling
+        # replace this fallback with the receipt of the entire page.
         received_at = utcnow_naive()
         whole = await complete_rich_message(self.client, message)
 
