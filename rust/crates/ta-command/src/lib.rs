@@ -1,0 +1,336 @@
+//! Typed Telegram Archive CLI. Call [run] with the launcher or module name,
+//! arguments **after** that name, an [Environment] and the host's [Handlers].
+//! Use [parse] for side-effect-free unified argument parsing.
+#![forbid(unsafe_code)]
+
+mod args;
+mod environment;
+mod export;
+mod handlers;
+
+pub use args::{Cli, Command, Export, ExportChat, Format, Import, Merge, parse};
+pub use environment::Environment;
+pub use export::{Html, Window};
+pub use handlers::{Context, Failure, Handlers, MediaReport, Result as HandlerResult};
+/// As in argparse, numeric options are independent of database column widths.
+pub use num_bigint::BigInt as Integer;
+
+use clap::error::ErrorKind;
+use std::{
+    ffi::OsString,
+    io::{self, Write},
+};
+use ta_config::{Config, ConfigError, LogLevel};
+
+const DEPRECATED: &str = "Note: the 'src' module name is deprecated and will keep working for now. Use 'python -m telegram_archive' or 'telegram_archive.web.main:app' instead.";
+
+/// Run the installed command, a package module or its legacy src alias.
+/// Returns 0 for success/help, 1 for an operational failure and 2 for
+/// syntax errors or refused single-chat exports.
+pub async fn run(
+    entry: &str,
+    args: impl IntoIterator<Item = impl Into<OsString>>,
+    env: &mut Environment,
+    handlers: &mut impl Handlers,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let result = match startup(entry, args, env, out, err) {
+        Ok(Some(cmd)) => dispatch(cmd, env, handlers, out, err).await,
+        Ok(None) => return 0,
+        Err(failure) => Err(failure),
+    };
+    let (code, message) = match result {
+        Ok(()) => return 0,
+        Err(Failure::Reported) => return 1,
+        Err(Failure::Failed(message)) => (1, message),
+        Err(Failure::Refused(message)) => (2, message),
+    };
+    let _ = writeln!(err, "{message}");
+    code
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Self {
+        Self::Failed(format!("I/O error ({})", error.kind()))
+    }
+}
+
+fn startup(
+    entry: &str,
+    args: impl IntoIterator<Item = impl Into<OsString>>,
+    env: &mut Environment,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> HandlerResult<Option<Command>> {
+    let (package, module) = entry.split_once('.').unwrap_or((entry, ""));
+    let unknown = || Failure::Refused("Unknown entry point".into());
+    match package {
+        "src" => writeln!(err, "{DEPRECATED}")?,
+        "telegram_archive" => (),
+        "telegram-archive" if module.is_empty() => (),
+        _ => return Err(unknown()),
+    }
+    // These modules invoke main directly and do not parse argv.
+    let cmd = match module {
+        "setup_auth" => Command::Auth { qr: false },
+        "telegram_backup" => Command::Backup,
+        "scheduler" => Command::Schedule,
+        "listener" => Command::Listener,
+        "config" => Command::Config,
+        "" | "__main__" | "export_backup" => {
+            let export_only = module == "export_backup";
+            let parsed = match args::parse_with(export_only, args) {
+                Ok(parsed) => parsed,
+                Err(e) if e.kind() == ErrorKind::DisplayHelp => {
+                    write!(out, "{e}")?;
+                    return Ok(None);
+                }
+                Err(e) => {
+                    let mut message = e.to_string();
+                    if !message.contains("Usage: ") {
+                        let usage = args::parser(export_only).render_usage();
+                        message = format!("{usage}\n{message}");
+                    }
+                    message = message.replacen("Usage: ", "usage: ", 1);
+                    if e.kind() == ErrorKind::InvalidSubcommand {
+                        message = message.replace("unrecognized subcommand", "invalid choice");
+                    }
+                    return Err(Failure::Refused(message.trim_end().to_owned()));
+                }
+            };
+            if let Some(path) = parsed.data_dir.filter(|p| !p.is_empty()) {
+                env.data_dir(&path)?;
+            }
+            let Some(cmd) = parsed.command else {
+                write!(out, "{}", args::parser(export_only).render_help())?;
+                return Ok(None);
+            };
+            cmd
+        }
+        _ => return Err(unknown()),
+    };
+    if let Command::BackfillTopics { chat_id } = &cmd {
+        env.topics(chat_id.to_string());
+    }
+    env.load_defaults(err)?;
+    Ok(Some(cmd))
+}
+
+/// Checked conversion for handlers using signed 64-bit database IDs.
+/// Never turn an out-of-range filter into an unfiltered operation.
+pub fn optional_id(id: Option<&Integer>) -> HandlerResult<Option<i64>> {
+    id.map(narrow).transpose()
+}
+
+fn narrow(value: &Integer) -> HandlerResult<i64> {
+    i64::try_from(value).map_err(|_| Failure::failed("Integer outside the supported 64-bit range."))
+}
+
+fn config_failure(cmd: &Command, error: ConfigError) -> Failure {
+    let prefix = match cmd {
+        Command::ExportChat(_) => return Failure::failed("Export failed: ConfigError"),
+        Command::CheckMedia { .. } => return Failure::failed("Media check failed: ConfigError"),
+        Command::BackfillDetails { .. } => {
+            return Failure::failed("Details backfill failed: ConfigError");
+        }
+        Command::Merge(_) => {
+            return Failure::failed(
+                "Merge failed: ConfigError. Nothing was committed to the target database.",
+            );
+        }
+        Command::Export(_) => "Export failed",
+        Command::Stats => "Stats failed",
+        Command::Status { .. } => "Status failed",
+        Command::ListChats => "List chats failed",
+        Command::FillGaps { .. } => "Gap-fill failed",
+        Command::Import(_) => "Import failed",
+        Command::ReclassifyRoundVideos { .. } => "Reclassification failed",
+        _ => "Configuration error",
+    };
+    Failure::Failed(format!("{prefix}: {error}"))
+}
+
+fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Result<()> {
+    for warning in &config.warnings {
+        writeln!(err, "{warning}")?;
+    }
+    if !matches!(
+        config.log_level,
+        LogLevel::NotSet | LogLevel::Debug | LogLevel::Info
+    ) {
+        return Ok(());
+    }
+    match cmd {
+        Command::Merge(_) => (),
+        Command::Config => {
+            writeln!(err, "Configuration test successful")?;
+            writeln!(
+                err,
+                "Phone configured: {}",
+                if config.phone.as_ref().is_some_and(|v| !v.is_empty()) {
+                    "True"
+                } else {
+                    "False"
+                }
+            )?;
+            writeln!(err, "Schedule: {}", config.listener.schedule)?;
+            writeln!(err, "Chat types: {:?}", config.filters.chat_types)?;
+        }
+        _ => {
+            for line in config.summary() {
+                writeln!(err, "{line}")?;
+            }
+            if matches!(cmd, Command::Schedule | Command::Listener) {
+                for line in config.listener_summary() {
+                    writeln!(err, "{line}")?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn dispatch(
+    mut cmd: Command,
+    env: &Environment,
+    handlers: &mut impl Handlers,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> HandlerResult {
+    match cmd {
+        Command::Migrate => {
+            handlers.migrate(env).await?;
+            writeln!(out, "Database schema is up to date.")?;
+            return Ok(());
+        }
+        Command::BackfillTopics { chat_id } => {
+            // The reset commits even if configuration or capture later fails.
+            if handlers
+                .reset_chat_sync_cursor(env, narrow(&chat_id)?)
+                .await?
+                == 0
+            {
+                writeln!(
+                    out,
+                    "That chat is not in the archive yet — import or back it up first."
+                )?;
+                return Err(Failure::Reported);
+            }
+            cmd = Command::Backup;
+        }
+        _ => (),
+    }
+    let mut config = match Config::from_map(env.values()) {
+        Ok(config) => config,
+        Err(e @ ConfigError::Invalid { .. }) if matches!(cmd, Command::Config) => {
+            writeln!(out, "Configuration error: {e}")?;
+            return Ok(());
+        }
+        Err(e) => return Err(config_failure(&cmd, e)),
+    };
+    config
+        .ensure_directories()
+        .map_err(|e| config_failure(&cmd, e))?;
+    if let Command::FillGaps {
+        threshold: Some(value),
+        ..
+    } = &cmd
+    {
+        config.gap_threshold = narrow(value)?;
+    }
+    if matches!(
+        cmd,
+        Command::Auth { .. }
+            | Command::Backup
+            | Command::Schedule
+            | Command::Listener
+            | Command::FillGaps { .. }
+            | Command::ReclassifyRoundVideos { .. }
+            | Command::BackfillDetails { .. }
+    ) {
+        config
+            .validate_credentials()
+            .map_err(|e| config_failure(&cmd, e))?;
+    }
+    diagnostics(&config, &cmd, err)?;
+    if matches!(cmd, Command::Backup | Command::Schedule) {
+        handlers
+            .migrate_shared_media(Context {
+                config: &config,
+                env,
+                out,
+                err,
+            })
+            .await?;
+    }
+    let ctx = Context {
+        config: &config,
+        env,
+        out,
+        err,
+    };
+    match cmd {
+        Command::Config => Ok(()),
+        Command::Auth { qr } => handlers.auth(ctx, qr).await,
+        Command::Backup => handlers.backup(ctx).await,
+        Command::Schedule => handlers.schedule(ctx).await,
+        Command::Listener => handlers.listener(ctx).await,
+        Command::Stats => handlers.stats(ctx).await,
+        Command::Status { json } => {
+            if !handlers.status(ctx, json).await? {
+                return Err(Failure::Reported);
+            }
+            Ok(())
+        }
+        Command::CheckMedia { repair, chat_id } => {
+            if handlers
+                .check_media(ctx, repair, optional_id(chat_id.as_ref())?)
+                .await?
+                .failed(repair)
+            {
+                return Err(Failure::Reported);
+            }
+            Ok(())
+        }
+        Command::ListChats => handlers.list_chats(ctx).await,
+        Command::Import(args) => handlers.import(ctx, args).await,
+        Command::Merge(args) => handlers.merge(ctx, args).await,
+        Command::FillGaps { chat_id, .. } => {
+            handlers
+                .fill_gaps(ctx, optional_id(chat_id.as_ref())?)
+                .await
+        }
+        Command::ReclassifyRoundVideos { chat_id, dry_run } => {
+            handlers
+                .reclassify_round_videos(ctx, optional_id(chat_id.as_ref())?, dry_run)
+                .await
+        }
+        Command::BackfillDetails { chat_id, apply } => {
+            if handlers
+                .backfill_details(ctx, optional_id(chat_id.as_ref())?, apply)
+                .await?
+                .unwrap_or_default()
+                > 0
+            {
+                return Err(Failure::Reported);
+            }
+            Ok(())
+        }
+        Command::Export(args) => {
+            let window = args.window()?;
+            handlers.export(ctx, args, window).await
+        }
+        Command::ExportChat(args) => {
+            let html = args.html()?;
+            let window = args.window()?;
+            if html.is_some() && args.output.as_deref() == Some("-") {
+                return Err(Failure::Refused("Export refused: --output - writes JSON only; give a file name for --format html".into()));
+            }
+            handlers.export_chat(ctx, args, window, html).await
+        }
+        Command::Migrate | Command::BackfillTopics { .. } => {
+            unreachable!("handled before configuration")
+        }
+    }
+}
