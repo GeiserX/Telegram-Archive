@@ -119,7 +119,7 @@ impl Backup<'_> {
             destination,
             bytes,
             rename_new,
-            |path| std::fs::remove_file(path),
+            unlink_temp,
             sync_directory,
         )
         .await
@@ -149,81 +149,142 @@ impl Backup<'_> {
     }
 }
 
+#[cfg(unix)]
+type Directory = std::fs::File;
+#[cfg(not(unix))]
+struct Directory;
+
+use publication::{link_new, rename_new, unlink_temp};
+
+#[cfg(unix)]
+fn publication_parent(destination: &Path) -> &Path {
+    destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 // Keep ownership until unlink succeeds. persist_noclobber can silently
 // discard a failed unlink after its hard-link fallback has published.
 async fn publish(
     mut temp: TempPath,
     destination: &Path,
     bytes: u64,
-    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
-    unlink: impl FnOnce(&Path) -> std::io::Result<()>,
-    sync: impl FnOnce(&Path) -> std::io::Result<()> + Send + 'static,
+    rename: impl FnOnce(&Directory, &Path, &Path) -> std::io::Result<()>,
+    unlink: impl FnOnce(&Directory, &Path) -> std::io::Result<()>,
+    sync: impl FnOnce(&Directory) -> std::io::Result<()> + Send + 'static,
 ) -> Result<FileOutcome> {
-    let parent = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    // Rotation can replace the parent path between publication and sync.
+    // Pin it before publishing and move that same handle to the worker.
+    #[cfg(unix)]
+    let dir = Directory::open(publication_parent(destination))?;
+    #[cfg(not(unix))]
+    let dir = Directory;
+
     // Keep publication and cleanup synchronous so dropping the download
-    // cannot leave a worker about to rename a cancelled transfer. Only the
-    // durability barrier runs on the blocking pool, after publication.
-    let flush = || {
-        let parent = parent.to_path_buf();
-        tokio::task::spawn_blocking(move || sync(&parent))
-    };
+    // cannot leave a worker about to rename a cancelled transfer.
     // A no-replace rename also works on filesystems without hard links (e.g. VFAT).
-    let result = match rename(&temp, destination) {
-        Ok(()) => {
-            temp.disable_cleanup(true);
-            flush().await.map_err(std::io::Error::other)??;
-            return Ok(FileOutcome::Saved { bytes });
-        }
-        Err(e) if e.kind() == ErrorKind::Unsupported => std::fs::hard_link(&temp, destination),
-        Err(e) => Err(e),
+    let result = rename(&dir, &temp, destination);
+    let renamed = result.is_ok();
+    let result = match result {
+        Err(e) if e.kind() == ErrorKind::Unsupported => link_new(&dir, &temp, destination),
+        result => result,
     };
     let outcome = match result {
         Ok(()) => FileOutcome::Saved { bytes },
         Err(e) if e.kind() == ErrorKind::AlreadyExists => FileOutcome::Exists,
         Err(e) => return Err(e.into()),
     };
-    if let Err(e) = unlink(&temp)
+    if !renamed
+        && let Err(e) = unlink(&dir, &temp)
         && e.kind() != ErrorKind::NotFound
     {
         return Err(Error::CleanupPending(temp));
     }
     temp.disable_cleanup(true);
     if matches!(outcome, FileOutcome::Saved { .. }) {
-        flush().await.map_err(std::io::Error::other)??;
+        tokio::task::spawn_blocking(move || sync(&dir))
+            .await
+            .map_err(std::io::Error::other)??;
     }
     Ok(outcome)
 }
 
 // Syncing the staged file does not persist its name in the directory.
 #[cfg(unix)]
-fn sync_directory(parent: &Path) -> std::io::Result<()> {
-    std::fs::File::open(parent)?.sync_all()
+fn sync_directory(dir: &Directory) -> std::io::Result<()> {
+    dir.sync_all()
 }
 
 // The standard library has no portable directory flush operation.
 #[cfg(not(unix))]
-fn sync_directory(_: &Path) -> std::io::Result<()> {
+fn sync_directory(_: &Directory) -> std::io::Result<()> {
     Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
+mod publication {
+    use super::{Directory, ErrorKind, Path};
+    use rustix::fs::{AtFlags, RenameFlags, linkat, renameat_with, unlinkat};
     use rustix::io::Errno;
 
-    match renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE) {
-        // The kernel may lack the syscall or the filesystem may reject the flag.
-        Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => Err(ErrorKind::Unsupported.into()),
-        result => result.map_err(Into::into),
+    // Both entries are in the staging directory. Absolute paths would
+    // bypass the directory descriptor even with the *at calls.
+    fn name(path: &Path) -> std::io::Result<&std::ffi::OsStr> {
+        // file_name normalizes a trailing slash or "/." into a file target.
+        let raw = path.as_os_str().as_encoded_bytes();
+        if raw.ends_with(b"/") || raw.ends_with(b"/.") {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        path.file_name()
+            .ok_or_else(|| ErrorKind::InvalidInput.into())
+    }
+
+    pub(super) fn rename_new(dir: &Directory, src: &Path, dst: &Path) -> std::io::Result<()> {
+        match renameat_with(dir, name(src)?, dir, name(dst)?, RenameFlags::NOREPLACE) {
+            // The kernel may lack the syscall or the filesystem may reject the flag.
+            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {
+                Err(ErrorKind::Unsupported.into())
+            }
+            result => result.map_err(Into::into),
+        }
+    }
+
+    pub(super) fn link_new(dir: &Directory, src: &Path, dst: &Path) -> std::io::Result<()> {
+        linkat(dir, name(src)?, dir, name(dst)?, AtFlags::empty()).map_err(Into::into)
+    }
+
+    pub(super) fn unlink_temp(dir: &Directory, src: &Path) -> std::io::Result<()> {
+        unlinkat(dir, name(src)?, AtFlags::empty()).map_err(Into::into)
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-fn rename_new(_: &Path, _: &Path) -> std::io::Result<()> {
-    Err(ErrorKind::Unsupported.into())
+mod publication {
+    use super::{Directory, ErrorKind, Path};
+
+    pub(super) fn rename_new(_: &Directory, _: &Path, _: &Path) -> std::io::Result<()> {
+        Err(ErrorKind::Unsupported.into())
+    }
+
+    pub(super) fn link_new(_dir: &Directory, src: &Path, dst: &Path) -> std::io::Result<()> {
+        std::fs::hard_link(src, dst)?;
+        // Without rustix, reject a detectable parent swap during the path-based link.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let opened = _dir.metadata()?;
+            let current = super::publication_parent(dst).metadata()?;
+            if (opened.dev(), opened.ino()) != (current.dev(), current.ino()) {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn unlink_temp(_: &Directory, src: &Path) -> std::io::Result<()> {
+        std::fs::remove_file(src)
+    }
 }
 
 #[tokio::test]
@@ -245,17 +306,17 @@ async fn publication_saves_once_and_preserves_the_winner() {
                 temp,
                 &dest,
                 5,
-                |source, destination| {
+                |dir, source, destination| {
                     attempted_rename = true;
                     if force_link {
                         Err(ErrorKind::Unsupported.into())
                     } else {
-                        rename_new(source, destination)
+                        rename_new(dir, source, destination)
                     }
                 },
-                |path| {
+                |dir, path| {
                     assert!(path.exists(), "rename already consumed the staging path");
-                    std::fs::remove_file(path)
+                    unlink_temp(dir, path)
                 },
                 sync_directory,
             )
@@ -269,6 +330,90 @@ async fn publication_saves_once_and_preserves_the_winner() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[tokio::test]
+async fn publication_preserves_directory_only_destinations() {
+    let root = tempfile::tempdir().unwrap();
+    for suffix in ["missing/", "missing/."] {
+        let temp = NamedTempFile::new_in(root.path()).unwrap().into_temp_path();
+        std::fs::write(&temp, b"first").unwrap();
+        let result = publish(
+            temp,
+            &root.path().join(suffix),
+            5,
+            rename_new,
+            unlink_temp,
+            sync_directory,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!root.path().join("missing").exists());
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[tokio::test]
+async fn publication_and_sync_follow_the_open_directory_across_rotation() {
+    use std::{fs, os::unix::fs::MetadataExt};
+
+    for force_link in [false, true] {
+        for rotate_before in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let live = root.path().join("live");
+            let moved = root.path().join("moved");
+            fs::create_dir(&live).unwrap();
+            let original = live.metadata().unwrap();
+            let temp = NamedTempFile::new_in(&live).unwrap().into_temp_path();
+            fs::write(&temp, b"first").unwrap();
+            let staging = temp.to_path_buf();
+            let rotate = || {
+                fs::rename(&live, &moved).unwrap();
+                fs::create_dir(&live).unwrap();
+                fs::write(&staging, b"replacement").unwrap();
+            };
+            let result = publish(
+                temp,
+                &live.join("finished"),
+                5,
+                |dir, from, to| {
+                    if rotate_before {
+                        rotate();
+                    }
+                    if force_link {
+                        return Err(ErrorKind::Unsupported.into());
+                    }
+                    rename_new(dir, from, to)?;
+                    if !rotate_before {
+                        rotate();
+                    }
+                    Ok(())
+                },
+                |dir, path| {
+                    if !rotate_before {
+                        rotate();
+                    }
+                    unlink_temp(dir, path)
+                },
+                move |dir| {
+                    let synced = dir.metadata()?;
+                    assert_eq!(
+                        (synced.dev(), synced.ino()),
+                        (original.dev(), original.ino())
+                    );
+                    sync_directory(dir)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, FileOutcome::Saved { bytes: 5 });
+            assert_eq!(fs::read(moved.join("finished")).unwrap(), b"first");
+            assert!(!moved.join(staging.file_name().unwrap()).exists());
+            assert!(!live.join("finished").exists());
+            assert_eq!(fs::read(&staging).unwrap(), b"replacement");
+        }
+    }
+}
+
 #[tokio::test]
 async fn publication_requires_a_durable_directory_entry() {
     for force_link in [false, true] {
@@ -278,23 +423,21 @@ async fn publication_requires_a_durable_directory_entry() {
         std::fs::write(&temp, b"first").unwrap();
         let staging = temp.to_path_buf();
         let runtime_thread = std::thread::current().id();
-        let expected_dir = dir.path().to_owned();
         let expected_dest = dest.clone();
         let (sent, received) = std::sync::mpsc::channel();
         let result = publish(
             temp,
             &dest,
             5,
-            |from, to| {
+            |dir, from, to| {
                 if force_link {
                     Err(ErrorKind::Unsupported.into())
                 } else {
-                    std::fs::rename(from, to)
+                    rename_new(dir, from, to)
                 }
             },
-            |path| std::fs::remove_file(path),
-            move |parent| {
-                assert_eq!(parent, expected_dir);
+            unlink_temp,
+            move |_| {
                 assert!(!staging.exists());
                 assert_eq!(std::fs::read(&expected_dest).unwrap(), b"first");
                 sent.send(std::thread::current().id()).unwrap();
@@ -322,8 +465,8 @@ async fn publication_retains_cleanup_on_unlink_failure_and_never_replaces() {
             temp,
             &dest,
             5,
-            |_, _| Err(ErrorKind::Unsupported.into()),
-            |_| Err(ErrorKind::PermissionDenied.into()),
+            |_, _, _| Err(ErrorKind::Unsupported.into()),
+            |_, _| Err(ErrorKind::PermissionDenied.into()),
             sync_directory,
         )
         .await;
