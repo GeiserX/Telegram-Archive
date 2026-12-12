@@ -225,3 +225,23 @@ async fn pre_005_link_backfill_keeps_linked_and_unmatched_rows() {
     .unwrap();
     assert!(!leftover);
 }
+
+#[tokio::test]
+async fn path_repair_keeps_numeric_root_and_nested_components() {
+    for stamp in [None, Some("012")] {
+        let (db, pool) = archive_012(stamp).await;
+        sqlx::raw_sql(
+            "UPDATE media SET file_path='/mnt/42/media/42/a' WHERE id='basic';
+            UPDATE media SET file_path='/mnt/-42/media/42/b' WHERE id='basic_done';
+            UPDATE media SET file_path='/mnt/42/media/-1000000000042/42/c' WHERE id='nested';",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        db.migrate().await.unwrap();
+        let rows = paths(&pool).await;
+        assert_eq!(rows[0].1, "/mnt/42/media/-42/a");
+        assert_eq!(rows[1].1, "/mnt/-42/media/-42/b");
+        assert_eq!(rows[3].1, "/mnt/42/media/-1000000000042/42/c");
+    }
+}

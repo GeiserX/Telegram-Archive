@@ -47,6 +47,7 @@ pub async fn migrate(db: &Database) -> Result<()> {
                 .fetch_one(&mut *conn)
                 .await?;
             let mut guard = SqliteRestore {
+                runtime: tokio::runtime::Handle::current(),
                 conn: Some(conn),
                 enforced,
                 memory: file.is_empty(),
@@ -79,8 +80,9 @@ pub async fn migrate(db: &Database) -> Result<()> {
 type Pooled = sqlx::pool::PoolConnection<sqlx::Sqlite>;
 
 // Keep the connection checked out through rollback and pragma restoration.
-// Caller-owned pools need not have the release hook installed by connect().
+// Retain the runtime even if the caller later drops the future outside it.
 struct SqliteRestore {
+    runtime: tokio::runtime::Handle,
     conn: Option<Pooled>,
     enforced: bool,
     memory: bool,
@@ -128,7 +130,7 @@ impl Drop for SqliteRestore {
             // The transaction's Drop queued rollback on this same SQLite
             // worker. Its next command restores the caller's original setting.
             let enforced = self.enforced;
-            tokio::spawn(async move {
+            self.runtime.spawn(async move {
                 if restore(&mut conn, enforced).await.is_err() {
                     conn.close_on_drop();
                 }
@@ -524,6 +526,50 @@ impl Session<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn dropping_outside_runtime_restores_the_connection() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (pool, guard) = runtime.block_on(async {
+            let Database::Sqlite(pool) = Database::connect("sqlite::memory:").await.unwrap() else {
+                unreachable!()
+            };
+            sqlx::raw_sql("CREATE TABLE messages(id INTEGER); INSERT INTO messages VALUES (1);")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let mut conn = pool.acquire().await.unwrap();
+            sqlx::query("PRAGMA foreign_keys=OFF")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            let guard = SqliteRestore {
+                runtime: tokio::runtime::Handle::current(),
+                conn: Some(conn),
+                memory: true,
+                enforced: true,
+            };
+            (pool, guard)
+        });
+        drop(guard);
+        let enforced: bool = runtime.block_on(async {
+            sqlx::query_scalar("PRAGMA foreign_keys")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        });
+        assert!(enforced);
+        runtime.block_on(async {
+            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM messages")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(rows, 1);
+        });
+    }
+
     #[tokio::test]
     async fn cancelled_rebuild_restores_the_callers_only_connection() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -541,6 +587,7 @@ mod tests {
         let pending = async {
             let conn = pool.acquire().await.unwrap();
             let mut guard = SqliteRestore {
+                runtime: tokio::runtime::Handle::current(),
                 conn: Some(conn),
                 enforced: true,
                 memory: true,
