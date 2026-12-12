@@ -1347,6 +1347,52 @@ fn concurrent_same_bucket_and_basename_preserve_both_digests() {
 }
 
 #[test]
+fn recover_twice_suffixed_blob_from_the_recorded_chat_path() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let name = "x".repeat(239);
+    let digest = compute_file_hash(&put(root, "expected", b"abcdef")).unwrap();
+    let chat_name = kept_beside_name(&name, &digest).unwrap();
+    let blob_name = kept_beside_name(&chat_name, &digest).unwrap();
+    assert_ne!(chat_name, blob_name);
+    let short = put(root, &format!("7/{name}"), b"xy");
+    let occupied = put(root, &format!("_shared/be/{chat_name}"), b"000572");
+    let DownloadOutcome::Stored(file) = store_download(
+        root,
+        Download {
+            name: &name,
+            ..request(true)
+        },
+        |tmp| {
+            fs::write(tmp, b"abcdef")?;
+            Ok(None)
+        },
+        |_, _| None,
+    )
+    .unwrap() else {
+        panic!()
+    };
+    let blob = root.join(format!("_shared/be/{blob_name}"));
+    assert_eq!(file.shared.as_ref(), Some(&blob));
+    assert_eq!(file.path, root.join("7").join(&chat_name));
+    fs::remove_file(file.path).unwrap();
+    let mut item = row(&format!("7/{chat_name}"));
+    item.file_name = Some(name);
+    item.content_hash = Some(digest);
+    let Inspection::Restorable(copy) = inspect_media_row(root, &item, |_| panic!()) else {
+        panic!()
+    };
+    assert_eq!(copy.source, blob);
+    assert_eq!(fs::read(short).unwrap(), b"xy");
+    assert_eq!(fs::read(occupied).unwrap(), b"000572");
+    fs::write(blob, b"000572").unwrap();
+    assert!(matches!(
+        inspect_media_row(root, &item, |_| Vec::new()),
+        Inspection::Missing { .. }
+    ));
+}
+
+#[test]
 fn long_collision_names_fit_one_component_and_remain_recoverable() {
     let prefix = "0123456789abcdef";
     for len in [238, 239, 255] {
