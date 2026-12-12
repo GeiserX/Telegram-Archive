@@ -10,19 +10,19 @@ Each row names its prerequisites. Work on independent rows can proceed together.
 
 | ID | Work and acceptance check | Needs | Status |
 | --- | --- | --- | --- |
-| A | Document the contracts and [test baseline](TESTS.md) | None | Baseline recorded |
-| B | Build the Cargo workspace and CI. Prove both comparators reject a planted difference | A | Pending |
-| C | Parse the same environment and command arguments. Check account and folder filters | B | Pending |
-| D | Open, create and upgrade both databases. Compare schema, indexes and rows | B | Pending |
-| E | Replay Telegram requests, login states, messages and media through a common client interface | B | Pending |
-| F | Check the existing viewer shell, assets, health, auth and account scope | C, D | Pending |
-| G | Compare lists, search, history, statistics, admin, exports and file responses | F | Pending |
-| H | Check WebSocket updates, web push, webhooks, sessions and revocation | F | Pending |
-| I | Verify backup, listener, file recovery and scheduling against replayed traffic | C, D, E | Pending |
-| J | Compare Desktop import, merge, repair commands and exports on copies | C, D | Pending |
-| K | Exercise transcription jobs, callbacks, search and worker recovery | C, D | Pending |
-| L | Generate a demo with real media and check the viewer in dark mode | D, G, H, K | Pending |
-| M | Verify both images, the Python API bridge, performance and rollback | G, H, I, J, K, L | Pending |
+| A | Document the contracts and [test baseline](TESTS.md) | None | [Baseline recorded](https://github.com/GeiserX/Telegram-Archive/pull/676) |
+| B | Build the Cargo workspace and CI. Prove both comparators reject a planted difference | A | [Workspace](https://github.com/GeiserX/Telegram-Archive/pull/677) and [controls](https://github.com/GeiserX/Telegram-Archive/pull/678) tested. Expanded backup and viewer controls pending |
+| C | Parse the same environment and command arguments. Check account and folder filters | B | [Settings and schedules](https://github.com/GeiserX/Telegram-Archive/pull/680) tested. CLI integration pending |
+| D | Open, create and upgrade both databases. Compare schema, indexes and rows | B | [SQLite and PostgreSQL](https://github.com/GeiserX/Telegram-Archive/pull/681) passed migration comparisons from 022. Earlier revisions need Python |
+| E | Replay Telegram requests, login states, messages and media through a common client interface | B | Offline client tests and 173 conversion comparisons passed. CDN, QR login and MTProxy pending |
+| F | Check the existing viewer shell, assets, health, auth and account scope | C, D | [Account scope](https://github.com/GeiserX/Telegram-Archive/pull/679) tested. Integrated viewer checks in progress |
+| G | Compare lists, search, history, statistics, admin, exports and file responses | F | 626 checks passed in an integrated build on both databases, including JSON export, legacy data and OIDC. CI integration pending |
+| H | Check WebSocket updates, web push, webhooks, sessions and revocation | F | WebSocket and push registration comparisons passed on both databases. Live delivery pending |
+| I | Verify backup, listener, file recovery and scheduling against replayed traffic | C, D, E | Five synthetic SQLite checkpoints matched. Group coverage pending |
+| J | Compare Desktop import, merge, repair commands and exports on copies | C, D | Desktop JSON import persisted rows on both databases in synthetic tests. CLI integration in progress |
+| K | Exercise transcription jobs, callbacks, search and worker recovery | C, D | Provider mocks and SQLite queue recovery tested. Runtime integration pending |
+| L | Generate a demo with real media and check the viewer in dark mode | D, G, H, K | Generated 16 chats, 409 messages and 49 media rows. Desktop and mobile dark mode, album, video and voice playback passed |
+| M | Verify both images, the Python API bridge, performance and rollback | G, H, I, J, K, L | Candidate images and benchmarks in progress |
 | N | Propose the Dockerfile, documentation and release switch in its own PR | M and full parity gate | Awaiting evidence |
 
 ## Contracts
