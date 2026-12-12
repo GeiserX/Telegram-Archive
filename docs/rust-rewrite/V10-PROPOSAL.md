@@ -511,7 +511,12 @@ For native installs starting outside the old checkout, use `--env-file /path/to/
 
 **Upgrade both containers together.** Stop both, change both tags, start both. A v10 backup with a 9.x viewer, or the reverse, is not supported. They share one database, one push secret and one push endpoint.
 
-**Rollback.** Run `config check --for 9` in each 10.0 container before stopping it. Restore the 9.x Compose and environment files and pin both images to 9.14.2. The archive stays at revision 044. Expect to sign in to the viewer again. If you carry settings back by hand, resolve each warning before starting 9.x.
+**Rollback to 9.14.2**
+
+1. Run `config check --for 9` in both 10.0 containers. Resolve the warnings for settings you plan to keep, then stop both containers.
+2. Restore the 9.x Compose and environment files and pin both images to `9.14.2`. Before starting either service, replace `./data:/data` under `telegram-viewer` with `./data/backups:/data/backups`. SQLite needs write access there. Keep separate database and media mounts at their original paths. Only the backup should mount the account directory.
+3. Set `SESSION_DIR: /tmp/session` in the **viewer service only** and keep its `/tmp` tmpfs. The 9.14.2 viewer creates this directory at startup. Check the resolved mounts locally with `docker compose config` and keep the output private. Make sure no viewer mount includes the backup’s session files.
+4. Start both services. The archive stays at revision 044. Expect to sign in to the viewer again.
 
 | 10.0 setting | What 9.14.2 needs |
 | --- | --- |
