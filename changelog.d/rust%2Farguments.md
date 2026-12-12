@@ -1,0 +1,1 @@
+- Preserve command parsing, scoped session identity and a controlled clock for differential tests.

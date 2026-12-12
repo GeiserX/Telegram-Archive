@@ -871,7 +871,7 @@ dependencies = [
  "crypto-bigint",
  "crypto-primes",
  "getrandom 0.4.4",
- "num-bigint",
+ "num-bigint 0.5.1",
  "num-integer",
  "num-traits",
  "rand_core 0.10.1",
@@ -908,7 +908,7 @@ dependencies = [
  "getrandom 0.4.4",
  "glass_pumpkin",
  "hmac",
- "num-bigint",
+ "num-bigint 0.5.1",
  "num-traits",
  "pbkdf2",
  "sha1",
@@ -926,7 +926,7 @@ dependencies = [
  "getrandom 0.4.4",
  "grammers-crypto",
  "grammers-tl-types",
- "num-bigint",
+ "num-bigint 0.5.1",
  "sha1",
  "tracing",
 ]
@@ -1645,6 +1645,16 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+]
+
+[[package]]
+name = "num-bigint"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
 ]
 
 [[package]]
@@ -2821,6 +2831,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ta-clock"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+]
+
+[[package]]
+name = "ta-command"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "futures-executor",
+ "num-bigint 0.4.8",
+ "regex",
+ "ta-config",
+ "ta-messages",
+ "tempfile",
+ "time",
+]
+
+[[package]]
 name = "ta-config"
 version = "0.1.0"
 dependencies = [
@@ -2972,7 +3003,7 @@ dependencies = [
  "grammers-crypto",
  "grammers-mtproto",
  "grammers-session",
- "num-bigint",
+ "num-bigint 0.5.1",
  "rsa",
  "rustix",
  "sha1",
