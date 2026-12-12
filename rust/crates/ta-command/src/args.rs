@@ -352,7 +352,20 @@ struct Scope<'a> {
 }
 
 impl<'a> Scope<'a> {
+    // Python's help table covers only the root and its direct children.
+    // For nested commands, let clap describe the actual command path.
+    fn nested(&self) -> bool {
+        self.cmd.get_name() != self.root.get_name()
+            && self.root.find_subcommand(self.cmd.get_name()).is_none()
+    }
+
     fn diagnostic(&self, reason: &str) -> String {
+        if self.nested() {
+            let usage = self.cmd.clone().render_usage().to_string();
+            let usage = usage.replacen("Usage: ", "usage: ", 1);
+            let program = self.cmd.get_bin_name().unwrap_or(self.cmd.get_name());
+            return format!("{usage}\n{program}: error: {reason}");
+        }
         let text = help::text(self.export_only, self.cmd.get_name());
         let usage = text.split_once("\n\n").unwrap().0;
         let program = usage
@@ -372,6 +385,10 @@ impl<'a> Scope<'a> {
     }
 
     fn validation(&self, error: clap::Error) -> ParseFailure {
+        if self.nested() && error.kind() == ErrorKind::ArgumentConflict {
+            let message = error.to_string().replacen("Usage: ", "usage: ", 1);
+            return ParseFailure { error, message };
+        }
         let reason = match error.get(ContextKind::InvalidArg) {
             Some(ContextValue::Strings(names))
                 if error.kind() == ErrorKind::MissingRequiredArgument =>
