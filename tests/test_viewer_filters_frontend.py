@@ -190,7 +190,7 @@ def test_switch_change_asks_an_open_chat_search_again() -> None:
         + r"""
 const calls = []
 const selectedChat = { value: { ref: 'r7' } }
-let chatVersion = 0
+let chatVersion = 0, chatSearchHitsSeq = 0, messageSearchCountSeq = 0, messageSearchNavSeq = 0
 const showPinnedOnly = { value: false }
 const loading = { value: true }
 const messages = { value: [1] }
@@ -201,7 +201,11 @@ const messageSearchActive = () => searchOn
 const resetPendingMediaNotice = () => calls.push('reset')
 const stopMessageRefresh = () => calls.push('stop')
 const resetMessagePagination = () => calls.push('page')
-const loadMessages = async () => { calls.push('load') }
+const loadMessages = async () => {
+    assert(chatSearchHitsSeq === chatVersion && messageSearchCountSeq === chatVersion &&
+        messageSearchNavSeq === chatVersion, 'invalidate every search request before loading')
+    calls.push('load')
+}
 const nextTick = async () => {}
 const scrollToBottom = () => calls.push('bottom')
 const setupMessagesScrollObserver = () => calls.push('observe')

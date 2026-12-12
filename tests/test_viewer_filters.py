@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import update
 
+from telegram_archive.db.adapter import ChatScope
 from telegram_archive.db.models import Media, Message
 
 BASE = datetime(2026, 1, 1, 12, 0, 0)
@@ -137,6 +138,14 @@ async def _seed_service_cases(adapter) -> None:
         await _set_raw_data(adapter, message_id, raw)
 
 
+def _supports_service(adapter):
+    return adapter._is_sqlite or adapter.db_manager.engine.dialect.server_version_info >= (16,)
+
+
+def _service_kept(adapter):
+    return SERVICE_KEPT if _supports_service(adapter) else sorted(SERVICE_CASES)
+
+
 @contextmanager
 def _server_version(adapter, version: tuple[int, ...]):
     """Make the PostgreSQL dialect report ``version``, to run the pre-16 branch on a newer server."""
@@ -193,8 +202,8 @@ class TestHideService:
     async def test_hides_only_string_action_types_and_never_raises(self, real_adapter):
         await _seed_service_cases(real_adapter)
 
-        assert await _rows(real_adapter, hide_service=True) == SERVICE_KEPT
-        assert await _count(real_adapter, hide_service=True) == len(SERVICE_KEPT)
+        assert await _rows(real_adapter, hide_service=True) == _service_kept(real_adapter)
+        assert await _count(real_adapter, hide_service=True) == len(_service_kept(real_adapter))
         # The malformed row still reads through the page with the filter off.
         assert 23 in await _rows(real_adapter)
 
@@ -220,7 +229,7 @@ class TestFiltersTogether:
         await _seed_media(real_adapter, 41, "photo", downloaded=False)
 
         both = {"hide_pending_media": True, "hide_service": True}
-        assert await _rows(real_adapter, **both) == sorted(PENDING_KEPT + SERVICE_KEPT + [40])
+        assert await _rows(real_adapter, **both) == sorted(PENDING_KEPT + _service_kept(real_adapter) + [40])
         cases = [
             both,
             {**both, "search": "lantern"},
@@ -249,7 +258,7 @@ class TestPaginationStaysAligned:
                 await _set_raw_data(adapter, message_id, '{"action_type": "chat_edit_title"}')
             if message_id == 7:
                 await _set_raw_data(adapter, message_id, "{broken")
-            if not pending and not service:
+            if not pending and not (service and _supports_service(adapter)):
                 kept.append(message_id)
         return sorted(kept, reverse=True)
 
@@ -318,3 +327,19 @@ class TestPendingMediaNoticeLookup:
 
         assert await real_adapter.chat_has_actionable_pending_media(CHAT, account_id=1, max_attempts=CAP) is False
         assert await real_adapter.chat_has_actionable_pending_media(CHAT, account_id=2, max_attempts=CAP) is True
+
+
+async def test_this_chat_tag_filters_narrow_hits_and_counts_only_in_that_chat(real_adapter):
+    await _seed_chat(real_adapter)
+    for mid in range(1, 5):
+        await _seed_message(real_adapter, mid, f"#orchard item {mid}")
+    await _seed_media(real_adapter, 3, "photo", downloaded=False)
+    await _set_raw_data(real_adapter, 4, '{"action_type":"joined"}')
+    flags = dict(scope=ChatScope(ids=None, accounts=None, refs=None), hide_pending_media=True, hide_service=True)
+    query = real_adapter.search_messages_by_tag
+    assert (await query("#orchard", **flags))["total"] == 4
+    expected = [2, 1] if _supports_service(real_adapter) else [4, 2, 1]
+    for offset, mid in enumerate(expected):
+        result = await query("#orchard", chat_id=CHAT, account_id=1, offset=offset, limit=1, **flags)
+        assert result["total"] == (None if offset else len(expected))
+        assert [hit["id"] for hit in result["results"]] == [mid]
