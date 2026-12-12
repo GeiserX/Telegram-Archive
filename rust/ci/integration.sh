@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Run the database and media tests on an empty, private socket-only cluster.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+socket=$(mktemp -d /tmp/archive-ci.XXXXXXXX)
+unset PGHOSTADDR PGSERVICE PGSERVICEFILE PGOPTIONS PGPASSWORD PGSSLMODE
+export PGHOST="$socket" PGUSER=fixture PGPORT=5432 PGDATABASE=postgres PGPASSFILE="$socket/unused"
+cleanup() {
+    if [[ -e "$socket/pg/postmaster.pid" ]]; then
+        pg_ctl -D "$socket/pg" -m fast -w stop || return 1
+    fi
+    rm -r -- "$socket"
+}
+trap cleanup EXIT
+initdb -D "$socket/pg" -U fixture -A trust --no-locale -E UTF8
+pg_ctl -D "$socket/pg" -l "$socket/log" -o "-h '' -k $socket" -w start
+createuser --superuser viewer_test
+createdb --owner=viewer_test access_test
+createdb messages_test
+createdb chats_test
+createdb exports_test
+createdb merge_first
+createdb merge_second
+createdb media_test
+touch "$socket/media-fixture"
+export TA_MEDIA_TEST_SOCKET="$socket"
+createdb jobs_test
+export TA_JOBS_TEST_SOCKET="$socket"
+touch "$socket/merge-fixture"
+export TA_MERGE_TEST_SOCKET="$socket"
+export TA_MESSAGES_TEST_SOCKET="$socket" TA_ACCESS_TEST_SOCKET="$socket"
+export TA_VIEWER_CHATS_TEST_POSTGRES="postgresql+asyncpg:///chats_test?host=$socket&user=fixture"
+export TA_CLI_EXPORT_TEST_POSTGRES="postgresql://fixture@localhost/exports_test?host=$socket"
+touch "$socket/import-store-fixture"
+export TA_IMPORT_TEST_SOCKET="$socket"
+# ta-db/tests/parity.py provisions its own Python database fixtures.
+cargo test --locked --workspace --exclude ta-db -- --ignored --test-threads=1
