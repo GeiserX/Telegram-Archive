@@ -127,7 +127,18 @@ pub(crate) fn parse_accounts(
                     format!("telegram_backup_account{index}")
                 }
             });
-        if let Some(owner) = sessions.insert(crate::absolute(dir.join(&session_name))?, index) {
+        // Telethon reads `x` and `x.session` as one file, and the native
+        // store drops the suffix the same way, so they are one session.
+        let mut store = dir.join(&session_name);
+        if let Some(base) = store
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".session"))
+            .filter(|base| !base.chars().all(|c| c == '.'))
+        {
+            store = store.with_file_name(base);
+        }
+        if let Some(owner) = sessions.insert(crate::absolute(store)?, index) {
             return Err(ConfigError::invalid(
                 format!("{}, TG_ACCOUNT_{owner}_SESSION_NAME", name("SESSION_NAME")),
                 "accounts resolve to the same session file",
