@@ -1,0 +1,157 @@
+//! PostgreSQL legacy key handling on copies of the parity fixtures.
+//! Run with the disposable cluster from tests/parity.py, before the
+//! differential test upgrades legacy020 and legacy021. Each case works on
+//! its own copy. Never read DATABASE_URL or a developer's archive.
+use ta_db::{Database, Error, HEAD};
+
+const UNIQUE: &str = "SELECT k.conname::text, string_agg(a.attname::text, ',' ORDER BY n)
+    FROM pg_constraint k CROSS JOIN LATERAL generate_subscripts(k.conkey,1) n
+    JOIN pg_attribute a ON a.attrelid=k.conrelid AND a.attnum=k.conkey[n]
+    WHERE k.contype='u' AND k.conrelid=to_regclass($1)
+    GROUP BY k.oid, k.conname ORDER BY 1";
+
+fn url(dir: &str, name: &str) -> String {
+    format!("postgresql+asyncpg:///{name}?host={dir}&user=fixture")
+}
+
+async fn copy(dir: &str, template: &str, name: &str, rev: &str) -> (Database, sqlx::PgPool) {
+    let admin = Database::connect(&url(dir, "postgres")).await.unwrap();
+    let Database::Postgres(pool) = &admin else {
+        unreachable!()
+    };
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        r#"CREATE DATABASE "{name}" TEMPLATE "{template}""#
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    admin.close().await;
+    let db = Database::connect(&url(dir, name)).await.unwrap();
+    let Database::Postgres(pool) = db.clone() else {
+        unreachable!()
+    };
+    let stamp: String = sqlx::query_scalar("SELECT version_num FROM alembic_version")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        stamp, rev,
+        "run before the differential test upgrades {template}"
+    );
+    (db, pool)
+}
+
+async fn count(pool: &sqlx::PgPool, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
+async fn unique(pool: &sqlx::PgPool, table: &str) -> Vec<(String, String)> {
+    sqlx::query_as(UNIQUE)
+        .bind(table)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+const ORPHAN: &str = "INSERT INTO reactions (message_id,chat_id,emoji,count,created_at)
+    VALUES (99,-1000000000042,'orphan',1,'2020-01-01 00:00:00')";
+const ORPHANS: &str = "SELECT count(*) FROM reactions WHERE message_id=99";
+
+#[tokio::test]
+#[ignore = "requires fixtures from tests/parity.py"]
+async fn postgres_legacy_keys() {
+    let dir = std::env::var("TA_DB_FIXTURES").unwrap();
+    assert!(std::path::Path::new(&dir).join("cluster").is_dir());
+
+    assert!(std::path::Path::new(&dir).join("fixture-marker").is_file());
+    // Control: a 020 archive without the reaction FK still drops orphans.
+    let name = "pgkeys_020_absent";
+    let (db, pool) = copy(&dir, "legacy020", name, "020").await;
+    sqlx::raw_sql(ORPHAN).execute(&pool).await.unwrap();
+    db.migrate().await.unwrap();
+    assert_eq!(count(&pool, ORPHANS).await, 0);
+    db.close().await;
+
+    // A NOT VALID key never counts as absent, and nothing is deleted.
+    for (name, key) in [
+        (
+            "pgkeys_020_message",
+            "ALTER TABLE reactions ADD CONSTRAINT fk_reaction_message
+             FOREIGN KEY(message_id,chat_id) REFERENCES messages(id,chat_id) NOT VALID",
+        ),
+        (
+            "pgkeys_020_user",
+            "ALTER TABLE reactions DROP CONSTRAINT fk_reactions_user;
+             ALTER TABLE reactions ADD CONSTRAINT fk_reactions_user
+             FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL NOT VALID",
+        ),
+    ] {
+        let (db, pool) = copy(&dir, "legacy020", name, "020").await;
+        sqlx::raw_sql(ORPHAN).execute(&pool).await.unwrap();
+        sqlx::raw_sql(key).execute(&pool).await.unwrap();
+        let rows = count(&pool, "SELECT count(*) FROM reactions").await;
+        assert_eq!(db.migrate().await, Err(Error::Legacy), "{name}");
+        let after = db.capabilities().await.unwrap();
+        assert_eq!(after.revision.as_deref(), Some("020"), "{name}");
+        assert!(!after.has_table("accounts") && !after.has_column("chats", "ref"));
+        assert_eq!(count(&pool, ORPHANS).await, 1, "{name}");
+        assert_eq!(count(&pool, "SELECT count(*) FROM reactions").await, rows);
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT count(*) FROM pg_constraint
+                 WHERE conrelid='reactions'::regclass AND contype='f' AND NOT convalidated"
+            )
+            .await,
+            1,
+            "{name}"
+        );
+        db.close().await;
+    }
+
+    // 021 unique keys are replaced by shape, whatever their names.
+    for (name, rename) in [
+        ("pgkeys_021_canonical", ""),
+        (
+            "pgkeys_021_renamed",
+            "ALTER TABLE reactions RENAME CONSTRAINT uq_reaction TO reactions_restored_key;
+             ALTER TABLE message_versions RENAME CONSTRAINT uq_message_versions_change_hash
+                 TO message_versions_restored_key",
+        ),
+    ] {
+        let (db, pool) = copy(&dir, "legacy021", name, "021").await;
+        if !rename.is_empty() {
+            sqlx::raw_sql(rename).execute(&pool).await.unwrap();
+        }
+        let reactions = count(&pool, "SELECT count(*) FROM reactions").await;
+        let versions = count(&pool, "SELECT count(*) FROM message_versions").await;
+        db.migrate().await.unwrap();
+        let after = db.capabilities().await.unwrap();
+        assert_eq!(after.revision.as_deref(), Some(HEAD), "{name}");
+        assert_eq!(
+            unique(&pool, "reactions").await,
+            [(
+                "uq_reaction".to_owned(),
+                "account_id,message_id,chat_id,emoji,user_id".to_owned()
+            )],
+            "{name}"
+        );
+        assert_eq!(
+            unique(&pool, "message_versions").await,
+            [(
+                "uq_message_versions_change_hash".to_owned(),
+                "account_id,change_hash".to_owned()
+            )],
+            "{name}"
+        );
+        assert_eq!(
+            count(&pool, "SELECT count(*) FROM reactions").await,
+            reactions
+        );
+        assert_eq!(
+            count(&pool, "SELECT count(*) FROM message_versions").await,
+            versions
+        );
+        db.close().await;
+    }
+}
