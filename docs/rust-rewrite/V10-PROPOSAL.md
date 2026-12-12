@@ -298,7 +298,7 @@ The stock file is 432 lines. Users copy a 622-line `.env.example` and fill these
 
 ```dotenv
 TELEGRAM_API_ID=12345678
-TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
+TELEGRAM_API_HASH=<your-api-hash>
 TELEGRAM_PHONE=+15551234567
 VIEWER_USERNAME=admin
 VIEWER_PASSWORD=choose-a-long-password
@@ -340,7 +340,7 @@ services:
 
 ```dotenv
 TELEGRAM_API_ID=12345678
-TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
+TELEGRAM_API_HASH=<your-api-hash>
 TELEGRAM_PHONE=+15551234567
 ```
 
@@ -397,13 +397,13 @@ On first run, create `data/backups` and `data/session` for UID 1000, run `docker
 # .env: copy TELEGRAM_* into TG_ACCOUNT_1_*, but keep the old lines too,
 # or compose warns they are unset
 TELEGRAM_API_ID=12345678
-TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
+TELEGRAM_API_HASH=<your-api-hash>
 TELEGRAM_PHONE=+15550100001
 TG_ACCOUNT_1_API_ID=12345678
-TG_ACCOUNT_1_API_HASH=0123456789abcdef0123456789abcdef
+TG_ACCOUNT_1_API_HASH=<your-api-hash>
 TG_ACCOUNT_1_PHONE_NUMBER=+15550100001
 TG_ACCOUNT_2_API_ID=87654321
-TG_ACCOUNT_2_API_HASH=fedcba9876543210fedcba9876543210
+TG_ACCOUNT_2_API_HASH=<your-api-hash>
 TG_ACCOUNT_2_PHONE_NUMBER=+15550100002
 TG_ACCOUNT_2_CHAT_TYPES=groups,channels
 DB_TYPE=postgresql
