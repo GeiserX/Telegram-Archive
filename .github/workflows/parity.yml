@@ -63,6 +63,11 @@ jobs:
           cargo build --manifest-path rust/Cargo.toml --locked --bin telegram-archive
           uv run --no-sync python -m rust.parity.commands --candidate rust/target/debug/telegram-archive
           uv run --no-sync python -m rust.parity.transfer --candidate rust/target/debug/telegram-archive
+      - name: Verify settings and database identity without modifying an archive
+        run: |
+          export TA_UPGRADE_CLI="$PWD/rust/target/debug/telegram-archive"
+          bash rust/ci/check-revision.sh "$TA_UPGRADE_CLI"
+          uv run --no-sync python -m unittest -v rust.parity.upgrade.test_v10_config
       - name: Compare all viewer operations on SQLite and PostgreSQL
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked --bin telegram-archive-viewer --features ta-viewer/parity-clock
