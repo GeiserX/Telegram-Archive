@@ -32,7 +32,7 @@ version 1 backup parity harness. It never opens a Telegram session.
    snapshot for the account, chat and message. Count changes carry their
    timestamp in `reaction_history`. Unchanged and empty observations that
    produce no change use one `reaction_observed_us:<account>:<chat>:<message>`
-   metadata key (UTC microseconds since the Unix epoch) until the next change.
+   metadata key until a whole-microsecond count change supersedes it.
    Delete the matching keys after deleting the chat's messages, before
    committing the purge. Bind `reaction_prefix(account, chat)` to
    `PURGE_REACTION_OBSERVATIONS` in the same transaction.
@@ -72,3 +72,18 @@ non-document media, group and channel identity, download scheduling, flood
 control and viewer notifications are outside this implementation. A
 transport error stops the sweep. Dropping a running sweep future or killing
 the process can leave the progress flag set until a subsequent sweep.
+
+## Reaction receipt order
+
+Use one production backup process for each account. Stop it before switching
+runtimes. During a handoff, a Python listener and a native history page may
+overlap. The Python listener records an unchanged snapshot in the same
+account, chat and message key that the native writer reads. Both compare
+UTC microseconds since the Unix epoch. A native receipt with finer precision
+keeps three fractional digits. The next whole-microsecond count change puts
+the observation in history and retires the key. Hard deletion retires it too.
+
+History clients supply the UTC time when they received a page. All messages
+on that page keep this timestamp through later work, including file transfers.
+A strictly newer observation wins. Exact ties use delivery order. Keep clocks
+synchronized if the two processes run on different machines.

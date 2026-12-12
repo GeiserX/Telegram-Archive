@@ -19,6 +19,7 @@ import time
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from functools import wraps
 from typing import Any
 
@@ -6939,6 +6940,16 @@ class DatabaseAdapter:
                 desired[emoji] = desired.get(emoji, 0) + count
 
             now = utcnow_naive()
+            if source == "listener":
+                # The parent message lock serializes both writers. A native
+                # receipt can carry three more digits than a Python datetime.
+                key = f"reaction_observed_us:{account_id}:{chat_id}:{message_id}"
+                micros = (now - datetime(1970, 1, 1)) // timedelta(microseconds=1)
+                previous = await session.get(Metadata, key)
+                if previous is not None:
+                    stamp = previous.value or ""
+                    if re.fullmatch(r"-?[0-9]+(?:[.][0-9]{3})?", stamp) and Decimal(stamp) > micros:
+                        return "noop"
             changed = False
 
             for emoji, count in desired.items():
@@ -7024,6 +7035,20 @@ class DatabaseAdapter:
                         )
                     )
                     history_written = True
+
+            if source == "listener":
+                # Native history pages may have been received before this
+                # confirmation. A no-op has no history row to order them by.
+                if not history_written:
+                    if previous is None:
+                        session.add(Metadata(key=key, value=str(micros)))
+                    else:
+                        previous.value = str(micros)
+                else:
+                    # History now supplies the observation time.
+                    await session.execute(delete(Metadata).where(Metadata.key == key))
+                if not changed and not history_written:
+                    await session.commit()
 
             if not changed and not history_written:
                 return "noop"
