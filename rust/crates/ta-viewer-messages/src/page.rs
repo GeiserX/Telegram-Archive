@@ -8,22 +8,9 @@ use chrono::NaiveDateTime;
 use serde_json::{Value, json};
 use ta_db::Database;
 
-// Metadata-only media kinds: they have a viewer chip but no file, so they
-// never hold the viewer filter.
-const METADATA_ONLY_MEDIA_TYPES: &[&str] = &[
-    "contact",
-    "geo",
-    "poll",
-    "venue",
-    "dice",
-    "invoice",
-    "story",
-    "giveaway",
-    "giveaway_results",
-    "geo_live",
-    "game",
-    "unsupported",
-];
+use ta_search::display::{
+    self, JsonDialect, METADATA_ONLY_MEDIA_TYPES, service_message_filter_clause,
+};
 
 /// Set on `/api/chats/{ref}/messages` when `hide_pending_media=1` and the chat
 /// still has hidden rows. The viewer shows its notice from this; it carries no
@@ -33,7 +20,9 @@ const HIDDEN_PENDING_MEDIA_HEADER: &str = "x-viewer-pending-media-hidden";
 /// An actionable pending download blocks its message, with `md` as the media
 /// alias. A terminal row (downloaded, `skip_reason` set, metadata-only kind,
 /// or the lifetime attempt cap reached) does not. Every dynamic value is a
-/// bound parameter.
+/// bound parameter. A row without a type is not actionable: the status count
+/// and the download retry select `type NOT IN (...)`, which excludes NULL, so
+/// nothing would ever fetch it and its message would stay hidden for good.
 fn actionable_pending_media_predicate(args: &mut Args, max_attempts: i64) -> String {
     let cap = args.id(max_attempts);
     let kinds = METADATA_ONLY_MEDIA_TYPES
@@ -41,10 +30,7 @@ fn actionable_pending_media_predicate(args: &mut Args, max_attempts: i64) -> Str
         .map(|kind| args.text(*kind))
         .collect::<Vec<_>>()
         .join(", ");
-    format!(
-        "md.downloaded = 0 AND md.skip_reason IS NULL AND COALESCE(md.download_attempts, 0) < {cap} \
-         AND COALESCE(md.type, '') NOT IN ({kinds})"
-    )
+    display::actionable_pending_media(&cap, &kinds)
 }
 
 /// Hide a message when any of its media rows is still an actionable pending
@@ -52,24 +38,7 @@ fn actionable_pending_media_predicate(args: &mut Args, max_attempts: i64) -> Str
 /// skips, or only metadata-only rows stays visible.
 fn pending_media_message_filter(args: &mut Args, max_attempts: i64) -> String {
     let predicate = actionable_pending_media_predicate(args, max_attempts);
-    format!(
-        "NOT EXISTS (SELECT 1 FROM media md \
-         WHERE md.account_id = m.account_id AND md.chat_id = m.chat_id \
-           AND md.message_id = m.id AND {predicate})"
-    )
-}
-
-/// A service message is one whose `raw_data` carries a non-null `action_type`
-/// (`chat_joined_by_request`, `chat_add_user`, ...). The viewer's existing
-/// `serviceActionType` reads the same field. A missing `raw_data`, an object
-/// without the key, and `{}` all stay visible. No user input is part of this
-/// SQL.
-fn service_message_filter_clause(postgres: bool) -> &'static str {
-    if postgres {
-        "(m.raw_data::jsonb ->> 'action_type') IS NULL"
-    } else {
-        "json_extract(m.raw_data, '$.action_type') IS NULL"
-    }
+    display::exclude_pending(&predicate)
 }
 
 #[derive(Default)]
@@ -81,7 +50,7 @@ pub(crate) struct Filters {
     /// Hide messages that still have an actionable pending media download.
     /// Absent or false keeps every message (the API default).
     hide_pending_media: bool,
-    /// Hide service messages (a non-null `raw_data.action_type`).
+    /// Hide service messages (a string `raw_data.action_type`).
     hide_service: bool,
 }
 
@@ -126,11 +95,9 @@ impl Filters {
             sql.push_str(&pending_media_message_filter(args, chat.viewer.attempts));
         }
         if self.hide_service {
+            let dialect = chat.viewer.json_dialect().await?;
             sql.push_str(" AND ");
-            sql.push_str(service_message_filter_clause(matches!(
-                chat.db(),
-                Database::Postgres(_)
-            )));
+            sql.push_str(service_message_filter_clause(dialect));
         }
         let Some(search) = self.search.as_deref() else {
             return Ok((sql, String::new()));
@@ -201,6 +168,37 @@ impl Filters {
 }
 
 impl Viewer {
+    async fn json_dialect(&self) -> Result<JsonDialect> {
+        Ok(match &self.db {
+            Database::Sqlite(_) => JsonDialect::Sqlite,
+            Database::Postgres(_) => {
+                if *self
+                    .json_input_check
+                    .get_or_try_init(|| self.pg_input_is_valid())
+                    .await?
+                {
+                    JsonDialect::Postgres
+                } else {
+                    JsonDialect::PostgresLegacy
+                }
+            }
+        })
+    }
+
+    // Probe the function, not the version number: it is what the SQL calls.
+    async fn pg_input_is_valid(&self) -> Result<bool> {
+        let Database::Postgres(pool) = &self.db else {
+            return Ok(false);
+        };
+        Ok(
+            sqlx::query_scalar(
+                "SELECT to_regprocedure('pg_input_is_valid(text,text)') IS NOT NULL",
+            )
+            .fetch_one(pool)
+            .await?,
+        )
+    }
+
     async fn search_indexes(&self) -> Result<(bool, bool)> {
         Ok(match &self.db {
             Database::Sqlite(pool) => sqlx::query_as("SELECT
@@ -482,14 +480,28 @@ mod tests {
     }
 
     #[test]
-    fn service_filter_sql_matches_each_backend() {
-        assert_eq!(
-            service_message_filter_clause(false),
-            "json_extract(m.raw_data, '$.action_type') IS NULL"
-        );
-        assert_eq!(
-            service_message_filter_clause(true),
-            "(m.raw_data::jsonb ->> 'action_type') IS NULL"
-        );
+    fn pending_media_filter_leaves_untyped_rows_visible() {
+        let clause = pending_media_message_filter(&mut Args::default(), 5);
+        assert!(clause.contains("md.type NOT IN ("));
+        assert!(!clause.contains("COALESCE(md.type"));
+    }
+
+    #[test]
+    fn service_filter_validates_before_parsing() {
+        let sqlite = service_message_filter_clause(JsonDialect::Sqlite);
+        assert!(sqlite.starts_with("(CASE WHEN json_valid(m.raw_data) THEN json_type("));
+        assert!(sqlite.ends_with("<> '' END) IS NOT TRUE"));
+        // Every parse of the column sits behind the validity test.
+        assert_eq!(sqlite.matches("m.raw_data").count(), 3);
+        assert!(sqlite.find("json_valid").unwrap() < sqlite.find("json_type").unwrap());
+        let postgres = service_message_filter_clause(JsonDialect::Postgres);
+        assert!(postgres.starts_with("(CASE WHEN pg_input_is_valid(m.raw_data, 'jsonb') THEN "));
+        assert!(postgres.contains("jsonb_typeof(m.raw_data::jsonb -> 'action_type') = 'string'"));
+        assert!(postgres.ends_with("<> '' END) IS NOT TRUE"));
+        assert_eq!(postgres.matches("::jsonb").count(), 2);
+        assert!(postgres.find("pg_input_is_valid").unwrap() < postgres.find("::jsonb").unwrap());
+        let legacy = service_message_filter_clause(JsonDialect::PostgresLegacy);
+        assert!(!legacy.contains("::"));
+        assert_eq!(legacy, "TRUE");
     }
 }

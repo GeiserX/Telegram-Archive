@@ -79,6 +79,28 @@ async fn read(app: &Router, suffix: &str) -> Value {
     get(app, &format!("sample-room/messages{suffix}"), 200).await
 }
 
+fn ids(page: &Value) -> Vec<i64> {
+    page.as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect()
+}
+
+// The viewer's notice reads this header; it is never a count.
+async fn pending_notice(app: &Router, path: &str) -> Option<String> {
+    let req = Request::builder()
+        .uri(format!("/api/chats/{path}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), 200, "{path}");
+    response
+        .headers()
+        .get("x-viewer-pending-media-hidden")
+        .map(|value| value.to_str().unwrap().to_owned())
+}
+
 async fn check_archive(db: &Database) {
     let full = app(db, false);
     let limited = app(db, true);
@@ -196,6 +218,33 @@ async fn check_archive(db: &Database) {
         4
     );
     get(&full, "empty/messages/by-date?date=2024-01-01", 404).await;
+
+    // Viewer filters on both backends. Message 4 holds malformed raw_data and
+    // message 2 an actionable pending file; the defaults hide nothing.
+    assert_eq!(ids(&read(&full, "?hide_service=1").await), [4, 3, 2, 1]);
+    assert_eq!(
+        ids(&read(&full, "?hide_pending_media=1&hide_service=1").await),
+        [4, 3, 1]
+    );
+    assert_eq!(
+        read(
+            &full,
+            "/search-count?q=sample&hide_pending_media=1&hide_service=1"
+        )
+        .await,
+        json!({"count":1})
+    );
+    assert_eq!(
+        pending_notice(&full, "sample-room/messages?hide_pending_media=1")
+            .await
+            .as_deref(),
+        Some("1")
+    );
+    assert_eq!(pending_notice(&full, "sample-room/messages").await, None);
+    assert_eq!(
+        ids(&get(&full, "sample-room/pinned?hide_pending_media=1", 200).await),
+        [2, 2]
+    );
 }
 
 #[tokio::test]
@@ -660,5 +709,218 @@ async fn service_and_pending_filters_compose() {
     assert_eq!(
         visible(&db, "&hide_pending_media=1&hide_service=1").await,
         vec![1, 5, 6, 7, 8]
+    );
+}
+
+#[tokio::test]
+async fn service_filter_reads_only_valid_string_action_types() {
+    let db = sqlite().await;
+    for (id, raw) in [
+        (1, None),
+        (2, Some(r#"{"action_type":"chat_add_user"}"#)),
+        // Malformed text never reaches the JSON parser.
+        (3, Some("bad json")),
+        (4, Some(r#"{"action_type":"chat_add_user""#)),
+        (5, Some("")),
+        // Valid JSON whose action type is not a non-empty string.
+        (6, Some(r#"{"action_type":5}"#)),
+        (7, Some(r#"{"action_type":{"kind":"chat_add_user"}}"#)),
+        (8, Some(r#"{"action_type":true}"#)),
+        (9, Some(r#"{"action_type":["chat_add_user"]}"#)),
+        (10, Some(r#"{"action_type":""}"#)),
+        (11, Some(r#""chat_add_user""#)),
+        (12, Some(r#"{"nested":{"action_type":"chat_add_user"}}"#)),
+        (
+            13,
+            Some(r#"{"action_type":"chat_joined_by_link","from_id":7}"#),
+        ),
+    ] {
+        filter_message(&db, id, raw).await;
+    }
+    let all: Vec<i64> = (1..=13).collect();
+    assert_eq!(visible(&db, "").await, all);
+    let shown: Vec<i64> = all.into_iter().filter(|id| ![2, 13].contains(id)).collect();
+    assert_eq!(visible(&db, "&hide_service=1").await, shown);
+    assert_eq!(
+        get(
+            &app(&db, false),
+            "empty/messages/search-count?hide_service=1",
+            200
+        )
+        .await,
+        json!({"count":11})
+    );
+}
+
+#[tokio::test]
+async fn pending_media_filter_leaves_untyped_rows_visible() {
+    let db = sqlite().await;
+    for id in 1..=3 {
+        filter_message(&db, id, None).await;
+    }
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    // The capture's retry and /api/status select `type NOT IN (...)`, which
+    // never matches NULL, so this row is never fetched.
+    sqlx::raw_sql(
+        "INSERT INTO media(account_id,chat_id,message_id,id,type,downloaded,download_attempts)
+         VALUES(1,8,2,'untyped',NULL,0,0)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let viewer = app(&db, false);
+    assert_eq!(visible(&db, "&hide_pending_media=1").await, [1, 2, 3]);
+    assert_eq!(
+        pending_notice(&viewer, "empty/messages?hide_pending_media=1").await,
+        None
+    );
+    filter_media(&db, "msg_3_video", 3, "video", false, 0, None).await;
+    assert_eq!(visible(&db, "&hide_pending_media=1").await, [1, 2]);
+}
+
+#[tokio::test]
+async fn pending_media_notice_needs_the_filter_and_an_actionable_row() {
+    let db = sqlite().await;
+    for id in 1..=3 {
+        filter_message(&db, id, None).await;
+    }
+    // Terminal rows only: nothing is hidden, so no notice.
+    filter_media(&db, "msg_1_photo", 1, "photo", true, 0, None).await;
+    filter_media(&db, "msg_2_doc", 2, "document", false, 0, Some("oversize")).await;
+    filter_media(&db, "msg_3_video", 3, "video", false, 5, None).await;
+    let viewer = app(&db, false);
+    let on = "empty/messages?hide_pending_media=1";
+    assert_eq!(pending_notice(&viewer, on).await, None);
+    filter_message(&db, 4, None).await;
+    filter_media(&db, "msg_4_poll", 4, "poll", false, 0, None).await;
+    assert_eq!(pending_notice(&viewer, on).await, None);
+    filter_message(&db, 5, None).await;
+    filter_media(&db, "msg_5_video", 5, "video", false, 0, None).await;
+    assert_eq!(pending_notice(&viewer, on).await.as_deref(), Some("1"));
+    // The header follows the request, never the data alone.
+    assert_eq!(pending_notice(&viewer, "empty/messages").await, None);
+    assert_eq!(
+        pending_notice(
+            &viewer,
+            "empty/messages?hide_pending_media=0&hide_service=1"
+        )
+        .await,
+        None
+    );
+    assert_eq!(
+        pending_notice(
+            &viewer,
+            "empty/messages?hide_service=1&hide_pending_media=1"
+        )
+        .await
+        .as_deref(),
+        Some("1")
+    );
+    // The notice is per chat: a topic or cursor that hides nothing still
+    // carries it, because the notice prints no number.
+    assert_eq!(
+        pending_notice(&viewer, "empty/messages?hide_pending_media=1&before_id=2")
+            .await
+            .as_deref(),
+        Some("1")
+    );
+}
+
+#[tokio::test]
+async fn filters_apply_to_cursor_poll_and_search_count() {
+    let db = sqlite().await;
+    for id in 1..=8 {
+        let raw = (id % 4 == 0).then_some(r#"{"action_type":"chat_add_user"}"#);
+        filter_message(&db, id, raw).await;
+    }
+    for id in [3, 6] {
+        filter_media(&db, &format!("msg_{id}_video"), id, "video", false, 0, None).await;
+    }
+    let viewer = app(&db, false);
+    let on = "hide_pending_media=1&hide_service=1";
+    let page = |query: String| {
+        let viewer = viewer.clone();
+        async move { ids(&get(&viewer, &format!("empty/messages?{query}"), 200).await) }
+    };
+    // Newest first; 3 and 6 wait for media, 4 and 8 are service rows.
+    assert_eq!(page(format!("{on}&limit=2")).await, [7, 5]);
+    assert_eq!(page(format!("{on}&limit=2&offset=2")).await, [2, 1]);
+    assert_eq!(page(format!("{on}&before_id=5")).await, [2, 1]);
+    assert_eq!(
+        page(format!("{on}&before_date=2024-01-01T00:05:00&before_id=5")).await,
+        [2, 1]
+    );
+    assert_eq!(
+        page(format!("{on}&before_date=2024-01-01T00:07:00")).await,
+        [5, 2, 1]
+    );
+    // The poll for newer rows returns them oldest last, like the plain page.
+    assert_eq!(page(format!("{on}&after_id=2")).await, [7, 5]);
+    assert_eq!(page(format!("{on}&after_id=2&limit=1")).await, [5]);
+    assert_eq!(page("after_id=2&limit=3".into()).await, [5, 4, 3]);
+    assert_eq!(
+        get(&viewer, &format!("empty/messages/search-count?{on}"), 200).await,
+        json!({"count":4})
+    );
+    assert_eq!(
+        get(&viewer, "empty/messages/search-count?hide_service=1", 200).await,
+        json!({"count":6})
+    );
+}
+
+#[tokio::test]
+async fn filter_flags_follow_the_boolean_contract() {
+    let db = sqlite().await;
+    let viewer = app(&db, false);
+    for path in [
+        "empty/messages?hide_pending_media=maybe&hide_service=2",
+        "empty/messages/search-count?hide_pending_media=maybe&hide_service=2",
+    ] {
+        let errors = get(&viewer, path, 422).await;
+        let locs: Vec<_> = errors["detail"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["loc"][1].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(locs, ["hide_pending_media", "hide_service"], "{path}");
+    }
+    for value in ["true", "on", "YES", "1", "false", "off", "0"] {
+        get(
+            &viewer,
+            &format!("empty/messages?hide_pending_media={value}&hide_service={value}"),
+            200,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn explicit_jumps_ignore_the_filters() {
+    let db = sqlite().await;
+    filter_message(&db, 1, Some(r#"{"action_type":"chat_add_user"}"#)).await;
+    filter_media(&db, "msg_1_video", 1, "video", false, 0, None).await;
+    let viewer = app(&db, false);
+    // The calendar jump lands on the message whatever the switches say, and
+    // never validates them.
+    for flags in ["hide_pending_media=1&hide_service=1", "hide_service=maybe"] {
+        let row = get(
+            &viewer,
+            &format!("empty/messages/by-date?date=2024-01-01&timezone=UTC&{flags}"),
+            200,
+        )
+        .await;
+        assert_eq!(row["id"], 1, "{flags}");
+    }
+    // A jump to a message asks for its window without the switches.
+    assert_eq!(
+        ids(&get(&viewer, "empty/messages?after_id=0&limit=1", 200).await),
+        [1]
+    );
+    assert_eq!(
+        visible(&db, "&hide_pending_media=1&hide_service=1").await,
+        Vec::<i64>::new()
     );
 }
