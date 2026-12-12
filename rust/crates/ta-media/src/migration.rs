@@ -33,10 +33,10 @@ type Links = HashMap<OsString, Vec<Link>>;
 
 // Index once by target basename, including aliases produced by content dedup.
 // If a folder cannot be inspected, no flat file is safe to remove.
-fn index_links(root: &Path, shared: &Path) -> io::Result<Links> {
+fn index_links(root: &Path, shared: &Path, mut dirs: HashSet<PathBuf>) -> io::Result<Links> {
     let mut links = Links::new();
     let root = root.canonicalize()?;
-    let mut dirs = HashSet::from([shared.to_owned()]);
+    dirs.insert(shared.to_owned());
     for dir in fs::read_dir(&root)? {
         let dir = dir?;
         if dir.file_name().as_encoded_bytes().starts_with(b"_") {
@@ -50,20 +50,15 @@ fn index_links(root: &Path, shared: &Path) -> io::Result<Links> {
             // archive. Inspect each physical directory exactly once.
             let path = dir.path();
             let real = path.canonicalize()?;
-            if !real.starts_with(&root) {
+            let metadata = real.metadata()?;
+            if metadata.is_file() {
+                continue;
+            }
+            if !metadata.is_dir() || !real.starts_with(&root) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            if real.metadata()?.is_dir() {
-                sync_parents(&path)?;
-                dirs.insert(real);
-            }
-        }
-    }
-    // An interrupted run can also have left a shard referring to a flat entry.
-    for dir in fs::read_dir(shared)? {
-        let dir = dir?;
-        if dir.file_name().len() == 2 && dir.file_type()?.is_dir() {
-            dirs.insert(dir.path());
+            sync_parents(&path)?;
+            dirs.insert(real);
         }
     }
     for dir in dirs {
@@ -90,7 +85,7 @@ fn index_links(root: &Path, shared: &Path) -> io::Result<Links> {
                         original,
                     });
                 }
-                Ok(real) if real.parent() == Some(shared) => has_shard_links = true,
+                Ok(real) if real.starts_with(shared) => has_shard_links = true,
                 Ok(_) => (),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                 Err(e) => return Err(e),
@@ -135,26 +130,61 @@ fn relink(links: &[Link], dest: &Path, created: bool) -> io::Result<()> {
     Ok(())
 }
 
+// Comparing only the final canonical path misses a dependency on a flat
+// symlink. Relinking an intermediate alias would turn the shard into a loop.
+fn depends_on_source(dest: &Path, src: &Path) -> io::Result<bool> {
+    let mut path = dest.to_owned();
+    let mut seen = HashSet::new();
+    while path.symlink_metadata()?.is_symlink() {
+        if !seen.insert(path.clone()) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let target = parent(&path)?.join(fs::read_link(&path)?);
+        path = parent(&target)?
+            .canonicalize()?
+            .join(target.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+        if path == src {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn migrate_one(shared: &Path, src: &Path, links: &[Link]) -> io::Result<bool> {
     let hash = compute_file_hash(src)?;
     let bucket = shared.join(&hash[..2]);
     require_inside(shared, &bucket)?;
     ensure_dir(&bucket)?;
+    let bucket = bucket.canonicalize()?;
+    if bucket == shared || !bucket.starts_with(shared) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     let dest = bucket.join(src.file_name().ok_or(io::ErrorKind::InvalidInput)?);
     let created = entry(&dest)?.is_none();
     if !created {
-        if compute_file_hash(&dest)? != hash || dest.canonicalize()? == src {
+        if dest.canonicalize()? == src
+            || depends_on_source(&dest, src)?
+            || compute_file_hash(&dest)? != hash
+        {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
     } else if src.symlink_metadata()?.is_symlink() {
+        let original = src.canonicalize()?;
         let target = fs::read_link(src)?;
         let rewritten = if target.is_absolute() {
             target
         } else {
-            // Moving one level down needs exactly one additional parent.
-            Path::new("..").join(target)
+            // The bucket can redirect several levels down. Preserve the
+            // referenced entry, including a final symlink, from its real base.
+            relative_to(&shared.join(target), &bucket)?
         };
         symlink(rewritten, &dest)?;
+        if !dest.canonicalize().is_ok_and(|real| real == original)
+            || !compute_file_hash(&dest).is_ok_and(|digest| digest == hash)
+        {
+            fs::remove_file(&dest)?;
+            return Err(io::ErrorKind::InvalidData.into());
+        }
     } else {
         place_copy(src, &dest)?;
     }
@@ -199,11 +229,27 @@ fn run(root: &Path, report: &mut MigrationReport) -> io::Result<()> {
         return Ok(());
     }
     let mut flat = HashSet::new();
+    let mut buckets = HashSet::new();
     for item in fs::read_dir(&shared)? {
         let item = item?;
         let kind = item.file_type()?;
         let name = item.file_name();
-        if (kind.is_file() || kind.is_symlink())
+        // A contained bucket redirect is a directory to index, not a
+        // flat blob. A previous run can have left aliases in that bucket.
+        if name.len() == 2 && kind.is_dir() {
+            buckets.insert(item.path());
+        } else if name.len() == 2
+            && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
+            && kind.is_symlink()
+            && item.path().is_dir()
+        {
+            let real = item.path().canonicalize()?;
+            if real == shared || !real.starts_with(&shared) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            sync_parents(&item.path())?;
+            buckets.insert(real);
+        } else if (kind.is_file() || kind.is_symlink())
             && !name.as_encoded_bytes().starts_with(b".")
             && !name.as_encoded_bytes().ends_with(b".part")
         {
@@ -211,7 +257,7 @@ fn run(root: &Path, report: &mut MigrationReport) -> io::Result<()> {
         }
     }
     if !flat.is_empty() {
-        let links = index_links(root, &shared)?;
+        let links = index_links(root, &shared, buckets)?;
         // An alias becomes ready only after relink has switched it to its
         // target's permanent name. Failed dependencies and cycles stay flat.
         let mut ready = flat.clone();

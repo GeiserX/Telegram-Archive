@@ -118,7 +118,11 @@ fn jpeg_header(mut file: BufReader<File>) -> Option<(u32, u32, bool)> {
 }
 
 pub fn image_header_size(path: &Path) -> Option<(u32, u32)> {
-    let mut file = BufReader::new(File::open(path).ok()?);
+    image_header_size_from_file(File::open(path).ok()?)
+}
+
+pub(crate) fn image_header_size_from_file(file: File) -> Option<(u32, u32)> {
+    let mut file = BufReader::new(file);
     let mut magic = [0; 2];
     file.read_exact(&mut magic).ok()?;
     let (w, h, swap) = if magic == [0xff, 0xd8] {
