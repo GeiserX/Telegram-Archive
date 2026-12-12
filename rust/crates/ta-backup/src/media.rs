@@ -3,7 +3,7 @@ use crate::{Archive, Client, Document, Error, Message, Result};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -121,8 +121,20 @@ fn inspect(path: &Path, base: &Path, minimum: u64) -> Result<Option<(String, i64
     if file.metadata()?.len() < minimum {
         return Ok(None);
     }
+    // sha2 0.11 no longer implements io::Write, so feed the hasher by hand.
     let mut digest = Sha256::new();
-    let size = std::io::copy(&mut file, &mut digest)?;
+    let mut size: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        digest.update(&buf[..n]);
+        size += n as u64;
+    }
     Ok(Some((
         hex::encode(digest.finalize()),
         size.try_into().map_err(|_| Error::Storage)?,
