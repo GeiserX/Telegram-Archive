@@ -87,9 +87,12 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
     }?;
     match &db {
         Database::Sqlite(pool) => {
-            Session::Sqlite(&mut *pool.acquire().await?)
-                .check_revision()
-                .await?
+            let mut conn = pool.acquire().await?;
+            Session::Sqlite(&mut conn).check_revision().await?;
+            // SQLx normally returns a dropped connection in a background task.
+            // An immediate legacy upgrade could open a second connection and
+            // contend with the revision reader for the exclusive WAL lock.
+            conn.return_to_pool().await;
         }
         Database::Postgres(pool) => {
             Session::Postgres(&mut *pool.acquire().await?)
