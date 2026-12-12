@@ -54,7 +54,9 @@ impl Options {
         Ok(ConnectionParams {
             proxy_url: self.proxy_url.clone(),
             retry_policy: Box::new(NoRetries),
-            updates_channel_capacity: 1024.try_into().unwrap(),
+            // Tokio allocates queue blocks on demand. Leave room for bursts
+            // within one runner poll, independently of the relay spill limit.
+            updates_channel_capacity: 65_535.try_into().unwrap(),
             ..Default::default()
         })
     }
@@ -336,14 +338,15 @@ impl Account {
             .cache_peer(user.into())
             .await
             .map_err(|_| Error::Store)?;
-        if self.needs_baseline {
-            self.updates
-                .lock()
-                .await
-                .as_mut()
-                .ok_or(Error::Stopped)?
-                .initialize(self.backup())
-                .await?;
+        {
+            let mut slot = self.updates.lock().await;
+            let inbox = slot.as_mut().ok_or(Error::Stopped)?;
+            if self.needs_baseline {
+                inbox.initialize(self.backup()).await?;
+            } else {
+                // Start spilling captured originals before the dialog walk.
+                inbox.start_relay();
+            }
         }
         self.me = users.into_iter().next().unwrap();
         Ok(())

@@ -95,6 +95,7 @@ impl Baseline {
             _ => None,
         };
         let (id, pts) = match update {
+            Update::EditMessage(u) => return u.pts > 0 && u.pts <= self.account,
             Update::DeleteMessages(u) => return u.pts > 0 && u.pts <= self.account,
             Update::DeleteChannelMessages(u) => (Some(u.channel_id), u.pts),
             Update::PinnedChannelMessages(u) => (Some(u.channel_id), u.pts),
@@ -138,13 +139,15 @@ fn decode(bytes: &[u8]) -> Result<UpdateAndPeers> {
     let raw = Updates::from_bytes(bytes).map_err(|_| Error::Store)?;
     // Journal rows are already selected. A filtered envelope can legitimately
     // omit intermediate pts. Live gap detection would silently hold its tail.
-    let (events, users, chats, date, seq) = match raw {
+    let (mut events, users, chats, date, seq) = match raw {
         Updates::Updates(u) => (u.updates, u.users, u.chats, u.date, u.seq),
         Updates::Combined(u) => (u.updates, u.users, u.chats, u.date, u.seq),
         Updates::UpdateShort(u) => (vec![u.update], vec![], vec![], u.date, 0),
         short => return decode_short(short),
     };
-    // Journal ack owns no live checkpoint. Preserve source order and peers.
+    // Sort by the counter before the update, as in grammers. A stable
+    // sort keeps ties in wire order. Journal ack owns no live checkpoint.
+    events.sort_by_key(replay_order);
     let state = State {
         date,
         seq,
@@ -158,6 +161,26 @@ fn decode(bytes: &[u8]) -> Result<UpdateAndPeers> {
         users,
         chats,
     ))
+}
+
+fn replay_order(update: &Update) -> i32 {
+    let (pts, count) = match update {
+        Update::NewMessage(u) => (u.pts, u.pts_count),
+        Update::EditMessage(u) => (u.pts, u.pts_count),
+        Update::DeleteMessages(u) => (u.pts, u.pts_count),
+        Update::PinnedMessages(u) => (u.pts, u.pts_count),
+        Update::ReadHistoryInbox(u) => (u.pts, u.pts_count),
+        Update::ReadHistoryOutbox(u) => (u.pts, u.pts_count),
+        Update::ReadMessagesContents(u) => (u.pts, u.pts_count),
+        Update::WebPage(u) => (u.pts, u.pts_count),
+        Update::NewChannelMessage(u) => (u.pts, u.pts_count),
+        Update::EditChannelMessage(u) => (u.pts, u.pts_count),
+        Update::DeleteChannelMessages(u) => (u.pts, u.pts_count),
+        Update::PinnedChannelMessages(u) => (u.pts, u.pts_count),
+        Update::ChannelWebPage(u) => (u.pts, u.pts_count),
+        _ => return 0,
+    };
+    pts.saturating_sub(count)
 }
 
 fn decode_short(raw: Updates) -> Result<UpdateAndPeers> {
@@ -192,9 +215,89 @@ async fn persist(
     false
 }
 
+// Grammers uses try_send with no overflow notification. Only this pump
+// touches its bounded receiver. Never wait for storage or the listener here.
+// The FIFO absorbs bursts while the serial writer retries or spills to disk.
+struct Capture {
+    input: mpsc::Receiver<UpdatesLike>,
+    output: Option<mpsc::UnboundedSender<UpdatesLike>>,
+    sent: usize,
+    possible_loss: bool,
+}
+
+impl Capture {
+    fn start(
+        input: mpsc::Receiver<UpdatesLike>,
+        notify: mpsc::Sender<Result<Wake>>,
+    ) -> (
+        Arc<std::sync::Mutex<Self>>,
+        mpsc::UnboundedReceiver<UpdatesLike>,
+    ) {
+        let (output, live) = mpsc::unbounded_channel();
+        let capture = Arc::new(std::sync::Mutex::new(Self {
+            input,
+            output: Some(output),
+            sent: 0,
+            possible_loss: false,
+        }));
+        let pump = capture.clone();
+        tokio::spawn(async move {
+            let mut closed = pin!(notify.closed());
+            poll_fn(|cx| {
+                loop {
+                    if closed.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(());
+                    }
+                    let mut source = pump.lock().unwrap();
+                    match source.input.poll_recv(cx) {
+                        Poll::Ready(Some(update)) => source.push(update),
+                        Poll::Ready(None) => {
+                            source.output = None;
+                            return Poll::Ready(());
+                        }
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+            })
+            .await;
+        });
+        (capture, live)
+    }
+
+    fn push(&mut self, update: UpdatesLike) {
+        // A dequeue returns one permit. A full queue immediately before
+        // the dequeue may have dropped a send, even if we now see a slot.
+        self.possible_loss |= self.input.capacity() <= 1;
+        if let Some(output) = &self.output
+            && output.send(update).is_ok()
+        {
+            self.sent = self.sent.saturating_add(1);
+        } else {
+            // A failed writer must never look like an empty captured prefix.
+            self.possible_loss = true;
+        }
+    }
+
+    // Include sends already accepted when the head was sampled, even if
+    // the pump has not been scheduled yet. No await under the source lock.
+    fn snapshot(&mut self) -> Result<usize> {
+        for _ in 0..self.input.len() {
+            let Ok(update) = self.input.try_recv() else {
+                return Err(Error::Stopped);
+            };
+            self.push(update);
+        }
+        self.possible_loss |= self.input.capacity() == 0;
+        if self.possible_loss {
+            return Err(Error::Stopped);
+        }
+        Ok(self.sent)
+    }
+}
+
 // Never await the live receiver while holding the intake lock. During the
 // dialog walk there may be no receiver for minutes. Spill passive envelopes
-// beyond the input capacity and keep their order relative to RPC responses.
+// beyond the memory limit and keep their order relative to RPC responses.
 enum Original {
     Memory(Box<UpdatesLike>),
     Spilled(i64),
@@ -224,7 +327,8 @@ struct Relay {
 
 impl Relay {
     fn start(
-        mut input: mpsc::Receiver<UpdatesLike>,
+        mut input: mpsc::UnboundedReceiver<UpdatesLike>,
+        memory_limit: usize,
         store: &Arc<Store>,
         notify: mpsc::Sender<Result<Wake>>,
         heads: Baseline,
@@ -258,7 +362,7 @@ impl Relay {
                 {
                     break;
                 }
-                let original = if state.queue.len() >= input.max_capacity()
+                let original = if state.queue.len() >= memory_limit
                     && let UpdatesLike::Updates(raw) = &update
                     && let Some(db) = journal.upgrade()
                     && let Ok(id) = db.spill(&raw.to_bytes()).await
@@ -275,6 +379,23 @@ impl Relay {
             worker.changed.notify_one();
         });
         relay
+    }
+
+    // Before attach the queue has a single producer and no consumer.
+    // Include the entire captured prefix, including a write being retried,
+    // in the transaction which installs new channel heads.
+    async fn wait_for(&self, captured: usize) -> Result<()> {
+        loop {
+            let intake = self.intake.lock().await;
+            if intake.queue.len() >= captured {
+                return Ok(());
+            }
+            if intake.closed {
+                return Err(Error::Stopped);
+            }
+            drop(intake);
+            self.changed.notified().await;
+        }
     }
 
     async fn forward(
@@ -326,16 +447,11 @@ type Commit = tokio::task::JoinHandle<Result<()>>;
 // A cancelled listen cannot interrupt the handoff. Intake uses the same lock
 // while selecting events. Every original is either in the transaction's
 // snapshot or checked against the newly committed heads before forwarding.
-fn start_commit(
-    store: &Arc<Store>,
-    state: UpdatesState,
-    mut buffered: Vec<Vec<u8>>,
-    added: Baseline,
-    relay: Relay,
-) -> Commit {
+fn start_commit(store: &Arc<Store>, state: UpdatesState, added: Baseline, relay: Relay) -> Commit {
     let store = Arc::clone(store);
     tokio::spawn(async move {
         let mut intake = relay.intake.lock().await;
+        let mut buffered = Vec::new();
         for original in &intake.queue {
             let bytes = match original {
                 Original::Memory(update) => added.covered(update),
@@ -353,7 +469,8 @@ fn start_commit(
 }
 
 pub(crate) struct Inbox {
-    live: mpsc::Receiver<UpdatesLike>,
+    live: mpsc::UnboundedReceiver<UpdatesLike>,
+    capture: Arc<std::sync::Mutex<Capture>>,
     store: Option<Arc<Store>>,
     baseline: Baseline,
     early: Vec<Vec<u8>>,
@@ -366,9 +483,11 @@ pub(crate) struct Inbox {
 }
 
 impl Inbox {
-    pub(crate) fn new(live: mpsc::Receiver<UpdatesLike>) -> Self {
+    pub(crate) fn new(input: mpsc::Receiver<UpdatesLike>) -> Self {
         let (notify, late) = mpsc::channel(1);
+        let (capture, live) = Capture::start(input, notify.clone());
         Self {
+            capture,
             live,
             commit: None,
             relay: None,
@@ -389,6 +508,20 @@ impl Inbox {
         }
     }
 
+    pub(crate) fn start_relay(&mut self) {
+        let mut source = self.capture.lock().unwrap();
+        // QR and the first account drain may have consumed a prefix.
+        // From here until attach, sent counts only originals for this relay.
+        source.sent = self.live.len();
+        self.relay = Some(Relay::start(
+            std::mem::replace(&mut self.live, mpsc::unbounded_channel().1),
+            source.input.max_capacity().min(1024),
+            self.store.as_ref().unwrap(),
+            self.notify.clone(),
+            std::mem::take(&mut self.baseline),
+        ));
+    }
+
     // Called only for accounts with no checkpoint before the pool started.
     pub(crate) async fn initialize(&mut self, backup: Backup<'_>) -> Result<()> {
         let mut state = backup
@@ -405,6 +538,7 @@ impl Inbox {
         state.qts = initial.qts;
         state.date = initial.date;
         state.seq = initial.seq;
+        self.capture.lock().unwrap().snapshot()?;
         self.baseline.account = initial.pts;
         for _ in 0..self.live.len() {
             let Ok(update) = self.live.try_recv() else {
@@ -418,12 +552,7 @@ impl Inbox {
                 .await
                 .map_err(|_| Error::Store)?;
             self.early.clear();
-            self.relay = Some(Relay::start(
-                std::mem::replace(&mut self.live, mpsc::channel(1).1),
-                store,
-                self.notify.clone(),
-                std::mem::take(&mut self.baseline),
-            ));
+            self.start_relay();
         } else {
             // The synthetic in-memory session has no backing database.
             backup
@@ -480,32 +609,26 @@ impl Inbox {
         if added.is_empty() && self.baseline.account == 0 && self.baseline.channels.is_empty() {
             return Ok(());
         }
-        // Keep the snapshot in the slot until attach succeeds, even if the
-        // transaction or receiver creation is cancelled and listen is retried.
+        if self.store.is_some() && self.relay.is_none() {
+            self.start_relay();
+        }
+        let captured = self.capture.lock().unwrap().snapshot()?;
+        if let (Some(store), Some(relay)) = (&self.store, &self.relay) {
+            relay.wait_for(captured).await?;
+            let heads = Baseline {
+                account: 0,
+                channels: added,
+            };
+            self.commit = Some(start_commit(store, state, heads, relay.clone()));
+            return self.finish_seed().await;
+        }
+
         for _ in 0..self.live.len() {
             let Ok(update) = self.live.try_recv() else {
                 break;
             };
             self.held.push(update);
         }
-        if let Some(store) = &self.store {
-            let relay = self.relay.get_or_insert_with(|| {
-                Relay::start(
-                    std::mem::replace(&mut self.live, mpsc::channel(1).1),
-                    store,
-                    self.notify.clone(),
-                    Baseline::default(),
-                )
-            });
-            let heads = Baseline {
-                account: 0,
-                channels: added,
-            };
-            let buffered = self.held.iter().filter_map(|u| heads.covered(u)).collect();
-            self.commit = Some(start_commit(store, state, buffered, heads, relay.clone()));
-            return self.finish_seed().await;
-        }
-
         // A retry may supply additional channels. Only these channels need
         // another pass over the portion already journaled by an earlier call.
         let changed = !added.is_empty();
@@ -755,15 +878,291 @@ mod tests {
             ..Default::default()
         };
         let full = envelope(vec![
-            deletion(1, 40),
-            channel_deletion(2, 41),
             deletion(3, 42),
+            channel_deletion(2, 41),
+            deletion(1, 40),
         ]);
         let (events, users, chats) = decode(&heads.covered(&full).unwrap()).unwrap();
         assert_eq!((events.len(), users.len(), chats.len()), (2, 1, 1));
         for (index, id) in [1, 3].into_iter().enumerate() {
             assert!(matches!(classify(&events[index].0), Event::Delete {ids,..} if ids==[id]));
         }
+    }
+
+    #[test]
+    fn replay_orders_channel_creation_before_deletion_without_touching_the_original() {
+        let heads = Baseline {
+            account: 0,
+            channels: HashMap::from([(2, 42)]),
+        };
+        let new = types::UpdateNewChannelMessage {
+            message: types::MessageEmpty {
+                id: 7,
+                peer_id: Some(PeerId::channel(2).unwrap().into()),
+            }
+            .into(),
+            pts: 41,
+            pts_count: 1,
+        };
+        let original = envelope(vec![channel_deletion(2, 42), new.into()]);
+        let (events, users, chats) = decode(&heads.covered(&original).unwrap()).unwrap();
+        assert_eq!((events.len(), users.len(), chats.len()), (2, 1, 1));
+        assert!(matches!(classify(&events[0].0), Event::New(m) if m.id() == 7));
+        assert!(matches!(
+            classify(&events[1].0),
+            Event::Delete { ids: [7], .. }
+        ));
+        assert!(matches!(original, UpdatesLike::Updates(Updates::Updates(u))
+            if matches!(u.updates[0], Update::DeleteChannelMessages(_))));
+    }
+
+    #[tokio::test]
+    async fn late_short_edit_at_the_head_is_durable_but_a_newer_edit_is_live_only() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Arc::new(store::open(&root.path().join("edits"), true).await.unwrap());
+        let session = erase(db.clone());
+        let backup = Backup {
+            wire: &Head,
+            session: &*session,
+            retry: Retry::ONCE,
+            account: None,
+        };
+        let (tx, rx) = mpsc::channel(4);
+        let mut inbox = Inbox::durable(rx, db.clone());
+        inbox.initialize(backup).await.unwrap();
+        for pts in [42, 43] {
+            let edit = types::UpdateEditMessage {
+                message: types::MessageEmpty {
+                    id: 7,
+                    peer_id: None,
+                }
+                .into(),
+                pts,
+                pts_count: 1,
+            };
+            tx.try_send(UpdatesLike::Updates(
+                types::UpdateShort {
+                    update: edit.into(),
+                    date: 123,
+                }
+                .into(),
+            ))
+            .unwrap();
+        }
+        let relay = inbox.relay.as_ref().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), relay.wait_for(2))
+            .await
+            .unwrap()
+            .unwrap();
+        let (id, bytes) = db.pending().await.unwrap().unwrap();
+        let batch = decode(&bytes).unwrap();
+        assert!(matches!(&batch.0[0].0, Update::EditMessage(e) if e.pts == 42));
+        db.acknowledge(id).await.unwrap();
+        assert!(db.pending().await.unwrap().is_none());
+    }
+
+    // Model a sender which cannot block on a full updates queue. Keep one
+    // slot free so the test can distinguish progress from possible loss.
+    async fn burst(tx: &mpsc::Sender<UpdatesLike>, event: impl Fn(i32) -> Update) {
+        for id in 1..=1025 {
+            while tx.capacity() <= 1 {
+                tokio::task::yield_now().await;
+            }
+            tx.try_send(envelope(vec![event(id)])).unwrap();
+        }
+    }
+
+    struct BusyHead(mpsc::Sender<UpdatesLike>);
+    impl Wire for BusyHead {
+        fn send(&self, dc: i32, body: Vec<u8>) -> BoxFuture<'_, grammers_client::Result<Vec<u8>>> {
+            Box::pin(async move {
+                burst(&self.0, |id| deletion(id, 42)).await;
+                Head.send(dc, body).await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_runs_during_get_state_and_before_resumed_channel_seed() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Arc::new(store::open(&root.path().join("heads"), true).await.unwrap());
+        let session = erase(db.clone());
+        let (tx, rx) = mpsc::channel(16);
+        let head = BusyHead(tx);
+        let backup = Backup {
+            wire: &head,
+            session: &*session,
+            retry: Retry::ONCE,
+            account: None,
+        };
+        let mut inbox = Inbox::durable(rx, db.clone());
+        let deadline = Duration::from_secs(10);
+        tokio::time::timeout(deadline, inbox.initialize(backup))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(db.updates_state().await.unwrap().pts, 42);
+        let (_, bytes) = db.pending().await.unwrap().unwrap();
+        assert!(matches!(
+            classify(&decode(&bytes).unwrap().0[0].0),
+            Event::Delete { ids: [1], .. }
+        ));
+        // All account rows must already be in the same commit as the head.
+        let mut sql = <sqlx::SqliteConnection as sqlx::Connection>::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(root.path().join("heads/session.sqlite")),
+        )
+        .await
+        .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM startup")
+            .fetch_one(&mut sql)
+            .await
+            .unwrap();
+        assert_eq!(count, 1025);
+        drop(inbox);
+
+        let (tx, rx) = mpsc::channel(16);
+        let mut resumed = Inbox::durable(rx, db.clone());
+        resumed.start_relay();
+        tokio::time::timeout(deadline, async {
+            burst(&tx, |id| channel_deletion(2, id)).await;
+            resumed
+                .seed(backup, &[ChannelState { id: 2, pts: 1025 }])
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM startup")
+            .fetch_one(&mut sql)
+            .await
+            .unwrap();
+        assert_eq!(total - count, 1025);
+        let last: Vec<u8> =
+            sqlx::query_scalar("SELECT envelope FROM startup ORDER BY id DESC LIMIT 1")
+                .fetch_one(&mut sql)
+                .await
+                .unwrap();
+        assert!(
+            matches!(&decode(&last).unwrap().0[0].0, Update::DeleteChannelMessages(d) if d.pts == 1025)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_sender_queue_invalidates_both_sampled_heads_even_after_drain() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Arc::new(store::open(&root.path().join("full"), true).await.unwrap());
+        let session = erase(db.clone());
+        let backup = Backup {
+            wire: &Head,
+            session: &*session,
+            retry: Retry::ONCE,
+            account: None,
+        };
+        let (tx, rx) = mpsc::channel(2);
+        let mut inbox = Inbox::durable(rx, db.clone());
+        for id in 1..=2 {
+            tx.try_send(envelope(vec![deletion(id, 42)])).unwrap();
+        }
+        assert!(matches!(
+            tx.try_send(envelope(vec![deletion(3, 42)])),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tx.capacity() != tx.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            inbox.initialize(backup).await,
+            Err(Error::Stopped)
+        ));
+        assert!(matches!(
+            inbox.seed(backup, &[ChannelState { id: 2, pts: 42 }]).await,
+            Err(Error::Stopped)
+        ));
+        let state = db.updates_state().await.unwrap();
+        assert_eq!(state.pts, 0);
+        assert!(state.channels.is_empty());
+    }
+
+    #[tokio::test]
+    async fn retry_drains_a_burst_without_releasing_any_original_ahead_of_the_write() {
+        use sqlx::Connection;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("retry");
+        let db = Arc::new(store::open(&dir, true).await.unwrap());
+        let session = erase(db.clone());
+        let backup = Backup {
+            wire: &Head,
+            session: &*session,
+            retry: Retry::ONCE,
+            account: None,
+        };
+        let (tx, rx) = mpsc::channel(1024);
+        let mut inbox = Inbox::durable(rx, db.clone());
+        inbox.initialize(backup).await.unwrap();
+        let mut sql = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("session.sqlite")),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER blocked BEFORE INSERT ON startup BEGIN SELECT RAISE(ABORT,'test'); END",
+        )
+        .execute(&mut sql)
+        .await
+        .unwrap();
+        let (send, mut receive) = mpsc::channel(1);
+        let relay = inbox.relay.take().unwrap();
+        let forward = tokio::spawn(relay.forward(send, Arc::downgrade(&db), inbox.notify.clone()));
+        let deadline = Duration::from_secs(10);
+        tx.try_send(envelope(vec![deletion(0, 42)])).unwrap();
+        assert!(matches!(
+            tokio::time::timeout(deadline, inbox.late.recv())
+                .await
+                .unwrap(),
+            Some(Err(Error::Store))
+        ));
+        tokio::time::timeout(
+            deadline,
+            burst(&tx, |id| deletion(id, if id == 1025 { 42 } else { 43 })),
+        )
+        .await
+        .unwrap();
+        drop(tx);
+        assert!(matches!(
+            receive.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(db.pending().await.unwrap().is_none());
+        sqlx::query("DROP TRIGGER blocked")
+            .execute(&mut sql)
+            .await
+            .unwrap();
+        tokio::time::timeout(deadline, async {
+            for id in 0..=1025 {
+                let Some(UpdatesLike::Updates(Updates::Updates(u))) = receive.recv().await else {
+                    panic!("expected original")
+                };
+                assert!(
+                    matches!(classify(&u.updates[0]), Event::Delete { ids, .. } if ids == [id])
+                );
+            }
+            forward.await.unwrap();
+        })
+        .await
+        .unwrap();
+        for expected in [0, 1025] {
+            let (id, bytes) = db.pending().await.unwrap().unwrap();
+            assert!(
+                matches!(classify(&decode(&bytes).unwrap().0[0].0), Event::Delete { ids, .. } if ids == [expected])
+            );
+            db.acknowledge(id).await.unwrap();
+        }
+        assert!(db.pending().await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -851,7 +1250,7 @@ mod tests {
                 retry: Retry::ONCE,
                 account: None,
             };
-            let (tx, rx) = mpsc::channel(1);
+            let (tx, rx) = mpsc::channel(2);
             let mut inbox = Inbox::durable(rx, db);
             tx.try_send(envelope(vec![
                 deletion(1, 42),
@@ -866,7 +1265,8 @@ mod tests {
             ];
             inbox.seed(backup, &channels).await.unwrap();
             inbox.seed(backup, &channels).await.unwrap();
-            assert_eq!(inbox.held.len(), 1);
+            let relay = inbox.relay.as_ref().unwrap();
+            assert_eq!(relay.intake.lock().await.queue.len(), 1);
         }
         let db = store::open(&dir, false).await.unwrap();
         assert_eq!(
@@ -961,14 +1361,9 @@ mod tests {
             account: 0,
             channels: HashMap::from([(2, 4)]),
         };
-        let relay = Relay::start(
-            std::mem::replace(&mut inbox.live, mpsc::channel(1).1),
-            &db,
-            inbox.notify.clone(),
-            Baseline::default(),
-        );
-        inbox.relay = Some(relay.clone());
-        inbox.commit = Some(start_commit(&db, state, vec![], heads, relay));
+        inbox.start_relay();
+        let relay = inbox.relay.as_ref().unwrap().clone();
+        inbox.commit = Some(start_commit(&db, state, heads, relay));
         tokio::time::timeout(Duration::from_secs(5), async {
             while !inbox.commit.as_ref().unwrap().is_finished() {
                 tokio::task::yield_now().await;
@@ -1103,11 +1498,16 @@ mod tests {
             retry: Retry::ONCE,
             account: None,
         };
-        let (tx, rx) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(4);
         let mut inbox = Inbox::durable(rx, db.clone());
         inbox.initialize(backup).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            tx.send(envelope(vec![deletion(1, 43)])).await.unwrap();
+            for id in 1..=4 {
+                tx.send(envelope(vec![deletion(id, 43)])).await.unwrap();
+                while tx.capacity() != tx.max_capacity() {
+                    tokio::task::yield_now().await;
+                }
+            }
             tx.send(envelope(vec![channel_deletion(2, 4)]))
                 .await
                 .unwrap();
@@ -1120,7 +1520,7 @@ mod tests {
         inbox.seed(backup, &channels).await.unwrap();
         inbox.seed(backup, &channels).await.unwrap();
         assert!(matches!(
-            inbox.relay.as_ref().unwrap().intake.lock().await.queue[1],
+            inbox.relay.as_ref().unwrap().intake.lock().await.queue[4],
             Original::Spilled(_)
         ));
         let (account, _) = db.pending().await.unwrap().unwrap();
