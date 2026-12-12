@@ -113,7 +113,7 @@ async fn valid_cookie(state: &Shared, headers: &HeaderMap) -> bool {
         sqlx::query_as::<_, (String, String, f64)>(
             "SELECT role, username, created_at FROM viewer_sessions WHERE token = $1",
         )
-        .bind(token)
+        .bind(ta_scope::viewer_session_id(token))
         .fetch_optional(pool)
         .await
     });

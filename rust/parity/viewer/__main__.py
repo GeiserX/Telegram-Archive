@@ -18,6 +18,7 @@ from pathlib import Path
 from . import postgres
 from .provider import provider
 from .scenarios import ASSETS, CALLBACK, DOCS, EPOCH, full_scenarios, scenarios
+from .v10_shapes import expected_response
 from .wire import Peer, compare
 
 PYTHON = [sys.executable, "-m", "rust.parity.viewer.reference"]
@@ -197,6 +198,8 @@ def exercise(root, scenario, suite, candidate, password, key, seen, passed, verb
             try:
                 left = peers[0].step(case)
                 right = peers[1].step(case)
+                if candidate != PYTHON:
+                    left = expected_response(case.method, case.url, left)
                 compare(left, right)
             except Exception as error:
                 raise AssertionError(f"{case.method} {case.url} ({case.status}) {error}") from error

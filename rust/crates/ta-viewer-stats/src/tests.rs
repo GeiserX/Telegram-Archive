@@ -480,9 +480,17 @@ async fn notifications_require_a_current_cookie_when_password_auth_is_on() {
         )
     });
     let app = routes(db.clone(), config);
-    sqlx::query("INSERT INTO viewer_sessions (token,username,role,created_at,last_accessed) VALUES
-        ('fresh','sample','viewer',$1,$1),('stale','sample','viewer',0,$1),('old','past','master',$1,$1)")
-        .bind(Utc::now().timestamp() as f64).execute(pool(&db)).await.unwrap();
+    sqlx::query(
+        "INSERT INTO viewer_sessions (token,username,role,created_at,last_accessed) VALUES
+        ($2,'sample','viewer',$1,$1),($3,'sample','viewer',0,$1),($4,'past','master',$1,$1)",
+    )
+    .bind(Utc::now().timestamp() as f64)
+    .bind(ta_scope::viewer_session_id("fresh"))
+    .bind(ta_scope::viewer_session_id("stale"))
+    .bind(ta_scope::viewer_session_id("old"))
+    .execute(pool(&db))
+    .await
+    .unwrap();
     for cookie in [
         "",
         "viewer_auth=missing",

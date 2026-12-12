@@ -92,7 +92,7 @@ impl Identity {
                 .filter_map(|v| v.to_str().ok())
                 .flat_map(|s| s.split(';'))
                 .find_map(|s| s.trim().strip_prefix("viewer_auth="))
-                .map(String::from)
+                .map(ta_scope::viewer_session_id)
         };
         Self { user, session }
     }

@@ -14,6 +14,7 @@ from pathlib import Path
 from . import __main__ as driver
 from . import postgres
 from .scenarios import SOCKET, Case, scenarios
+from .v10_shapes import expected_v10_frame
 from .wire import Peer
 
 
@@ -72,9 +73,15 @@ def exercise(stack, root, create, name, command, password, key):
     publish({"id": 10, "text": "aborted"}, commit=False)
     frames = []
     for message in ({"id": 11, "text": "Les arbres d'été 🌳"}, {"id": 12, "text": "second"}):
+        # Pin both the 9.x event and the 10.0 wire types on a real NOTIFY.
+        message.update(date="2026-01-02T03:04:05.500000", is_outgoing=0, is_pinned=1, edit_hide=None)
         publish(message)
         frame = peer.receive("new_message")
-        if frame != {"type": "new_message", "chat_ref": "sample-room", "message": message}:
+        expected = {"type": "new_message", "chat_ref": "sample-room", "message": message}
+        if name == "candidate":
+            expected = expected_v10_frame(expected)
+        # Python's ordinary equality considers 1 and True equivalent.
+        if json.dumps(frame, sort_keys=True) != json.dumps(expected, sort_keys=True):
             raise AssertionError(f"{name} emitted an unexpected notification: {frame!r}")
         frames.append(frame)
     # An imported message is visible in history but has no live notification.
@@ -130,7 +137,7 @@ def main():
         driver.prepare(root / "postgresql", False, create)
         reference = exercise(stack, root, create, "reference", driver.PYTHON, password, key)
         actual = exercise(stack, root, create, "candidate", candidate, password, key)
-        if reference != actual:
+        if [expected_v10_frame(frame) for frame in reference] != actual:
             raise AssertionError("PostgreSQL delivery differs from Python")
         print(
             "PostgreSQL delivery matched for two committed messages, one rollback, one quiet row and 50 ordered edits"
