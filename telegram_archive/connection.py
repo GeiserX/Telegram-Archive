@@ -147,6 +147,10 @@ def copy_live_session(source: str, target: str) -> None:
     if not os.path.isfile(source):
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), source)
     target = os_real_path(target)
+    # A target that is the source itself (a symlink, a hard link, another name)
+    # would be replaced under the open connection. shutil.copy2 refused it too.
+    if os.path.exists(target) and os.path.samefile(source, target):
+        raise shutil.SameFileError(f"{source!r} and {target!r} are the same file")
     target_dir = os.path.dirname(target)
     # A short fixed prefix: the target name may already be near the name limit.
     fd, tmp = tempfile.mkstemp(prefix=".tg-session-copy-", suffix=".tmp", dir=target_dir)

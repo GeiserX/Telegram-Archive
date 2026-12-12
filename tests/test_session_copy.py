@@ -5,6 +5,7 @@ copy loses data in two ways. These tests cover both, with synthetic data only.
 """
 
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -144,6 +145,65 @@ def test_a_path_through_a_symlink_and_dotdot_copies_the_file_the_os_opens(tmp_pa
 
     assert _rows(target) == truth
     leftovers = [name for name in os.listdir(tmp_path) + os.listdir(tmp_path / "other") if name.endswith(".tmp")]
+    assert leftovers == []
+
+
+def _link_file(link, target):
+    """A file symlink; on Windows without the symlink right, a hard link."""
+    try:
+        os.symlink(target, link)
+    except OSError:
+        if os.name != "nt":
+            raise
+        os.link(target, link)
+
+
+def test_a_target_that_is_the_live_session_refuses_and_loses_nothing(tmp_path):
+    live = str(tmp_path / "account.session")
+    holder = _make_live_session(live)
+    try:
+        backup = str(tmp_path / "account.session.bak")
+        _link_file(backup, live)
+
+        try:
+            copy_live_session(live, backup)
+        except shutil.SameFileError:
+            refused = True
+        else:
+            refused = False
+
+        # The holder still writes the file everyone else opens. A checkpoint
+        # moves the commit from -wal into the database file the holder has open.
+        holder.execute("INSERT INTO sessions VALUES (4, ?)", (FAKE_KEY,))
+        holder.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        holder.close()
+    assert [r[0] for r in _rows(live)] == [2, 4]
+    assert refused
+    assert [name for name in os.listdir(tmp_path) if name.endswith(".tmp")] == []
+
+
+def test_a_target_symlink_gets_the_copy_at_its_file_and_stays_a_link(tmp_path):
+    live = str(tmp_path / "account.session")
+    holder = _make_live_session(live)
+    try:
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        real_backup = elsewhere / "real.bak"
+        real_backup.write_bytes(b"an older backup")
+        backup = str(tmp_path / "account.session.bak")
+        try:
+            os.symlink(str(real_backup), backup)
+        except OSError as e:
+            pytest.skip(f"this user cannot create a file symlink here: {e}")
+
+        copy_live_session(live, backup)
+
+        assert os.path.islink(backup)
+        assert _rows(str(real_backup)) == [(2, FAKE_KEY)]
+    finally:
+        holder.close()
+    leftovers = [name for name in os.listdir(tmp_path) + os.listdir(elsewhere) if name.endswith(".tmp")]
     assert leftovers == []
 
 
