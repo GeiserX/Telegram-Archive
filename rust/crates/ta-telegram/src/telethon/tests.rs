@@ -698,6 +698,11 @@ async fn a_failed_discard_moves_nothing_and_reports_it() {
     drop(store::open(&dir, true).await.unwrap());
     // No room for the private holder beside the store.
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::create_dir(parent.join("probe")).is_ok() {
+        // Root ignores the mode, so this failure cannot be staged here.
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
     let result = discard(&dir);
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(result.is_err());

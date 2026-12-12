@@ -128,6 +128,14 @@ impl fmt::Debug for Config {
 
 // Lexical abspath, including for paths that do not exist yet. Session names
 // are joined later and deliberately take no part in path normalization.
+// 9.x appends `.session` to the name as a string, so `name/` would put the
+// Telethon file inside a directory and no store path could sit beside it.
+pub(crate) const SEPARATOR: &str = "must not end with a path separator";
+
+pub(crate) fn ends_in_separator(name: &str) -> bool {
+    name.chars().last().is_some_and(std::path::is_separator)
+}
+
 fn absolute(path: impl AsRef<Path>) -> Result<PathBuf> {
     let mut out = PathBuf::new();
     for part in std::env::current_dir()?.join(path).components() {
@@ -215,6 +223,9 @@ impl Config {
             .get("SESSION_NAME")
             .unwrap_or("telegram_backup")
             .to_owned();
+        if ends_in_separator(&session_name) {
+            return Err(ConfigError::invalid("SESSION_NAME", SEPARATOR));
+        }
         let telegram_proxy = TelegramProxy::parse(env)?;
         let telegram_device_model = match env.trimmed("TELEGRAM_DEVICE_MODEL") {
             "" => "Telegram Archive",

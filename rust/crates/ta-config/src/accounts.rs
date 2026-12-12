@@ -128,6 +128,9 @@ pub(crate) fn parse_accounts(
                     format!("telegram_backup_account{index}")
                 }
             });
+        if crate::ends_in_separator(&session_name) {
+            return Err(ConfigError::invalid(name("SESSION_NAME"), crate::SEPARATOR));
+        }
         // Telethon reads `x` and `x.session` as one file, and the native
         // store drops the suffix the same way, so they are one session.
         // The same rule as ta-telegram's `telethon::store_dir`.
