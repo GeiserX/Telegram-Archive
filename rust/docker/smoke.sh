@@ -410,7 +410,7 @@ PY
 compare_inventory() {
     local actual
     actual=$(archive inventory)
-    diff -u <<< "$1" <(printf '%s\n' "$actual")
+    diff -u <(printf '%s\n' "$1") <(printf '%s\n' "$actual")
 }
 
 # Optional arguments after the mode replace the image command.
