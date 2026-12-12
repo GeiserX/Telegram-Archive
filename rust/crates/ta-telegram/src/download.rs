@@ -114,9 +114,14 @@ impl Backup<'_> {
         file.flush().await?;
         file.sync_all().await?;
         drop(file);
-        publish(temp, destination, bytes, rename_new, |path| {
-            std::fs::remove_file(path)
-        })
+        publish(
+            temp,
+            destination,
+            bytes,
+            rename_new,
+            |path| std::fs::remove_file(path),
+            sync_directory,
+        )
     }
 
     // An iterator can consume its request on failure. Start each attempt
@@ -151,11 +156,17 @@ fn publish(
     bytes: u64,
     rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
     unlink: impl FnOnce(&Path) -> std::io::Result<()>,
+    sync: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<FileOutcome> {
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     // A no-replace rename also works on filesystems without hard links (e.g. VFAT).
     let result = match rename(&temp, destination) {
         Ok(()) => {
             temp.disable_cleanup(true);
+            sync(parent)?;
             return Ok(FileOutcome::Saved { bytes });
         }
         Err(e) if e.kind() == ErrorKind::Unsupported => std::fs::hard_link(&temp, destination),
@@ -172,7 +183,22 @@ fn publish(
         return Err(Error::CleanupPending(temp));
     }
     temp.disable_cleanup(true);
+    if matches!(outcome, FileOutcome::Saved { .. }) {
+        sync(parent)?;
+    }
     Ok(outcome)
+}
+
+// Syncing the staged file does not persist its name in the directory.
+#[cfg(unix)]
+fn sync_directory(parent: &Path) -> std::io::Result<()> {
+    std::fs::File::open(parent)?.sync_all()
+}
+
+// The standard library has no portable directory flush operation.
+#[cfg(not(unix))]
+fn sync_directory(_: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -223,6 +249,7 @@ fn publication_saves_once_and_preserves_the_winner() {
                     assert!(path.exists(), "rename already consumed the staging path");
                     std::fs::remove_file(path)
                 },
+                sync_directory,
             )
             .unwrap();
             assert!(attempted_rename);
@@ -230,6 +257,41 @@ fn publication_saves_once_and_preserves_the_winner() {
             assert!(!staging.exists());
             assert_eq!(std::fs::read(&dest).unwrap(), b"first");
         }
+    }
+}
+
+#[test]
+fn publication_requires_a_durable_directory_entry() {
+    for force_link in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("complete");
+        let temp = NamedTempFile::new_in(dir.path()).unwrap().into_temp_path();
+        std::fs::write(&temp, b"first").unwrap();
+        let staging = temp.to_path_buf();
+        let mut attempted_sync = false;
+        let result = publish(
+            temp,
+            &dest,
+            5,
+            |from, to| {
+                if force_link {
+                    Err(ErrorKind::Unsupported.into())
+                } else {
+                    std::fs::rename(from, to)
+                }
+            },
+            |path| std::fs::remove_file(path),
+            |parent| {
+                assert_eq!(parent, dir.path());
+                assert!(!staging.exists());
+                assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+                attempted_sync = true;
+                Err(ErrorKind::PermissionDenied.into())
+            },
+        );
+        assert!(attempted_sync);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"first");
     }
 }
 
@@ -249,6 +311,7 @@ fn publication_retains_cleanup_on_unlink_failure_and_never_replaces() {
             5,
             |_, _| Err(ErrorKind::Unsupported.into()),
             |_| Err(ErrorKind::PermissionDenied.into()),
+            sync_directory,
         );
         assert!(matches!(result, Err(Error::CleanupPending(_))));
         assert!(staging.exists());
