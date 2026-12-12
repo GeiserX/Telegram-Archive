@@ -3,11 +3,14 @@
 //! by help.getCdnConfig. Use a disposable sender with its own key exchange.
 use super::{Backup, CdnFile, Error, GetCdnFile, Options, Reader, Result, tl};
 use crate::mtproxy::{Bridge, Padded};
-use grammers_client::sender::{Sender, ServerAddr};
+use grammers_client::{
+    InvocationError,
+    sender::{Sender, ServerAddr},
+};
 use grammers_crypto as crypto;
 use grammers_mtproto::{
     mtp::{Encrypted, Plain},
-    transport::{Abridged, Transport},
+    transport::{Abridged, Error as TransportError, Transport},
 };
 use num_bigint::BigUint;
 use rsa::{
@@ -104,7 +107,11 @@ impl<'a> Connection<'a> {
         let address = self.address;
         if let Some(bridge) = &self.bridge {
             return (
-                Box::new(Padded),
+                if bridge.padded {
+                    Box::new(Padded)
+                } else {
+                    Box::new(Abridged::new())
+                },
                 ServerAddr::Proxied {
                     address,
                     proxy: bridge.url.clone(),
@@ -203,7 +210,7 @@ impl Reader for Connection<'_> {
     async fn get(&mut self, request: GetCdnFile) -> Result<CdnFile> {
         // A timeout drops the in-flight sender. Never reuse an interrupted stream.
         let (sender, result) = if let Some(mut sender) = self.sender.take() {
-            let reply = sender.invoke(&request).await?;
+            let reply = sender.invoke(&request).await.map_err(page_error)?;
             (sender, reply)
         } else {
             let mut sender = self.connect().await?;
@@ -222,11 +229,23 @@ impl Reader for Connection<'_> {
                     query: request,
                 },
             };
-            let reply = sender.invoke(&init).await?;
+            let reply = sender.invoke(&init).await.map_err(page_error)?;
             (sender, reply)
         };
         self.sender = Some(sender);
         Ok(result)
+    }
+}
+
+// A CDN may discard its auth key mid-download and answer with transport
+// status 404. The sender slot is already empty, so the bounded page retry
+// reconnects with a new key at the same offset. Other failures stay fatal.
+fn page_error(error: InvocationError) -> Error {
+    match error {
+        InvocationError::Transport(TransportError::BadStatus { status: 404 }) => {
+            Error::Disconnected
+        }
+        error => error.into(),
     }
 }
 
@@ -398,6 +417,29 @@ mod tests {
         let pem = key.to_pkcs1_pem(LineEnding::LF).unwrap();
         let (fp, _) = public_key(&pem).unwrap();
         assert_eq!(fp, 2_265_901_369_017_291_202);
+    }
+
+    #[test]
+    fn only_a_discarded_cdn_key_becomes_a_retryable_disconnect() {
+        let status = |status| InvocationError::Transport(TransportError::BadStatus { status });
+        assert!(matches!(page_error(status(404)), Error::Disconnected));
+        for other in [403, 429, 444] {
+            assert!(matches!(page_error(status(other)), Error::Protocol));
+        }
+        assert!(matches!(
+            page_error(InvocationError::Transport(TransportError::BadLen {
+                got: 3
+            })),
+            Error::Protocol
+        ));
+        let rpc = InvocationError::Rpc(
+            t::RpcError {
+                error_code: 400,
+                error_message: "FILE_TOKEN_INVALID".into(),
+            }
+            .into(),
+        );
+        assert!(matches!(page_error(rpc), Error::Rpc { code: 400, .. }));
     }
 
     #[test]

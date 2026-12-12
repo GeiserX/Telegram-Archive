@@ -38,7 +38,7 @@ impl Wire for Script {
     }
 }
 
-fn rpc(code: i32, name: &str) -> Reply {
+pub(super) fn rpc(code: i32, name: &str) -> Reply {
     Err(InvocationError::Rpc(
         t::RpcError {
             error_code: code,
@@ -448,6 +448,75 @@ async fn opted_in_redirect_rejects_a_regular_route_without_publishing_the_prefix
             .iter()
             .all(|(dc, _)| *dc == session.home_dc_id().unwrap())
     );
+}
+
+#[tokio::test]
+async fn origin_resume_keeps_the_trusted_prefix_up_to_a_page_boundary() {
+    let n = CHUNK as u64;
+    for (verified, expected) in [(0, 0), (n - 1, 0), (n, n), (n + 4096, n)] {
+        let staged = tempfile::NamedTempFile::new().unwrap();
+        let mut file = Staging::from_std(staged.reopen().unwrap());
+        // Unverified CDN bytes past the verified offset must not survive.
+        file.write_all(&vec![9; (verified + 100) as usize])
+            .await
+            .unwrap();
+        assert_eq!(origin_resume(&mut file, verified).await.unwrap(), expected);
+        file.write_all(b"origin").await.unwrap();
+        file.flush().await.unwrap();
+        let data = fs::read(staged.path()).unwrap();
+        assert_eq!(data.len() as u64, expected + 6);
+        assert!(data[..expected as usize].iter().all(|&b| b == 9));
+        assert_eq!(&data[expected as usize..], b"origin");
+    }
+}
+
+#[tokio::test]
+async fn map_file_of_exactly_four_mib_is_accepted() {
+    let session = erase(Arc::new(MemorySession::default()));
+    let wire = Script::default();
+    let backup = Backup {
+        wire: &wire,
+        session: &*session,
+        retry: Retry::ONCE,
+        account: None,
+    };
+    let point = t::InputWebFileGeoPointLocation {
+        geo_point: e::InputGeoPoint::Empty,
+        access_hash: 0,
+        w: 320,
+        h: 240,
+        zoom: 15,
+        scale: 2,
+    };
+    let max = 4 * MIB as i32;
+    let web = |size| -> Reply {
+        Ok(e::upload::WebFile::File(t::upload::WebFile {
+            size,
+            mime_type: "image/png".into(),
+            file_type: e::storage::FileType::FilePng,
+            mtime: 0,
+            bytes: vec![1; CHUNK as usize],
+        })
+        .to_bytes())
+    };
+    wire.replies
+        .lock()
+        .unwrap()
+        .extend([web(max), web(max), web(max + 1)]);
+    assert_eq!(backup.map_chunk(4, &point, 0).await.unwrap().size, max);
+    assert_eq!(
+        backup
+            .map_chunk(4, &point, max - CHUNK)
+            .await
+            .unwrap()
+            .bytes
+            .len(),
+        CHUNK as usize
+    );
+    assert!(matches!(
+        backup.map_chunk(4, &point, 0).await,
+        Err(Error::Size)
+    ));
 }
 
 #[tokio::test(start_paused = true)]

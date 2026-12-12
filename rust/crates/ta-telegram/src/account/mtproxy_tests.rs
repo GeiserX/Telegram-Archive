@@ -103,3 +103,65 @@ async fn account_pool_reconnects_through_mtproxy_and_never_dials_dc() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn configured_socks_keeps_literal_delimiters_and_unicode() {
+    let endpoint = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target: std::net::SocketAddr = "192.0.2.1:443".parse().unwrap();
+    let options = Options::new(1)
+        .with_proxy(&ta_config::TelegramProxy::Socks5 {
+            addr: "127.0.0.1".into(),
+            port: endpoint.local_addr().unwrap().port(),
+            rdns: false,
+            auth: Some(("sample@host".into(), "a/λ%40:b".into())),
+        })
+        .unwrap();
+    assert!(options.proxy_url.is_none());
+    assert!(options.params(None).is_err());
+    let bridge = options
+        .bridge(move |addr| (addr == target).then_some(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!bridge.padded);
+    let url = url::Url::parse(&options.params(Some(&bridge)).unwrap().proxy_url.unwrap()).unwrap();
+    let connect = tokio_socks::tcp::Socks5Stream::connect_with_password(
+        ("127.0.0.1", url.port().unwrap()),
+        target,
+        url.username(),
+        url.password().unwrap(),
+    );
+    let peer = async {
+        let (mut stream, _) = endpoint.accept().await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 5);
+        let count = stream.read_u8().await.unwrap();
+        let mut offered = vec![0; count.into()];
+        stream.read_exact(&mut offered).await.unwrap();
+        assert!(offered.contains(&2));
+        stream.write_all(&[5, 2]).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 1);
+        for expected in ["sample@host", "a/λ%40:b"] {
+            let len = stream.read_u8().await.unwrap();
+            let mut field = vec![0; len.into()];
+            stream.read_exact(&mut field).await.unwrap();
+            assert_eq!(field, expected.as_bytes());
+        }
+        stream.write_all(&[1, 0]).await.unwrap();
+        let mut request = [0; 10];
+        stream.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, [5, 1, 0, 1, 192, 0, 2, 1, 1, 187]);
+        stream
+            .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        stream.write_all(b"ok").await.unwrap();
+    };
+    timeout(Duration::from_secs(5), async {
+        let (conn, ()) = tokio::join!(connect, peer);
+        let mut bytes = [0; 2];
+        conn.unwrap().read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ok");
+    })
+    .await
+    .unwrap();
+}

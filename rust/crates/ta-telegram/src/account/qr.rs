@@ -56,12 +56,16 @@ impl Account {
             .await?
         };
         if let Finish::Password = finish {
-            let info: tl::types::account::Password = account
-                .client
-                .invoke(&tl::functions::account::GetPassword {})
-                .await
-                .map_err(Error::from)?
-                .into();
+            let info: tl::types::account::Password = timeout(
+                Duration::from_secs(60),
+                account
+                    .client
+                    .invoke(&tl::functions::account::GetPassword {}),
+            )
+            .await
+            .map_err(|_| Error::Disconnected)?
+            .map_err(Error::from)?
+            .into();
             if matches!(
                 info.current_algo,
                 None | Some(tl::enums::PasswordKdfAlgo::Unknown)
