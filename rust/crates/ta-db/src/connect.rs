@@ -6,13 +6,12 @@ use sqlx::{
 };
 use std::{str::FromStr, time::Duration};
 
-fn busy_timeout(raw: &str) -> Duration {
-    let secs = raw
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|s| s.is_finite() && *s > 0.0)
-        .unwrap_or(60.0);
+fn busy_timeout(seconds: f64) -> Duration {
+    let secs = if seconds.is_finite() && seconds > 0.0 {
+        seconds
+    } else {
+        60.0
+    };
     Duration::from_millis((secs * 1000.0).clamp(1.0, i32::MAX as f64) as u64)
 }
 
@@ -20,9 +19,14 @@ fn busy_timeout(raw: &str) -> Duration {
 /// sqlite:///name is relative and sqlite:////dir/name is absolute. For a
 /// viewer that must never create a file, specify ?mode=ro.
 pub async fn connect(url: &str) -> Result<Database> {
+    let timeout = std::env::var("DATABASE_TIMEOUT").unwrap_or_default();
+    with_timeout(url, timeout.trim().parse().unwrap_or(60.0)).await
+}
+
+pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
     let (scheme, rest) = url.split_once(':').ok_or(Error::InvalidUrl)?;
     let db = match scheme {
-        "sqlite" | "sqlite+aiosqlite" => sqlite(rest).await,
+        "sqlite" | "sqlite+aiosqlite" => sqlite(rest, timeout).await,
         "postgres" | "postgresql" | "postgresql+asyncpg" | "postgres+asyncpg"
             if rest.starts_with("//") =>
         {
@@ -53,7 +57,7 @@ pub async fn connect(url: &str) -> Result<Database> {
     Ok(db)
 }
 
-async fn sqlite(rest: &str) -> Result<Database> {
+async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
     let target = rest
         .strip_prefix("///")
         .or_else(|| rest.strip_prefix("//"))
@@ -65,9 +69,7 @@ async fn sqlite(rest: &str) -> Result<Database> {
     let mut options = SqliteConnectOptions::from_str(target)
         .map_err(|_| Error::InvalidUrl)?
         .disable_statement_logging()
-        .busy_timeout(busy_timeout(
-            &std::env::var("DATABASE_TIMEOUT").unwrap_or_default(),
-        ))
+        .busy_timeout(busy_timeout(timeout))
         .synchronous(SqliteSynchronous::Normal)
         .pragma("cache_size", "-64000");
     // SQLx already implements explicit modes. Never override mode=rw/ro
@@ -80,7 +82,7 @@ async fn sqlite(rest: &str) -> Result<Database> {
                 memory |= value == "memory";
                 create &= value == "rwc";
             }
-            "immutable" => create = false,
+            "immutable" if matches!(value.as_ref(), "1" | "true") => create = false,
             _ => {}
         }
     }
@@ -114,10 +116,10 @@ mod tests {
 
     #[test]
     fn timeout_is_positive_and_fits_sqlite() {
-        for raw in ["NaN", "inf", "0", "-1", ""] {
+        for raw in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
             assert_eq!(busy_timeout(raw), Duration::from_secs(60));
         }
-        assert_eq!(busy_timeout("0.0001").as_millis(), 1);
-        assert_eq!(busy_timeout("1e300").as_millis(), i32::MAX as u128);
+        assert_eq!(busy_timeout(0.0001).as_millis(), 1);
+        assert_eq!(busy_timeout(1e300).as_millis(), i32::MAX as u128);
     }
 }

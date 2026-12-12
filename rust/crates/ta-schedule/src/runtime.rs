@@ -235,24 +235,23 @@ struct Runtime<'a, J> {
 }
 
 impl<J: BackupJobs> Runtime<'_, J> {
-    async fn resolve(&self) -> JobResult {
+    async fn resolve(&self) {
         let _guard = self.resolving.lock().await;
         for entry in &self.entries {
             if entry.row.get().is_none() && self.jobs.connection(entry.index).identified {
-                let id = self
-                    .jobs
-                    .resolve_row(entry.index)
-                    .await
-                    .inspect_err(|_| self.jobs.event(Event::ResolutionFailed(entry.index)))?;
-                entry.row.get_or_init(|| id);
+                match self.jobs.resolve_row(entry.index).await {
+                    Ok(id) => {
+                        entry.row.get_or_init(|| id);
+                    }
+                    Err(_) => self.jobs.event(Event::ResolutionFailed(entry.index)),
+                }
             }
         }
-        Ok(())
     }
 
     async fn resolved(&self, entry: &Entry) -> JobResult<Account> {
         if entry.row.get().is_none() {
-            self.resolve().await?;
+            self.resolve().await;
         }
         entry.account().ok_or(JobError)
     }
@@ -407,7 +406,7 @@ impl<J: BackupJobs> Runtime<'_, J> {
             }
         }
         // Startup database failure is retried at each unresolved use.
-        let _ = self.resolve().await;
+        self.resolve().await;
         tokio::join!(biased; self.scheduled(now), async {
             self.listeners(false).await;
             tokio::join!(biased; self.drains(), self.watchdog());

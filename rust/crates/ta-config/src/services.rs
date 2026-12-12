@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv6Addr;
 
 use crate::env::{Env, csv, integer};
-use crate::{ConfigError, Ids, Result};
+use crate::{Ids, Result};
 
 // Config checks scheme and hostname only. Leave port, path and query parsing
 // to the HTTP client, and never include an endpoint in a diagnostic.
@@ -61,8 +61,9 @@ impl EventWebhook {
             body_template: env.raw("EVENT_WEBHOOK_BODY_TEMPLATE").into(),
         };
         if hook.enabled {
-            let valid_url = http_url(&hook.url)
-                .map_err(|_| ConfigError::invalid("EVENT_WEBHOOK_URL", "invalid bracketed host"))?;
+            // Follow the documented warning policy even for malformed IPv6,
+            // which can raise before Python's usual validation runs.
+            let valid_url = http_url(&hook.url).unwrap_or(false);
             if let Err(warning) = hook.validate(env, valid_url) {
                 warnings.push(warning);
                 hook.enabled = false;

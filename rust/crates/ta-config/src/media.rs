@@ -1,7 +1,6 @@
 use crate::env::{Env, csv};
 use crate::{ConfigError, Result};
 use std::collections::BTreeSet;
-use std::path::Path;
 
 #[derive(Clone)]
 pub struct MediaConfig {
@@ -141,8 +140,13 @@ impl MediaConfig {
                     .contains(&normalize_mime(m))
             })
             || file_name
-                .and_then(|f| Path::new(f).extension())
-                .and_then(|e| e.to_str())
+                .and_then(|f| {
+                    f.rsplit('/')
+                        .next()?
+                        .trim_start_matches('.')
+                        .rsplit_once('.')
+                })
+                .map(|(_, extension)| extension)
                 .is_some_and(|e| {
                     self.download_document_mime_extensions
                         .contains(&format!(".{}", e.to_lowercase()))

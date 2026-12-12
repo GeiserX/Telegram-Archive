@@ -18,7 +18,9 @@ async fn open_viewer(url: &str) -> Result<Database> {
 
 `connect(url)` and `migrate(&db)` are also available as free functions.
 Match `Database::Sqlite(pool)` or `Database::Postgres(pool)` for typed queries.
-Pass the resolved URL explicitly. SQLite follows Python URL conventions,
+Applications that use dotenv should pass the resolved configuration to
+`Database::from_config(&config)` to preserve backend selection and timeout.
+Use `Database::connect` for explicit URLs. SQLite follows Python URL conventions,
 including `sqlite:///relative.db`, `sqlite:////absolute.db`, `sqlite::memory:`
 and the `sqlite+aiosqlite` scheme. PostgreSQL accepts `postgres` or `postgresql`
 with an optional `+asyncpg` suffix and SQLx connection parameters.

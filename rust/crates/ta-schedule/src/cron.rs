@@ -50,10 +50,15 @@ impl Field {
         let mut out = Self::default();
         let error = || CronError::Invalid(field);
         let number = |s: &str| {
-            if !s.bytes().all(|c| c.is_ascii_digit()) {
+            if s.is_empty() {
                 return Err(error());
             }
-            s.parse::<u32>().map_err(|_| error())
+            s.chars().try_fold(0u32, |acc, c| {
+                let digit = decimal(c).ok_or_else(error)?;
+                acc.checked_mul(10)
+                    .and_then(|n| n.checked_add(digit))
+                    .ok_or_else(error)
+            })
         };
         for item in raw.split(',') {
             let lower = item.to_ascii_lowercase();
@@ -100,7 +105,7 @@ impl Field {
             if first < min
                 || last > max
                 || first > last
-                || step.is_some_and(|n| n == 0 || n > last - first)
+                || step.is_some_and(|n| n == 0 || n > (if last == 0 { max } else { last }) - first)
             {
                 return Err(error());
             }
@@ -177,7 +182,12 @@ impl Cron {
             LocalResult::Single(t) => Some(t.to_utc()),
             LocalResult::Ambiguous(a, b) => Some(if fold { b } else { a }.to_utc()),
             LocalResult::None => {
-                let offset = GapInfo::new(&wall, &self.zone)?.begin?.1.fix();
+                let gap = GapInfo::new(&wall, &self.zone)?;
+                let offset = if fold {
+                    gap.end?.offset().fix()
+                } else {
+                    gap.begin?.1.fix()
+                };
                 Some(wall.checked_sub_offset(offset)?.and_utc())
             }
         }
@@ -305,4 +315,23 @@ pub fn capture_mode_lines(
         }
     }
     lines
+}
+
+// Unicode Nd digits form consecutive sequences of 0 through 9. Some
+// adjacent alphabets have no separator, hence the modulo operation.
+fn decimal(c: char) -> Option<u32> {
+    if c.is_ascii() {
+        return c.to_digit(10);
+    }
+    static DIGIT: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^\p{Nd}$").unwrap());
+    let is_digit = |ch: char| DIGIT.is_match(ch.encode_utf8(&mut [0; 4]));
+    if !is_digit(c) {
+        return None;
+    }
+    let mut start = c as u32;
+    while start > 0 && char::from_u32(start - 1).is_some_and(is_digit) {
+        start -= 1;
+    }
+    Some((c as u32 - start) % 10)
 }
