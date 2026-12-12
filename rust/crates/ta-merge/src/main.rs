@@ -29,7 +29,9 @@ struct Args {
 }
 
 fn setting(name: &str) -> Option<String> {
-    env::var(name).ok().filter(|s| !s.is_empty())
+    ta_config::environment::var(name)
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 fn target_url(backup: &std::path::Path) -> ta_merge::Result<String> {

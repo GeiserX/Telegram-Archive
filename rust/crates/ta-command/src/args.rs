@@ -95,7 +95,11 @@ pub enum Command {
         chat_id: Integer,
     },
     /// Create or upgrade the database schema to the newest migration
-    Migrate,
+    Migrate {
+        /// Print the current schema revision without starting a migration
+        #[arg(long)]
+        status: bool,
+    },
     /// Merge another archive's accounts into this archive
     #[command(
         long_about = "Copy source accounts, chats, history, media and sync state under new account IDs. The source is read only. Viewer accounts, sessions, share tokens and push subscriptions are excluded. Stop both installs first."

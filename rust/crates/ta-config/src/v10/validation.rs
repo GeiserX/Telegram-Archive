@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::{Config, Env, Report, Role, registry};
+use crate::{ConfigError, env::boolean};
+use std::collections::BTreeSet;
+
+fn similar(a: &str, b: &str) -> bool {
+    if a.len().abs_diff(b.len()) > 1 || !a.is_ascii() || !b.is_ascii() {
+        return false;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let common = short
+        .bytes()
+        .zip(long.bytes())
+        .take_while(|(x, y)| x == y)
+        .count();
+    common == short.len()
+        || short[common + usize::from(short.len() == long.len())..] == long[common + 1..]
+}
+
+impl Report {
+    pub(super) fn unknown(&mut self, name: &str) {
+        if !name
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        {
+            return;
+        }
+        if let Some((prefix, _)) = name.split_once('_')
+            && let Some(setting) =
+                registry::settings().find(|s| s.name.starts_with(prefix) && similar(name, s.name))
+        {
+            self.warnings.push(format!(
+                "{name} is not a setting. Did you mean {}?",
+                setting.name
+            ));
+        }
+    }
+
+    fn present(&self, key: &str) -> bool {
+        self.values.get(key).is_some_and(|s| !s.is_empty())
+    }
+
+    pub(super) fn individual(&mut self) {
+        for (name, value) in &mut self.values {
+            let Some(spec) = registry::lookup(name) else {
+                continue;
+            };
+            if spec.list {
+                if value
+                    .split(',')
+                    .any(|part| part.trim().contains(['\n', '\r']))
+                    && !self.sources.get(name).is_some_and(|s| s.ends_with("_FILE"))
+                {
+                    self.rollback.push(format!(
+                        "Use commas between {name} entries before rolling back to 9.x."
+                    ));
+                }
+                *value = value.replace(['\n', '\r'], ",");
+            }
+            if value.contains(" #") && !spec.secret {
+                self.warnings.push(format!(
+                    "{name} contains an inline comment. Put the comment on its own line."
+                ));
+            }
+            let clean = value.trim();
+            if (name == "CHAT_TYPES" || name.ends_with("_CHAT_TYPES")) && clean.is_empty() {
+                self.warnings.push(format!(
+                    "{name} selects no types. Write none to make that explicit."
+                ));
+            }
+            if name == "CHAT_TYPES" && clean.eq_ignore_ascii_case("none") {
+                self.rollback
+                    .push("9.x needs an empty CHAT_TYPES= to select no types.".into());
+                // Config::from_map uses the original no-types spelling.
+                value.clear();
+                continue;
+            }
+            let low = clean.to_ascii_lowercase();
+            let fallback = match name.as_str() {
+                "LOG_LEVEL"
+                    if !matches!(
+                        low.as_str(),
+                        "notset"
+                            | "debug"
+                            | "info"
+                            | "warn"
+                            | "warning"
+                            | "error"
+                            | "critical"
+                            | "fatal"
+                    ) =>
+                {
+                    Some("INFO")
+                }
+                "PUSH_NOTIFICATIONS" if !matches!(low.as_str(), "basic" | "full" | "off") => {
+                    Some("basic")
+                }
+                "DATABASE_TIMEOUT"
+                    if !clean.is_empty()
+                        && Env(std::collections::BTreeMap::from([(
+                            name.clone(),
+                            value.clone(),
+                        )]))
+                        .float(name, 60.)
+                        .is_err() =>
+                {
+                    Some("60")
+                }
+                _ => None,
+            };
+            if let Some(default) = fallback {
+                self.warnings
+                    .push(format!("{name} is invalid. Using {default}."));
+                *value = default.into();
+                continue;
+            }
+            match name.as_str() {
+                "ALLOW_ANONYMOUS_VIEWER" | "TRUST_PROXY_HEADERS" | "DB_ECHO" => {
+                    if matches!(boolean(name, clean, false), Ok(true))
+                        && !value.eq_ignore_ascii_case("true")
+                    {
+                        self.errors.push(format!(
+                            "{name} was false in 9.x but would become true. Write true or false."
+                        ));
+                    }
+                }
+                "VIEWER_PORT" if !matches!(clean.parse::<u16>(), Ok(1..)) => self
+                    .errors
+                    .push("VIEWER_PORT must be an integer from 1 to 65535.".into()),
+                "AUTH_SESSION_DAYS"
+                | "MAX_WS_CONNECTIONS"
+                | "MAX_WS_SUBSCRIPTIONS_PER_CONNECTION"
+                    if clean.parse::<u32>().is_err() =>
+                {
+                    self.errors
+                        .push(format!("{name} must be a nonnegative integer."))
+                }
+                "SCHEDULE"
+                    if clean
+                        .split_whitespace()
+                        .nth(4)
+                        .is_some_and(|d| d.bytes().any(|n| n.is_ascii_digit())) =>
+                {
+                    self.warnings.push(
+                        "SCHEDULE uses Monday as weekday 0. Use mon for Monday or sun for Sunday."
+                            .into(),
+                    )
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn incomplete_accounts(&mut self, checking: &mut Env) {
+        let mut declared = BTreeSet::new();
+        for (key, value) in &self.values {
+            if !value.trim().is_empty()
+                && let Some((index, field)) = key
+                    .strip_prefix("TG_ACCOUNT_")
+                    .and_then(|s| s.split_once('_'))
+                && matches!(
+                    field,
+                    "API_ID" | "API_HASH" | "PHONE_NUMBER" | "SESSION_NAME" | "LABEL"
+                )
+                && let Ok(index) = index.parse::<usize>()
+            {
+                declared.insert(index);
+            }
+        }
+        let mut incomplete = false;
+        let mut expected = 1;
+        for index in declared {
+            if expected != index {
+                self.errors.push(format!("TG_ACCOUNT_{expected}_API_ID: missing account, indexes must start at 1 with no gaps."));
+                incomplete = true;
+            }
+            expected = index.saturating_add(1);
+            for field in ["API_ID", "API_HASH", "PHONE_NUMBER"] {
+                let key = format!("TG_ACCOUNT_{index}_{field}");
+                if self.values.get(&key).is_none_or(|v| v.trim().is_empty()) {
+                    self.errors
+                        .push(format!("{key}: missing required setting."));
+                    incomplete = true;
+                } else if field == "API_ID"
+                    && crate::env::integer(&key, self.values[&key].trim()).is_err()
+                {
+                    self.errors.push(format!("{key}: expected an integer."));
+                    incomplete = true;
+                }
+            }
+        }
+        if incomplete {
+            checking.0.retain(|k, _| !k.starts_with("TG_ACCOUNT_"));
+        }
+    }
+
+    fn relationships(&mut self) {
+        if self.present("CHAT_IDS") {
+            let disabled = self
+                .values
+                .keys()
+                .filter(|k| {
+                    matches!(k.as_str(), "CHAT_TYPES")
+                        || k.ends_with("_INCLUDE_CHAT_IDS")
+                        || k.ends_with("_EXCLUDE_CHAT_IDS")
+                        || k.ends_with("_INCLUDE_FOLDER_IDS")
+                })
+                .filter(|k| self.present(k))
+                .cloned()
+                .collect::<Vec<_>>();
+            if !disabled.is_empty() {
+                self.warnings
+                    .push(format!("CHAT_IDS overrides {}.", disabled.join(", ")));
+            }
+        }
+        let url = self.values.get("DATABASE_URL").filter(|v| !v.is_empty());
+        let pg = matches!(
+            self.values
+                .get("DB_TYPE")
+                .map(|v| v.to_ascii_lowercase())
+                .as_deref(),
+            Some("postgres" | "postgresql")
+        );
+        let actual_pg = url.map_or(pg, |v| v.starts_with("postgres"));
+        if self.present("DB_TYPE") && actual_pg != pg {
+            self.warnings.push("DATABASE_URL overrides the conflicting DB_TYPE. Check that both containers use the same database.".into());
+        }
+        if !actual_pg && self.present("POSTGRES_PASSWORD") {
+            self.warnings
+                .push("POSTGRES_PASSWORD has no effect with SQLite.".into());
+        }
+        if self.role == Role::Viewer {
+            if !actual_pg
+                && url.is_none()
+                && (self.present("DB_PATH") || self.present("BACKUP_PATH"))
+            {
+                let file = self
+                    .values
+                    .get("DB_PATH")
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| {
+                        std::path::Path::new(
+                            self.values
+                                .get("BACKUP_PATH")
+                                .map(String::as_str)
+                                .unwrap_or("/data/backups"),
+                        )
+                        .join("telegram_backup.db")
+                    });
+                if !file.is_file() {
+                    self.warnings.push("Viewer SQLite file not found. Check the backup database location and the archive mount.".into());
+                }
+            }
+            if self.present("VIEWER_USERNAME") && !self.present("VIEWER_PASSWORD") {
+                self.warnings
+                    .push("Set VIEWER_PASSWORD with VIEWER_USERNAME.".into());
+            }
+            let oidc = [
+                "OIDC_ISSUER",
+                "OIDC_CLIENT_ID",
+                "OIDC_CLIENT_SECRET",
+                "OIDC_REDIRECT_URI",
+            ];
+            if oidc.iter().any(|key| self.present(key)) {
+                for name in oidc {
+                    if !self.present(name) {
+                        self.errors
+                            .push(format!("Set {name} to complete the OIDC configuration."));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn validate(&mut self) -> Option<Config> {
+        self.individual();
+        self.relationships();
+        // Reuse the typed parsers. Remove invalid inputs from a private
+        // diagnostic copy only. A partial configuration is never returned.
+        let mut checking = Env(self.values.clone());
+        self.incomplete_accounts(&mut checking);
+        let mut seen = BTreeSet::new();
+        loop {
+            match Config::parse(&checking, false, vec![]) {
+                Ok(config) => {
+                    self.warnings
+                        .extend(config.warnings.iter().map(|s| (*s).to_owned()));
+                    if self.role == Role::Viewer && config.session_dir.is_dir() {
+                        self.warnings.push(
+                            "The viewer can see a session directory. Mount only the archive."
+                                .into(),
+                        );
+                    }
+                    if self.role == Role::Backup
+                        && !config.listener.enable_listener
+                        && self.values.get("EVENT_WEBHOOK_ENABLED").is_some_and(|v| {
+                            matches!(boolean("EVENT_WEBHOOK_ENABLED", v, false), Ok(true))
+                        })
+                    {
+                        self.warnings.push(
+                            "EVENT_WEBHOOK_ENABLED needs ENABLE_LISTENER to deliver live events."
+                                .into(),
+                        );
+                    }
+                    return self.errors.is_empty().then_some(config);
+                }
+                Err(ConfigError::Invalid { name, reason }) => {
+                    if !seen.insert(name.clone()) {
+                        return None;
+                    }
+                    self.errors.push(format!("{name}: {reason}."));
+                    let old = checking.0.len();
+                    for key in name.split(", ") {
+                        checking.0.remove(key);
+                    }
+                    if old == checking.0.len() {
+                        if name.starts_with("TG_ACCOUNT_") {
+                            // Missing fields or a numbering gap have no bad value
+                            // to remove. Continue checking the global settings.
+                            checking.0.retain(|k, _| !k.starts_with("TG_ACCOUNT_"));
+                        } else if name.starts_with("TELEGRAM_PROXY_") {
+                            // A missing companion setting has no value to remove.
+                            checking.0.retain(|k, _| !k.starts_with("TELEGRAM_PROXY_"));
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.errors.push(e.to_string());
+                    return None;
+                }
+            }
+        }
+    }
+}
