@@ -154,10 +154,21 @@ pub fn place_copy(source: &Path, dest: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn link_relative(source: &Path, dest: &Path, copy_on_failure: bool) -> io::Result<()> {
+    publish_link(source, dest, copy_on_failure, |target, path| {
+        symlink(target, path)
+    })
+}
+
+fn publish_link(
+    source: &Path,
+    dest: &Path,
+    copy_on_failure: bool,
+    create: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     let dir = parent(dest)?;
     ensure_dir(dir)?;
     let target = relative_to(source, dir)?;
-    match symlink(target, dest) {
+    match create(&target, dest) {
         Ok(()) => sync_dir(dir),
         Err(e) if copy_on_failure && e.kind() != io::ErrorKind::AlreadyExists => {
             copy_new(source, dest)
@@ -270,6 +281,28 @@ mod tests {
         extensions::repair_media_extensions,
         migration::migrate_shared_media,
     };
+
+    #[test]
+    fn unsupported_links_copy_without_replacing_a_concurrent_winner() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("blob");
+        let dest = root.path().join("chat/item");
+        fs::write(&source, b"verified").unwrap();
+        super::publish_link(&source, &dest, true, |_, _| {
+            Err(io::ErrorKind::Unsupported.into())
+        })
+        .unwrap();
+        assert!(!dest.is_symlink());
+        assert_eq!(fs::read(&dest).unwrap(), b"verified");
+        fs::remove_file(&dest).unwrap();
+        let err = super::publish_link(&source, &dest, true, |_, path| {
+            fs::write(path, b"winner")?;
+            Err(io::ErrorKind::PermissionDenied.into())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(dest).unwrap(), b"winner");
+    }
 
     fn fail_next_sync(dir: &Path) {
         FAIL_SYNC.with_borrow_mut(|pending| *pending = Some(dir.to_owned()));

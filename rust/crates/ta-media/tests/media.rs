@@ -1861,6 +1861,55 @@ mod overlapping_links {
     }
 
     #[test]
+    fn migrated_shard_alias_must_resolve_to_verified_archive_bytes() {
+        let dir = archive();
+        let root = dir.path();
+        let path = root.join("7/photo.jpg");
+        let expected = compute_file_hash(&path).unwrap();
+        let item = row(1, Path::new("7/photo.jpg"), Some(expected));
+        let clean = root.join("7").join(CLEAN);
+        fs::remove_file(&path).unwrap();
+        symlink(CLEAN, &path).unwrap();
+        let outside = tempdir().unwrap();
+        let external = outside.path().join("copy");
+        fs::write(&external, b"photo").unwrap();
+        symlink(&external, &clean).unwrap();
+        assert_eq!(repair(root, [Ok(item.clone())]).deferred, 1);
+        fs::remove_file(&clean).unwrap();
+        symlink("../../bytes", &clean).unwrap();
+        assert_eq!(repair(root, [Ok(item.clone())]).deferred, 1);
+        fs::write(root.join("bytes"), b"other").unwrap();
+        assert_eq!(repair(root, [Ok(item.clone())]).deferred, 1);
+        fs::write(root.join("bytes"), b"photo").unwrap();
+        assert!(repair(root, [Ok(item)]).marker_written);
+        assert!(clean.is_symlink());
+    }
+
+    #[test]
+    fn unrelated_rows_do_not_block_repairs_but_unknown_parents_do() {
+        let dir = archive();
+        let root = dir.path();
+        let outside = tempdir().unwrap();
+        let external = outside.path().join("photo.jpg");
+        symlink("unchanged", &external).unwrap();
+        let mut other = row(2, &external, None);
+        other.file_name = None;
+        symlink("missing", root.join("broken")).unwrap();
+        let unknown = row(3, Path::new("broken/photo.jpg"), None);
+        let pending = repair(root, [Ok(other.clone()), Ok(unknown)]);
+        assert_eq!(
+            (pending.deferred, pending.repaired, pending.marker_written),
+            (1, 0, false)
+        );
+        let report = repair(root, [Ok(other)]);
+        assert_eq!(
+            (report.deferred, report.repaired, report.marker_written),
+            (0, 1, true)
+        );
+        assert_eq!(fs::read_link(external).unwrap(), Path::new("unchanged"));
+    }
+
+    #[test]
     fn clean_name_after_an_interrupted_swap_still_requires_matching_bytes() {
         let dir = archive();
         let root = dir.path();
