@@ -391,11 +391,16 @@ impl Account {
 
     pub async fn shutdown(mut self) -> Result<()> {
         self.handle.quit();
-        self.runner
+        let runner = self
+            .runner
             .take()
             .unwrap()
             .await
-            .map_err(|_| Error::Stopped)
+            .map_err(|_| Error::Stopped);
+        if let Some(inbox) = self.updates.get_mut() {
+            inbox.shutdown().await?;
+        }
+        runner
     }
 }
 

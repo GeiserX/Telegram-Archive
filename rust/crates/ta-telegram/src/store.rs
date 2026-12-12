@@ -186,6 +186,21 @@ impl Store {
         )
         .execute(&mut db)
         .await?;
+        // A crash during channel seeding may strand a covered update in
+        // memory. Keep a positive starting point so dialog seeding on resume
+        // cannot overwrite it with a newer head. Existing channels are never
+        // guarded. Consume the guard and rewind in the same transaction.
+        sqlx::query("CREATE TABLE IF NOT EXISTS seed_guard (id INTEGER PRIMARY KEY)")
+            .execute(&mut db)
+            .await?;
+        let mut recovery = db.begin().await?;
+        sqlx::query("INSERT OR REPLACE INTO channel (id, pts) SELECT id, 1 FROM seed_guard")
+            .execute(&mut *recovery)
+            .await?;
+        sqlx::query("DELETE FROM seed_guard")
+            .execute(&mut *recovery)
+            .await?;
+        recovery.commit().await?;
         Ok(Self {
             db: Mutex::new(db),
             defer_login: AtomicBool::new(false),
@@ -196,6 +211,33 @@ impl Store {
 
     pub(crate) fn defer_login_checkpoint(&self) {
         self.defer_login.store(true, Ordering::Release);
+    }
+
+    pub(crate) async fn guard_channels(&self, ids: &[i64]) -> Result<()> {
+        let mut db = self.db.lock().await;
+        let mut tx = db.begin().await?;
+        for id in ids {
+            sqlx::query("INSERT OR IGNORE INTO seed_guard (id) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM channel WHERE id = ?)")
+                .bind(*id)
+                .bind(*id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn finish_channels(&self, ids: &[i64]) -> Result<()> {
+        let mut db = self.db.lock().await;
+        let mut tx = db.begin().await?;
+        for id in ids {
+            sqlx::query("DELETE FROM seed_guard WHERE id = ?")
+                .bind(*id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub(crate) async fn initialize(
@@ -425,12 +467,15 @@ impl Session for Store {
                 sqlx::query_as("SELECT pts, qts, date, seq FROM ta_session")
                     .fetch_one(&mut *db)
                     .await?;
-            let channels = sqlx::query_as("SELECT id, pts FROM channel ORDER BY id")
-                .fetch_all(&mut *db)
-                .await?
-                .into_iter()
-                .map(|(id, pts)| ChannelState { id, pts })
-                .collect();
+            let channels = sqlx::query_as(
+                "SELECT c.id, CASE WHEN g.id IS NULL THEN c.pts ELSE 1 END
+                 FROM channel c LEFT JOIN seed_guard g ON g.id = c.id ORDER BY c.id",
+            )
+            .fetch_all(&mut *db)
+            .await?
+            .into_iter()
+            .map(|(id, pts)| ChannelState { id, pts })
+            .collect();
             Ok(UpdatesState {
                 pts,
                 qts,
