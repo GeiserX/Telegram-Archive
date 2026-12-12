@@ -48,7 +48,7 @@ struct Faults {
     fail_after_sync: bool,
     reads: usize,
     media_reads: Vec<(ChatKey, i64)>,
-    backup_wins: bool,
+    backup_path: Option<&'static str>,
     fail_publication: bool,
     change_export: Option<(std::path::PathBuf, String)>,
 }
@@ -100,9 +100,10 @@ impl Storage for Faults {
         if self.fail_publication {
             return Err(Error::Storage("interrupted publication".into()));
         }
-        if self.backup_wins {
+        if let Some(path) = self.backup_path {
             let mut competing = m.clone();
             competing.id = "backup".into();
+            competing.file_path = path.into();
             self.db.upsert_media(k, competing)?;
         }
         self.db.publish_media(k, m)
@@ -399,10 +400,11 @@ fn fingerprint_hashes_the_whole_file_and_rewinds() {
     let start = fingerprint(&mut file).unwrap();
     *bytes.last_mut().unwrap() = 1;
     fs::write(&path, &bytes).unwrap();
-    assert_ne!(fingerprint(&mut file).unwrap(), start);
+    let tail_only = fingerprint(&mut file).unwrap();
+    assert_ne!(tail_only, start);
     bytes[0] = 1;
     fs::write(&path, &bytes).unwrap();
-    assert_ne!(fingerprint(&mut file).unwrap(), start);
+    assert_ne!(fingerprint(&mut file).unwrap(), tail_only);
 }
 
 #[test]
@@ -448,6 +450,9 @@ fn overlap_recounts_rows_and_invalid_middle_message_keeps_previous_cursor() {
             4,
             4,
         ),
+        (json!([message(1), message(7)]), 7, 5),
+        (json!([message(1), message(5), message(7)]), 7, 6),
+        (json!([message(1), message(6)]), 7, 7),
     ] {
         fs::write(
             root.join("result.json"),
@@ -636,15 +641,50 @@ fn recover_only_failed_attachments_without_losing_the_next_started_chat() {
 }
 
 #[test]
+fn pending_copies_survive_other_exports_and_resume_independently() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    let path = root.join("result.json");
+    let opts = Options {
+        account_id: 2,
+        ..Default::default()
+    };
+    let mut db = Faults::default();
+    let first = r#"{"id":4,"messages":[{"id":1,"date_unixtime":0,"file":"a.bin"}]}"#;
+    let second = r#"{"id":5,"messages":[{"id":1,"date_unixtime":0},{"id":2,"date_unixtime":0,"file":"b.bin"}]}"#;
+    let complete = r#"{"id":6,"messages":[{"id":1,"date_unixtime":0}]}"#;
+    for (data, count) in [(first, 1), (complete, 1), (second, 2)] {
+        fs::write(&path, data).unwrap();
+        let summary = import(&mut db, root, &media, &opts).unwrap();
+        assert_eq!((summary.total_messages, summary.total_media), (count, 0));
+    }
+    let batches = db.batches;
+    for (data, file, chat, message) in [(first, "a.bin", 4, 1), (second, "b.bin", 5, 2)] {
+        fs::write(&path, data).unwrap();
+        fs::write(root.join(file), b"found").unwrap();
+        db.media_reads.clear();
+        let summary = import(&mut db, root, &media, &opts).unwrap();
+        assert_eq!((summary.total_messages, summary.total_media), (0, 1));
+        assert_eq!(db.media_reads, vec![(key(chat), message)]);
+        assert_eq!(db.batches, batches);
+    }
+    assert!(db.db.metadata.values().all(String::is_empty));
+}
+
+#[test]
 fn backup_winning_during_copy_does_not_publish_count_or_retry() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     let opts = setup(root);
     let mut db = Faults {
-        backup_wins: true,
+        backup_path: Some("backup.bin"),
         ..Default::default()
     };
-    let summary = import(&mut db, root, &root.join("media"), &opts).unwrap();
+    let media = root.join("media");
+    let file = media.join("account_2_-5/import_-5_2_sample.bin");
+    let summary = import(&mut db, root, &media, &opts).unwrap();
+    assert!(!file.exists());
     assert_eq!(
         (summary.total_media, summary.details[1].skipped_media),
         (0, 1)
@@ -653,6 +693,23 @@ fn backup_winning_during_copy_does_not_publish_count_or_retry() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, "backup");
     assert!(db.db.metadata[&marker_key(2)].is_empty());
+
+    // A competing row can also adopt the newly published path.
+    let mut adopted = Faults {
+        backup_path: Some("account_2_-5/import_-5_2_sample.bin"),
+        ..Default::default()
+    };
+    import(&mut adopted, root, &media, &opts).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"synthetic");
+
+    // A previous interrupted attempt may already have published the bytes.
+    let mut retry = Faults {
+        backup_path: Some("backup.bin"),
+        ..Default::default()
+    };
+    let summary = import(&mut retry, root, &media, &opts).unwrap();
+    assert_eq!(summary.total_media, 0);
+    assert_eq!(fs::read(&file).unwrap(), b"synthetic");
 }
 
 #[test]
