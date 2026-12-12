@@ -1,0 +1,157 @@
+"""Compare the Python and Rust executables in disposable offline directories."""
+
+import argparse
+import difflib
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+from .cases import DB, Case, cases, seed
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+@dataclass(frozen=True)
+class Result:
+    code: int
+    stdout: bytes
+    stderr: bytes
+    paths: tuple[str, ...]
+
+
+def invoke(case: Case, root: Path, candidate: Path | None = None) -> Result:
+    env = {
+        "HOME": str(root),
+        "TMPDIR": str(root),
+        "PATH": "/usr/bin:/bin",
+        "TZ": "UTC",
+        "LANG": "en_US.UTF-8",
+        "NO_COLOR": "1",
+        "COLUMNS": "80",
+        "PYTHON_DOTENV_DISABLED": "1",
+        "LOG_LEVEL": "ERROR",
+        "BACKUP_PATH": str(root / "backups"),
+        "SESSION_DIR": str(root / "session"),
+        "HEARTBEAT_FILE": str(root / "heartbeat"),
+        "SCHEDULE": "0 0 * * *",
+        "ENABLE_LISTENER": "true",
+        **case.env,
+    }
+    if candidate:
+        argv = [str(candidate), *case.args]
+    else:
+        env["PYTHONPATH"] = str(ROOT)
+        argv = [sys.executable, "-B", "-s", "-P"]
+        if case.args == ("check-health",):
+            argv.append(str(ROOT / "scripts/healthcheck_backup.py"))
+        else:
+            argv.extend(["-m", "telegram_archive", *case.args])
+    if sys.platform == "darwin":
+        argv = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)", *argv]
+    proc = subprocess.run(argv, cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=45)
+    paths = []
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            raise RuntimeError(f"{case.name}: unexpected symlink")
+        paths.append(str(path.relative_to(root)) + ("/" if path.is_dir() else ""))
+    return Result(proc.returncode, proc.stdout, proc.stderr, tuple(sorted(paths)))
+
+
+def compare(case: Case, reference: Result, candidate: Result) -> list[str]:
+    changes = []
+    if reference.code != candidate.code:
+        changes.append("exit")
+        print(f"  exit {reference.code} -> {candidate.code}")
+    for key in ("stdout", "stderr", "paths"):
+        expected, actual = getattr(reference, key), getattr(candidate, key)
+        if expected == actual:
+            continue
+        changes.append(key)
+        if key == "paths":
+            print(f"  Python paths {expected!r}\n  Rust paths   {actual!r}")
+            continue
+        if key == "stdout" and "--json" in case.args and expected:
+            # Diagnostic only. Whitespace, key order and final newlines still fail.
+            try:
+                same = json.dumps(json.loads(expected), sort_keys=True) == json.dumps(
+                    json.loads(actual), sort_keys=True
+                )
+                print("  JSON values match" if same else "  JSON values differ")
+            except ValueError, UnicodeError:
+                print("  invalid JSON")
+        before, after = (s.decode("utf-8", "backslashreplace").splitlines(keepends=True) for s in (expected, actual))
+        for line in difflib.unified_diff(before, after, f"python/{key}", f"rust/{key}", n=1):
+            print(line, end="" if line.endswith("\n") else "\n\\ No newline at end of file\n")
+    return changes
+
+
+def observe(case: Case, initial: Path, candidate: Path | None = None) -> Result:
+    root = initial.parent / "run"
+    shutil.copytree(initial, root)
+    result = invoke(case, root, candidate)
+    shutil.rmtree(root)
+    return result
+
+
+def run(selected: list[Case], binary: Path, work: Path) -> int:
+    counts = Counter()
+    template = work / "template.db"
+    initial = work / "initial"
+    with binary.open("rb") as executable:
+        digest = hashlib.file_digest(executable, "sha256").hexdigest()
+    print(f"Candidate SHA-256 {digest}")
+    for case in selected:
+        if case.fixture and case.args != ("check-health",) and not template.exists():
+            # Let the oracle create the full schema once. Restore the same bytes
+            # for both CLIs so status.database.size_bytes remains comparable.
+            base = work / "init"
+            base.mkdir()
+            setup = invoke(Case("init", ("stats",)), base)
+            if setup.code or not (base / DB).is_file():
+                raise RuntimeError(f"cannot initialize Python fixture: {setup.stderr!r}")
+            (base / DB).rename(template)
+
+        print(f"CASE {case.name} {case.args!r}", flush=True)
+        initial.mkdir()
+        seed(case, initial, template)
+        reference = observe(case, initial)
+        if reference.code != case.code:
+            raise RuntimeError(f"{case.name}: expected Python exit {case.code}, got {reference!r}")
+        changes = compare(case, reference, observe(case, initial, binary))
+        shutil.rmtree(initial)
+        if changes:
+            print(f"DIFF {case.name} {' '.join(changes)}")
+            counts.update(["cases", *changes])
+    with binary.open("rb") as executable:
+        if hashlib.file_digest(executable, "sha256").hexdigest() != digest:
+            raise RuntimeError("candidate changed during comparison, rerun on a stable binary")
+    print(
+        f"{len(selected)} cases, {counts['cases']} different, {counts['exit']} exit, "
+        f"{counts['stdout']} stdout, {counts['stderr']} stderr, {counts['paths']} paths"
+    )
+    return int(bool(counts))
+
+
+def main():
+    suite = {case.name: case for case in cases()}
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--candidate", required=True, type=Path, help="Trusted local telegram-archive executable")
+    parser.add_argument("--case", action="append", choices=suite, help="Run one case (repeatable)")
+    args = parser.parse_args()
+    binary = args.candidate.resolve(strict=True)
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        parser.error("candidate must be an executable file")
+    selected = [suite[name] for name in args.case] if args.case else list(suite.values())
+    with tempfile.TemporaryDirectory(prefix="commands-", dir=Path.cwd()) as work:
+        return run(selected, binary, Path(work))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

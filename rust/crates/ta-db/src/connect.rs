@@ -150,7 +150,7 @@ async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
     pool.connect_with(options)
         .await
         .map(Database::Sqlite)
-        .map_err(|_| Error::Open)
+        .map_err(|error| Error::sqlite_error(error, Error::Open))
 }
 
 pub(crate) fn sqlite_target(rest: &str) -> &str {
@@ -162,6 +162,17 @@ pub(crate) fn sqlite_target(rest: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn distinguish_invalid_sqlite_from_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let url = format!("sqlite:///{}?mode=rw", path.display());
+        assert_eq!(connect(&url).await.unwrap_err(), Error::Open);
+        std::fs::write(&path, b"invalid SQLite fixture").unwrap();
+        assert_eq!(connect(&url).await.unwrap_err(), Error::NotDatabase);
+        assert_eq!(std::fs::read(path).unwrap(), b"invalid SQLite fixture");
+    }
 
     #[test]
     fn timeout_is_positive_and_fits_sqlite() {

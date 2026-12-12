@@ -65,3 +65,8 @@ jobs:
           uv run --no-sync python -m rust.parity.rendered --binary rust/target/debug/telegram-archive-viewer --demo "$work/reference" --demo "$work/sample"
           uv run --no-sync python -m rust.parity.rendered.planted --demo "$work/reference"
           uv run --no-sync python -m rust.parity.rendered.planted --demo "$work/sample"
+      - name: Compare the native commands, exports and interrupted imports
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked --bin telegram-archive
+          uv run --no-sync python -m rust.parity.commands --candidate rust/target/debug/telegram-archive
+          uv run --no-sync python -m rust.parity.transfer --candidate rust/target/debug/telegram-archive

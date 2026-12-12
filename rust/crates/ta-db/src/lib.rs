@@ -60,6 +60,8 @@ pub enum Error {
     InvalidUrl,
     #[error("could not open archive database")]
     Open,
+    #[error("file is not a database")]
+    NotDatabase,
     #[error("archive database operation failed")]
     Sql,
     #[error("unsupported or ambiguous Alembic revision")]
@@ -75,7 +77,17 @@ pub enum Error {
 }
 
 impl From<sqlx::Error> for Error {
-    fn from(_: sqlx::Error) -> Self {
-        Self::Sql
+    fn from(error: sqlx::Error) -> Self {
+        Self::sqlite_error(error, Self::Sql)
+    }
+}
+
+impl Error {
+    fn sqlite_error(error: sqlx::Error, fallback: Self) -> Self {
+        // SQLITE_NOTADB. PostgreSQL SQLSTATEs always contain five characters.
+        match error {
+            sqlx::Error::Database(e) if e.code().as_deref() == Some("26") => Self::NotDatabase,
+            _ => fallback,
+        }
     }
 }
