@@ -1,0 +1,403 @@
+use crate::{Backup, Error, Listener, Result, Retry, tl};
+use grammers_client::{
+    Client, SenderPool, SignInError,
+    client::PasswordToken,
+    sender::{
+        ConnectionParams, NoRetries, SenderPoolFatHandle, UpdatesConfiguration, UpdatesReceiver,
+    },
+};
+use grammers_session::{
+    types::{ChannelState, UpdateState},
+    updates::UpdatesLike,
+};
+use std::{path::Path, sync::Arc};
+use tokio::{
+    sync::{Mutex, mpsc},
+    task::JoinHandle,
+};
+use zeroize::Zeroizing;
+
+pub struct Options {
+    pub api_id: i32,
+    pub proxy_url: Option<String>,
+    pub retry: Retry,
+}
+
+impl Options {
+    pub fn new(api_id: i32) -> Self {
+        Self {
+            api_id,
+            proxy_url: None,
+            retry: Retry::default(),
+        }
+    }
+
+    fn params(&self) -> Result<ConnectionParams> {
+        if self.api_id <= 0 {
+            return Err(Error::Invalid("API ID"));
+        }
+        if let Some(proxy) = &self.proxy_url {
+            let parsed = url::Url::parse(proxy).map_err(|_| Error::Invalid("proxy"))?;
+            if parsed.scheme() != "socks5"
+                || parsed.host().is_none()
+                || parsed.port().is_none_or(|p| p == 0)
+                || !matches!(parsed.path(), "" | "/")
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+            {
+                return Err(Error::Invalid("SOCKS5 proxy"));
+            }
+        }
+        Ok(ConnectionParams {
+            proxy_url: self.proxy_url.clone(),
+            retry_policy: Box::new(NoRetries),
+            updates_channel_capacity: 1024.try_into().unwrap(),
+            ..Default::default()
+        })
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Prompt {
+    Code,
+    Password,
+}
+
+fn digits(value: &str) -> Zeroizing<String> {
+    let mut digits = Zeroizing::new(
+        value
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect::<String>(),
+    );
+    if digits.starts_with("00") {
+        digits.drain(..2);
+    }
+    digits
+}
+
+fn matches_phone(expected: &str, returned: Option<&str>) -> bool {
+    let expected = digits(expected);
+    !expected.is_empty() && returned.is_some_and(|s| digits(s) == expected)
+}
+
+// Keep grammers tokens local to the login exchange. The UI only sees a
+// challenge kind and may cancel at either prompt.
+trait Login {
+    type Token;
+    async fn submit(&self, token: Option<Self::Token>, answer: &str) -> Result<Step<Self::Token>>;
+}
+
+enum Step<T> {
+    Done,
+    RetryCode,
+    Password(T),
+}
+
+impl Login for (&Client, grammers_client::client::LoginToken) {
+    type Token = PasswordToken;
+
+    async fn submit(
+        &self,
+        token: Option<PasswordToken>,
+        answer: &str,
+    ) -> Result<Step<PasswordToken>> {
+        let result = match token {
+            None => self.0.sign_in(&self.1, answer.trim()).await,
+            Some(token) => self.0.check_password(token, answer).await,
+        };
+        match result {
+            Ok(_) => Ok(Step::Done),
+            Err(SignInError::InvalidCode) => Ok(Step::RetryCode),
+            Err(SignInError::PasswordRequired(token) | SignInError::InvalidPassword(token)) => {
+                Ok(Step::Password(token))
+            }
+            Err(SignInError::SignUpRequired) => Err(Error::SignUp),
+            Err(SignInError::Other(e)) => Err(e.into()),
+        }
+    }
+}
+
+async fn interactive<L: Login, F: Future<Output = Option<String>>>(
+    login: L,
+    mut prompt: impl FnMut(Prompt) -> F,
+) -> Result<()> {
+    let mut password = None;
+    let mut attempts = 0;
+    while attempts < 3 {
+        let kind = if password.is_some() {
+            Prompt::Password
+        } else {
+            Prompt::Code
+        };
+        let answer = Zeroizing::new(prompt(kind).await.ok_or(Error::Cancelled)?);
+        attempts += 1;
+        match login.submit(password.take(), &answer).await? {
+            Step::Done => return Ok(()),
+            Step::RetryCode => {}
+            Step::Password(token) => {
+                if kind == Prompt::Code {
+                    attempts = 0;
+                }
+                password = Some(token);
+            }
+        }
+    }
+    Err(Error::Attempts)
+}
+
+/// One account owns a single sender pool. Borrow backup handles freely and
+/// consume updates in order from one listener.
+pub struct Account {
+    pub(crate) client: Client,
+    handle: SenderPoolFatHandle,
+    runner: Option<JoinHandle<()>>,
+    updates: Mutex<Option<mpsc::Receiver<UpdatesLike>>>,
+    retry: Retry,
+    me: tl::enums::User,
+}
+
+impl Account {
+    /// Initial authorization and explicit reauthorization both require a NEW
+    /// directory. Never pass an existing session as a login source.
+    pub async fn authorize_new<F: Future<Output = Option<String>>>(
+        dir: &Path,
+        options: Options,
+        phone: &str,
+        api_hash: &str,
+        prompt: impl FnMut(Prompt) -> F,
+    ) -> Result<Self> {
+        if api_hash.is_empty() {
+            return Err(Error::Invalid("API hash"));
+        }
+        let mut account = Self::start(dir, options, phone, true).await?;
+        let token = account.client.request_login_code(phone, api_hash).await?;
+        interactive((&account.client, token), prompt).await?;
+        if let Err(e) = account.verify(phone).await {
+            if matches!(e, Error::WrongAccount) {
+                let _ = account.client.sign_out().await;
+            }
+            return Err(e);
+        }
+        Ok(account)
+    }
+
+    /// Resume only. An unauthorized store never triggers a new code.
+    pub async fn resume(dir: &Path, options: Options, phone: &str) -> Result<Self> {
+        let mut account = Self::start(dir, options, phone, false).await?;
+        account.verify(phone).await?;
+        Ok(account)
+    }
+
+    async fn start(dir: &Path, options: Options, phone: &str, fresh: bool) -> Result<Self> {
+        if digits(phone).is_empty() {
+            return Err(Error::Invalid("phone"));
+        }
+        let params = options.params()?;
+        let session = crate::store::open(dir, fresh).await?;
+        let SenderPool {
+            runner,
+            updates,
+            handle,
+        } = SenderPool::with_configuration(Arc::new(session), options.api_id, params);
+        let client = Client::new(handle.clone());
+        let runner = tokio::spawn(runner.run());
+        Ok(Self {
+            client,
+            handle,
+            runner: Some(runner),
+            updates: Mutex::new(Some(updates)),
+            retry: options.retry,
+            me: tl::types::UserEmpty { id: 0 }.into(),
+        })
+    }
+
+    async fn verify(&mut self, phone: &str) -> Result<()> {
+        let users = self
+            .backup()
+            .read(&tl::functions::users::GetUsers {
+                id: vec![tl::enums::InputUser::UserSelf],
+            })
+            .await?;
+        let [tl::enums::User::User(user)] = users.as_slice() else {
+            return Err(Error::Unauthorized);
+        };
+        if !user.is_self || user.bot || !matches_phone(phone, user.phone.as_deref()) {
+            return Err(Error::WrongAccount);
+        }
+        self.handle
+            .session
+            .cache_peer(user.into())
+            .await
+            .map_err(|_| Error::Store)?;
+        self.me = users.into_iter().next().unwrap();
+        Ok(())
+    }
+
+    pub(crate) fn running(&self) -> bool {
+        self.runner.as_ref().is_some_and(|task| !task.is_finished())
+    }
+
+    pub fn me(&self) -> &tl::enums::User {
+        &self.me
+    }
+
+    pub fn backup(&self) -> Backup<'_> {
+        Backup {
+            wire: &self.handle.thin,
+            session: &*self.handle.session,
+            account: Some(self),
+            retry: self.retry,
+        }
+    }
+
+    /// Seed previously unseen channels from dialog pts before catch-up.
+    /// Never move a persisted checkpoint forward to the latest dialog head.
+    pub async fn listen(&self, channels: &[ChannelState]) -> Result<Listener<'_>> {
+        let mut slot = self.updates.lock().await;
+        if slot.is_none() {
+            return Err(Error::Invalid("second listener"));
+        }
+        let session = &self.handle.session;
+        let mut state = session.updates_state().await.map_err(|_| Error::Store)?;
+        let mut changed = false;
+        if state.pts == 0 {
+            // A login may have succeeded while its initial getState failed.
+            // Initialize account state before adding any channel checkpoints.
+            let tl::enums::updates::State::State(initial) = self
+                .backup()
+                .read(&tl::functions::updates::GetState {})
+                .await?;
+            state.pts = initial.pts;
+            state.qts = initial.qts;
+            state.date = initial.date;
+            state.seq = initial.seq;
+            changed = true;
+        }
+        let mut known: std::collections::HashSet<_> = state.channels.iter().map(|c| c.id).collect();
+        for c in channels {
+            if known.insert(c.id) {
+                if crate::PeerId::channel(c.id).is_none() || c.pts <= 0 {
+                    return Err(Error::Invalid("channel state"));
+                }
+                state.channels.push(c.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            session
+                .set_update_state(UpdateState::All(state))
+                .await
+                .map_err(|_| Error::Store)?;
+        }
+        let receiver = UpdatesReceiver::create(
+            self.handle.thin.clone(),
+            session.clone(),
+            slot.take().unwrap(),
+            UpdatesConfiguration { catch_up: true },
+        )
+        .await
+        .map_err(|_| Error::Store)?;
+        Ok(Listener::new(receiver, self.backup()))
+    }
+
+    pub async fn shutdown(mut self) -> Result<()> {
+        self.handle.quit();
+        self.runner
+            .take()
+            .unwrap()
+            .await
+            .map_err(|_| Error::Stopped)
+    }
+}
+
+impl Drop for Account {
+    fn drop(&mut self) {
+        if self.runner.is_some() {
+            self.handle.quit();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::ready;
+
+    struct FakeLogin;
+
+    impl Login for FakeLogin {
+        type Token = bool;
+        async fn submit(&self, token: Option<bool>, answer: &str) -> Result<Step<bool>> {
+            Ok(match (token, answer) {
+                (None, "invalid") => Step::RetryCode,
+                (None, "code") => Step::Password(false),
+                (Some(false), "invalid") => Step::Password(true),
+                (Some(true), " padded ") => Step::Done,
+                _ => panic!("unexpected authorization step"),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn code_then_password_retries_and_cancellation() {
+        let mut replies = [
+            (Prompt::Code, "invalid"),
+            (Prompt::Code, "code"),
+            (Prompt::Password, "invalid"),
+            (Prompt::Password, " padded "),
+        ]
+        .into_iter();
+        interactive(FakeLogin, |kind| {
+            let (want, answer) = replies.next().unwrap();
+            assert_eq!(kind, want);
+            ready(Some(answer.into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(replies.len(), 0);
+        assert!(matches!(
+            interactive(FakeLogin, |_| ready(None)).await,
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            interactive(FakeLogin, |_| ready(Some("invalid".into()))).await,
+            Err(Error::Attempts)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reauthorization_refuses_existing_directory_before_prompting() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("account");
+        drop(crate::store::open(&dir, true).await.unwrap());
+        let attempt = Account::authorize_new(
+            &dir,
+            Options::new(1),
+            "123",
+            "synthetic",
+            |_| -> std::future::Ready<Option<String>> {
+                panic!("an existing store must never start a login")
+            },
+        );
+        assert!(
+            matches!(attempt.await, Err(Error::File(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
+        );
+        crate::store::open(&dir, false).await.unwrap();
+    }
+
+    #[test]
+    fn phone_requires_complete_match() {
+        assert!(matches_phone("+1-2", Some("0012")));
+        assert!(!matches_phone("12", Some("2")));
+        assert!(!matches_phone("12", None));
+        assert!(!matches_phone("00", Some("")));
+    }
+
+    #[test]
+    fn unsupported_proxy_never_falls_back_to_direct() {
+        let mut options = Options::new(1);
+        options.proxy_url = Some("mtproxy://".into());
+        assert!(matches!(options.params(), Err(Error::Invalid(_))));
+    }
+}

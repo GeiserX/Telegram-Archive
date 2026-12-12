@@ -1,0 +1,795 @@
+use super::*;
+use grammers_client::sender::{SenderPool, UpdatesConfiguration, UpdatesReceiver};
+use grammers_session::{
+    storages::{MemorySession, erase},
+    updates::UpdatesLike,
+};
+use std::{
+    collections::VecDeque,
+    fs,
+    sync::{Arc, Mutex},
+};
+use tl::{
+    Identifiable, Serializable,
+    enums::{self, Message, messages::Messages},
+    functions::{channels, messages, upload},
+    types as t,
+};
+
+type Response = grammers_client::Result<Vec<u8>>;
+
+struct Mock {
+    session: Arc<ErasedSession>,
+    sent: Mutex<Vec<(i32, Vec<u8>)>>,
+    replies: Mutex<VecDeque<Response>>,
+}
+
+impl Mock {
+    fn new(replies: impl IntoIterator<Item = Response>) -> Self {
+        Self {
+            session: erase(Arc::new(MemorySession::default())),
+            sent: Mutex::default(),
+            replies: Mutex::new(replies.into_iter().collect()),
+        }
+    }
+
+    fn backup(&self) -> Backup<'_> {
+        Backup {
+            wire: self,
+            session: &*self.session,
+            retry: Retry::default(),
+            account: None,
+        }
+    }
+
+    fn request<R: Identifiable + Deserializable>(&self, i: usize) -> R {
+        let sent = self.sent.lock().unwrap();
+        let body = &sent[i].1;
+        assert_eq!(&body[..4], R::CONSTRUCTOR_ID.to_le_bytes());
+        R::from_bytes(&body[4..]).unwrap()
+    }
+}
+
+impl Wire for Mock {
+    fn send(&self, dc: i32, body: Vec<u8>) -> BoxFuture<'_, Response> {
+        self.sent.lock().unwrap().push((dc, body));
+        Box::pin(std::future::ready(
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected request"),
+        ))
+    }
+}
+
+fn chat() -> PeerRef {
+    PeerId::chat(1).unwrap().to_ambient_ref()
+}
+
+fn service(peer: PeerRef, id: i32) -> Message {
+    t::MessageService {
+        out: false,
+        mentioned: false,
+        media_unread: false,
+        reactions_are_possible: false,
+        silent: false,
+        post: false,
+        legacy: false,
+        id,
+        from_id: None,
+        peer_id: peer.id.into(),
+        saved_peer_id: None,
+        reply_to: None,
+        date: id * 10,
+        action: enums::MessageAction::Empty,
+        reactions: None,
+        ttl_period: None,
+    }
+    .into()
+}
+
+fn empty(id: i32) -> Message {
+    t::MessageEmpty { id, peer_id: None }.into()
+}
+
+fn messages(messages: Vec<Message>) -> Response {
+    Ok(Messages::Messages(t::messages::Messages {
+        messages,
+        topics: vec![t::ForumTopicDeleted { id: 1 }.into()],
+        chats: vec![],
+        users: vec![],
+    })
+    .to_bytes())
+}
+
+fn rpc(code: i32, name: &str) -> Response {
+    Err(InvocationError::Rpc(
+        t::RpcError {
+            error_code: code,
+            error_message: name.into(),
+        }
+        .into(),
+    ))
+}
+
+#[tokio::test]
+async fn history_ascending_exclusive_and_resumable() {
+    let mock = Mock::new([
+        messages(vec![
+            service(chat(), 8),
+            service(chat(), 6),
+            empty(5),
+            service(chat(), 4),
+            service(chat(), 3),
+        ]),
+        messages(vec![empty(7)]),
+    ]);
+    let backup = mock.backup();
+    let page = backup.history(chat(), 3, Some(8), 5).await.unwrap();
+    assert_eq!(page.messages().map(Message::id).collect::<Vec<_>>(), [4, 6]);
+    assert_eq!(page.next_after, Some(6));
+    let req: messages::GetHistory = mock.request(0);
+    assert_eq!(
+        (
+            req.offset_id,
+            req.add_offset,
+            req.min_id,
+            req.max_id,
+            req.limit
+        ),
+        (4, -5, 3, 8, 5)
+    );
+    let page = backup.history(chat(), 6, Some(8), 5).await.unwrap();
+    assert_eq!(page.messages().count(), 0);
+    assert_eq!(page.next_after, None);
+    assert!(backup.history(chat(), 0, None, 101).await.is_err());
+    assert!(backup.history(chat(), i32::MAX, None, 1).await.is_err());
+}
+
+#[tokio::test]
+async fn channel_lookup_keeps_full_reply_and_uses_channel_method() {
+    let peer = PeerId::channel(2).unwrap().to_ambient_ref();
+    let reply = Messages::ChannelMessages(t::messages::ChannelMessages {
+        inexact: false,
+        pts: 7,
+        count: 2,
+        offset_id_offset: None,
+        messages: vec![service(peer, 1), empty(2)],
+        topics: vec![t::ForumTopicDeleted { id: 1 }.into()],
+        chats: vec![],
+        users: vec![],
+    });
+    let mock = Mock::new([Ok(reply.to_bytes())]);
+    let lookup = mock.backup().lookup(peer, &[1, 2]).await.unwrap();
+    assert_eq!(lookup.raw(), &reply);
+    assert!(matches!(
+        lookup.observations().collect::<Vec<_>>().as_slice(),
+        [(1, Observation::Present(_)), (2, Observation::Deleted)]
+    ));
+    let request: channels::GetMessages = mock.request(0);
+    assert_eq!(request.channel, peer.into());
+    assert_eq!(request.id.len(), 2);
+}
+
+#[tokio::test]
+async fn ambiguous_replies_never_confirm_deletions() {
+    let other = PeerId::chat(2).unwrap().to_ambient_ref();
+    let mock = Mock::new([
+        messages(vec![empty(1)]),
+        messages(vec![service(chat(), 2), empty(1)]),
+        messages(vec![empty(1), service(other, 2)]),
+        messages(vec![empty(1), service(chat(), 1)]),
+        Ok(Messages::NotModified(t::messages::MessagesNotModified { count: 2 }).to_bytes()),
+    ]);
+    let backup = mock.backup();
+    for i in 0..5 {
+        let reply = backup.lookup(chat(), &[1, 2]).await.unwrap();
+        let mut rows = reply.observations();
+        assert!(matches!(rows.next(), Some((1, Observation::Unknown))));
+        if i == 1 {
+            assert!(matches!(rows.next(), Some((2, Observation::Present(m))) if m.id() == 2));
+        } else {
+            assert!(matches!(rows.next(), Some((2, Observation::Unknown))));
+        }
+    }
+    let _: messages::GetMessages = mock.request(0);
+    assert!(backup.lookup(chat(), &[1, 1]).await.is_err());
+    assert!(backup.lookup(chat(), &[]).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_reconnects_then_honors_premium_wait_at_same_cursor() {
+    let mock = Mock::new([
+        Err(InvocationError::Io(io::ErrorKind::ConnectionReset.into())),
+        rpc(420, "FLOOD_PREMIUM_WAIT_7"),
+        messages(vec![]),
+    ]);
+    let start = tokio::time::Instant::now();
+    mock.backup().history(chat(), 3, None, 10).await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(9));
+    let calls = mock.sent.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls.windows(2).all(|w| w[0] == w[1]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn exhausted_long_and_one_shot_flood_errors_surface() {
+    let mock = Mock::new([
+        rpc(420, "FLOOD_WAIT_1"),
+        rpc(420, "FLOOD_WAIT_2"),
+        rpc(420, "FLOOD_PREMIUM_WAIT_3601"),
+        rpc(420, "FLOOD_WAIT_3"),
+    ]);
+    let limited = mock.backup().with_retry(Retry {
+        retries: 1,
+        ..Default::default()
+    });
+    let start = tokio::time::Instant::now();
+    assert!(matches!(
+        limited.dialog_filters().await,
+        Err(Error::Flood {
+            seconds: 2,
+            premium: false
+        })
+    ));
+    assert!(matches!(
+        limited.dialog_filters().await,
+        Err(Error::Flood {
+            seconds: 3601,
+            premium: true
+        })
+    ));
+    assert!(matches!(
+        limited
+            .with_retry(Retry::ONCE)
+            .reactions(chat(), &[1])
+            .await,
+        Err(Error::Flood { seconds: 3, .. })
+    ));
+    assert_eq!(start.elapsed(), Duration::from_secs(2));
+}
+
+fn settings() -> enums::PeerNotifySettings {
+    t::PeerNotifySettings {
+        show_previews: None,
+        silent: None,
+        mute_until: None,
+        ios_sound: None,
+        android_sound: None,
+        other_sound: None,
+        stories_muted: None,
+        stories_hide_sender: None,
+        stories_ios_sound: None,
+        stories_android_sound: None,
+        stories_other_sound: None,
+    }
+    .into()
+}
+
+#[tokio::test]
+async fn folders_advance_by_peer_and_message_together() {
+    let dialog = t::Dialog {
+        pinned: false,
+        unread_mark: false,
+        view_forum_as_messages: false,
+        peer: chat().id.into(),
+        top_message: 3,
+        read_inbox_max_id: 0,
+        read_outbox_max_id: 0,
+        unread_count: 0,
+        unread_mentions_count: 0,
+        unread_reactions_count: 0,
+        unread_poll_votes_count: 0,
+        notify_settings: settings(),
+        pts: None,
+        draft: None,
+        folder_id: Some(1),
+        ttl_period: None,
+    };
+    let slice = enums::messages::Dialogs::Slice(t::messages::DialogsSlice {
+        count: 2,
+        dialogs: vec![dialog.into()],
+        messages: vec![service(chat(), 3)],
+        chats: vec![
+            t::ChatForbidden {
+                id: 1,
+                title: String::new(),
+            }
+            .into(),
+        ],
+        users: vec![],
+    });
+    let end = enums::messages::Dialogs::Dialogs(t::messages::Dialogs {
+        dialogs: vec![],
+        messages: vec![],
+        chats: vec![],
+        users: vec![],
+    });
+    let mock = Mock::new([Ok(slice.to_bytes()), Ok(end.to_bytes()), Ok(end.to_bytes())]);
+    let backup = mock.backup();
+    let first = backup
+        .dialogs(DialogCursor::first(Folder::Archived))
+        .await
+        .unwrap();
+    assert!(
+        backup
+            .dialogs(first.next.unwrap())
+            .await
+            .unwrap()
+            .next
+            .is_none()
+    );
+    backup
+        .dialogs(DialogCursor::first(Folder::Main))
+        .await
+        .unwrap();
+    let first: messages::GetDialogs = mock.request(0);
+    let next: messages::GetDialogs = mock.request(1);
+    assert_eq!(first.folder_id, Some(1));
+    assert!(!first.exclude_pinned);
+    assert!(next.exclude_pinned);
+    assert_eq!(
+        (next.folder_id, next.offset_id, next.offset_date),
+        (Some(1), 3, 30)
+    );
+    assert_eq!(next.offset_peer, chat().into());
+    assert_eq!(mock.request::<messages::GetDialogs>(2).folder_id, Some(0));
+}
+
+#[tokio::test]
+async fn topic_paging_keeps_deleted_tail_and_last_live_message_date() {
+    let topic = t::ForumTopic {
+        my: false,
+        closed: false,
+        pinned: false,
+        short: false,
+        hidden: false,
+        title_missing: false,
+        id: 3,
+        date: 1,
+        peer: chat().id.into(),
+        title: String::new(),
+        icon_color: 0,
+        icon_emoji_id: None,
+        top_message: 5,
+        read_inbox_max_id: 0,
+        read_outbox_max_id: 0,
+        unread_count: 0,
+        unread_mentions_count: 0,
+        unread_reactions_count: 0,
+        unread_poll_votes_count: 0,
+        from_id: chat().id.into(),
+        notify_settings: settings(),
+        draft: None,
+    };
+    let page = |topics| {
+        Ok(
+            enums::messages::ForumTopics::Topics(t::messages::ForumTopics {
+                order_by_create_date: false,
+                count: 3,
+                topics,
+                messages: vec![service(chat(), 5)],
+                chats: vec![],
+                users: vec![],
+                pts: 1,
+            })
+            .to_bytes(),
+        )
+    };
+    let mock = Mock::new([
+        page(vec![topic.into(), t::ForumTopicDeleted { id: 2 }.into()]),
+        page(vec![t::ForumTopicDeleted { id: 1 }.into()]),
+    ]);
+    let first = mock
+        .backup()
+        .topics(TopicCursor::first(chat()))
+        .await
+        .unwrap();
+    let last = mock.backup().topics(first.next.unwrap()).await.unwrap();
+    assert!(last.next.is_none());
+    let next: messages::GetForumTopics = mock.request(1);
+    assert_eq!(
+        (next.offset_topic, next.offset_id, next.offset_date),
+        (2, 5, 50)
+    );
+}
+
+#[tokio::test]
+async fn listener_delivers_whole_batch_until_checkpointed() {
+    // The sender runner is never started. The receiver sees only this local channel.
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("listener");
+    let store = store::open(&dir, true).await.unwrap();
+    let pool = SenderPool::new(Arc::new(store), 1);
+    let session = pool.handle.session;
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let receiver = UpdatesReceiver::create(
+        pool.handle.thin,
+        session.clone(),
+        rx,
+        UpdatesConfiguration { catch_up: true },
+    )
+    .await
+    .unwrap();
+    let raw = enums::Updates::Updates(t::Updates {
+        updates: vec![
+            t::UpdateDeleteMessages {
+                messages: vec![1],
+                pts: 2,
+                pts_count: 1,
+            }
+            .into(),
+            t::UpdateDeleteChannelMessages {
+                channel_id: 2,
+                messages: vec![1],
+                pts: 4,
+                pts_count: 1,
+            }
+            .into(),
+        ],
+        users: vec![],
+        chats: vec![],
+        date: 5,
+        seq: 1,
+    });
+    tx.send(UpdatesLike::Updates(raw)).await.unwrap();
+    let mock = Mock::new([]);
+    let mut listener = Listener::new(
+        receiver,
+        Backup {
+            session: &*session,
+            ..mock.backup()
+        },
+    );
+    assert!(listener.ack().await.is_err());
+    let (updates, _, _) = listener.batch().await.unwrap();
+    assert_eq!(updates.len(), 2);
+    assert!(updates.iter().any(|(u, _)| matches!(
+        classify(u),
+        Event::Delete {
+            channel: None,
+            ids: [1]
+        }
+    )));
+    assert!(updates.iter().any(|(u, _)| matches!(
+        classify(u),
+        Event::Delete {
+            channel: Some(2),
+            ids: [1]
+        }
+    )));
+    assert_eq!(session.updates_state().await.unwrap().pts, 0);
+    assert_eq!(listener.batch().await.unwrap().0.len(), 2);
+    listener.ack().await.unwrap();
+    let state = session.updates_state().await.unwrap();
+    assert_eq!(state.pts, 2);
+    assert_eq!(state.channels[0].pts, 4);
+    drop(tx);
+    assert!(matches!(listener.batch().await, Err(Error::Stopped)));
+    drop(listener);
+    drop(session);
+    drop(pool.runner);
+    let reopened = store::open(&dir, false).await.unwrap();
+    assert_eq!(
+        grammers_session::Session::updates_state(&reopened)
+            .await
+            .unwrap(),
+        state
+    );
+}
+
+fn source(expected_bytes: Option<u64>) -> Download {
+    Download {
+        location: t::InputPeerPhotoFileLocation {
+            big: true,
+            peer: chat().into(),
+            photo_id: 1,
+        }
+        .into(),
+        dc: None,
+        expected_bytes,
+        max_bytes: 1024 * 1024,
+    }
+}
+
+fn chunk(bytes: Vec<u8>) -> Response {
+    Ok(enums::upload::File::File(t::upload::File {
+        r#type: enums::storage::FileType::FileUnknown,
+        mtime: 0,
+        bytes,
+    })
+    .to_bytes())
+}
+
+#[tokio::test(start_paused = true)]
+async fn download_migration_and_flood_retry_resume_same_chunk_without_clobber() {
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("file");
+    let n = 512 * 1024;
+    let mock = Mock::new([
+        rpc(303, "FILE_MIGRATE_4"),
+        chunk(vec![1; n]),
+        rpc(420, "FLOOD_WAIT_3"),
+        chunk(vec![2]),
+    ]);
+    let expected = n as u64 + 1;
+    let input = source(Some(expected));
+    let backup = mock.backup();
+    assert_eq!(
+        backup.download(&input, &dest).await.unwrap(),
+        FileOutcome::Saved { bytes: expected }
+    );
+    assert_eq!(
+        backup.download(&input, &dest).await.unwrap(),
+        FileOutcome::Exists
+    );
+    let saved = fs::read(dest).unwrap();
+    assert_eq!(saved.len(), n + 1);
+    assert_eq!(saved[n], 2);
+    let req = mock.request::<upload::GetFile>(2);
+    assert!(!req.cdn_supported);
+    assert_eq!(req.offset, n as i64);
+    let calls = mock.sent.lock().unwrap();
+    assert_eq!(calls[1].0, 4);
+    assert_eq!(calls[2], calls[3]);
+}
+
+#[tokio::test]
+async fn empty_truncated_oversized_expired_and_cdn_leave_no_files() {
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("file");
+    let redirect = enums::upload::File::CdnRedirect(t::upload::FileCdnRedirect {
+        dc_id: 1,
+        file_token: vec![],
+        encryption_key: vec![],
+        encryption_iv: vec![],
+        file_hashes: vec![],
+    });
+    let mock = Mock::new([
+        chunk(vec![]),
+        chunk(vec![1]),
+        chunk(vec![1; 3]),
+        rpc(400, "FILE_REFERENCE_EXPIRED"),
+        Ok(redirect.to_bytes()),
+    ]);
+    let backup = mock.backup();
+    for size in [None, Some(2), Some(2)] {
+        assert!(matches!(
+            backup.download(&source(size), &dest).await,
+            Err(Error::Size)
+        ));
+    }
+    assert!(matches!(
+        backup.download(&source(None), &dest).await,
+        Err(Error::RefreshFile)
+    ));
+    assert!(matches!(
+        backup.download(&source(None), &dest).await,
+        Err(Error::Cdn)
+    ));
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn cancelled_transfer_removes_staging_file() {
+    struct Stall;
+    impl Wire for Stall {
+        fn send(&self, _: i32, _: Vec<u8>) -> BoxFuture<'_, Response> {
+            Box::pin(std::future::pending())
+        }
+    }
+    let mock = Mock::new([]);
+    let backup = Backup {
+        wire: &Stall,
+        ..mock.backup()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("file");
+    let input = source(None);
+    {
+        let download = backup.download(&input, &dest);
+        tokio::pin!(download);
+        tokio::select! {
+            biased;
+            _ = &mut download => panic!("stalled transfer finished"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn replies_and_rich_messages_keep_companion_tables() {
+    let mock = Mock::new([
+        messages(vec![service(chat(), 4)]),
+        messages(vec![service(chat(), 2)]),
+    ]);
+    let request = messages::GetReplies {
+        peer: chat().into(),
+        msg_id: 2,
+        offset_id: 5,
+        offset_date: 0,
+        add_offset: 0,
+        limit: 3,
+        max_id: 5,
+        min_id: 2,
+        hash: 0,
+    };
+    let backup = mock.backup();
+    let Messages::Messages(replies) = backup.replies(&request).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(replies.topics.len(), 1);
+    assert_eq!(replies.messages[0].id(), 4);
+    let Messages::Messages(rich) = backup.rich_message(chat(), 2).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(rich.topics.len(), 1);
+    assert_eq!(mock.request::<messages::GetReplies>(0).offset_id, 5);
+    assert_eq!(mock.request::<messages::GetRichMessage>(1).id, 2);
+}
+
+#[tokio::test]
+async fn inexact_or_incomplete_channel_reply_cannot_delete() {
+    let peer = PeerId::channel(1).unwrap().to_ambient_ref();
+    for (inexact, count) in [(true, 1), (false, 2)] {
+        let reply = Messages::ChannelMessages(t::messages::ChannelMessages {
+            inexact,
+            count,
+            pts: 2,
+            offset_id_offset: None,
+            messages: vec![empty(1)],
+            topics: vec![],
+            chats: vec![],
+            users: vec![],
+        });
+        let mock = Mock::new([Ok(reply.to_bytes())]);
+        let lookup = mock.backup().lookup(peer, &[1]).await.unwrap();
+        assert!(matches!(
+            lookup.observations().next(),
+            Some((1, Observation::Unknown))
+        ));
+    }
+}
+
+#[test]
+fn service_edits_pins_reactions_and_polls_keep_raw_fields() {
+    let service = service(chat(), 1);
+    let new = t::UpdateNewMessage {
+        message: service.clone(),
+        pts: 2,
+        pts_count: 1,
+    };
+    assert!(matches!(classify(&new.into()), Event::Service(m) if m.id == 1));
+    let edit = t::UpdateEditChannelMessage {
+        message: service,
+        pts: 3,
+        pts_count: 1,
+    };
+    assert!(matches!(classify(&edit.into()), Event::Edit(m) if m.id() == 1));
+    let pins = t::UpdatePinnedMessages {
+        pinned: false,
+        peer: chat().id.into(),
+        messages: vec![2],
+        pts: 4,
+        pts_count: 1,
+    };
+    assert!(
+        matches!(classify(&pins.into()), Event::Pins { pinned: false, peer, ids: [2] } if peer == chat().id)
+    );
+    let reactions = t::UpdateMessageReactions {
+        peer: chat().id.into(),
+        msg_id: 1,
+        top_msg_id: Some(2),
+        saved_peer_id: None,
+        reactions: t::MessageReactions {
+            min: true,
+            can_see_list: false,
+            reactions_as_tags: false,
+            results: vec![],
+            recent_reactions: None,
+            top_reactors: None,
+        }
+        .into(),
+    };
+    assert!(matches!(classify(&reactions.into()), Event::Reactions(r) if r.top_msg_id == Some(2)));
+    let poll = t::UpdateMessagePoll {
+        peer: None,
+        msg_id: None,
+        top_msg_id: None,
+        poll_id: 1,
+        poll: None,
+        results: t::PollResults {
+            min: false,
+            has_unread_votes: false,
+            can_view_stats: false,
+            results: None,
+            total_voters: Some(3),
+            recent_voters: None,
+            solution: None,
+            solution_entities: None,
+            solution_media: None,
+        }
+        .into(),
+    };
+    assert!(
+        matches!(classify(&poll.into()), Event::Poll(p) if p.poll_id == 1 && p.msg_id.is_none())
+    );
+}
+
+#[tokio::test]
+async fn progressive_photo_uses_last_size_and_webfile_checks_length() {
+    let photo = t::Photo {
+        has_stickers: false,
+        id: 1,
+        access_hash: 0,
+        file_reference: vec![],
+        date: 1,
+        sizes: vec![
+            t::PhotoSizeProgressive {
+                r#type: "p".into(),
+                w: 2,
+                h: 2,
+                sizes: vec![1, 3],
+            }
+            .into(),
+        ],
+        video_sizes: None,
+        dc_id: 2,
+    };
+    let source = Download::photo(&photo, 10).unwrap();
+    assert_eq!(source.expected_bytes, Some(3));
+    assert_eq!(source.dc, Some(2));
+    let location = t::InputWebFileGeoPointLocation {
+        geo_point: t::InputGeoPoint {
+            lat: 0.0,
+            long: 0.0,
+            accuracy_radius: None,
+        }
+        .into(),
+        access_hash: 0,
+        w: 320,
+        h: 240,
+        zoom: 15,
+        scale: 2,
+    };
+    let web = |size| {
+        Ok(enums::upload::WebFile::File(t::upload::WebFile {
+            size,
+            mime_type: "image/png".into(),
+            file_type: enums::storage::FileType::FilePng,
+            mtime: 0,
+            bytes: vec![1, 2],
+        })
+        .to_bytes())
+    };
+    let mock = Mock::new([web(2), web(3)]);
+    assert_eq!(
+        mock.backup()
+            .map_chunk(2, &location, 0)
+            .await
+            .unwrap()
+            .bytes,
+        [1, 2]
+    );
+    assert!(matches!(
+        mock.backup().map_chunk(2, &location, 0).await,
+        Err(Error::Size)
+    ));
+    assert_eq!(mock.request::<upload::GetWebFile>(0).limit, 512 * 1024);
+}
+
+#[tokio::test]
+async fn malformed_transport_and_lost_authorization_are_terminal() {
+    let mock = Mock::new([Ok(vec![0]), rpc(401, "SESSION_REVOKED")]);
+    assert!(matches!(
+        mock.backup().dialog_filters().await,
+        Err(Error::Protocol)
+    ));
+    assert!(matches!(
+        mock.backup().dialog_filters().await,
+        Err(Error::Unauthorized)
+    ));
+}

@@ -1,0 +1,188 @@
+use super::*;
+
+#[tokio::test]
+async fn only_fresh_directories_and_exclusive_reopens() {
+    let root = tempfile::tempdir().unwrap();
+    let legacy = root.path().join("archive.session");
+    fs::write(&legacy, b"sentinel").unwrap();
+    assert!(open(&legacy, true).await.is_err());
+    assert!(open(&legacy, false).await.is_err());
+    assert!(open(root.path(), false).await.is_err());
+    let first = root.path().join("first");
+    let lease = open(&first, true).await.unwrap();
+    assert!(open(&first, true).await.is_err());
+    assert!(open(&first, false).await.is_err());
+    let second = root.path().join("second");
+    let _other = tokio::spawn(async move { open(&second, true).await })
+        .await
+        .unwrap()
+        .unwrap();
+    drop(lease);
+    let _reopened = open(&first, false).await.unwrap();
+    assert_eq!(fs::read(legacy).unwrap(), b"sentinel");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn private_store_rejects_links_and_widened_permissions() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("account");
+    drop(open(&dir, true).await.unwrap());
+    let link = root.path().join("link");
+    symlink(&dir, &link).unwrap();
+    assert!(matches!(open(&link, false).await, Err(Error::Store)));
+    for path in [dir.join(MARKER), dir.join(DATABASE)] {
+        let other = root.path().join("other");
+        fs::hard_link(&path, &other).unwrap();
+        assert!(matches!(open(&dir, false).await, Err(Error::Store)));
+        fs::remove_file(&path).unwrap();
+        symlink(&other, &path).unwrap();
+        assert!(matches!(open(&dir, false).await, Err(Error::Store)));
+        fs::remove_file(&path).unwrap();
+        fs::rename(&other, &path).unwrap();
+    }
+    for path in [dir.join(MARKER), dir.join(DATABASE), dir.clone()] {
+        let mode = path.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, if path == dir { 0o700 } else { 0o600 });
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o040)).unwrap();
+        assert!(matches!(open(&dir, false).await, Err(Error::Store)));
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    open(&dir, false).await.unwrap();
+}
+
+#[tokio::test]
+async fn resume_never_creates_or_repairs_a_store() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("account");
+    drop(open(&dir, true).await.unwrap());
+    let db = dir.join(DATABASE);
+    fs::remove_file(&db).unwrap();
+    assert!(open(&dir, false).await.is_err());
+    assert!(!db.exists());
+    let mut create = OpenOptions::new();
+    create.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        create.mode(0o600);
+    }
+    create.open(&db).unwrap();
+    assert!(matches!(open(&dir, false).await, Err(Error::Store)));
+    assert_eq!(db.metadata().unwrap().len(), 0);
+    fs::write(&db, b"sentinel").unwrap();
+    assert!(matches!(open(&dir, false).await, Err(Error::Store)));
+    assert_eq!(fs::read(&db).unwrap(), b"sentinel");
+}
+
+#[tokio::test]
+async fn routing_and_merged_peers_survive_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("account");
+    let store = open(&dir, true).await.unwrap();
+    let defaults = SessionData::default();
+    assert_eq!(store.home_dc_id().unwrap(), defaults.home_dc);
+    let dc = DcOption {
+        id: 42,
+        ipv4: "127.0.0.1:1234".parse().unwrap(),
+        ipv6: "[::1]:1234".parse().unwrap(),
+        auth_key: Some([7; 256]),
+    };
+    store.set_dc_option(&dc).await.unwrap();
+    store.set_home_dc_id(dc.id).await.unwrap();
+    assert_eq!(store.home_dc_id().unwrap(), dc.id);
+    assert!(store.dc_option(dc.id).unwrap().as_ref() == Some(&dc));
+    let me = PeerInfo::User {
+        id: 3,
+        auth: None,
+        bot: Some(false),
+        is_self: Some(true),
+    };
+    let chat = PeerInfo::Chat { id: 3 };
+    let auth = Some(PeerAuth::from_hash(-9));
+    let kind = Some(ChannelKind::Community);
+    store.cache_peer(me.clone()).await.unwrap();
+    store
+        .cache_peers(vec![
+            chat.clone(),
+            PeerInfo::Channel {
+                id: 3,
+                auth,
+                kind: None,
+            },
+            PeerInfo::Channel {
+                id: 3,
+                auth: None,
+                kind,
+            },
+        ])
+        .await
+        .unwrap();
+    drop(store);
+
+    let store = open(&dir, false).await.unwrap();
+    assert_eq!(store.home_dc_id().unwrap(), dc.id);
+    assert!(store.dc_option(dc.id).unwrap().as_ref() == Some(&dc));
+    assert!(store.dc_option(defaults.home_dc).unwrap().is_some());
+    assert_eq!(
+        store.peer(PeerId::self_user()).await.unwrap(),
+        Some(me.clone())
+    );
+    for peer in [me, chat, PeerInfo::Channel { id: 3, auth, kind }] {
+        assert_eq!(store.peer(peer.id()).await.unwrap(), Some(peer));
+    }
+    let other = open(&root.path().join("other"), true).await.unwrap();
+    assert!(other.peer(PeerId::self_user()).await.unwrap().is_none());
+    assert!(other.dc_option(dc.id).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn checkpoints_replace_merge_and_roll_back_atomically() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("account");
+    let store = open(&dir, true).await.unwrap();
+    assert_eq!(
+        store.updates_state().await.unwrap(),
+        UpdatesState::default()
+    );
+    for update in [
+        UpdateState::Channel { id: 1, pts: 1 },
+        UpdateState::All(UpdatesState {
+            channels: vec![ChannelState { id: 2, pts: 2 }],
+            ..Default::default()
+        }),
+        UpdateState::Primary {
+            pts: 10,
+            date: 20,
+            seq: 30,
+        },
+        UpdateState::Secondary { qts: 40 },
+        UpdateState::Channel { id: 2, pts: 3 },
+    ] {
+        store.set_update_state(update).await.unwrap();
+    }
+    let expected = UpdatesState {
+        pts: 10,
+        date: 20,
+        seq: 30,
+        qts: 40,
+        channels: vec![ChannelState { id: 2, pts: 3 }],
+    };
+    assert_eq!(store.updates_state().await.unwrap(), expected);
+    // A duplicate channel fails after the previous rows have been deleted.
+    let invalid = UpdatesState {
+        channels: vec![ChannelState { id: 5, pts: 6 }; 2],
+        ..Default::default()
+    };
+    assert!(
+        store
+            .set_update_state(UpdateState::All(invalid))
+            .await
+            .is_err()
+    );
+    assert_eq!(store.updates_state().await.unwrap(), expected);
+    drop(store);
+    let store = open(&dir, false).await.unwrap();
+    assert_eq!(store.updates_state().await.unwrap(), expected);
+}

@@ -1,0 +1,19 @@
+[package]
+name = "ta-telegram"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+grammers-client = { version = "0.12", default-features = false, features = ["proxy"] }
+grammers-session = { version = "0.12", default-features = false }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "rt", "sync", "time"] }
+url = "2"
+zeroize = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "test-util"] }
