@@ -324,7 +324,7 @@ class TestBackfill:
 
 
 class TestCommandLine:
-    def test_the_summary_prints_the_edit_flags(self, monkeypatch, capsys):
+    def test_the_summary_prints_the_edit_flags(self, monkeypatch, capsys, tmp_path):
         import telegram_archive.__main__ as cli
 
         summary = telegram_backup._empty_backfill_summary()
@@ -334,7 +334,10 @@ class TestCommandLine:
             return summary
 
         monkeypatch.setattr(telegram_backup, "run_backfill_details", _fake)
-        monkeypatch.setattr("telegram_archive.config.Config", lambda: SimpleNamespace(log_summary=lambda: None))
+        monkeypatch.setattr(
+            "telegram_archive.config.Config",
+            lambda: SimpleNamespace(log_summary=lambda: None, session_dir=str(tmp_path / "session")),
+        )
         monkeypatch.setattr("telegram_archive.config.setup_logging", lambda config: None)
         args = cli.create_parser().parse_args(["backfill-details", "--apply"])
 

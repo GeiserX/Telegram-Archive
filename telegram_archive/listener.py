@@ -2742,6 +2742,9 @@ async def main() -> None:
     try:
         config = Config()
         setup_logging(config)
+        from .session_lock import hold_session_lock_or_exit
+
+        hold_session_lock_or_exit(config.session_dir)
         config.log_summary()
         config.log_listener_summary()
 

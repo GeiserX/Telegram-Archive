@@ -6599,9 +6599,11 @@ def main():
 
     from .config import Config, setup_logging
     from .migrate_shared_media import migrate_shared_media
+    from .session_lock import hold_session_lock_or_exit
 
     config = Config()
     setup_logging(config)
+    hold_session_lock_or_exit(config.session_dir)
     config.log_summary()
 
     migrate_shared_media(config.media_path)

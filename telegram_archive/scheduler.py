@@ -923,6 +923,10 @@ async def main():
 
         config = Config()
         setup_logging(config)
+        # One process per session: refuse to start beside another writer.
+        from .session_lock import hold_session_lock_or_exit
+
+        hold_session_lock_or_exit(config.session_dir)
         config.log_summary()
 
         logger.info("=" * 60)

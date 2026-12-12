@@ -333,6 +333,10 @@ async def setup_authentication(qr: bool = False):
         config = Config()
         config.validate_credentials()
         setup_logging(config)
+        # A login writes the session file: never beside a running backup.
+        from .session_lock import hold_session_lock_or_exit
+
+        hold_session_lock_or_exit(config.session_dir)
         config.log_summary()
 
         logger.info("=" * 60)
