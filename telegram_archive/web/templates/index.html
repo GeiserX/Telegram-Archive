@@ -15066,23 +15066,19 @@
                 const NOTIFICATIONS_MUTED_KEY = 'notifications_muted'
                 const readFlag = (key) => { try { return localStorage.getItem(key) === '1' } catch (e) { return false } }
                 const writeFlag = (key, on) => { try { on ? localStorage.setItem(key, '1') : localStorage.removeItem(key) } catch (e) { /* per-tab only */ } }
-                // Viewer display filters. Both default to on, so a fresh browser
-                // starts with the visible range matching the archive; an explicit
-                // '0' is the reader asking for every row. Kept as 1/0 rather than
-                // removeItem so "off" cannot fall back to on. Per-browser only.
+                // Viewer display filters. Both default to off, so a fresh browser
+                // and every existing reader keep seeing every row; only a stored
+                // '1' turns a filter on. Stored as 1/0. Per-browser only.
                 const HIDE_PENDING_MEDIA_KEY = 'viewerHidePendingMedia'
                 const HIDE_SERVICE_MESSAGES_KEY = 'viewerHideServiceMessages'
-                const readDefaultOnFlag = (key) => {
-                    try {
-                        const stored = localStorage.getItem(key)
-                        return stored === null ? true : stored !== '0'
-                    } catch (e) { return true }
+                const readViewerFilterFlag = (key) => {
+                    try { return localStorage.getItem(key) === '1' } catch (e) { return false }
                 }
-                const writeDefaultOnFlag = (key, on) => {
+                const writeViewerFilterFlag = (key, on) => {
                     try { localStorage.setItem(key, on ? '1' : '0') } catch (e) { /* per-tab only */ }
                 }
-                const hidePendingMedia = ref(readDefaultOnFlag(HIDE_PENDING_MEDIA_KEY))
-                const hideServiceMessages = ref(readDefaultOnFlag(HIDE_SERVICE_MESSAGES_KEY))
+                const hidePendingMedia = ref(readViewerFilterFlag(HIDE_PENDING_MEDIA_KEY))
+                const hideServiceMessages = ref(readViewerFilterFlag(HIDE_SERVICE_MESSAGES_KEY))
                 // Set from the messages response header: this chat still has rows
                 // the media filter hides. It is deliberately a flag, never a count.
                 const pendingMediaHidden = ref(false)
@@ -17302,12 +17298,12 @@
                         }
                         if (!res.ok || chatVersion !== myVersion) return
 
-                        syncPendingMediaNotice(res)
                         const latestMessages = await res.json()
                         // Re-check after the SECOND await: the body parse can resolve after a
                         // chat/topic switch or after a search started mid-flight, and everything
                         // below mutates the live view.
                         if (chatVersion !== myVersion || messageFilterOn()) return
+                        syncPendingMediaNotice(res)
 
                         // NOTE: keep everything from here to the mutations synchronous (no await)
                         // — it must operate on one consistent messages.value snapshot.
@@ -17445,7 +17441,6 @@
                             throw new Error(`Message fetch failed: ${res.status}`)
                         }
                         loadFailureStreak = 0
-                        syncPendingMediaNotice(res)
 
                         const newMessages = await res.json()
                         // Re-check after the SECOND await (res.json): a chat/topic switch or a new
@@ -17453,6 +17448,7 @@
                         // write here could seed oldestMessageCursor from the wrong view and
                         // permanently wedge "load older" (the cursor only ever moves older).
                         if (chatVersion !== myVersion) return
+                        syncPendingMediaNotice(res)
 
                         if (newMessages.length < limit) {
                             hasMore.value = false
@@ -17482,7 +17478,7 @@
                         // clears the flag when an append does not adjoin), scrolling up must
                         // not re-declare the holed window contiguous. Below the first page the
                         // declaration can therefore only KEEP or clear, never resurrect.
-                        messageWindowIsContiguous.value = !messageFilterOn() && topicId == null &&
+                        messageWindowIsContiguous.value = !messageFilterOn() && !viewerFilterParams() && topicId == null &&
                             (windowWasEmpty || messageWindowIsContiguous.value)
                         page.value++  // Still increment for search pagination
                         messagesLoadError.value = false
@@ -17528,10 +17524,10 @@
                             throw new Error(`Newer message fetch failed: ${res.status}`)
                         }
 
-                        syncPendingMediaNotice(res)
                         const data = await res.json()
                         if (requestSeq !== newerLoadRequestSeq || chatVersion !== myVersion ||
                             selectedChat.value?.ref !== chatRef || activeTopicId() !== topicId) return
+                        syncPendingMediaNotice(res)
                         const newMessages = data.messages || data
                         newerLoadError.value = ''
                         upsertMessages(newMessages)
@@ -17569,8 +17565,8 @@
                 // A viewer display switch changes what the server returns, so the
                 // current timeline must be rebuilt: reset the window and fetch
                 // page 0 again, keeping the chat, topic and any deleted/edited
-                // filter. Search hit lists behind the panel refresh on their
-                // next query; the visible timeline never needs a page reload.
+                // filter. An open chat search asks again with the new switches,
+                // so its counter and hit list match the timeline.
                 const refreshTimelineAfterViewerFilter = async () => {
                     const chat = selectedChat.value
                     if (!chat) {
@@ -17590,6 +17586,8 @@
                     if (!wasPinned) scrollToBottom()
                     setupMessagesScrollObserver()
                     startMessageRefresh()
+                    if (messageFilterOn()) await loadMessageSearchTotal()
+                    else if (messageSearchActive()) await startChatSearch()
                 }
 
                 // Both switches write their own key and share one reload, so
@@ -17601,8 +17599,8 @@
                         hideServiceMessages.value === nextService) return
                     hidePendingMedia.value = nextPending
                     hideServiceMessages.value = nextService
-                    writeDefaultOnFlag(HIDE_PENDING_MEDIA_KEY, nextPending)
-                    writeDefaultOnFlag(HIDE_SERVICE_MESSAGES_KEY, nextService)
+                    writeViewerFilterFlag(HIDE_PENDING_MEDIA_KEY, nextPending)
+                    writeViewerFilterFlag(HIDE_SERVICE_MESSAGES_KEY, nextService)
                     await refreshTimelineAfterViewerFilter()
                 }
 
