@@ -164,6 +164,80 @@ async def test_verify_alone_rejects_a_leftover_row(archive, real_adapter):
         await engine.dispose()
 
 
+async def test_sqlite_connection_options_in_the_url_are_kept(archive, real_adapter):
+    """A documented DATABASE_URL such as ``sqlite:///...?timeout=20`` still revokes."""
+    url = archive["DATABASE_URL"]
+    if not url.startswith("sqlite"):
+        pytest.skip("SQLite URL options only")
+    links_before = await real_adapter.get_all_viewer_tokens()
+
+    for query in ("?timeout=20", "?timeout=20&check_same_thread=false"):
+        assert await rollback.run(["--revoke-all"], {"DATABASE_URL": url + query}) == 0
+
+    assert await real_adapter.load_all_sessions() == []
+    assert await real_adapter.get_all_viewer_tokens() == links_before
+
+
+async def test_sqlite_file_uri_opens_the_same_file(archive, real_adapter):
+    url = archive["DATABASE_URL"]
+    if not url.startswith("sqlite"):
+        pytest.skip("SQLite URL options only")
+    path = url.split(":///", 1)[1]
+
+    assert await rollback.run(["--revoke-all"], {"DATABASE_URL": f"sqlite:///file:{path}?uri=true&timeout=5"}) == 0
+    assert await real_adapter.load_all_sessions() == []
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "?unknown_option=1",
+        "?timeout=20&timeout=30",
+        "?uri=maybe",
+        "?mode=memory",
+    ],
+)
+async def test_unsupported_sqlite_options_change_nothing(archive, real_adapter, suffix, capsys):
+    url = archive["DATABASE_URL"]
+    if not url.startswith("sqlite"):
+        pytest.skip("SQLite URL options only")
+    before = await _tokens(real_adapter)
+
+    assert await rollback.run(["--revoke-all"], {"DATABASE_URL": url + suffix}) == 1
+
+    assert await _tokens(real_adapter) == before
+    assert url not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "database",
+    [
+        ":memory:",
+        "file:{path}",  # without uri=true this names a different file
+        "file:{path}?mode=memory&uri=true",
+        "file://remote-host{path}?uri=true",
+        "file:{path}?vfs=unix-none&uri=true",
+    ],
+)
+def test_sqlite_file_refuses_other_targets(tmp_path, database):
+    target = tmp_path / "archive.db"
+    target.touch()
+    raw = "sqlite+aiosqlite:///" + database.format(path=target)
+    from sqlalchemy.engine import make_url
+
+    parsed = make_url(raw)
+    with pytest.raises(rollback.RollbackCheckFailed):
+        rollback._sqlite_file(parsed.database, parsed.query)
+
+
+async def test_missing_sqlite_file_with_options_is_not_created(tmp_path):
+    target = tmp_path / "absent" / "telegram_backup.db"
+
+    assert await rollback.run(["--revoke-all"], {"DATABASE_URL": f"sqlite:///{target}?timeout=20"}) == 1
+
+    assert not target.parent.exists()
+
+
 async def test_missing_sqlite_file_is_not_created(tmp_path, capsys):
     target = tmp_path / "absent" / "telegram_backup.db"
 
