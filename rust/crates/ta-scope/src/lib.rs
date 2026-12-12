@@ -43,6 +43,21 @@ impl ChatScope {
         }
     }
 
+    /// Operator filter for chat listings. The account picker ignores it.
+    pub fn display_ids(&self) -> Option<&BTreeSet<i64>> {
+        self.ids.as_ref()
+    }
+
+    /// An empty set must compile to a predicate that matches no account.
+    pub fn allowed_accounts(&self) -> Option<&BTreeSet<i64>> {
+        self.accounts.as_ref()
+    }
+
+    /// An empty set must compile to a predicate that matches no chat.
+    pub fn allowed_chat_refs(&self) -> Option<&BTreeSet<String>> {
+        self.refs.as_ref()
+    }
+
     pub fn unrestricted(&self) -> bool {
         self.ids.is_none() && self.accounts.is_none() && self.refs.is_none()
     }
