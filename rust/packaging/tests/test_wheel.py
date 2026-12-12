@@ -590,6 +590,27 @@ class Installed(Fixture):
         self.assertEqual(log.read_text().splitlines()[:3], ["export", "--chat", "a b"])
 
 
+class BridgeRange(unittest.TestCase):
+    """The upgrade check runs only for versions the bridge's requirement accepts."""
+
+    def test_the_requirement_and_the_range_agree(self):
+        self.assertEqual(W.BRIDGE_REQUIREMENT, "tg-archive>=10.0.0,<11")
+        for version in ("10.0.0", "10.0.0rc1", "10.1.0.dev1", "10.12.3"):
+            self.assertTrue(W.bridge_covers(version), version)
+        for version in ("9.14.2", "11.0.0", "11.0.0rc1", "100.0.0"):
+            self.assertFalse(W.bridge_covers(version), version)
+
+    def test_upgrade_outside_10x_is_skipped_and_says_so(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = fake_repo(Path(tmp) / "eleven", "11.0.0")
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out), mock.patch.object(W, "build_legacy") as legacy:
+                # The wheel paths do not exist: a check that went on would fail on them.
+                W.upgrade(Path(tmp) / "missing.whl", Path(tmp) / "missing-bridge.whl", repo)
+            legacy.assert_not_called()
+            self.assertIn("skipped: the telegram-archive bridge requires tg-archive>=10.0.0,<11", out.getvalue())
+
+
 @unittest.skipUnless(os.name == "posix" and host_target(), "the synthetic program is a POSIX shell script")
 class Upgrade(Fixture):
     """Real pip, offline: upgrade from 9.x, side by side with 9.x, bridge removal, fresh install."""
