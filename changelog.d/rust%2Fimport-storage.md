@@ -1,0 +1,1 @@
+- Persist Telegram Desktop message versions, media and resume checkpoints on SQLite and PostgreSQL.
