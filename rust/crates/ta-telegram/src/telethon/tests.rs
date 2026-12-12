@@ -495,6 +495,55 @@ async fn the_imported_store_is_private() {
     );
 }
 
+#[test]
+fn a_session_name_ending_in_session_keeps_its_store_beside_the_file() {
+    for (configured, store) in [
+        ("/data/session/work.session", "/data/session/work"),
+        ("/data/session/work", "/data/session/work"),
+        (
+            "/data/session/telegram_backup",
+            "/data/session/telegram_backup",
+        ),
+        ("/data/session/.session", "/data/session/.session"),
+        ("/data/session/a.session.bak", "/data/session/a.session.bak"),
+    ] {
+        assert_eq!(store_dir(Path::new(configured)), Path::new(store));
+    }
+}
+
+#[tokio::test]
+async fn resume_with_a_session_name_ending_in_session_imports_beside_the_file() {
+    let root = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let (port, _) = mock::start(key, mock::Reply::Authorized { phone: "15550100" }).await;
+    // SESSION_NAME=work.session: Telethon wrote exactly the configured path.
+    let configured = root.path().join("work.session");
+    telethon(
+        &configured,
+        Fixture {
+            version: 8,
+            dc: 2,
+            address: "127.0.0.1",
+            port: port.into(),
+            key: &key,
+        },
+    )
+    .await
+    .close()
+    .await
+    .unwrap();
+    let before = fs::read(&configured).unwrap();
+    let account = crate::Account::resume(&configured, crate::Options::new(1), "15550100")
+        .await
+        .expect("the store lives beside the Telethon file, not on top of it");
+    account.shutdown().await.unwrap();
+    assert_eq!(
+        native(&root.path().join("work")).await.1[&2].auth_key,
+        Some(key)
+    );
+    assert_eq!(fs::read(&configured).unwrap(), before);
+}
+
 #[tokio::test]
 async fn several_accounts_import_their_own_sessions() {
     let root = tempfile::tempdir().unwrap();
