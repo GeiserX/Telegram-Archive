@@ -11,7 +11,7 @@ use crate::{
     },
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -86,14 +86,36 @@ fn adopt_or_publish(
 }
 
 #[derive(Default)]
-struct LinkRepairs {
-    // Never let the orphan sweep retry a rejected row without its digest.
-    failed: HashSet<PathBuf>,
-    synced: HashSet<PathBuf>,
+struct LinkRows {
+    named: bool,
+    expected: Option<String>,
+    conflict: bool,
 }
 
-impl LinkRepairs {
-    fn repair(&mut self, path: &Path, shared: &Path, expected: Option<&str>) -> io::Result<bool> {
+impl LinkRows {
+    fn observe(&mut self, row: &MediaRow, name: &str) {
+        // Even a row without a usable clean name can constrain a repair
+        // authorized by another row or by the chat link's own basename.
+        self.named |= row.file_name.as_deref() == Some(name) && basename(name) == Some(name);
+        if let Some(hash) = row.hash() {
+            if let Some(expected) = &self.expected {
+                self.conflict |= expected != hash;
+            } else {
+                self.expected = Some(hash.to_owned());
+            }
+        }
+    }
+
+    fn repair(
+        &self,
+        path: &Path,
+        shared: &Path,
+        synced: &mut HashSet<PathBuf>,
+    ) -> io::Result<bool> {
+        if self.conflict {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let expected = self.expected.as_deref();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             return Ok(false);
         };
@@ -104,8 +126,15 @@ impl LinkRepairs {
         };
         if target == name {
             // A prior swap may have succeeded just before a failed sync.
+            // A clean name alone cannot verify the bytes on retry.
+            if let Some(hash) = expected
+                && let Some(blob) = read_shared_target(path, shared)?
+                && (!blob.symlink_metadata()?.is_file() || compute_file_hash(&blob)? != hash)
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             // One flush covers all already-clean links in this directory.
-            if self.synced.insert(dir.to_owned()) {
+            if synced.insert(dir.to_owned()) {
                 sync_dir(dir)?;
             }
             return Ok(false);
@@ -122,53 +151,21 @@ impl LinkRepairs {
         }
         swap_link(path, &original, &relative_to(&clean, dir)?)?;
         sync_dir(dir)?;
-        self.synced.insert(dir.to_owned());
+        synced.insert(dir.to_owned());
         Ok(true)
     }
 }
 
-fn repair_row(
+fn repair_file(
     root: &Path,
     shared: Option<&Path>,
     row: &MediaRow,
-    links: &mut LinkRepairs,
+    path: &Path,
+    stored: &Path,
+    clean: &str,
     apply: &mut impl FnMut(&MediaKey, StorageAction) -> WriteOutcome,
 ) -> io::Result<bool> {
-    let (Some(stored), Some(clean)) = (row.file_path.as_deref(), row.file_name.as_deref()) else {
-        return Ok(false);
-    };
-    if basename(clean) != Some(clean) {
-        return Ok(false);
-    }
-    let Some(path) = resolve_stored_media_path(root, stored) else {
-        return Ok(false);
-    };
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return Ok(false);
-    };
-    if name != clean && !is_corrupt_basename(name, clean) {
-        return Ok(false);
-    }
-    require_inside(root, parent(&path)?)?;
-    if entry(&path)?.is_some_and(|m| m.is_symlink()) {
-        return if name == clean
-            && let Some(shared) = shared
-        {
-            let link = parent(&path)?.canonicalize()?.join(name);
-            if links.failed.contains(&link) {
-                return Ok(false);
-            }
-            links.repair(&link, shared, row.hash()).inspect_err(|_| {
-                links.failed.insert(link);
-            })
-        } else {
-            Ok(false)
-        };
-    }
-    if name == clean {
-        return Ok(false);
-    }
-    let dir = parent(&path)?;
+    let dir = parent(path)?;
     let shared_blob = if let Some(shared) = shared {
         real_dir(dir)?.starts_with(real_dir(shared)?)
     } else {
@@ -185,7 +182,7 @@ fn repair_row(
         }
         false
     };
-    if !adopt_or_publish(&path, &path.with_file_name(clean), shared_blob, row.hash())? {
+    if !adopt_or_publish(path, &path.with_file_name(clean), shared_blob, row.hash())? {
         return Ok(false);
     }
     // Preserve imported root-relative paths as well as absolute capture paths.
@@ -219,7 +216,48 @@ impl ExtensionReport {
         }
     }
 
-    fn sweep(&mut self, root: &Path, shared: &Path, repairs: &mut LinkRepairs) -> io::Result<()> {
+    fn inspect_row(
+        &mut self,
+        root: &Path,
+        shared: Option<&Path>,
+        row: &MediaRow,
+        links: &mut HashMap<PathBuf, LinkRows>,
+        apply: &mut impl FnMut(&MediaKey, StorageAction) -> WriteOutcome,
+    ) -> io::Result<()> {
+        let Some(stored) = row.file_path.as_deref() else {
+            return Ok(());
+        };
+        let Some(path) = resolve_stored_media_path(root, stored) else {
+            return Ok(());
+        };
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return Ok(());
+        };
+        let dir = parent(&path)?;
+        require_inside(root, dir)?;
+        if entry(&path)?.is_some_and(|m| m.is_symlink()) {
+            if shared.is_some() {
+                // Resolve directory aliases, never the final (possibly dangling) link.
+                let link = dir.canonicalize()?.join(name);
+                links.entry(link).or_default().observe(row, name);
+            }
+        } else if let Some(clean) = row.file_name.as_deref()
+            && basename(clean) == Some(clean)
+            && is_corrupt_basename(name, clean)
+        {
+            // The database callback can only repoint the current iterator row.
+            self.count(repair_file(root, shared, row, &path, stored, clean, apply));
+        }
+        Ok(())
+    }
+
+    fn sweep(
+        &mut self,
+        root: &Path,
+        shared: &Path,
+        mut rows: HashMap<PathBuf, LinkRows>,
+    ) -> io::Result<()> {
+        let mut synced = HashSet::new();
         for dir in fs::read_dir(root.canonicalize()?)? {
             let dir = dir?;
             if dir.file_name() == SHARED || !dir.file_type()?.is_dir() {
@@ -228,20 +266,26 @@ impl ExtensionReport {
             match scan_links(&dir.path()) {
                 Ok(links) => {
                     for link in links {
-                        if !repairs.failed.contains(&link) {
-                            self.count(repairs.repair(&link, shared, None));
-                        }
+                        // Only a link absent from the complete index is an orphan.
+                        let group = rows.remove(&link).unwrap_or_default();
+                        self.count(group.repair(&link, shared, &mut synced));
                     }
                 }
                 Err(_) => self.deferred += 1,
+            }
+        }
+        // Explicit rows can also name links outside the one-level chat sweep.
+        for (link, group) in rows {
+            if group.named {
+                self.count(group.repair(&link, shared, &mut synced));
             }
         }
         Ok(())
     }
 }
 
-/// Run before writers start. Input is lazy and may report a database read
-/// failure. The orphan sweep is independent and still runs after that failure.
+/// Run before writers start. File repoints are synchronous with the current
+/// row. Link repairs require a complete scan, including rows without a hash.
 pub fn repair_media_extensions<E>(
     root: &Path,
     rows: impl IntoIterator<Item = Result<MediaRow, E>>,
@@ -264,16 +308,24 @@ pub fn repair_media_extensions<E>(
         }
         Ok(false) => Some(shared.as_path()),
     };
-    let mut links = LinkRepairs::default();
+    let mut links = HashMap::new();
+    let mut complete = true;
     for row in rows {
         let Ok(row) = row else {
             report.deferred += 1;
-            break;
+            return report;
         };
-        report.count(repair_row(root, available, &row, &mut links, &mut apply));
+        if report
+            .inspect_row(root, available, &row, &mut links, &mut apply)
+            .is_err()
+        {
+            report.deferred += 1;
+            complete = false;
+        }
     }
-    if let Some(shared) = available
-        && report.sweep(root, shared, &mut links).is_err()
+    if complete
+        && let Some(shared) = available
+        && report.sweep(root, shared, links).is_err()
     {
         report.deferred += 1;
     }

@@ -1219,7 +1219,7 @@ fn extension_repair_preserves_distinct_content_and_legitimate_digits() {
 
 #[cfg(unix)]
 #[test]
-fn extension_orphan_sweep_survives_read_failure_and_heals_siblings_only_inside_shared() {
+fn extension_orphan_sweep_waits_for_complete_input_and_heals_siblings_only_inside_shared() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     put(root, "_shared/aa/img.7.1234", b"photo");
@@ -1234,7 +1234,13 @@ fn extension_orphan_sweep_survives_read_failure_and_heals_siblings_only_inside_s
     let report = repair_media_extensions(root, [Err(())], |_, _| panic!());
     assert_eq!(
         (report.repaired, report.deferred, report.marker_written),
-        (2, 1, false)
+        (0, 1, false)
+    );
+    assert!(!root.join("_shared/aa/img").exists());
+    let retry = repair_media_extensions(root, Vec::<Result<MediaRow, ()>>::new(), |_, _| panic!());
+    assert_eq!(
+        (retry.repaired, retry.deferred, retry.marker_written),
+        (2, 0, true)
     );
     for chat in ["7", "8"] {
         let link = root.join(chat).join("img");
@@ -1244,10 +1250,6 @@ fn extension_orphan_sweep_survives_read_failure_and_heals_siblings_only_inside_s
     assert_eq!(fs::read(root.join("8/alias")).unwrap(), b"photo");
     assert!(foreign.exists());
     assert!(!root.join("objects/pic").exists());
-    assert!(
-        repair_media_extensions(root, Vec::<Result<MediaRow, ()>>::new(), |_, _| panic!())
-            .marker_written
-    );
 }
 
 fn overlapping_downloads(
@@ -1719,6 +1721,193 @@ fn restoration_checks_flat_after_invalid_shard_and_probes_the_restored_header() 
             } else {
                 RepairOutcome::Restored
             }
+        );
+    }
+}
+
+#[cfg(unix)]
+mod overlapping_links {
+
+    use std::{fs, os::unix::fs::symlink, path::Path};
+    use ta_media::{
+        MediaKey, MediaRow, StorageAction, WriteOutcome,
+        atomic::compute_file_hash,
+        extensions::{ExtensionReport, REPAIR_MARKER, repair_media_extensions},
+    };
+    use tempfile::{TempDir, tempdir};
+
+    const ORIGINAL: &str = "../_shared/aa/photo.jpg.7.1234";
+    const CLEAN: &str = "../_shared/aa/photo.jpg";
+
+    fn archive() -> TempDir {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("_shared/aa")).unwrap();
+        fs::create_dir(root.join("7")).unwrap();
+        symlink("7", root.join("alias")).unwrap();
+        fs::write(root.join("7").join(ORIGINAL), b"photo").unwrap();
+        symlink(ORIGINAL, root.join("7/photo.jpg")).unwrap();
+        fs::write(root.join("other"), b"different").unwrap();
+        dir
+    }
+
+    fn row(account_id: i64, path: &Path, hash: Option<String>) -> MediaRow {
+        MediaRow {
+            key: MediaKey {
+                account_id,
+                id: "synthetic".into(),
+            },
+            chat_id: 7,
+            kind: "photo".into(),
+            file_name: Some("photo.jpg".into()),
+            file_path: Some(path.to_owned()),
+            file_size: None,
+            content_hash: hash,
+            downloaded: true,
+            skip_reason: None,
+            width: None,
+            height: None,
+        }
+    }
+
+    fn repair(
+        root: &Path,
+        rows: impl IntoIterator<Item = Result<MediaRow, ()>>,
+    ) -> ExtensionReport {
+        repair_media_extensions(root, rows, |_, _| panic!("a link needs no database update"))
+    }
+
+    fn assert_deferred(root: &Path, report: ExtensionReport) {
+        assert_eq!(
+            (report.repaired, report.deferred, report.marker_written),
+            (0, 1, false)
+        );
+        assert!(!root.join("_shared").join(REPAIR_MARKER).exists());
+        assert_eq!(
+            fs::read_link(root.join("7/photo.jpg")).unwrap(),
+            Path::new(ORIGINAL)
+        );
+        assert!(!root.join("7").join(CLEAN).exists());
+    }
+
+    #[test]
+    fn all_accounts_and_parent_aliases_constrain_one_link_in_either_order() {
+        let dir = archive();
+        let root = dir.path();
+        let correct = compute_file_hash(&root.join("7/photo.jpg")).unwrap();
+        let wrong = compute_file_hash(&root.join("other")).unwrap();
+        let mut known = row(2, &root.join("alias/photo.jpg"), Some(wrong));
+        for first in [None, Some(correct.clone())] {
+            let other = row(1, Path::new("7/photo.jpg"), first);
+            assert_deferred(root, repair(root, [Ok(other.clone()), Ok(known.clone())]));
+            assert_deferred(root, repair(root, [Ok(known.clone()), Ok(other)]));
+        }
+
+        // The row supplying the digest need not supply a clean basename.
+        known.file_name = None;
+        let hashless = row(1, Path::new("7/photo.jpg"), None);
+        assert_deferred(
+            root,
+            repair(root, [Ok(hashless.clone()), Ok(known.clone())]),
+        );
+        known.content_hash = Some(correct.clone());
+        let same = row(3, Path::new("7/photo.jpg"), Some(correct));
+        let retry = repair(root, [Ok(hashless), Ok(known), Ok(same)]);
+        assert_eq!(
+            (retry.repaired, retry.deferred, retry.marker_written),
+            (1, 0, true)
+        );
+        assert_eq!(
+            fs::read_link(root.join("7/photo.jpg")).unwrap(),
+            Path::new(CLEAN)
+        );
+    }
+
+    #[test]
+    fn partial_scan_leaves_pending_and_unseen_links_untouched_until_complete_retry() {
+        let dir = archive();
+        let root = dir.path();
+        let orphan = root.join("7/orphan");
+        fs::write(root.join("_shared/aa/orphan.7.1234"), b"orphan").unwrap();
+        symlink("../_shared/aa/orphan.7.1234", &orphan).unwrap();
+        let pending = row(1, Path::new("7/photo.jpg"), None);
+        assert_deferred(root, repair(root, [Err(())]));
+        assert_deferred(root, repair(root, [Ok(pending.clone()), Err(())]));
+        assert!(!root.join("_shared/aa/orphan").exists());
+        assert_eq!(
+            fs::read_link(&orphan).unwrap(),
+            Path::new("../_shared/aa/orphan.7.1234")
+        );
+
+        let wrong = compute_file_hash(&root.join("other")).unwrap();
+        let mut unread = row(2, Path::new("7/photo.jpg"), Some(wrong));
+        let retry = repair(root, [Ok(pending.clone()), Ok(unread.clone())]);
+        assert_eq!(
+            (retry.repaired, retry.deferred, retry.marker_written),
+            (1, 1, false)
+        );
+        assert_eq!(
+            fs::read_link(orphan).unwrap(),
+            Path::new("../_shared/aa/orphan")
+        );
+        assert_deferred(
+            root,
+            repair(root, [Ok(pending.clone()), Ok(unread.clone())]),
+        );
+
+        unread.content_hash = Some(compute_file_hash(&root.join("7/photo.jpg")).unwrap());
+        let fixed = repair(root, [Ok(pending), Ok(unread)]);
+        assert_eq!((fixed.repaired, fixed.marker_written), (1, true));
+    }
+
+    #[test]
+    fn clean_name_after_an_interrupted_swap_still_requires_matching_bytes() {
+        let dir = archive();
+        let root = dir.path();
+        let link = root.join("7/photo.jpg");
+        let expected = compute_file_hash(&link).unwrap();
+        let item = row(1, Path::new("7/photo.jpg"), Some(expected));
+        let clean = root.join("7").join(CLEAN);
+        fs::write(&clean, b"different").unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(CLEAN, &link).unwrap();
+        let retry = repair(root, [Ok(item.clone())]);
+        assert_eq!(
+            (retry.repaired, retry.deferred, retry.marker_written),
+            (0, 1, false)
+        );
+        assert!(!root.join("_shared").join(REPAIR_MARKER).exists());
+        assert_eq!(fs::read(link).unwrap(), b"different");
+        fs::write(clean, b"photo").unwrap();
+        assert!(repair(root, [Ok(item)]).marker_written);
+    }
+
+    #[test]
+    fn file_repoint_uses_the_current_row_while_nested_links_wait_for_the_scan() {
+        let dir = archive();
+        let root = dir.path();
+        fs::create_dir(root.join("7/nested")).unwrap();
+        let nested = root.join("7/nested/photo.jpg");
+        fs::remove_file(root.join("7/photo.jpg")).unwrap();
+        symlink("../../_shared/aa/photo.jpg.7.1234", &nested).unwrap();
+        fs::write(root.join("7/private.3.1234"), b"private").unwrap();
+        let mut private = row(1, Path::new("7/private.3.1234"), None);
+        private.file_name = Some("private".into());
+        let link = row(2, Path::new("7/nested/photo.jpg"), None);
+        let current = std::cell::Cell::new(0);
+        let rows = [private, link].into_iter().map(|item| {
+            current.set(item.key.account_id);
+            Ok::<_, ()>(item)
+        });
+        let report = repair_media_extensions(root, rows, |key, action| {
+            assert_eq!(key.account_id, current.get());
+            assert_eq!(action, StorageAction::Repoint("7/private".into()));
+            WriteOutcome::Changed
+        });
+        assert_eq!((report.repaired, report.marker_written), (2, true));
+        assert_eq!(
+            fs::read_link(nested).unwrap(),
+            Path::new("../../_shared/aa/photo.jpg")
         );
     }
 }
