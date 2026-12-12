@@ -406,12 +406,20 @@ print("python api: ok")
 """
 
 # Variables a developer or CI shell may carry that would change what is tested.
+# Any *_FILE setting is read in place of its value, and any *_PATH or *_DIR can
+# point the smoke at a real archive, session or media folder.
 SCRUB = ("PYTHONPATH", "PYTHONHOME", "VIEWER_WEB_DIR", "BACKUP_PATH", "DATABASE_URL", "DATABASE_PATH")
 SCRUB_PREFIXES = ("DB_", "TA_", "VIEWER_", "AUTH_", "API_", "SESSION", "TELEGRAM_", "TG_ACCOUNT_")
+SCRUB_PREFIXES += ("DATABASE_", "SQLITE_", "POSTGRES_", "ALEMBIC_", "MEDIA_", "THUMBNAIL_", "HEARTBEAT")
+SCRUB_SUFFIXES = ("_FILE", "_PATH", "_DIR")
 
 
 def clean_env(**extra):
-    env = {k: v for k, v in os.environ.items() if k not in SCRUB and not k.startswith(SCRUB_PREFIXES)}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in SCRUB and not k.upper().startswith(SCRUB_PREFIXES) and not k.upper().endswith(SCRUB_SUFFIXES)
+    }
     env.update(extra)
     return env
 
@@ -443,34 +451,174 @@ def _run(args, cwd, env, expect=0, timeout=120):
     return result.stdout
 
 
-def start_tree(args, **kwargs):
-    """Start a program that ``stop_tree`` can stop together with everything it starts."""
-    return subprocess.Popen(args, start_new_session=os.name != "nt", **kwargs)
+def _ps():
+    """Every process on this POSIX host as (pid, pgid, state, command) tuples."""
+    command = ["ps", "-A", "-ww", "-o", "pid=", "-o", "pgid=", "-o", "stat=", "-o", "args="]
+    listing = subprocess.run(command, capture_output=True, text=True, check=True).stdout
+    rows = []
+    for line in listing.splitlines():
+        fields = line.split(None, 3)
+        if len(fields) >= 3 and fields[0].isdigit() and fields[1].isdigit():
+            rows.append((int(fields[0]), int(fields[1]), fields[2], fields[3] if len(fields) > 3 else ""))
+    if not any(pid == os.getpid() for pid, *_ in rows):
+        raise PackagingError("ps did not list this process, so it cannot prove which processes are left")
+    return rows
 
 
-def stop_tree(process, timeout=30):
-    """Stop a process from ``start_tree`` and every process it started, then wait for it.
+class _WindowsJob:
+    """A job object whose processes die when it is terminated or closed."""
 
-    On Windows the console script is a launcher that starts Python, which starts
-    the program. Terminating the launcher leaves the program running with its
-    executable locked, so ``taskkill /T`` stops the tree while the launcher still
-    links it. On POSIX the program replaces the launcher; its process group gets
-    SIGTERM, then SIGKILL after ``timeout``.
+    def __init__(self, pid):
+        import ctypes
+        from ctypes import wintypes
+
+        class Basic(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", Basic),
+                ("IoInfo", ctypes.c_uint64 * 6),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        class ProcessIds(ctypes.Structure):
+            _fields_ = [
+                ("NumberOfAssignedProcesses", wintypes.DWORD),
+                ("NumberOfProcessIdsInList", wintypes.DWORD),
+                ("ProcessIdList", ctypes.c_size_t * 1024),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        ntdll = ctypes.WinDLL("ntdll")
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+        kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        kernel32.QueryInformationJobObject.argtypes = (
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        )
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        ntdll.NtResumeProcess.argtypes = (wintypes.HANDLE,)
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+        self._ctypes, self._kernel32, self._ids = ctypes, kernel32, ProcessIds
+        self.handle = kernel32.CreateJobObjectW(None, None)
+        self._check(self.handle, "CreateJobObject")
+        limits = Extended()
+        limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+        self._check(ok, "SetInformationJobObject")
+        # PROCESS_TERMINATE | PROCESS_SET_QUOTA | PROCESS_SUSPEND_RESUME
+        process = kernel32.OpenProcess(0x0001 | 0x0100 | 0x0800, False, pid)
+        self._check(process, "OpenProcess")
+        try:
+            self._check(kernel32.AssignProcessToJobObject(self.handle, process), "AssignProcessToJobObject")
+            status = ntdll.NtResumeProcess(process)
+            if status != 0:
+                raise PackagingError(f"NtResumeProcess failed with NTSTATUS {status & 0xFFFFFFFF:#010x}")
+        finally:
+            kernel32.CloseHandle(process)
+
+    def _check(self, ok, call):
+        if not ok:
+            raise PackagingError(f"{call} failed: {self._ctypes.WinError(self._ctypes.get_last_error())}")
+
+    def members(self):
+        ids = self._ids()
+        ok = self._kernel32.QueryInformationJobObject(
+            self.handle, 3, self._ctypes.byref(ids), self._ctypes.sizeof(ids), None
+        )
+        self._check(ok, "QueryInformationJobObject")
+        return [f"pid {pid}" for pid in ids.ProcessIdList[: ids.NumberOfProcessIdsInList]]
+
+    def terminate(self):
+        self._check(self._kernel32.TerminateJobObject(self.handle, 1), "TerminateJobObject")
+
+    def close(self):
+        self._check(self._kernel32.CloseHandle(self.handle), "CloseHandle")
+
+
+def _wait_until_empty(survivors, seconds):
+    """Poll ``survivors()`` until it is empty or ``seconds`` pass; return what is left."""
+    deadline = time.monotonic() + seconds
+    while (left := survivors()) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    return left
+
+
+class ProcessTree:
+    """Run a program so that it and every process it starts can be stopped and proven gone.
+
+    On Windows the tg-archive console script is a launcher that starts Python, which
+    starts the program, so stopping the launcher alone leaves the program running with
+    its executable locked. The launcher starts suspended and joins a job object before
+    it runs, so no descendant can escape the job. On POSIX the program gets its own
+    session, and its process group is the tree.
     """
-    if os.name == "nt":
-        if process.poll() is None:
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True, check=False)
-    else:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGTERM)
-    try:
-        process.wait(timeout)
-    except subprocess.TimeoutExpired:
+
+    def __init__(self, args, **kwargs):
         if os.name == "nt":
-            process.kill()
+            self.process = subprocess.Popen(args, creationflags=0x00000004, **kwargs)  # CREATE_SUSPENDED
+            try:
+                self._job = _WindowsJob(self.process.pid)
+            except BaseException:
+                self.process.kill()
+                self.process.wait()
+                raise
         else:
-            os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
+            self.process = subprocess.Popen(args, start_new_session=True, **kwargs)
+
+    def survivors(self):
+        """Processes of this tree that are still running."""
+        if os.name == "nt":
+            return self._job.members()
+        group = self.process.pid
+        return [f"{pid} {command}" for pid, pgid, state, command in _ps() if pgid == group and "Z" not in state]
+
+    def stop(self, timeout=30, grace=5):
+        """Stop every process of the tree and wait until none is left; raise if one survives.
+
+        POSIX gets SIGTERM, then SIGKILL for whatever is still in the group after
+        ``grace`` seconds, even when the launcher itself has already exited.
+        """
+        if os.name == "nt":
+            self._job.terminate()
+        else:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(self.process.pid, signal.SIGTERM)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.process.wait(grace)
+            if _wait_until_empty(self.survivors, grace):
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(self.process.pid, signal.SIGKILL)
+        try:
+            self.process.wait(timeout)
+        except subprocess.TimeoutExpired as error:
+            raise PackagingError(f"pid {self.process.pid} did not exit after it was stopped") from error
+        if left := _wait_until_empty(self.survivors, timeout):
+            raise PackagingError("processes of the stopped program are still running:\n" + "\n".join(left))
+        if os.name == "nt":
+            self._job.close()
 
 
 def running_from(root):
@@ -478,22 +626,21 @@ def running_from(root):
     roots = {os.path.normcase(str(Path(root))), os.path.normcase(str(Path(root).resolve()))}
     if os.name == "nt":
         script = (
-            "Get-CimInstance Win32_Process | ForEach-Object "
+            "$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process | ForEach-Object "
             '{ "$($_.ProcessId) $($_.ExecutablePath) $($_.CommandLine)" }'
         )
         command = ["powershell", "-NoProfile", "-NonInteractive", "-Command", script]
+        listing = subprocess.run(command, capture_output=True, text=True, check=True).stdout.splitlines()
+        if not any(line.split(" ", 1)[0] == str(os.getpid()) for line in listing):
+            raise PackagingError("Win32_Process did not list this process, so it cannot prove which are left")
     else:
-        command = ["ps", "-A", "-o", "pid=", "-o", "args="]
-    listing = subprocess.run(command, capture_output=True, text=True, check=True).stdout
-    return [line.strip() for line in listing.splitlines() if any(r in os.path.normcase(line) for r in roots)]
+        listing = [f"{pid} {command}" for pid, _, state, command in _ps() if "Z" not in state]
+    return [line.strip() for line in listing if any(r in os.path.normcase(line) for r in roots)]
 
 
 def assert_none_running(root, grace=10):
     """Fail if a process started from ``root`` outlived its test, after ``grace`` seconds to exit."""
-    deadline = time.monotonic() + grace
-    while (left := running_from(root)) and time.monotonic() < deadline:
-        time.sleep(0.5)
-    if left:
+    if left := _wait_until_empty(lambda: running_from(root), grace):
         raise PackagingError(f"processes from {root} are still running:\n" + "\n".join(left))
 
 
@@ -503,13 +650,13 @@ def _probe_viewer(cli, work, env):
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
     env = dict(env, ALLOW_ANONYMOUS_VIEWER="true", VIEWER_HOST="127.0.0.1", VIEWER_PORT=str(port))
-    viewer = start_tree(
+    viewer = ProcessTree(
         [str(cli), "viewer"], cwd=work, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
     )
     found, lines = threading.Event(), []
 
     def read():
-        for line in viewer.stderr:
+        for line in viewer.process.stderr:
             lines.append(line)
             if f"Viewer listening on 127.0.0.1:{port}" in line:
                 found.set()
@@ -527,8 +674,11 @@ def _probe_viewer(cli, work, env):
             if response.status != 200 or "<html" not in response.read().decode("utf-8", "replace").lower():
                 raise PackagingError("viewer / did not serve the packaged page")
     finally:
-        stop_tree(viewer)
-    assert_none_running(Path(cli).parent.parent)
+        # Runs when a probe fails too: a leftover viewer must fail the smoke, not the cleanup.
+        try:
+            viewer.stop()
+        finally:
+            assert_none_running(Path(cli).parent.parent)
     print("viewer from packaged files: ok")
 
 
