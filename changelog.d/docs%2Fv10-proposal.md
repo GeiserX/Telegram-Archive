@@ -1,1 +1,2 @@
-- Record the configuration, packaging and upgrade decisions for v10.0.0. The shipped applications keep their current behavior.
+- Record the configuration, packaging and upgrade decisions for v10.0.0.
+- Sign everyone out of the viewer before a rollback to 9.14.2. The rollback command verifies that all viewer sessions are gone and share links are unchanged. A viewer built from this release refuses to start with incompatible session rows.
