@@ -122,7 +122,7 @@ async fn export(
                 options: &options,
                 timezone: settings.timezone.clone(),
                 version: ta_export::APP_VERSION,
-                media: &mut media::Files(&settings),
+                media: &mut media::Files(&settings, &db),
             }
             .write(&mut source, &chat, &window, out)?;
         } else {

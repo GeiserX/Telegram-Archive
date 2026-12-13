@@ -19,7 +19,15 @@ pub const POSTER_BUDGET: Duration = Duration::from_secs(60);
 /// chat's own files. Posters are optional WebP bytes. With may_generate=false
 /// only consult the local cache.
 pub trait MediaSource {
-    fn resolve(&self, stored: &str, chat_id: i64) -> Option<PathBuf>;
+    /// The file a media row of chat `chat_id` in account `account_id` names.
+    fn resolve(&self, stored: &str, account_id: i64, chat_id: i64) -> Option<PathBuf>;
+    /// Whether a `media` or `media_versions` row of the chat names the file at
+    /// `relative` (forward slashes, under the media root). It decides whether
+    /// a missing file may fall back into the shared old folder `X`; a source
+    /// without the rows answers no.
+    fn owns(&self, _account_id: i64, _chat_id: i64, _relative: &str) -> bool {
+        false
+    }
     fn poster(
         &mut self,
         _media: &Value,
@@ -31,8 +39,10 @@ pub trait MediaSource {
 }
 pub struct LocalMedia<'a>(pub Option<&'a Path>);
 impl MediaSource for LocalMedia<'_> {
-    fn resolve(&self, stored: &str, chat_id: i64) -> Option<PathBuf> {
-        media_source(stored, self.0?, chat_id)
+    fn resolve(&self, stored: &str, account_id: i64, chat_id: i64) -> Option<PathBuf> {
+        media_source(stored, self.0?, chat_id, |relative| {
+            self.owns(account_id, chat_id, relative)
+        })
     }
     fn poster(
         &mut self,
@@ -224,8 +234,14 @@ impl<G: FnMut(&Path) -> Option<Vec<u8>>> ArchiveMedia<G> {
 }
 
 impl<G: FnMut(&Path) -> Option<Vec<u8>>> MediaSource for ArchiveMedia<G> {
-    fn resolve(&self, stored: &str, chat_id: i64) -> Option<PathBuf> {
-        media_source_in(stored, self.canonical.as_deref()?, &self.root, chat_id)
+    fn resolve(&self, stored: &str, account_id: i64, chat_id: i64) -> Option<PathBuf> {
+        media_source_in(
+            stored,
+            self.canonical.as_deref()?,
+            &self.root,
+            chat_id,
+            |relative| self.owns(account_id, chat_id, relative),
+        )
     }
 
     fn poster(
@@ -277,10 +293,22 @@ fn relative_path(stored: &str, root: &Path) -> Option<String> {
     Some(relative.to_owned())
 }
 
-/// The file a row of chat `chat_id` names, inside `root`.
-pub fn media_source(stored: &str, root: &Path, chat_id: i64) -> Option<PathBuf> {
+/// Whether the stored path `stored` names `relative` under `root`, in any
+/// stored form (relative, absolute, Windows).
+pub fn names_file(stored: &str, root: &Path, relative: &str) -> bool {
+    relative_path(stored, root).as_deref() == Some(relative)
+}
+
+/// The file a row of chat `chat_id` names, inside `root`. `owns` confirms a
+/// fallback into the shared old folder; see [`MediaSource::owns`].
+pub fn media_source(
+    stored: &str,
+    root: &Path,
+    chat_id: i64,
+    owns: impl FnOnce(&str) -> bool,
+) -> Option<PathBuf> {
     let relative = relative_path(stored, root)?;
-    resolve_relative(&relative, &root.canonicalize().ok()?, chat_id)
+    resolve_relative(&relative, &root.canonicalize().ok()?, chat_id, owns)
 }
 
 /// [`media_source`] with the root canonicalized once by the caller. The stored
@@ -290,19 +318,34 @@ pub fn media_source_in(
     canonical_root: &Path,
     configured_root: &Path,
     chat_id: i64,
+    owns: impl FnOnce(&str) -> bool,
 ) -> Option<PathBuf> {
     resolve_relative(
         &relative_path(stored, configured_root)?,
         canonical_root,
         chat_id,
+        owns,
     )
 }
 
-fn resolve_relative(relative: &str, root: &Path, chat_id: i64) -> Option<PathBuf> {
+// The old positive folder `X` of group `-X` (or channel `-(10^12 + X)`) is also
+// the folder of user chat `X` and of the other of those two chats, so a
+// fallback into it needs `owns`: a row of the exported chat naming the file.
+// The chat's current folder `-X` is its alone and needs none.
+fn resolve_relative(
+    relative: &str,
+    root: &Path,
+    chat_id: i64,
+    owns: impl FnOnce(&str) -> bool,
+) -> Option<PathBuf> {
     let resolved = root.join(relative).canonicalize().ok().or_else(|| {
         let (folder, file) = relative.split_once('/')?;
         let other = legacy_folder(folder, chat_id)?;
-        root.join(other).join(file).canonicalize().ok()
+        let fallback = format!("{other}/{file}");
+        if !other.starts_with('-') && !owns(&fallback) {
+            return None;
+        }
+        root.join(fallback).canonicalize().ok()
     })?;
     (resolved.starts_with(root) && resolved.is_file()).then_some(resolved)
 }
@@ -484,6 +527,7 @@ impl Plan<'_> {
 pub(crate) fn plan<'a>(
     msg: &'a Value,
     id: i64,
+    account_id: i64,
     chat_id: i64,
     options: &HtmlExportOptions,
     source: &dyn MediaSource,
@@ -505,7 +549,7 @@ pub(crate) fn plan<'a>(
                     return Err(Skip::NotDownloaded);
                 }
                 let path = nonempty(&m["file_path"])
-                    .and_then(|p| source.resolve(p, chat_id))
+                    .and_then(|p| source.resolve(p, account_id, chat_id))
                     .ok_or(Skip::Missing)?;
                 let stat = path.metadata().map_err(|_| Skip::Missing)?;
                 if !stat.is_file() {
@@ -744,7 +788,7 @@ mod tests {
     fn exhausted_budget_still_requests_cached_posters() {
         struct Cached(PathBuf);
         impl MediaSource for Cached {
-            fn resolve(&self, _: &str, _: i64) -> Option<PathBuf> {
+            fn resolve(&self, _: &str, _: i64, _: i64) -> Option<PathBuf> {
                 Some(self.0.clone())
             }
             fn poster(
@@ -769,7 +813,7 @@ mod tests {
         };
         let msg =
             json!({"id":1,"media":[{"type":"video","file_path":"video.mp4","downloaded":true}]});
-        let plans = plan(&msg, 1, -7, &opts, &source);
+        let plans = plan(&msg, 1, 1, -7, &opts, &source);
         let mut zip = Zip::new(io::sink(), "top/".into());
         let card = files
             .copy(
@@ -815,7 +859,7 @@ mod tests {
         };
         let msg =
             json!({"id":1,"media":[{"type":"video","file_path":"-7/clip.mp4","downloaded":true}]});
-        let plans = plan(&msg, 1, -7, &opts, &source);
+        let plans = plan(&msg, 1, 1, -7, &opts, &source);
         let mut out = Vec::new();
         let mut zip = Zip::new(&mut out, "top/".into());
         let card = Files::default()
@@ -941,7 +985,7 @@ mod tests {
         fs::write(root.join(".thumbs/400/7/v.webp"), POSTER).unwrap();
         let media = json!({"file_path": "7/v.mp4"});
         let mut source = LocalMedia(Some(&root));
-        let file = source.resolve("7/v.mp4", -7).unwrap();
+        let file = source.resolve("7/v.mp4", 1, -7).unwrap();
         assert_eq!(file, root.join("-7/v.mp4").canonicalize().unwrap());
         assert_eq!(
             source.poster(&media, &file, false).unwrap().unwrap(),
@@ -976,11 +1020,11 @@ mod tests {
         fs::remove_file(&root).unwrap();
         symlink(base.path().join("two"), &root).unwrap();
         for _ in 0..3 {
-            let path = source.resolve("-7/a.jpg", -7).unwrap();
+            let path = source.resolve("-7/a.jpg", 1, -7).unwrap();
             assert_eq!(fs::read(path).unwrap(), b"one");
         }
         assert_eq!(
-            fs::read(media_source("-7/a.jpg", &root, -7).unwrap()).unwrap(),
+            fs::read(media_source("-7/a.jpg", &root, -7, |_| false).unwrap()).unwrap(),
             b"two"
         );
     }
@@ -997,7 +1041,7 @@ mod tests {
             media: ["photo"].into(),
             ..Default::default()
         };
-        let plans = plan(&msg, 1, -7, &opts, &source);
+        let plans = plan(&msg, 1, 1, -7, &opts, &source);
         assert!(plans.iter().all(|p| p.file.is_ok()));
         drop(file);
         let mut zip = Zip::new(io::sink(), "top/".into());
