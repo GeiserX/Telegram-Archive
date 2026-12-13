@@ -192,7 +192,8 @@ async fn stop_on_a_stalled_socket_leaves_the_callers_pool_free() {
         .unwrap();
     // The peer keeps the socket open and never answers the UNLISTEN.
     timeout(STOP_BOUND, listener.stop()).await.unwrap();
-    // The stalled LISTEN connection was never one of the caller's.
+    // The stalled LISTEN connection was never one of the caller's. This does
+    // not check that the listener's own socket closes: sqlx cannot force that.
     assert_eq!(pool.size(), 0);
     timeout(Duration::from_secs(1), pool.close()).await.unwrap();
 }
