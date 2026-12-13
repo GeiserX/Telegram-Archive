@@ -37,11 +37,16 @@ pub enum Revocation<'a> {
 }
 
 impl Admin {
+    /// End matching cached sessions and remove the push channels of every
+    /// owner that lost a session. A share link's channels are removed by its
+    /// source ID in the revoking transaction. Its owner name is shared by
+    /// every link with the same label, so only legacy rows without a source
+    /// ID go by name here.
     pub(super) async fn purge(
         &self,
         target: Revocation<'_>,
         mut ended: HashMap<String, String>,
-    ) -> HashMap<String, String> {
+    ) -> Result<HashMap<String, String>> {
         if let Some(live) = &self.live {
             for (key, username) in live.revoke(target) {
                 ended.entry(key).or_insert(username);
@@ -51,19 +56,17 @@ impl Admin {
         if let Revocation::Username(name) = target {
             owners.insert(name);
         }
-        // Session deletion is already committed. Push cleanup is best effort.
+        let sql = if matches!(target, Revocation::SourceToken(_)) {
+            "DELETE FROM push_subscriptions WHERE username = $1 AND source_token_id IS NULL"
+        } else {
+            "DELETE FROM push_subscriptions WHERE username = $1"
+        };
         for owner in owners {
-            let _ = with_pool!(
-                self.db,
-                pool,
-                sqlx::query("DELETE FROM push_subscriptions WHERE username = $1")
-                    .bind(owner)
-                    .execute(pool)
-                    .await
-                    .map(|_| ())
-            );
+            with_pool!(self.db, pool, {
+                sqlx::query(sql).bind(owner).execute(pool).await?;
+            });
         }
-        ended
+        Ok(ended)
     }
 }
 
@@ -113,23 +116,32 @@ pub async fn end_all(
     let caller = cookie(&headers);
     let candidate = caller.filter(|_| keep);
     // The username predicate prevents a proxy master from keeping a different
-    // user's session by presenting an unrelated cookie.
-    let deleted: Vec<(String, String)> = with_pool!(
-        admin.db,
-        pool,
-        sqlx::query_as(
+    // user's session by presenting an unrelated cookie. Stored sessions and
+    // their owners' push channels end together. A failed cleanup is an error,
+    // never a success that leaves logged-out devices receiving alerts.
+    let deleted: Vec<(String, String)> = with_pool!(admin.db, pool, {
+        let mut tx = pool.begin().await?;
+        let deleted: Vec<(String, String)> = sqlx::query_as(
             "DELETE FROM viewer_sessions
-            WHERE $1 IS NULL OR token <> $1 OR username <> $2 RETURNING token, username"
+            WHERE $1 IS NULL OR token <> $1 OR username <> $2 RETURNING token, username",
         )
         .bind(candidate)
         .bind(&admin.username)
-        .fetch_all(pool)
-        .await?
-    );
+        .fetch_all(&mut *tx)
+        .await?;
+        for owner in deleted.iter().map(|(_, name)| name).collect::<HashSet<_>>() {
+            sqlx::query("DELETE FROM push_subscriptions WHERE username = $1")
+                .bind(owner)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        deleted
+    });
     let target = Revocation::All {
         keep: candidate.map(|key| (key, admin.username.as_str())),
     };
-    let ended = admin.purge(target, deleted.into_iter().collect()).await;
+    let ended = admin.purge(target, deleted.into_iter().collect()).await?;
     let current_ended = caller.is_some_and(|key| ended.get(key) == Some(&admin.username));
     let kept = if let Some(key) = candidate {
         admin
