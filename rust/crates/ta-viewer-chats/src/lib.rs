@@ -133,6 +133,7 @@ async fn archived(State(v): State<Arc<Viewer>>, Extension(user): Extension<Princ
         offset: 0,
         search: None,
         folder_id: None,
+        folder_account_id: None,
     };
     Ok(Json(
         json!({"count":storage::count(&v.db,&user.scope,&filter).await?}),

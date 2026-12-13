@@ -138,8 +138,35 @@ async fn check_routes(db: Database) {
     assert_eq!(
         get(&all, "/api/folders").await["folders"],
         json!([
-        {"id":2,"title":"Second","sort_order":1,"chat_count":2,"emoticon":null},
-        {"id":2,"title":"First","sort_order":2,"chat_count":1,"emoticon":null}])
+        {"id":2,"account_id":2,"title":"Second","sort_order":1,"chat_count":2,"emoticon":null},
+        {"id":2,"account_id":1,"title":"First","sort_order":2,"chat_count":1,"emoticon":null}])
+    );
+    // F047: both accounts have folder 2. With its account, each tab lists
+    // only its own members; the bare folder_id keeps the merged answer.
+    let refs = |page: Value| {
+        page["chats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["ref"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        refs(get(&all, "/api/chats?folder_id=2&folder_account_id=1").await),
+        ["sample-room"]
+    );
+    assert_eq!(
+        refs(get(&all, "/api/chats?folder_id=2&folder_account_id=2").await),
+        ["other-room"]
+    );
+    assert_eq!(
+        get(&all, "/api/chats?folder_id=2&folder_account_id=1").await["total"],
+        1
+    );
+    let bad = request(&all, "/api/chats?folder_id=2&folder_account_id=x", 422).await;
+    assert_eq!(
+        bad["detail"][0]["loc"],
+        json!(["query", "folder_account_id"])
     );
     let topics = get(&all, "/api/chats/sample-room/topics").await;
     assert_eq!(topics["topics"][0]["title"], "Pinned");
@@ -175,7 +202,7 @@ async fn check_routes(db: Database) {
     assert_eq!(shared["chats"][0]["preview"]["text"], "second copy");
     assert_eq!(
         get(&second, "/api/folders").await["folders"],
-        json!([{"id":2,"title":"Second","sort_order":1,"chat_count":1,"emoticon":null}])
+        json!([{"id":2,"account_id":2,"title":"Second","sort_order":1,"chat_count":1,"emoticon":null}])
     );
     // The SQL grant predicates and fold must agree with the shared in-memory
     // policy for every combination, including an empty intersection.
