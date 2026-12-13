@@ -20,54 +20,196 @@ pub(super) async fn folder(
 }
 
 // The template is a shell command, as in 9.x. Each filled-in value is quoted
-// as one shell word and substitution is single-pass, so an archive filename is
-// always data, never shell syntax, and a name that spells a placeholder is not
+// for the quoting context the template gives it, so an archive filename is
+// always data, never shell syntax, whether the operator wrote %PATH%, "%PATH%"
+// or '%PATH%'. A bare placeholder gets exactly 9.x's shlex.quote word.
+// Substitution is single-pass, so a name that spells a placeholder is not
 // expanded again.
-fn quote(value: &str) -> Option<String> {
-    if cfg!(windows) {
-        // cmd.exe expands %NAME% even inside quotes and has no escape for it,
-        // and a quote or a line break would end the word or the command.
-        if value.contains(['%', '"', '\r', '\n']) {
-            return None;
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Shell {
+    Posix,
+    Cmd,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Quote {
+    Bare,
+    Double,
+    Single,
+}
+#[derive(Debug, PartialEq)]
+enum Refused {
+    // The file name holds a character the command line cannot carry.
+    Name,
+    // The template puts a placeholder where no quoting keeps a value inert.
+    Template,
+}
+
+// Follows the shell's quoting state through the template's own text.
+struct Scan {
+    shell: Shell,
+    quote: Quote,
+    // A backslash (sh) or caret (cmd) waits to escape the next character.
+    escaped: bool,
+    // The last character was an unescaped `$` outside single quotes.
+    dollar: bool,
+    // The next character starts a word, so `#` would start a comment.
+    word_start: bool,
+    less: bool,
+    // After `$(`, `${`, a backtick, a comment or a here-document, nesting
+    // decides how a value is read; every later placeholder is refused rather
+    // than guessed.
+    nested: bool,
+}
+
+impl Scan {
+    fn new(shell: Shell) -> Self {
+        Self {
+            shell,
+            quote: Quote::Bare,
+            escaped: false,
+            dollar: false,
+            word_start: true,
+            less: false,
+            nested: false,
         }
-        return Some(format!("\"{value}\""));
     }
-    // Python's shlex.quote.
+
+    fn text(&mut self, text: &str) {
+        for c in text.chars() {
+            match self.shell {
+                Shell::Posix => self.posix(c),
+                Shell::Cmd => self.cmd(c),
+            }
+        }
+    }
+
+    fn posix(&mut self, c: char) {
+        let dollar = std::mem::take(&mut self.dollar);
+        let less = std::mem::take(&mut self.less);
+        if std::mem::take(&mut self.escaped) {
+            self.word_start = false;
+            return;
+        }
+        match (self.quote, c) {
+            (Quote::Single, '\'') => self.quote = Quote::Bare,
+            (Quote::Single, _) => {}
+            (_, '\\') => self.escaped = true,
+            (_, '`') => self.nested = true,
+            (_, '(' | '{' | '[') if dollar => self.nested = true,
+            (_, '$') => self.dollar = true,
+            (Quote::Double, '"') => self.quote = Quote::Bare,
+            (Quote::Double, _) => {}
+            (Quote::Bare, '\'') => self.quote = Quote::Single,
+            (Quote::Bare, '"') => self.quote = Quote::Double,
+            (Quote::Bare, '#') if self.word_start => self.nested = true,
+            (Quote::Bare, '<') if less => self.nested = true,
+            (Quote::Bare, '<') => self.less = true,
+            _ => {}
+        }
+        self.word_start = self.quote == Quote::Bare && (c.is_whitespace() || ";&|()<>".contains(c));
+    }
+
+    fn cmd(&mut self, c: char) {
+        if std::mem::take(&mut self.escaped) {
+            return;
+        }
+        match (self.quote, c) {
+            (Quote::Bare, '^') => self.escaped = true,
+            (Quote::Bare, '"') => self.quote = Quote::Double,
+            (Quote::Double, '"') => self.quote = Quote::Bare,
+            _ => {}
+        }
+    }
+
+    fn quote(&mut self, value: &str) -> std::result::Result<String, Refused> {
+        if self.nested || self.escaped || self.dollar {
+            return Err(Refused::Template);
+        }
+        self.word_start = false;
+        self.less = false;
+        if self.shell == Shell::Cmd {
+            // cmd.exe expands %NAME% even inside quotes and has no escape for
+            // it, and a quote or a line break would end the word or the
+            // command. With those refused, everything else is literal inside
+            // double quotes: & | < > ^ ( ) cannot act there.
+            if value.contains(['%', '"', '\r', '\n']) {
+                return Err(Refused::Name);
+            }
+            return Ok(match self.quote {
+                Quote::Double => value.into(),
+                _ => format!("\"{value}\""),
+            });
+        }
+        Ok(match self.quote {
+            Quote::Bare => shlex(value),
+            // Inside "...", only \ $ ` and " still act; escape each of them.
+            Quote::Double => value.chars().fold(String::new(), |mut out, c| {
+                if matches!(c, '\\' | '$' | '`' | '"') {
+                    out.push('\\');
+                }
+                out.push(c);
+                out
+            }),
+            // Inside '...', nothing acts but the closing quote: close, add an
+            // escaped quote, reopen.
+            Quote::Single => value.replace('\'', r"'\''"),
+        })
+    }
+}
+
+// Python's shlex.quote.
+fn shlex(value: &str) -> String {
     if value.is_empty() {
-        return Some("''".into());
+        return "''".into();
     }
     if value
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"@%+=:,./_-".contains(&b))
     {
-        return Some(value.into());
+        return value.into();
     }
-    Some(format!("'{}'", value.replace('\'', r#"'"'"'"#)))
+    format!("'{}'", value.replace('\'', r#"'"'"'"#))
 }
 
-fn render(template: &str, path: &Path) -> Option<String> {
+fn render(template: &str, path: &Path) -> std::result::Result<String, Refused> {
+    render_for(
+        if cfg!(windows) {
+            Shell::Cmd
+        } else {
+            Shell::Posix
+        },
+        template,
+        path,
+    )
+}
+
+fn render_for(shell: Shell, template: &str, path: &Path) -> std::result::Result<String, Refused> {
+    let mut scan = Scan::new(shell);
     let mut rest = template;
     let mut result = String::new();
     while let Some((prefix, suffix)) = rest.split_once('%') {
+        scan.text(prefix);
         result.push_str(prefix);
         if let Some((name, tail)) = suffix.split_once('%') {
             let value = match name.to_ascii_uppercase().as_str() {
-                "PATH" => Some(path.to_str()?),
-                "DIR" => Some(path.parent()?.to_str()?),
-                "FILENAME" => Some(path.file_name()?.to_str()?),
+                "PATH" => Some(path.to_str()),
+                "DIR" => Some(path.parent().and_then(Path::to_str)),
+                "FILENAME" => Some(path.file_name().and_then(|n| n.to_str())),
                 _ => None,
             };
             if let Some(value) = value {
-                result.push_str(&quote(value)?);
+                result.push_str(&scan.quote(value.ok_or(Refused::Name)?)?);
                 rest = tail;
                 continue;
             }
         }
+        scan.text("%");
         result.push('%');
         rest = suffix;
     }
+    scan.text(rest);
     result.push_str(rest);
-    Some(result)
+    Ok(result)
 }
 
 // Hygiene, not a boundary: the command runs as the operator. The archive's own
@@ -149,11 +291,18 @@ async fn launch(
             json!("File type cannot be opened"),
         ));
     }
-    let rendered = render(template, &path).ok_or_else(|| {
-        Error(
+    let rendered = render(template, &path).map_err(|refused| match refused {
+        Refused::Name => Error(
             StatusCode::BAD_REQUEST,
             json!("File name cannot be passed to the command"),
-        )
+        ),
+        Refused::Template => Error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!(
+                "The command puts a placeholder where a file name cannot be quoted: \
+                 after $(, ${, a backtick, a comment or a here-document, or right after $ or \\"
+            ),
+        ),
     })?;
     let mut command = shell(&rendered);
     command
@@ -196,18 +345,167 @@ mod tests {
         let path = Path::new("/dir/a %DIR% %PATH%.jpg");
         assert_eq!(
             render("open %filename%", path).as_deref(),
-            Some("open 'a %DIR% %PATH%.jpg'")
+            Ok("open 'a %DIR% %PATH%.jpg'")
         );
     }
-    #[cfg(unix)]
     #[test]
-    fn values_are_one_shell_word() {
+    fn a_bare_placeholder_is_the_9x_shlex_word() {
         let path = Path::new("/media/7/it's $(x).jpg");
         assert_eq!(
-            render("LANG=C open %Path% %unknown% %DIR%", path).as_deref(),
-            Some(r#"LANG=C open '/media/7/it'"'"'s $(x).jpg' %unknown% /media/7"#)
+            render_for(Shell::Posix, "LANG=C open %Path% %unknown% %DIR%", path).as_deref(),
+            Ok(r#"LANG=C open '/media/7/it'"'"'s $(x).jpg' %unknown% /media/7"#)
         );
-        assert_eq!(quote("").as_deref(), Some("''"));
+        let plain = Path::new("/media/7/a.jpg");
+        for (template, rendered) in [
+            ("open %PATH%", "open /media/7/a.jpg"),
+            ("open -R %PATH%", "open -R /media/7/a.jpg"),
+            ("xdg-open %DIR%", "xdg-open /media/7"),
+            ("cd %DIR% && open %FILENAME%", "cd /media/7 && open a.jpg"),
+        ] {
+            assert_eq!(
+                render_for(Shell::Posix, template, plain).as_deref(),
+                Ok(rendered)
+            );
+        }
+        assert_eq!(shlex(""), "''");
+    }
+
+    // Every way a file name could carry shell syntax, alone and together.
+    #[cfg(unix)]
+    const HOSTILE: &[&str] = &[
+        "$(touch PWNED)",
+        "`touch PWNED`",
+        "a\"b;touch PWNED;\"",
+        "a'b;touch PWNED;'",
+        "a\\'; touch PWNED; '",
+        "a\\\"; touch PWNED; \"",
+        "x;touch PWNED",
+        "x\ntouch PWNED",
+        "two  spaces $HOME ${HOME} \\",
+        "'\"$(touch PWNED)\"' \\`touch PWNED\\` \\",
+    ];
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_name_stays_data_in_every_quoting_context() {
+        for name in HOSTILE {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            let full = path.to_str().unwrap();
+            let parent = dir.path().to_str().unwrap();
+            for (template, expected) in [
+                ("printf %s %PATH% > out", full.to_string()),
+                ("printf %s \"%PATH%\" > out", full.to_string()),
+                ("printf %s '%PATH%' > out", full.to_string()),
+                (
+                    "printf %s x\"%DIR%\"/'%FILENAME%'%FILENAME%\"y\" > out",
+                    format!("x{parent}/{name}{name}y"),
+                ),
+                ("printf %s \"a'%FILENAME%'b\" > out", format!("a'{name}'b")),
+                (
+                    "printf %s 'a\"%FILENAME%\"b' > out",
+                    format!("a\"{name}\"b"),
+                ),
+            ] {
+                let command = render_for(Shell::Posix, template, &path).unwrap();
+                let status = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(&command)
+                    .current_dir(dir.path())
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{template} {name:?}");
+                assert!(!dir.path().join("PWNED").exists(), "{template} {name:?}");
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join("out")).unwrap(),
+                    expected,
+                    "{template} {name:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_placeholder_the_shell_would_reparse_is_refused() {
+        let path = Path::new("/media/7/a.jpg");
+        for template in [
+            "open \"$(dirname %PATH%)\"",
+            "open $(dirname %PATH%)",
+            "open `dirname %PATH%`",
+            "open \"${X:-%PATH%}\"",
+            "open %PATH% # %PATH%",
+            "cat <<E\n%PATH%\nE",
+            "open \\%PATH%",
+            "open \"\\%PATH%\"",
+            "open $%PATH%",
+            "open \"$%PATH%\"",
+        ] {
+            assert_eq!(
+                render_for(Shell::Posix, template, path),
+                Err(Refused::Template),
+                "{template}"
+            );
+        }
+        // What stays allowed: those constructs before nothing, or quoted.
+        for template in [
+            "open %PATH%; echo $(date)",
+            "open '$(x) `y` # %PATH%'",
+            "open a#b %PATH%",
+            "open '\\'%PATH%",
+            "open '$'%PATH%",
+        ] {
+            assert!(
+                render_for(Shell::Posix, template, path).is_ok(),
+                "{template}"
+            );
+        }
+    }
+
+    #[test]
+    fn cmd_quotes_by_context_and_refuses_what_it_cannot_carry() {
+        let path = Path::new(r"C:\media\7\a & b^(c).jpg");
+        for (template, rendered) in [
+            (
+                "cmd /c start \"\" %PATH%",
+                r#"cmd /c start "" "C:\media\7\a & b^(c).jpg""#,
+            ),
+            (
+                r#""C:\Program Files\IrfanView\i_view64.exe" %PATH%"#,
+                r#""C:\Program Files\IrfanView\i_view64.exe" "C:\media\7\a & b^(c).jpg""#,
+            ),
+            (
+                "explorer.exe /select,%PATH%",
+                r#"explorer.exe /select,"C:\media\7\a & b^(c).jpg""#,
+            ),
+            // Already inside quotes: the value goes in as is, still quoted.
+            (
+                "start \"\" \"%PATH%\"",
+                r#"start "" "C:\media\7\a & b^(c).jpg""#,
+            ),
+            ("x ^^ %PATH%", r#"x ^^ "C:\media\7\a & b^(c).jpg""#),
+        ] {
+            assert_eq!(
+                render_for(Shell::Cmd, template, path).as_deref(),
+                Ok(rendered),
+                "{template}"
+            );
+        }
+        assert_eq!(
+            render_for(Shell::Cmd, "x ^%PATH%", path),
+            Err(Refused::Template)
+        );
+        for name in [
+            r"C:\m\100%.jpg",
+            "C:\\m\\a\"b.jpg",
+            "C:\\m\\a\nb.jpg",
+            "C:\\m\\a\rb.jpg",
+        ] {
+            assert_eq!(
+                render_for(Shell::Cmd, "open %PATH%", Path::new(name)),
+                Err(Refused::Name),
+                "{name:?}"
+            );
+        }
     }
     #[test]
     fn secret_looking_names_are_dropped() {

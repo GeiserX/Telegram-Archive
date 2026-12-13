@@ -390,7 +390,7 @@ The master login also sees each file's **Archive path** with a copy button. Othe
 
 Two more buttons, **Open** and **Show in folder**, appear for the master login when the viewer host sets `MEDIA_OPEN_CMD` or `MEDIA_OPEN_PATH_CMD`. Use them only when the viewer runs directly on your own computer, outside Docker.
 
-Each variable holds a shell command. The viewer replaces `%PATH%`, `%DIR%` and `%FILENAME%` with the shell-quoted file path, its folder and its name. **Open** only accepts images, videos, audio and PDF files.
+Each variable holds a shell command. The viewer replaces `%PATH%`, `%DIR%` and `%FILENAME%` with the shell-quoted file path, its folder and its name. A placeholder can stand on its own, inside double quotes or inside single quotes: the viewer quotes the value for that place, so a file name never runs as a command. The viewer refuses a command that puts a placeholder after `$(`, `${`, a backtick, a `#` comment or a here-document, or right after `$` or `\`. **Open** only accepts images, videos, audio and PDF files.
 
 ```bash
 # macOS example for a native run
