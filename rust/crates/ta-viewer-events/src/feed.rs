@@ -8,7 +8,7 @@ use chrono::NaiveDateTime;
 use serde_json::{Value, json};
 use sqlx::{FromRow, Result};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, OnceLock, Weak},
     time::Duration,
 };
@@ -94,11 +94,9 @@ impl Feeds {
                     _ = feed.sender.closed() => break,
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                 }
-                let last = previous.last_key_value().map_or(i64::MIN, |(&id, _)| id);
-                let Ok(current) = snapshot(&db, &chat, Some(last)).await else {
+                let Ok((current, events)) = poll(&db, &chat, &previous).await else {
                     continue;
                 };
-                let events = changes(&chat, &previous, &current);
                 previous = current;
                 feed.send(Source::Poll, events).await;
             }
@@ -337,7 +335,51 @@ pub async fn snapshot(db: &Database, chat: &Chat, after: Option<i64>) -> Result<
     Ok(state)
 }
 
+// One poll step: the next snapshot and the frames since `previous`.
+// A full window that moved forward drops its oldest rows. Those rows are
+// either evicted, and still stored, or hard-deleted in the same interval.
+// Only the database can tell the two apart.
+pub async fn poll(
+    db: &Database,
+    chat: &Chat,
+    previous: &Snapshot,
+) -> Result<(Snapshot, Vec<Value>)> {
+    let last = previous.last_key_value().map_or(i64::MIN, |(&id, _)| id);
+    let current = snapshot(db, chat, Some(last)).await?;
+    let dropped: BTreeSet<i64> = match current.first_key_value() {
+        Some((&first, _)) if current.len() >= WINDOW as usize => previous
+            .iter()
+            .filter(|&(&id, row)| !row.deleted && id < first)
+            .map(|(&id, _)| id)
+            .collect(),
+        _ => BTreeSet::new(),
+    };
+    let mut gone = dropped.clone();
+    if let (Some(&low), Some(&high)) = (dropped.first(), dropped.last()) {
+        for (id,) in query!(
+            db,
+            fetch_all,
+            (i64,),
+            "SELECT id FROM messages WHERE account_id=$1 AND chat_id=$2 AND id BETWEEN $3 AND $4",
+            chat.account_id,
+            chat.id,
+            low,
+            high
+        )? {
+            gone.remove(&id);
+        }
+    }
+    let events = diff(chat, previous, &current, &gone);
+    Ok((current, events))
+}
+
+#[cfg(test)]
 pub fn changes(chat: &Chat, old: &Snapshot, new: &Snapshot) -> Vec<Value> {
+    diff(chat, old, new, &BTreeSet::new())
+}
+
+// `gone` names rows below a full window that no longer exist.
+fn diff(chat: &Chat, old: &Snapshot, new: &Snapshot, gone: &BTreeSet<i64>) -> Vec<Value> {
     let mut out = Vec::new();
     let name = &chat.chat_ref;
     for (&id, row) in new {
@@ -389,7 +431,8 @@ pub fn changes(chat: &Chat, old: &Snapshot, new: &Snapshot) -> Vec<Value> {
         if !row.deleted
             && !new.contains_key(&id)
             && (new.len() < WINDOW as usize
-                || new.first_key_value().is_some_and(|(&first, _)| id > first))
+                || new.first_key_value().is_some_and(|(&first, _)| id > first)
+                || gone.contains(&id))
         {
             out.push(json!({"type":"delete","chat_ref":name,"message_id":id,"deletion_mode":"hard","deleted_at":null}));
         }
