@@ -246,8 +246,8 @@ impl RealtimeNotifier {
         if let Backend::Postgres(pool) = &self.backend {
             // Dropping a PgListener spawns an UNLISTEN with no deadline that
             // keeps its connection checked out. A private one-connection pool
-            // confines that to this listener, so stop() and the caller's
-            // pool.close() cannot wait on a stalled socket.
+            // confines that to this listener, so the caller's pool never
+            // waits on a stalled socket and stop() waits at most 5 s.
             let pool = PgPoolOptions::new()
                 .max_connections(1)
                 .max_lifetime(None)
@@ -293,6 +293,12 @@ impl RealtimeListener {
     /// Cancel the receive loop, even during connect, retry or a stalled socket
     /// read, then close the listener's connection. Both steps share one 5 s
     /// deadline; a connection that does not close in time is abandoned.
+    ///
+    /// Known limit: dropping a PgListener always sends UNLISTEN on a detached
+    /// sqlx task, and sqlx gives no way to force that socket closed. A server
+    /// that stalls after LISTEN keeps one socket and this listener's private
+    /// pool alive until it answers or the OS breaks the connection. It never
+    /// holds a connection of the caller's pool.
     pub async fn stop(&mut self) {
         let pool = self.pool.take();
         let _ = timeout(TEARDOWN_TIMEOUT, async {
