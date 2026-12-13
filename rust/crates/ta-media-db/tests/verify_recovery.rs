@@ -245,7 +245,8 @@ async fn verification_never_rolls_back_over_a_concurrent_writer() {
     assert_eq!((report.redownloaded, report.failed), (0, 1));
     assert_eq!(fs::read(&dest).unwrap(), b"winner");
     assert!(!winner.exists());
-    assert!(!f.root().join("7/r.verify-bak").exists());
+    // The backup is the only copy of the original left; it stays.
+    assert_eq!(fs::read(f.root().join("7/r.verify-bak")).unwrap(), b"old");
     assert_eq!(f.hash_of("r").await.as_deref(), Some("winner"));
 }
 
