@@ -341,3 +341,35 @@ async fn verification_recovers_a_backup_left_by_an_interrupted_replacement() {
     assert_eq!(fs::read(root.join("8/k")).unwrap(), b"x");
     assert_eq!(fs::read(root.join("8/k.verify-bak")).unwrap(), b"only");
 }
+
+// A shared bucket created by a run whose sync of `_shared` failed already
+// exists on the retry. The retry must sync that entry again before it
+// publishes into the bucket.
+#[cfg(unix)]
+#[tokio::test]
+async fn verification_resyncs_a_shared_bucket_an_earlier_run_created() {
+    use ta_media::atomic::fail_next_sync;
+    let f = Fixture::new().await;
+    let root = f.root().canonicalize().unwrap();
+    f.sql(
+        "INSERT INTO media(account_id,id,message_id,chat_id,file_path,file_name,file_size,downloaded)
+        VALUES (1,'s',1,8,'8/s','s',4,1);",
+    )
+    .await;
+    std::os::unix::fs::symlink("../_shared/ab/s", root.join("8/s")).unwrap();
+    let run = || {
+        verify_media(&f.db, &root, 1, Default::default(), |_, _, file| {
+            file.write_all(b"good").unwrap();
+            Fetch::Complete
+        })
+    };
+    for _ in 0..2 {
+        fail_next_sync(&root.join("_shared"));
+        let report = run().await.unwrap();
+        assert_eq!((report.redownloaded, report.failed), (0, 1));
+        assert!(root.join("_shared/ab").is_dir());
+        assert!(!root.join("_shared/ab/s").exists());
+    }
+    assert_eq!(run().await.unwrap().redownloaded, 1);
+    assert_eq!(fs::read(root.join("_shared/ab/s")).unwrap(), b"good");
+}
