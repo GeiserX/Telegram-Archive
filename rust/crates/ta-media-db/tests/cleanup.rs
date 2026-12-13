@@ -323,3 +323,69 @@ async fn youtube_cleanup_keeps_a_disambiguated_blob_named_by_another_row() {
     assert_eq!(fs::read(bucket.join(&alternate)).unwrap(), bytes);
     assert_eq!(fs::read(bucket.join("clip.mp4")).unwrap(), b"first");
 }
+
+// Two deleted rows can name one disambiguated blob: one by its logical
+// name, one by its suffixed name. Both names stay candidates whatever the
+// order of the rows, so a hashless row of another account that names
+// `clip.mp4` keeps the blob.
+#[cfg(unix)]
+#[tokio::test]
+async fn youtube_cleanup_keeps_every_name_two_deleted_rows_give_one_blob() {
+    use ta_media::layout::kept_beside_name;
+    for alternate_last in [false, true] {
+        let f = Fixture::new().await;
+        let digest = |bytes: &[u8]| {
+            let path = f.root().join("probe");
+            fs::write(&path, bytes).unwrap();
+            compute_file_hash(&path).unwrap()
+        };
+        let first = digest(b"first");
+        let (second, bytes) = (0..)
+            .map(|i| format!("second {i}").into_bytes())
+            .map(|b| (digest(&b), b))
+            .find(|(hash, _)| hash[..2] == first[..2])
+            .unwrap();
+        fs::remove_file(f.root().join("probe")).unwrap();
+        let bucket = f.root().join("_shared").join(&first[..2]);
+        fs::create_dir(&bucket).unwrap();
+        fs::write(bucket.join("clip.mp4"), b"first").unwrap();
+        let alternate = kept_beside_name("clip.mp4", &second).unwrap();
+        fs::write(bucket.join(&alternate), &bytes).unwrap();
+        let mut names = ["clip.mp4".to_owned(), alternate.clone()];
+        if !alternate_last {
+            names.reverse();
+        }
+        for (id, name) in ["a", "b"].into_iter().zip(&names) {
+            sqlx::query(
+                "INSERT INTO media(account_id,id,chat_id,message_id,type,mime_type,downloaded,file_name,file_path,content_hash)
+                 VALUES(1,$1,7,1,'webpage','video/mp4',0,$2,NULL,$3)",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(&second)
+            .execute(f.pool())
+            .await
+            .unwrap();
+        }
+        f.sql(
+            "INSERT INTO media(account_id,id,chat_id,message_id,type,mime_type,downloaded,file_name,file_path,content_hash)
+             VALUES(2,'other',7,1,'video','video/mp4',0,'clip.mp4',NULL,NULL)",
+        )
+        .await;
+        let report = cleanup_youtube_videos(&f.db, f.root(), 1, &youtube_policy())
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                report.deleted_records,
+                report.deleted_blobs,
+                report.kept,
+                report.failed
+            ),
+            (2, 0, 1, 0),
+            "alternate_last={alternate_last}"
+        );
+        assert_eq!(fs::read(bucket.join(&alternate)).unwrap(), bytes);
+        assert_eq!(fs::read(bucket.join("clip.mp4")).unwrap(), b"first");
+    }
+}
