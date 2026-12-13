@@ -58,17 +58,42 @@ pub fn is_strict_prefix(old: &Path, complete: &Path) -> io::Result<bool> {
     }
 }
 
-#[cfg(all(test, unix))]
-thread_local! {
-    static FAIL_SYNC: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+// Process-wide, so a test can fail a sync that runs on a worker thread.
+// Paths are unique per test, so parallel tests do not see each other's.
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
+static FAIL_SYNC: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Test hook: the next sync of exactly `path` (a directory or a staged
+/// file) fails with PermissionDenied.
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
+#[doc(hidden)]
+pub fn fail_next_sync(path: &Path) {
+    let mut pending = FAIL_SYNC.lock().unwrap();
+    if !pending.iter().any(|p| p == path) {
+        pending.push(path.to_owned());
+    }
+}
+
+fn injected_failure(path: &Path) -> io::Result<()> {
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    {
+        let mut pending = FAIL_SYNC.lock().unwrap();
+        if let Some(i) = pending.iter().position(|p| p == path) {
+            pending.remove(i);
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    let _ = path;
+    Ok(())
+}
+
+fn sync_file(file: &File, path: &Path) -> io::Result<()> {
+    injected_failure(path)?;
+    file.sync_all()
 }
 
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(all(test, unix))]
-    if FAIL_SYNC.with_borrow_mut(|pending| pending.take_if(|path| path.as_path() == dir).is_some())
-    {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
+    injected_failure(dir)?;
     // std::fs cannot open directories for flushing on Windows.
     #[cfg(unix)]
     File::open(if dir.as_os_str().is_empty() {
@@ -140,7 +165,7 @@ pub fn write_new(dest: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -
 /// Sync a file staged in the destination directory and publish it at a
 /// vacant name. The directory entry is durable when this returns Ok.
 pub fn publish_new(staged: NamedTempFile, dest: &Path) -> io::Result<()> {
-    staged.as_file().sync_all()?;
+    sync_file(staged.as_file(), staged.path())?;
     staged.persist_noclobber(dest).map_err(|e| e.error)?;
     sync_dir(parent(dest)?)
 }
@@ -303,6 +328,8 @@ pub fn replace_committed<E>(
     commit: impl FnOnce() -> Result<(), E>,
 ) -> io::Result<Replaced<E>> {
     let dir = parent(dest)?;
+    // The new bytes are durable before any name points at them.
+    sync_file(staged.as_file(), staged.path())?;
     let _lock = publish_lock(dir)?;
     let backup = replace_backup(dest);
     let current = dest.symlink_metadata()?;
@@ -436,10 +463,6 @@ mod tests {
         assert_eq!(fs::read(dest).unwrap(), b"winner");
     }
 
-    fn fail_next_sync(dir: &Path) {
-        FAIL_SYNC.with_borrow_mut(|pending| *pending = Some(dir.to_owned()));
-    }
-
     #[test]
     fn visible_copy_retries_directory_sync_before_either_repair_accepts_it() {
         use crate::integrity::{CheckOptions, RepairOutcome, check_media, repair_media_row};
@@ -527,6 +550,21 @@ mod tests {
         fail_next_sync(dir);
         let error = replace_committed(&dest, staged, &expected, || -> Result<(), ()> {
             panic!("commit before the new entry is durable")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        assert!(!replace_backup(&dest).exists());
+    }
+
+    #[test]
+    fn replacement_syncs_the_staged_file_before_publishing_it() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (dest, expected, staged) = replacement(dir, b"old", b"new");
+        fail_next_sync(staged.path());
+        let error = replace_committed(&dest, staged, &expected, || -> Result<(), ()> {
+            panic!("commit with bytes that are not durable")
         })
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);

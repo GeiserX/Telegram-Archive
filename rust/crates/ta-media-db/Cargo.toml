@@ -17,4 +17,5 @@ tokio = { version = "1", features = ["rt"] }
 url = "2"
 
 [dev-dependencies]
+ta-media = { path = "../ta-media", features = ["test-hooks"] }
 tokio = { version = "1", features = ["macros", "rt"] }
