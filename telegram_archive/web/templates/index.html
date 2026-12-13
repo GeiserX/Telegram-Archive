@@ -7071,7 +7071,7 @@
                         class="w-full bg-tg-accent-strong text-tg-on-accent hover:bg-tg-accent-hover disabled:opacity-60 disabled:cursor-not-allowed rounded-xl py-3 font-semibold transition">
                         {{ t('Sign in') }}
                     </button>
-                    <a v-if="oidcEnabled" href="/api/oidc/login" @click="rememberSsoLink"
+                    <a v-if="oidcEnabled" href="/api/oidc/login"
                         class="block w-full text-center bg-tg-field text-tg-ink hover:bg-tg-field-border rounded-xl py-3 font-semibold transition focus:outline-none focus-visible:ring-2 focus-visible:ring-tg-focus">
                         {{ t('Sign in with single sign-on') }}
                     </a>
@@ -11580,33 +11580,41 @@
                 // loading screen: loadingAuth is also a sign-in attempt in flight,
                 // and that must keep the form mounted.
                 const checkingSession = ref(true)
-                const linkUrl = new URL(location.href)
-                const linkParams = linkUrl.searchParams
-                const ssoLinkKey = 'archive_sso_link'
-                // SSO returns to the site root. Only carry the two route fields
-                // in this tab, and consume them once on return.
-                try {
-                    const saved = JSON.parse(sessionStorage.getItem(ssoLinkKey))
-                    if (!linkParams.has('chat') && saved?.expires > Date.now()) {
-                        linkParams.set('chat', saved.chat)
-                        if (saved.msg !== null) linkParams.set('msg', saved.msg)
-                        else linkParams.delete('msg')
-                        // Keep the target retryable on refresh until the jump succeeds.
-                        history.replaceState(history.state, '', linkUrl)
-                    }
-                    sessionStorage.removeItem(ssoLinkKey)
-                } catch { /* Session storage is optional. */ }
-                // Carries the link this page holds now, so a link that already
-                // opened (and left the URL) is not carried again.
-                const rememberSsoLink = () => {
-                    const params = new URL(location.href).searchParams
-                    if (!params.get('chat')) return
+                // A shared link (/?chat=<ref>&msg=<id>) has one record: heldLink,
+                // kept in this tab's session storage and written only by holdLink.
+                // The page takes the link out of the address bar as it loads, so
+                // no history entry holds it after that: Back, Forward and a reload
+                // of any entry cannot bring it back. A reload retries the record
+                // until the link opens, the archive says it has no such message,
+                // or the reader leaves the link. The record also carries the link
+                // through a single sign-on, which returns to the site root.
+                const heldLinkKey = 'archive_link'
+                let heldLink = null
+                const holdLink = (link) => {
+                    heldLink = link
                     try {
-                        sessionStorage.setItem(ssoLinkKey, JSON.stringify({
-                            chat: params.get('chat'), msg: params.get('msg'), expires: Date.now() + 600000
-                        }))
-                    } catch { /* The provider can still authenticate this tab. */ }
+                        if (link) sessionStorage.setItem(heldLinkKey, JSON.stringify(link))
+                        else sessionStorage.removeItem(heldLinkKey)
+                    } catch { /* Without session storage a reload does not retry the link. */ }
                 }
+                const takeLinkFromUrl = () => {
+                    const url = new URL(location.href)
+                    const chat = url.searchParams.get('chat')
+                    if (chat) {
+                        holdLink({ chat, msg: url.searchParams.get('msg') })
+                        url.searchParams.delete('chat')
+                        url.searchParams.delete('msg')
+                        history.replaceState(history.state, '', url)
+                        return
+                    }
+                    try {
+                        const saved = JSON.parse(sessionStorage.getItem(heldLinkKey))
+                        if (typeof saved?.chat === 'string') {
+                            heldLink = { chat: saved.chat, msg: typeof saved.msg === 'string' ? saved.msg : null }
+                        }
+                    } catch { /* Session storage is optional. */ }
+                }
+                takeLinkFromUrl()
                 const loginForm = ref({ username: '', password: '' })
                 const loginError = ref('')
                 const userRole = ref('')
@@ -12851,7 +12859,7 @@
                     // Leaving a linked forum's topic list abandons the link, or its
                     // topic lookup would reopen the topic when it answers, and a
                     // refresh would reopen a link kept for a retry.
-                    if (linkHistory === 'held') noteViewPick()
+                    if (heldLink) noteViewPick()
                     while (navStack.value.length > 1) {
                         const top = navStack.value[navStack.value.length - 1]
                         if (top.type === 'topics' || (top.type === 'chat' && top.topicId)) {
@@ -14192,15 +14200,13 @@
 
                 // Open what a notification points at, or say so instead of doing nothing.
                 // Returns whether the chat was opened, so the caller can decide to keep a
-                // deep link in the URL and let a refresh retry it. A shared link passes
+                // shared link held and let a refresh retry it. A shared link passes
                 // its guard: the open stops after a wait once the reader has picked
                 // another view, and the picks it makes itself are not the reader's.
                 // A sidebar search also guards the message window because a newer
                 // result can still be resolving its chat while the old window loads.
                 // A link's window survives opening the topic drawer in the same pane.
-                // onViewShown runs once the chat, or a forum's topic list, is on
-                // screen, before its loads finish.
-                const openNotificationTarget = async (chatRef, messageId, externalGuard = null, { guardWindow = false, pickView = null, onViewShown = null } = {}) => {
+                const openNotificationTarget = async (chatRef, messageId, externalGuard = null, { guardWindow = false, pickView = null } = {}) => {
                     const current = () => !externalGuard || externalGuard()
                     const pick = pickView || (externalGuard && !guardWindow ? asLinkPick : (open) => open())
                     const targetChat = await resolveChatById(chatRef)
@@ -14212,11 +14218,7 @@
                     // With a message to land on, the window around it is the only load the
                     // pane needs — the normal tail page would race it (its deferred
                     // scroll-to-bottom fires after the jump has positioned the view).
-                    // selectChat shows the chat (or openForumTopics the topic list) in
-                    // its synchronous start, then waits for messages, stats and pins.
-                    const shown = pick(() => selectChat(targetChat, { skipInitialLoad: Boolean(messageId) }))
-                    if (onViewShown) onViewShown()
-                    await shown
+                    await pick(() => selectChat(targetChat, { skipInitialLoad: Boolean(messageId) }))
                     if (!messageId) return true
                     if (!current()) return false
                     if (targetChat.is_forum) {
@@ -14399,22 +14401,9 @@
                     await openNotificationTarget(chatRef, messageId)
                 }
 
-                // Remove link fields from the address bar, keeping everything else.
-                const dropLinkParams = (...names) => {
-                    if (names.includes('chat')) linkHistory = 'dropped'
-                    const url = new URL(location.href)
-                    for (const name of names) url.searchParams.delete(name)
-                    history.replaceState(history.state, '', url)
-                }
                 // The shared link being opened ({ chatRef, messageId }), or null. The
                 // reader picking a chat or a topic abandons it at once.
                 let pendingLink = null
-                // Where the shared link stands in the browser history. 'held': the
-                // address bar, or the entry under the Back guard, still holds it,
-                // while it loads or after a failure kept it for a retry. 'dropped':
-                // it left the address bar, and popstate keeps it out of every entry
-                // after that, the one under the Back guard included. null: no link.
-                let linkHistory = null
                 // True only while the link itself calls selectChat or selectTopic.
                 let linkPicking = false
 
@@ -14431,23 +14420,15 @@
 
                 // selectChat, selectTopic and closeChat call this first. Any view pick
                 // ends the outline and the centering of the previous jump. A pick by
-                // the reader also abandons the link, and drops it from the address
-                // bar, so a refresh does not reopen a link the reader left.
+                // the reader also abandons the link and drops its record, so a
+                // refresh does not reopen a link the reader left.
                 const noteViewPick = () => {
                     viewPickSeq++
                     jumpTarget.value = null
                     stopHoldingJumpTarget()
                     if (linkPicking) return
-                    // The guard entry of a held link holds no link, but the entry
-                    // under it does: mark the link dropped for popstate too.
                     pendingLink = null
-                    const params = new URL(location.href).searchParams
-                    if (linkHistory === 'held' || params.has('chat') || params.has('msg')) dropLinkParams('chat', 'msg')
-                    // The link left the URL, so the Back guard no longer waits for it.
-                    if (appGuardSuppressed) {
-                        appGuardSuppressed = false
-                        syncAppGuard()
-                    }
+                    if (heldLink) holdLink(null)
                 }
 
                 // Whether the archive answers that this chat has no message with this id.
@@ -14467,41 +14448,32 @@
                     }
                 }
 
-                // Open /?chat=<ref>&msg=<id>. The URL is cleaned once the link has done
-                // all it can: it opened, or the archive has no such message. It stays
-                // after a failure on the way (network, server, a chat not visible yet),
-                // so a refresh retries it. The reader picking another view abandons the
-                // link: every step after a wait checks that it is still the current one.
+                // Open the held link (heldLink). Its record is dropped once the link
+                // has done all it can: it opened, or the archive has no such message.
+                // It stays after a failure on the way (network, server, a chat not
+                // visible yet), so a refresh retries it. The reader picking another
+                // view abandons the link: every step after a wait checks that it is
+                // still the current one.
                 const openLinkedMessage = async () => {
-                    const params = new URL(location.href).searchParams
-                    const chatRef = params.get('chat')
-                    if (!chatRef) return
-                    const raw = params.get('msg')
+                    if (!heldLink) return
+                    const chatRef = heldLink.chat
+                    const raw = heldLink.msg
                     let messageId = raw === null ? null : Number(raw)
                     if (raw !== null && !(/^\d+$/.test(raw) && Number.isSafeInteger(messageId) && messageId > 0)) {
                         // No message can match: open the chat at its newest page.
                         messageId = null
-                        dropLinkParams('msg')
+                        holdLink({ chat: chatRef, msg: null })
                     }
                     // No identifiers in the log line: message ids are PII.
                     console.log('[Link] Opening a linked chat')
                     const link = { chatRef, messageId }
                     pendingLink = link
-                    linkHistory = 'held'
                     const current = () => pendingLink === link
-                    // Once the linked chat is on screen, the first Back must close it,
-                    // even while its messages still load. The guard entry leaves the
-                    // link out; the entry under it keeps it, so a reload retries it.
-                    const onViewShown = () => {
-                        if (!appGuardSuppressed) return
-                        appGuardSuppressed = false
-                        syncAppGuard({ withoutLink: true })
-                    }
                     try {
-                        const opened = await openNotificationTarget(chatRef, messageId, current, { onViewShown })
+                        const opened = await openNotificationTarget(chatRef, messageId, current)
                         if (!current()) return
                         if (opened) {
-                            dropLinkParams('chat', 'msg')
+                            holdLink(null)
                             return
                         }
                         // Ask only when the chat did open: its pane, or a forum's topic list.
@@ -14511,7 +14483,7 @@
                         if (!current()) return
                         if (missing) {
                             showToast(t('Linked message unavailable'))
-                            dropLinkParams('chat', 'msg')
+                            holdLink(null)
                         }
                     } finally {
                         pendingLink = null
@@ -14524,17 +14496,9 @@
                     await Promise.all([loadAccounts(), loadTranscriptionState(), loadStats()])
                     // A shared link opens beside the sidebar. Neither waits for the
                     // other, and the sidebar loaders never touch the open chat.
-                    // The app's Back guard waits for the link alone: a guard armed
-                    // while the link is in the URL would copy ?chat=... into its
-                    // entry and make Back reload it. The link arms it without the
-                    // link once its chat is on screen (onViewShown), and at the
-                    // latest when it ends. A slow sidebar must not hold it, or the
-                    // first Back leaves the archive.
-                    appGuardSuppressed = true
-                    const link = openLinkedMessage().finally(() => {
-                        appGuardSuppressed = false
-                        syncAppGuard()
-                    })
+                    // No URL holds the link any more, so the Back guard arms as
+                    // soon as the linked chat shows, like for any other view.
+                    const link = openLinkedMessage()
                     await Promise.all([loadChats(), loadFolders()])
                     checkNewChanges()
                     setupInfiniteScroll()
@@ -23501,25 +23465,13 @@
                 // from gaining a dead entry per chat, gallery, panel or modal.
                 let appGuardActive = false
                 let appGuardClosing = false
-                let appGuardSuppressed = false
 
-                // withoutLink: a shared link is still loading. Its ?chat=&msg= stay
-                // on the entry under the guard only, so Back leaves the link behind
-                // and a reload of the guard entry steps back onto it and retries it.
-                const ensureAppGuard = ({ withoutLink = false } = {}) => {
-                    if (appGuardSuppressed || appGuardActive || !hasAppBack.value) return
+                const ensureAppGuard = () => {
+                    if (appGuardActive || !hasAppBack.value) return
                     try {
-                        let url
-                        if (withoutLink) {
-                            const next = new URL(location.href)
-                            next.searchParams.delete('chat')
-                            next.searchParams.delete('msg')
-                            url = next.href
-                        }
                         window.history.pushState(
                             Object.assign({}, window.history.state, { tgAppGuard: true }),
-                            '',
-                            url
+                            ''
                         )
                         appGuardActive = true
                     } catch (e) {
@@ -23540,8 +23492,8 @@
                     }
                 }
 
-                const syncAppGuard = (options) => {
-                    if (hasAppBack.value) ensureAppGuard(options)
+                const syncAppGuard = () => {
+                    if (hasAppBack.value) ensureAppGuard()
                     else dropAppGuard()
                 }
 
@@ -23680,13 +23632,6 @@
                 // by the time popstate fires: close exactly one view, then arm
                 // a new guard if more remain.
                 window.addEventListener('popstate', (event) => {
-                    // A shared link the reader left stays out of the address bar.
-                    // The entry under the guard still holds ?chat= when the link
-                    // was left on the guard entry, and a re-armed guard copies it.
-                    if (linkHistory === 'dropped') {
-                        const params = new URL(location.href).searchParams
-                        if (params.has('chat') || params.has('msg')) dropLinkParams('chat', 'msg')
-                    }
                     if (appGuardClosing) {
                         // Our own history.back() arriving. A view can open while
                         // it is on its way, and the browser still leaves the
@@ -24064,7 +24009,7 @@
                     authRequired,
                     oidcEnabled,
                     authCheckFailed,
-                    loadingAuth, checkingSession, rememberSsoLink, isJumpTarget,
+                    loadingAuth, checkingSession, isJumpTarget,
                     loginForm,
                     loginError,
                     performLogin,

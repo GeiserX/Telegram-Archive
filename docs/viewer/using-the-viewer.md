@@ -305,7 +305,7 @@ At the top of the loaded history the pane says "Nothing older in the archive", a
 
 ### Links to a message
 
-Every message has an address of the form `/?chat=<ref>&msg=<id>`. Opening it loads the chat around that message.
+Every message has an address of the form `/?chat=<ref>&msg=<id>`. Opening it loads the chat around that message. The viewer takes the link out of the address bar as the page loads. If a network or server error stops the message from loading, reloading the page tries the link again, until you open another chat or topic.
 
 To get the link, select the message with the info panel open, or open the sender's details, and click **Copy message link**. A notice says "Link copied". On a plain `http` address the browser does not allow copying, so the link appears in the notice instead.
 

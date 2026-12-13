@@ -102,6 +102,41 @@ def _optional(html: str, declaration: str, fallback: str) -> str:
     return _setup_slice(html, declaration) if declaration in html else fallback
 
 
+# A tab's session storage. It survives a reload of the page.
+_SESSION_STORAGE = """
+const STORE = {}
+const sessionStorage = {
+    getItem: (key) => STORE[key] ?? null,
+    setItem: (key, value) => { STORE[key] = String(value) },
+    removeItem: (key) => { delete STORE[key] },
+}
+"""
+
+
+def _link_state(html: str) -> str:
+    """The page's link state: the held-link record, the page-load step that
+    fills it, and the link in flight. ``reload(url)`` starts a new page on the
+    history entry at ``url``, with the same session storage, and the page-load
+    step runs again.
+    """
+    if "const takeLinkFromUrl = () =>" in html:
+        parts = [
+            _setup_slice(html, "const heldLinkKey = "),
+            _setup_slice(html, "const holdLink = (link) =>"),
+            _setup_function(html, "const takeLinkFromUrl = () =>"),
+            _setup_slice(html, "let pendingLink = null"),
+        ]
+    else:
+        # An older template read the link from the address bar each time.
+        parts = [
+            "let heldLink = null",
+            "const takeLinkFromUrl = () => {}",
+            _setup_slice(html, "const dropLinkParams = (...names) =>"),
+        ]
+    reload = "const reload = (url) => { location = new URL(url); heldLink = null; takeLinkFromUrl() }"
+    return "\n".join((_SESSION_STORAGE, *parts, reload))
+
+
 def _opening_tag(html: str, marker: str) -> str:
     """The opening ``<div ...>`` tag that contains ``marker``."""
     at = html.index(marker)
@@ -225,7 +260,7 @@ _INITIAL_VIEW_PRELUDE = r"""
 const print = console.log
 console.log = () => {}
 let location = new URL('https://archive.example/?chat=target&msg=42&keep=1')
-const history = { state: { tab: 1 }, replaceState(state, _, url) { location = new URL(url) } }
+const history = { state: { tab: 1 }, replaceState(state, _, url) { this.state = state; location = new URL(url) } }
 const EVENTS = []
 const TOASTS = []
 const showToast = (message) => { TOASTS.push(message) }
@@ -247,10 +282,9 @@ let TARGET = async () => true
 const openNotificationTarget = (ref, id) => { EVENTS.push(['target', ref, id]); return TARGET(ref, id) }
 let PROBE = async () => ({ ok: true, json: async () => [] })
 const fetch = (url) => { EVENTS.push(['probe', url]); return PROBE(url) }
-// The Back guard waits while a link opens. GUARD records the URL at each sync.
+// What an older template's link closed over.
 let appGuardSuppressed = false
-const GUARD = []
-const syncAppGuard = () => { GUARD.push(location.search) }
+const syncAppGuard = () => {}
 """
 
 # An older template reads the link from these instead.
@@ -270,7 +304,6 @@ class TestTheLinkOpensBesideTheSidebar(unittest.TestCase):
         declarations = [
             decl
             for decl in (
-                "const dropLinkParams = (...names) =>",
                 "const linkedMessageMissing = async (chatRef, messageId) =>",
                 "const openLinkedMessage = async () =>",
             )
@@ -278,38 +311,32 @@ class TestTheLinkOpensBesideTheSidebar(unittest.TestCase):
         ]
         legacy = "" if "const openLinkedMessage" in self.html else _LEGACY_LINK_STATE
         prelude = "\n".join(
-            (_INITIAL_VIEW_PRELUDE, setup, legacy, _setup_function(self.html, "const openInitialView = async () =>"))
+            (
+                _INITIAL_VIEW_PRELUDE,
+                setup,
+                _link_state(self.html),
+                # The page loads.
+                "takeLinkFromUrl()",
+                legacy,
+                _setup_function(self.html, "const openInitialView = async () =>"),
+            )
         )
         epilogue = (
             "(async () => {\n"
             + drive
-            + "\nprint(JSON.stringify({ events: EVENTS, toasts: TOASTS, url: location.search }))\n"
+            + "\nprint(JSON.stringify({ events: EVENTS, toasts: TOASTS, url: location.search, held: heldLink }))\n"
             + "})().catch((e) => { console.error(e); process.exit(1) })"
         )
         return _run_setup_program(self.html, tuple(declarations), prelude, epilogue)
 
-    def test_the_back_guard_waits_until_the_link_left_the_url(self) -> None:
-        # A Back guard armed while the link opens would copy ?chat=&msg= into
-        # the entry under it, and Back would show the link again.
-        out = self._run(
-            "let SUPPRESSED = null\nTARGET = async () => { SUPPRESSED = appGuardSuppressed; return true }",
-            "await openInitialView()\nEVENTS.push(['guard', GUARD, SUPPRESSED, appGuardSuppressed])",
-        )
-        self.assertEqual(out["events"][-1], ["guard", ["?keep=1"], True, False])
-
-    def test_a_stalled_sidebar_does_not_hold_the_back_guard(self) -> None:
-        # The folder list never answers. A chat the reader opens must still get
-        # its guard, or the first Back leaves the archive. With a link, the
-        # guard waits only until the link left the URL.
-        for name, url in (("no link", "?keep=1"), ("a link", "?chat=target&msg=42&keep=1")):
-            with self.subTest(name):
-                out = self._run(
-                    f"location = new URL('https://archive.example/{url}')\n"
-                    + "FOLDERS_LOAD = () => new Promise(() => {})",
-                    "openInitialView(); await new Promise((r) => setTimeout(r, 50))\n"
-                    + "EVENTS.push(['guard', GUARD, appGuardSuppressed])",
-                )
-                self.assertEqual(out["events"][-1], ["guard", ["?keep=1"], False])
+    def test_the_page_takes_the_link_out_of_the_url_as_it_loads(self) -> None:
+        # No history entry holds the link after the page loaded, so a Back
+        # guard, Back, Forward or a reload cannot bring it back. The rest of
+        # the URL and the entry's state stay.
+        out = self._run("", "EVENTS.push(['state', history.state])")
+        self.assertEqual(out["url"], "?keep=1")
+        self.assertEqual(out["held"], {"chat": "target", "msg": "42"})
+        self.assertEqual(out["events"], [["state", {"tab": 1}]])
 
     def test_a_stalled_link_does_not_hold_the_sidebar(self) -> None:
         out = self._run(
@@ -335,10 +362,11 @@ class TestTheLinkOpensBesideTheSidebar(unittest.TestCase):
         for name in ("accounts", "transcription", "stats"):
             self.assertLess(names.index(name), first_view, names)
 
-    def test_an_opened_link_leaves_the_url_and_keeps_the_rest(self) -> None:
+    def test_an_opened_link_drops_its_record_and_keeps_the_rest_of_the_url(self) -> None:
         out = self._run("", "await openInitialView()")
         self.assertIn(["target", "target", 42], out["events"])
         self.assertEqual(out["url"], "?keep=1")
+        self.assertIsNone(out["held"])
         self.assertEqual(out["toasts"], [])
 
     def test_a_malformed_message_id_opens_the_chat_at_its_newest_page(self) -> None:
@@ -350,13 +378,14 @@ class TestTheLinkOpensBesideTheSidebar(unittest.TestCase):
                 )
                 self.assertIn(["target", "target", None], out["events"])
                 self.assertEqual(out["url"], "?keep=1")
+                self.assertIsNone(out["held"])
 
     def test_a_malformed_id_is_dropped_even_when_the_chat_fails_to_open(self) -> None:
         out = self._run(
             "location = new URL('https://archive.example/?chat=target&msg=abc')\nTARGET = async () => false",
             "await openInitialView()",
         )
-        self.assertEqual(out["url"], "?chat=target")
+        self.assertEqual(out["held"], {"chat": "target", "msg": None})
 
     def test_a_message_the_archive_lacks_says_so_once_and_cleans_the_url(self) -> None:
         # Past the newest message the archive answers an empty page. A gap in the
@@ -371,6 +400,7 @@ class TestTheLinkOpensBesideTheSidebar(unittest.TestCase):
                 )
                 self.assertEqual(out["toasts"], ["Linked message unavailable"])
                 self.assertEqual(out["url"], "?keep=1")
+                self.assertIsNone(out["held"])
                 probes = [e for e in out["events"] if isinstance(e, list) and e[0] == "probe"]
                 self.assertEqual(probes, [["probe", "/api/chats/target/messages?after_id=41&limit=1"]])
 
@@ -386,12 +416,12 @@ class TestTheLinkOpensBesideTheSidebar(unittest.TestCase):
                     "TARGET = async (ref) => { selectedChat.value = { ref }; return false }\n" + probe,
                     "await openInitialView()",
                 )
-                self.assertEqual(out["url"], "?chat=target&msg=42&keep=1")
+                self.assertEqual(out["held"], {"chat": "target", "msg": "42"})
                 self.assertEqual(out["toasts"], [])
 
     def test_a_chat_that_is_not_visible_keeps_the_link(self) -> None:
         out = self._run("TARGET = async () => false", "await openInitialView()")
-        self.assertEqual(out["url"], "?chat=target&msg=42&keep=1")
+        self.assertEqual(out["held"], {"chat": "target", "msg": "42"})
         self.assertFalse([e for e in out["events"] if isinstance(e, list) and e[0] == "probe"])
 
     def test_no_link_opens_nothing(self) -> None:
@@ -401,6 +431,7 @@ class TestTheLinkOpensBesideTheSidebar(unittest.TestCase):
         )
         self.assertFalse([e for e in out["events"] if isinstance(e, list)])
         self.assertIn("chats", out["events"])
+        self.assertIsNone(out["held"])
 
 
 @unittest.skipUnless(NODE, "node is required to execute the helpers")
@@ -711,40 +742,51 @@ class TestTheFirstSessionCheckEndsTheLoadingScreen(unittest.TestCase):
 
 
 @unittest.skipUnless(NODE, "node is required to execute the helper")
-class TestSingleSignOnCarriesOnlyTheCurrentLink(unittest.TestCase):
-    """A link that already opened left the URL. A later single sign-on must not carry it again."""
+class TestTheLinkRecordOutlivesThePage(unittest.TestCase):
+    """A held link survives a reload and a single sign-on, which returns to the site root."""
 
-    def test_the_carry_reads_the_address_bar_of_now(self) -> None:
+    def test_the_record_carries_only_a_link_still_held(self) -> None:
         html = INDEX_HTML.read_text(encoding="utf-8")
         out = _run_setup_program(
             html,
-            ("const rememberSsoLink = () =>",),
+            (),
             """
-// The page loaded with a link, and the link opened and left the URL.
-let location = new URL('https://archive.example/?keep=1')
-const linkUrl = new URL('https://archive.example/?chat=old&msg=7')
-const linkParams = linkUrl.searchParams
-const ssoLinkKey = 'archive_sso_link'
-const STORE = {}
-const sessionStorage = {
-    setItem: (key, value) => { STORE[key] = value },
-    getItem: (key) => STORE[key] ?? null,
-    removeItem: (key) => { delete STORE[key] },
-}
+let location = new URL('https://archive.example/?chat=held&msg=7&keep=1#frag')
+const history = { state: { tab: 1 }, replaceState(state, _, url) { this.state = state; location = new URL(url) } }
+"""
+            + _link_state(html)
+            + """
+const seen = {}
+takeLinkFromUrl()
+seen.loaded = [location.href, history.state, heldLink]
+// The single sign-on returns to the site root.
+reload('https://archive.example/')
+seen.signedOn = heldLink
+// A new link in the address bar replaces the held one.
+reload('https://archive.example/?chat=new')
+seen.newLink = [location.search, heldLink]
+// The link opened: nothing is carried.
+holdLink(null)
+reload('https://archive.example/')
+seen.opened = heldLink
+// Without session storage the link still opens on this page.
+sessionStorage.setItem = () => { throw new Error('quota') }
+reload('https://archive.example/?chat=bare&msg=3')
+seen.noStorage = [location.search, heldLink]
+console.log(JSON.stringify(seen))
 """,
-            """rememberSsoLink()
-const seen = { opened: STORE[ssoLinkKey] ?? null }
-location = new URL('https://archive.example/?chat=new&msg=9&keep=1')
-rememberSsoLink()
-const carried = JSON.parse(STORE[ssoLinkKey])
-seen.carried = { chat: carried.chat, msg: carried.msg }
-seen.ttl = carried.expires - Date.now()
-console.log(JSON.stringify(seen))""",
+            "",
         )
-        self.assertIsNone(out["opened"])
-        self.assertEqual(out["carried"], {"chat": "new", "msg": "9"})
-        self.assertGreater(out["ttl"], 590000)
-        self.assertLessEqual(out["ttl"], 600000)
+        self.assertEqual(
+            out,
+            {
+                "loaded": ["https://archive.example/?keep=1#frag", {"tab": 1}, {"chat": "held", "msg": "7"}],
+                "signedOn": {"chat": "held", "msg": "7"},
+                "newLink": ["", {"chat": "new", "msg": None}],
+                "opened": None,
+                "noStorage": ["", {"chat": "bare", "msg": "3"}],
+            },
+        )
 
 
 # The real view picks (selectChat, openForumTopics, selectTopic), the real open,
@@ -758,10 +800,9 @@ console.log = () => {}
 console.error = () => {}
 let location = new URL('https://archive.example/?chat=target&msg=42&keep=1#frag')
 const history = { state: null, replaceState(state, _, url) { location = new URL(url) } }
-// The Back guard's hold while a link opens. GUARD records the URL at each sync.
+// What an older template's link closed over.
 let appGuardSuppressed = false
-const GUARD = []
-const syncAppGuard = (options) => { GUARD.push(location.search + (options?.withoutLink ? ' withoutLink' : '')) }
+const syncAppGuard = () => {}
 const ref = (value) => ({ value })
 const selectedChat = ref(null)
 const selectedPaneTopic = ref(null)
@@ -889,6 +930,9 @@ class TestTheReaderLeavingAbandonsTheLink(unittest.TestCase):
             (
                 _VIEW_PICK_PRELUDE,
                 setup,
+                _link_state(html),
+                # The page loads.
+                "takeLinkFromUrl()",
                 _setup_slice(html, "const JUMP_OUTLINE_MS = "),
                 _setup_slice(html, "const jumpTarget = ref(null)"),
                 _setup_slice(html, "const markJumpTarget = (msgId) =>"),
@@ -926,7 +970,6 @@ const chatSearchPanelOn = () => messageFilterOn()
             "const selectChat = async (chat, options = {}) =>",
             "const navigateBackToChats = () =>",
             _ONT_DECLARATION,
-            "const dropLinkParams = (...names) =>",
             "const linkedMessageMissing = async (chatRef, messageId) =>",
             "const openLinkedMessage = async () =>",
         )
@@ -936,7 +979,7 @@ const chatSearchPanelOn = () => messageFilterOn()
             + "\nprint(JSON.stringify({ chat: selectedChat.value?.ref ?? null,"
             + " topic: selectedPaneTopic.value?.id ?? null, windows: WINDOWS, toasts: TOASTS,"
             + " url: location.search + location.hash, outlined: isJumpTarget(42), held: OBSERVERS.size > 0,"
-            + " rows: messages.value.length, nav: currentNav.value.type, seen: SEEN }))\n"
+            + " rows: messages.value.length, nav: currentNav.value.type, link: heldLink, seen: SEEN }))\n"
             + "process.exit(0)\n})().catch((e) => { console.error(e); process.exit(1) })"
         )
         return _run_setup_program(html, declarations, prelude, epilogue)
@@ -964,17 +1007,7 @@ const chatSearchPanelOn = () => messageFilterOn()
         self.assertEqual(out["windows"], [])
         self.assertEqual(out["toasts"], [])
         # A refresh must not reopen the link the reader left. The rest stays.
-        self.assertEqual(out["url"], "?keep=1#frag")
-
-    def test_a_chat_the_reader_opens_while_the_link_stalls_gets_the_back_guard(self) -> None:
-        # The chat lookup for the link never answers. The reader opens another
-        # chat: the link leaves the URL, and the guard stops waiting for it.
-        out = self._run(
-            "LOOKUP_MS = 1e9\nappGuardSuppressed = true",
-            "openLinkedMessage()\nawait sleep(10)\nSEEN.before = [appGuardSuppressed, GUARD.length]\n"
-            + "noteViewPick()\nSEEN.after = [appGuardSuppressed, GUARD]",
-        )
-        self.assertEqual(out["seen"], {"before": [True, 0], "after": [False, ["?keep=1"]]})
+        self.assertIsNone(out["link"])
         self.assertEqual(out["url"], "?keep=1#frag")
 
     def test_a_topic_the_reader_opens_while_the_forum_probe_runs_stays_open(self) -> None:
@@ -985,7 +1018,7 @@ const chatSearchPanelOn = () => messageFilterOn()
         )
         self.assertEqual([out["chat"], out["topic"]], ["forum", 1])
         self.assertEqual(out["windows"], [])
-        self.assertEqual(out["url"], "?keep=1#frag")
+        self.assertIsNone(out["link"])
 
     def test_the_links_own_picks_do_not_abandon_it(self) -> None:
         for name, url, window in (
@@ -997,15 +1030,17 @@ const chatSearchPanelOn = () => messageFilterOn()
                 self.assertEqual(out["windows"], [window])
                 self.assertTrue(out["outlined"])
                 self.assertEqual(out["url"], "?keep=1#frag")
+                self.assertIsNone(out["link"])
                 self.assertEqual(out["toasts"], [])
 
-    def test_a_link_kept_for_a_retry_leaves_the_url_when_the_reader_moves_on(self) -> None:
+    def test_a_link_kept_for_a_retry_is_dropped_when_the_reader_moves_on(self) -> None:
         out = self._run(
             "location = new URL('https://archive.example/?chat=gone&msg=42&keep=1#frag')",
-            "await openLinkedMessage()\nconst kept = location.search\nawait selectChat(CHATS.other)\n"
-            + "TOASTS.push(kept)",
+            "await openLinkedMessage()\nSEEN.kept = heldLink\nawait selectChat(CHATS.other)",
         )
-        self.assertEqual(out["toasts"], ["Could not open that chat", "?chat=gone&msg=42&keep=1"])
+        self.assertEqual(out["toasts"], ["Could not open that chat"])
+        self.assertEqual(out["seen"], {"kept": {"chat": "gone", "msg": "42"}})
+        self.assertIsNone(out["link"])
         self.assertEqual(out["url"], "?keep=1#frag")
 
     def test_a_chat_switch_ends_the_outline_and_the_centering(self) -> None:
@@ -1048,58 +1083,29 @@ const chatSearchPanelOn = () => messageFilterOn()
                     "const link = openLinkedMessage()\nawait sleep(10)\ncloseChat()\nawait link\nawait sleep(40)",
                 )
                 self.assertIsNone(out["chat"])
-                self.assertEqual(out["url"], "?keep=1#frag")
+                self.assertIsNone(out["link"])
                 self.assertFalse(out["held"])
                 # The window of the closed chat neither fills the pane nor toasts.
                 self.assertEqual(out["rows"], 0)
                 self.assertEqual(out["toasts"], [])
 
-    def test_the_back_guard_arms_once_the_linked_view_shows(self) -> None:
-        # The first Back must close the linked chat (or a forum's topic list)
-        # while its message window or topic lookup still loads. The guard entry
-        # leaves the link out; the entry under it keeps the link for a reload.
-        for name, url, setup in (
-            ("plain chat", "?chat=target&msg=42&keep=1#frag", "WINDOW_MS = 100000"),
-            ("forum topic list", "?chat=forum&msg=42&keep=1#frag", "PROBE_MS = 100000"),
-        ):
-            with self.subTest(name):
-                out = self._run(
-                    f"location = new URL('https://archive.example/{url}')\n{setup}\nappGuardSuppressed = true",
-                    "openLinkedMessage()\nawait sleep(10)\nSEEN.during = [appGuardSuppressed, GUARD]",
-                )
-                search = url.split("#")[0]
-                self.assertEqual(out["seen"], {"during": [False, [f"{search} withoutLink"]]})
-
-    def test_a_guard_the_reader_already_released_is_not_armed_again(self) -> None:
-        # The reader left the link before its view showed: noteViewPick already
-        # synced the guard, so the link's own view must not sync it a second time.
-        out = self._run(
-            "LOOKUP_MS = 30\nappGuardSuppressed = true",
-            "const link = openLinkedMessage()\nawait sleep(10)\nawait selectChat(CHATS.other)\n"
-            + "await link\nawait sleep(40)\nSEEN.guard = GUARD",
-        )
-        self.assertEqual(out["seen"], {"guard": ["?keep=1"]})
-
-    def test_leaving_a_link_from_its_clean_guard_entry_still_marks_it_dropped(self) -> None:
-        # The guard entry of a loading link has no ?chat=, but the entry under it
-        # does. A pick made there must still mark the link dropped, so popstate
-        # scrubs the entry under the guard when Back reaches it.
+    def test_leaving_a_link_from_its_guard_entry_drops_it(self) -> None:
+        # The reader picks another chat while the browser is on the Back guard
+        # entry, which the link's chat armed as it showed.
         out = self._run(
             "WINDOW_MS = 30",
             "const link = openLinkedMessage()\nawait sleep(10)\n"
             + "location = new URL('https://archive.example/?keep=1#frag')  // the guard entry\n"
-            + "await selectChat(CHATS.other)\nawait link\nSEEN.dropped = linkHistory === 'dropped'",
+            + "await selectChat(CHATS.other)\nawait link",
         )
-        self.assertEqual(out["seen"], {"dropped": True})
+        self.assertIsNone(out["link"])
         self.assertEqual(out["chat"], "other")
 
-    def test_leaving_a_link_kept_for_a_retry_from_its_clean_guard_entry_marks_it_dropped(self) -> None:
+    def test_leaving_a_link_kept_for_a_retry_from_its_guard_entry_drops_it(self) -> None:
         # The link failed on the way and stays for a retry: its window (or the
-        # forum's topic lookup) and the missing-message probe both fail, so the
-        # request ends with the link still on the entry under the Back guard.
-        # Leaving from the clean guard entry (the header Back, or the topic
-        # list's Back) must still mark it dropped, or Back lands on the link
-        # entry and a refresh reopens it.
+        # forum's topic lookup) and the missing-message probe both fail.
+        # Leaving from the guard entry (the header Back, or the topic list's
+        # Back) must drop it, or a refresh reopens it.
         for name, url, setup, leave in (
             (
                 "header Back on a chat",
@@ -1117,11 +1123,13 @@ const chatSearchPanelOn = () => messageFilterOn()
             with self.subTest(name):
                 out = self._run(
                     f"location = new URL('https://archive.example/{url}')\n{setup}",
-                    "await openLinkedMessage()\nSEEN.kept = location.search\n"
+                    "await openLinkedMessage()\nSEEN.kept = heldLink\n"
                     + "location = new URL('https://archive.example/?keep=1#frag')  // the guard entry\n"
-                    + f"{leave}\nSEEN.dropped = linkHistory === 'dropped'",
+                    + f"{leave}",
                 )
-                self.assertEqual(out["seen"], {"kept": url.split("#")[0], "dropped": True})
+                chat = url.split("=")[1].split("&")[0]
+                self.assertEqual(out["seen"], {"kept": {"chat": chat, "msg": "42"}})
+                self.assertIsNone(out["link"])
                 self.assertEqual(out["url"], "?keep=1#frag")
 
     def test_leaving_a_linked_forum_topic_list_abandons_the_link(self) -> None:
@@ -1135,7 +1143,7 @@ const chatSearchPanelOn = () => messageFilterOn()
         self.assertEqual([out["nav"], out["topic"]], ["chatList", None])
         self.assertEqual(out["windows"], [])
         self.assertEqual(out["toasts"], [])
-        self.assertEqual(out["url"], "?keep=1#frag")
+        self.assertIsNone(out["link"])
 
     def test_the_back_button_leaves_through_close_chat(self) -> None:
         # The chat header's Back button (phones), compiled and clicked: in a topic
@@ -1171,11 +1179,11 @@ console.log(JSON.stringify(clicks))
 
     def test_a_failed_window_reloads_the_chat_and_keeps_the_link(self) -> None:
         # The reload is the link's own pick: the pane gets the newest page, and
-        # the URL stays so a refresh retries the message.
+        # the link stays held so a refresh retries the message.
         out = self._run("WINDOW = () => ({ ok: false, status: 500 })", "await openLinkedMessage()")
         self.assertEqual(out["chat"], "target")
         self.assertEqual(out["rows"], 2)
-        self.assertEqual(out["url"], "?chat=target&msg=42&keep=1#frag")
+        self.assertEqual(out["link"], {"chat": "target", "msg": "42"})
         self.assertEqual(out["toasts"], ["Could not load messages around that message"])
 
     def test_a_missing_message_answer_after_the_reader_left_stays_quiet(self) -> None:
@@ -1185,7 +1193,7 @@ console.log(JSON.stringify(clicks))
         )
         self.assertEqual(out["chat"], "other")
         self.assertEqual(out["toasts"], ["Could not load messages around that message"])
-        self.assertEqual(out["url"], "?keep=1#frag")
+        self.assertIsNone(out["link"])
 
     def test_a_forum_probe_failure_after_the_reader_left_stays_quiet(self) -> None:
         out = self._run(
@@ -1196,7 +1204,7 @@ console.log(JSON.stringify(clicks))
         )
         self.assertEqual([out["chat"], out["topic"]], ["forum", 1])
         self.assertEqual(out["toasts"], [])
-        self.assertEqual(out["url"], "?keep=1#frag")
+        self.assertIsNone(out["link"])
 
     def test_a_forum_probe_server_error_after_the_reader_left_stays_quiet(self) -> None:
         out = self._run(
@@ -1207,7 +1215,7 @@ console.log(JSON.stringify(clicks))
         )
         self.assertEqual([out["chat"], out["topic"]], ["forum", 1])
         self.assertEqual(out["toasts"], [])
-        self.assertEqual(out["url"], "?keep=1#frag")
+        self.assertIsNone(out["link"])
 
     def test_a_forum_probe_answer_read_after_the_reader_left_opens_no_topic(self) -> None:
         # The reader leaves while the probe's body is still on its way.
@@ -1218,14 +1226,15 @@ console.log(JSON.stringify(clicks))
         )
         self.assertEqual([out["chat"], out["topic"]], ["other", None])
         self.assertEqual(out["windows"], [])
-        self.assertEqual(out["url"], "?keep=1#frag")
+        self.assertIsNone(out["link"])
 
-    def test_a_chat_link_the_reader_leaves_drops_the_chat_from_the_url(self) -> None:
+    def test_a_chat_link_the_reader_leaves_is_dropped(self) -> None:
         out = self._run(
             "location = new URL('https://archive.example/?chat=target&keep=1#frag')\nLOOKUP_MS = 30",
             "const link = openLinkedMessage()\nawait sleep(10)\nawait selectChat(CHATS.other)\nawait link\nawait sleep(40)",
         )
         self.assertEqual(out["chat"], "other")
+        self.assertIsNone(out["link"])
         self.assertEqual(out["url"], "?keep=1#frag")
 
     def test_picking_the_linked_chat_again_ends_the_outline(self) -> None:
@@ -1249,17 +1258,69 @@ console.log(JSON.stringify(clicks))
             "await openLinkedMessage()",
         )
         self.assertEqual(out["toasts"], ["Linked message unavailable"])
-        self.assertEqual(out["url"], "?keep=1#frag")
+        self.assertIsNone(out["link"])
         self.assertEqual(out["windows"], [])
 
-    def test_a_forum_link_keeps_the_url_after_a_server_error(self) -> None:
+    def test_a_forum_link_stays_held_after_a_server_error(self) -> None:
         out = self._run(
             "location = new URL('https://archive.example/?chat=forum&msg=42&keep=1#frag')\n"
             + "PROBE = () => ({ ok: false, status: 502 })",
             "await openLinkedMessage()",
         )
         self.assertEqual(out["toasts"], ["Could not locate that topic"])
-        self.assertEqual(out["url"], "?chat=forum&msg=42&keep=1#frag")
+        self.assertEqual(out["link"], {"chat": "forum", "msg": "42"})
+
+    def test_a_reload_never_reopens_a_link_the_reader_left(self) -> None:
+        # The linked chat shows and arms the Back guard on top of the entry the
+        # page loaded on. The reader then picks another chat, either after the
+        # link opened or while its window still loads, and reloads. Startup
+        # steps off the guard onto the entry under it. The link must not open
+        # again from there, nor from the guard entry itself.
+        for name, leave_while_loading in (("after it opened", False), ("while it loaded", True)):
+            for landing in ("the entry under the guard", "the guard entry"):
+                with self.subTest(name, landing=landing):
+                    leave = "await selectChat(CHATS.other)\n"
+                    out = self._run(
+                        "WINDOW_MS = 30",
+                        "const link = openLinkedMessage()\nawait sleep(10)\n"
+                        + "const underGuard = location.href\n"
+                        + "const guardEntry = 'https://archive.example/?keep=1#frag'\n"
+                        + "location = new URL(guardEntry)\n"
+                        + (leave if leave_while_loading else "")
+                        + "await link\n"
+                        + ("" if leave_while_loading else leave)
+                        + "SEEN.before = [selectedChat.value.ref, WINDOWS.length]\n"
+                        + "selectedChat.value = null  // a new page\n"
+                        + f"reload({'underGuard' if landing.startswith('the entry') else 'guardEntry'})\n"
+                        + "await openLinkedMessage()\nawait sleep(40)",
+                    )
+                    self.assertEqual(out["seen"]["before"], ["other", 1])
+                    self.assertIsNone(out["chat"], "the reload reopened the link")
+                    self.assertEqual(len(out["windows"]), 1)
+                    self.assertIsNone(out["link"])
+
+    def test_a_reload_retries_a_link_kept_for_a_retry(self) -> None:
+        # The window and the missing-message probe both fail, so the link stays
+        # held. A reload retries it, whichever entry the reload lands on first:
+        # the guard entry, or the entry under it once startup stepped off the
+        # guard.
+        for landing in ("the entry under the guard", "the guard entry"):
+            with self.subTest(landing=landing):
+                out = self._run(
+                    "WINDOW = () => ({ ok: false, status: 500 })\nPROBE = () => ({ ok: false, status: 502 })",
+                    "const underGuard = location.href\n"
+                    + "const guardEntry = 'https://archive.example/?keep=1#frag'\n"
+                    + "await openLinkedMessage()\nSEEN.kept = heldLink\n"
+                    + "selectedChat.value = null  // a new page\n"
+                    + "WINDOW = () => ({ ok: true, json: async () => [{ id: 42 }, { id: 41 }, { id: 40 }] })\n"
+                    + f"reload({'underGuard' if landing.startswith('the entry') else 'guardEntry'})\n"
+                    + "await openLinkedMessage()",
+                )
+                self.assertEqual(out["chat"], "target", "the reload lost the link kept for a retry")
+                self.assertEqual(out["windows"], [["target", None, 42], ["target", None, 42]])
+                self.assertEqual(out["seen"], {"kept": {"chat": "target", "msg": "42"}})
+                self.assertTrue(out["outlined"])
+                self.assertIsNone(out["link"])
 
 
 # A pane over rows with fixed content offsets: a row's top on screen is its

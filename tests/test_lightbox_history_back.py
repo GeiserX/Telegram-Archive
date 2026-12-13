@@ -147,9 +147,6 @@ def _guard_script(body: str, history: str = "") -> str:
         [
             PRELUDE,
             _search_predicates(html),
-            # The real link state the guard reads: dropLinkParams and the flag
-            # it sets when the link leaves the address bar.
-            _setup_slice(html, "const dropLinkParams = (...names) =>"),
             history,
             guard,
             body,
@@ -313,22 +310,6 @@ assert.equal(historyCalls.pushes, 3, 'the chat is still open');
 pressBack();
 assert.equal(selectedChat.value, null);
 assert.equal(historyCalls.pushes, 3);
-"""
-        )
-    )
-
-
-def test_deep_link_suppression_does_not_push_before_url_cleanup() -> None:
-    _run_node(
-        _guard_script(
-            """
-selectedChat.value = { ref: 'c1' };
-appGuardSuppressed = true;
-ensureAppGuard();
-assert.equal(historyCalls.pushes, 0, 'the deep link must be scrubbed before the guard');
-appGuardSuppressed = false;
-syncAppGuard();
-assert.equal(historyCalls.pushes, 1);
 """
         )
     )
@@ -630,114 +611,6 @@ assert.ok(selectedChat.value, 'the chat stays open');
 pressBack();
 assert.equal(selectedChat.value, null);
 """
-        )
-    )
-
-
-def test_a_left_link_does_not_come_back_with_the_entry_under_the_guard() -> None:
-    # The page opened /?chat=...&msg=... and the link failed on the way, so the
-    # URL kept it for a retry and the guard entry copied it. The reader then
-    # left the link (the address bar drops it), and closing the last view goes
-    # back to the entry under the guard. That entry must lose the link too, or
-    # a refresh opens the link the reader left.
-    _run_node(
-        _guard_script(
-            """
-selectedChat.value = { ref: 'c1' };
-runAppWatch();
-assert.equal(new URL(location.href).searchParams.get('chat'), 'c1', 'the guard copies the retryable link');
-
-dropLinkParams('chat', 'msg');  // the reader picked another view
-selectedChat.value = null;
-runAppWatch();
-deliverHistory();
-assert.ok(!(window.history.state && window.history.state.tgAppGuard));
-assert.equal(new URL(location.href).search, '', 'the entry under the guard must lose the link');
-""",
-            history="entries[0].url = 'http://localhost/?chat=c1&msg=5';",
-        )
-    )
-
-
-def test_a_left_link_is_scrubbed_from_the_entry_under_the_guard() -> None:
-    # The same with a view still open: Back closes the lightbox, lands on the
-    # entry under the guard (it still holds the link) and re-arms the guard
-    # for the chat. Neither entry may keep the link.
-    _run_node(
-        _guard_script(
-            """
-selectedChat.value = { ref: 'c1' };
-runAppWatch();
-lightboxOpen.value = true;
-runAppWatch();
-dropLinkParams('chat', 'msg');  // the reader picked another view
-assert.equal(entries[0].url, 'http://localhost/?chat=c1&msg=5&keep=1', 'only the guard entry is clean yet');
-
-pressBack();
-assert.equal(lightboxOpen.value, false);
-assert.ok(selectedChat.value, 'the chat stays open');
-assert.equal(entries[0].url, 'http://localhost/?keep=1', 'the entry under the guard must lose the link');
-assert.equal(location.href, 'http://localhost/?keep=1');
-""",
-            history="entries[0].url = 'http://localhost/?chat=c1&msg=5&keep=1';",
-        )
-    )
-
-
-def test_a_guard_armed_while_a_link_loads_leaves_the_link_under_it() -> None:
-    # The linked chat shows while its window still loads. The guard entry has
-    # no link, so the first Back closes the chat; the entry under it keeps the
-    # link, which the chat's close then drops.
-    _run_node(
-        _guard_script(
-            """
-selectedChat.value = { ref: 'c1' };
-syncAppGuard({ withoutLink: true });
-assert.equal(historyCalls.pushes, 1);
-assert.equal(location.href, 'http://localhost/?keep=1', 'the guard entry leaves the link out');
-assert.equal(entries[0].url, 'http://localhost/?chat=c1&msg=5&keep=1', 'the entry under it keeps the link');
-pressBack();
-assert.equal(selectedChat.value, null, 'the first Back closes the linked chat');
-assert.equal(leftApp, false);
-""",
-            history="entries[0].url = 'http://localhost/?chat=c1&msg=5&keep=1';",
-        )
-    )
-
-
-def test_a_reload_on_a_link_guard_entry_steps_back_onto_the_link() -> None:
-    # A reload while the link loads lands on the guard entry, which has no
-    # link. No view is open yet, so the guard steps back onto the entry under
-    # it, and the link opens again from there.
-    _run_node(
-        _guard_script(
-            """
-deliverHistory();
-assert.equal(new URL(location.href).searchParams.get('chat'), 'c1', 'a reload still retries the link');
-assert.ok(!(window.history.state && window.history.state.tgAppGuard));
-""",
-            history=(
-                "entries[0].url = 'http://localhost/?chat=c1&msg=5&keep=1';\n"
-                "entries.push({ state: { tgAppGuard: true }, url: 'http://localhost/?keep=1' });\n"
-                "entryIndex = 1;"
-            ),
-        )
-    )
-
-
-def test_a_retryable_link_stays_when_the_reader_did_not_leave_it() -> None:
-    _run_node(
-        _guard_script(
-            """
-selectedChat.value = { ref: 'c1' };
-runAppWatch();
-lightboxOpen.value = true;
-runAppWatch();
-pressBack();
-assert.equal(lightboxOpen.value, false);
-assert.equal(new URL(location.href).searchParams.get('chat'), 'c1', 'a refresh still retries the link');
-""",
-            history="entries[0].url = 'http://localhost/?chat=c1&msg=5';",
         )
     )
 
