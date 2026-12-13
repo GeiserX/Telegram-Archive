@@ -12,7 +12,7 @@ use ta_db::Database;
 use ta_media::{
     atomic::compute_file_hash,
     integrity::visible_media_root,
-    layout::{SHARED, resolve_shared_file_path, resolve_stored_media_path, shared_link_target},
+    layout::{SHARED, find_shared_blob, resolve_stored_media_path, shared_link_target},
 };
 use url::Url;
 
@@ -405,7 +405,9 @@ fn prune(
             && let (Some(name), Some(hash)) = (name, hash)
             && !hash.is_empty()
             && !name.contains(['/', '\\'])
-            && let Some(blob) = resolve_shared_file_path(&shared, &name, Some(&hash))
+            // Two digests can share a bucket and a basename; the second
+            // blob then has a disambiguated name. Select by content.
+            && let Some(blob) = find_shared_blob(&shared, &name, &hash)
             && blob.symlink_metadata().is_ok_and(|m| m.is_file())
             && let Ok(real) = blob.canonicalize()
             && real.starts_with(&shared)
