@@ -768,6 +768,51 @@ async fn independent_receiver_opens_record_and_checks_vapid_signature() {
     assert!(vapid::encrypt("bad", "bad", b"").is_none());
 }
 
+// When a full window moves forward, a dropped row that no longer
+// exists was hard-deleted, not evicted, and gets its delete frame.
+#[tokio::test]
+async fn poll_reports_a_hard_delete_that_left_a_full_window() {
+    let (app, pool) = fixture().await;
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    sqlx::query(
+        "WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM n WHERE id<256)
+        INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+        SELECT 1,7,id,CURRENT_TIMESTAMP,0,0 FROM n",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let initial = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    assert_eq!(initial.len(), 256);
+    let insert = |id: i64| {
+        sqlx::query(
+            "INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+             VALUES(1,7,$1,CURRENT_TIMESTAMP,0,0)",
+        )
+        .bind(id)
+        .execute(&pool)
+    };
+    // Control: a plain eviction stays silent.
+    insert(257).await.unwrap();
+    let (evicted, events) = feed::poll(&app.db, &chat, &initial).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["type"], "new_message");
+    assert_eq!(events[0]["message"]["id"], 257);
+    // A hard delete of the oldest row in the same interval as an arrival.
+    sqlx::query("DELETE FROM messages WHERE id=2")
+        .execute(&pool)
+        .await
+        .unwrap();
+    insert(258).await.unwrap();
+    let (_, events) = feed::poll(&app.db, &chat, &evicted).await.unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["message"]["id"], 258);
+    assert_eq!(
+        events[1],
+        json!({"type":"delete","chat_ref":"one","message_id":2,"deletion_mode":"hard","deleted_at":null})
+    );
+}
+
 #[tokio::test]
 async fn window_edges_do_not_replay_or_skip_a_burst() {
     let (app, pool) = fixture().await;
