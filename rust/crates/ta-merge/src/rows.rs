@@ -331,6 +331,7 @@ pub(crate) async fn copy_scoped(
     selected: &str,
     map: &AccountMap,
     missing: &Missing,
+    pending: &media::Pending,
 ) -> Result<u64> {
     let mut transcripts = HashMap::new();
     let mut dropped = 0;
@@ -345,6 +346,12 @@ pub(crate) async fn copy_scoped(
             let mut rows = batch.into_iter().collect::<Result<Vec<_>>>()?;
             for row in &mut rows {
                 let account = int(row, "account_id")?;
+                if matches!(table, "media" | "media_versions")
+                    && pending.contains(&(table, account, media::row_id(row)))
+                {
+                    row["file_path"] = Value::Null;
+                    row["downloaded"] = 0.into();
+                }
                 row["account_id"] = (*map.get(&account).ok_or(MergeError::Database)?).into();
                 if matches!(table, "media" | "media_versions")
                     && let Some(path) = row

@@ -305,6 +305,61 @@ impl Copier<'_> {
     }
 }
 
+/// Media rows imported without their file: (table, source account, row id).
+pub(crate) type Pending = HashSet<(&'static str, i64, String)>;
+
+pub(crate) fn row_id(row: &Record) -> String {
+    match &row["id"] {
+        serde_json::Value::String(id) => id.clone(),
+        other => other.to_string(),
+    }
+}
+
+// Python's Telegram file-id rule: such a name is the same Telegram file in
+// every chat and account.
+fn telegram_file_name(relative: &str) -> bool {
+    let name = relative.rsplit('/').next().unwrap_or_default();
+    name.bytes().take_while(u8::is_ascii_digit).count() >= 12
+}
+
+/// Rows whose file the merge cannot bring across keep their path only when
+/// the target file at that path is provably the same file. Chat folders are
+/// shared by accounts, so any other file there can belong to another account.
+/// Such rows are imported as pending so the target's backup fetches them.
+pub(crate) async fn pending(
+    source: &mut Db,
+    root: Option<&Path>,
+    dest: &Path,
+    selected: &str,
+) -> Result<Pending> {
+    let root = root.map(Path::canonicalize).transpose()?;
+    let mut pending = Pending::new();
+    for table in ["media", "media_versions"] {
+        let mut rows = source.stream(format!(
+            "SELECT account_id,id,file_path,content_hash FROM {table}
+            WHERE account_id IN ({selected}) AND file_path IS NOT NULL ORDER BY account_id,id"
+        ));
+        while let Some(row) = rows.try_next().await? {
+            let Some(relative) = row["file_path"].as_str().and_then(media_relative_path) else {
+                continue;
+            };
+            let copied = root.as_ref().is_some_and(|root| {
+                let entry = root.join(&relative);
+                exists(&entry) && entry.is_file()
+            });
+            let target = dest.join(&relative);
+            if copied || !exists(&target) || telegram_file_name(&relative) {
+                continue;
+            }
+            let stored = row["content_hash"].as_str().filter(|s| !s.is_empty());
+            if !stored.is_some_and(|digest| same_content(&target, digest)) {
+                pending.insert((table, int(&row, "account_id")?, row_id(&row)));
+            }
+        }
+    }
+    Ok(pending)
+}
+
 pub(crate) async fn pass(
     source: &mut Db,
     target: &mut Db,

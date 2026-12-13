@@ -40,6 +40,8 @@ pub struct MergeReport {
     pub media: Option<MediaPlan>,
     pub transcript_links_dropped: u64,
     pub placeholders: Counts,
+    /// Media rows imported without a file: the target holds another file at their path.
+    pub media_pending: u64,
 }
 
 #[derive(Debug)]
@@ -145,6 +147,7 @@ async fn run(
     counts.extend(rows::shared(source, target, filter, root, false).await?);
     counts.extend(rows::scoped_counts(source, &selected).await?);
     counts.insert("metadata", metadata.len() as u64);
+    let pending = media::pending(source, root, &options.target_media, &selected).await?;
     let mut report = MergeReport {
         dry_run: options.dry_run,
         account_ids: map,
@@ -152,6 +155,7 @@ async fn run(
         media: None,
         transcript_links_dropped: 0,
         placeholders: missing.counts(),
+        media_pending: pending.len() as u64,
     };
     if let Some(root) = root {
         report.media = Some(
@@ -178,8 +182,15 @@ async fn run(
     target.resync("accounts").await?;
     rows::shared(source, target, filter, root, true).await?;
     missing.insert(target, "users", &report.account_ids).await?;
-    report.transcript_links_dropped =
-        rows::copy_scoped(source, target, &selected, &report.account_ids, &missing).await?;
+    report.transcript_links_dropped = rows::copy_scoped(
+        source,
+        target,
+        &selected,
+        &report.account_ids,
+        &missing,
+        &pending,
+    )
+    .await?;
     for batch in metadata.chunks(db::BATCH) {
         target.insert("metadata", batch).await?;
     }
@@ -243,6 +254,12 @@ pub fn format_report(report: &MergeReport) -> Vec<String> {
         lines.push(format!(
             "  Transcript copy links left empty (source row not merged): {}",
             report.transcript_links_dropped
+        ));
+    }
+    if report.media_pending > 0 {
+        lines.push(format!(
+            "  Media rows queued for download (another file holds their path in the target): {}",
+            report.media_pending
         ));
     }
     match &report.media {
