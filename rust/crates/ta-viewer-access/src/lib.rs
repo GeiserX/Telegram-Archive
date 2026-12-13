@@ -1,0 +1,282 @@
+//! Viewer authentication for the archive. Serve with
+//! `into_make_service_with_connect_info::<SocketAddr>()` for direct peer IPs.
+//! Pass only protected routes to [router]. Merge public assets and health
+//! routes into the returned router separately.
+mod config;
+mod oidc;
+mod routes;
+mod store;
+#[cfg(test)]
+mod tests;
+
+use axum::{
+    Json, Router,
+    extract::{Request, State},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use config::{Config, RequestInfo};
+use serde_json::json;
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+pub use store::{revoke_share, revoke_viewer};
+use ta_db::Database;
+use ta_scope::{ChatScope, Principal};
+use tokio::sync::{OnceCell, Semaphore};
+
+type Access = Arc<Auth>;
+
+struct Auth {
+    db: Database,
+    cfg: Config,
+    display: OnceCell<Vec<i64>>,
+    attempts: Mutex<HashMap<String, Vec<Instant>>>,
+    hashing: Arc<Semaphore>,
+    // A configured master can still sign in when the database is offline.
+    // Unpersisted credentials are never written back after recovery.
+    temporary: Mutex<HashMap<String, f64>>,
+}
+
+fn now() -> f64 {
+    SystemTime::from(ta_clock::now())
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Failure(u16, &'static str);
+impl Failure {
+    const DENIED: Self = Self(401, "Unauthorized");
+    const INVALID: Self = Self(401, "Invalid credentials");
+    const TOKEN: Self = Self(401, "Invalid or expired token");
+    const DB: Self = Self(503, "Database temporarily unavailable");
+    const SETUP: Self = Self(503, "Viewer authentication is not configured");
+    const BAD: Self = Self(400, "Invalid request");
+    const INTERNAL: Self = Self(500, "Internal server error");
+}
+
+impl From<sqlx::Error> for Failure {
+    fn from(_: sqlx::Error) -> Self {
+        Self::DB
+    }
+}
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        (
+            StatusCode::from_u16(self.0).unwrap(),
+            Json(json!({"detail":self.1})),
+        )
+            .into_response()
+    }
+}
+
+struct Identity {
+    username: String,
+    role: &'static str,
+    accounts: Option<String>,
+    refs: Option<String>,
+    no_download: bool,
+}
+
+impl Identity {
+    fn new(username: &str, role: &'static str) -> Self {
+        Self {
+            username: username.into(),
+            role,
+            accounts: None,
+            refs: None,
+            no_download: false,
+        }
+    }
+    fn viewer(
+        name: &str,
+        (accounts, refs, legacy, no_download): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i32,
+        ),
+    ) -> Self {
+        fn canonical<T: serde::de::DeserializeOwned + serde::Serialize + Ord>(s: String) -> String {
+            let items = serde_json::from_str::<BTreeSet<T>>(&s).unwrap_or_default();
+            serde_json::to_string(&items).unwrap_or_else(|_| "[]".into())
+        }
+        let mut user = Self::new(name, "viewer");
+        user.no_download = no_download != 0;
+        if legacy.is_some() && accounts.is_none() && refs.is_none() {
+            user.accounts = Some("[]".into());
+            user.refs = Some("[]".into());
+        } else {
+            user.accounts = accounts.map(canonical::<i64>);
+            user.refs = refs.map(canonical::<String>);
+        }
+        user
+    }
+
+    fn principal(self, ids: &[i64]) -> Principal {
+        Principal {
+            username: self.username,
+            role: self.role.into(),
+            no_download: self.no_download,
+            scope: ChatScope::from_columns(
+                ids.iter().copied(),
+                self.accounts.as_deref(),
+                self.refs.as_deref(),
+                false,
+            ),
+        }
+    }
+}
+
+impl Auth {
+    fn remember_master(&self, key: String) {
+        let mut temporary = self.temporary.lock().unwrap();
+        if temporary.len() >= 10
+            && let Some(oldest) = temporary
+                .iter()
+                .min_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(k, _)| k.clone())
+        {
+            temporary.remove(&oldest);
+        }
+        temporary.insert(key, now());
+    }
+
+    async fn resolve(&self, meta: &RequestInfo, touch: bool) -> Result<Identity, Failure> {
+        if self.cfg.unconfigured() {
+            if self.cfg.anonymous {
+                return Ok(Identity::new("anonymous", "viewer"));
+            }
+            return Err(Failure::SETUP);
+        }
+        if let Some(name) = &meta.proxy {
+            if self.cfg.admins.contains(name) {
+                return Ok(Identity::new(name, "master"));
+            }
+            return store::proxy(&self.db, name, self.cfg.proxy_all).await;
+        }
+        if !self.cfg.passwords() {
+            return Err(Failure::DENIED);
+        }
+        let key = meta.key.as_deref().ok_or(Failure::DENIED)?;
+        let temporary = self.temporary.lock().unwrap().get(key).copied();
+        if let Some(created) = temporary {
+            let age = now() - created;
+            if age > self.cfg.lifetime as f64 {
+                self.temporary.lock().unwrap().remove(key);
+                return Err(Failure(401, "Session expired"));
+            }
+            if age < 60.0 {
+                return Ok(Identity::new(&self.cfg.master, "master"));
+            }
+        }
+        let result = store::session(&self.db, key, &self.cfg, touch).await;
+        if temporary.is_some() {
+            if matches!(result, Err(Failure::DB))
+                && self.temporary.lock().unwrap().contains_key(key)
+            {
+                return Ok(Identity::new(&self.cfg.master, "master"));
+            }
+            self.temporary.lock().unwrap().remove(key);
+        }
+        result.map_err(|e| if e == Failure::DB { Failure::DENIED } else { e })
+    }
+}
+
+async fn enforce(
+    State(auth): State<Access>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, Failure> {
+    let meta = RequestInfo::read(&request, &auth.cfg);
+    if matches!(
+        request.uri().path(),
+        "/api/notifications/settings" | "/api/push/config"
+    ) {
+        return Ok(next.run(request).await);
+    }
+    let user = match auth.resolve(&meta, true).await {
+        Err(_) if request.uri().path() == "/ws/updates" => {
+            return Ok(StatusCode::FORBIDDEN.into_response());
+        }
+        other => other?,
+    };
+    if request.uri().path().starts_with("/api/admin/")
+        && (user.role != "master" || meta.viewer_only)
+    {
+        return Err(Failure(403, "Admin access required"));
+    }
+    let display = auth
+        .display
+        .get_or_try_init(|| store::normalize(&auth.db, &auth.cfg.display))
+        .await?;
+    if meta.proxy.is_none()
+        && !auth.cfg.unconfigured()
+        && let Some(key) = meta.key.as_deref()
+    {
+        let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+        request.extensions_mut().insert(ta_scope::VerifiedSession {
+            username: user.username.clone(),
+            id: hex::encode(digest.as_ref()),
+        });
+    }
+    request.extensions_mut().insert(user.principal(display));
+    Ok(next.run(request).await)
+}
+
+/// Add public authentication endpoints and enforce authentication on every
+/// supplied route. The operator display filter applies to all principals.
+pub fn router(db: Database, protected: Router) -> Router {
+    build(db, protected, Config::load().unwrap_or_default())
+}
+
+fn build(db: Database, protected: Router, cfg: Config) -> Router {
+    let auth = Arc::new(Auth {
+        db,
+        cfg,
+        display: OnceCell::new(),
+        attempts: Mutex::default(),
+        temporary: Mutex::default(),
+        hashing: Arc::new(Semaphore::new(4)),
+    });
+    let weak = Arc::downgrade(&auth);
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(900)).await;
+                let Some(auth) = weak.upgrade() else { break };
+                auth.attempts
+                    .lock()
+                    .unwrap()
+                    .retain(|_, v| v.last().is_some_and(|t| t.elapsed().as_secs() < 300));
+                if auth.cfg.lifetime > 0 {
+                    let cutoff = now() - auth.cfg.lifetime as f64;
+                    auth.temporary.lock().unwrap().retain(|_, v| *v >= cutoff);
+                    store::sweep(&auth.db, cutoff).await;
+                }
+            }
+        });
+    }
+    let protected = protected
+        .merge(
+            Router::new()
+                .route(routes::END, post(routes::end_all))
+                .with_state(auth.clone()),
+        )
+        .layer(middleware::from_fn_with_state(auth.clone(), enforce));
+    Router::new()
+        .route("/api/auth/check", get(routes::check))
+        .route("/api/login", post(routes::login))
+        .route("/api/oidc/login", get(oidc::login))
+        .route(oidc::CALLBACK, get(oidc::callback))
+        .route("/auth/token", post(routes::share))
+        .route("/api/logout", post(routes::logout))
+        .with_state(auth)
+        .merge(protected)
+}
