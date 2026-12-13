@@ -2,7 +2,10 @@
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+};
 use ta_notify::realtime::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -12,6 +15,11 @@ use tokio::{
 };
 
 async fn setup() -> (TcpListener, RealtimeNotifier) {
+    let (server, pool) = setup_pool(PgPoolOptions::new()).await;
+    (server, RealtimeNotifier::postgres(pool))
+}
+
+async fn setup_pool(options: PgPoolOptions) -> (TcpListener, PgPool) {
     let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let opts = PgConnectOptions::new_without_pgpass()
         .host("127.0.0.1")
@@ -21,9 +29,11 @@ async fn setup() -> (TcpListener, RealtimeNotifier) {
         .username("fixture")
         .database("fixture")
         .application_name("fixture");
-    let pool = PgPoolOptions::new().connect_lazy_with(opts);
-    (server, RealtimeNotifier::postgres(pool))
+    (server, options.connect_lazy_with(opts))
 }
+
+/// The fake peers never answer UNLISTEN, so stop() waits out its 5 s teardown.
+const STOP_BOUND: Duration = Duration::from_secs(6);
 
 async fn read_frame(peer: &mut TcpStream, tag: Option<u8>) -> Vec<u8> {
     if let Some(tag) = tag {
@@ -133,16 +143,14 @@ async fn listen_resubscribes_skips_invalid_json_and_stops_on_stalled_socket() {
             tx.send(payload).unwrap();
         }
     });
-    timeout(Duration::from_secs(9), async {
+    timeout(Duration::from_secs(15), async {
         for n in 0..2 {
             let mut peer = subscribe(&server).await;
             send(&mut peer, "{").await;
             send(&mut peer, &json!({"n": n}).to_string()).await;
             assert_eq!(rx.recv().await.unwrap(), json!({"n": n}));
             if n == 1 {
-                timeout(Duration::from_millis(500), listener.stop())
-                    .await
-                    .unwrap();
+                timeout(STOP_BOUND, listener.stop()).await.unwrap();
             }
         }
     })
@@ -154,7 +162,7 @@ async fn listen_resubscribes_skips_invalid_json_and_stops_on_stalled_socket() {
 async fn listener_caps_callbacks_before_parsing() {
     let (server, notifier) = setup().await;
     let mut listener = notifier.listen(|_| std::future::pending());
-    timeout(Duration::from_secs(3), async {
+    timeout(Duration::from_secs(9), async {
         let mut peer = subscribe(&server).await;
         for _ in 0..MAX_CALLBACK_TASKS {
             send(&mut peer, "{}").await;
@@ -168,6 +176,26 @@ async fn listener_caps_callbacks_before_parsing() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn stop_on_a_stalled_socket_leaves_the_callers_pool_free() {
+    let (server, pool) = setup_pool(
+        PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(1)),
+    )
+    .await;
+    let mut listener = RealtimeNotifier::postgres(pool.clone()).listen(|_| async {});
+    let _stalled = timeout(Duration::from_secs(3), subscribe(&server))
+        .await
+        .unwrap();
+    // The peer keeps the socket open and never answers the UNLISTEN.
+    timeout(STOP_BOUND, listener.stop()).await.unwrap();
+    // The stalled LISTEN connection was never one of the caller's. This does
+    // not check that the listener's own socket closes: sqlx cannot force that.
+    assert_eq!(pool.size(), 0);
+    timeout(Duration::from_secs(1), pool.close()).await.unwrap();
 }
 
 struct DropFlag(mpsc::UnboundedSender<String>, i64);
@@ -210,7 +238,7 @@ fn ordered(
 async fn listen_ordered_waits_for_a_slow_callback_and_stops_inside_one() {
     let (server, notifier) = setup().await;
     let (mut listener, mut rx, release) = ordered(&notifier);
-    timeout(Duration::from_secs(3), async {
+    timeout(Duration::from_secs(9), async {
         let mut peer = subscribe(&server).await;
         send(&mut peer, "{").await;
         for n in [0, 1, 99] {
@@ -224,9 +252,7 @@ async fn listen_ordered_waits_for_a_slow_callback_and_stops_inside_one() {
         for want in ["end 0", "start 1", "end 1", "start 99"] {
             assert_eq!(rx.recv().await.unwrap(), want);
         }
-        timeout(Duration::from_millis(500), listener.stop())
-            .await
-            .unwrap();
+        timeout(STOP_BOUND, listener.stop()).await.unwrap();
         assert_eq!(rx.recv().await.unwrap(), "dropped 99");
         assert!(rx.try_recv().is_err());
         assert_eq!(listener.callbacks_dropped(), 0);
@@ -239,7 +265,7 @@ async fn listen_ordered_waits_for_a_slow_callback_and_stops_inside_one() {
 async fn listen_ordered_keeps_order_across_a_reconnect() {
     let (server, notifier) = setup().await;
     let (mut listener, mut rx, release) = ordered(&notifier);
-    timeout(Duration::from_secs(9), async {
+    timeout(Duration::from_secs(15), async {
         let mut old = subscribe(&server).await;
         send(&mut old, &json!({"n": 0}).to_string()).await;
         send(&mut old, &json!({"n": 1}).to_string()).await;
@@ -257,9 +283,7 @@ async fn listen_ordered_keeps_order_across_a_reconnect() {
         for want in ["start 2", "end 2"] {
             assert_eq!(rx.recv().await.unwrap(), want);
         }
-        timeout(Duration::from_millis(500), listener.stop())
-            .await
-            .unwrap();
+        timeout(STOP_BOUND, listener.stop()).await.unwrap();
     })
     .await
     .unwrap();

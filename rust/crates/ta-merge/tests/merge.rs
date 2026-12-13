@@ -115,6 +115,7 @@ impl Fixture {
     fn cli(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ta-merge"));
         cmd.env_clear()
+            .env("PYTHON_DOTENV_DISABLED", "1")
             .env("BACKUP_PATH", self.dst.parent().unwrap())
             .args(["merge", "--source"])
             .arg(&self.src);
@@ -234,6 +235,27 @@ async fn numeric_label_wins_and_excluded_account_data_stays_out() {
 }
 
 #[tokio::test]
+async fn a_transcript_link_to_a_later_row_survives() {
+    let mut f = Fixture::new().await;
+    exec(
+        &f.src,
+        "UPDATE media_transcripts SET copied_from_id=9 WHERE id=7;
+        UPDATE media_transcripts SET copied_from_id=NULL WHERE id=9",
+    )
+    .await;
+    let report = f.dry_then_real().await;
+    assert_eq!(report.transcript_links_dropped, 0);
+    assert_eq!(
+        f.number(
+            "SELECT count(*) FROM media_transcripts a JOIN media_transcripts b ON a.copied_from_id=b.id
+            WHERE a.account_id=2 AND a.media_id='photo' AND b.account_id=3 AND b.media_id='voice'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
 async fn account_and_metadata_conflicts_precede_writes() {
     let mut f = Fixture::new().await;
     f.options.account = Some("absent".into());
@@ -260,10 +282,39 @@ async fn account_and_metadata_conflicts_precede_writes() {
         "DELETE FROM chats; INSERT INTO metadata VALUES('followed_migrations_account_2','keep')",
     )
     .await;
-    f.refused("metadata key").await;
+    // The leftover key reserves id 2 instead of blocking the merge.
+    f.options.dry_run = true;
+    assert_eq!(f.run().await.account_ids, [(1, 3)].into());
+    f.options.dry_run = false;
     f.options.account = None;
     exec(&f.src, "DELETE FROM accounts").await;
     f.refused("no accounts").await;
+}
+
+#[tokio::test]
+async fn ids_named_by_target_metadata_and_grants_stay_reserved() {
+    let mut f = Fixture::new().await;
+    exec(
+        &f.dst,
+        "INSERT INTO metadata VALUES('followed_migrations_account_4','[5]'),('owner_id_account_90','x')",
+    )
+    .await;
+    f.options.dry_run = true;
+    assert_eq!(f.run().await.account_ids, [(1, 5), (2, 6)].into());
+    exec(
+        &f.dst,
+        "INSERT INTO viewer_accounts VALUES(1,NULL),(2,'not json');
+        INSERT INTO viewer_sessions VALUES('s','[2,7]');
+        INSERT INTO viewer_tokens VALUES(1,'[3]');
+        INSERT INTO push_subscriptions VALUES(1,'[8]')",
+    )
+    .await;
+    let report = f.dry_then_real().await;
+    assert_eq!(report.account_ids, [(1, 9), (2, 10)].into());
+    assert_eq!(
+        f.text("SELECT allowed_accounts FROM viewer_sessions").await,
+        "[2,7]"
+    );
 }
 
 #[tokio::test]
@@ -481,6 +532,26 @@ async fn shared_blob_reuse_deduplication_and_avatars() {
     assert_eq!(fs::read(dst.join("-7/earlier")).unwrap(), b"old");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_through_an_aliased_chat_folder_reaches_its_blob() {
+    use std::os::unix::fs::symlink;
+    let mut f = Fixture::new().await;
+    let dst = f.options.target_media.clone();
+    fs::create_dir_all(dst.join("nested/real")).unwrap();
+    symlink("nested/real", dst.join("-7")).unwrap();
+    write(f.media.join("_shared/pic"), b"photo");
+    fs::create_dir_all(f.media.join("-7")).unwrap();
+    symlink("../_shared/pic", f.media.join("-7/photo")).unwrap();
+    let m = f.dry_then_real().await.media.unwrap();
+    assert_eq!((m.blobs, m.links), (1, 1));
+    assert_eq!(fs::read(dst.join("-7/photo")).unwrap(), b"photo");
+    assert_eq!(
+        fs::read_link(dst.join("nested/real/photo")).unwrap(),
+        Path::new("../../_shared/pic")
+    );
+}
+
 #[tokio::test]
 async fn plain_file_conflict_and_unusable_paths() {
     let mut f = Fixture::new().await;
@@ -503,6 +574,58 @@ async fn plain_file_conflict_and_unusable_paths() {
             .await,
         "../outside"
     );
+}
+
+#[tokio::test]
+async fn a_missing_source_file_never_adopts_another_target_file() {
+    let mut f = Fixture::new().await;
+    let dst = f.options.target_media.clone();
+    // Account 1's photo is missing in the source; the target holds another
+    // account's file at that path. Account 2's voice has no source file either,
+    // but the target file there has the stored hash.
+    write(f.media.join("other"), b"unrelated");
+    write(dst.join("-7/photo"), b"another account");
+    write(dst.join("14/voice"), b"voice");
+    write(dst.join("-7/123456789012.jpg"), b"telegram file");
+    let mut db = connect(&f.src).await;
+    sqlx::query("UPDATE media SET content_hash=$1 WHERE id='voice'")
+        .bind(format!("{:x}", Sha256::digest(b"voice")))
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    exec(
+        &f.src,
+        "UPDATE media_versions SET file_path='-7/123456789012.jpg'",
+    )
+    .await;
+    let report = f.dry_then_real().await;
+    assert_eq!(report.media_pending, 1);
+    assert!(format_report(&report).iter().any(|l| {
+        l.ends_with("queued for download (another file holds their path in the target): 1")
+    }));
+    assert_eq!(
+        f.number(
+            "SELECT count(*) FROM media WHERE id='photo' AND file_path IS NULL AND downloaded=0"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        f.text("SELECT file_path FROM media WHERE id='voice'").await,
+        "14/voice"
+    );
+    assert_eq!(
+        f.text("SELECT file_path FROM media_versions WHERE account_id=2")
+            .await,
+        "-7/123456789012.jpg"
+    );
+    assert_eq!(fs::read(dst.join("-7/photo")).unwrap(), b"another account");
+    // Without a source media folder every file is missing; the rule still holds.
+    let mut f = Fixture::new().await;
+    write(f.options.target_media.join("-7/photo"), b"another account");
+    f.options.source_media = None;
+    assert_eq!(f.dry_then_real().await.media_pending, 1);
 }
 
 #[tokio::test]
@@ -632,6 +755,50 @@ async fn cli_prints_only_counts_and_safe_failures() {
     assert_eq!(
         String::from_utf8(out.stderr).unwrap(),
         "Merge failed: DatabaseError. Nothing was committed to the target database.\n"
+    );
+}
+
+#[tokio::test]
+async fn cli_reads_the_install_dotenv_and_exported_values_win() {
+    let f = Fixture::new().await;
+    // A copy outside the checkout finds only this synthetic install's .env.
+    let root = tempfile::tempdir().unwrap();
+    let module = root.path().join("telegram_archive");
+    fs::create_dir(&module).unwrap();
+    fs::write(module.join("config.py"), "").unwrap();
+    fs::write(
+        module.join(".env"),
+        format!("BACKUP_PATH={}\n", f.dst.parent().unwrap().display()),
+    )
+    .unwrap();
+    let exe = root.path().join("ta-merge");
+    fs::copy(env!("CARGO_BIN_EXE_ta-merge"), &exe).unwrap();
+    let run = |database: Option<PathBuf>| {
+        let mut cmd = Command::new(&exe);
+        cmd.env_clear()
+            .current_dir(root.path())
+            .args(["merge", "--dry-run", "--source"])
+            .arg(&f.src);
+        if let Some(path) = database {
+            cmd.env("DATABASE_PATH", path);
+        }
+        cmd.output().unwrap()
+    };
+    let out = run(None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("-> target account 2")
+    );
+    let out = run(Some(root.path().join("absent.db")));
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "Merge refused: the target database file does not exist\n"
     );
 }
 

@@ -15,5 +15,5 @@ INSERT INTO reaction_history VALUES(1,1,1,-7,2);
 INSERT INTO avatar_history VALUES(1,1,-7,22);
 INSERT INTO media_transcripts VALUES(7,1,'photo',NULL,1,0.875),(9,2,'voice',7,0,NULL);
 INSERT INTO metadata VALUES('followed_migrations','[1]'),('followed_migrations_account_2','[2]'),('message_failures_-7','{}'),('import_progress_account_2','cursor'),('backup_in_progress','1'),('listener_heartbeat','omit'),('owner_id','omit');
-INSERT INTO viewer_accounts VALUES(1);
+INSERT INTO viewer_accounts(id) VALUES(1);
 INSERT INTO app_settings VALUES('omit');

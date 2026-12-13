@@ -245,7 +245,8 @@ async fn verification_never_rolls_back_over_a_concurrent_writer() {
     assert_eq!((report.redownloaded, report.failed), (0, 1));
     assert_eq!(fs::read(&dest).unwrap(), b"winner");
     assert!(!winner.exists());
-    assert!(!f.root().join("7/r.verify-bak").exists());
+    // The backup is the only copy of the original left; it stays.
+    assert_eq!(fs::read(f.root().join("7/r.verify-bak")).unwrap(), b"old");
     assert_eq!(f.hash_of("r").await.as_deref(), Some("winner"));
 }
 
@@ -287,4 +288,113 @@ async fn single_row_repair_requeues_a_pending_row_at_the_retry_cap() {
         .await,
         1
     );
+}
+
+// A stored empty-file digest records damage, not the attachment. With the
+// file gone the size rule decides, as it does while the empty file exists.
+#[tokio::test]
+async fn verification_refetches_a_missing_file_whose_digest_is_the_empty_file() {
+    let f = Fixture::new().await;
+    f.sql(
+        "INSERT INTO media(account_id,id,message_id,chat_id,file_path,file_size,downloaded) VALUES
+        (1,'e',1,8,'8/e',4,1);",
+    )
+    .await;
+    f.set_hash("e", &digest(b"")).await;
+    let report = verify_media(&f.db, f.root(), 1, Default::default(), |_, _, file| {
+        file.write_all(b"good").unwrap();
+        Fetch::Complete
+    })
+    .await
+    .unwrap();
+    assert_eq!((report.missing, report.redownloaded), (1, 1));
+    assert_eq!(fs::read(f.root().join("8/e")).unwrap(), b"good");
+    assert_eq!(f.hash_of("e").await, Some(digest(b"good")));
+}
+
+// A stop between the backup link and the publication leaves a second name
+// for the same damaged bytes. The next pass recovers it instead of failing
+// on the taken name forever; a backup with other bytes is never discarded.
+#[cfg(unix)]
+#[tokio::test]
+async fn verification_recovers_a_backup_left_by_an_interrupted_replacement() {
+    let f = Fixture::new().await;
+    f.sql(
+        "INSERT INTO media(account_id,id,message_id,chat_id,file_path,file_size,downloaded) VALUES
+        (1,'r',1,8,'8/r',4,1),(1,'k',1,8,'8/k',4,1);",
+    )
+    .await;
+    let root = f.root();
+    fs::write(root.join("8/r"), b"x").unwrap();
+    fs::hard_link(root.join("8/r"), root.join("8/r.verify-bak")).unwrap();
+    fs::write(root.join("8/k"), b"x").unwrap();
+    fs::write(root.join("8/k.verify-bak"), b"only").unwrap();
+    let report = verify_media(&f.db, root, 1, Default::default(), |_, _, file| {
+        file.write_all(b"good").unwrap();
+        Fetch::Complete
+    })
+    .await
+    .unwrap();
+    assert_eq!((report.redownloaded, report.failed), (1, 1));
+    assert_eq!(fs::read(root.join("8/r")).unwrap(), b"good");
+    assert!(!root.join("8/r.verify-bak").exists());
+    assert_eq!(fs::read(root.join("8/k")).unwrap(), b"x");
+    assert_eq!(fs::read(root.join("8/k.verify-bak")).unwrap(), b"only");
+}
+
+// An empty shared blob carries the empty-file digest, which a damaged row
+// can also store. It never stands in for a missing non-empty attachment.
+#[tokio::test]
+async fn verification_never_recovers_a_missing_file_from_an_empty_blob() {
+    let f = Fixture::new().await;
+    f.sql(
+        "INSERT INTO media(account_id,id,message_id,chat_id,file_path,file_size,downloaded) VALUES
+        (1,'e',1,8,'8/e',4,1);",
+    )
+    .await;
+    let empty = digest(b"");
+    f.set_hash("e", &empty).await;
+    let bucket = f.root().join("_shared").join(&empty[..2]);
+    fs::create_dir(&bucket).unwrap();
+    fs::write(bucket.join("e"), b"").unwrap();
+    let report = verify_media(&f.db, f.root(), 1, Default::default(), |_, _, file| {
+        file.write_all(b"good").unwrap();
+        Fetch::Complete
+    })
+    .await
+    .unwrap();
+    assert_eq!((report.restored, report.redownloaded), (0, 1));
+    assert_eq!(fs::read(f.root().join("8/e")).unwrap(), b"good");
+}
+
+// A shared bucket created by a run whose sync of `_shared` failed already
+// exists on the retry. The retry must sync that entry again before it
+// publishes into the bucket.
+#[cfg(unix)]
+#[tokio::test]
+async fn verification_resyncs_a_shared_bucket_an_earlier_run_created() {
+    use ta_media::atomic::fail_next_sync;
+    let f = Fixture::new().await;
+    let root = f.root().canonicalize().unwrap();
+    f.sql(
+        "INSERT INTO media(account_id,id,message_id,chat_id,file_path,file_name,file_size,downloaded)
+        VALUES (1,'s',1,8,'8/s','s',4,1);",
+    )
+    .await;
+    std::os::unix::fs::symlink("../_shared/ab/s", root.join("8/s")).unwrap();
+    let run = || {
+        verify_media(&f.db, &root, 1, Default::default(), |_, _, file| {
+            file.write_all(b"good").unwrap();
+            Fetch::Complete
+        })
+    };
+    for _ in 0..2 {
+        fail_next_sync(&root.join("_shared"));
+        let report = run().await.unwrap();
+        assert_eq!((report.redownloaded, report.failed), (0, 1));
+        assert!(root.join("_shared/ab").is_dir());
+        assert!(!root.join("_shared/ab/s").exists());
+    }
+    assert_eq!(run().await.unwrap().redownloaded, 1);
+    assert_eq!(fs::read(root.join("_shared/ab/s")).unwrap(), b"good");
 }

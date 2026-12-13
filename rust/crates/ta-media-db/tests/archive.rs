@@ -257,6 +257,33 @@ async fn extension_repair_retries_failed_repoint_and_honors_marker() {
     );
 }
 
+// A repoint that changes no row leaves the database on the old name after
+// the file moved. The pass defers and writes no marker, so a later run
+// repoints the row, as Python's deferred repoint does.
+#[tokio::test]
+async fn extension_repair_defers_a_repoint_that_changes_no_row() {
+    let f = Fixture::new().await;
+    fs::write(f.root().join("7/sample.jpg.22.1234"), b"photo").unwrap();
+    f.sql(
+        "INSERT INTO media(account_id,id,chat_id,file_path,file_name,downloaded) VALUES
+        (1,'x',7,'7/sample.jpg.22.1234','sample.jpg',1);
+        CREATE TRIGGER ignore_update BEFORE UPDATE ON media BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .await;
+    let report = repair_media_extensions(&f.db, f.root()).await.unwrap();
+    assert_eq!((report.deferred, report.repaired), (1, 0));
+    assert!(!report.marker_written);
+    assert_eq!(fs::read(f.root().join("7/sample.jpg")).unwrap(), b"photo");
+    f.sql("DROP TRIGGER ignore_update").await;
+    let report = repair_media_extensions(&f.db, f.root()).await.unwrap();
+    assert!(report.marker_written);
+    assert_eq!(
+        f.count("SELECT COUNT(*) FROM media WHERE file_path='7/sample.jpg'")
+            .await,
+        1
+    );
+}
+
 #[tokio::test]
 async fn invisible_root_skips_sql_and_read_failure_defers_marker() {
     let f = Fixture::new().await;
@@ -319,10 +346,18 @@ async fn verification_replaces_only_after_success_and_restores_on_sql_failure() 
         (7, 1, 4, 1)
     );
     assert_eq!(fs::read(f.root().join("7/ok")).unwrap(), b"good");
-    for name in ["7/reject", "7/short"] {
-        assert_eq!(fs::read(f.root().join(name)).unwrap(), b"old");
+    assert_eq!(fs::read(f.root().join("7/short")).unwrap(), b"old");
+    // With file identity the failed save restores the original. Without
+    // it (Windows) ownership cannot be proved: the replacement stays and
+    // the original is kept as the backup.
+    let backup = f.root().join("7/reject.verify-bak");
+    if cfg!(unix) {
+        assert_eq!(fs::read(f.root().join("7/reject")).unwrap(), b"old");
+        assert!(!backup.exists());
+    } else {
+        assert_eq!(fs::read(f.root().join("7/reject")).unwrap(), b"good");
+        assert_eq!(fs::read(&backup).unwrap(), b"old");
     }
-    assert!(!f.root().join("7/reject.verify-bak").exists());
     assert_eq!(f.count("SELECT COUNT(*) FROM media WHERE id='ok' AND content_hash IS NOT NULL AND download_date IS NOT NULL").await,1);
     assert_eq!(f.count("SELECT COUNT(*) FROM media WHERE id='missing' AND account_id=1 AND downloaded=0 AND file_path IS NULL AND download_attempts=0").await,1);
     assert_eq!(

@@ -223,3 +223,52 @@ async fn hidden_root_still_deletes_rows_without_files() {
     assert_eq!((report.deleted_records, report.failed), (1, 0));
     assert_eq!(f.count("SELECT COUNT(*) FROM media").await, 0);
 }
+
+// Two digests can share a bucket and a basename. The download publisher
+// then keeps the second blob under a disambiguated name. Cleanup selects
+// the blob by content, so it reclaims that one and keeps the other.
+#[cfg(unix)]
+#[tokio::test]
+async fn youtube_cleanup_reclaims_a_disambiguated_shared_blob() {
+    use ta_media::layout::kept_beside_name;
+    let f = Fixture::new().await;
+    let digest = |bytes: &[u8]| {
+        let path = f.root().join("probe");
+        fs::write(&path, bytes).unwrap();
+        compute_file_hash(&path).unwrap()
+    };
+    let first = digest(b"first");
+    let (second, bytes) = (0..)
+        .map(|i| format!("second {i}").into_bytes())
+        .map(|b| (digest(&b), b))
+        .find(|(hash, _)| hash[..2] == first[..2])
+        .unwrap();
+    fs::remove_file(f.root().join("probe")).unwrap();
+    let bucket = f.root().join("_shared").join(&first[..2]);
+    fs::create_dir(&bucket).unwrap();
+    fs::write(bucket.join("clip.mp4"), b"first").unwrap();
+    let alternate = kept_beside_name("clip.mp4", &second).unwrap();
+    fs::write(bucket.join(&alternate), &bytes).unwrap();
+    std::os::unix::fs::symlink(
+        format!("../_shared/{}/{alternate}", &first[..2]),
+        f.root().join("7/clip.mp4"),
+    )
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,mime_type,downloaded,file_name,file_path,content_hash)
+         VALUES(1,'clip',7,1,'webpage','video/mp4',1,'clip.mp4','7/clip.mp4',$1)",
+    )
+    .bind(&second)
+    .execute(f.pool())
+    .await
+    .unwrap();
+    let report = cleanup_youtube_videos(&f.db, f.root(), 1, &youtube_policy())
+        .await
+        .unwrap();
+    assert_eq!(
+        (report.deleted_records, report.deleted_blobs, report.failed),
+        (1, 1, 0)
+    );
+    assert!(!bucket.join(&alternate).exists());
+    assert_eq!(fs::read(bucket.join("clip.mp4")).unwrap(), b"first");
+}
