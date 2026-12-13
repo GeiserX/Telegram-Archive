@@ -687,6 +687,40 @@ async fn a_numeric_name_proves_identity_only_as_a_file_id_without_a_hash() {
 }
 
 #[tokio::test]
+async fn a_requeued_media_row_gets_fresh_download_attempts() {
+    let mut f = Fixture::new().await;
+    for path in [&f.src, &f.dst] {
+        exec(
+            path,
+            "ALTER TABLE media ADD COLUMN download_attempts INTEGER;
+            ALTER TABLE media ADD COLUMN download_date DATETIME",
+        )
+        .await;
+    }
+    exec(
+        &f.src,
+        "UPDATE media SET download_attempts=5,download_date='2026-01-01'",
+    )
+    .await;
+    write(f.options.target_media.join("-7/photo"), b"another account");
+    assert_eq!(f.dry_then_real().await.media_pending, 1);
+    assert_eq!(
+        f.number(
+            "SELECT count(*) FROM media WHERE id='photo' AND file_path IS NULL
+            AND downloaded=0 AND download_attempts=0 AND download_date IS NULL"
+        )
+        .await,
+        1
+    );
+    // A row that keeps its file keeps its history.
+    assert_eq!(
+        f.number("SELECT download_attempts FROM media WHERE id='voice'")
+            .await,
+        5
+    );
+}
+
+#[tokio::test]
 async fn retry_does_not_reuse_old_bytes_when_the_source_hash_is_stale() {
     let mut f = Fixture::new().await;
     let copied = f.options.target_media.join("-7/photo");
