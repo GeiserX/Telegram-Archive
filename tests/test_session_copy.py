@@ -4,6 +4,7 @@ The running client keeps its Telethon session open in WAL mode, so a plain file
 copy loses data in two ways. These tests cover both, with synthetic data only.
 """
 
+import faulthandler
 import os
 import shutil
 import sqlite3
@@ -23,6 +24,17 @@ FAKE_KEY = b"\x01" * 256
 # is the last user (seen with 3.45.1, 3.46.1 and 3.47.2). CI sets this to a
 # Python linked against such a version; elsewhere the test skips with a reason.
 CLOSER_ENV = "TG_ARCHIVE_TEST_CLOSER_PYTHON"
+
+# A copy that waits forever on a file lock must fail the run with every
+# thread's stack, not hold the CI job for hours.
+HANG_SECONDS = 120
+
+
+@pytest.fixture(autouse=True)
+def _fail_a_hang_fast():
+    faulthandler.dump_traceback_later(HANG_SECONDS, exit=True)
+    yield
+    faulthandler.cancel_dump_traceback_later()
 
 
 def _make_live_session(path):
@@ -221,12 +233,31 @@ def test_the_source_uri_has_no_authority(path, windows, uri):
     assert _sqlite_rw_uri(path, windows=windows) == uri
 
 
-@pytest.mark.skipif(os.name != "nt", reason="UNC paths exist only on Windows")
-def test_a_windows_unc_path_works(tmp_path):
+def _admin_share(tmp_path):
+    """``tmp_path`` as a UNC path through this machine's administrative share."""
     drive, rest = os.path.splitdrive(str(tmp_path))
     unc_dir = "\\\\localhost\\" + drive.rstrip(":") + "$" + rest
     if not os.path.isdir(unc_dir):
         pytest.skip(f"the administrative share {unc_dir!r} is not reachable here")
+    return unc_dir
+
+
+@pytest.mark.skipif(os.name != "nt", reason="UNC paths exist only on Windows")
+def test_a_windows_unc_session_open_through_the_same_path_copies(tmp_path):
+    # As in use: the client and the copy both open the session by its UNC path.
+    unc_dir = _admin_share(tmp_path)
+    live = unc_dir + "\\account.session"
+    holder = _make_live_session(live)
+    try:
+        copy_live_session(live, unc_dir + "\\account.session.bak")
+        assert _rows(str(tmp_path / "account.session.bak")) == [(2, FAKE_KEY)]
+    finally:
+        holder.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="UNC paths exist only on Windows")
+def test_a_windows_unc_path_works(tmp_path):
+    unc_dir = _admin_share(tmp_path)
     live = str(tmp_path / "account.session")
     holder = _make_live_session(live)
     try:

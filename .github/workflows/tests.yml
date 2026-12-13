@@ -116,6 +116,8 @@ jobs:
   # makes the test fail instead of skip when the old file copy loses nothing.
   session-copy-old-sqlite:
     runs-on: ubuntu-24.04
+    # A hang must fail the job, not hold a runner for hours.
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -146,6 +148,8 @@ jobs:
   # needs an empty URI authority, which only a Windows run can prove.
   session-copy-windows:
     runs-on: windows-latest
+    # A hang must fail the job, not hold a runner for hours.
+    timeout-minutes: 15
     permissions:
       contents: read
     defaults:
