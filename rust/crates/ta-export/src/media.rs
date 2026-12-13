@@ -212,12 +212,13 @@ impl<G: FnMut(&Path) -> Option<Vec<u8>>> ArchiveMedia<G> {
         if fs::symlink_metadata(&dest).is_ok() {
             return;
         }
-        let Ok(mut temp) = tempfile::NamedTempFile::new_in(&dir) else {
+        let published = tempfile::NamedTempFile::new_in(&dir).and_then(|mut temp| {
+            temp.write_all(bytes)?;
+            temp.persist_noclobber(&dest).map(drop).map_err(|e| e.error)
+        });
+        // Another writer that published the same entry first is no refusal.
+        if published.is_err_and(|e| e.kind() != io::ErrorKind::AlreadyExists) {
             self.writable = Some(None);
-            return;
-        };
-        if temp.write_all(bytes).is_ok() {
-            let _ = temp.persist_noclobber(&dest);
         }
     }
 }
@@ -911,6 +912,23 @@ mod tests {
         assert!(source.poster(&media, &file, true).unwrap().is_some());
         assert!(fs::symlink_metadata(&dest).unwrap().is_symlink());
         assert!(!outside.join("target").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_write_stops_cache_writes() {
+        let base = tempfile::tempdir().unwrap();
+        let (root, file, media) = archive(base.path(), "clip.mp4");
+        let mut source = ArchiveMedia::new(&root, None, |_: &Path| Some(POSTER.to_vec()));
+        // The cache cannot publish a name with a NUL byte; the poster still reaches the export.
+        let refused = json!({"file_path": "-7/bad\0.mp4"});
+        assert!(source.poster(&refused, &file, true).unwrap().is_some());
+        assert!(source.poster(&media, &file, true).unwrap().is_some());
+        assert!(!root.join(".thumbs/320/-7/clip.mp4.webp").exists());
+        assert_eq!(
+            fs::read_dir(root.join(".thumbs/320/-7")).unwrap().count(),
+            0
+        );
     }
 
     #[test]
