@@ -3,7 +3,11 @@
 
 pub mod query;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+};
+
 /// Name of the viewer session cookie.
 pub const SESSION_COOKIE: &str = "viewer_auth";
 
@@ -34,6 +38,39 @@ pub fn session_cookie<'a>(headers: impl IntoIterator<Item = &'a str>) -> Option<
     cookie(headers, SESSION_COOKIE)
 }
 
+// Normalized display filters by their configured ids.
+type Normalized = HashMap<Vec<i64>, Arc<[i64]>>;
+
+/// The operator display filter (`DISPLAY_CHAT_IDS`) after normalization,
+/// shared by every part of the process. A positive id becomes its marked
+/// `-100...` channel id when only that channel is archived. The first
+/// successful `normalize` result is kept for the life of the process, so HTTP
+/// reads, live updates and push all filter on the same ids. A failed
+/// `normalize` is not kept: that caller gets the configured ids unchanged,
+/// which match no more chats than the normalized ids, and the next caller
+/// tries again. An empty configuration never calls `normalize`.
+pub async fn display_filter<E, F>(configured: &[i64], normalize: impl FnOnce() -> F) -> Arc<[i64]>
+where
+    F: Future<Output = Result<Vec<i64>, E>>,
+{
+    // Keyed by the configured ids, so one process holds one entry in practice.
+    static NORMALIZED: OnceLock<Mutex<Normalized>> = OnceLock::new();
+    if configured.is_empty() {
+        return Arc::from([]);
+    }
+    let cache = NORMALIZED.get_or_init(Mutex::default);
+    let lock = || cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(ids) = lock().get(configured) {
+        return ids.clone();
+    }
+    match normalize().await {
+        Ok(ids) => lock()
+            .entry(configured.to_vec())
+            .or_insert_with(|| ids.into())
+            .clone(),
+        Err(_) => configured.into(),
+    }
+}
 
 /// The intersection of the display filter, account grants and chat grants.
 /// An absent grant (`None`) imposes no restriction. A present empty grant
@@ -281,6 +318,39 @@ mod tests {
             assert_eq!(session_cookie(headers.clone()), expected, "{headers:?}");
         }
         assert_eq!(cookie(["oidc_session=1"], "oidc_session"), Some("1"));
+    }
+
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        use std::task::{Context, Poll, Waker};
+        match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("test futures complete at once"),
+        }
+    }
+
+    #[test]
+    fn display_filter_keeps_only_a_successful_normalization() {
+        // Ids unique to this test: the cache is shared by the whole process.
+        let configured = [990_001, -990_002];
+        let calls = std::cell::Cell::new(0);
+        let failing = || {
+            calls.set(calls.get() + 1);
+            async { Err::<Vec<i64>, ()>(()) }
+        };
+        assert_eq!(*ready(display_filter(&configured, failing)), configured);
+        assert_eq!(*ready(display_filter(&configured, failing)), configured);
+        assert_eq!(calls.get(), 2);
+        let marked = [-1_000_000_990_001, -990_002];
+        let working = || {
+            calls.set(calls.get() + 1);
+            async move { Ok::<_, ()>(marked.to_vec()) }
+        };
+        assert_eq!(*ready(display_filter(&configured, working)), marked);
+        assert_eq!(*ready(display_filter(&configured, failing)), marked);
+        assert_eq!(*ready(display_filter(&configured, working)), marked);
+        assert_eq!(calls.get(), 3);
+        assert!(ready(display_filter(&[], failing)).is_empty());
+        assert_eq!(calls.get(), 3);
     }
 
     #[test]
