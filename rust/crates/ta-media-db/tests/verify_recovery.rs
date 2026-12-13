@@ -342,6 +342,31 @@ async fn verification_recovers_a_backup_left_by_an_interrupted_replacement() {
     assert_eq!(fs::read(root.join("8/k.verify-bak")).unwrap(), b"only");
 }
 
+// An empty shared blob carries the empty-file digest, which a damaged row
+// can also store. It never stands in for a missing non-empty attachment.
+#[tokio::test]
+async fn verification_never_recovers_a_missing_file_from_an_empty_blob() {
+    let f = Fixture::new().await;
+    f.sql(
+        "INSERT INTO media(account_id,id,message_id,chat_id,file_path,file_size,downloaded) VALUES
+        (1,'e',1,8,'8/e',4,1);",
+    )
+    .await;
+    let empty = digest(b"");
+    f.set_hash("e", &empty).await;
+    let bucket = f.root().join("_shared").join(&empty[..2]);
+    fs::create_dir(&bucket).unwrap();
+    fs::write(bucket.join("e"), b"").unwrap();
+    let report = verify_media(&f.db, f.root(), 1, Default::default(), |_, _, file| {
+        file.write_all(b"good").unwrap();
+        Fetch::Complete
+    })
+    .await
+    .unwrap();
+    assert_eq!((report.restored, report.redownloaded), (0, 1));
+    assert_eq!(fs::read(f.root().join("8/e")).unwrap(), b"good");
+}
+
 // A shared bucket created by a run whose sync of `_shared` failed already
 // exists on the retry. The retry must sync that entry again before it
 // publishes into the bucket.
