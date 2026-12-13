@@ -11607,12 +11607,17 @@
                         history.replaceState(history.state, '', url)
                         return
                     }
+                    let saved
                     try {
-                        const saved = JSON.parse(sessionStorage.getItem(heldLinkKey))
-                        if (typeof saved?.chat === 'string') {
-                            heldLink = { chat: saved.chat, msg: typeof saved.msg === 'string' ? saved.msg : null }
-                        }
-                    } catch { /* Session storage is optional. */ }
+                        saved = JSON.parse(sessionStorage.getItem(heldLinkKey))
+                    } catch { /* Session storage is optional; an unreadable record is dropped below. */ }
+                    if (saved === null) return
+                    // The record must name a chat the way the address bar must.
+                    if (typeof saved?.chat === 'string' && saved.chat) {
+                        heldLink = { chat: saved.chat, msg: typeof saved.msg === 'string' ? saved.msg : null }
+                    } else {
+                        holdLink(null)
+                    }
                 }
                 takeLinkFromUrl()
                 const loginForm = ref({ username: '', password: '' })
@@ -14418,7 +14423,8 @@
                     }
                 }
 
-                // selectChat, selectTopic and closeChat call this first. Any view pick
+                // selectChat, selectTopic, closeChat and every chat search (startChatSearch,
+                // searchFilteredMessages, clearChatSearchView) call this first. Any view pick
                 // ends the outline and the centering of the previous jump. A pick by
                 // the reader also abandons the link and drops its record, so a
                 // refresh does not reopen a link the reader left.
@@ -16329,6 +16335,10 @@
                 }
 
                 const performLogout = async () => {
+                    // A held link belongs to this session. Signing out drops it, so
+                    // the next sign-in on this tab does not open it. A session that
+                    // ends on its own keeps it: the link opens after the new sign-in.
+                    holdLink(null)
                     // Drop this browser's push channel first: /api/push/unsubscribe
                     // is session-authenticated, so it has to run while the cookie is
                     // still valid, and push_enabled must go or the next load
@@ -17731,6 +17741,7 @@
                 // A plain text search does not: that is the Android chat mode, handled by
                 // startChatSearch below.
                 const searchFilteredMessages = async () => {
+                    noteViewPick()
                     // Invalidate in-flight polls/loads: their post-await guards check chatVersion,
                     // so bumping it here keeps unfiltered rows out of fresh search results.
                     chatVersion++
@@ -17882,6 +17893,7 @@
                     const chat = selectedChat.value
                     const query = messageSearchQuery.value.trim()
                     if (!chat || !query) return
+                    noteViewPick()
                     const seq = ++chatSearchHitsSeq
                     const wasTag = !!chatSearchTag.value
                     messageSearchNavSeq++
@@ -17966,6 +17978,7 @@
                 }
 
                 const clearChatSearchView = async () => {
+                    noteViewPick()
                     const myVersion = ++chatVersion
                     resetChatSearchState()
                     messageHighlight.value = null

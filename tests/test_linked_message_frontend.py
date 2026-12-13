@@ -788,6 +788,108 @@ console.log(JSON.stringify(seen))
             },
         )
 
+    def _session_program(self, drive: str) -> dict:
+        html = INDEX_HTML.read_text(encoding="utf-8")
+        prelude = (
+            """
+let location = new URL('https://archive.example/?chat=held&msg=7')
+const history = { state: null, replaceState(state, _, url) { location = new URL(url) } }
+"""
+            + _link_state(html)
+            + """
+const ref = (value) => ({ value })
+const isAuthenticated = ref(true)
+const userRole = ref('master')
+const currentUsername = ref('a')
+const showAdminPanel = ref(false)
+const localStorage = { removeItem: () => {} }
+const unsubscribeFromPush = async () => {}
+let LOGOUT_URL = null
+const fetch = async () => ({ json: async () => ({ logout_url: LOGOUT_URL }) })
+const RELOADS = []
+const window = { location: {
+    assign: (url) => RELOADS.push(['assign', url]),
+    reload: () => RELOADS.push(['reload']),
+} }
+takeLinkFromUrl()
+"""
+            + _setup_slice(html, "const SESSION_END_RELOAD_KEY = ")
+            + "\n"
+            + _setup_slice(html, "const SESSION_END_RELOAD_GUARD_MS = ")
+            + "\n"
+            + _setup_function(html, "const reloadWhenSessionEnds = (now, before) =>")
+            + "\n"
+            + _setup_function(html, "const performLogout = async () =>")
+        )
+        epilogue = "(async () => {\n" + drive + "\n})().catch((e) => { console.error(e); process.exit(1) })"
+        return _run_setup_program(html, (), prelude, epilogue)
+
+    def test_signing_out_drops_the_record_and_an_expired_session_keeps_it(self) -> None:
+        # Signing out ends this reader's use of the tab, so the next sign-in
+        # opens no link from the last one, with or without a single sign-on.
+        # A session that runs out on its own keeps the link: the reader signs
+        # in again and the link opens.
+        out = self._session_program(
+            """
+const seen = {}
+// A password or token session: the logout reloads the page.
+await performLogout()
+reloadWhenSessionEnds(isAuthenticated.value, true)
+reload('https://archive.example/')
+seen.password = [heldLink, RELOADS.splice(0).map((r) => r[0])]
+// A single sign-on: the provider returns the browser to the site root.
+reload('https://archive.example/?chat=held&msg=7')
+LOGOUT_URL = 'https://idp.example/logout'
+await performLogout()
+reload('https://archive.example/')
+seen.sso = [heldLink, RELOADS.splice(0).map((r) => r[0])]
+// The session expires while the link is held.
+reload('https://archive.example/?chat=held&msg=7')
+sessionStorage.removeItem(SESSION_END_RELOAD_KEY)
+reloadWhenSessionEnds(false, true)
+reload('https://archive.example/')
+seen.expired = [heldLink, RELOADS.splice(0).map((r) => r[0])]
+console.log(JSON.stringify(seen))
+"""
+        )
+        self.assertEqual(
+            out,
+            {
+                "password": [None, ["reload"]],
+                "sso": [None, ["assign"]],
+                "expired": [{"chat": "held", "msg": "7"}, ["reload"]],
+            },
+        )
+
+    def test_a_stored_record_without_a_chat_is_dropped(self) -> None:
+        # The address bar ignores an empty chat; a stored record that names no
+        # chat is no link either, and it goes so no later load reads it again.
+        html = INDEX_HTML.read_text(encoding="utf-8")
+        records = ['{"chat":"","msg":"3"}', '{"msg":"3"}', '{"chat":5}', '"held"', "not json", "[]"]
+        out = _run_setup_program(
+            html,
+            (),
+            """
+let location = new URL('https://archive.example/')
+const history = { state: null, replaceState(state, _, url) { location = new URL(url) } }
+"""
+            + _link_state(html),
+            "const seen = []\n"
+            + f"for (const record of {json.dumps(records)}) {{\n"
+            + """
+    STORE[heldLinkKey] = record
+    reload('https://archive.example/')
+    seen.push([heldLink, heldLinkKey in STORE])
+}
+STORE[heldLinkKey] = JSON.stringify({ chat: 'held', msg: 7 })
+reload('https://archive.example/')
+seen.push([heldLink, heldLinkKey in STORE])
+console.log(JSON.stringify(seen))
+""",
+        )
+        dropped = [[None, False]] * len(records)
+        self.assertEqual(out, [*dropped, [{"chat": "held", "msg": None}, True]])
+
 
 # The real view picks (selectChat, openForumTopics, selectTopic), the real open,
 # the real link entry and the real message window, scroll and hold, over a

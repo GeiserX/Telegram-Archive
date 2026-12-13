@@ -799,7 +799,7 @@ const jumps = [];
 const goToSearchResult = async index => { jumps.push([index, messageSearchTotal.value]); };
 """
         + _search_predicates(html)
-        + "\n"
+        + "\nconst noteViewPick = () => {};\n"
         + _extract_const_arrow_function(html, "startChatSearch", asynchronous=True)
         + """
 (async () => {
@@ -1183,7 +1183,7 @@ const jumps = [];
 const goToSearchResult = async index => { jumps.push(index); };
 """
         + _search_predicates(html)
-        + "\n"
+        + "\nconst noteViewPick = () => {};\n"
         + _extract_const_arrow_function(html, "startChatSearch", asynchronous=True)
         + """
 (async () => {
@@ -1655,7 +1655,7 @@ let completed = false;
 process.on('beforeExit', () => assert.ok(completed, 'assertions did not complete'));
 """
         + _search_predicates(html)
-        + "\n"
+        + "\nconst noteViewPick = () => {};\n"
         + _extract_const_arrow_function(html, "startChatSearch", asynchronous=True)
         + """
 (async () => {
@@ -1922,12 +1922,23 @@ const loadMessagesAroundId = async id => opened.push(['window', id]);
     )
 
 
-@pytest.mark.parametrize("stage", ["chat", "topic", "window", "none"])
-def test_tag_jump_yields_to_a_new_view_pick(stage: str) -> None:
+@pytest.mark.parametrize(
+    ("stage", "leave"),
+    [
+        *((stage, "another chat") for stage in ("chat", "topic", "window", "none")),
+        *((stage, "a new search") for stage in ("chat", "topic", "window")),
+    ],
+)
+def test_tag_jump_yields_to_a_new_view_pick(stage: str, leave: str) -> None:
+    """A cross-chat tag jump stops once the reader picks another view.
+
+    Picking another chat is one such pick. Starting a new search in the chat on
+    screen is another: the old jump must not move on and clear that search.
+    """
     html = INDEX_HTML.read_text(encoding="utf-8")
     _run_node(
         HIT_PAGE_PRELUDE.split("const fetch =", 1)[0]
-        + f"\nconst stage = '{stage}';\n"
+        + f"\nconst stage = '{stage}';\nconst leave = '{leave}';\n"
         + """
 const chatSearchListOpen = ref(true);
 const chatSearchOpen = ref(true);
@@ -1979,10 +1990,31 @@ const loadMessagesAroundId = async (id, current) => {
     opened.push(id);
     return true;
 };
+// What a new text search in the chat on screen closes over.
+let messageSearchNavSeq = 0;
+const messageSearchIndex = ref(0);
+const chatSearchTagForQuery = () => null;
+const loadMessageSearchTotal = async () => {
+    messageSearchTotal.value = 1;
+    messageSearchTotalLoading.value = false;
+};
+const loadChatSearchHitsPage = async () => {
+    chatSearchHits.value = [{ id: 5 }];
+    chatSearchHitsHasMore.value = false;
+};
+const searchJumps = [];
+const goToSearchResult = async index => { searchJumps.push(index); };
 """
+        + _search_predicates(html)
+        + "\n"
         + _functions(
             html,
-            (("noteViewPick", False), ("openNotificationTarget", True), ("openTagResultInChat", True)),
+            (
+                ("noteViewPick", False),
+                ("openNotificationTarget", True),
+                ("openTagResultInChat", True),
+                ("startChatSearch", True),
+            ),
         )
         + """
 (async () => {
@@ -1999,6 +2031,23 @@ const loadMessagesAroundId = async (id, current) => {
         waiting,
         jump.then(() => assert.ok(resume, `tag jump never reached the ${stage} pause`)),
     ]);
+    if (leave === 'a new search') {
+        const viewsBefore = [...views];
+        const chatBefore = selectedChat.value.ref;
+        messageSearchQuery.value = 'lantern';
+        await startChatSearch();
+        resume();
+        await jump;
+        assert.deepEqual(views, viewsBefore, 'the old jump picked a view after the new search');
+        assert.equal(selectedChat.value.ref, chatBefore);
+        assert.deepEqual(opened, []);
+        assert.equal(messageSearchQuery.value, 'lantern');
+        assert.deepEqual(chatSearchHits.value, [{ id: 5 }]);
+        assert.deepEqual(searchJumps, [0]);
+        assert.equal(messageHighlight.value, null);
+        completed = true;
+        return;
+    }
     await selectChat({ ref: 'new-chat' });
     resume();
     await jump;
@@ -2008,5 +2057,40 @@ const loadMessagesAroundId = async (id, current) => {
     assert.equal(messageHighlight.value, null);
     completed = true;
 })();
+"""
+    )
+
+
+def test_clearing_the_chat_search_is_a_view_pick() -> None:
+    """Back to the plain timeline stops a jump still on its way, before the reload."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    _run_node(
+        """
+const assert = require('node:assert/strict');
+const ref = value => ({ value });
+const order = [];
+let chatVersion = 0;
+const messageHighlight = ref({ query: 'old', messageId: 3 });
+const loading = ref(false);
+const messages = ref([{ id: 3 }]);
+const noteViewPick = () => order.push('pick');
+const resetChatSearchState = () => order.push('reset');
+const resetMessagePagination = () => {};
+const loadMessages = async () => { order.push('load'); };
+const nextTick = async () => {};
+const setupMessagesScrollObserver = () => {};
+const startMessageRefresh = () => {};
+const scrollToBottom = () => {};
+"""
+        + _functions(html, (("clearChatSearchView", True),))
+        + """
+(async () => {
+    await clearChatSearchView();
+    assert.deepEqual(order, ['pick', 'reset', 'load']);
+    assert.equal(messageHighlight.value, null);
+})().catch(error => {
+    process.stderr.write(`${error.stack}\\n`);
+    process.exitCode = 1;
+});
 """
     )

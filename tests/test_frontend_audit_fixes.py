@@ -548,6 +548,9 @@ const messageFilterOn = () => deletedOnly.value || editedOnly.value;
 const chatSearchPanelOn = () => !!messageSearchQuery.value || messageFilterOn();
 const messageSearchActive = () => !!messageSearchQuery.value.trim();
 const loadMessageSearchTotal = async () => {};
+// A search is a view pick: it stops a jump still on its way.
+let viewPicks = 0;
+const noteViewPick = () => { viewPicks++; };
 const messageHighlight = ref({ query: 'stale', messageId: 4 });
 const selectedMessage = ref({ id: 4 });
 const previewFallback = ref({ 4: 'hidden' });
@@ -581,6 +584,7 @@ const loadMessages = async () => { order.push(['load', JSON.stringify(messageHig
     messageSearchQuery.value = '   ';
     await searchFilteredMessages();
     assert.equal(messageHighlight.value, null);
+    assert.equal(viewPicks, 2, 'each filtered search is a view pick');
 
     // Any view entry drops whatever the previous view emphasised.
     messageHighlight.value = { query: 'needle', messageId: 7 };
@@ -1692,6 +1696,7 @@ const localStorage = {
 };
 const unsubscribeFromPush = async () => { calls.push('unsubscribeFromPush'); };
 const fetch = async (url) => { calls.push(`fetch:${url}`); return { ok: true }; };
+const holdLink = () => {};
 """,
             _extract_const_arrow_function(html, "performLogout", asynchronous=True),
             """
