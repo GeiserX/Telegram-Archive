@@ -47,7 +47,7 @@ pub fn uses_postgres(database_url: &str, db_type: &str) -> bool {
     database_url.split_once("://").is_some_and(|(scheme, _)| {
         matches!(
             scheme.to_ascii_lowercase().as_str(),
-            "postgres" | "postgresql" | "postgresql+asyncpg"
+            "postgres" | "postgresql" | "postgresql+asyncpg" | "postgres+asyncpg"
         )
     })
 }
