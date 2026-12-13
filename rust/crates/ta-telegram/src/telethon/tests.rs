@@ -2059,6 +2059,9 @@ thread_local! {
     /// Runs on the source right before the store is published.
     pub(super) static BEFORE_PUBLISH: std::cell::RefCell<Option<fn(&Path)>> =
         const { std::cell::RefCell::new(None) };
+    /// Runs on the live path right before each candidate file is tried.
+    pub(super) static BEFORE_CANDIDATE: std::cell::RefCell<Option<fn(&Path)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// A hook and the name of the change it makes.
@@ -2776,19 +2779,38 @@ async fn firststart81_the_first_start_holds_the_session_lock_until_the_store_is_
     file.try_lock().unwrap();
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[cfg(unix)]
 #[test]
 fn firststart81_the_lock_falls_back_only_where_the_file_system_cannot_lock() {
-    use rustix::io::Errno;
-    let os = |errno: Errno| std::io::Error::from_raw_os_error(errno.raw_os_error());
-    for errno in [Errno::NOLCK, Errno::OPNOTSUPP, Errno::NOTSUP, Errno::NOSYS] {
-        assert!(locking_unsupported(&os(errno)), "{errno:?}");
+    let os = std::io::Error::from_raw_os_error;
+    for code in [libc::ENOLCK, libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS] {
+        assert!(locking_unsupported(&os(code)), "{code}");
     }
-    assert!(locking_unsupported(&std::io::ErrorKind::Unsupported.into()));
-    for errno in [Errno::ACCESS, Errno::IO, Errno::NOSPC, Errno::BADF] {
-        assert!(!locking_unsupported(&os(errno)), "{errno:?}");
+    for code in [libc::EACCES, libc::EIO, libc::ENOSPC, libc::EBADF] {
+        assert!(!locking_unsupported(&os(code)), "{code}");
     }
+    // 9.x falls back on those codes only, never on an error without one.
+    assert!(!locking_unsupported(
+        &std::io::ErrorKind::Unsupported.into()
+    ));
     assert!(!locking_unsupported(&std::io::Error::other("no code")));
+}
+
+#[cfg(windows)]
+#[test]
+fn firststart81_the_lock_falls_back_only_where_the_file_system_cannot_lock() {
+    let os = std::io::Error::from_raw_os_error;
+    // ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED, as in 9.x.
+    for code in [1, 50] {
+        assert!(locking_unsupported(&os(code)), "{code}");
+    }
+    // ERROR_ACCESS_DENIED and ERROR_CALL_NOT_IMPLEMENTED refuse.
+    for code in [5, 120] {
+        assert!(!locking_unsupported(&os(code)), "{code}");
+    }
+    assert!(!locking_unsupported(
+        &std::io::ErrorKind::Unsupported.into()
+    ));
 }
 
 #[cfg(unix)]
@@ -2833,4 +2855,118 @@ async fn firststart81_two_accounts_in_one_folder_import_at_the_same_time() {
     let (ra, rb) = tokio::join!(import_if_missing(&a), import_if_missing(&b));
     assert_eq!(ra.unwrap().unwrap().auth_key_id, key_id(&key_a));
     assert_eq!(rb.unwrap().unwrap().auth_key_id, key_id(&key_b));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_a_dangling_session_symlink_stops_the_first_start() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("dangle81");
+    let [live, ..] = telethon_files(&dir);
+    // 9.x would lock the folder of the missing target, which v10 cannot find.
+    std::os::unix::fs::symlink(root.path().join("gone").join("data.session"), &live).unwrap();
+    // A valid backup: falling back to it would import.
+    fs81_other_backup(&dir, 443).await;
+    // fs81_tree would follow the dangling link, so compare the names.
+    let names = || {
+        let mut names: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = names();
+
+    let result = import_if_missing(&dir).await;
+    assert!(
+        matches!(&result, Err(Error::Invalid(m)) if *m == DANGLING),
+        "{result:?}"
+    );
+    let explicit = import(&telethon_files(&dir)[1], &dir).await;
+    assert!(
+        matches!(&explicit, Err(Error::Invalid(m)) if *m == DANGLING),
+        "{explicit:?}"
+    );
+    // No store, no staging, no lock file: nothing was created.
+    assert_eq!(names(), before);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_an_explicit_import_locks_the_folder_of_the_account_live_session() {
+    let root = tempfile::tempdir().unwrap();
+    // The live session is a link into another folder, which 9.x locks.
+    let real = root.path().join("real");
+    fs::create_dir(&real).unwrap();
+    let target = real.join("data.session");
+    fs81_session(&target, &random_key()).await;
+    let config = root.path().join("config");
+    fs::create_dir(&config).unwrap();
+    let dir = config.join("work");
+    std::os::unix::fs::symlink(&target, &telethon_files(&dir)[0]).unwrap();
+    // The file to import sits in a third folder.
+    let elsewhere = root.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let source = elsewhere.join("backup.session");
+    let key = random_key();
+    fs81_session(&source, &key).await;
+    let holder = Fs81Lock::hold(&real);
+
+    let result = import(&source, &dir).await;
+    assert!(
+        matches!(&result, Err(Error::Invalid(m)) if *m == LOCK_HELD),
+        "{result:?}"
+    );
+    assert!(!dir.exists());
+
+    drop(holder);
+    assert_eq!(
+        import(&source, &dir).await.unwrap().auth_key_id,
+        key_id(&key)
+    );
+    assert!(!elsewhere.join(LOCK_FILE).exists());
+}
+
+#[cfg(unix)]
+thread_local! {
+    /// For each candidate tried, whether another handle found the lock held.
+    static FS81_CANDIDATES: std::cell::RefCell<Vec<bool>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Hook for BEFORE_CANDIDATE: a 9.x that knows the lock starts now.
+#[cfg(unix)]
+fn fs81_try_lock_before_candidate(live: &Path) {
+    let folder = fs::canonicalize(live.parent().unwrap()).unwrap();
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(folder.join(LOCK_FILE))
+        .unwrap();
+    let held = matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock));
+    FS81_CANDIDATES.with(|seen| seen.borrow_mut().push(held));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_the_lock_is_held_across_the_live_file_and_its_backups() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("cand81");
+    let [live, golden, _] = telethon_files(&dir);
+    // A damaged live file, so the import moves on to the backup.
+    fs::write(&live, b"not a database").unwrap();
+    let key = random_key();
+    fs81_session(&golden, &key).await;
+
+    FS81_CANDIDATES.with(|seen| seen.borrow_mut().clear());
+    BEFORE_CANDIDATE.with(|hook| *hook.borrow_mut() = Some(fs81_try_lock_before_candidate));
+    let result = import_if_missing(&dir).await;
+    BEFORE_CANDIDATE.with(|hook| *hook.borrow_mut() = None);
+    assert_eq!(result.unwrap().unwrap().auth_key_id, key_id(&key));
+    assert_eq!(
+        FS81_CANDIDATES.with(|seen| seen.borrow().clone()),
+        [true, true],
+        "a 9.x could start between the live file and its backup"
+    );
 }

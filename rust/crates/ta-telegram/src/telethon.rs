@@ -98,12 +98,26 @@ pub async fn import_if_missing(session_path: &Path) -> Result<Option<Imported>> 
     if exists(store_dir)? {
         return Ok(None);
     }
-    let (mut damaged, mut keyless) = (None, false);
     let files = telethon_files(session_path);
+    let mut present = false;
+    for file in &files {
+        present |= exists(file)?;
+    }
+    if !present {
+        return Ok(None);
+    }
+    // One lock for every candidate, taken before any is chosen and held
+    // until the store is published or the import gives up: no 9.x can start
+    // between the live file and its backups.
+    let _one = IMPORTS.lock().await;
+    let _lock = session_lock(&files[0])?;
+    let (mut damaged, mut keyless) = (None, false);
     for source in &files {
         if !exists(source)? {
             continue;
         }
+        #[cfg(test)]
+        tests::BEFORE_CANDIDATE.with(|hook| hook.borrow().as_ref().map(|f| f(&files[0])));
         // 9.x only ever opens the live file, so it stays watched while a
         // backup is imported.
         match import_watching(source, store_dir, Some(&files[0])).await {
@@ -138,6 +152,10 @@ pub async fn import_if_missing(session_path: &Path) -> Result<Option<Imported>> 
 /// safe.
 const LOCK_HELD: &str = "Telethon session: 9.x holds .tg-archive.lock in the session folder, \
     so it is running. Stop 9.x, then try again";
+/// 9.x would follow the link to the folder it names; that folder is unknown
+/// here, so its lock cannot be checked.
+const DANGLING: &str = "Telethon session: it is a symbolic link to a file that does not exist, \
+    so the folder 9.x locks is unknown. Fix or remove the link, then try again";
 const WAL_PRESENT: &str = "Telethon session: a -wal file is present next to it, so 9.x may \
     still have it open. Stop 9.x. If 9.x is already stopped, start and stop it once so SQLite \
     can check the log in, then try again";
@@ -164,6 +182,13 @@ static IMPORTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// where the file system cannot lock files, as 9.x then runs without it. An
 /// older 9.x takes no lock, so the best-effort checks run in every case.
 fn session_lock(session: &Path) -> Result<Option<fs::File>> {
+    if session
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+        && !fs::exists(session)?
+    {
+        return Err(Error::Invalid(DANGLING));
+    }
     let folder = match fs::canonicalize(session) {
         Ok(real) => real.parent().unwrap_or(&real).to_owned(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => match session.parent() {
@@ -198,53 +223,45 @@ fn session_lock(session: &Path) -> Result<Option<fs::File>> {
 /// The errors 9.x also treats as "this file system cannot lock": then it runs
 /// without the lock. Any other error refuses.
 fn locking_unsupported(e: &std::io::Error) -> bool {
-    if e.kind() == std::io::ErrorKind::Unsupported {
-        return true;
-    }
     let Some(code) = e.raw_os_error() else {
         return false;
     };
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[cfg(unix)]
     {
-        use rustix::io::Errno;
-        [Errno::NOLCK, Errno::OPNOTSUPP, Errno::NOTSUP, Errno::NOSYS]
-            .iter()
-            .any(|errno| errno.raw_os_error() == code)
+        [libc::ENOLCK, libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS].contains(&code)
     }
     // ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED.
     #[cfg(windows)]
     {
         code == 1 || code == 50
     }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_vendor = "apple",
-        windows
-    )))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = code;
         false
     }
 }
 
-/// Build a new native store at `store_dir` from the Telethon file `source`.
-/// Refuses an existing `store_dir` with `ErrorKind::AlreadyExists`, and a file
-/// without an authorization key with `Error::Unauthorized`. `source` is only
-/// read, never opened for writing.
-pub async fn import(source: &Path, store_dir: &Path) -> Result<Imported> {
-    import_watching(source, store_dir, None).await
+/// Build a new native store for the configured `session_path` (at
+/// [`store_dir`]) from the Telethon file `source`, which may sit anywhere.
+/// The lock and the `-wal` check cover the account's live Telethon file as
+/// well as `source`, because that is the file 9.x opens. Refuses an existing
+/// store with `ErrorKind::AlreadyExists`, and a file without an
+/// authorization key with `Error::Unauthorized`. `source` is only read,
+/// never opened for writing.
+pub async fn import(source: &Path, session_path: &Path) -> Result<Imported> {
+    let live = &telethon_files(session_path)[0];
+    let _one = IMPORTS.lock().await;
+    let _lock = session_lock(live)?;
+    import_watching(source, &store_dir(session_path), Some(live)).await
 }
 
-/// `import`, also watching `live`, the file 9.x would open, when a backup
-/// is the source.
+/// Build the store from `source`, also watching `live`, the file 9.x would
+/// open. The caller holds the session lock until this returns.
 async fn import_watching(source: &Path, store_dir: &Path, live: Option<&Path>) -> Result<Imported> {
-    let _one = IMPORTS.lock().await;
     if exists(store_dir)? {
         return Err(already_exists());
     }
-    // The exact guard, held until the store is published or dropped.
-    let _lock = session_lock(live.unwrap_or(source))?;
     let parent = match store_dir.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_owned(),
         _ => PathBuf::from("."),
