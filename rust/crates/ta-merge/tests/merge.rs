@@ -235,6 +235,27 @@ async fn numeric_label_wins_and_excluded_account_data_stays_out() {
 }
 
 #[tokio::test]
+async fn a_transcript_link_to_a_later_row_survives() {
+    let mut f = Fixture::new().await;
+    exec(
+        &f.src,
+        "UPDATE media_transcripts SET copied_from_id=9 WHERE id=7;
+        UPDATE media_transcripts SET copied_from_id=NULL WHERE id=9",
+    )
+    .await;
+    let report = f.dry_then_real().await;
+    assert_eq!(report.transcript_links_dropped, 0);
+    assert_eq!(
+        f.number(
+            "SELECT count(*) FROM media_transcripts a JOIN media_transcripts b ON a.copied_from_id=b.id
+            WHERE a.account_id=2 AND a.media_id='photo' AND b.account_id=3 AND b.media_id='voice'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
 async fn account_and_metadata_conflicts_precede_writes() {
     let mut f = Fixture::new().await;
     f.options.account = Some("absent".into());
