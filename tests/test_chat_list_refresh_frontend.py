@@ -92,6 +92,7 @@ def _script(body: str, *, infinite_scroll: bool = False) -> str:
         _extract_const_arrow_function(html, "loadArchivedCount", asynchronous=True),
         _extract_const_arrow_function(html, "loadChats", asynchronous=True),
         _extract_const_arrow_function(html, "loadMoreChats", asynchronous=False),
+        _extract_const_arrow_function(html, "folderTab", asynchronous=False),
         # A computed, not an arrow function; the ';' stops the next line parsing as a call.
         _setup_slice(html, "const showArchivedEntry = computed(") + ";",
     ]
@@ -201,6 +202,27 @@ def test_pages_and_folders_do_not_refetch_the_count() -> None:
     navStack.value.push({ type: 'chatList', filter: { folderId: 7 } });
     await loadChats(); await settle();
     assert.equal(countRequests(), 1, 'a folder view has no Archived Chats row');
+"""
+        )
+    )
+
+
+def test_a_folder_tab_names_its_account() -> None:
+    # Folder ids are per account: two accounts can both have folder 2, and
+    # each tab must ask for its own. A server without account_id (9.x) still
+    # gets the bare folder_id.
+    _run_node(
+        _script(
+            """
+    navStack.value.push({ type: 'chatList', filter: { folderId: 2, folderAccountId: 1 } });
+    await loadChats(); await settle();
+    navStack.value.push({ type: 'chatList', filter: { folderId: 2, folderAccountId: null } });
+    await loadChats(); await settle();
+    const lists = requests.filter(url => url.startsWith('/api/chats?'));
+    assert.ok(lists[0].includes('&folder_id=2&folder_account_id=1'), lists[0]);
+    assert.ok(lists[1].includes('&folder_id=2') && !lists[1].includes('folder_account_id'), lists[1]);
+    assert.notEqual(folderTab(2, 1), folderTab(2, 2), 'the two tabs need distinct keys');
+    assert.equal(folderTab(2, null), folderTab(2, undefined));
 """
         )
     )
