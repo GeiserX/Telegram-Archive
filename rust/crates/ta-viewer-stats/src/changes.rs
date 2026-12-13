@@ -268,18 +268,29 @@ fn source(db: &Database, kind: Kind) -> String {
             FROM message_versions",
             at!("captured_at")
         ),
-        Kind::Transcript => format!(
-            "SELECT t.account_id, o.chat_id, o.message_id, t.completed_at AS observed,
-            {} AS event_at,
-            t.id AS k0, o.chat_id AS k1, o.message_id AS k2, t.text AS detail,
-            t.language, NULL AS emoji, NULL AS previous_count, NULL AS count, o.is_current
-            FROM media_transcripts t JOIN (
-                SELECT account_id,id AS media_id,chat_id,message_id,1 AS is_current FROM media
-                UNION ALL SELECT account_id,media_id,chat_id,message_id,0 FROM media_versions
-            ) o ON o.account_id=t.account_id AND o.media_id=t.media_id
-            WHERE t.status='done' AND t.completed_at IS NOT NULL",
-            at!("t.completed_at")
-        ),
+        // One join per owner table, as 9.x does, so each transcript finds its
+        // owner by primary key. A join against the union of both tables made
+        // SQLite read every media row to index the union first.
+        Kind::Transcript => {
+            let owner = |table: &str, id: &str, current: u8| {
+                format!(
+                    "SELECT t.account_id, o.chat_id, o.message_id, t.completed_at AS observed,
+                    {} AS event_at,
+                    t.id AS k0, o.chat_id AS k1, o.message_id AS k2, t.text AS detail,
+                    t.language, NULL AS emoji, NULL AS previous_count, NULL AS count,
+                    {current} AS is_current
+                    FROM media_transcripts t JOIN {table} o
+                      ON o.account_id=t.account_id AND o.{id}=t.media_id
+                    WHERE t.status='done' AND t.completed_at IS NOT NULL",
+                    at!("t.completed_at")
+                )
+            };
+            format!(
+                "{} UNION ALL {}",
+                owner("media", "id", 1),
+                owner("media_versions", "media_id", 0)
+            )
+        }
         Kind::Reaction => format!(
             "SELECT account_id, chat_id, message_id, observed_at AS observed,
             {} AS event_at,
