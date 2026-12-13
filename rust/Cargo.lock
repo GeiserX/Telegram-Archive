@@ -4484,6 +4484,7 @@ dependencies = [
  "sqlx",
  "ta-config",
  "ta-db",
+ "ta-export",
  "ta-scope",
  "tempfile",
  "tokio",

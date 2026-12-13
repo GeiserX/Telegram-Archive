@@ -249,7 +249,7 @@ async fn media(
         .unwrap_or(0);
     let root = app.download_root(&user)?;
     let row = app.row(&chat, &key).await?;
-    let path = files::resolve(root, row.path.as_deref())
+    let path = files::resolve(root, row.path.as_deref(), chat.id)
         .await
         .ok_or_else(no_file)?;
     let mime = files::inline(&path);

@@ -311,7 +311,7 @@ fn resolve_relative(relative: &str, root: &Path, chat_id: i64) -> Option<PathBuf
 /// names. A group or channel `-X` or `-(10^12 + X)` was once stored under the
 /// old positive folder `X`; a user's folder never changed. Fallback file names
 /// repeat across chats, so any other folder could hold another chat's file.
-fn legacy_folder(folder: &str, chat_id: i64) -> Option<String> {
+pub fn legacy_folder(folder: &str, chat_id: i64) -> Option<String> {
     const MARK: i64 = 1_000_000_000_000;
     if chat_id >= 0 {
         return None;

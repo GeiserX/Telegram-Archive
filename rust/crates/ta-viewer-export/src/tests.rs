@@ -342,6 +342,50 @@ async fn exercise(db: Database) {
 }
 
 #[tokio::test]
+async fn html_export_reads_only_the_chats_own_legacy_folder() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    seed(&db).await;
+    if let Database::Sqlite(pool) = &db {
+        sqlx::raw_sql(
+            "INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned) VALUES
+              (2,-7,10,'2025-02-01 12:00:00','own',0,0),(2,-7,11,'2025-02-01 12:00:00','foreign',0,0);
+             INSERT INTO media(account_id,chat_id,message_id,id,type,file_name,file_path,downloaded) VALUES
+              (2,-7,10,'own','document','own.bin','-7/own.bin',1),
+              (2,-7,11,'foreign','document','other.bin','-8/other.bin',1);",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (name, data) in [("media/7/own.bin", "own"), ("media/8/other.bin", "other")] {
+        fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+        fs::write(root.join(name), data).unwrap();
+    }
+    let router = app(&db, root).layer(Extension(viewer()));
+    let response = request(&router, "mine/export?format=html&media=file").await;
+    assert_eq!(response.status(), 200);
+    let archive = root.join("archive.zip");
+    fs::write(&archive, bytes(response).await).unwrap();
+    let read = |entry: &str| {
+        Command::new("unzip")
+            .arg("-p")
+            .arg(&archive)
+            .arg(format!("*/{entry}"))
+            .output()
+            .unwrap()
+    };
+    // Chat -7 was once stored under `7/`, so its own file is found there.
+    assert_eq!(read("files/10_1.bin").stdout, b"own");
+    // `8/` belongs to another chat and must never fill a missing `-8/` row.
+    assert!(!read("files/11_1.bin").status.success());
+    let html = String::from_utf8(read("messages.html").stdout).unwrap();
+    assert!(html.contains("Missing from the archive") && !html.contains("files/11_1"));
+    db.close().await;
+}
+
+#[tokio::test]
 async fn sqlite_export() {
     exercise(Database::connect("sqlite::memory:").await.unwrap()).await;
 }

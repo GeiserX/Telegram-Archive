@@ -79,7 +79,7 @@ async fn launch(
         .ok_or_else(|| missing("Not configured"))?;
     let root = app.download_root(user)?;
     let row = app.row(&chat, key).await?;
-    let path = files::resolve(root, row.path.as_deref())
+    let path = files::resolve(root, row.path.as_deref(), chat.id)
         .await
         .ok_or_else(no_file)?;
     if !folder && matches!(files::inline(&path), None | Some("application/x-tgsticker")) {
