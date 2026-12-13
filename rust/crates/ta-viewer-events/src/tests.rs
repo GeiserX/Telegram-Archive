@@ -15,7 +15,7 @@ fn settings() -> Settings {
         contact: "mailto:viewer@example.invalid".into(),
         keys: None,
         configured: HashSet::from(["operator".into()]),
-        display: vec![],
+        display: None,
         origins: HashSet::from(["*".into(), "https://allowed.invalid".into()]),
         proxy_header: String::new(),
         lifetime: Duration::from_secs(86400),
@@ -972,7 +972,7 @@ async fn current_grants_bound_global_snapshots_and_display_limits_apply() {
     let restricted = App::new(
         app.db.clone(),
         Settings {
-            display: vec![8],
+            display: Some(vec![8]),
             ..settings()
         },
     );
@@ -1004,7 +1004,7 @@ async fn display_filter_is_shared_and_a_cold_failure_is_not_cached() {
     let app = App::new(
         db,
         Settings {
-            display: vec![525_252],
+            display: Some(vec![525_252]),
             ..settings()
         },
     );
@@ -1024,8 +1024,9 @@ async fn display_filter_is_shared_and_a_cold_failure_is_not_cached() {
     .unwrap();
     assert!(app.displayed(-1_000_000_525_252).await.unwrap());
     assert!(!app.displayed(525_252).await.unwrap());
-    assert_eq!(display_ids(" 1, -2 ,"), vec![1, -2]);
-    assert!(display_ids(" , ").is_empty());
+    assert_eq!(display_ids(" 1, -2 ,"), Some(vec![1, -2]));
+    assert_eq!(display_ids(" , "), None);
+    assert_eq!(display_ids("7,typo"), Some(vec![]));
 }
 
 #[tokio::test]
@@ -1046,7 +1047,8 @@ async fn a_malformed_display_list_shows_no_chat() {
             ..settings()
         },
     );
-    for id in [7, -7, -1_000_000_000_007] {
+    // No id stands in for "none", so not even a chat 0 row shows.
+    for id in [7, -7, -1_000_000_000_007, 0] {
         assert!(!app.displayed(id).await.unwrap(), "{id}");
     }
 }

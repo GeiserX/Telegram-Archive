@@ -156,7 +156,12 @@ impl App {
     // The process-wide filter the access layer also uses. A failed
     // normalization is not cached; this call then uses the configured ids.
     pub async fn displayed(&self, id: i64) -> Result<bool> {
-        let configured = &self.settings.display;
+        let Some(configured) = &self.settings.display else {
+            return Ok(true);
+        };
+        if configured.is_empty() {
+            return Ok(false);
+        }
         let ids = ta_scope::display_filter(configured, || async {
             let mut ids = configured.clone();
             for value in &mut ids {
@@ -180,7 +185,7 @@ impl App {
             Ok::<_, sqlx::Error>(ids)
         })
         .await;
-        Ok(ids.is_empty() || ids.contains(&id))
+        Ok(ids.contains(&id))
     }
 
     // `channel` asks whether a push channel is live rather than a session.
