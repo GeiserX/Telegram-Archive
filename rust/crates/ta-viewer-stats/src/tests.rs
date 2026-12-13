@@ -480,14 +480,26 @@ async fn notifications_require_a_current_cookie_when_password_auth_is_on() {
         )
     });
     let app = routes(db.clone(), config);
-    sqlx::query("INSERT INTO viewer_sessions (token,username,role,created_at,last_accessed) VALUES
-        ('fresh','sample','viewer',$1,$1),('stale','sample','viewer',0,$1),('old','past','master',$1,$1)")
-        .bind(Utc::now().timestamp() as f64).execute(pool(&db)).await.unwrap();
+    sqlx::raw_sql("INSERT INTO viewer_accounts (username,password_hash,salt) VALUES ('sample','x','x'),('disabled','x','x');
+        UPDATE viewer_accounts SET is_active=0 WHERE username='disabled';
+        INSERT INTO viewer_tokens (id,token_hash,token_salt,created_by,allowed_chat_ids,is_revoked) VALUES (1,'x','x','sample','[]',0),(2,'y','x','sample','[]',1);")
+        .execute(pool(&db)).await.unwrap();
+    sqlx::query("INSERT INTO viewer_sessions (token,username,role,source_token_id,created_at,last_accessed) VALUES
+        ('fresh','sample','viewer',NULL,$1,$1),('stale','sample','viewer',NULL,0,$1),('old','past','master',NULL,$1,$1),
+        ('off','disabled','viewer',NULL,$1,$1),('live','token:a','token',1,$1,$1),('revoked','token:b','token',2,$1,$1),
+        ('future','sample','viewer',NULL,$2,$1)")
+        .bind(Utc::now().timestamp() as f64).bind(Utc::now().timestamp() as f64 + 3600.0)
+        .execute(pool(&db)).await.unwrap();
+    // a disabled account, a revoked token and a future timestamp
+    // are not a current session, as in the access middleware.
     for cookie in [
         "",
         "viewer_auth=missing",
         "viewer_auth=stale",
         "viewer_auth=old",
+        "viewer_auth=off",
+        "viewer_auth=revoked",
+        "viewer_auth=future",
     ] {
         let body = call(&app, path, Some(admin()), &[("cookie", cookie)], 200).await;
         assert_eq!(body, json!({"enabled":false,"reason":"Not authenticated"}));
@@ -504,6 +516,8 @@ async fn notifications_require_a_current_cookie_when_password_auth_is_on() {
         body,
         json!({"enabled":true,"mode":"off","websocket_url":"/ws/updates"})
     );
+    let body = call(&app, path, None, &[("cookie", "viewer_auth=live")], 200).await;
+    assert_eq!(body["enabled"], true);
 }
 
 #[tokio::test]

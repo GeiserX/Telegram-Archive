@@ -97,6 +97,8 @@ impl Config {
 }
 
 // Proxy identity alone does not establish a viewer_auth cookie session.
+// The session must still be valid the way the access middleware sees it:
+// an active viewer account, or a token that was not revoked.
 async fn valid_cookie(state: &Shared, headers: &HeaderMap) -> bool {
     let Some(token) = headers
         .get_all(header::COOKIE)
@@ -111,7 +113,11 @@ async fn valid_cookie(state: &Shared, headers: &HeaderMap) -> bool {
     };
     let row = with_pool!(&state.db, |pool| {
         sqlx::query_as::<_, (String, String, f64)>(
-            "SELECT role, username, created_at FROM viewer_sessions WHERE token = $1",
+            "SELECT role, username, created_at FROM viewer_sessions s WHERE token = $1 AND
+             (role='master' OR (role='viewer' AND EXISTS
+               (SELECT 1 FROM viewer_accounts a WHERE a.username=s.username AND a.is_active=1))
+             OR (role='token' AND EXISTS
+               (SELECT 1 FROM viewer_tokens t WHERE t.id=s.source_token_id AND t.is_revoked=0)))",
         )
         .bind(token)
         .fetch_optional(pool)
@@ -121,7 +127,9 @@ async fn valid_cookie(state: &Shared, headers: &HeaderMap) -> bool {
         return false;
     };
     let now = ta_clock::now().timestamp_micros() as f64 / 1e6;
-    now - created <= state.config.session_seconds
+    created.is_finite()
+        && created <= now
+        && now - created <= state.config.session_seconds
         && (role != "master" || state.config.masters.contains(&name))
 }
 
