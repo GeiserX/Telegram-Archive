@@ -1090,3 +1090,22 @@ async fn vapid_key_load_retries_after_a_database_error() {
     assert!(app.keys().await.is_none());
     assert!(app.keys().await.is_none());
 }
+
+// The socket and push routes read the session cookie with the access
+// layer's rule: the last occurrence wins and quotes are removed.
+#[tokio::test]
+async fn session_cookie_uses_the_access_layer_rule() {
+    let (app, pool) = fixture().await;
+    sqlx::raw_sql(
+        "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
+       VALUES ('mock','reader','viewer',unixepoch(),unixepoch());",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.append("cookie", "viewer_auth=stale; x=1".parse().unwrap());
+    headers.append("cookie", "viewer_auth=\"mock\"".parse().unwrap());
+    let identity = access::Identity::new(&app, user("reader"), &headers);
+    assert!(identity.refresh(&app).await.unwrap().is_some());
+}

@@ -86,13 +86,13 @@ impl Identity {
         let session = if proxy {
             None
         } else {
-            headers
-                .get_all(COOKIE)
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .flat_map(|s| s.split(';'))
-                .find_map(|s| s.trim().strip_prefix("viewer_auth="))
-                .map(String::from)
+            ta_scope::session_cookie(
+                headers
+                    .get_all(COOKIE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok()),
+            )
+            .map(String::from)
         };
         Self { user, session }
     }
