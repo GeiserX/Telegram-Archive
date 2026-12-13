@@ -14207,6 +14207,10 @@
                     // pane needs — the normal tail page would race it (its deferred
                     // scroll-to-bottom fires after the jump has positioned the view).
                     await pick(() => selectChat(targetChat, { skipInitialLoad: Boolean(messageId) }))
+                    if (appGuardSuppressed) {
+                        appGuardSuppressed = false
+                        syncAppGuard()
+                    }
                     if (!messageId) return true
                     if (!current()) return false
                     if (targetChat.is_forum) {

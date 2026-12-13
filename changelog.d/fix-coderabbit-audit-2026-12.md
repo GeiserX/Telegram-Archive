@@ -1,0 +1,1 @@
+- Arm the mobile Back guard as soon as a linked chat opens, avoid ambiguous bare-ID matches during whitelist dialog sweeps, fix the Spanish thousands separator in search truncation text, and clarify forum-topic Back and menu close order in viewer docs.
