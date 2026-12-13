@@ -1000,3 +1000,40 @@ async fn pending_media_notice_ignores_orphan_media_rows() {
         Some("1")
     );
 }
+
+// F060: identical audio in another chat never lends its transcript.
+#[tokio::test]
+async fn transcript_twins_stay_inside_the_served_chat() {
+    let db = sqlite().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    filter_message(&db, 1, None).await;
+    sqlx::raw_sql(
+        "INSERT INTO media(account_id,chat_id,message_id,id,type,downloaded,file_path,content_hash)
+         VALUES (1,8,1,'served','voice',1,'8/served.ogg','same-audio'),
+                (1,7,1,'elsewhere','voice',1,'7/elsewhere.ogg','same-audio');
+         INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at,text,idempotency_key)
+         VALUES (1,'elsewhere','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Other chat','same-audio');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let viewer = app(&db, false);
+    let page = get(&viewer, "empty/messages", 200).await;
+    assert_eq!(page[0]["media"]["transcript"], Value::Null);
+    assert_eq!(page[0]["media"]["transcripts"], json!([]));
+    // A twin whose owner survives only in this chat's media_versions still counts.
+    sqlx::raw_sql(
+        "INSERT INTO media_versions(account_id,chat_id,message_id,media_id,date,captured_at,type,downloaded,file_path)
+         VALUES (1,8,1,'replaced','2024-01-01 00:00:00',CURRENT_TIMESTAMP,'voice',1,'8/old.ogg');
+         INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at,text,idempotency_key)
+         VALUES (1,'replaced','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Same chat','same-audio');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let page = get(&viewer, "empty/messages", 200).await;
+    assert_eq!(page[0]["media"]["transcript"]["text"], "Same chat");
+    assert_eq!(page[0]["media"]["transcripts"].as_array().unwrap().len(), 1);
+}
