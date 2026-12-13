@@ -403,3 +403,74 @@ async fn push_channels_gain_their_share_link_on_a_head_archive() {
     db.migrate().await.unwrap();
     assert!(sources().await.iter().all(Option::is_none));
 }
+
+#[tokio::test]
+async fn sqlite_change_pages_read_in_index_order() {
+    let db = connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    // A 9.14.2 archive at the same revision gains the indexes on open.
+    for name in [
+        "ix_message_versions_event_at",
+        "ix_reaction_history_event_at",
+        "ix_messages_deleted_event_at",
+        "ix_media_transcripts_event_at",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX {name}")))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    db.migrate().await.unwrap();
+    let plan = |sql: String| async move {
+        let rows: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        rows.into_iter().map(|r| r.3).collect::<Vec<_>>().join("\n")
+    };
+    for (table, column, keys, filter, index) in [
+        (
+            "message_versions",
+            "captured_at",
+            "id",
+            "",
+            "ix_message_versions_event_at",
+        ),
+        (
+            "reaction_history",
+            "observed_at",
+            "id",
+            "count<previous_count AND",
+            "ix_reaction_history_event_at",
+        ),
+        (
+            "messages",
+            "deleted_at",
+            "account_id DESC, chat_id DESC, id",
+            "is_deleted=1 AND deleted_at IS NOT NULL AND",
+            "ix_messages_deleted_event_at",
+        ),
+        (
+            "media_transcripts",
+            "completed_at",
+            "id",
+            "status='done' AND completed_at IS NOT NULL AND",
+            "ix_media_transcripts_event_at",
+        ),
+    ] {
+        let at = format!(
+            "substr(replace({column},'T',' '),1,19) || '.' || substr(substr({column},21) || '000000',1,6)"
+        );
+        let found = plan(format!(
+            "SELECT * FROM {table} WHERE {filter} {at} < '2026-01-01 00:00:00.000000'
+             ORDER BY {at} DESC, {keys} DESC LIMIT 1"
+        ))
+        .await;
+        assert!(found.contains(index), "{table}: {found}");
+        assert!(!found.contains("TEMP B-TREE"), "{table}: {found}");
+    }
+}

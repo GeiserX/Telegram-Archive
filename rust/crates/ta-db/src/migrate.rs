@@ -207,6 +207,68 @@ async fn upgrade_sqlite(
     Ok(())
 }
 
+/// The fixed-width SQLite form of an archive timestamp that the change feed
+/// sorts and pages on: `YYYY-MM-DD HH:MM:SS.ffffff`. A query matches an index
+/// below only when it applies this exact expression to the table's column.
+#[macro_export]
+macro_rules! sqlite_event_at {
+    ($column:literal) => {
+        concat!(
+            "substr(replace(",
+            $column,
+            ",'T',' '),1,19) || '.' || substr(substr(",
+            $column,
+            ",21) || '000000',1,6)"
+        )
+    };
+}
+
+// One index per change stream: its fixed-width time, then its tie-break keys,
+// limited to the rows the stream reads. Transcripts lead with their status,
+// or the planner prefers the plain status index and sorts.
+const CHANGE_INDEXES: &[(&str, &str, &str, &str)] = &[
+    (
+        "message_versions",
+        "captured_at",
+        "ix_message_versions_event_at",
+        concat!(
+            "CREATE INDEX IF NOT EXISTS ix_message_versions_event_at ON message_versions (",
+            sqlite_event_at!("captured_at"),
+            ", id)"
+        ),
+    ),
+    (
+        "reaction_history",
+        "observed_at",
+        "ix_reaction_history_event_at",
+        concat!(
+            "CREATE INDEX IF NOT EXISTS ix_reaction_history_event_at ON reaction_history (",
+            sqlite_event_at!("observed_at"),
+            ", id) WHERE count<previous_count"
+        ),
+    ),
+    (
+        "messages",
+        "deleted_at",
+        "ix_messages_deleted_event_at",
+        concat!(
+            "CREATE INDEX IF NOT EXISTS ix_messages_deleted_event_at ON messages (",
+            sqlite_event_at!("deleted_at"),
+            ", account_id, chat_id, id) WHERE is_deleted=1 AND deleted_at IS NOT NULL"
+        ),
+    ),
+    (
+        "media_transcripts",
+        "completed_at",
+        "ix_media_transcripts_event_at",
+        concat!(
+            "CREATE INDEX IF NOT EXISTS ix_media_transcripts_event_at ON media_transcripts (status, ",
+            sqlite_event_at!("completed_at"),
+            ", id) WHERE completed_at IS NOT NULL"
+        ),
+    ),
+];
+
 // columns.txt is the ORM's table, ordered primary key and non-key columns.
 // Extra columns and private rollback tables can survive Python upgrades.
 fn validate(schema: &Capabilities) -> Result<()> {
@@ -489,6 +551,16 @@ impl Session<'_> {
                  ON push_subscriptions (source_token_id)",
             )
             .await?;
+        }
+        if matches!(self, Self::Sqlite(_)) {
+            // The change feed orders SQLite timestamps by a fixed-width form,
+            // so Python's six-digit fractions and bare seconds tie. Index that
+            // exact expression, or every page sorts the whole stream.
+            for (table, column, name, sql) in CHANGE_INDEXES {
+                if schema.has_column(table, column) && !schema.has_index(name) {
+                    self.run(*sql).await?;
+                }
+            }
         }
         Ok(())
     }
