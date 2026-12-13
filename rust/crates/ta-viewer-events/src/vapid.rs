@@ -36,11 +36,15 @@ impl Keys {
     }
 
     // Every private-key form 9.x accepts: PEM (PKCS#8 or SEC1), or base64 of
-    // the raw scalar, PKCS#8 DER or SEC1 DER.
+    // the raw scalar, PKCS#8 DER or SEC1 DER. As in 9.x, a key is PEM when
+    // "-----BEGIN" occurs anywhere in it, and text around a stored key, such
+    // as a leading newline, is ignored.
     fn secret(private: &str) -> Option<SecretKey> {
-        if private.starts_with("-----BEGIN") {
-            SecretKey::from_pkcs8_pem(private)
-                .or_else(|_| SecretKey::from_sec1_pem(private))
+        let private = private.trim();
+        if let Some(start) = private.find("-----BEGIN") {
+            let pem = &private[start..];
+            SecretKey::from_pkcs8_pem(pem)
+                .or_else(|_| SecretKey::from_sec1_pem(pem))
                 .ok()
         } else {
             let raw = decode(private)?;

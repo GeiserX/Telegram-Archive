@@ -1279,6 +1279,25 @@ async fn a_missing_public_key_is_rebuilt_from_a_base64_private_key() {
     assert_eq!(stored, (der, public));
 }
 
+// 9.x reads a stored key with whitespace around it, such as a PEM key that
+// starts with a newline (`telegram_archive/web/push.py:185`).
+#[test]
+fn a_stored_private_key_may_carry_surrounding_whitespace() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
+    use p256::{elliptic_curve::sec1::ToEncodedPoint, pkcs8::EncodePrivateKey};
+    let secret = p256::SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let public = b64.encode(secret.public_key().to_encoded_point(false));
+    let pem = secret.to_pkcs8_pem(p256::pkcs8::LineEnding::LF).unwrap();
+    let der = b64.encode(secret.to_pkcs8_der().unwrap().as_bytes());
+    for stored in [
+        format!("\n  {}", pem.as_str()),
+        format!("{}\n\n", pem.as_str()),
+        format!(" {der}\n"),
+    ] {
+        assert!(vapid::Keys::parse(&stored, &public).is_some(), "{stored:?}");
+    }
+}
+
 // The socket and push routes read the session cookie with the access
 // layer's rule: the last occurrence wins and quotes are removed.
 #[tokio::test]
