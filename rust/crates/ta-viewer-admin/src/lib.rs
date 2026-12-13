@@ -30,6 +30,26 @@ macro_rules! with_pool {
     };
 }
 
+// The audit insert, for either driver. Run it on a pool or inside the
+// transaction whose change it records.
+macro_rules! audit {
+    ($admin:expr, $action:expr, $endpoint:expr) => {{
+        fn clamp(s: &str, width: usize) -> String {
+            s.chars().filter(|&c| c != '\0').take(width).collect()
+        }
+        sqlx::query(
+            "INSERT INTO viewer_audit_log
+            (username, role, action, endpoint, ip_address, created_at)
+            VALUES ($1, 'master', $2, $3, $4, $5)",
+        )
+        .bind(clamp(&$admin.username, 255))
+        .bind(clamp($action, 100))
+        .bind(clamp($endpoint, 255))
+        .bind($admin.ip.clone())
+        .bind(now())
+    }};
+}
+
 mod grants;
 mod overview;
 mod sessions;
@@ -120,22 +140,8 @@ impl FromRequestParts<Database> for Admin {
 
 impl Admin {
     async fn record(&self, action: &str, endpoint: &str) -> Result<()> {
-        fn clamp(s: &str, width: usize) -> String {
-            s.chars().filter(|&c| c != '\0').take(width).collect()
-        }
         with_pool!(self.db, pool, {
-            sqlx::query(
-                "INSERT INTO viewer_audit_log
-                (username, role, action, endpoint, ip_address, created_at)
-                VALUES ($1, 'master', $2, $3, $4, $5)",
-            )
-            .bind(clamp(&self.username, 255))
-            .bind(clamp(action, 100))
-            .bind(clamp(endpoint, 255))
-            .bind(&self.ip)
-            .bind(now())
-            .execute(pool)
-            .await?;
+            audit!(self, action, endpoint).execute(pool).await?;
         });
         Ok(())
     }

@@ -553,6 +553,38 @@ async fn end_all_reads_the_session_cookie_like_the_access_layer() {
 }
 
 #[tokio::test]
+async fn a_token_and_its_audit_row_commit_together() {
+    let (pool, app) = setup().await;
+    sqlx::query(
+        "CREATE TRIGGER refuse_audit BEFORE INSERT ON viewer_audit_log
+        BEGIN SELECT RAISE(ABORT, 'fixture driver detail'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let body = json!({"label":"x","allowed_chat_refs":["a"]});
+    let failed = call(&app, "POST", "tokens", body.clone(), 500).await;
+    assert_eq!(failed, json!({"detail":"Internal server error"}));
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM viewer_tokens")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(count().await, 0);
+    sqlx::query("DROP TRIGGER refuse_audit")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let created = call(&app, "POST", "tokens", body, 200).await;
+    assert_eq!(count().await, 1);
+    assert_eq!(
+        get(&app, "audit").await["logs"][0]["action"],
+        format!("token_created:{}", created["id"])
+    );
+}
+
+#[tokio::test]
 async fn proxy_cannot_keep_another_users_session() {
     let (pool, app) = setup().await;
     session(&pool, "current", "reader", None).await;
