@@ -202,6 +202,39 @@ impl App {
         }
         Ok(root)
     }
+    /// Whether a media or media_versions row of `chat` names `relative`
+    /// under `root`. A failed read confirms nothing.
+    async fn owns(&self, chat: &Chat, root: &Path, relative: &Path) -> bool {
+        let Some(name) = relative.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let pattern = format!(
+            "%{}",
+            name.replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
+        // The LIKE only narrows the chat's rows to this file name; each stored
+        // form (relative, absolute, Windows) is then matched exactly.
+        let paths: std::result::Result<Vec<String>, _> = with_pool!(self.db, |pool| {
+            sqlx::query_scalar(
+                "SELECT file_path FROM media
+                WHERE account_id=$1 AND chat_id=$2 AND file_path LIKE $3 ESCAPE '\\'
+                UNION ALL SELECT file_path FROM media_versions
+                WHERE account_id=$1 AND chat_id=$2 AND file_path LIKE $3 ESCAPE '\\'",
+            )
+            .bind(chat.account)
+            .bind(chat.id)
+            .bind(&pattern)
+            .fetch_all(pool)
+            .await
+        });
+        paths.is_ok_and(|paths| {
+            paths
+                .iter()
+                .any(|stored| files::relative(root, stored).as_deref() == Some(relative))
+        })
+    }
     async fn row(&self, chat: &Chat, key: &str) -> Result<Media> {
         let (id, kind) = parse_key(key).ok_or_else(no_file)?;
         let version = kind
@@ -252,9 +285,11 @@ async fn media(
         .unwrap_or(0);
     let root = app.download_root(&user)?;
     let row = app.row(&chat, &key).await?;
-    let path = files::resolve(root, row.path.as_deref(), chat.id)
-        .await
-        .ok_or_else(no_file)?;
+    let path = files::resolve(root, row.path.as_deref(), chat.id, async |path: &Path| {
+        app.owns(&chat, root, path).await
+    })
+    .await
+    .ok_or_else(no_file)?;
     let mime = files::inline(&path);
     let disposition = if download != 0 || mime.is_none() {
         let name = row

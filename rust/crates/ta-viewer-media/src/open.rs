@@ -282,9 +282,11 @@ async fn launch(
         .ok_or_else(|| missing("Not configured"))?;
     let root = app.download_root(user)?;
     let row = app.row(&chat, key).await?;
-    let path = files::resolve(root, row.path.as_deref(), chat.id)
-        .await
-        .ok_or_else(no_file)?;
+    let path = files::resolve(root, row.path.as_deref(), chat.id, async |path: &Path| {
+        app.owns(&chat, root, path).await
+    })
+    .await
+    .ok_or_else(no_file)?;
     if !folder && matches!(files::inline(&path), None | Some("application/x-tgsticker")) {
         return Err(Error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,

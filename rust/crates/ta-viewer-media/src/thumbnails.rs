@@ -324,9 +324,11 @@ pub(super) async fn thumbnail(
         return Err(unavailable());
     }
     let is_video = video(&relative).ok_or_else(unavailable)?;
-    let (source, entry) = files::locate(root, row.path.as_deref(), chat.id)
-        .await
-        .ok_or_else(unavailable)?;
+    let (source, entry) = files::locate(root, row.path.as_deref(), chat.id, async |path: &Path| {
+        app.owns(&chat, root, path).await
+    })
+    .await
+    .ok_or_else(unavailable)?;
     let dest = app
         .thumbs
         .destination(&relative)

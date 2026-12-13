@@ -54,17 +54,29 @@ pub(super) async fn contained(root: &Path, path: &Path) -> Option<PathBuf> {
 /// The file a media row of chat `chat_id` names. A missing path falls back
 /// only to that chat's own legacy folder: file names repeat across chats, so
 /// any other folder could hold a file of a chat the viewer may not see.
-pub(super) async fn resolve(root: &Path, stored: Option<&str>, chat_id: i64) -> Option<PathBuf> {
-    Some(locate(root, stored, chat_id).await?.0)
+pub(super) async fn resolve(
+    root: &Path,
+    stored: Option<&str>,
+    chat_id: i64,
+    owns: impl AsyncFnOnce(&Path) -> bool,
+) -> Option<PathBuf> {
+    Some(locate(root, stored, chat_id, owns).await?.0)
 }
 
 /// `resolve`, plus the entry it matched under the chat folder, before links
 /// are followed. A deduplicated file links into `_shared`; its chat folder and
 /// its name there are still what the 9.x caches were keyed by.
+///
+/// The old positive folder `X` of group `-X` (or channel `-(10^12 + X)`) is
+/// also the folder of user chat `X` and of the other of those two chats, so a
+/// same-named file there may be theirs. A fallback into it is served only when
+/// `owns` confirms, from the chat's own media or media_versions rows, that the
+/// chat names that file. The chat's current folder `-X` is its alone.
 pub(super) async fn locate(
     root: &Path,
     stored: Option<&str>,
     chat_id: i64,
+    owns: impl AsyncFnOnce(&Path) -> bool,
 ) -> Option<(PathBuf, PathBuf)> {
     let relative = relative(root, stored?)?;
     let candidate = root.join(&relative);
@@ -73,7 +85,11 @@ pub(super) async fn locate(
     }
     let (folder, tail) = relative.to_str()?.split_once('/')?;
     let other = ta_export::media::legacy_folder(folder, chat_id)?;
-    let candidate = root.join(other).join(tail);
+    let fallback = Path::new(&other).join(tail);
+    if !other.starts_with('-') && !owns(&fallback).await {
+        return None;
+    }
+    let candidate = root.join(fallback);
     Some((contained(root, &candidate).await?, candidate))
 }
 pub(super) fn inline(path: &Path) -> Option<&'static str> {
@@ -355,17 +371,54 @@ mod tests {
     }
 
     const CHANNEL: i64 = -1_000_000_000_007;
+    async fn always(_: &Path) -> bool {
+        true
+    }
+    async fn never(_: &Path) -> bool {
+        false
+    }
 
     #[tokio::test]
     async fn missing_path_falls_back_to_the_chats_own_legacy_folder() {
         let (_dir, root) = archive(&["7/own.bin", "7/chan.bin"]);
+        async fn mine(path: &Path) -> bool {
+            path == Path::new("7/own.bin") || path == Path::new("7/chan.bin")
+        }
         assert_eq!(
-            resolve(&root, Some("-7/own.bin"), -7).await,
+            resolve(&root, Some("-7/own.bin"), -7, mine).await,
             Some(root.join("7/own.bin"))
         );
         assert_eq!(
-            resolve(&root, Some("-1000000000007/chan.bin"), CHANNEL).await,
+            resolve(&root, Some("-1000000000007/chan.bin"), CHANNEL, mine).await,
             Some(root.join("7/chan.bin"))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_shared_old_folder_serves_only_a_file_the_chat_names() {
+        // `7/photo.jpg` belongs to user chat 7; group -7 has its own photo.jpg
+        // row that lost its file. Without a row of -7 naming `7/photo.jpg`, the
+        // group gets nothing.
+        let (_dir, root) = archive(&["7/photo.jpg"]);
+        assert_eq!(
+            resolve(&root, Some("-7/photo.jpg"), -7, async |_: &Path| false).await,
+            None
+        );
+        assert_eq!(
+            resolve(
+                &root,
+                Some("-1000000000007/photo.jpg"),
+                CHANNEL,
+                async |_: &Path| false
+            )
+            .await,
+            None
+        );
+        // The chat's own current folder needs no row: no other chat writes there.
+        let (_dir, root) = archive(&["-7/photo.jpg"]);
+        assert_eq!(
+            resolve(&root, Some("7/photo.jpg"), -7, async |_: &Path| false).await,
+            Some(root.join("-7/photo.jpg"))
         );
     }
 
@@ -373,11 +426,11 @@ mod tests {
     async fn legacy_row_finds_the_chats_current_folder() {
         let (_dir, root) = archive(&["-7/rev.bin", "-1000000000007/chan.bin"]);
         assert_eq!(
-            resolve(&root, Some("7/rev.bin"), -7).await,
+            resolve(&root, Some("7/rev.bin"), -7, never).await,
             Some(root.join("-7/rev.bin"))
         );
         assert_eq!(
-            resolve(&root, Some("7/chan.bin"), CHANNEL).await,
+            resolve(&root, Some("7/chan.bin"), CHANNEL, never).await,
             Some(root.join("-1000000000007/chan.bin"))
         );
     }
@@ -390,12 +443,12 @@ mod tests {
             "-1000000000007/user.bin",
             "-8/direct.bin",
         ]);
-        assert_eq!(resolve(&root, Some("-8/other.bin"), -7).await, None);
-        assert_eq!(resolve(&root, Some("7/user.bin"), 7).await, None);
-        assert_eq!(resolve(&root, Some("7/user.bin"), -8).await, None);
+        assert_eq!(resolve(&root, Some("-8/other.bin"), -7, always).await, None);
+        assert_eq!(resolve(&root, Some("7/user.bin"), 7, always).await, None);
+        assert_eq!(resolve(&root, Some("7/user.bin"), -8, always).await, None);
         // A stored path that exists is the row's own file, whatever its folder.
         assert_eq!(
-            resolve(&root, Some("-8/direct.bin"), -7).await,
+            resolve(&root, Some("-8/direct.bin"), -7, always).await,
             Some(root.join("-8/direct.bin"))
         );
     }

@@ -572,3 +572,44 @@ async fn transcript_twins_stay_inside_the_served_chat() {
     assert_eq!(item["transcript"]["text"], "same chat");
     assert_eq!(item["transcripts"].as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn the_old_group_folder_serves_only_files_the_group_names() {
+    // Group -19's old folder `19/` is also user chat 19's folder. Its photo row
+    // lost its file, and user chat 19 has a file with the same name there.
+    let db = sqlite(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+         VALUES (1,-19,'group','group',0),(1,19,'user','private',0);
+        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (1,-19,1,9,'2024-01-02 12:00:00','g',0,0),(1,19,1,19,'2024-01-02 12:00:00','u',0,0);
+        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded)
+         VALUES (1,-19,1,'g','photo','-19/1_x.jpg',1),(1,19,1,'u','photo','19/1_x.jpg',1);",
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("media");
+    fs::create_dir_all(root.join("19")).unwrap();
+    fs::write(root.join("19/1_x.jpg"), "user chat").unwrap();
+    let router = router_with_options(
+        db.clone(),
+        Options {
+            media_root: root.clone(),
+            open_path: Some("true %PATH%".into()),
+            ..Options::default()
+        },
+    );
+    let app = client(&router, "master", false, r#"["group"]"#);
+    request(&app, "/media/group/1_photo", &[], 404).await;
+    request(&app, "/media/thumb/200/group/1_photo", &[], 404).await;
+    assert_eq!(post(&app, "/media/open-path/group/1_photo").await.0, 404);
+    // A row of the group that names the old path, in any stored form, is the
+    // group's own claim on that file.
+    run(
+        &db,
+        "INSERT INTO media_versions (account_id,chat_id,message_id,media_id,file_path,downloaded,date,captured_at)
+         VALUES (1,-19,1,'g','/old/media/19/1_x.jpg',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+    )
+    .await;
+    assert_eq!(get(&app, "/media/group/1_photo").await, "user chat");
+    assert_eq!(post(&app, "/media/open-path/group/1_photo").await.0, 200);
+}
