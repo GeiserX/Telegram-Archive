@@ -289,6 +289,28 @@ async fn single_row_repair_requeues_a_pending_row_at_the_retry_cap() {
     );
 }
 
+// A stored empty-file digest records damage, not the attachment. With the
+// file gone the size rule decides, as it does while the empty file exists.
+#[tokio::test]
+async fn verification_refetches_a_missing_file_whose_digest_is_the_empty_file() {
+    let f = Fixture::new().await;
+    f.sql(
+        "INSERT INTO media(account_id,id,message_id,chat_id,file_path,file_size,downloaded) VALUES
+        (1,'e',1,8,'8/e',4,1);",
+    )
+    .await;
+    f.set_hash("e", &digest(b"")).await;
+    let report = verify_media(&f.db, f.root(), 1, Default::default(), |_, _, file| {
+        file.write_all(b"good").unwrap();
+        Fetch::Complete
+    })
+    .await
+    .unwrap();
+    assert_eq!((report.missing, report.redownloaded), (1, 1));
+    assert_eq!(fs::read(f.root().join("8/e")).unwrap(), b"good");
+    assert_eq!(f.hash_of("e").await, Some(digest(b"good")));
+}
+
 // A stop between the backup link and the publication leaves a second name
 // for the same damaged bytes. The next pass recovers it instead of failing
 // on the taken name forever; a backup with other bytes is never discarded.
