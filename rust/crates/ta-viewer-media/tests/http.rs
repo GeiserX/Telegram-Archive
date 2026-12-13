@@ -602,6 +602,22 @@ async fn the_old_group_folder_serves_only_files_the_group_names() {
     request(&app, "/media/group/1_photo", &[], 404).await;
     request(&app, "/media/thumb/200/group/1_photo", &[], 404).await;
     assert_eq!(post(&app, "/media/open-path/group/1_photo").await.0, 404);
+    // Group -19 of another account naming that file is no claim of this one.
+    run(
+        &db,
+        "INSERT INTO accounts (id,label) VALUES (2,'other');
+        INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+         VALUES (2,-19,'other-group','group',0);
+        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (2,-19,1,9,'2024-01-02 12:00:00','g',0,0);
+        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded)
+         VALUES (2,-19,1,'g','photo','19/1_x.jpg',1);
+        INSERT INTO media_versions (account_id,chat_id,message_id,media_id,file_path,downloaded,date,captured_at)
+         VALUES (2,-19,1,'g','19/1_x.jpg',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+    )
+    .await;
+    request(&app, "/media/group/1_photo", &[], 404).await;
+    assert_eq!(post(&app, "/media/open-path/group/1_photo").await.0, 404);
     // A row of the group that names the old path, in any stored form, is the
     // group's own claim on that file.
     run(
