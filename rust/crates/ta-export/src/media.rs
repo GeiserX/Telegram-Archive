@@ -99,11 +99,9 @@ fn cached_in(relative: &str, source: &Path, root: Option<&Path>, cache: &Path) -
     let legacy = read("400", stem)?;
     let root = root?;
     let prefix = format!("{stem}.");
-    let parent = root
-        .join(folder)
-        .canonicalize()
-        .ok()
-        .or_else(|| source.parent().map(Path::to_owned))?;
+    // Look for a same-stem sibling where the file was found, which can be a
+    // legacy folder. The cache keys keep the stored folder.
+    let parent = source.parent()?.canonicalize().ok()?;
     if !parent.starts_with(root) {
         return None;
     }
@@ -913,6 +911,26 @@ mod tests {
         assert!(source.poster(&media, &file, true).unwrap().is_some());
         assert!(fs::symlink_metadata(&dest).unwrap().is_symlink());
         assert!(!outside.join("target").exists());
+    }
+
+    #[test]
+    fn legacy_still_ambiguity_is_checked_where_the_file_was_found() {
+        let base = tempfile::tempdir().unwrap();
+        let (root, _, _) = archive(base.path(), "v.mp4");
+        // The stored folder `7` exists but holds no copy; the file resolves to `-7`.
+        fs::create_dir(root.join("7")).unwrap();
+        fs::create_dir_all(root.join(".thumbs/400/7")).unwrap();
+        fs::write(root.join(".thumbs/400/7/v.webp"), POSTER).unwrap();
+        let media = json!({"file_path": "7/v.mp4"});
+        let mut source = LocalMedia(Some(&root));
+        let file = source.resolve("7/v.mp4", -7).unwrap();
+        assert_eq!(file, root.join("-7/v.mp4").canonicalize().unwrap());
+        assert_eq!(
+            source.poster(&media, &file, false).unwrap().unwrap(),
+            POSTER
+        );
+        fs::write(root.join("-7/v.jpg"), b"photo").unwrap();
+        assert_eq!(source.poster(&media, &file, false).unwrap(), None);
     }
 
     #[test]
