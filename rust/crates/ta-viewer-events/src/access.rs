@@ -39,6 +39,8 @@ impl Grant {
 pub(crate) struct Access {
     scopes: Vec<ChatScope>,
     pub no_download: bool,
+    // The share link that minted the session, when known.
+    pub source: Option<i32>,
 }
 
 impl Access {
@@ -103,6 +105,7 @@ impl Identity {
         let mut access = Access {
             scopes: vec![self.user.scope.clone()],
             no_download: self.user.no_download,
+            source: None,
         };
         let mut source = None;
         if let Some(token) = &self.session {
@@ -128,11 +131,13 @@ impl Identity {
                     &self.user.username,
                     source,
                     self.user.role == "token",
+                    false,
                 )
                 .await?
         {
             return Ok(None);
         }
+        access.source = source;
         Ok(Some(access))
     }
 }
@@ -178,27 +183,38 @@ impl App {
         Ok(ids.is_empty() || ids.contains(&id))
     }
 
+    // `channel` asks whether a push channel is live rather than a session.
     async fn owner(
         &self,
         access: &mut Access,
         name: &str,
         source: Option<i32>,
         token: bool,
+        channel: bool,
     ) -> Result<bool> {
         if token {
             // A persisted session identifies the exact token: its label may
             // change and link expiry only stops new exchanges, so only
-            // revocation ends it. Older push rows only have the minted name,
-            // which must still name a live link. Never combine grants across labels.
-            let rows = match source {
-                Some(id) => query!(&self.db, fetch_all, Grant,
+            // revocation ends it. A push channel stays live only while the
+            // link that registered it still mints its owner name and has not
+            // expired, as in 9.x delivery. A channel with no recorded link
+            // cannot be attributed and is never live. Never combine grants
+            // across labels.
+            let rows = match (source, channel) {
+                (Some(id), false) => query!(&self.db, fetch_all, Grant,
                     "SELECT allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
                      FROM viewer_tokens WHERE id=$1 AND is_revoked=0", id)?,
-                None => query!(&self.db, fetch_all, Grant,
+                (Some(id), true) => query!(&self.db, fetch_all, Grant,
+                    "SELECT allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
+                     FROM viewer_tokens WHERE 'token:' || COALESCE(NULLIF(label,''),'token:' || CAST(id AS TEXT))=$1
+                     AND id=$2 AND is_revoked=0 AND (expires_at IS NULL OR expires_at>$3)",
+                     name, id, ta_clock::now().naive_utc())?,
+                (None, false) => query!(&self.db, fetch_all, Grant,
                     "SELECT allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
                      FROM viewer_tokens WHERE 'token:' || COALESCE(NULLIF(label,''),'token:' || CAST(id AS TEXT))=$1
                      AND is_revoked=0 AND (expires_at IS NULL OR expires_at>$2)",
                      name, ta_clock::now().naive_utc())?,
+                (None, true) => return Ok(false),
             };
             if rows.is_empty() {
                 return Ok(false);
@@ -223,16 +239,19 @@ impl App {
         Ok(true)
     }
 
-    pub async fn owner_allows(&self, name: &str, chat: &Chat) -> Result<bool> {
+    // Whether the owner of a push channel, named by its username and the
+    // share link recorded at registration, may still receive this chat.
+    pub async fn owner_allows(&self, name: &str, source: Option<i32>, chat: &Chat) -> Result<bool> {
         if name.is_empty() {
             return Ok(true);
         }
         let mut access = Access {
             scopes: vec![],
             no_download: false,
+            source: None,
         };
         Ok(self
-            .owner(&mut access, name, None, name.starts_with("token:"))
+            .owner(&mut access, name, source, name.starts_with("token:"), true)
             .await?
             && access.allows(chat))
     }
