@@ -61,8 +61,8 @@ pub struct ChatArgs {
 struct Exists;
 
 /// Write through a staging file, then publish it at `path`. The staging file is
-/// owner-only while it is written. A replaced file keeps its own mode; a new
-/// file gets 0o666 less the umask.
+/// owner-only while it is written. A replaced file keeps its own mode and
+/// group; a new file gets 0o666 less the umask.
 fn atomic<T>(
     path: &Path,
     force: bool,
@@ -78,22 +78,26 @@ fn atomic<T>(
     }
     let mut temp = builder.tempfile_in(dir)?;
     #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::PermissionsExt;
+    let (mode, group) = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         match fs::symlink_metadata(path) {
-            Ok(m) if force && m.is_file() => {
-                fs::Permissions::from_mode(m.permissions().mode() & 0o777)
-            }
+            Ok(m) if force && m.is_file() => (
+                fs::Permissions::from_mode(m.permissions().mode() & 0o777),
+                Some(m.gid()),
+            ),
             // An empty probe created 0o666 shows the umask without ever
             // widening the staging file or touching the process umask.
-            _ => tempfile::Builder::new()
-                .prefix(".export-")
-                .suffix(".mode")
-                .permissions(fs::Permissions::from_mode(0o666))
-                .tempfile_in(dir)?
-                .as_file()
-                .metadata()?
-                .permissions(),
+            _ => (
+                tempfile::Builder::new()
+                    .prefix(".export-")
+                    .suffix(".mode")
+                    .permissions(fs::Permissions::from_mode(0o666))
+                    .tempfile_in(dir)?
+                    .as_file()
+                    .metadata()?
+                    .permissions(),
+                None,
+            ),
         }
     };
     let result = {
@@ -103,7 +107,21 @@ fn atomic<T>(
         result
     };
     #[cfg(unix)]
-    temp.as_file().set_permissions(mode)?;
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mut mode = mode;
+        if let Some(gid) = group {
+            // The group bits belong to the replaced file's group. When the
+            // staging file cannot take that group, its own group gets nothing.
+            let file = temp.as_file();
+            if std::os::unix::fs::fchown(file, None, Some(gid)).is_err()
+                || file.metadata()?.gid() != gid
+            {
+                mode.set_mode(mode.mode() & !0o070);
+            }
+        }
+        temp.as_file().set_permissions(mode)?;
+    }
     if force {
         temp.persist(path).map_err(|e| e.error)?;
     } else if let Err(e) = temp.persist_noclobber(path) {
