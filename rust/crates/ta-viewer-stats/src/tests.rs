@@ -564,6 +564,16 @@ async fn notifications_require_a_current_cookie_when_password_auth_is_on() {
     );
     let body = call(&app, path, None, &[("cookie", "viewer_auth=live")], 200).await;
     assert_eq!(body["enabled"], true);
+    // The cookie is read with the access layer's rule: quotes removed.
+    let body = call(
+        &app,
+        path,
+        None,
+        &[("cookie", "viewer_auth=\"fresh\"")],
+        200,
+    )
+    .await;
+    assert_eq!(body["enabled"], true);
 }
 
 #[tokio::test]

@@ -100,15 +100,12 @@ impl Config {
 // The session must still be valid the way the access middleware sees it:
 // an active viewer account, or a token that was not revoked.
 async fn valid_cookie(state: &Shared, headers: &HeaderMap) -> bool {
-    let Some(token) = headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|v| v.trim().strip_prefix("viewer_auth="))
-        .next_back()
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(token) = ta_scope::session_cookie(
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+    ) else {
         return false;
     };
     let row = with_pool!(&state.db, |pool| {
