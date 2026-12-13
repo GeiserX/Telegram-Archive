@@ -336,6 +336,9 @@ pub fn replace_committed<E>(
     match entry(&backup)? {
         None => (),
         // A second name for the bytes still at dest: nothing to recover.
+        // Known limit: a real attachment named `<x>.verify-bak` that is a
+        // hard link to `<x>` is taken for such a leftover. 9.x uses the
+        // same backup name.
         Some(old) if identity(&old).is_some() && same_file(&old, &current)? => {
             fs::remove_file(&backup)?;
             sync_dir(dir)?;
@@ -353,6 +356,10 @@ pub fn replace_committed<E>(
             return Err(e.error);
         }
     };
+    // Known limit: a writer that renames over dest without taking the
+    // directory lock can still land between this identity check and the
+    // rename. Every publisher in this workspace takes the lock; a running
+    // 9.x must be stopped first (9.x itself restores with no check at all).
     let restore = || -> io::Result<bool> {
         let current = entry(dest)?.as_ref().and_then(identity);
         if ours.is_none() || current != ours {
