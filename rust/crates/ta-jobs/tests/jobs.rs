@@ -620,6 +620,44 @@ async fn old_request_age_does_not_expire_a_recent_assignment() {
     );
 }
 
+/// Reads the pushed transcript row over its own connection when the push
+/// arrives, records (pushed status, stored status, completed), answers 503.
+struct TerminalAtPush {
+    db: std::path::PathBuf,
+    seen: Arc<Mutex<Vec<(String, String, bool)>>>,
+}
+
+impl wiremock::Respond for TerminalAtPush {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let push: Value = serde_json::from_slice(&request.body).unwrap();
+        let id = push["data"]["transcript_id"].as_i64().unwrap();
+        let url = format!("sqlite://{}?mode=ro", self.db.display());
+        // The mock server answers synchronously; read on a thread of our own.
+        let (stored, completed): (String, bool) = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use sqlx::Connection;
+                    let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+                    sqlx::query_as(
+                        "SELECT status, completed_at IS NOT NULL FROM media_transcripts WHERE id=$1",
+                    )
+                    .bind(id)
+                    .fetch_one(&mut conn)
+                    .await
+                    .unwrap()
+                })
+        })
+        .join()
+        .unwrap();
+        let pushed = push["data"]["status"].as_str().unwrap().to_owned();
+        self.seen.lock().unwrap().push((pushed, stored, completed));
+        ResponseTemplate::new(503)
+    }
+}
+
 #[tokio::test]
 async fn sync_and_skip_notify_only_after_terminal_writes_even_when_push_fails() {
     use ta_notify::realtime::{RealtimeConfig, RealtimeNotifier};
@@ -661,14 +699,26 @@ async fn sync_and_skip_notify_only_after_terminal_writes_even_when_push_fails() 
         json!({"text":"synthetic speech","language":"eng"}),
     )
     .await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
     Mock::given(method("POST"))
         .and(path("/internal/push"))
-        .respond_with(ResponseTemplate::new(503))
+        .respond_with(TerminalAtPush {
+            db: a.dir.path().join("archive.db"),
+            seen: seen.clone(),
+        })
         .expect(2)
         .mount(&server)
         .await;
     let stats = r.drain(1, &mut c, &settings).await.unwrap();
     assert_eq!((stats.done, stats.skipped), (1, 1));
+    // Each push found its row already terminal through another connection.
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    for (pushed, stored, completed) in seen {
+        assert_eq!(pushed, stored);
+        assert!(!matches!(stored.as_str(), "queued" | "running"), "{stored}");
+        assert!(completed);
+    }
     assert!(r.tick(1, &mut c, &settings).await.unwrap().is_none());
     let reason: String =
         sqlx::query_scalar("SELECT error FROM media_transcripts WHERE media_id='long'")
