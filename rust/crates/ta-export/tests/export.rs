@@ -20,7 +20,8 @@ struct Fixture {
     staging: Option<(PathBuf, Vec<u32>)>,
 }
 impl Fixture {
-    /// Record the mode of every staging file in the watched directory.
+    /// Record the mode of every staging file in the watched directory. The
+    /// exporter calls this before it writes any byte to the staging file.
     fn probe(&mut self) {
         #[cfg(unix)]
         if let Some((dir, modes)) = &mut self.staging {
