@@ -614,4 +614,31 @@ async fn long_share_labels_mint_a_username_that_fits() {
     request(&a, "/private", "", &[("cookie", &cookie)], 200).await;
 }
 
+#[tokio::test]
+async fn a_new_login_survives_the_session_cap_whatever_the_clock_says() {
+    let db = memory().await;
+    // Ten sessions stamped later than now, with keys sorting after any new key.
+    for n in 0..10 {
+        match &db {
+            Database::Sqlite(pool) => sqlx::query(
+                "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
+                VALUES ($1,'operator','master',4102444800,4102444800)",
+            )
+            .bind(format!("~{n}"))
+            .execute(pool)
+            .await
+            .unwrap(),
+            Database::Postgres(_) => unreachable!(),
+        };
+    }
+    let a = app(&db, config());
+    let cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    request(&a, "/private", "", &[("cookie", &cookie)], 200).await;
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 10);
+    assert_eq!(
+        count!(&db, "SELECT COUNT(*) FROM viewer_sessions WHERE token='~0'"),
+        0
+    );
+}
+
 mod sso;

@@ -152,10 +152,13 @@ pub(super) async fn issue(db: &Database, key: &str, login: Login<'_>) -> Result<
                 .bind(key).bind(&user.username).bind(user.role).bind(restricted.then_some("[]"))
                 .bind(&user.accounts).bind(&user.refs).bind(i32::from(user.no_download))
                 .bind(source).bind(timestamp).execute(&mut *$tx).await?;
-            sqlx::query("DELETE FROM viewer_sessions WHERE username=$1 AND token NOT IN
-                (SELECT token FROM viewer_sessions WHERE username=$1
-                 ORDER BY created_at DESC,token DESC LIMIT 10)")
-                .bind(&user.username).execute(&mut *$tx).await?;
+            // Keep the new session and the newest nine others, as Python
+            // evicts before it creates. Clock steps or equal times cannot
+            // sort the new session out.
+            sqlx::query("DELETE FROM viewer_sessions WHERE username=$1 AND token<>$2 AND token NOT IN
+                (SELECT token FROM viewer_sessions WHERE username=$1 AND token<>$2
+                 ORDER BY created_at DESC,token DESC LIMIT 9)")
+                .bind(&user.username).bind(key).execute(&mut *$tx).await?;
             $tx.commit().await?;
             Ok(user)
         }};
