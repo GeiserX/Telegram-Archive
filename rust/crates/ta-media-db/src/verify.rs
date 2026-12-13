@@ -52,7 +52,9 @@ fn suspect(size: u64, expected: Option<u64>) -> bool {
 /// Run when VERIFY_MEDIA is enabled. The synchronous callback runs on a
 /// blocking worker and receives the current row, message ID and a private
 /// staging file. Return Unavailable for edits requiring a new version.
-/// No transport is opened by this crate.
+/// The callback applies the current download policy (size and media type),
+/// as Python's _process_media does, and returns Unavailable for a row that
+/// policy would skip. No transport is opened by this crate.
 pub async fn verify_media(
     db: &Database,
     root: &Path,
