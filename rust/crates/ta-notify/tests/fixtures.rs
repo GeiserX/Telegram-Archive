@@ -58,7 +58,12 @@ fn config_errors_do_not_echo_input() {
 
 #[test]
 fn backend_selection_uses_url_first() {
-    for scheme in ["postgresql", "postgresql+asyncpg", "POSTGRES"] {
+    for scheme in [
+        "postgresql",
+        "postgresql+asyncpg",
+        "postgres+asyncpg",
+        "POSTGRES",
+    ] {
         assert!(uses_postgres(&format!("{scheme}://127.0.0.1"), "sqlite"));
     }
     assert!(uses_postgres("", "PostgreSQL"));
