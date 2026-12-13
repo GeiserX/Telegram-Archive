@@ -232,7 +232,9 @@ async def _copy_live_session_in_thread(source: str, target: str) -> None:
             cancelled = e
     if cancelled is not None:
         if not worker.cancelled() and worker.exception() is not None:
-            logger.warning("A session copy failed after its caller was cancelled: %s", worker.exception())
+            logger.warning(
+                "A session copy failed after its caller was cancelled: %s", type(worker.exception()).__name__
+            )
         raise cancelled
     worker.result()
 
