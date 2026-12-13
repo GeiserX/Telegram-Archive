@@ -23,7 +23,7 @@ fn settings(overrides: &[(&str, &str)]) -> Config {
             .map(|(_, v)| *v)
             .unwrap_or(match k {
                 "VIEWER_USERNAME" => "Operator",
-                "VIEWER_PASSWORD" => "example-master",
+                "VIEWER_PASSWORD" => "fixture-operator-token-0000",
                 "AUTH_PROXY_ADMIN_USERS" => "ProxyAdmin",
                 "AUTH_SESSION_DAYS" => "2",
                 "SECURE_COOKIES" => "true",

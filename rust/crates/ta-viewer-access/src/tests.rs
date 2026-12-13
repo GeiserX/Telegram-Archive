@@ -12,8 +12,8 @@ use sqlx::{
 };
 use tower::ServiceExt;
 
-const MASTER: &str = r#"{"username":"operator","password":"example-master"}"#;
-const VIEWER: &str = r#"{"username":"reader","password":" example-viewer "}"#;
+const MASTER: &str = r#"{"username":"operator","password":"fixture-operator-token-0000"}"#;
+const VIEWER: &str = r#"{"username":"reader","password":" fixture-viewer-token-0000 "}"#;
 const SHARE: &str = r#"{"token":" example-share "}"#;
 const CHECK: &str = "/api/auth/check";
 const END: &str = "/api/admin/sessions/end-all";
@@ -34,7 +34,7 @@ fn config() -> Config {
     Config::from_vars(|key| {
         match key {
             "VIEWER_USERNAME" => "operator",
-            "VIEWER_PASSWORD" => " example-master ",
+            "VIEWER_PASSWORD" => " fixture-operator-token-0000 ",
             "AUTH_PROXY_HEADER" => "X-Identity",
             "AUTH_PROXY_ADMIN_USERS" => "proxy-admin",
             "AUTH_SESSION_DAYS" => "2",
@@ -160,7 +160,7 @@ async fn lifecycle(db: &Database) {
     // Python hashlib.pbkdf2_hmac with the same synthetic salt as text for
     // viewer passwords and decoded from hex for share links.
     execute!(db,"INSERT INTO viewer_accounts(username,password_hash,salt,allowed_accounts,allowed_chat_refs,no_download)
-        VALUES ('reader','108b0ee61f369754a82aa5b0e1af81102165da8ca75cae6c00536160de790b58','616263','[2,2]','[\"room\"]',1)");
+        VALUES ('reader','53ef7d15a867077da4ee26893939f1b5d91b620e22e62950fdcfa18f7d38b884','616263','[2,2]','[\"room\"]',1)");
     execute!(db,"INSERT INTO viewer_tokens(token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs,no_download)
         VALUES ('ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263','demo','operator','[]','[\"room\"]',1)");
     let router = app(db, config());
