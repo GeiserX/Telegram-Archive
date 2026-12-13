@@ -334,4 +334,71 @@ mod tests {
         assert!(!sql.contains("media_transcripts"));
         assert!(!sql.contains("voice_hits"));
     }
+
+    // F026: run both PostgreSQL plans, not only their text.
+    #[tokio::test]
+    #[ignore = "requires a fresh disposable PostgreSQL archive"]
+    async fn postgres_walk_and_materialized_plans_return_the_same_page() {
+        let url = std::env::var("TA_VIEWER_SEARCH_TEST_POSTGRES").unwrap();
+        let db = Database::connect(&url).await.unwrap();
+        let Database::Postgres(pool) = &db else {
+            panic!("TA_VIEWER_SEARCH_TEST_POSTGRES must name a PostgreSQL archive");
+        };
+        db.migrate().await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO chats (account_id,id,ref,type,title,first_name,last_synced_message_id,is_forum) VALUES
+            (1,-5,'room','group','Room',NULL,0,0),
+            (1,8,'one','private',NULL,'Test',0,0);
+            INSERT INTO messages (account_id,chat_id,id,date,text,is_outgoing,is_pinned,is_deleted) VALUES
+            (1,-5,1,'2026-01-01 10:00:00','lantern one',0,0,0),
+            (1,-5,2,'2026-01-02 10:00:00','lantern two',0,0,0),
+            (1,-5,3,'2026-01-03 10:00:00','lantern three',0,0,0),
+            (1,8,1,'2026-01-01 11:00:00','lantern four',0,0,0),
+            (1,8,2,'2026-01-02 11:00:00','both lantern',0,0,0),
+            (1,8,3,'2026-01-03 11:00:00',NULL,0,0,0),
+            (1,8,4,'2026-01-04 11:00:00','unrelated',0,0,0);
+            INSERT INTO media(account_id,id,message_id,chat_id,downloaded) VALUES
+            (1,'both',2,8,1),(1,'voice',3,8,1);
+            INSERT INTO media_transcripts(account_id,media_id,text,status,requested_at,created_at) VALUES
+            (1,'both','lantern spoken','done',now(),now()),
+            (1,'voice','lantern voice','done',now(),now());",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let everything = ChatScope::from_columns([], None, None, false);
+        let room = ChatScope::from_columns([], None, Some(r#"["room"]"#), false);
+        for (scope, total) in [(&everything, 6), (&room, 3)] {
+            let query = Search {
+                pg: true,
+                term: "lantern".into(),
+                grants: Grants::from(scope),
+                transcripts: true,
+                history: true,
+            };
+            assert_eq!(query.count(&db).await.unwrap(), total);
+            let mut keys = Vec::new();
+            for offset in [0, 4] {
+                let page = Page { limit: 4, offset };
+                let walk = query.rows(&db, &page, true).await.unwrap();
+                let set = query.rows(&db, &page, false).await.unwrap();
+                let key = |rows: &[Hit]| {
+                    rows.iter()
+                        .map(|h| (h.chat_id, h.id, h.via))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(key(&walk), key(&set), "offset {offset}");
+                keys.extend(key(&set).into_iter().take(4));
+            }
+            assert_eq!(keys.len(), total as usize);
+            if total == 6 {
+                // Body and transcript both match: one row, labelled "message".
+                assert_eq!(keys.iter().filter(|k| (k.0, k.1) == (8, 2)).count(), 1);
+                assert!(keys.contains(&(8, 2, 0)));
+                assert!(keys.contains(&(8, 3, 1)));
+            } else {
+                assert!(keys.iter().all(|k| k.0 == -5));
+            }
+        }
+    }
 }
