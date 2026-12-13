@@ -565,4 +565,31 @@ async fn display_filter_failure_is_not_cached_and_never_blocks_a_session() {
     );
 }
 
+#[tokio::test]
+async fn offline_master_is_checked_against_its_lifetime_after_the_lookup() {
+    let auth = Auth {
+        db: memory().await,
+        cfg: config(),
+        attempts: Mutex::default(),
+        temporary: Mutex::default(),
+        hashing: Arc::new(Semaphore::new(1)),
+    };
+    let lifetime = auth.cfg.lifetime as f64;
+    assert!(temporary_live(1000.0, auth.cfg.lifetime, 1000.0 + lifetime));
+    assert!(!temporary_live(
+        1000.0,
+        auth.cfg.lifetime,
+        1000.5 + lifetime
+    ));
+    auth.temporary.lock().unwrap().insert("kept".into(), 1000.0);
+    let Ok(kept) = auth.offline_master("kept", 1000.0 + lifetime) else {
+        panic!("a session within its lifetime is kept")
+    };
+    assert_eq!((kept.username.as_str(), kept.role), ("operator", "master"));
+    let expired = auth.offline_master("kept", 1001.0 + lifetime);
+    assert!(expired.err() == Some(Failure(401, "Session expired")));
+    assert!(auth.temporary.lock().unwrap().is_empty());
+    assert!(auth.offline_master("kept", 0.0).err() == Some(Failure::DENIED));
+}
+
 mod sso;
