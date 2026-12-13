@@ -2,7 +2,7 @@ use super::*;
 use image::{ImageFormat, ImageReader, imageops::FilterType};
 use sha2::{Digest, Sha256};
 use std::{
-    hash::{DefaultHasher, Hash, Hasher},
+    future::Future,
     io::Cursor,
     process::Stdio,
     time::{Duration, Instant},
@@ -10,30 +10,55 @@ use std::{
 use tokio::{
     fs,
     process::Command,
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, Semaphore, watch},
     time::timeout,
 };
 
-pub(super) fn video(path: &Path) -> Option<bool> {
-    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+fn kind(extension: &str) -> Option<bool> {
+    match extension.to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "tiff" => Some(false),
         "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v" | "3gp" => Some(true),
         _ => None,
     }
 }
+pub(super) fn video(path: &Path) -> Option<bool> {
+    kind(path.extension()?.to_str()?)
+}
+
+/// One thumbnail to make: the file to decode, the entry naming it in its chat
+/// folder (the same file unless it links into `_shared`), and the cache file.
+pub(super) struct Job {
+    source: PathBuf,
+    entry: PathBuf,
+    dest: PathBuf,
+    is_video: bool,
+}
+
+type Pending = watch::Receiver<Option<Option<PathBuf>>>;
+
 pub(super) struct Cache {
+    media: Option<PathBuf>,
     root: Option<PathBuf>,
     _temporary: Option<tempfile::TempDir>,
     images: Semaphore,
     videos: Semaphore,
-    // Stripe locks bound memory while collapsing simultaneous cold requests.
-    locks: [Mutex<()>; 64],
+    // One shared generation per destination, as in 9.x. Waiters only watch it,
+    // so a cancelled request never stops or repeats the work.
+    inflight: std::sync::Mutex<HashMap<PathBuf, Pending>>,
     failed: Mutex<HashMap<PathBuf, Instant>>,
 }
+
+/// Removes a destination's in-flight entry when its task ends, also on a panic.
+struct Done(Arc<Cache>, PathBuf);
+impl Drop for Done {
+    fn drop(&mut self) {
+        self.0.pending().remove(&self.1);
+    }
+}
 impl Cache {
-    pub(super) fn new(root: Option<&Path>, configured: Option<&Path>) -> Self {
+    pub(super) fn new(media: Option<&Path>, configured: Option<&Path>) -> Self {
         let mut temporary = None;
-        let root = root.and_then(|media| {
+        let root = media.and_then(|media| {
             let dir = configured
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| media.join(".thumbs"));
@@ -48,11 +73,12 @@ impl Cache {
             temporary.as_ref()?.path().canonicalize().ok()
         });
         Self {
+            media: media.map(Path::to_path_buf),
             root,
             _temporary: temporary,
             images: Semaphore::new(8),
             videos: Semaphore::new(2),
-            locks: std::array::from_fn(|_| Mutex::new(())),
+            inflight: std::sync::Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
         }
     }
@@ -78,12 +104,51 @@ impl Cache {
         };
         Some(dir.join(format!("{name}.webp")))
     }
-    async fn generate(&self, source: PathBuf, dest: PathBuf, is_video: bool) -> Option<PathBuf> {
-        let mut hash = DefaultHasher::new();
-        dest.hash(&mut hash);
-        let _lock = self.locks[hash.finish() as usize % self.locks.len()]
-            .lock()
-            .await;
+    fn media_root(&self) -> Option<&Path> {
+        self.media.as_deref()
+    }
+    fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Pending>> {
+        self.inflight.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// The thumbnail for `job`, made at most once at a time per destination.
+    pub(super) async fn get(self: &Arc<Self>, job: Job) -> Option<PathBuf> {
+        let cache = self.clone();
+        let dest = job.dest.clone();
+        self.shared(dest, async move { cache.generate(job).await })
+            .await
+    }
+    /// Waits for the one task making `dest`, starting `work` as that task when
+    /// none runs. The task, and the decode permit it holds, outlive any waiter.
+    async fn shared<F>(self: &Arc<Self>, dest: PathBuf, work: F) -> Option<PathBuf>
+    where
+        F: Future<Output = Option<PathBuf>> + Send + 'static,
+    {
+        let mut pending = {
+            let mut map = self.pending();
+            if let Some(pending) = map.get(&dest) {
+                pending.clone()
+            } else {
+                let (sender, pending) = watch::channel(None);
+                map.insert(dest.clone(), pending.clone());
+                let done = Done(self.clone(), dest);
+                tokio::spawn(async move {
+                    let result = work.await;
+                    sender.send_replace(Some(result));
+                    drop(done);
+                });
+                pending
+            }
+        };
+        let result = pending.wait_for(Option::is_some).await.ok()?.clone();
+        result.flatten()
+    }
+    async fn generate(&self, job: Job) -> Option<PathBuf> {
+        let Job {
+            source,
+            entry,
+            dest,
+            is_video,
+        } = job;
         if let Ok(metadata) = fs::symlink_metadata(&dest).await {
             return metadata.is_file().then_some(dest);
         }
@@ -102,7 +167,7 @@ impl Cache {
             .ok()?;
         let success = if is_video {
             // Old 400px stills used only the stem. Only reuse an unambiguous one.
-            let legacy = self.legacy_still(&source, &dest).await;
+            let legacy = self.legacy_still(&entry, &dest).await;
             if let Some(still) = legacy
                 && resize(still, dest.clone(), None).await.is_some()
             {
@@ -125,19 +190,32 @@ impl Cache {
         }
         Some(dest)
     }
-    async fn legacy_still(&self, source: &Path, dest: &Path) -> Option<PathBuf> {
+    /// The old 400px still for `entry`, unless another image or video in its
+    /// chat folder shares the stem it was keyed by (9.x thumbnails.py:244-256).
+    async fn legacy_still(&self, entry: &Path, dest: &Path) -> Option<PathBuf> {
         let root = self.root.as_deref()?;
         let rel = dest.strip_prefix(root.join("320")).ok()?;
         let still = root
             .join("400")
             .join(rel.with_extension("").with_extension("webp"));
         let still = files::contained(root, &still).await?;
-        let mut entries = fs::read_dir(source.parent()?).await.ok()?;
-        while let Some(entry) = entries.next_entry().await.ok()? {
-            let candidate = entry.path();
-            if candidate != source
-                && candidate.file_stem() == source.file_stem()
-                && video(&candidate).is_some()
+        let name = entry.file_name()?.to_str()?;
+        let prefix = format!("{}.", Path::new(name).file_stem()?.to_str()?);
+        let media = self.media_root()?;
+        let folder = fs::canonicalize(entry.parent()?).await.ok()?;
+        if !folder.starts_with(media) {
+            return None;
+        }
+        let mut entries = fs::read_dir(folder).await.ok()?;
+        while let Some(sibling) = entries.next_entry().await.ok()? {
+            let sibling = sibling.file_name();
+            let Some(sibling) = sibling.to_str() else {
+                continue;
+            };
+            if sibling != name
+                && sibling
+                    .strip_prefix(&prefix)
+                    .is_some_and(|ext| kind(ext).is_some())
             {
                 return None;
             }
@@ -246,7 +324,7 @@ pub(super) async fn thumbnail(
         return Err(unavailable());
     }
     let is_video = video(&relative).ok_or_else(unavailable)?;
-    let source = files::resolve(root, row.path.as_deref(), chat.id)
+    let (source, entry) = files::locate(root, row.path.as_deref(), chat.id)
         .await
         .ok_or_else(unavailable)?;
     let dest = app
@@ -254,18 +332,121 @@ pub(super) async fn thumbnail(
         .destination(&relative)
         .await
         .ok_or_else(unavailable)?;
-    // Cancellation of a client must not release the decode permit early.
-    let path = tokio::spawn(async move { app.thumbs.generate(source, dest, is_video).await })
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(unavailable)?;
+    let job = Job {
+        source,
+        entry,
+        dest,
+        is_video,
+    };
+    let path = app.thumbs.get(job).await.ok_or_else(unavailable)?;
     files::serve(&path, &headers, "image/webp", None, files::PRIVATE).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A media root with chat 7's `clip.mp4` linking into `_shared`, and an
+    /// old 400px still keyed by its stem.
+    #[cfg(unix)]
+    async fn deduplicated(
+        sibling: Option<&str>,
+    ) -> (tempfile::TempDir, Arc<Cache>, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let media = tmp.path().canonicalize().unwrap();
+        for dir in ["7", "_shared", ".thumbs/400/7"] {
+            std::fs::create_dir_all(media.join(dir)).unwrap();
+        }
+        std::fs::write(media.join("_shared/abc.mp4"), "video").unwrap();
+        std::fs::write(media.join(".thumbs/400/7/clip.webp"), "still").unwrap();
+        std::os::unix::fs::symlink(media.join("_shared/abc.mp4"), media.join("7/clip.mp4"))
+            .unwrap();
+        if let Some(name) = sibling {
+            std::fs::write(media.join("7").join(name), "sibling").unwrap();
+        }
+        let cache = Arc::new(Cache::new(Some(&media), None));
+        let dest = cache.destination(Path::new("7/clip.mp4")).await.unwrap();
+        (tmp, cache, media.join("7/clip.mp4"), dest)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_still_checks_the_chat_folder_not_the_shared_target() {
+        let (_tmp, cache, entry, dest) = deduplicated(None).await;
+        assert!(cache.legacy_still(&entry, &dest).await.is_some());
+        for sibling in ["clip.webm", "clip.JPG"] {
+            let (_tmp, cache, entry, dest) = deduplicated(Some(sibling)).await;
+            assert_eq!(cache.legacy_still(&entry, &dest).await, None, "{sibling}");
+        }
+        // A sibling that only shares a longer stem is a different file.
+        let (_tmp, cache, entry, dest) = deduplicated(Some("clip.old.webm")).await;
+        assert!(cache.legacy_still(&entry, &dest).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn one_generation_per_destination_outlives_cancelled_waiters() {
+        let cache = Arc::new(Cache::new(None, None));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Semaphore::new(0));
+        let dest = PathBuf::from("a.webp");
+        let mut waiters = Vec::new();
+        for _ in 0..5 {
+            let (cache, runs, release, dest) =
+                (cache.clone(), runs.clone(), release.clone(), dest.clone());
+            waiters.push(tokio::spawn(async move {
+                let work = async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    release.acquire().await.unwrap().forget();
+                    Some(PathBuf::from("made"))
+                };
+                cache.shared(dest, work).await
+            }));
+        }
+        // Every waiter has asked and every task started has begun its work.
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        for waiter in waiters.drain(1..) {
+            waiter.abort();
+        }
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.pending().len(), 1);
+        release.add_permits(100);
+        let kept = waiters.pop().unwrap().await.unwrap();
+        assert_eq!(kept, Some(PathBuf::from("made")));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        while !cache.pending().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_destination_does_not_hold_up_another() {
+        let cache = Arc::new(Cache::new(None, None));
+        let release = Arc::new(Semaphore::new(0));
+        let slow = {
+            let (cache, release) = (cache.clone(), release.clone());
+            tokio::spawn(async move {
+                let work = async move {
+                    release.acquire().await.unwrap().forget();
+                    Some(PathBuf::from("slow"))
+                };
+                cache.shared("a.webp".into(), work).await
+            })
+        };
+        while cache.pending().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let quick = cache.shared("b.webp".into(), async { Some(PathBuf::from("quick")) });
+        let quick = timeout(Duration::from_secs(5), quick).await;
+        assert_eq!(quick.ok().flatten(), Some(PathBuf::from("quick")));
+        release.add_permits(1);
+        assert_eq!(slow.await.unwrap(), Some(PathBuf::from("slow")));
+    }
 
     #[tokio::test]
     #[ignore = "requires local ffmpeg binary"]
