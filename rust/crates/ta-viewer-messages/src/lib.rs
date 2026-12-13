@@ -35,28 +35,60 @@ struct Viewer {
     avatars: media::Avatars,
 }
 
+/// The process settings the message routes read. Tests pass fixed values;
+/// the server reads them from the environment once.
+#[derive(Clone, Debug)]
+pub struct ViewerSettings {
+    pub timezone: Tz,
+    pub media_root: PathBuf,
+    pub transcripts: bool,
+    /// The lifetime download cap shared with the capture and /api/status.
+    pub attempts: i64,
+}
+
+impl ViewerSettings {
+    pub fn from_env() -> Self {
+        Self {
+            timezone: ta_config::environment::var("VIEWER_TIMEZONE")
+                .unwrap_or_else(|_| "Europe/Madrid".into())
+                .parse()
+                .unwrap_or(Tz::UTC),
+            media_root: PathBuf::from(
+                ta_config::environment::var_os("BACKUP_PATH")
+                    .unwrap_or_else(|| "/data/backups".into()),
+            )
+            .join("media"),
+            transcripts: ta_config::environment::var("TRANSCRIPTION_ENABLED").map_or(true, |s| {
+                matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "" | "1" | "true" | "yes" | "on"
+                )
+            }),
+            attempts: ta_config::environment::var("MEDIA_MAX_DOWNLOAD_ATTEMPTS")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(5),
+        }
+    }
+}
+
 pub fn router(db: Database) -> Router {
+    router_with(db, ViewerSettings::from_env())
+}
+
+pub fn router_with(db: Database, settings: ViewerSettings) -> Router {
+    let ViewerSettings {
+        timezone,
+        media_root,
+        transcripts,
+        attempts,
+    } = settings;
     let viewer = Viewer {
         db,
-        timezone: ta_config::environment::var("VIEWER_TIMEZONE")
-            .unwrap_or_else(|_| "Europe/Madrid".into())
-            .parse()
-            .unwrap_or(Tz::UTC),
-        media_root: PathBuf::from(
-            ta_config::environment::var_os("BACKUP_PATH").unwrap_or_else(|| "/data/backups".into()),
-        )
-        .join("media"),
-        transcripts: ta_config::environment::var("TRANSCRIPTION_ENABLED").map_or(true, |s| {
-            matches!(
-                s.trim().to_ascii_lowercase().as_str(),
-                "" | "1" | "true" | "yes" | "on"
-            )
-        }),
-        // The lifetime download cap shared with the capture and /api/status.
-        attempts: ta_config::environment::var("MEDIA_MAX_DOWNLOAD_ATTEMPTS")
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(5),
+        timezone,
+        media_root,
+        transcripts,
+        attempts,
         indexes: OnceCell::new(),
         json_input_check: OnceCell::new(),
         avatars: media::Avatars::default(),

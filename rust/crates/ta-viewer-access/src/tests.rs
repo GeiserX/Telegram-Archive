@@ -12,8 +12,8 @@ use sqlx::{
 };
 use tower::ServiceExt;
 
-const MASTER: &str = r#"{"username":"operator","password":"example-master"}"#;
-const VIEWER: &str = r#"{"username":"reader","password":" example-viewer "}"#;
+const MASTER: &str = r#"{"username":"operator","password":"fixture-operator-token-0000"}"#;
+const VIEWER: &str = r#"{"username":"reader","password":" fixture-viewer-token-0000 "}"#;
 const SHARE: &str = r#"{"token":" example-share "}"#;
 const CHECK: &str = "/api/auth/check";
 const END: &str = "/api/admin/sessions/end-all";
@@ -34,7 +34,7 @@ fn config() -> Config {
     Config::from_vars(|key| {
         match key {
             "VIEWER_USERNAME" => "operator",
-            "VIEWER_PASSWORD" => " example-master ",
+            "VIEWER_PASSWORD" => " fixture-operator-token-0000 ",
             "AUTH_PROXY_HEADER" => "X-Identity",
             "AUTH_PROXY_ADMIN_USERS" => "proxy-admin",
             "AUTH_SESSION_DAYS" => "2",
@@ -160,7 +160,7 @@ async fn lifecycle(db: &Database) {
     // Python hashlib.pbkdf2_hmac with the same synthetic salt as text for
     // viewer passwords and decoded from hex for share links.
     execute!(db,"INSERT INTO viewer_accounts(username,password_hash,salt,allowed_accounts,allowed_chat_refs,no_download)
-        VALUES ('reader','108b0ee61f369754a82aa5b0e1af81102165da8ca75cae6c00536160de790b58','616263','[2,2]','[\"room\"]',1)");
+        VALUES ('reader','53ef7d15a867077da4ee26893939f1b5d91b620e22e62950fdcfa18f7d38b884','616263','[2,2]','[\"room\"]',1)");
     execute!(db,"INSERT INTO viewer_tokens(token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs,no_download)
         VALUES ('ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263','demo','operator','[]','[\"room\"]',1)");
     let router = app(db, config());
@@ -494,8 +494,10 @@ async fn unavailable_database_and_unsupported_identity() {
     let temporary = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
     let headers = [("cookie", temporary.as_str())];
     request(&a, "/private", "", &headers, 200).await;
-    request(&a, "/api/logout", "", &headers, 200).await;
-    request(&a, "/private", "", &headers, 401).await;
+    // Logout cannot remove the master's push channels while the database is
+    // down, so it fails and the session stays usable for a retry.
+    request(&a, "/api/logout", "", &headers, 503).await;
+    request(&a, "/private", "", &headers, 200).await;
 }
 
 #[test]
@@ -516,6 +518,210 @@ fn invalid_config_cannot_disable_restrictions() {
         })
         .is_none()
     );
+}
+
+fn display_app(db: &Database, cfg: Config) -> Router {
+    async fn ids(Extension(p): Extension<Principal>) -> Json<Value> {
+        Json(json!(p.scope.display_ids()))
+    }
+    build(db.clone(), Router::new().route("/private", get(ids)), cfg)
+}
+
+#[tokio::test]
+async fn display_filter_failure_is_not_cached_and_never_blocks_a_session() {
+    // Ids unique to this test: the normalized filter is process-wide.
+    let db = memory().await;
+    let mut cfg = config();
+    cfg.display = vec![424_242];
+    let a = display_app(&db, cfg);
+    let cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    let headers = [("cookie", cookie.as_str())];
+    execute!(&db, "ALTER TABLE chats RENAME TO chats_unavailable");
+    assert_eq!(
+        request(&a, "/private", "", &headers, 200).await.body,
+        json!([424_242])
+    );
+    execute!(&db, "ALTER TABLE chats_unavailable RENAME TO chats");
+    execute!(
+        &db,
+        "INSERT INTO chats(id,ref,type,last_synced_message_id)
+        VALUES (-1000000424242,'example','channel',0)"
+    );
+    assert_eq!(
+        request(&a, "/private", "", &headers, 200).await.body,
+        json!([-1_000_000_424_242_i64])
+    );
+
+    // A temporary master keeps working while the database is down.
+    let db = memory().await;
+    let mut cfg = config();
+    cfg.display = vec![434_343];
+    let a = display_app(&db, cfg);
+    db.close().await;
+    let temporary = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    assert_eq!(
+        request(&a, "/private", "", &[("cookie", &temporary)], 200)
+            .await
+            .body,
+        json!([434_343])
+    );
+}
+
+#[tokio::test]
+async fn offline_master_is_checked_against_its_lifetime_after_the_lookup() {
+    let auth = Auth {
+        db: memory().await,
+        cfg: config(),
+        attempts: Mutex::default(),
+        temporary: Mutex::default(),
+        hashing: Arc::new(Semaphore::new(1)),
+    };
+    let lifetime = auth.cfg.lifetime as f64;
+    assert!(temporary_live(1000.0, auth.cfg.lifetime, 1000.0 + lifetime));
+    assert!(!temporary_live(
+        1000.0,
+        auth.cfg.lifetime,
+        1000.5 + lifetime
+    ));
+    auth.temporary.lock().unwrap().insert("kept".into(), 1000.0);
+    let Ok(kept) = auth.offline_master("kept", 1000.0 + lifetime) else {
+        panic!("a session within its lifetime is kept")
+    };
+    assert_eq!((kept.username.as_str(), kept.role), ("operator", "master"));
+    let expired = auth.offline_master("kept", 1001.0 + lifetime);
+    assert!(expired.err() == Some(Failure(401, "Session expired")));
+    assert!(auth.temporary.lock().unwrap().is_empty());
+    assert!(auth.offline_master("kept", 0.0).err() == Some(Failure::DENIED));
+}
+
+#[tokio::test]
+async fn long_share_labels_mint_a_username_that_fits() {
+    let db = memory().await;
+    execute!(&db,"INSERT INTO viewer_tokens(token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs)
+        VALUES ('ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263',
+        'é' || substr(hex(zeroblob(200)),1,299),'operator','[]','[\"room\"]')");
+    let a = app(&db, config());
+    let reply = request(&a, "/auth/token", SHARE, &[], 200).await;
+    let name = reply.body["username"].as_str().unwrap();
+    assert_eq!(name.chars().count(), 255);
+    assert!(name.starts_with("token:é0000"));
+    assert_eq!(
+        count!(
+            &db,
+            "SELECT COUNT(*) FROM viewer_sessions WHERE length(username)=255 AND source_token_id=1"
+        ),
+        1
+    );
+    let cookie = reply.cookie();
+    request(&a, "/private", "", &[("cookie", &cookie)], 200).await;
+}
+
+#[tokio::test]
+async fn a_new_login_survives_the_session_cap_whatever_the_clock_says() {
+    let db = memory().await;
+    // Ten sessions stamped later than now, with keys sorting after any new key.
+    for n in 0..10 {
+        match &db {
+            Database::Sqlite(pool) => sqlx::query(
+                "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
+                VALUES ($1,'operator','master',4102444800,4102444800)",
+            )
+            .bind(format!("~{n}"))
+            .execute(pool)
+            .await
+            .unwrap(),
+            Database::Postgres(_) => unreachable!(),
+        };
+    }
+    let a = app(&db, config());
+    let cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    request(&a, "/private", "", &[("cookie", &cookie)], 200).await;
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 10);
+    assert_eq!(
+        count!(&db, "SELECT COUNT(*) FROM viewer_sessions WHERE token='~0'"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn logout_and_end_all_fail_rather_than_leave_push_channels() {
+    let db = memory().await;
+    let a = app(&db, config());
+    let cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    let m = [("cookie", cookie.as_str())];
+    execute!(
+        &db,
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+        VALUES ('https://example.invalid/master','sample','sample','operator')"
+    );
+    execute!(
+        &db,
+        "CREATE TRIGGER refuse_purge BEFORE DELETE ON push_subscriptions
+        BEGIN SELECT RAISE(FAIL,'fixture'); END"
+    );
+    request(&a, "/api/logout", "", &m, 503).await;
+    request(&a, END, "", &m, 503).await;
+    request(&a, "/private", "", &m, 200).await;
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 1);
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM push_subscriptions"), 1);
+    execute!(&db, "DROP TRIGGER refuse_purge");
+    request(&a, "/api/logout", "", &m, 200).await;
+    request(&a, "/private", "", &m, 401).await;
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 0);
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM push_subscriptions"), 0);
+}
+
+#[tokio::test]
+async fn share_links_with_one_label_keep_separate_push_channels() {
+    let db = memory().await;
+    execute!(&db,"INSERT INTO viewer_tokens(id,token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs) VALUES
+        (1,'ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263','shared','operator','[]','[\"a\"]'),
+        (2,'unused','616263','shared','operator','[]','[\"b\"]')");
+    execute!(
+        &db,
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username,source_token_id) VALUES
+        ('https://example.invalid/1','sample','sample','token:shared',1),
+        ('https://example.invalid/2','sample','sample','token:shared',2),
+        ('https://example.invalid/legacy','sample','sample','token:shared',NULL)"
+    );
+    let channels = || async {
+        match &db {
+            Database::Sqlite(pool) => sqlx::query_scalar::<_, String>(
+                "SELECT endpoint FROM push_subscriptions ORDER BY endpoint",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap(),
+            Database::Postgres(_) => unreachable!(),
+        }
+    };
+    // Link 1 has no session left, as after the expiry sweep.
+    revoke_share(&db, 1).await.unwrap();
+    assert_eq!(
+        channels().await,
+        [
+            "https://example.invalid/2",
+            "https://example.invalid/legacy"
+        ]
+    );
+    // Logging out of link 2 removes its own and legacy channels only.
+    execute!(
+        &db,
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username,source_token_id)
+        VALUES ('https://example.invalid/3','sample','sample','token:shared',3)"
+    );
+    execute!(
+        &db,
+        "UPDATE viewer_tokens SET is_revoked=1,token_hash='retired' WHERE id=1"
+    );
+    execute!(
+        &db,
+        "UPDATE viewer_tokens SET token_hash='ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549' WHERE id=2"
+    );
+    let a = app(&db, config());
+    let cookie = request(&a, "/auth/token", SHARE, &[], 200).await.cookie();
+    request(&a, "/api/logout", "", &[("cookie", &cookie)], 200).await;
+    assert_eq!(channels().await, ["https://example.invalid/3"]);
 }
 
 mod sso;

@@ -4,8 +4,10 @@ use axum::{
     http::Request,
 };
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use ta_db::Database;
 use ta_scope::{ChatScope, Principal};
+use ta_viewer_messages::ViewerSettings;
 use tower::ServiceExt;
 
 const DATA: &str = r#"
@@ -52,9 +54,24 @@ async fn sqlite() -> Database {
     db
 }
 
+// Fixed settings, so an exported MEDIA_MAX_DOWNLOAD_ATTEMPTS or
+// TRANSCRIPTION_ENABLED never changes what these tests see.
+fn settings() -> ViewerSettings {
+    ViewerSettings {
+        timezone: chrono_tz::Europe::Madrid,
+        media_root: PathBuf::from("/data/backups/media"),
+        transcripts: true,
+        attempts: 5,
+    }
+}
+
+fn router(db: &Database) -> Router {
+    ta_viewer_messages::router_with(db.clone(), settings())
+}
+
 fn app(db: &Database, restricted: bool) -> Router {
     let scope = ChatScope::from_columns([], None, Some(r#"["sample-room","empty"]"#), false);
-    ta_viewer_messages::router(db.clone()).layer(Extension(Principal {
+    router(db).layer(Extension(Principal {
         username: "viewer".into(),
         role: "viewer".into(),
         scope,
@@ -382,12 +399,7 @@ async fn postgres_archive() {
 async fn validation_and_denial() {
     let db = sqlite().await;
     let viewer = app(&db, false);
-    get(
-        &ta_viewer_messages::router(db.clone()),
-        "sample-room/messages",
-        401,
-    )
-    .await;
+    get(&router(&db), "sample-room/messages", 401).await;
     for suffix in [
         "messages?limit=bad",
         "messages/dates",
@@ -489,7 +501,7 @@ async fn direct_ref_and_sender_entitlements_are_independent() {
         no_download: false,
         scope: ChatScope::from_columns([], Some("[1,2]"), None, false),
     };
-    let both = ta_viewer_messages::router(db.clone()).layer(Extension(user.clone()));
+    let both = router(&db).layer(Extension(user.clone()));
     let page = read(&both, "?before_id=3&limit=1").await;
     assert_eq!(page[0]["sender_account_id"], 2);
     let other = get(&both, "other-room/messages", 200).await;
@@ -497,7 +509,7 @@ async fn direct_ref_and_sender_entitlements_are_independent() {
     assert_eq!(other[0]["media"]["id"], "2_file");
     for grant in ["[]", "invalid", "[2]"] {
         let scope = ChatScope::from_columns([], Some(grant), None, false);
-        let viewer = ta_viewer_messages::router(db.clone()).layer(Extension(Principal {
+        let viewer = router(&db).layer(Extension(Principal {
             scope,
             ..user.clone()
         }));
@@ -923,4 +935,105 @@ async fn explicit_jumps_ignore_the_filters() {
         visible(&db, "&hide_pending_media=1&hide_service=1").await,
         Vec::<i64>::new()
     );
+}
+
+// F014: the page parameters read integers like every other viewer route.
+#[tokio::test]
+async fn integer_params_use_the_shared_python_rule() {
+    let db = sqlite().await;
+    let viewer = app(&db, false);
+    assert_eq!(ids(&read(&viewer, "?limit=1_0").await), [4, 3, 2, 1]);
+    assert_eq!(ids(&read(&viewer, "?limit=0_1").await), [4]);
+    assert_eq!(
+        ids(&read(&viewer, "?limit=2.0&offset=1_0").await),
+        [] as [i64; 0]
+    );
+    for bad in ["_10", "1__0", "10_", "1.5"] {
+        let errors = get(&viewer, &format!("sample-room/messages?limit={bad}"), 422).await;
+        assert_eq!(errors["detail"][0]["type"], "int_parsing", "{bad}");
+        assert_eq!(
+            errors["detail"][0]["loc"],
+            json!(["query", "limit"]),
+            "{bad}"
+        );
+        assert_eq!(errors["detail"][0]["input"], bad, "{bad}");
+    }
+    let path = get(&viewer, "sample-room/messages/1__0/versions", 422).await;
+    assert_eq!(path["detail"][0]["loc"], json!(["path", "message_id"]));
+    assert_eq!(path["detail"][0]["type"], "int_parsing");
+}
+
+// F015: a pending media row whose message is gone hides nothing.
+#[tokio::test]
+async fn pending_media_notice_ignores_orphan_media_rows() {
+    let db = sqlite().await;
+    filter_message(&db, 1, None).await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    // Legacy archives keep such rows; the upgrade preserves them.
+    sqlx::raw_sql(
+        "PRAGMA foreign_keys=OFF;
+        INSERT INTO media(account_id,chat_id,message_id,id,type,downloaded,download_attempts)
+        VALUES(1,8,9,'msg_9_video','video',0,0);
+        PRAGMA foreign_keys=ON;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let viewer = app(&db, false);
+    let on = "empty/messages?hide_pending_media=1";
+    assert_eq!(pending_notice(&viewer, on).await, None);
+    // A real pending message in another topic still carries the notice.
+    sqlx::query(
+        "INSERT INTO messages(account_id,chat_id,id,date,is_pinned,is_outgoing,reply_to_top_id)
+         VALUES(1,8,2,'2024-01-01 00:02:00',0,0,5)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    filter_media(&db, "msg_2_video", 2, "video", false, 0, None).await;
+    assert_eq!(
+        pending_notice(&viewer, &format!("{on}&topic_id=1"))
+            .await
+            .as_deref(),
+        Some("1")
+    );
+}
+
+// F060: identical audio in another chat never lends its transcript.
+#[tokio::test]
+async fn transcript_twins_stay_inside_the_served_chat() {
+    let db = sqlite().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    filter_message(&db, 1, None).await;
+    sqlx::raw_sql(
+        "INSERT INTO media(account_id,chat_id,message_id,id,type,downloaded,file_path,content_hash)
+         VALUES (1,8,1,'served','voice',1,'8/served.ogg','same-audio'),
+                (1,7,1,'elsewhere','voice',1,'7/elsewhere.ogg','same-audio');
+         INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at,text,idempotency_key)
+         VALUES (1,'elsewhere','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Other chat','same-audio');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let viewer = app(&db, false);
+    let page = get(&viewer, "empty/messages", 200).await;
+    assert_eq!(page[0]["media"]["transcript"], Value::Null);
+    assert_eq!(page[0]["media"]["transcripts"], json!([]));
+    // A twin whose owner survives only in this chat's media_versions still counts.
+    sqlx::raw_sql(
+        "INSERT INTO media_versions(account_id,chat_id,message_id,media_id,date,captured_at,type,downloaded,file_path)
+         VALUES (1,8,1,'replaced','2024-01-01 00:00:00',CURRENT_TIMESTAMP,'voice',1,'8/old.ogg');
+         INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at,text,idempotency_key)
+         VALUES (1,'replaced','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Same chat','same-audio');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let page = get(&viewer, "empty/messages", 200).await;
+    assert_eq!(page[0]["media"]["transcript"]["text"], "Same chat");
+    assert_eq!(page[0]["media"]["transcripts"].as_array().unwrap().len(), 1);
 }

@@ -304,11 +304,17 @@ async fn transcripts(chat: &Chat, attachments: &mut [Value], ids: &[i64]) -> Res
     let list = args.ids(ids);
     // Only a media item without direct transcripts falls back to identical
     // audio in this account. This includes rows left behind by twin cleanup.
+    // A twin is served only when its owner media sits in this chat, in media
+    // or in media_versions, so a chat grant never reads another chat's text.
     let sql = format!("SELECT a.id AS owner_id,t.id,t.status,t.error,t.text,t.language,t.source,
         t.engine_name,t.engine_version,t.preset,t.models,t.confidence,t.duration_s,t.requested_at,
         t.completed_at,t.segments FROM media a JOIN media_transcripts t ON t.account_id=a.account_id
         AND (a.id=t.media_id OR (t.status='done' AND t.idempotency_key=a.content_hash
-            AND NOT EXISTS (SELECT 1 FROM media_transcripts d WHERE d.account_id=a.account_id AND d.media_id=a.id)))
+            AND NOT EXISTS (SELECT 1 FROM media_transcripts d WHERE d.account_id=a.account_id AND d.media_id=a.id)
+            AND (EXISTS (SELECT 1 FROM media o WHERE o.account_id=a.account_id AND o.id=t.media_id
+                    AND o.chat_id=a.chat_id)
+                OR EXISTS (SELECT 1 FROM media_versions v WHERE v.account_id=a.account_id
+                    AND v.media_id=t.media_id AND v.chat_id=a.chat_id))))
         WHERE a.account_id=$1 AND a.chat_id=$2 AND a.message_id IN ({list}) ORDER BY t.id DESC");
     let mut views: HashMap<String, Vec<Value>> = HashMap::new();
     for mut t in args.rows(chat.db(), sql).await? {

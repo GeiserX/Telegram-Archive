@@ -9,7 +9,7 @@ use ring::{
     digest,
     signature::{Ed25519KeyPair, KeyPair},
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const START: &str = "/api/oidc/login";
 const ISSUER: &str = "https://issuer.example/tenant";
@@ -23,7 +23,7 @@ fn settings(overrides: &[(&str, &str)]) -> Config {
             .map(|(_, v)| *v)
             .unwrap_or(match k {
                 "VIEWER_USERNAME" => "Operator",
-                "VIEWER_PASSWORD" => "example-master",
+                "VIEWER_PASSWORD" => "fixture-operator-token-0000",
                 "AUTH_PROXY_ADMIN_USERS" => "ProxyAdmin",
                 "AUTH_SESSION_DAYS" => "2",
                 "SECURE_COOKIES" => "true",
@@ -61,6 +61,11 @@ fn response(value: Value) -> HttpResponse {
 struct Provider {
     discovery: AtomicUsize,
     exchanges: AtomicUsize,
+    keys: AtomicUsize,
+    // The provider signs with a second key, under another key ID.
+    rotated: AtomicBool,
+    // Token headers carry no key ID.
+    anonymous: AtomicBool,
     authorization: Mutex<HashMap<String, String>>,
     overrides: Mutex<Value>,
 }
@@ -68,7 +73,14 @@ struct Provider {
 fn mock(db: &Database, mut cfg: Config, post: bool) -> (Router, Arc<Provider>) {
     let provider = Arc::new(Provider::default());
     let p = provider.clone();
-    let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    let signer = |p: &Provider| {
+        let (seed, kid) = if p.rotated.load(Ordering::Relaxed) {
+            ([9; 32], "next")
+        } else {
+            ([7; 32], "test")
+        };
+        (Ed25519KeyPair::from_seed_unchecked(&seed).unwrap(), kid)
+    };
     cfg.oidc.as_mut().unwrap().mock(move |req| {
         assert_eq!(req.uri().host(), Some("issuer.example"));
         match req.uri().path() {
@@ -81,10 +93,14 @@ fn mock(db: &Database, mut cfg: Config, post: bool) -> (Router, Arc<Provider>) {
                 }
                 response(metadata)
             }
-            "/keys" => response(json!({"keys":[{
-                "kty":"OKP","crv":"Ed25519","x":B64.encode(key.public_key().as_ref()),
-                "alg":"EdDSA","kid":"test","use":"sig"
-            }]})),
+            "/keys" => {
+                p.keys.fetch_add(1, Ordering::Relaxed);
+                let (key, kid) = signer(&p);
+                response(json!({"keys":[{
+                    "kty":"OKP","crv":"Ed25519","x":B64.encode(key.public_key().as_ref()),
+                    "alg":"EdDSA","kid":kid,"use":"sig"
+                }]}))
+            }
             "/token" => {
                 p.exchanges.fetch_add(1, Ordering::Relaxed);
                 let params: HashMap<_, _> = form_urlencoded::parse(req.body()).collect();
@@ -115,9 +131,15 @@ fn mock(db: &Database, mut cfg: Config, post: bool) -> (Router, Arc<Provider>) {
                     .as_object_mut()
                     .unwrap()
                     .extend(overrides.as_object().unwrap().clone());
+                let (key, kid) = signer(&p);
+                let header = if p.anonymous.load(Ordering::Relaxed) {
+                    json!({"alg":"EdDSA"})
+                } else {
+                    json!({"alg":"EdDSA","kid":kid})
+                };
                 let body = format!(
                     "{}.{}",
-                    B64.encode(br#"{"alg":"EdDSA","kid":"test"}"#),
+                    B64.encode(serde_json::to_vec(&header).unwrap()),
                     B64.encode(serde_json::to_vec(&claims).unwrap())
                 );
                 let mut sig = key.sign(body.as_bytes()).as_ref().to_vec();
@@ -283,6 +305,27 @@ pub(super) async fn lifecycle(db: &Database) {
         json!({"success":true})
     );
     assert_eq!(p.discovery.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn rotated_signing_keys_are_fetched_again_at_most_once_a_minute() {
+    let db = memory().await;
+    for anonymous in [false, true] {
+        let (a, p) = mock(&db, settings(&[]), false);
+        p.anonymous.store(anonymous, Ordering::Relaxed);
+        session(&finish(&a, &p, json!({}), false).await);
+        assert_eq!(p.keys.load(Ordering::Relaxed), 1);
+        p.rotated.store(true, Ordering::Relaxed);
+        session(&finish(&a, &p, json!({}), false).await);
+        session(&finish(&a, &p, json!({}), false).await);
+        assert_eq!(p.keys.load(Ordering::Relaxed), 2, "anonymous={anonymous}");
+        // A second rotation within the minute is not fetched again.
+        p.rotated.store(false, Ordering::Relaxed);
+        failed(&finish(&a, &p, json!({}), false).await, "invalid_token");
+        assert_eq!(p.keys.load(Ordering::Relaxed), 2);
+        assert_eq!(p.discovery.load(Ordering::Relaxed), 1);
+        assert_eq!(p.exchanges.load(Ordering::Relaxed), 4);
+    }
 }
 
 #[tokio::test]
