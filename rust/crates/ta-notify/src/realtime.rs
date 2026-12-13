@@ -36,6 +36,7 @@ pub use crate::{
 pub const CHANNEL: &str = "telegram_updates";
 pub const MAX_CALLBACK_TASKS: usize = 200;
 const RETRY_DELAY: Duration = Duration::from_secs(5);
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn uses_postgres(database_url: &str, db_type: &str) -> bool {
     if database_url.is_empty() {
@@ -157,7 +158,8 @@ impl RealtimeNotifier {
         })
     }
 
-    /// A listener reserves one connection for its lifetime.
+    /// A listener opens its own connection from the pool's connect options,
+    /// so a stalled LISTEN socket never holds one of the pool's connections.
     pub fn postgres(pool: PgPool) -> Self {
         Self {
             backend: Backend::Postgres(pool),
@@ -239,10 +241,21 @@ impl RealtimeNotifier {
             callback,
             task: JoinSet::new(),
             dropped: Arc::new(AtomicU64::new(0)),
+            pool: None,
         };
         if let Backend::Postgres(pool) = &self.backend {
+            // Dropping a PgListener spawns an UNLISTEN with no deadline that
+            // keeps its connection checked out. A private one-connection pool
+            // confines that to this listener, so stop() and the caller's
+            // pool.close() cannot wait on a stalled socket.
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .max_lifetime(None)
+                .idle_timeout(None)
+                .connect_lazy_with((*pool.connect_options()).clone());
+            listener.pool = Some(pool.clone());
             listener.task.spawn(listen_loop(
-                pool.clone(),
+                pool,
                 listener.callback.clone(),
                 listener.dropped.clone(),
                 delivery,
@@ -264,6 +277,7 @@ pub struct RealtimeListener {
     callback: Callback,
     task: JoinSet<()>,
     dropped: Arc<AtomicU64>,
+    pool: Option<PgPool>,
 }
 
 impl RealtimeListener {
@@ -276,9 +290,22 @@ impl RealtimeListener {
         (self.callback)(payload).await;
     }
 
-    /// Cancel the receive loop, even during connect, retry or a stalled socket read.
+    /// Cancel the receive loop, even during connect, retry or a stalled socket
+    /// read, then close the listener's connection. Both steps share one 5 s
+    /// deadline; a connection that does not close in time is abandoned.
     pub async fn stop(&mut self) {
-        let _ = timeout(Duration::from_secs(5), self.task.shutdown()).await;
+        let pool = self.pool.take();
+        let _ = timeout(TEARDOWN_TIMEOUT, async {
+            if let Some(pool) = &pool {
+                // Marks the pool closed at once, which also wakes the receive loop.
+                let close = pool.close();
+                self.task.shutdown().await;
+                close.await;
+            } else {
+                self.task.shutdown().await;
+            }
+        })
+        .await;
     }
 }
 
