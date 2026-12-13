@@ -124,10 +124,16 @@ pub trait PushStore: Send {
 
     #[doc(hidden)]
     fn link_name(&mut self, id: i64) -> impl Future<Output = sqlx::Result<Option<String>>> + Send;
+
+    #[doc(hidden)]
+    fn lock_name<'a>(
+        &'a mut self,
+        name: &'a str,
+    ) -> impl Future<Output = sqlx::Result<()>> + Send + 'a;
 }
 
 macro_rules! push_store {
-    ($connection:ty) => {
+    ($connection:ty, $lock:expr) => {
         impl PushStore for $connection {
             fn claims<'a>(
                 &'a mut self,
@@ -170,11 +176,24 @@ macro_rules! push_store {
                 }
             }
 
+            fn lock_name<'a>(
+                &'a mut self,
+                name: &'a str,
+            ) -> impl Future<Output = sqlx::Result<()>> + Send + 'a {
+                async move {
+                    if let Some(sql) = $lock {
+                        sqlx::query(sql).bind(name).execute(&mut *self).await?;
+                    }
+                    Ok(())
+                }
+            }
+
             fn purge_channels<'a>(
                 &'a mut self,
                 name: &'a str,
             ) -> impl Future<Output = sqlx::Result<()>> + Send + 'a {
                 async move {
+                    self.lock_name(name).await?;
                     sqlx::query("DELETE FROM push_subscriptions WHERE username = $1")
                         .bind(name)
                         .execute(&mut *self)
@@ -202,8 +221,14 @@ macro_rules! push_store {
     };
 }
 
-push_store!(SqliteConnection);
-push_store!(PgConnection);
+// SQLite has one writer, and a transaction that read before another
+// committed cannot write after it. PostgreSQL serializes the changes of one
+// name with a transaction-scoped lock instead.
+push_store!(SqliteConnection, None::<&'static str>);
+push_store!(
+    PgConnection,
+    Some("SELECT pg_advisory_xact_lock(1182, hashtext($1))")
+);
 
 /// Decide who owns the push channels stored under `name`. `configured` holds
 /// the configured principals' names; this crate never reads the environment.
@@ -216,7 +241,20 @@ pub async fn push_owner<C: PushStore + ?Sized>(
     now: NaiveDateTime,
 ) -> sqlx::Result<PushOwner> {
     let claims = conn.claims(name).await?;
-    Ok(decide(&claims, configured.contains(name), now))
+    // A channel stored without an owner name predates accounts and belongs
+    // to the configured master, as 9.x delivers it (`push.py:362`).
+    Ok(decide(
+        &claims,
+        name.is_empty() || configured.contains(name),
+        now,
+    ))
+}
+
+/// Hold the name until the caller's transaction ends, so a registration
+/// that checked [push_owner] cannot interleave with a change that removes
+/// the name's channels. [purge_channels] takes the same lock.
+pub async fn lock_name<C: PushStore + ?Sized>(conn: &mut C, name: &str) -> sqlx::Result<()> {
+    conn.lock_name(name).await
 }
 
 /// Remove every push channel stored under `name`, inside the caller's
@@ -317,6 +355,7 @@ mod tests {
             ("plain", Owner(Viewer)),
             ("off", Nobody),
             ("operator", Owner(Configured)),
+            ("", Owner(Configured)),
             // A viewer account and a configured principal with one name.
             ("both", Collision(SharedName)),
             // An expired link still claims its name against a configured one.
