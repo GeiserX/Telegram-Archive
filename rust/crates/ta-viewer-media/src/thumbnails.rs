@@ -246,7 +246,7 @@ pub(super) async fn thumbnail(
         return Err(unavailable());
     }
     let is_video = video(&relative).ok_or_else(unavailable)?;
-    let source = files::resolve(root, row.path.as_deref())
+    let source = files::resolve(root, row.path.as_deref(), chat.id)
         .await
         .ok_or_else(unavailable)?;
     let dest = app

@@ -196,6 +196,7 @@ A separate debug test exercised the history writer with sparse 1 MiB and 128 MiB
 - A numeric parent directory can share its name with a legacy chat ID. The path upgrade changes only the chat folder. PostgreSQL connections write UTC timestamps with the original schema defaults.
 - An invalid optional notification endpoint disables that delivery path and leaves live capture running. A successful webhook response acknowledges delivery even if its body ends early. Internal push uses a direct connection. A shared push token file must have private permissions.
 - A missing media mount defers cleanup of rows with files. Verification may replace a digest that describes the damaged file itself once a fresh download passes the size checks.
+- When a stored media path is missing, the viewer and the HTML export look only in the old folder of the same chat. A group or channel `-X` or `-(10^12 + X)` may still have files under its old folder `X`, and the reverse. A user chat gets no fallback. Python 9.x tries the alternate folders without checking the chat (`web/main.py:1896` `_resolve_media_file`, used by media serving and downloads at lines 2308 and 2408). File names repeat across chats, so a viewer limited to one chat could receive a file from another chat. v10 closes this leak on purpose.
 
 ## Delivery and rollback
 

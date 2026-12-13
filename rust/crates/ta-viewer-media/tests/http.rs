@@ -13,12 +13,14 @@ use tower::ServiceExt;
 const SEED: &str = r#"
 INSERT INTO accounts (id,label) VALUES (2,'other');
 INSERT INTO chats (account_id,id,ref,type,last_synced_message_id,avatar_photo_id)
- VALUES (1,7,'room','private',0,4),(2,7,'other','private',0,8),(1,9,'third','private',0,NULL);
+ VALUES (1,7,'room','private',0,4),(2,7,'other','private',0,8),(1,9,'third','private',0,NULL),
+ (1,-19,'group','group',0,NULL);
 INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
  VALUES (1,7,1,7,'2024-01-02 12:00:00','a caption',0,0),
  (1,7,2,7,'2024-01-02 12:01:00','next',0,0),
  (2,7,1,7,'2024-01-02 12:02:00','other',0,0),
- (1,9,1,9,'2024-01-02 12:03:00','unrelated',0,0);
+ (1,9,1,9,'2024-01-02 12:03:00','unrelated',0,0),
+ (1,-19,1,9,'2024-01-02 12:04:00','group',0,0);
 INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,file_name,downloaded,content_hash)
  VALUES (1,7,1,'import_7_1','photo','7/photo.png','import_7_1_a name.png',1,NULL),
  (1,7,1,'voice_v2','voice','C:\old\media\7\sound.ogg','20_sound.ogg',1,'match'),
@@ -29,7 +31,8 @@ INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,file_name,dow
  (1,7,1,'legacy','video_note','19/legacy.mp4',NULL,0,NULL),
  (1,7,1,'absent','file',NULL,NULL,0,NULL),
  (2,7,1,'import_7_1','photo','7/other.png',NULL,1,NULL),
- (1,9,1,'third','sticker','7/other.png',NULL,1,NULL);
+ (1,9,1,'third','sticker','7/other.png',NULL,1,NULL),
+ (1,-19,1,'group_legacy','video_note','19/legacy.mp4',NULL,0,NULL);
 INSERT INTO media_versions (account_id,chat_id,message_id,media_id,file_path,downloaded,date,captured_at)
  VALUES (2,7,1,'old','7/other.png',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
  (1,7,1,'old','7/old.png',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
@@ -186,7 +189,8 @@ async fn files(app: &Router, restricted: &Router) {
         "attachment; filename=\"unsafe.svg\""
     );
     assert_eq!(get(app, "/media/room/1_v1").await, "earlier");
-    assert_eq!(get(app, "/media/room/1_video_note").await, "legacy");
+    // The group's row names its old folder `19/`; the file sits in `-19/`.
+    assert_eq!(get(app, "/media/group/1_video_note").await, "legacy");
     for key in [
         "1_v2",
         "1_v01",
@@ -194,6 +198,8 @@ async fn files(app: &Router, restricted: &Router) {
         "1_bad",
         "1_link",
         "1_sticker",
+        // The private chat 7 must not reach group -19's folder.
+        "1_video_note",
         "oops",
     ] {
         request(app, &format!("/media/room/{key}"), &[], 404).await;
@@ -208,7 +214,8 @@ async fn files(app: &Router, restricted: &Router) {
     assert_eq!(a, get(app, "/media/thumb/320/room/1_photo").await);
     let thumb = image::load_from_memory_with_format(&a, image::ImageFormat::WebP).unwrap();
     assert_eq!((thumb.width(), thumb.height()), (320, 120));
-    let still = get(app, "/media/thumb/320/room/1_video_note").await;
+    request(app, "/media/thumb/320/room/1_video_note", &[], 404).await;
+    let still = get(app, "/media/thumb/320/group/1_video_note").await;
     assert_eq!(still, a);
 }
 
@@ -306,7 +313,7 @@ async fn exercise(db: Database) {
             ..Options::default()
         },
     );
-    let refs = r#"["room","third","other"]"#;
+    let refs = r#"["room","third","other","group"]"#;
     let app = client(&router, "master", false, refs);
     let restricted = client(&router, "viewer", true, refs);
     files(&app, &restricted).await;
