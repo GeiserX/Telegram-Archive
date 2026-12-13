@@ -4,7 +4,6 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    process::Command,
     rc::Rc,
 };
 use ta_export::{html::*, media::*, *};
@@ -80,37 +79,26 @@ fn write(
     (result, sink)
 }
 
-// Use an independent extractor for CRC, descriptors, compression and names.
-struct Archive(tempfile::NamedTempFile);
+// Use an independent reader for CRC, descriptors, compression and names.
+struct Archive(Vec<u8>);
 impl Archive {
     fn open(sink: Sink) -> Self {
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        file.write_all(&sink.bytes).unwrap();
-        let result = Command::new("unzip")
-            .arg("-t")
-            .arg(file.path())
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stdout)
-        );
-        Self(file)
+        let mut zip = zip::ZipArchive::new(io::Cursor::new(&sink.bytes)).unwrap();
+        for i in 0..zip.len() {
+            // Reading an entry to its end checks its CRC.
+            let mut entry = zip.by_index(i).unwrap();
+            io::copy(&mut entry, &mut io::sink()).unwrap();
+        }
+        Self(sink.bytes)
     }
     fn read(&self, name: &str) -> Vec<u8> {
-        let output = Command::new("unzip")
-            .arg("-p")
-            .arg(self.0.path())
-            .arg(format!("ChatExport_A  B/{name}"))
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{name}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        output.stdout
+        let mut zip = zip::ZipArchive::new(io::Cursor::new(&self.0)).unwrap();
+        let mut entry = zip
+            .by_name(&format!("ChatExport_A  B/{name}"))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut out = Vec::new();
+        io::Read::read_to_end(&mut entry, &mut out).unwrap();
+        out
     }
     fn text(&self, name: &str) -> String {
         String::from_utf8(self.read(name)).unwrap()
