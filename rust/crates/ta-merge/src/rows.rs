@@ -79,23 +79,14 @@ pub(crate) async fn accounts(
         }
     }
     let mut owners = HashMap::new();
-    let mut highest = 0;
     for row in target
         .rows("SELECT id,telegram_user_id FROM accounts")
         .await?
     {
         let owner = int(&row,"telegram_user_id").map_err(|_| refused("the target has an account that has never logged in. Start the target install once so every account claims its row"))?;
-        let id = int(&row, "id")?;
-        highest = highest.max(id);
-        owners.insert(owner, id);
+        owners.insert(owner, int(&row, "id")?);
     }
-    for &(table, _) in SCOPED {
-        highest = highest.max(
-            target
-                .number(format!("SELECT COALESCE(MAX(account_id),0) FROM {table}"))
-                .await?,
-        );
-    }
+    let mut highest = reserved_account_ceiling(target).await?;
     let mut map = AccountMap::new();
     for row in &mut rows {
         let old = int(row, "id")?;
@@ -113,7 +104,60 @@ pub(crate) async fn accounts(
     Ok((rows, map))
 }
 
-pub fn remap_metadata_key(key: &str, map: &AccountMap) -> Option<String> {
+// Grant columns hold a JSON array of account ids. NULL means unrestricted.
+const GRANTS: &[&str] = &[
+    "viewer_accounts",
+    "viewer_sessions",
+    "viewer_tokens",
+    "push_subscriptions",
+];
+
+/// The highest account id the target names anywhere. A new account must be
+/// above it: leftover capture state or a viewer grant for a free-looking id
+/// would otherwise attach to the merged account. Grants are never rewritten.
+pub(crate) async fn reserved_account_ceiling(target: &mut Db) -> Result<i64> {
+    let mut highest = target
+        .number("SELECT COALESCE(MAX(id),0) FROM accounts")
+        .await?;
+    for &(table, _) in SCOPED {
+        highest = highest.max(
+            target
+                .number(format!("SELECT COALESCE(MAX(account_id),0) FROM {table}"))
+                .await?,
+        );
+    }
+    let keys = target
+        .strings("SELECT key FROM metadata".into(), &[])
+        .await?;
+    for key in keys.iter().flatten() {
+        if let Some((_, account)) = metadata_key_account(key) {
+            highest = highest.max(account);
+        }
+    }
+    for table in GRANTS {
+        let sql =
+            format!("SELECT allowed_accounts FROM {table} WHERE allowed_accounts IS NOT NULL");
+        for grant in target.strings(sql, &[]).await?.iter().flatten() {
+            highest = highest.max(granted_ceiling(grant));
+        }
+    }
+    Ok(highest)
+}
+
+// The viewer denies everything for a grant it cannot read, so such a grant
+// reserves nothing. Reserving extra ids is harmless.
+fn granted_ceiling(grant: &str) -> i64 {
+    serde_json::from_str::<Vec<Value>>(grant)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Value::as_i64)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The base and account id of a per-account metadata key. A key without a
+/// suffix belongs to account 1.
+fn metadata_key_account(key: &str) -> Option<(&str, i64)> {
     let (base, account) = match key.rsplit_once("_account_") {
         Some((base, id)) if id.bytes().all(|c| c.is_ascii_digit()) => (base, id.parse().ok()?),
         _ => (key, 1),
@@ -131,6 +175,11 @@ pub fn remap_metadata_key(key: &str, map: &AccountMap) -> Option<String> {
             }
         }
     }
+    Some((base, account))
+}
+
+pub fn remap_metadata_key(key: &str, map: &AccountMap) -> Option<String> {
+    let (base, account) = metadata_key_account(key)?;
     Some(match map.get(&account)? {
         1 => base.to_owned(),
         target => format!("{base}_account_{target}"),
