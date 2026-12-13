@@ -7,6 +7,7 @@ pub(crate) struct Filter {
     pub search: Option<String>,
     pub archived: Option<bool>,
     pub folder_id: Option<i64>,
+    pub folder_account_id: Option<i64>,
 }
 
 use ta_scope::query::{invalid, number};
@@ -34,6 +35,7 @@ impl Filter {
                     }
                 });
         let folder_id = number(&query, "folder_id", None, None, &mut errors);
+        let folder_account_id = number(&query, "folder_account_id", None, None, &mut errors);
         if !errors.is_empty() {
             return Err(Error::Invalid(errors));
         }
@@ -42,6 +44,7 @@ impl Filter {
             offset,
             archived,
             folder_id,
+            folder_account_id,
             search: query.remove("search").filter(|s| !s.is_empty()),
         })
     }

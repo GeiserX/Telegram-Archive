@@ -362,6 +362,7 @@ async fn push_channels_gain_their_share_link_on_a_head_archive() {
             (3,'pair','h3','s','fixture','[]',0), (4,'old','h4','s','fixture','[]',1),
             (5,NULL,'h5','s','fixture','[]',0), (6,'{long}','h6','s','fixture','[]',0),
             (7,'mixed','h7','s','fixture','[]',0), (8,'mixed','h8','s','fixture','[]',1);
+        -- A revoked link's surviving channel must not take its live sibling's ID.
         INSERT INTO push_subscriptions (endpoint,p256dh,auth,username) VALUES
             ('https://push.invalid/1','k','a','token:solo'),
             ('https://push.invalid/2','k','a','token:pair'),
@@ -393,7 +394,7 @@ async fn push_channels_gain_their_share_link_on_a_head_archive() {
     };
     assert_eq!(
         sources().await,
-        [Some(1), None, None, Some(5), Some(6), Some(7), None, None]
+        [Some(1), None, None, Some(5), Some(6), None, None, None]
     );
     // The backfill runs once, when the column is added.
     sqlx::query("UPDATE push_subscriptions SET source_token_id=NULL")
@@ -402,6 +403,29 @@ async fn push_channels_gain_their_share_link_on_a_head_archive() {
         .unwrap();
     db.migrate().await.unwrap();
     assert!(sources().await.iter().all(Option::is_none));
+}
+
+#[tokio::test]
+async fn a_broken_head_archive_is_refused_before_it_is_extended() {
+    let db = connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    // The backfill reads viewer_tokens, so running it first would fail with a
+    // database error instead of reporting the archive as incompatible.
+    sqlx::raw_sql(
+        "DROP INDEX idx_push_sub_source_token;
+        ALTER TABLE push_subscriptions DROP COLUMN source_token_id;
+        DROP TABLE viewer_tokens;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(db.migrate().await, Err(Error::Incompatible));
+    let after = db.capabilities().await.unwrap();
+    assert!(!after.has_column("push_subscriptions", "source_token_id"));
+    assert_eq!(after.revision.as_deref(), Some(HEAD));
 }
 
 #[tokio::test]

@@ -7460,11 +7460,11 @@
                         <!-- No number beside the name: that is where Telegram puts the
                              unread count, and an archive has none. The chat count is in
                              the tooltip, and in the button's name for a screen reader. -->
-                        <button v-for="folder in folders" :key="folder.id" type="button"
-                            @click="selectFolder(folder.id)"
-                            :aria-pressed="activeTab === 'folder_' + folder.id ? 'true' : 'false'"
+                        <button v-for="folder in folders" :key="folderTab(folder.id, folder.account_id)" type="button"
+                            @click="selectFolder(folder.id, folder.account_id)"
+                            :aria-pressed="activeTab === folderTab(folder.id, folder.account_id) ? 'true' : 'false'"
                             :title="plural(folder.chat_count, '{count} chat', '{count} chats')"
-                            class="folder-tab" :class="{ 'is-active': activeTab === 'folder_' + folder.id }">
+                            class="folder-tab" :class="{ 'is-active': activeTab === folderTab(folder.id, folder.account_id) }">
                             <span v-if="folder.emoticon" class="mr-1" aria-hidden="true">{{ folder.emoticon }}</span>{{ folder.title }}<span class="sr-only">, {{ plural(folder.chat_count, '{count} chat', '{count} chats') }}</span>
                         </button>
                     </div>
@@ -12314,6 +12314,11 @@
                         }
                         if (nav.filter && typeof nav.filter === 'object' && nav.filter.folderId) {
                             url += `&folder_id=${nav.filter.folderId}`
+                            // Folder ids are per account: name the account when the
+                            // server gave one, so each tab lists only its own folder.
+                            if (nav.filter.folderAccountId != null) {
+                                url += `&folder_account_id=${nav.filter.folderAccountId}`
+                            }
                         }
 
                         const res = await fetch(url, {
@@ -12921,8 +12926,13 @@
                     if (nav) loadTopics(nav.chatRef)
                 }
 
-                const selectFolder = (folderId) => {
-                    navigateTo({ type: 'chatList', filter: { folderId } })
+                // Two accounts can both have folder 2; the account keeps the tabs apart.
+                const folderTab = (folderId, folderAccountId) => {
+                    return folderAccountId != null ? `folder_${folderAccountId}_${folderId}` : `folder_${folderId}`
+                }
+
+                const selectFolder = (folderId, folderAccountId = null) => {
+                    navigateTo({ type: 'chatList', filter: { folderId, folderAccountId: folderAccountId ?? null } })
                 }
 
                 const showChangesFeed = ref(false)
@@ -13637,7 +13647,7 @@
                     if (nav.filter === 'all') return 'all'
                     if (nav.filter === 'archived') return 'archived'
                     if (nav.filter && typeof nav.filter === 'object' && nav.filter.folderId) {
-                        return `folder_${nav.filter.folderId}`
+                        return folderTab(nav.filter.folderId, nav.filter.folderAccountId)
                     }
                     return 'all'
                 })
@@ -24261,6 +24271,7 @@
                     topicsError,
                     retryLoadTopics,
                     selectFolder,
+                    folderTab,
                     showArchived,
                     copyMessageLink,
                     getForwardOriginChat,

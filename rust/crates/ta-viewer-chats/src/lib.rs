@@ -133,6 +133,7 @@ async fn archived(State(v): State<Arc<Viewer>>, Extension(user): Extension<Princ
         offset: 0,
         search: None,
         folder_id: None,
+        folder_account_id: None,
     };
     Ok(Json(
         json!({"count":storage::count(&v.db,&user.scope,&filter).await?}),
@@ -163,13 +164,15 @@ impl Viewer {
             .iter()
             .map(|c| (c.account_id, c.id))
             .collect::<Vec<_>>();
-        let mut seen = storage::sightings(&self.db, &all).await.unwrap_or_default();
+        let rules = self.db.avatar_photos(&all).await;
         let keys = chats
             .iter()
             .map(|c| {
-                let mut photos = seen.remove(&(c.account_id, c.id)).unwrap_or_default();
-                photos.extend(c.avatar_photo_id);
-                (c.id, c.kind == "private", photos)
+                let rule = rules
+                    .get(&(c.account_id, c.id))
+                    .cloned()
+                    .unwrap_or_default();
+                (c.id, c.kind == "private", rule)
             })
             .collect();
         let present = self.avatars.present(self.avatar_dir.clone(), keys).await;

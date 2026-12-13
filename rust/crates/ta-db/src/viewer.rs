@@ -1,4 +1,5 @@
 use crate::{Database, Result};
+use std::collections::{HashMap, HashSet};
 
 impl Database {
     /// Match the Python viewer fallback. Only the backup process owns
@@ -68,5 +69,126 @@ mod tests {
             .unwrap();
         db.initialize_viewer().await.unwrap();
         assert!(!db.capabilities().await.unwrap().has_table("messages"));
+    }
+}
+
+/// Which cached avatar files the avatar route may serve for one account's
+/// chat or user. The folder is shared by every account, so once the account
+/// recorded a photo (`chats.avatar_photo_id`) or has any `avatar_history`
+/// sighting for the id, only photos this account saw count, and the bare
+/// legacy `{id}.jpg` does not. An id with no record and no sighting keeps the
+/// newest-file fallback over `{id}.jpg` and `{id}_*.jpg`. `Only` with an empty
+/// set serves nothing (a removed avatar).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AvatarPhotos {
+    #[default]
+    Any,
+    Only(HashSet<i64>),
+}
+
+impl AvatarPhotos {
+    /// Whether the file `file_name` in the avatar folder may stand for `id`.
+    pub fn allows(&self, file_name: &str, id: i64) -> bool {
+        let Some(stem) = file_name.strip_suffix(".jpg") else {
+            return false;
+        };
+        match self {
+            Self::Any => stem.split('_').next() == Some(id.to_string().as_str()),
+            Self::Only(photos) => stem
+                .strip_prefix(&format!("{id}_"))
+                .and_then(|photo| photo.parse().ok())
+                .is_some_and(|photo| photos.contains(&photo)),
+        }
+    }
+}
+
+// Rows for a list of (account, id) pairs; values are bound, never formatted.
+macro_rules! for_pairs {
+    ($db:expr, $pairs:expr, $head:expr, $tail:expr) => {
+        match $db {
+            Database::Sqlite(pool) => {
+                let mut q = sqlx::QueryBuilder::new($head);
+                q.push_values($pairs, |mut row, &(account, id)| {
+                    row.push_bind(account).push_bind(id);
+                });
+                q.push($tail).build_query_as().fetch_all(pool).await
+            }
+            Database::Postgres(pool) => {
+                let mut q = sqlx::QueryBuilder::new($head);
+                q.push_values($pairs, |mut row, &(account, id)| {
+                    row.push_bind(account).push_bind(id);
+                });
+                q.push($tail).build_query_as().fetch_all(pool).await
+            }
+        }
+    };
+}
+
+impl Database {
+    /// The avatar route's rule for each (account, chat or user id), read from
+    /// `chats.avatar_photo_id` and `avatar_history`. An id whose account has
+    /// no recorded photo and whose newest sighting has no photo was removed,
+    /// so nothing is served. Archives without these rows keep `Any`.
+    pub async fn avatar_photos(&self, pairs: &[(i32, i64)]) -> HashMap<(i32, i64), AvatarPhotos> {
+        let mut rules = HashMap::new();
+        if pairs.is_empty() {
+            return rules;
+        }
+        let recorded: Vec<(i32, i64, Option<i64>)> = for_pairs!(
+            self,
+            pairs,
+            "SELECT account_id,id,avatar_photo_id FROM chats WHERE (account_id,id) IN (",
+            ")"
+        )
+        .unwrap_or_default();
+        let sightings: Vec<(i32, i64, Option<i64>)> = for_pairs!(
+            self,
+            pairs,
+            "SELECT account_id,chat_id,photo_id FROM avatar_history WHERE (account_id,chat_id) IN (",
+            ") ORDER BY account_id, chat_id, seen_at DESC, id DESC"
+        )
+        .unwrap_or_default();
+        let recorded: HashMap<_, _> = recorded
+            .into_iter()
+            .filter_map(|(account, id, photo)| Some(((account, id), photo?)))
+            .collect();
+        // Newest sighting first per key, then the photo ids it saw.
+        let mut seen = HashMap::<(i32, i64), (Option<i64>, HashSet<i64>)>::new();
+        for (account, id, photo) in sightings {
+            seen.entry((account, id))
+                .or_insert((photo, HashSet::new()))
+                .1
+                .extend(photo);
+        }
+        for &key in pairs {
+            let rule = match (recorded.get(&key), seen.get(&key)) {
+                (None, None) => AvatarPhotos::Any,
+                (None, Some((None, _))) => AvatarPhotos::Only(HashSet::new()),
+                (photo, sighted) => {
+                    let mut only = sighted.map(|(_, s)| s.clone()).unwrap_or_default();
+                    only.extend(photo);
+                    AvatarPhotos::Only(only)
+                }
+            };
+            rules.insert(key, rule);
+        }
+        rules
+    }
+}
+
+#[cfg(test)]
+mod avatar_tests {
+    use super::AvatarPhotos;
+    use std::collections::HashSet;
+
+    #[test]
+    fn avatar_rule_matches_the_served_files() {
+        let any = AvatarPhotos::Any;
+        assert!(any.allows("8.jpg", 8) && any.allows("8_45.jpg", 8));
+        assert!(!any.allows("80_1.jpg", 8) && !any.allows("8_45.png", 8));
+        let only = AvatarPhotos::Only(HashSet::from([45]));
+        assert!(only.allows("8_45.jpg", 8));
+        assert!(!only.allows("8.jpg", 8) && !only.allows("8_46.jpg", 8));
+        assert!(!AvatarPhotos::Only(HashSet::new()).allows("8_45.jpg", 8));
     }
 }
