@@ -260,10 +260,39 @@ async fn account_and_metadata_conflicts_precede_writes() {
         "DELETE FROM chats; INSERT INTO metadata VALUES('followed_migrations_account_2','keep')",
     )
     .await;
-    f.refused("metadata key").await;
+    // The leftover key reserves id 2 instead of blocking the merge.
+    f.options.dry_run = true;
+    assert_eq!(f.run().await.account_ids, [(1, 3)].into());
+    f.options.dry_run = false;
     f.options.account = None;
     exec(&f.src, "DELETE FROM accounts").await;
     f.refused("no accounts").await;
+}
+
+#[tokio::test]
+async fn ids_named_by_target_metadata_and_grants_stay_reserved() {
+    let mut f = Fixture::new().await;
+    exec(
+        &f.dst,
+        "INSERT INTO metadata VALUES('followed_migrations_account_4','[5]'),('owner_id_account_90','x')",
+    )
+    .await;
+    f.options.dry_run = true;
+    assert_eq!(f.run().await.account_ids, [(1, 5), (2, 6)].into());
+    exec(
+        &f.dst,
+        "INSERT INTO viewer_accounts VALUES(1,NULL),(2,'not json');
+        INSERT INTO viewer_sessions VALUES('s','[2,7]');
+        INSERT INTO viewer_tokens VALUES(1,'[3]');
+        INSERT INTO push_subscriptions VALUES(1,'[8]')",
+    )
+    .await;
+    let report = f.dry_then_real().await;
+    assert_eq!(report.account_ids, [(1, 9), (2, 10)].into());
+    assert_eq!(
+        f.text("SELECT allowed_accounts FROM viewer_sessions").await,
+        "[2,7]"
+    );
 }
 
 #[tokio::test]
