@@ -362,6 +362,7 @@ async fn push_channels_gain_their_share_link_on_a_head_archive() {
             (3,'pair','h3','s','fixture','[]',0), (4,'old','h4','s','fixture','[]',1),
             (5,NULL,'h5','s','fixture','[]',0), (6,'{long}','h6','s','fixture','[]',0),
             (7,'mixed','h7','s','fixture','[]',0), (8,'mixed','h8','s','fixture','[]',1);
+        -- A revoked link's surviving channel must not take its live sibling's ID.
         INSERT INTO push_subscriptions (endpoint,p256dh,auth,username) VALUES
             ('https://push.invalid/1','k','a','token:solo'),
             ('https://push.invalid/2','k','a','token:pair'),
@@ -393,7 +394,7 @@ async fn push_channels_gain_their_share_link_on_a_head_archive() {
     };
     assert_eq!(
         sources().await,
-        [Some(1), None, None, Some(5), Some(6), Some(7), None, None]
+        [Some(1), None, None, Some(5), Some(6), None, None, None]
     );
     // The backfill runs once, when the column is added.
     sqlx::query("UPDATE push_subscriptions SET source_token_id=NULL")
