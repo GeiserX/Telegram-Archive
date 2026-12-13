@@ -70,6 +70,34 @@ mod tests {
         db.initialize_viewer().await.unwrap();
         assert!(!db.capabilities().await.unwrap().has_table("messages"));
     }
+
+    #[tokio::test]
+    async fn a_failed_avatar_read_allows_no_file() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        // The chat has no recorded photo, so a successful empty history means
+        // `Any`; the missing avatar_history table makes that read fail.
+        sqlx::raw_sql(
+            "CREATE TABLE chats (account_id INT, id INT, avatar_photo_id INT);
+             INSERT INTO chats VALUES (1, 7, NULL);",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let rules = db.avatar_photos(&[(1, 7)]).await;
+        assert!(!rules[&(1, 7)].allows("7.jpg", 7));
+        assert!(!rules[&(1, 7)].allows("7_5.jpg", 7));
+        sqlx::raw_sql(
+            "CREATE TABLE avatar_history (id INT, account_id INT, chat_id INT, photo_id INT, seen_at TEXT)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let rules = db.avatar_photos(&[(1, 7)]).await;
+        assert!(rules[&(1, 7)].allows("7.jpg", 7));
+    }
 }
 
 /// Which cached avatar files the avatar route may serve for one account's
@@ -128,26 +156,32 @@ impl Database {
     /// The avatar route's rule for each (account, chat or user id), read from
     /// `chats.avatar_photo_id` and `avatar_history`. An id whose account has
     /// no recorded photo and whose newest sighting has no photo was removed,
-    /// so nothing is served. Archives without these rows keep `Any`.
+    /// so nothing is served. Archives without these rows keep `Any`. When
+    /// either read fails, no id may use any file: a failure is not an empty
+    /// history.
     pub async fn avatar_photos(&self, pairs: &[(i32, i64)]) -> HashMap<(i32, i64), AvatarPhotos> {
         let mut rules = HashMap::new();
         if pairs.is_empty() {
             return rules;
         }
-        let recorded: Vec<(i32, i64, Option<i64>)> = for_pairs!(
+        let recorded: std::result::Result<Vec<(i32, i64, Option<i64>)>, _> = for_pairs!(
             self,
             pairs,
             "SELECT account_id,id,avatar_photo_id FROM chats WHERE (account_id,id) IN (",
             ")"
-        )
-        .unwrap_or_default();
-        let sightings: Vec<(i32, i64, Option<i64>)> = for_pairs!(
+        );
+        let sightings: std::result::Result<Vec<(i32, i64, Option<i64>)>, _> = for_pairs!(
             self,
             pairs,
             "SELECT account_id,chat_id,photo_id FROM avatar_history WHERE (account_id,chat_id) IN (",
             ") ORDER BY account_id, chat_id, seen_at DESC, id DESC"
-        )
-        .unwrap_or_default();
+        );
+        let (Ok(recorded), Ok(sightings)) = (recorded, sightings) else {
+            return pairs
+                .iter()
+                .map(|&key| (key, AvatarPhotos::Only(HashSet::new())))
+                .collect();
+        };
         let recorded: HashMap<_, _> = recorded
             .into_iter()
             .filter_map(|(account, id, photo)| Some(((account, id), photo?)))
