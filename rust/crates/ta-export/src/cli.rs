@@ -68,26 +68,33 @@ fn atomic<T>(
     force: bool,
     write: impl FnOnce(&mut BufWriter<&mut fs::File>) -> io::Result<T>,
 ) -> io::Result<Result<T, Exists>> {
+    let dir = path.parent().unwrap_or(Path::new("."));
     let mut builder = tempfile::Builder::new();
     builder.prefix(".export-").suffix(".part");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o666));
+        builder.permissions(fs::Permissions::from_mode(0o600));
     }
-    let mut temp = builder.tempfile_in(path.parent().unwrap_or(Path::new(".")))?;
+    let mut temp = builder.tempfile_in(dir)?;
     #[cfg(unix)]
     let mode = {
         use std::os::unix::fs::PermissionsExt;
-        let created = temp.as_file().metadata()?.permissions();
-        temp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-        fs::symlink_metadata(path)
-            .ok()
-            .filter(|m| force && m.is_file())
-            .map_or(created, |m| {
+        match fs::symlink_metadata(path) {
+            Ok(m) if force && m.is_file() => {
                 fs::Permissions::from_mode(m.permissions().mode() & 0o777)
-            })
+            }
+            // An empty probe created 0o666 shows the umask without ever
+            // widening the staging file or touching the process umask.
+            _ => tempfile::Builder::new()
+                .prefix(".export-")
+                .suffix(".mode")
+                .permissions(fs::Permissions::from_mode(0o666))
+                .tempfile_in(dir)?
+                .as_file()
+                .metadata()?
+                .permissions(),
+        }
     };
     let result = {
         let mut out = BufWriter::new(temp.as_file_mut());
