@@ -128,13 +128,6 @@ impl Location {
                     "BEGIN"
                 };
                 sqlx::query(begin).execute(&mut conn).await?;
-                if !source {
-                    // Serialize with other merges and account claims before the
-                    // owner check, as SQLite's BEGIN IMMEDIATE does.
-                    sqlx::query("LOCK TABLE accounts IN SHARE ROW EXCLUSIVE MODE")
-                        .execute(&mut conn)
-                        .await?;
-                }
                 Ok(Db::Postgres(conn))
             }
         }
@@ -246,6 +239,18 @@ impl Db {
             Self::Sqlite(c) => fetch!(c),
             Self::Postgres(c) => fetch!(c),
         }
+    }
+
+    /// Serialize a PostgreSQL target with other merges and account claims
+    /// before the owner check, as BEGIN IMMEDIATE does for SQLite. Call only
+    /// after the revision check: an older archive may have no accounts table.
+    pub async fn lock_accounts(&mut self) -> Result<()> {
+        if let Self::Postgres(c) = self {
+            sqlx::query("LOCK TABLE accounts IN SHARE ROW EXCLUSIVE MODE")
+                .execute(c)
+                .await?;
+        }
+        Ok(())
     }
 
     pub async fn execute(&mut self, sql: String) -> Result<()> {
@@ -410,82 +415,6 @@ mod tests {
         assert!(sequence_needs_advance(3, false, 3));
         assert!(!sequence_needs_advance(3, true, 3));
         assert!(!sequence_needs_advance(4, false, 3));
-    }
-
-    #[tokio::test]
-    #[ignore = "needs initdb and pg_ctl on PATH"]
-    async fn a_postgres_target_locks_accounts_before_any_read() {
-        use std::process::Command;
-        struct Cluster(tempfile::TempDir);
-        impl Drop for Cluster {
-            fn drop(&mut self) {
-                let _ = Command::new("pg_ctl")
-                    .arg("-D")
-                    .arg(self.0.path().join("data"))
-                    .args(["-m", "immediate", "-w", "stop"])
-                    .status();
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("data");
-        let init = Command::new("initdb")
-            .arg("-D")
-            .arg(&data)
-            .args([
-                "--no-locale",
-                "-E",
-                "UTF8",
-                "-U",
-                "synthetic",
-                "-A",
-                "trust",
-            ])
-            .output()
-            .unwrap();
-        assert!(init.status.success());
-        let socket = dir.path().canonicalize().unwrap();
-        assert!(
-            Command::new("pg_ctl")
-                .arg("-D")
-                .arg(&data)
-                .arg("-l")
-                .arg(dir.path().join("server.log"))
-                .arg("-o")
-                .arg(format!("-c listen_addresses='' -k '{}'", socket.display()))
-                .args(["-w", "start"])
-                .status()
-                .unwrap()
-                .success()
-        );
-        let _cluster = Cluster(dir);
-        let url = format!(
-            "postgresql://synthetic@localhost/postgres?host={}&sslmode=disable",
-            socket.display()
-        );
-        let mut other = PgConnection::connect(&url).await.unwrap();
-        sqlx::query("CREATE TABLE accounts(id INTEGER PRIMARY KEY)")
-            .execute(&mut other)
-            .await
-            .unwrap();
-        async fn held(conn: &mut PgConnection) -> Vec<String> {
-            sqlx::query_scalar(
-                "SELECT mode FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
-                WHERE c.relname='accounts' AND l.granted AND l.pid<>pg_backend_pid()",
-            )
-            .fetch_all(conn)
-            .await
-            .unwrap()
-        }
-        let source = Location::parse(&url).unwrap().open(true).await.unwrap();
-        assert!(held(&mut other).await.is_empty());
-        source.finish(false).await.unwrap();
-        let target = Location::parse(&url).unwrap().open(false).await.unwrap();
-        assert_eq!(
-            held(&mut other).await,
-            ["ShareRowExclusiveLock".to_string()]
-        );
-        target.finish(false).await.unwrap();
-        other.close().await.unwrap();
     }
 
     #[tokio::test]

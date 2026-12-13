@@ -200,3 +200,138 @@ async fn orphan_recovery(root: &Path, url: &str, pg: &mut PgConnection) {
     .unwrap();
     assert!(present);
 }
+
+/// A private PostgreSQL cluster on a Unix socket, stopped on drop.
+struct Cluster(tempfile::TempDir);
+
+impl Cluster {
+    fn start() -> Self {
+        use std::process::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let init = Command::new("initdb")
+            .arg("-D")
+            .arg(&data)
+            .args([
+                "--no-locale",
+                "-E",
+                "UTF8",
+                "-U",
+                "synthetic",
+                "-A",
+                "trust",
+            ])
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        let socket = dir.path().canonicalize().unwrap();
+        assert!(
+            Command::new("pg_ctl")
+                .arg("-D")
+                .arg(&data)
+                .arg("-l")
+                .arg(dir.path().join("server.log"))
+                .arg("-o")
+                .arg(format!("-c listen_addresses='' -k '{}'", socket.display()))
+                .args(["-w", "start"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        Self(dir)
+    }
+
+    fn url(&self, database: &str) -> String {
+        format!(
+            "postgresql://synthetic@localhost/{database}?host={}&sslmode=disable",
+            self.0.path().canonicalize().unwrap().display()
+        )
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("pg_ctl")
+            .arg("-D")
+            .arg(self.0.path().join("data"))
+            .args(["-m", "immediate", "-w", "stop"])
+            .status();
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs initdb and pg_ctl on PATH"]
+async fn postgres_target_without_tables_gets_the_revision_refusal() {
+    let cluster = Cluster::start();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("source.db");
+    sqlite(&src, SOURCE).await.close().await.unwrap();
+    let error = merge_archives(&MergeOptions {
+        source: src.to_str().unwrap().into(),
+        target_url: cluster.url("postgres"),
+        target_media: dir.path().join("media"),
+        dry_run: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("schema revision 044"), "{error}");
+}
+
+#[tokio::test]
+#[ignore = "needs initdb and pg_ctl on PATH"]
+async fn postgres_target_locks_accounts_before_reading_owners() {
+    let cluster = Cluster::start();
+    let url = cluster.url("postgres");
+    let mut pg = PgConnection::connect(&url).await.unwrap();
+    for sql in [
+        include_str!("../../ta-db/sql/postgresql_core.sql"),
+        include_str!("../../ta-db/sql/postgresql_history.sql"),
+        include_str!("../../ta-db/sql/postgresql_fts.sql"),
+        REVISION,
+        EXISTING,
+    ] {
+        sqlx::raw_sql(sql).execute(&mut pg).await.unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("source.db");
+    sqlite(&src, SOURCE).await.close().await.unwrap();
+    // Another writer claims the source's owner and has not committed yet.
+    sqlx::raw_sql("BEGIN; INSERT INTO accounts(id,label,telegram_user_id) VALUES(5,'claim',43)")
+        .execute(&mut pg)
+        .await
+        .unwrap();
+    let options = MergeOptions {
+        source: src.to_str().unwrap().into(),
+        target_url: url.clone(),
+        target_media: dir.path().join("media"),
+        ..Default::default()
+    };
+    let merge = tokio::spawn(async move { merge_archives(&options).await.map(|_| ()) });
+    let mut watcher = PgConnection::connect(&url).await.unwrap();
+    let mut waiting = 0;
+    for _ in 0..200 {
+        waiting = sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity
+            WHERE wait_event_type='Lock' AND query LIKE 'LOCK TABLE accounts%'",
+        )
+        .fetch_one(&mut watcher)
+        .await
+        .unwrap();
+        if waiting == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(waiting, 1, "the merge never waited for the accounts lock");
+    sqlx::raw_sql("COMMIT").execute(&mut pg).await.unwrap();
+    // The merge reads owners only after the claim committed, so it refuses.
+    let error = merge.await.unwrap().unwrap_err().to_string();
+    assert!(error.contains("same Telegram account"), "{error}");
+    let owners: i64 = sqlx::query_scalar("SELECT count(*) FROM accounts WHERE telegram_user_id=43")
+        .fetch_one(&mut pg)
+        .await
+        .unwrap();
+    assert_eq!(owners, 1);
+}
