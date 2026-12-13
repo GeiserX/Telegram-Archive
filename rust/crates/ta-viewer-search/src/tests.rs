@@ -469,3 +469,59 @@ async fn tag_filters_apply_before_the_scan_only_in_this_chat() {
         1
     );
 }
+
+// F052 follow-on: search advertises an avatar exactly when the avatar route
+// would serve one under its account rule (ta_db::AvatarPhotos).
+#[tokio::test]
+async fn avatar_urls_ignore_photos_only_another_account_recorded() {
+    let db = archive().await;
+    sqlx::raw_sql(
+        "UPDATE chats SET avatar_photo_id=4 WHERE account_id=1 AND id=8;
+        INSERT INTO avatar_history(account_id,chat_id,photo_id,seen_at) VALUES
+        (1,8,4,'2026-01-02 00:00:00'),(2,8,9,'2026-01-02 00:00:00');",
+    )
+    .execute(pool(&db))
+    .await
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let users = root.path().join("users");
+    let chats = root.path().join("chats");
+    std::fs::create_dir(&users).unwrap();
+    std::fs::create_dir(&chats).unwrap();
+    // Only account 2 saw photo 9, and a legacy file carries no photo id.
+    std::fs::write(users.join("8_9.jpg"), []).unwrap();
+    std::fs::write(users.join("8.jpg"), []).unwrap();
+    // No record and no sighting for the group: the legacy file counts.
+    std::fs::write(chats.join("-5.jpg"), []).unwrap();
+    let app = super::routes(db.clone(), root.path().into()).layer(Extension(Principal {
+        username: "test".into(),
+        role: "viewer".into(),
+        scope: all(),
+        no_download: false,
+    }));
+    let avatar = |page: &Value, chat: &str| {
+        page["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|hit| hit["chat"]["ref"] == chat)
+            .map(|hit| hit["chat"]["avatar_url"].clone())
+            .unwrap()
+    };
+    let page = request(&app, "/api/search/messages?q=red", 200).await;
+    assert_eq!(avatar(&page, "one"), Value::Null);
+    // A sighting alone narrows the rule; its own photo is on disk.
+    assert_eq!(avatar(&page, "two"), "/media/avatar/two");
+    assert_eq!(avatar(&page, "first"), "/media/avatar/first");
+    // An older sighting of this account that is on disk counts.
+    sqlx::raw_sql(
+        "INSERT INTO avatar_history(account_id,chat_id,photo_id,seen_at)
+         VALUES (1,8,3,'2026-01-01 00:00:00');",
+    )
+    .execute(pool(&db))
+    .await
+    .unwrap();
+    std::fs::write(users.join("8_3.jpg"), []).unwrap();
+    let page = request(&app, "/api/search/messages?q=red", 200).await;
+    assert_eq!(avatar(&page, "one"), "/media/avatar/one");
+}
