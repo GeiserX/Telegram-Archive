@@ -4169,6 +4169,59 @@ dependencies = [
 ]
 
 [[package]]
+name = "ta-viewer-chats"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "serde_json",
+ "sqlx",
+ "ta-config",
+ "ta-db",
+ "ta-scope",
+ "tempfile",
+ "tokio",
+ "tower",
+]
+
+[[package]]
+name = "ta-viewer-messages"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "chrono-tz",
+ "percent-encoding",
+ "serde_json",
+ "sqlx",
+ "ta-config",
+ "ta-db",
+ "ta-scope",
+ "ta-search",
+ "tokio",
+ "tower",
+]
+
+[[package]]
+name = "ta-viewer-search"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "futures-util",
+ "regex",
+ "serde_json",
+ "sqlx",
+ "ta-config",
+ "ta-db",
+ "ta-scope",
+ "ta-search",
+ "tempfile",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "tagptr"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

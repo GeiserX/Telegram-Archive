@@ -1,0 +1,457 @@
+use axum::{
+    Extension, Router,
+    body::{Body, to_bytes},
+    http::Request,
+};
+use serde_json::{Value, json};
+use ta_db::Database;
+use ta_scope::{ChatScope, Principal};
+use tower::ServiceExt;
+
+const DATA: &str = r#"
+INSERT INTO accounts(id,label,telegram_user_id) VALUES(2,'second',70);
+INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+VALUES (1,7,'sample-room','private',0),(2,7,'other-room','private',0),(1,8,'empty','private',0);
+INSERT INTO users(id,first_name,is_bot) VALUES(70,'Sample',0),(11,'One',0),(20,'Two',0),(30,'Three',0);
+INSERT INTO messages(account_id,chat_id,id,sender_id,date,text,is_pinned,is_outgoing,is_deleted,edit_date,edit_hide,reply_to_msg_id,reply_to_top_id,raw_data)
+VALUES
+(1,7,1,70,'2024-03-10 04:59:59.000000','Sample % text',0,0,0,NULL,NULL,NULL,NULL,'{"venue":{"title":"Cafe"}}'),
+(1,7,2,70,'2024-03-10 05:00:00.000000','Sample reply',1,0,0,'2024-03-10 05:01:00',1,1,NULL,'{"contact":{"vcard":"sample"},"entities":[{"document_id":9007199254740993}]}'),
+(1,7,3,NULL,'2024-03-10 05:00:00.000000','Retained',0,0,1,NULL,NULL,NULL,8,NULL),
+(1,7,4,NULL,'2024-03-11 04:00:00.000000','Later',0,0,0,'2024-03-11 04:00:00',0,NULL,NULL,'bad json'),
+(2,7,2,70,'2024-03-12 12:00:00.000000','Other',1,0,1,NULL,NULL,NULL,NULL,NULL);
+INSERT INTO media(account_id,chat_id,message_id,id,type,downloaded,file_path)
+VALUES (1,7,2,'a','file',0,NULL),(1,7,2,'sample_v3','voice',1,'7/sample.ogg'),
+       (2,7,2,'sample_v3','file',1,'7/other');
+INSERT INTO message_versions(account_id,chat_id,message_id,date,text,change_hash,entities)
+VALUES (1,7,3,'2024-03-10 05:00:00.000000','Before','first','[{"document_id":9007199254740993}]'),
+       (2,7,2,'2024-03-12 12:00:00.000000','Other','second',NULL);
+INSERT INTO media_versions(account_id,chat_id,message_id,media_id,date,captured_at,type,downloaded,file_path)
+VALUES (1,7,3,'old','2024-03-10 04:30:00.000000',CURRENT_TIMESTAMP,'photo',1,'7/image.jpg'),
+       (1,7,3,'old2','2024-03-10 05:00:00.000000',CURRENT_TIMESTAMP,'voice',1,'7/voice.ogg');
+INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at,text,segments)
+VALUES (1,'sample_v3','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Sample needle',
+        '[{"text":"A","speaker":"one"},{"text":"B","speaker":"unknown"},{"text":"C","speaker":"two"}]'),
+       (1,'old2','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Needle',NULL),
+       (2,'sample_v3','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Other',NULL);
+INSERT INTO reactions(account_id,chat_id,message_id,emoji,user_id,count)
+VALUES(1,7,2,'a',11,1),(2,7,2,'a',20,9);
+INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,previous_count,observed_at)
+VALUES(1,7,2,'a',0,3,'2024-03-10 06:00:00'),(1,7,2,'a',1,0,'2024-03-10 07:00:00');
+INSERT INTO message_snapshots(account_id,chat_id,message_id,kind,payload,observed_at)
+VALUES (1,7,2,'poll','{"votes":1}',CURRENT_TIMESTAMP),(1,7,2,'poll','{"votes":2}',CURRENT_TIMESTAMP);
+"#;
+
+async fn sqlite() -> Database {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(DATA).execute(pool).await.unwrap();
+    db
+}
+
+fn app(db: &Database, restricted: bool) -> Router {
+    let scope = ChatScope::from_columns([], None, Some(r#"["sample-room","empty"]"#), false);
+    ta_viewer_messages::router(db.clone()).layer(Extension(Principal {
+        username: "viewer".into(),
+        role: "viewer".into(),
+        scope,
+        no_download: restricted,
+    }))
+}
+
+async fn get(app: &Router, path: &str, expected: u16) -> Value {
+    let req = Request::builder()
+        .uri(format!("/api/chats/{path}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), expected, "{path}");
+    if expected == 200 && path.contains("/messages/dates") {
+        assert_eq!(response.headers()["cache-control"], "private, no-store");
+    }
+    serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap()).unwrap()
+}
+
+async fn read(app: &Router, suffix: &str) -> Value {
+    get(app, &format!("sample-room/messages{suffix}"), 200).await
+}
+
+async fn check_archive(db: &Database) {
+    let full = app(db, false);
+    let limited = app(db, true);
+    let page = read(&full, "").await;
+    assert_eq!(page.as_array().unwrap().len(), 4);
+    assert_eq!(page[0]["raw_data"], json!({}));
+    assert_eq!(page[1]["version_count"], 1);
+    let reply = &page[2];
+    assert_eq!(reply["date"], "2024-03-10T05:00:00");
+    assert_eq!(reply["reply_to_text"], "Sample % text");
+    assert_eq!(reply["reply_to_media_title"], "Cafe");
+    assert_eq!(reply["reply_to_sender_name"], "Sample");
+    assert_eq!(reply["sender_account_id"], Value::Null);
+    assert_eq!(
+        reply["raw_data"]["entities"][0]["document_id"],
+        "9007199254740993"
+    );
+    assert_eq!(reply["media"]["url"], "/media/sample-room/2_voice?v=3");
+    assert_eq!(
+        reply["media"]["transcript"]["turns"],
+        json!([{"speaker":1,"text":"A B"},{"speaker":2,"text":"C"}])
+    );
+    assert_eq!(
+        reply["reactions"],
+        json!([{"emoji":"a","count":1,"user_ids":[11]}])
+    );
+    assert_eq!(
+        reply["removed_reactions"][0]["back_at"],
+        "2024-03-10T07:00:00"
+    );
+    assert_eq!(reply["snapshots"]["poll"]["count"], 2);
+    assert_eq!(reply["snapshots"]["poll"]["payload"]["votes"], 2);
+    let pinned = get(&full, "sample-room/pinned", 200).await;
+    assert_eq!(pinned.as_array().unwrap().len(), 2);
+    assert!(pinned[0].get("version_count").is_none());
+    let edited = read(&full, "?edited_only=true&deleted_only=1&topic_id=8").await;
+    assert_eq!(edited.as_array().unwrap().len(), 1);
+    assert_eq!(edited[0]["id"], 3);
+    assert_eq!(
+        read(
+            &full,
+            "?before_date=2024-03-10T06:00:00%2B01:00&before_id=3&offset=7"
+        )
+        .await[0]["id"],
+        2
+    );
+    assert_eq!(
+        read(&full, "?after_id=1&before_id=1&limit=2").await[0]["id"],
+        3
+    );
+    assert_eq!(read(&full, "?before_id=2").await[0]["id"], 1);
+    assert_eq!(read(&full, "?offset=1&limit=1").await[0]["id"], 3);
+    assert_eq!(
+        read(&full, "/search-count?q=sample").await,
+        json!({"count":2})
+    );
+    assert_eq!(
+        read(&full, "/search-count?q=need").await,
+        json!({"count":2})
+    );
+    assert_eq!(
+        read(
+            &full,
+            "/search-count?q=need&deleted_only=1&edited_only=true"
+        )
+        .await,
+        json!({"count":1})
+    );
+    assert_eq!(
+        read(&full, "?search=need&topic_id=1").await[0]["matched_in"],
+        "transcript"
+    );
+    assert_eq!(
+        read(&full, "?search=sample").await[0]["matched_in"],
+        "message"
+    );
+    assert_eq!(read(&full, "/search-count?q=%25").await, json!({"count":1}));
+    assert_eq!(
+        read(&limited, "/search-count?q=need").await,
+        json!({"count":0})
+    );
+    let redacted = read(&limited, "?before_id=3").await;
+    let media = &redacted[0]["media"];
+    assert!(
+        media["url"].is_null() && media["file_path"].is_null() && media.get("transcript").is_none()
+    );
+    assert_eq!(media["no_download"], true);
+    assert!(redacted[0]["raw_data"]["contact"].get("vcard").is_none());
+    let versions = read(&full, "/3/versions").await;
+    assert_eq!(versions[0]["media"][0]["url"], "/media/sample-room/3_v2");
+    assert_eq!(
+        versions[0]["entities"][0]["document_id"],
+        "9007199254740993"
+    );
+    assert_eq!(versions[1]["media_only"], true);
+    assert!(versions[1]["media"][0].get("file_path").is_none());
+    assert_eq!(
+        read(&limited, "/3/versions?limit=1").await[0]["media"][0]["downloaded"],
+        false
+    );
+    assert_eq!(read(&full, "/2/versions").await, json!([]));
+    assert_eq!(
+        read(&full, "/dates?month=2024-03&timezone=America/New_York").await["dates"],
+        json!(["2024-03-09", "2024-03-10", "2024-03-11"])
+    );
+    let date = read(
+        &full,
+        "/by-date?date=2024-03-10&timezone=America/New_York&topic_id=1",
+    )
+    .await;
+    assert_eq!(date["id"], 2);
+    assert!(date.get("snapshots").is_none());
+    assert_eq!(
+        read(&full, "/by-date?date=2025-01-01&timezone=UTC").await["id"],
+        4
+    );
+    get(&full, "empty/messages/by-date?date=2024-01-01", 404).await;
+}
+
+#[tokio::test]
+async fn sqlite_archive() {
+    check_archive(&sqlite().await).await;
+}
+
+#[tokio::test]
+async fn bare_seconds_advance_past_a_full_page_of_ties() {
+    let db = sqlite().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "WITH RECURSIVE seq(n) AS (SELECT 400 UNION ALL SELECT n+1 FROM seq WHERE n<450)
+         INSERT INTO messages(account_id,chat_id,id,date,reply_to_top_id,is_pinned,is_outgoing)
+         SELECT 1,7,n,'2024-03-10 05:00:00',4,0,0 FROM seq",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let viewer = app(&db, false);
+    let first = read(&viewer, "?topic_id=4&limit=50").await;
+    let rows = first.as_array().unwrap();
+    assert_eq!(rows.len(), 50);
+    for (row, id) in rows.iter().zip((401..=450).rev()) {
+        assert_eq!(row["id"], id);
+    }
+    let last = rows.last().unwrap();
+    let older = read(
+        &viewer,
+        &format!(
+            "?topic_id=4&limit=50&before_date={}&before_id={}",
+            last["date"].as_str().unwrap(),
+            last["id"]
+        ),
+    )
+    .await;
+    assert_eq!(older.as_array().unwrap().len(), 1);
+    assert_eq!(older[0]["id"], 400);
+}
+
+#[tokio::test]
+async fn mixed_precision_orders_by_instant_then_id_across_pages() {
+    let db = sqlite().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "INSERT INTO messages(account_id,chat_id,id,date,reply_to_top_id,is_pinned,is_outgoing) VALUES
+         (1,7,9,'2024-03-10 05:00:00.000001',4,0,0),
+         (1,7,10,'2024-03-10 05:00:00.100000',4,0,0),
+         (1,7,11,'2024-03-10 05:00:00.10',4,0,0),
+         (1,7,12,'2024-03-10 05:00:00.1',4,0,0),
+         (1,7,13,'2024-03-10 05:00:00.100001',4,0,0),
+         (1,7,14,'2024-03-10 05:00:00.000000',4,0,0),
+         (1,7,15,'2024-03-10 05:00:00',4,0,0)",
+    ).execute(pool).await.unwrap();
+    let viewer = app(&db, false);
+    let mut path = "?topic_id=4&limit=2".to_owned();
+    for expected in [13_i64, 12, 11, 10, 9, 15, 14].chunks(2) {
+        let page = read(&viewer, &path).await;
+        let rows = page.as_array().unwrap();
+        let ids: Vec<_> = rows.iter().map(|r| r["id"].as_i64().unwrap()).collect();
+        assert_eq!(ids, expected);
+        let last = rows.last().unwrap();
+        path = format!(
+            "?topic_id=4&limit=2&before_date={}&before_id={}&offset=5",
+            last["date"].as_str().unwrap(),
+            last["id"]
+        );
+    }
+    assert_eq!(read(&viewer, &path).await, json!([]));
+    assert_eq!(
+        read(&viewer, "?topic_id=4&offset=2&limit=1").await[0]["id"],
+        11
+    );
+    assert_eq!(
+        read(
+            &viewer,
+            "?topic_id=4&before_date=2024-03-10T05:00:00.100000"
+        )
+        .await[0]["id"],
+        9
+    );
+}
+
+#[tokio::test]
+async fn calendar_includes_bare_midnights_on_both_sides_of_dst() {
+    let db = sqlite().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "INSERT INTO messages(account_id,chat_id,id,date,reply_to_top_id,is_pinned,is_outgoing) VALUES
+         (1,7,10,'2024-03-10 05:00:00',4,0,0),
+         (1,7,11,'2024-03-11 03:59:59.999999',4,0,0),
+         (1,7,12,'2024-03-11 04:00:00',4,0,0)",
+    ).execute(pool).await.unwrap();
+    let viewer = app(&db, false);
+    let params = "topic_id=4&timezone=America/New_York";
+    let month = read(&viewer, &format!("/dates?month=2024-03&{params}")).await;
+    assert_eq!(month["dates"], json!(["2024-03-10", "2024-03-11"]));
+    for (day, id) in [(10, 10), (11, 12)] {
+        let row = read(&viewer, &format!("/by-date?date=2024-03-{day}&{params}")).await;
+        assert_eq!(row["id"], id);
+    }
+    let utc = read(&viewer, "/dates?month=2024-03&topic_id=4&timezone=utc").await;
+    assert_eq!(utc["timezone"], "UTC");
+    assert_eq!(
+        read(&viewer, "/by-date?date=2024-03-11&topic_id=4&timezone=utc").await["id"],
+        11
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires an empty disposable PostgreSQL database on a dedicated Unix socket"]
+async fn postgres_archive() {
+    let socket = std::env::var("TA_MESSAGES_TEST_SOCKET").unwrap();
+    let opts = sqlx::postgres::PgConnectOptions::new()
+        .socket(socket)
+        .username("fixture")
+        .database("messages_test");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let db = Database::Postgres(pool.clone());
+    db.migrate().await.unwrap();
+    sqlx::raw_sql(DATA).execute(&pool).await.unwrap();
+    check_archive(&db).await;
+}
+
+#[tokio::test]
+async fn validation_and_denial() {
+    let db = sqlite().await;
+    let viewer = app(&db, false);
+    get(
+        &ta_viewer_messages::router(db.clone()),
+        "sample-room/messages",
+        401,
+    )
+    .await;
+    for suffix in [
+        "messages?limit=bad",
+        "messages/dates",
+        "messages/by-date",
+        "messages/search-count",
+        "messages/bad/versions",
+        "pinned",
+    ] {
+        let denied = get(&viewer, &format!("other-room/{suffix}"), 404).await;
+        assert_eq!(denied, json!({"detail":"Chat not found"}));
+    }
+    get(&viewer, "7/messages", 404).await;
+    let errors = get(
+        &viewer,
+        "sample-room/messages?limit=0&offset=-1&edited_only=maybe",
+        422,
+    )
+    .await;
+    assert_eq!(errors["detail"].as_array().unwrap().len(), 3);
+    let dates = get(&viewer, "sample-room/messages/dates", 422).await;
+    assert_eq!(
+        dates["detail"][1],
+        json!({"type":"missing","loc":["query","timezone"],"msg":"Field required","input":null})
+    );
+    let path = get(&viewer, "sample-room/messages/bad/versions", 422).await;
+    assert_eq!(path["detail"][0]["loc"], json!(["path", "message_id"]));
+    get(&viewer, "sample-room/messages?before_date=bad", 400).await;
+    get(
+        &viewer,
+        "sample-room/messages/dates?month=2024-3&timezone=UTC",
+        400,
+    )
+    .await;
+    get(&viewer, "sample-room/messages/by-date?date=0001-01-01", 400).await;
+    get(
+        &viewer,
+        "sample-room/messages/by-date?date=2024-01-01&timezone=Invalid/Zone",
+        400,
+    )
+    .await;
+    get(
+        &viewer,
+        &format!("sample-room/messages/search-count?q={}", "x".repeat(501)),
+        422,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unindexed_literal_search() {
+    let db = sqlite().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::query("DROP TABLE messages_fts")
+        .execute(pool)
+        .await
+        .unwrap();
+    let viewer = app(&db, false);
+    assert_eq!(
+        read(&viewer, "/search-count?q=AmPlE").await,
+        json!({"count":2})
+    );
+    assert_eq!(read(&viewer, "?search=%20%25%20").await[0]["id"], 1);
+    assert_eq!(
+        read(&viewer, "/search-count?q=needle").await,
+        json!({"count":0})
+    );
+}
+
+#[tokio::test]
+async fn bounded_history_preserves_old_drop_and_return() {
+    let db = sqlite().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<25)
+        INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,previous_count,observed_at)
+        SELECT 1,7,2,'a',n+1,n,'2024-03-10 08:00:00' FROM seq;
+        INSERT INTO reactions(account_id,chat_id,message_id,emoji,user_id,count,removed_at)
+        VALUES(1,7,2,'b',30,2,'2024-03-10 08:10:00');").execute(pool).await.unwrap();
+    let page = read(&app(&db, false), "?before_id=3&limit=1").await;
+    let row = &page[0];
+    assert_eq!(row["reaction_history"].as_array().unwrap().len(), 22);
+    assert_eq!(row["reaction_history_omitted"], 5);
+    assert_eq!(row["removed_reactions"][0]["emoji"], "b");
+    assert_eq!(
+        row["removed_reactions"][1]["back_at"],
+        "2024-03-10T07:00:00"
+    );
+}
+
+#[tokio::test]
+async fn direct_ref_and_sender_entitlements_are_independent() {
+    let db = sqlite().await;
+    let user = Principal {
+        username: "viewer".into(),
+        role: "viewer".into(),
+        no_download: false,
+        scope: ChatScope::from_columns([], Some("[1,2]"), None, false),
+    };
+    let both = ta_viewer_messages::router(db.clone()).layer(Extension(user.clone()));
+    let page = read(&both, "?before_id=3&limit=1").await;
+    assert_eq!(page[0]["sender_account_id"], 2);
+    let other = get(&both, "other-room/messages", 200).await;
+    assert_eq!(other[0]["text"], "Other");
+    assert_eq!(other[0]["media"]["id"], "2_file");
+    for grant in ["[]", "invalid", "[2]"] {
+        let scope = ChatScope::from_columns([], Some(grant), None, false);
+        let viewer = ta_viewer_messages::router(db.clone()).layer(Extension(Principal {
+            scope,
+            ..user.clone()
+        }));
+        get(&viewer, "sample-room/messages", 404).await;
+    }
+}

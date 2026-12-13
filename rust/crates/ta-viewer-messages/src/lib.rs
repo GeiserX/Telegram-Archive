@@ -1,0 +1,172 @@
+//! Authenticated, ref-addressed archive reads. Authentication middleware
+//! installs a Principal before dispatching to this router.
+mod calendar;
+mod db;
+mod history;
+mod media;
+mod page;
+mod params;
+mod versions;
+
+use axum::{
+    Extension, Json, Router,
+    extract::{FromRequestParts, Path, Query},
+    http::{StatusCode, request::Parts},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use chrono_tz::Tz;
+use db::{Args, number};
+use params::Params;
+use serde_json::{Value, json};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use ta_db::Database;
+use ta_scope::Principal;
+use tokio::sync::OnceCell;
+
+struct Viewer {
+    db: Database,
+    timezone: Tz,
+    media_root: PathBuf,
+    transcripts: bool,
+    indexes: OnceCell<(bool, bool)>,
+    avatars: media::Avatars,
+}
+
+pub fn router(db: Database) -> Router {
+    let viewer = Viewer {
+        db,
+        timezone: ta_config::environment::var("VIEWER_TIMEZONE")
+            .unwrap_or_else(|_| "Europe/Madrid".into())
+            .parse()
+            .unwrap_or(Tz::UTC),
+        media_root: PathBuf::from(
+            ta_config::environment::var_os("BACKUP_PATH").unwrap_or_else(|| "/data/backups".into()),
+        )
+        .join("media"),
+        transcripts: ta_config::environment::var("TRANSCRIPTION_ENABLED").map_or(true, |s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "" | "1" | "true" | "yes" | "on"
+            )
+        }),
+        indexes: OnceCell::new(),
+        avatars: media::Avatars::default(),
+    };
+    Router::new()
+        .route("/api/chats/{chat_ref}/messages", get(page::messages))
+        .route(
+            "/api/chats/{chat_ref}/messages/search-count",
+            get(page::count),
+        )
+        .route(
+            "/api/chats/{chat_ref}/messages/by-date",
+            get(calendar::by_date),
+        )
+        .route("/api/chats/{chat_ref}/messages/dates", get(calendar::dates))
+        .route(
+            "/api/chats/{chat_ref}/messages/{message_id}/versions",
+            get(versions::versions),
+        )
+        .route("/api/chats/{chat_ref}/pinned", get(page::pinned))
+        .with_state(Arc::new(viewer))
+}
+
+struct Chat {
+    viewer: Arc<Viewer>,
+    principal: Principal,
+    account: i64,
+    id: i64,
+    reference: String,
+    params: Params,
+}
+
+impl Chat {
+    fn db(&self) -> &Database {
+        &self.viewer.db
+    }
+}
+
+impl FromRequestParts<Arc<Viewer>> for Chat {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, viewer: &Arc<Viewer>) -> Result<Self> {
+        let Extension(principal) = Extension::<Principal>::from_request_parts(parts, viewer)
+            .await
+            .map_err(|_| Error(StatusCode::UNAUTHORIZED, json!("Unauthorized")))?;
+        let missing = || Error::missing("Chat not found");
+        let Path(mut path) = Path::<HashMap<String, String>>::from_request_parts(parts, viewer)
+            .await
+            .map_err(|_| missing())?;
+        let reference = path.remove("chat_ref").ok_or_else(missing)?;
+        let mut args = Args::default();
+        args.text(&reference);
+        let row = args
+            .rows(&viewer.db, "SELECT account_id,id FROM chats WHERE ref=$1")
+            .await?
+            .pop()
+            .ok_or_else(missing)?;
+        let account = number(&row, "account_id")?;
+        let id = number(&row, "id")?;
+        if !principal.scope.allows(account, id, &reference) {
+            return Err(missing());
+        }
+        let Query(query) = Query::from_request_parts(parts, viewer)
+            .await
+            .map_err(|_| Error::bad("Invalid query"))?;
+        Ok(Self {
+            viewer: viewer.clone(),
+            principal,
+            account,
+            id,
+            reference,
+            params: Params::new(query, path.remove("message_id")),
+        })
+    }
+}
+
+type Result<T> = std::result::Result<T, Error>;
+struct Error(StatusCode, Value);
+
+impl Error {
+    fn missing(detail: &str) -> Self {
+        Self(StatusCode::NOT_FOUND, json!(detail))
+    }
+    fn bad(detail: &str) -> Self {
+        Self(StatusCode::BAD_REQUEST, json!(detail))
+    }
+    fn internal() -> Self {
+        Self(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!("Internal server error"),
+        )
+    }
+}
+impl From<sqlx::Error> for Error {
+    fn from(err: sqlx::Error) -> Self {
+        let unavailable = match err {
+            sqlx::Error::Io(_)
+            | sqlx::Error::PoolTimedOut
+            | sqlx::Error::PoolClosed
+            | sqlx::Error::Tls(_) => true,
+            sqlx::Error::Database(e) => e.code().is_some_and(|code| {
+                code.starts_with("08")
+                    || matches!(code.as_ref(), "57P01" | "57P02" | "57P03" | "53300" | "14")
+            }),
+            _ => false,
+        };
+        if unavailable {
+            Self(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!("Database temporarily unavailable"),
+            )
+        } else {
+            Self::internal()
+        }
+    }
+}
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"detail":self.1}))).into_response()
+    }
+}
