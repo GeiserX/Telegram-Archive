@@ -1247,6 +1247,36 @@ async fn vapid_key_load_retries_after_a_database_error() {
     assert!(app.keys().await.is_none());
 }
 
+// A stored private key in any form `Keys::parse` accepts, here base64 of
+// PKCS#8 DER, rebuilds a missing public key instead of disabling push.
+#[tokio::test]
+async fn a_missing_public_key_is_rebuilt_from_a_base64_private_key() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
+    use p256::pkcs8::EncodePrivateKey;
+    let (app, pool) = fixture().await;
+    let secret = p256::SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let der = b64.encode(secret.to_pkcs8_der().unwrap().as_bytes());
+    sqlx::query("INSERT INTO metadata(key,value) VALUES('vapid_private_key',$1)")
+        .bind(&der)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let public = app.keys().await.expect("push keys").public.clone();
+    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    assert_eq!(
+        public,
+        b64.encode(secret.public_key().to_encoded_point(false))
+    );
+    let stored: (String, String) = sqlx::query_as(
+        "SELECT a.value,b.value FROM metadata a, metadata b
+         WHERE a.key='vapid_private_key' AND b.key='vapid_public_key'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, (der, public));
+}
+
 // The socket and push routes read the session cookie with the access
 // layer's rule: the last occurrence wins and quotes are removed.
 #[tokio::test]

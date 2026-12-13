@@ -35,19 +35,24 @@ impl Keys {
         }
     }
 
-    pub fn parse(private: &str, public: &str) -> Option<Self> {
-        let secret = if private.starts_with("-----BEGIN") {
+    // Every private-key form 9.x accepts: PEM (PKCS#8 or SEC1), or base64 of
+    // the raw scalar, PKCS#8 DER or SEC1 DER.
+    fn secret(private: &str) -> Option<SecretKey> {
+        if private.starts_with("-----BEGIN") {
             SecretKey::from_pkcs8_pem(private)
                 .or_else(|_| SecretKey::from_sec1_pem(private))
-                .ok()?
+                .ok()
         } else {
             let raw = decode(private)?;
             SecretKey::from_slice(&raw)
                 .or_else(|_| SecretKey::from_pkcs8_der(&raw))
                 .or_else(|_| SecretKey::from_sec1_der(&raw))
-                .ok()?
-        };
-        let keys = Self::from_secret(secret);
+                .ok()
+        }
+    }
+
+    pub fn parse(private: &str, public: &str) -> Option<Self> {
+        let keys = Self::from_secret(Self::secret(private)?);
         (public.trim_end_matches('=') == keys.public).then_some(keys)
     }
 
@@ -76,7 +81,7 @@ impl Keys {
                     "INSERT INTO metadata (key,value) VALUES ('vapid_private_key',$1)
                      ON CONFLICT(key) DO UPDATE SET value=COALESCE(metadata.value,excluded.value) RETURNING value")
                     .bind(pem.as_str()).fetch_one(&mut *tx).await?;
-                let Ok(secret) = SecretKey::from_pkcs8_pem(&private).or_else(|_| SecretKey::from_sec1_pem(&private)) else {
+                let Some(secret) = Self::secret(&private) else {
                     return Ok(None);
                 };
                 let keys = Self::from_secret(secret);
