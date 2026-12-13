@@ -239,6 +239,11 @@ fn replace_file(
 
 fn prepare_parent(visible: &Path, row: &MediaRow, dest: &Path, parent: &Path) -> Result<bool> {
     if parent.try_exists()? {
+        // An earlier run can have created this folder and failed to sync
+        // its entry. Sync the whole chain again; it costs a few fsyncs.
+        if parent.canonicalize()?.starts_with(visible) {
+            ensure_dir(parent)?;
+        }
         return Ok(false);
     }
     // A dangling shared link can point into a missing bucket. Only create
