@@ -879,6 +879,38 @@ async fn poll_reports_a_hard_delete_that_left_a_full_window() {
     );
 }
 
+// A dropped row that was soft-deleted in the same interval gets its soft
+// delete frame, not the silence of an eviction.
+#[tokio::test]
+async fn poll_reports_a_soft_delete_that_left_a_full_window() {
+    let (app, pool) = fixture().await;
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    sqlx::query(
+        "WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM n WHERE id<256)
+        INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+        SELECT 1,7,id,CURRENT_TIMESTAMP,0,0 FROM n",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let initial = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    sqlx::raw_sql(
+        "UPDATE messages SET is_deleted=1, deleted_at='2024-01-02 03:04:05' WHERE id=1;
+        INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+        VALUES(1,7,257,CURRENT_TIMESTAMP,0,0);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_, events) = feed::poll(&app.db, &chat, &initial).await.unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["message"]["id"], 257);
+    assert_eq!(
+        events[1],
+        json!({"type":"delete","chat_ref":"one","message_id":1,"deletion_mode":"soft","deleted_at":"2024-01-02T03:04:05"})
+    );
+}
+
 #[tokio::test]
 async fn window_edges_do_not_replay_or_skip_a_burst() {
     let (app, pool) = fixture().await;

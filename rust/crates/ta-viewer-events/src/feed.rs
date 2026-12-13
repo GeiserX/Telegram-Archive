@@ -337,8 +337,8 @@ pub async fn snapshot(db: &Database, chat: &Chat, after: Option<i64>) -> Result<
 
 // One poll step: the next snapshot and the frames since `previous`.
 // A full window that moved forward drops its oldest rows. Those rows are
-// either evicted, and still stored, or hard-deleted in the same interval.
-// Only the database can tell the two apart.
+// evicted and still stored, soft-deleted in the same interval, or
+// hard-deleted in the same interval. Only the database can tell them apart.
 pub async fn poll(
     db: &Database,
     chat: &Chat,
@@ -354,18 +354,14 @@ pub async fn poll(
             .collect(),
         _ => BTreeSet::new(),
     };
-    let mut gone = dropped.clone();
-    if let (Some(&low), Some(&high)) = (dropped.first(), dropped.last()) {
-        for (id,) in query!(
-            db,
-            fetch_all,
-            (i64,),
-            "SELECT id FROM messages WHERE account_id=$1 AND chat_id=$2 AND id BETWEEN $3 AND $4",
-            chat.account_id,
-            chat.id,
-            low,
-            high
-        )? {
+    let mut gone = Gone::new();
+    for &id in &dropped {
+        gone.insert(id, None);
+    }
+    for (id, deleted, at) in stored(db, chat, &dropped).await? {
+        if deleted != 0 {
+            gone.insert(id, Some(at));
+        } else {
             gone.remove(&id);
         }
     }
@@ -373,13 +369,49 @@ pub async fn poll(
     Ok((current, events))
 }
 
-#[cfg(test)]
-pub fn changes(chat: &Chat, old: &Snapshot, new: &Snapshot) -> Vec<Value> {
-    diff(chat, old, new, &BTreeSet::new())
+// Rows below a full window that did not leave by eviction: `None` for a row
+// that no longer exists, `Some(deleted_at)` for a soft-deleted one.
+type Gone = BTreeMap<i64, Option<Option<NaiveDateTime>>>;
+
+// The stored state of exactly these ids, at most one window of them.
+async fn stored(
+    db: &Database,
+    chat: &Chat,
+    ids: &BTreeSet<i64>,
+) -> Result<Vec<(i64, i32, Option<NaiveDateTime>)>> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    macro_rules! run {
+        ($pool:expr) => {{
+            let mut q = sqlx::QueryBuilder::new(
+                "SELECT id, is_deleted, deleted_at FROM messages WHERE account_id=",
+            );
+            q.push_bind(chat.account_id)
+                .push(" AND chat_id=")
+                .push_bind(chat.id)
+                .push(" AND id IN (");
+            let mut list = q.separated(",");
+            for &id in ids {
+                list.push_bind(id);
+            }
+            list.push_unseparated(")");
+            q.build_query_as().fetch_all($pool).await
+        }};
+    }
+    match db {
+        Database::Sqlite(pool) => run!(pool),
+        Database::Postgres(pool) => run!(pool),
+    }
 }
 
-// `gone` names rows below a full window that no longer exist.
-fn diff(chat: &Chat, old: &Snapshot, new: &Snapshot, gone: &BTreeSet<i64>) -> Vec<Value> {
+#[cfg(test)]
+pub fn changes(chat: &Chat, old: &Snapshot, new: &Snapshot) -> Vec<Value> {
+    diff(chat, old, new, &Gone::new())
+}
+
+// `gone` names rows below a full window that were deleted, not evicted.
+fn diff(chat: &Chat, old: &Snapshot, new: &Snapshot, gone: &Gone) -> Vec<Value> {
     let mut out = Vec::new();
     let name = &chat.chat_ref;
     for (&id, row) in new {
@@ -428,11 +460,17 @@ fn diff(chat: &Chat, old: &Snapshot, new: &Snapshot, gone: &BTreeSet<i64>) -> Ve
         }
     }
     for (&id, row) in old {
-        if !row.deleted
-            && !new.contains_key(&id)
-            && (new.len() < WINDOW as usize
-                || new.first_key_value().is_some_and(|(&first, _)| id > first)
-                || gone.contains(&id))
+        if row.deleted || new.contains_key(&id) {
+            continue;
+        }
+        if let Some(Some(at)) = gone.get(&id) {
+            out.push(
+                json!({"type":"delete","chat_ref":name,"message_id":id,"deletion_mode":"soft",
+                "deleted_at":at.map(|v|format!("{v:?}"))}),
+            );
+        } else if new.len() < WINDOW as usize
+            || new.first_key_value().is_some_and(|(&first, _)| id > first)
+            || gone.contains_key(&id)
         {
             out.push(json!({"type":"delete","chat_ref":name,"message_id":id,"deletion_mode":"hard","deleted_at":null}));
         }
