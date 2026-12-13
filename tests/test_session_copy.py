@@ -301,6 +301,9 @@ def _admin_share(tmp_path):
 @pytest.mark.skipif(os.name != "nt", reason="UNC paths exist only on Windows")
 def test_a_windows_unc_path_works(tmp_path):
     # As in use: the client and the copy both open the session by its UNC path.
+    # One process holding the session by its local path and opening it again
+    # through this UNC path is not supported: on Windows closing the UNC
+    # connection then blocked in the kernel, and even TerminateProcess waited.
     unc_dir = _admin_share(tmp_path)
     live = unc_dir + "\\account.session"
     holder = _make_live_session(live)
@@ -309,22 +312,6 @@ def test_a_windows_unc_path_works(tmp_path):
         assert _rows(str(tmp_path / "account.session.bak")) == [(2, FAKE_KEY)]
     finally:
         holder.close()
-
-
-@pytest.mark.skipif(os.name != "nt", reason="UNC paths exist only on Windows")
-def test_a_session_open_under_another_name_fails_instead_of_hanging(tmp_path, monkeypatch):
-    # Not a supported setup: the client holds the session by its local path and
-    # the copy opens it through the UNC path. On Windows that copy once waited
-    # for hours; it must end with an error once the lock wait is over.
-    monkeypatch.setattr(connection, "COPY_LOCK_WAIT_SECONDS", 1.0)
-    unc_dir = _admin_share(tmp_path)
-    holder = _make_live_session(str(tmp_path / "account.session"))
-    try:
-        with pytest.raises(sqlite3.OperationalError, match="stayed locked"):
-            copy_live_session(unc_dir + "\\account.session", unc_dir + "\\account.session.bak")
-    finally:
-        holder.close()
-    assert not (tmp_path / "account.session.bak").exists()
 
 
 # The holder runs in its own process, as the backup does: it copies its own open
