@@ -8,7 +8,7 @@ use axum::{
 use ring::pbkdf2;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
-use ta_db::Database;
+use ta_db::{Database, PushOwner};
 use ta_scope::{ChatScope, Principal};
 use ta_viewer_admin::{LiveSessions, Revocation, router};
 use tower::ServiceExt;
@@ -623,10 +623,86 @@ async fn revoking_a_share_link_removes_every_channel_with_its_name() {
     call(&app, "DELETE", "tokens/2", Value::Null, 200).await;
     assert_eq!(owners(&pool).await, ["token:other"]);
     assert!(sessions(&pool).await.is_empty());
-    // A label change alone revokes nothing.
-    channel(5, "token:shared").await;
-    call(&app, "PUT", "tokens/3", json!({"label":"renamed"}), 200).await;
-    assert_eq!(owners(&pool).await, ["token:other", "token:shared"]);
+}
+
+#[tokio::test]
+async fn renaming_a_share_link_turns_off_its_push_until_it_subscribes_again() {
+    let (pool, app) = setup().await;
+    let db = Database::Sqlite(pool.clone());
+    let now = chrono::NaiveDate::from_ymd_opt(2030, 1, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap();
+    call(
+        &app,
+        "POST",
+        "tokens",
+        json!({"label":"x","allowed_chat_refs":["a"]}),
+        200,
+    )
+    .await;
+    let channel = |n: u8, name: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO push_subscriptions (endpoint, username, p256dh, auth)
+                VALUES ($1, $2, 'fixture', 'fixture')",
+            )
+            .bind(format!("https://push.invalid/{n}"))
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    channel(1, "token:x").await;
+    // Saving the same label keeps the name, so the channel stays.
+    call(&app, "PUT", "tokens/1", json!({"label":" x "}), 200).await;
+    assert_eq!(owners(&pool).await, ["token:x"]);
+    // A rename whose channel cleanup fails is not made.
+    sqlx::raw_sql(
+        "CREATE TRIGGER refuse_purge BEFORE DELETE ON push_subscriptions
+        BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    call(&app, "PUT", "tokens/1", json!({"label":"y"}), 500).await;
+    assert_eq!(
+        db.push_owner("token:x", now).await.unwrap(),
+        PushOwner::Share(1)
+    );
+    assert_eq!(owners(&pool).await, ["token:x"]);
+    sqlx::query("DROP TRIGGER refuse_purge")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Renaming link 1 from x to y removes every channel under the old name.
+    call(&app, "PUT", "tokens/1", json!({"label":"y"}), 200).await;
+    assert!(owners(&pool).await.is_empty());
+    // Link 2 takes the old label and receives none of link 1's channels,
+    // and link 1 is the one live owner of its new name.
+    call(
+        &app,
+        "POST",
+        "tokens",
+        json!({"label":"x","allowed_chat_refs":["a"]}),
+        200,
+    )
+    .await;
+    assert_eq!(
+        db.push_owner("token:x", now).await.unwrap(),
+        PushOwner::Share(2)
+    );
+    assert_eq!(
+        db.push_owner("token:y", now).await.unwrap(),
+        PushOwner::Share(1)
+    );
+    channel(2, "token:y").await;
+    assert_eq!(owners(&pool).await, ["token:y"]);
+    // Clearing the label moves the link to token:token:1, the same rule.
+    call(&app, "PUT", "tokens/1", json!({"label":""}), 200).await;
+    assert!(owners(&pool).await.is_empty());
 }
 
 #[tokio::test]

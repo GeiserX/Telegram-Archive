@@ -131,6 +131,14 @@ const DELETE_CHANNELS: &str = concat!(
     ta_db::share_name!(),
     " FROM viewer_tokens WHERE id = $1)"
 );
+// A rename moves the link to a new name. A later link with the old label
+// would own the old name's channels, so they go with the rename, and the
+// device subscribes again under the new name.
+const RENAME_CHANNELS: &str = concat!(
+    "DELETE FROM push_subscriptions WHERE username <> $2 AND username IN (SELECT ",
+    ta_db::share_name!(),
+    " FROM viewer_tokens WHERE id = $1)"
+);
 
 pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Result {
     let id = integer(&raw, "path", "token_id")?;
@@ -151,6 +159,14 @@ pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Resul
         if invalidate {
             sqlx::query(DELETE_CHANNELS)
                 .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        } else if let Some(label) = new_label {
+            // Link ids are 32-bit, so a larger id names no link.
+            let link = i32::try_from(id).map_err(|_| missing())?;
+            sqlx::query(RENAME_CHANNELS)
+                .bind(id)
+                .bind(ta_db::share_username(link, label))
                 .execute(&mut *tx)
                 .await?;
         }
