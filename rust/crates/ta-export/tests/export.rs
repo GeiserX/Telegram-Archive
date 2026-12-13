@@ -16,11 +16,32 @@ struct Fixture {
     backup_query: Option<BackupQuery>,
     failure: bool,
     race: Option<PathBuf>,
+    error: Option<io::ErrorKind>,
+    staging: Option<(PathBuf, Vec<u32>)>,
+}
+impl Fixture {
+    /// Record the mode of every staging file in the watched directory.
+    fn probe(&mut self) {
+        #[cfg(unix)]
+        if let Some((dir, modes)) = &mut self.staging {
+            use std::os::unix::fs::PermissionsExt;
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name().to_string_lossy().ends_with(".part") {
+                    modes.push(entry.metadata().unwrap().permissions().mode() & 0o777);
+                }
+            }
+        }
+    }
 }
 impl ChatSource for Fixture {
     fn messages(&mut self, query: ChatQuery, render: bool) -> io::Result<Rows<'_>> {
         assert!(!render);
         self.chat_query = Some(query);
+        self.probe();
+        if let Some(kind) = self.error {
+            return Err(io::Error::from(kind));
+        }
         if let Some(path) = &self.race {
             fs::write(path, "different")?;
         }
@@ -52,6 +73,7 @@ impl ChatLookup for Fixture {
 impl BackupSource for Fixture {
     fn messages(&mut self, query: BackupQuery) -> io::Result<Rows<'_>> {
         self.backup_query = Some(query);
+        self.probe();
         Ok(Box::new(self.messages.iter().cloned().map(Ok)))
     }
     fn chats(&mut self) -> io::Result<Vec<Value>> {
@@ -369,6 +391,61 @@ fn atomic_output_and_races() {
     assert_eq!(run(&mut db, &args).0, 0);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     assert!(fs::read_to_string(&path).unwrap().contains("\"messages\""));
+}
+
+#[test]
+fn source_error_is_not_reported_as_an_existing_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.json");
+    let mut db = Fixture {
+        chats: vec![chat()],
+        error: Some(io::ErrorKind::AlreadyExists),
+        ..Default::default()
+    };
+    let (code, _, err) = run(&mut db, &["--chat", "abc", "-o", path.to_str().unwrap()]);
+    assert_eq!((code, err.as_str()), (1, "Export failed: OSError\n"));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn replaced_exports_keep_their_mode_and_staging_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let dir = tempfile::tempdir().unwrap();
+    // What a plain create gives under the current umask.
+    let fresh = dir.path().join("fresh");
+    fs::write(&fresh, "").unwrap();
+    let fresh = mode(&fresh);
+    let backup = dir.path().join("backup.json");
+    fs::write(&backup, "previous").unwrap();
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut db = Fixture {
+        staging: Some((dir.path().to_owned(), vec![])),
+        ..Default::default()
+    };
+    let cmd =
+        BackupArgs::try_parse_from(["backup", "export", "-o", backup.to_str().unwrap()]).unwrap();
+    assert_eq!(cmd.run(&mut db, &mut Vec::new(), &mut Vec::new()), 0);
+    assert_ne!(fs::read(&backup).unwrap(), b"previous");
+    assert_eq!(mode(&backup), 0o600);
+    // A forced chat export keeps the replaced file's mode too.
+    let out = dir.path().join("out.json");
+    fs::write(&out, "previous").unwrap();
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o640)).unwrap();
+    db.chats = vec![chat()];
+    let path = out.to_str().unwrap();
+    assert_eq!(run(&mut db, &["--chat", "abc", "-o", path, "--force"]).0, 0);
+    assert_eq!(mode(&out), 0o640);
+    // A new file gets the umask's mode.
+    let new = dir.path().join("new.json");
+    assert_eq!(
+        run(&mut db, &["--chat", "abc", "-o", new.to_str().unwrap()]).0,
+        0
+    );
+    assert_eq!(mode(&new), fresh);
+    let staged = &db.staging.unwrap().1;
+    assert_eq!(staged, &[0o600; 3]);
 }
 
 #[test]
