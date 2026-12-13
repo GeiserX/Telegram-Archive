@@ -30,6 +30,7 @@ const document = {
     removeEventListener: (type, fn) => { listeners[type] = listeners[type].filter(f => f !== fn); },
     querySelector: () => dialogOpen ? {} : null,
     body: { classList: { add: c => bodyClasses.add(c), remove: c => bodyClasses.delete(c), contains: c => bodyClasses.has(c) } },
+    documentElement: { dir: 'ltr' },
 };
 const window = {
     innerWidth: 1400,
@@ -425,6 +426,24 @@ assert.equal(infoPanelWidth.value, 404, 'for the info panel, right means narrowe
 resizePaneByKey('info', key('Enter'));
 assert.equal(infoPanelWidth.value, 404);
 assert.equal(stored.get('infoPanelWidth'), '404');
+
+// Right to left (Arabic, Hebrew...): the panes are mirrored, so are the drags and the arrow keys.
+document.documentElement.dir = 'rtl';
+chatListWidth.value = 320;
+startPaneResize('chatList', { button: 0, clientX: 1000, preventDefault() {} });
+listeners.pointermove[0]({ clientX: 960 });
+listeners.pointerup[0]();
+assert.equal(chatListWidth.value, 360, 'in RTL the chat list is on the right and grows to the left');
+infoPanelWidth.value = 320;
+startPaneResize('info', { button: 0, clientX: 300, preventDefault() {} });
+listeners.pointermove[0]({ clientX: 350 });
+listeners.pointerup[0]();
+assert.equal(infoPanelWidth.value, 370, 'in RTL the info panel is on the left and grows to the right');
+resizePaneByKey('chatList', key('ArrowLeft'));
+assert.equal(chatListWidth.value, 376, 'in RTL, left widens the chat list');
+resizePaneByKey('info', key('ArrowLeft'));
+assert.equal(infoPanelWidth.value, 354, 'and narrows the info panel');
+document.documentElement.dir = 'ltr';
 """)
     )
 

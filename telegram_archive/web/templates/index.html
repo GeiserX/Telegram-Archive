@@ -6661,8 +6661,8 @@
             user-select: none;
             touch-action: none;
         }
-        .chat-list-pane > .pane-resize-handle { right: -5px; }
-        .info-panel > .pane-resize-handle { left: -5px; }
+        .chat-list-pane > .pane-resize-handle { inset-inline-end: -5px; }
+        .info-panel > .pane-resize-handle { inset-inline-start: -5px; }
         .pane-resize-handle:focus-visible,
         body.pane-resizing .pane-resize-handle {
             background: rgb(var(--tg-accent) / 0.25);
@@ -11046,12 +11046,15 @@
                         localStorage.setItem(PANE_LIMITS[pane].key, String(paneWidthRef(pane).value))
                     } catch (e) { /* storage blocked: keep the width for this page only */ }
                 }
+                const isRtlLayout = () => document.documentElement?.dir === 'rtl'
                 const startPaneResize = (pane, event) => {
                     if (event.button !== 0) return
                     event.preventDefault()
                     const startX = event.clientX
                     const startWidth = paneWidthRef(pane).value
-                    const direction = pane === 'info' ? -1 : 1  // the info panel grows to the left
+                    // The info panel grows toward the messages pane, the chat list away from it;
+                    // in a right-to-left layout both sides are mirrored.
+                    const direction = (pane === 'info' ? -1 : 1) * (isRtlLayout() ? -1 : 1)
                     document.body.classList.add('pane-resizing')
                     const onMove = (moveEvent) => setPaneWidth(pane, startWidth + direction * (moveEvent.clientX - startX))
                     const stop = () => {
@@ -11069,7 +11072,8 @@
                     const step = event.key === 'ArrowRight' ? 16 : event.key === 'ArrowLeft' ? -16 : 0
                     if (!step) return
                     event.preventDefault()
-                    setPaneWidth(pane, paneWidthRef(pane).value + (pane === 'info' ? -step : step))
+                    const outward = (pane === 'info' ? -step : step) * (isRtlLayout() ? -1 : 1)
+                    setPaneWidth(pane, paneWidthRef(pane).value + outward)
                     persistPaneWidth(pane)
                 }
 
