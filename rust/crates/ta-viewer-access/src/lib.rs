@@ -27,14 +27,13 @@ use std::{
 pub use store::{revoke_share, revoke_viewer};
 use ta_db::Database;
 use ta_scope::{ChatScope, Principal};
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::Semaphore;
 
 type Access = Arc<Auth>;
 
 struct Auth {
     db: Database,
     cfg: Config,
-    display: OnceCell<Vec<i64>>,
     attempts: Mutex<HashMap<String, Vec<Instant>>>,
     hashing: Arc<Semaphore>,
     // A configured master can still sign in when the database is offline.
@@ -212,10 +211,12 @@ async fn enforce(
     {
         return Err(Failure(403, "Admin access required"));
     }
-    let display = auth
-        .display
-        .get_or_try_init(|| store::normalize(&auth.db, &auth.cfg.display))
-        .await?;
+    // A cold cache must not turn a database outage into a 503 for sessions
+    // that still resolve, such as a temporary master.
+    let display = ta_scope::display_filter(&auth.cfg.display, || {
+        store::normalize(&auth.db, &auth.cfg.display)
+    })
+    .await;
     if meta.proxy.is_none()
         && !auth.cfg.unconfigured()
         && let Some(key) = meta.key.as_deref()
@@ -226,7 +227,7 @@ async fn enforce(
             id: hex::encode(digest.as_ref()),
         });
     }
-    request.extensions_mut().insert(user.principal(display));
+    request.extensions_mut().insert(user.principal(&display));
     Ok(next.run(request).await)
 }
 
@@ -240,7 +241,6 @@ fn build(db: Database, protected: Router, cfg: Config) -> Router {
     let auth = Arc::new(Auth {
         db,
         cfg,
-        display: OnceCell::new(),
         attempts: Mutex::default(),
         temporary: Mutex::default(),
         hashing: Arc::new(Semaphore::new(4)),

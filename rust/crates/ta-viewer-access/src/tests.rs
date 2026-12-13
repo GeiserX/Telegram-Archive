@@ -518,4 +518,51 @@ fn invalid_config_cannot_disable_restrictions() {
     );
 }
 
+fn display_app(db: &Database, cfg: Config) -> Router {
+    async fn ids(Extension(p): Extension<Principal>) -> Json<Value> {
+        Json(json!(p.scope.display_ids()))
+    }
+    build(db.clone(), Router::new().route("/private", get(ids)), cfg)
+}
+
+#[tokio::test]
+async fn display_filter_failure_is_not_cached_and_never_blocks_a_session() {
+    // Ids unique to this test: the normalized filter is process-wide.
+    let db = memory().await;
+    let mut cfg = config();
+    cfg.display = vec![424_242];
+    let a = display_app(&db, cfg);
+    let cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    let headers = [("cookie", cookie.as_str())];
+    execute!(&db, "ALTER TABLE chats RENAME TO chats_unavailable");
+    assert_eq!(
+        request(&a, "/private", "", &headers, 200).await.body,
+        json!([424_242])
+    );
+    execute!(&db, "ALTER TABLE chats_unavailable RENAME TO chats");
+    execute!(
+        &db,
+        "INSERT INTO chats(id,ref,type,last_synced_message_id)
+        VALUES (-1000000424242,'example','channel',0)"
+    );
+    assert_eq!(
+        request(&a, "/private", "", &headers, 200).await.body,
+        json!([-1_000_000_424_242_i64])
+    );
+
+    // A temporary master keeps working while the database is down.
+    let db = memory().await;
+    let mut cfg = config();
+    cfg.display = vec![434_343];
+    let a = display_app(&db, cfg);
+    db.close().await;
+    let temporary = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    assert_eq!(
+        request(&a, "/private", "", &[("cookie", &temporary)], 200)
+            .await
+            .body,
+        json!([434_343])
+    );
+}
+
 mod sso;
