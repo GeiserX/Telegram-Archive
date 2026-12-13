@@ -51,39 +51,46 @@ impl Keys {
         (public.trim_end_matches('=') == keys.public).then_some(keys)
     }
 
-    async fn load(app: &App) -> Option<Self> {
+    // A database error is transient and returns Err, so the caller retries.
+    // Keys that fail to parse are a stable outcome and return Ok(None).
+    async fn load(app: &App) -> sqlx::Result<Option<Self>> {
         if let Some((secret, public)) = &app.settings.keys {
-            return Self::parse(secret, public);
+            return Ok(Self::parse(secret, public));
         }
         let pair = query!(&app.db, fetch_optional, (String,String),
             "SELECT a.value,b.value FROM metadata a CROSS JOIN metadata b
-             WHERE a.key='vapid_private_key' AND b.key='vapid_public_key' AND a.value IS NOT NULL AND b.value IS NOT NULL").ok()?;
+             WHERE a.key='vapid_private_key' AND b.key='vapid_public_key' AND a.value IS NOT NULL AND b.value IS NOT NULL")?;
         if let Some((secret, public)) = pair {
-            return Self::parse(&secret, &public);
+            return Ok(Self::parse(&secret, &public));
         }
         let key = SecretKey::random(&mut OsRng);
-        let pem = key.to_pkcs8_pem(LineEnding::LF).ok()?;
+        let Ok(pem) = key.to_pkcs8_pem(LineEnding::LF) else {
+            return Ok(None);
+        };
         // Serialize first initialization on the private key. Concurrent routers
         // derive the same public key from the winning row.
         macro_rules! initialize {
             ($pool:expr) => {{
-                let mut tx = $pool.begin().await.ok()?;
+                let mut tx = $pool.begin().await?;
                 let private: String = sqlx::query_scalar(
                     "INSERT INTO metadata (key,value) VALUES ('vapid_private_key',$1)
                      ON CONFLICT(key) DO UPDATE SET value=COALESCE(metadata.value,excluded.value) RETURNING value")
-                    .bind(pem.as_str()).fetch_one(&mut *tx).await.ok()?;
-                let keys = Self::from_secret(SecretKey::from_pkcs8_pem(&private).or_else(|_| SecretKey::from_sec1_pem(&private)).ok()?);
+                    .bind(pem.as_str()).fetch_one(&mut *tx).await?;
+                let Ok(secret) = SecretKey::from_pkcs8_pem(&private).or_else(|_| SecretKey::from_sec1_pem(&private)) else {
+                    return Ok(None);
+                };
+                let keys = Self::from_secret(secret);
                 sqlx::query("INSERT INTO metadata (key,value) VALUES ('vapid_public_key',$1)
                              ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-                    .bind(&keys.public).execute(&mut *tx).await.ok()?;
-                tx.commit().await.ok()?;
+                    .bind(&keys.public).execute(&mut *tx).await?;
+                tx.commit().await?;
                 keys
             }};
         }
-        Some(match &app.db {
+        Ok(Some(match &app.db {
             Database::Sqlite(pool) => initialize!(pool),
             Database::Postgres(pool) => initialize!(pool),
-        })
+        }))
     }
 
     pub fn authorization(&self, audience: &str, contact: &str) -> String {
@@ -107,7 +114,14 @@ impl App {
         if self.settings.mode != "full" {
             return None;
         }
-        self.signing.get_or_init(|| Keys::load(self)).await.as_ref()
+        // Cache a loaded or rejected key, never a database failure.
+        match self.signing.get_or_try_init(|| Keys::load(self)).await {
+            Ok(keys) => keys.as_ref(),
+            Err(err) => {
+                eprintln!("viewer push keys unavailable: {err}");
+                None
+            }
+        }
     }
 }
 
