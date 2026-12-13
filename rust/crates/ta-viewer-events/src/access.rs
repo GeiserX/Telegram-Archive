@@ -1,7 +1,7 @@
 use crate::App;
 use axum::http::{HeaderMap, header::COOKIE};
 use sqlx::{FromRow, Result};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use ta_scope::{ChatScope, Principal};
 
 #[derive(FromRow, Clone, Eq, PartialEq, Hash)]
@@ -148,37 +148,33 @@ impl App {
         )
     }
 
+    // The process-wide filter the access layer also uses. A failed
+    // normalization is not cached; this call then uses the configured ids.
     pub async fn displayed(&self, id: i64) -> Result<bool> {
-        // A malformed operator filter must not turn into unrestricted access.
-        let Some(display) = &self.settings.display else {
-            return Ok(false);
-        };
-        let ids = self
-            .display
-            .get_or_try_init(|| async {
-                let mut ids = HashSet::new();
-                for &raw in display {
-                    let mut value = raw;
-                    if raw > 0
-                        && let Some(marked) = (-1_000_000_000_000i64).checked_sub(raw)
-                    {
-                        let rows = query!(
-                            &self.db,
-                            fetch_all,
-                            (i64,),
-                            "SELECT id FROM chats WHERE id IN ($1,$2)",
-                            raw,
-                            marked
-                        )?;
-                        if !rows.contains(&(raw,)) && rows.contains(&(marked,)) {
-                            value = marked;
-                        }
+        let configured = &self.settings.display;
+        let ids = ta_scope::display_filter(configured, || async {
+            let mut ids = configured.clone();
+            for value in &mut ids {
+                let raw = *value;
+                if raw > 0
+                    && let Some(marked) = (-1_000_000_000_000i64).checked_sub(raw)
+                {
+                    let rows = query!(
+                        &self.db,
+                        fetch_all,
+                        (i64,),
+                        "SELECT id FROM chats WHERE id IN ($1,$2)",
+                        raw,
+                        marked
+                    )?;
+                    if !rows.contains(&(raw,)) && rows.contains(&(marked,)) {
+                        *value = marked;
                     }
-                    ids.insert(value);
                 }
-                Ok::<_, sqlx::Error>(ids)
-            })
-            .await?;
+            }
+            Ok::<_, sqlx::Error>(ids)
+        })
+        .await;
         Ok(ids.is_empty() || ids.contains(&id))
     }
 

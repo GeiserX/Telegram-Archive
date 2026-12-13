@@ -35,7 +35,7 @@ struct Settings {
     contact: String,
     keys: Option<(String, String)>,
     configured: HashSet<String>,
-    display: Option<HashSet<i64>>,
+    display: Vec<i64>,
     origins: HashSet<String>,
     proxy_header: String,
     lifetime: Duration,
@@ -89,10 +89,7 @@ impl Settings {
                 .unwrap_or_else(|_| "mailto:admin@example.com".into()),
             keys: (!keys.0.is_empty() && !keys.1.is_empty()).then_some(keys),
             configured,
-            display: list("DISPLAY_CHAT_IDS")
-                .iter()
-                .map(|s| s.parse().ok())
-                .collect(),
+            display: display_ids(&var("DISPLAY_CHAT_IDS")),
             origins: list("CORS_ORIGINS"),
             proxy_header: var("AUTH_PROXY_HEADER"),
             lifetime: Duration::from_secs(
@@ -109,6 +106,18 @@ impl Settings {
     }
 }
 
+// The configured DISPLAY_CHAT_IDS in order, as the access layer reads them,
+// so both share one normalized filter. A malformed list is no filter, as in
+// the access layer.
+fn display_ids(raw: &str) -> Vec<i64> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::parse)
+        .collect::<std::result::Result<_, _>>()
+        .unwrap_or_default()
+}
+
 struct App {
     db: Database,
     settings: Settings,
@@ -116,7 +125,6 @@ struct App {
     feeds: feed::Feeds,
     push: push::Queue,
     signing: OnceCell<Option<vapid::Keys>>,
-    display: OnceCell<HashSet<i64>>,
 }
 
 impl App {
@@ -128,7 +136,6 @@ impl App {
             feeds: Default::default(),
             push: Default::default(),
             signing: OnceCell::new(),
-            display: OnceCell::new(),
         })
     }
 }

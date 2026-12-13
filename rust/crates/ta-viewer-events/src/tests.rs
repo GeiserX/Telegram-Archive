@@ -15,7 +15,7 @@ fn settings() -> Settings {
         contact: "mailto:viewer@example.invalid".into(),
         keys: None,
         configured: HashSet::from(["operator".into()]),
-        display: Some(HashSet::new()),
+        display: vec![],
         origins: HashSet::from(["*".into(), "https://allowed.invalid".into()]),
         proxy_header: String::new(),
         lifetime: Duration::from_secs(86400),
@@ -874,7 +874,7 @@ async fn current_grants_bound_global_snapshots_and_display_limits_apply() {
     let restricted = App::new(
         app.db.clone(),
         Settings {
-            display: Some(HashSet::from([8])),
+            display: vec![8],
             ..settings()
         },
     );
@@ -893,6 +893,41 @@ async fn current_grants_bound_global_snapshots_and_display_limits_apply() {
             .0,
         404
     );
+}
+
+// The display filter is the process-wide one the access layer uses. A
+// database outage while it is cold falls back to the configured ids and is
+// not cached; a malformed list is no filter, as in the access layer.
+#[tokio::test]
+async fn display_filter_is_shared_and_a_cold_failure_is_not_cached() {
+    // Ids unique to this test: the normalized filter is process-wide.
+    let (_, pool) = fixture().await;
+    let db = Database::Sqlite(pool.clone());
+    let app = App::new(
+        db,
+        Settings {
+            display: vec![525_252],
+            ..settings()
+        },
+    );
+    sqlx::query("ALTER TABLE chats RENAME TO chats_away")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(app.displayed(525_252).await.unwrap());
+    assert!(!app.displayed(7).await.unwrap());
+    sqlx::raw_sql(
+        "ALTER TABLE chats_away RENAME TO chats;
+        INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+        VALUES(1,-1000000525252,'marked','channel',0);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(app.displayed(-1_000_000_525_252).await.unwrap());
+    assert!(!app.displayed(525_252).await.unwrap());
+    assert_eq!(display_ids(" 1, -2 ,"), vec![1, -2]);
+    assert!(display_ids("1,x").is_empty());
 }
 
 #[tokio::test]
