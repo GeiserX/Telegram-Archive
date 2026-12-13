@@ -586,7 +586,7 @@ async fn a_missing_source_file_never_adopts_another_target_file() {
     write(f.media.join("other"), b"unrelated");
     write(dst.join("-7/photo"), b"another account");
     write(dst.join("14/voice"), b"voice");
-    write(dst.join("-7/123456789012.jpg"), b"telegram file");
+    write(dst.join("-7/5123456789012345678.jpg"), b"telegram file");
     let mut db = connect(&f.src).await;
     sqlx::query("UPDATE media SET content_hash=$1 WHERE id='voice'")
         .bind(format!("{:x}", Sha256::digest(b"voice")))
@@ -596,7 +596,7 @@ async fn a_missing_source_file_never_adopts_another_target_file() {
     db.close().await.unwrap();
     exec(
         &f.src,
-        "UPDATE media_versions SET file_path='-7/123456789012.jpg'",
+        "UPDATE media_versions SET file_path='-7/5123456789012345678.jpg'",
     )
     .await;
     let report = f.dry_then_real().await;
@@ -618,7 +618,7 @@ async fn a_missing_source_file_never_adopts_another_target_file() {
     assert_eq!(
         f.text("SELECT file_path FROM media_versions WHERE account_id=2")
             .await,
-        "-7/123456789012.jpg"
+        "-7/5123456789012345678.jpg"
     );
     assert_eq!(fs::read(dst.join("-7/photo")).unwrap(), b"another account");
     // Without a source media folder every file is missing; the rule still holds.
@@ -626,6 +626,98 @@ async fn a_missing_source_file_never_adopts_another_target_file() {
     write(f.options.target_media.join("-7/photo"), b"another account");
     f.options.source_media = None;
     assert_eq!(f.dry_then_real().await.media_pending, 1);
+}
+
+#[tokio::test]
+async fn a_numeric_name_proves_identity_only_as_a_file_id_without_a_hash() {
+    let mut f = Fixture::new().await;
+    let dst = f.options.target_media.clone();
+    for (name, bytes) in [
+        ("5123456789012345678.jpg", b"stale".as_slice()),
+        ("5123456789012345679.jpg", b"same"),
+        ("1704067200000.jpg", b"timestamp"),
+        ("-5123456789012345678_clip.mp4", b"signed id"),
+    ] {
+        write(dst.join("-7").join(name), bytes);
+    }
+    let mut db = connect(&f.src).await;
+    // A file-id name with a stored hash: the hash decides, both ways.
+    for (id, name, bytes) in [
+        (2, "5123456789012345678.jpg", b"fresh".as_slice()),
+        (3, "5123456789012345679.jpg", b"same"),
+    ] {
+        sqlx::query("INSERT INTO media_versions VALUES($1,1,1,-7,$2,$3,1)")
+            .bind(id)
+            .bind(format!("-7/{name}"))
+            .bind(format!("{:x}", Sha256::digest(bytes)))
+            .execute(&mut db)
+            .await
+            .unwrap();
+    }
+    db.close().await.unwrap();
+    // Without a hash, a 13-digit timestamp is no Telegram file id; a signed
+    // 19-digit id is.
+    exec(
+        &f.src,
+        "INSERT INTO media_versions VALUES(4,1,1,-7,'-7/1704067200000.jpg',NULL,1),
+        (5,1,1,-7,'-7/-5123456789012345678_clip.mp4',NULL,1)",
+    )
+    .await;
+    assert_eq!(f.dry_then_real().await.media_pending, 2);
+    assert_eq!(
+        f.text(
+            "SELECT group_concat(file_path,' ') FROM (SELECT file_path FROM media_versions
+            WHERE account_id=2 AND downloaded=1 ORDER BY file_path)"
+        )
+        .await,
+        "-7/-5123456789012345678_clip.mp4 -7/5123456789012345679.jpg -7/earlier"
+    );
+    assert_eq!(
+        f.number(
+            "SELECT count(*) FROM media_versions
+            WHERE account_id=2 AND file_path IS NULL AND downloaded=0"
+        )
+        .await,
+        2
+    );
+    assert_eq!(
+        fs::read(dst.join("-7/5123456789012345678.jpg")).unwrap(),
+        b"stale"
+    );
+}
+
+#[tokio::test]
+async fn a_requeued_media_row_gets_fresh_download_attempts() {
+    let mut f = Fixture::new().await;
+    for path in [&f.src, &f.dst] {
+        exec(
+            path,
+            "ALTER TABLE media ADD COLUMN download_attempts INTEGER;
+            ALTER TABLE media ADD COLUMN download_date DATETIME",
+        )
+        .await;
+    }
+    exec(
+        &f.src,
+        "UPDATE media SET download_attempts=5,download_date='2026-01-01'",
+    )
+    .await;
+    write(f.options.target_media.join("-7/photo"), b"another account");
+    assert_eq!(f.dry_then_real().await.media_pending, 1);
+    assert_eq!(
+        f.number(
+            "SELECT count(*) FROM media WHERE id='photo' AND file_path IS NULL
+            AND downloaded=0 AND download_attempts=0 AND download_date IS NULL"
+        )
+        .await,
+        1
+    );
+    // A row that keeps its file keeps its history.
+    assert_eq!(
+        f.number("SELECT download_attempts FROM media WHERE id='voice'")
+            .await,
+        5
+    );
 }
 
 #[tokio::test]

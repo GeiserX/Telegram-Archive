@@ -144,13 +144,16 @@ pub(crate) async fn reserved_account_ceiling(target: &mut Db) -> Result<i64> {
     Ok(highest)
 }
 
-// The viewer denies everything for a grant it cannot read, so such a grant
-// reserves nothing. Reserving extra ids is harmless.
+// Every account id a grant names is a run of ASCII digits in its text.
+// Python's json reads integers of any size, so `[2, <400 digits>]` still
+// grants account 2; serde_json rejects the whole array. Reading the digit runs
+// keeps every id an i64 can hold. A larger one cannot collide with a new id.
+// Runs inside grants the viewer cannot read only reserve extra ids, which is
+// harmless.
 fn granted_ceiling(grant: &str) -> i64 {
-    serde_json::from_str::<Vec<Value>>(grant)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(Value::as_i64)
+    grant
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|run| run.parse::<i64>().ok())
         .max()
         .unwrap_or(0)
 }
@@ -350,8 +353,16 @@ pub(crate) async fn copy_scoped(
                 if matches!(table, "media" | "media_versions")
                     && pending.contains(&(table, account, media::row_id(row)))
                 {
+                    // Python's `mark_media_for_redownload`: a row that ran
+                    // out of attempts in the source must be retried here.
                     row["file_path"] = Value::Null;
                     row["downloaded"] = 0.into();
+                    if let Some(date) = row.get_mut("download_date") {
+                        *date = Value::Null;
+                    }
+                    if let Some(attempts) = row.get_mut("download_attempts") {
+                        *attempts = 0.into();
+                    }
                 }
                 row["account_id"] = (*map.get(&account).ok_or(MergeError::Database)?).into();
                 if matches!(table, "media" | "media_versions")
@@ -400,4 +411,19 @@ pub(crate) async fn copy_scoped(
         }
     }
     Ok(dropped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::granted_ceiling;
+
+    #[test]
+    fn an_oversized_number_keeps_the_readable_grant_ids() {
+        let huge = "9".repeat(400);
+        assert_eq!(granted_ceiling(&format!("[2, {huge}]")), 2);
+        assert_eq!(granted_ceiling(&format!("[{huge}, 3]")), 3);
+        assert_eq!(granted_ceiling("[2,7]"), 7);
+        assert_eq!(granted_ceiling("[]"), 0);
+        assert_eq!(granted_ceiling("not json"), 0);
+    }
 }
