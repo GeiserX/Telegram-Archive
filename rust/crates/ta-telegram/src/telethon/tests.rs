@@ -102,7 +102,7 @@ fn listing(dir: &Path) -> Vec<(OsString, Vec<u8>, std::time::SystemTime)> {
     let mut entries: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().path())
-        .filter(|p| p.is_file())
+        .filter(|p| p.is_file() && !fs81_is_lock(p))
         .map(|p| {
             let modified = p.metadata().unwrap().modified().unwrap();
             (
@@ -282,7 +282,7 @@ async fn an_account_head_of_zero_takes_a_fresh_baseline() {
 }
 
 #[tokio::test]
-async fn a_key_still_in_the_write_ahead_log_is_imported_and_the_original_is_untouched() {
+async fn a_key_still_in_the_write_ahead_log_stops_the_import_until_the_writer_closes() {
     let root = tempfile::tempdir().unwrap();
     let sessions = root.path().join("session");
     fs::create_dir(&sessions).unwrap();
@@ -311,6 +311,17 @@ async fn a_key_still_in_the_write_ahead_log_is_imported_and_the_original_is_unto
             .any(|(n, ..)| n == "telegram_backup.session-wal")
     );
     let dir = sessions.join("telegram_backup");
+    // The log means the writer still has the file open: nothing is copied.
+    assert!(matches!(
+        import_if_missing(&dir).await,
+        Err(Error::Invalid(WAL_PRESENT))
+    ));
+    assert!(!dir.exists());
+    assert_eq!(listing(&sessions), before);
+    // The writer closes: SQLite folds the log into the file and removes it.
+    db.close().await.unwrap();
+    let before = listing(&sessions);
+    assert!(before.iter().all(|(n, ..)| n == "telegram_backup.session"));
     let imported = import_if_missing(&dir).await.unwrap().unwrap();
     assert_eq!(imported.auth_key_id, key_id(&key));
     assert_eq!(native(&dir).await.1[&2].auth_key, Some(key));
@@ -319,10 +330,9 @@ async fn a_key_still_in_the_write_ahead_log_is_imported_and_the_original_is_unto
     let names: Vec<_> = fs::read_dir(&sessions)
         .unwrap()
         .map(|e| e.unwrap().file_name())
-        .filter(|n| !n.to_string_lossy().starts_with("telegram_backup.session"))
+        .filter(|n| !n.to_string_lossy().starts_with("telegram_backup.session") && n != LOCK_FILE)
         .collect();
     assert_eq!(names, ["telegram_backup"]);
-    db.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -488,7 +498,7 @@ async fn a_file_still_being_written_stops_the_import_instead_of_using_a_backup()
     DURING_COPY.with(|hook| *hook.borrow_mut() = Some(append));
     let result = import_if_missing(&dir).await;
     DURING_COPY.with(|hook| *hook.borrow_mut() = None);
-    assert!(matches!(result, Err(Error::Invalid(BUSY))), "{result:?}");
+    assert!(matches!(result, Err(Error::Invalid(CHANGED))), "{result:?}");
     assert!(!dir.exists());
 }
 
@@ -914,6 +924,7 @@ async fn unusable_files_are_refused_without_leaving_a_store() {
     let names: Vec<_> = fs::read_dir(root.path())
         .unwrap()
         .map(|e| e.unwrap().file_name())
+        .filter(|n| n != LOCK_FILE)
         .collect();
     assert_eq!(names, ["source.session"]);
 }
@@ -1421,10 +1432,19 @@ type Fs81Entry = (PathBuf, Option<Vec<u8>>, std::time::SystemTime);
 
 /// Every entry under `root`, recursively: (relative path, bytes or None for a
 /// directory, mtime). Detects any created, removed or modified file.
+/// The session lock file: an import creates it and never deletes it, as 9.x
+/// does. The lock tests check it on their own.
+fn fs81_is_lock(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == LOCK_FILE)
+}
+
 fn fs81_tree(root: &Path) -> Vec<Fs81Entry> {
     fn walk(base: &Path, dir: &Path, out: &mut Vec<Fs81Entry>) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
+            if fs81_is_lock(&path) {
+                continue;
+            }
             let meta = path.symlink_metadata().unwrap();
             let rel = path.strip_prefix(base).unwrap().to_owned();
             if meta.is_dir() {
@@ -1614,14 +1634,14 @@ async fn firststart81_a_writer_that_changes_only_the_wal_stops_the_first_start()
     DURING_COPY.with(|hook| *hook.borrow_mut() = None);
 
     assert!(
-        matches!(result, Err(Error::Invalid(BUSY))),
+        matches!(result, Err(Error::Invalid(WAL_PRESENT))),
         "{:?}",
         result.err()
     );
-    // The writer really ran during every copy attempt, and it changed only
-    // the log: the main file kept its bytes and its mtime.
-    assert_eq!(FS81_COMMITS.with(|n| n.get()), 3);
-    assert!(fs::metadata(&wal).unwrap().len() > wal_len);
+    // The writer's log was there, so no copy was attempted: the hook never
+    // ran, and the log and the main file kept their bytes and mtime.
+    assert_eq!(FS81_COMMITS.with(|n| n.get()), 0);
+    assert_eq!(fs::metadata(&wal).unwrap().len(), wal_len);
     assert_eq!(fs::read(&live).unwrap(), main_bytes);
     assert_eq!(fs::metadata(&live).unwrap().modified().unwrap(), main_mtime);
     // No store, not even from the valid backup, and no staging leftovers.
@@ -1648,7 +1668,7 @@ async fn firststart81_a_writer_that_changes_only_the_wal_stops_the_first_start()
         Some(key),
         "the live key, not the backup's"
     );
-    assert_eq!(state.pts, 43, "the head the writer committed last");
+    assert_eq!(state.pts, 40, "the head the writer committed");
     assert!(fs81_leftovers(root.path()).is_empty());
     assert_eq!(
         fs81_tree_without(root.path(), &["wal81"], &[]),
@@ -2003,4 +2023,790 @@ async fn firststart81_an_unreadable_live_file_fails_closed_without_the_backups()
     );
     assert!(!dir.exists());
     assert!(fs81_leftovers(root.path()).is_empty());
+}
+
+// ---- firststart81 r3/r4: a Telethon file that 9.x still has open ----
+// The holder is a real `python3` process with its own SQLite, as 9.x is. It
+// replays what 9.x does with its session (`telegram_archive/connection.py`):
+// WAL mode, a TRUNCATE checkpoint after authorising, `shutil.copy2` of the
+// open file to its backup, then more work on the same connection.
+
+thread_local! {
+    /// Runs on the source right before the store is published.
+    pub(super) static BEFORE_PUBLISH: std::cell::RefCell<Option<fn(&Path)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A hook and the name of the change it makes.
+#[cfg(unix)]
+type Fs81Hook = (fn(&Path), &'static str);
+
+#[cfg(unix)]
+thread_local! {
+    /// Copies of a live `.session` file made on this test's thread.
+    static FS81_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A 9.x that opens the session while the import builds its store.
+    static FS81_LATE: std::cell::RefCell<Option<Fs81Holder>> =
+        const { std::cell::RefCell::new(None) };
+    /// The live file a late 9.x restores and opens, for hooks that see only
+    /// the source, a backup.
+    static FS81_LIVE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(unix)]
+fn fs81_wal(live: &Path) -> PathBuf {
+    PathBuf::from(format!("{}-wal", live.display()))
+}
+
+#[cfg(unix)]
+fn fs81_shm(live: &Path) -> PathBuf {
+    PathBuf::from(format!("{}-shm", live.display()))
+}
+
+/// A `python3` process holding the live file like 9.x, driven over stdin.
+/// Killed and reaped on drop. The test fails, never skips, without `python3`.
+#[cfg(unix)]
+struct Fs81Holder {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+#[cfg(unix)]
+impl Fs81Holder {
+    // argv: live, golden, key (hex), ddl, "new" or "open", journal mode.
+    const SCRIPT: &'static str = "import shutil, sqlite3, sys\n\
+        live, golden, key, ddl, how, journal = sys.argv[1:7]\n\
+        db = sqlite3.connect(live, isolation_level=None)\n\
+        mode = db.execute('PRAGMA journal_mode=' + journal).fetchone()[0]\n\
+        assert mode == journal, mode\n\
+        db.execute('PRAGMA busy_timeout=30000')\n\
+        if how == 'new':\n\
+        \x20   db.executescript(ddl)\n\
+        \x20   db.execute(\"INSERT INTO sessions VALUES (2, '149.154.167.51', 443, ?, NULL, x'')\", (bytes.fromhex(key),))\n\
+        \x20   db.execute('INSERT INTO update_state VALUES (0, 40, 3, 1700000000, 4)')\n\
+        \x20   db.execute('PRAGMA wal_checkpoint(TRUNCATE)')\n\
+        \x20   print('truncated', flush=True)\n\
+        \x20   sys.stdin.readline()\n\
+        \x20   shutil.copy2(live, golden)\n\
+        \x20   db.execute('SELECT count(*) FROM sessions').fetchall()\n\
+        db.execute('UPDATE update_state SET pts = pts + 1 WHERE id = 0')\n\
+        print('ready', flush=True)\n\
+        sys.stdin.readline()\n\
+        db.close()\n";
+
+    /// Start the holder and wait for its first line, `first`.
+    fn spawn(
+        live: &Path,
+        golden: &Path,
+        key: &[u8; 256],
+        how: &str,
+        journal: &str,
+        first: &str,
+    ) -> Self {
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        let mut child = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(Self::SCRIPT)
+            .arg(live)
+            .arg(golden)
+            .arg(&hex)
+            .arg(ddl(8))
+            .arg(how)
+            .arg(journal)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("python3 is required: this test must not pass without its holder");
+        let stdin = child.stdin.take();
+        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut holder = Self {
+            child,
+            stdin,
+            stdout,
+        };
+        holder.expect(first);
+        holder
+    }
+
+    /// 9.x from a new login to idle: the key is written, the log emptied by
+    /// the checkpoint, the open file copied to its backup, one more commit.
+    fn nine_x(live: &Path, golden: &Path, key: &[u8; 256]) -> Self {
+        let mut holder = Self::spawn(live, golden, key, "new", "wal", "truncated");
+        holder.next();
+        holder.expect("ready");
+        holder
+    }
+
+    fn expect(&mut self, want: &str) {
+        use std::io::BufRead;
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), want, "python3 holder");
+    }
+
+    fn next(&mut self) {
+        use std::io::Write;
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    /// 9.x stops: the connection closes cleanly and the process exits.
+    fn stop(&mut self) {
+        drop(self.stdin.take());
+        assert!(self.child.wait().unwrap().success());
+    }
+
+    /// 9.x dies with the file open (SIGKILL, out of memory, power loss).
+    fn kill(&mut self) {
+        self.child.kill().unwrap();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Fs81Holder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Hook for DURING_COPY: counts the copies of the live file.
+#[cfg(unix)]
+fn fs81_count_copy(path: &Path) {
+    if path.extension().is_some_and(|e| e == "session") {
+        FS81_COPIES.with(|n| n.set(n.get() + 1));
+    }
+}
+
+/// Run the first-start import with the copy counter, and return the result
+/// and how many copies of the live file it made.
+#[cfg(unix)]
+async fn fs81_counted_import(dir: &Path) -> (Result<Option<Imported>>, usize) {
+    FS81_COPIES.with(|n| n.set(0));
+    DURING_COPY.with(|hook| *hook.borrow_mut() = Some(fs81_count_copy));
+    let result = import_if_missing(dir).await;
+    DURING_COPY.with(|hook| *hook.borrow_mut() = None);
+    (result, FS81_COPIES.with(|n| n.get()))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_an_idle_9x_stops_the_first_start_before_any_copy_until_it_stops() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("idle81");
+    let [live, golden, _] = telethon_files(&dir);
+    fs81_sentinels(root.path(), &dir);
+    let key = random_key();
+    let mut holder = Fs81Holder::nine_x(&live, &golden, &key);
+    // 9.x's backup is a valid file: falling back to it would import.
+    assert!(golden.is_file());
+    assert!(fs::metadata(fs81_wal(&live)).unwrap().len() > 0);
+    let before = fs81_tree(root.path());
+
+    let (result, copies) = fs81_counted_import(&dir).await;
+    assert!(
+        matches!(result, Err(Error::Invalid(WAL_PRESENT))),
+        "{result:?}"
+    );
+    assert_eq!(copies, 0, "nothing is copied from a file 9.x has open");
+    assert!(!dir.exists());
+    assert!(fs81_leftovers(root.path()).is_empty());
+    assert_eq!(fs81_tree(root.path()), before);
+
+    // 9.x stops cleanly: SQLite removes the log, and the next start imports
+    // the live head (pts 41), not the backup's (pts 40).
+    holder.stop();
+    assert!(!fs81_wal(&live).exists() && !fs81_shm(&live).exists());
+    let imported = import_if_missing(&dir).await.unwrap().unwrap();
+    assert_eq!(imported.auth_key_id, key_id(&key));
+    assert_eq!(native(&dir).await.2.pts, 41);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_9x_right_after_its_checkpoint_with_an_empty_log_stops_the_first_start() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("empty81");
+    let [live, golden, _] = telethon_files(&dir);
+    fs81_sentinels(root.path(), &dir);
+    fs81_other_backup(&dir, 443).await;
+    let key = random_key();
+    let mut holder = Fs81Holder::spawn(&live, &golden, &key, "new", "wal", "truncated");
+    // The moment before 9.x copies its backup: the log exists but is empty.
+    assert_eq!(fs::metadata(fs81_wal(&live)).unwrap().len(), 0);
+    let before = fs81_tree(root.path());
+
+    let (result, copies) = fs81_counted_import(&dir).await;
+    assert!(
+        matches!(result, Err(Error::Invalid(WAL_PRESENT))),
+        "{result:?}"
+    );
+    assert_eq!(copies, 0);
+    assert!(!dir.exists());
+    assert!(fs81_leftovers(root.path()).is_empty());
+    assert_eq!(fs81_tree(root.path()), before);
+
+    holder.next();
+    holder.expect("ready");
+    holder.stop();
+    let imported = import_if_missing(&dir).await.unwrap().unwrap();
+    assert_eq!(imported.auth_key_id, key_id(&key));
+    assert_eq!(native(&dir).await.2.pts, 41);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_a_9x_killed_with_the_file_open_stops_the_first_start_until_it_runs_once() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("killed81");
+    let [live, golden, _] = telethon_files(&dir);
+    fs81_sentinels(root.path(), &dir);
+    let key = random_key();
+    Fs81Holder::nine_x(&live, &golden, &key).kill();
+    // A killed process cannot remove its log.
+    assert!(fs81_wal(&live).is_file());
+    let before = fs81_tree(root.path());
+
+    let (result, copies) = fs81_counted_import(&dir).await;
+    assert_eq!(copies, 0);
+    assert!(!dir.exists());
+    assert!(fs81_leftovers(root.path()).is_empty());
+    assert_eq!(fs81_tree(root.path()), before);
+    // The message says what was seen, then the remedy.
+    assert_eq!(
+        result.map(|_| ()).unwrap_err().to_string(),
+        "invalid Telethon session: a -wal file is present next to it, so 9.x may still have it \
+         open. Stop 9.x. If 9.x is already stopped, start and stop it once so SQLite can check \
+         the log in, then try again"
+    );
+
+    // Following it: 9.x starts (replays the log, commits once more) and stops.
+    Fs81Holder::spawn(&live, &golden, &key, "open", "wal", "ready").stop();
+    assert!(!fs81_wal(&live).exists() && !fs81_shm(&live).exists());
+    let imported = import_if_missing(&dir).await.unwrap().unwrap();
+    assert_eq!(imported.auth_key_id, key_id(&key));
+    assert_eq!(
+        native(&dir).await.2.pts,
+        42,
+        "the killed run's commit survived"
+    );
+}
+
+/// Hook for BEFORE_PUBLISH: 9.x starts on the live file and stays up.
+#[cfg(unix)]
+fn fs81_9x_starts_late(path: &Path) {
+    if path.extension().is_some_and(|e| e == "session") {
+        let golden = PathBuf::from(format!("{}.authenticated", path.display()));
+        let holder = Fs81Holder::spawn(path, &golden, &[0; 256], "open", "wal", "ready");
+        FS81_LATE.with(|late| *late.borrow_mut() = Some(holder));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_a_9x_that_opens_the_file_before_publication_stops_the_first_start() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("late81");
+    let [live, ..] = telethon_files(&dir);
+    fs81_sentinels(root.path(), &dir);
+    let key = random_key();
+    // A stopped 9.x leaves its file in WAL mode, with no log.
+    let mut db = telethon(
+        &live,
+        Fixture {
+            version: 8,
+            dc: 2,
+            address: "149.154.167.51",
+            port: 443,
+            key: &key,
+        },
+    )
+    .await;
+    sqlx::raw_sql("PRAGMA journal_mode = WAL")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    assert!(!fs81_wal(&live).exists());
+    let volatile = ["late81.session-wal", "late81.session-shm"];
+    let before = fs81_tree_without(root.path(), &[], &volatile);
+
+    BEFORE_PUBLISH.with(|hook| *hook.borrow_mut() = Some(fs81_9x_starts_late));
+    let (result, copies) = fs81_counted_import(&dir).await;
+    BEFORE_PUBLISH.with(|hook| *hook.borrow_mut() = None);
+    let mut holder = FS81_LATE
+        .with(|late| late.borrow_mut().take())
+        .expect("the hook started 9.x");
+
+    assert!(
+        matches!(result, Err(Error::Invalid(WAL_PRESENT))),
+        "{result:?}"
+    );
+    // One copy, which was stable: only the check before publication saw 9.x.
+    assert_eq!(copies, 1);
+    assert!(!dir.exists());
+    assert!(fs81_leftovers(root.path()).is_empty());
+    assert_eq!(fs81_tree_without(root.path(), &[], &volatile), before);
+
+    holder.stop();
+    let imported = import_if_missing(&dir).await.unwrap().unwrap();
+    assert_eq!(imported.auth_key_id, key_id(&key));
+}
+
+// ---- firststart81 r4: the backup fallback, the final window, symlinks ----
+
+/// Hook for BEFORE_PUBLISH: 9.x starts as it does after losing its live
+/// file. It copies its backup to the live path and opens it, in WAL mode.
+#[cfg(unix)]
+fn fs81_9x_restores_and_opens(source: &Path) {
+    let live = FS81_LIVE
+        .with(|l| l.borrow().clone())
+        .expect("live path set");
+    fs::copy(source, &live).unwrap();
+    let holder = Fs81Holder::spawn(&live, source, &[0; 256], "open", "wal", "ready");
+    FS81_LATE.with(|late| *late.borrow_mut() = Some(holder));
+}
+
+/// Hook for BEFORE_PUBLISH: 9.x has restored its live file, not opened it yet.
+#[cfg(unix)]
+fn fs81_9x_restores_only(source: &Path) {
+    let live = FS81_LIVE
+        .with(|l| l.borrow().clone())
+        .expect("live path set");
+    fs::copy(source, &live).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_a_9x_that_starts_on_the_live_path_while_a_backup_is_imported_stops_it() {
+    let hooks: [Fs81Hook; 2] = [
+        (fs81_9x_restores_and_opens, WAL_PRESENT),
+        (fs81_9x_restores_only, CHANGED),
+    ];
+    for (round, (hook, want)) in hooks.into_iter().enumerate() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("restore81");
+        let [live, golden, _] = telethon_files(&dir);
+        fs81_sentinels(root.path(), &dir);
+        let key = random_key();
+        // A stopped 9.x whose live file is gone: only its valid backup is
+        // left, in WAL mode as 9.x leaves it, with no log.
+        let mut db = telethon(
+            &golden,
+            Fixture {
+                version: 8,
+                dc: 2,
+                address: "149.154.167.51",
+                port: 443,
+                key: &key,
+            },
+        )
+        .await;
+        sqlx::raw_sql("PRAGMA journal_mode = WAL")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+        assert!(!live.exists() && !fs81_wal(&golden).exists());
+
+        FS81_LIVE.with(|l| *l.borrow_mut() = Some(live.clone()));
+        BEFORE_PUBLISH.with(|h| *h.borrow_mut() = Some(hook));
+        let result = import_if_missing(&dir).await;
+        BEFORE_PUBLISH.with(|h| *h.borrow_mut() = None);
+        let holder = FS81_LATE.with(|late| late.borrow_mut().take());
+
+        assert!(
+            matches!(&result, Err(Error::Invalid(m)) if *m == want),
+            "round {round}: {result:?}"
+        );
+        assert!(!dir.exists(), "round {round}");
+        assert!(fs81_leftovers(root.path()).is_empty(), "round {round}");
+        // 9.x stops: the next start imports the live file it restored.
+        if let Some(mut holder) = holder {
+            holder.stop();
+        }
+        let imported = import_if_missing(&dir).await.unwrap().unwrap();
+        assert_eq!(imported.auth_key_id, key_id(&key), "round {round}");
+    }
+}
+
+/// Hook for BEFORE_PUBLISH: only the source's mtime moves.
+#[cfg(unix)]
+fn fs81_touch(source: &Path) {
+    let mtime = fs::metadata(source).unwrap().modified().unwrap();
+    let file = fs::File::options().write(true).open(source).unwrap();
+    file.set_modified(mtime + std::time::Duration::from_secs(1))
+        .unwrap();
+}
+
+/// Hook for BEFORE_PUBLISH: the source is replaced by a copy with the same
+/// bytes, size and mtime. Only its inode differs.
+#[cfg(unix)]
+fn fs81_swap_inode(source: &Path) {
+    let mtime = fs::metadata(source).unwrap().modified().unwrap();
+    let swap = source.with_extension("fs81-swap");
+    fs::copy(source, &swap).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&swap)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    fs::rename(&swap, source).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_a_source_that_changes_after_a_stable_copy_is_not_published() {
+    use std::os::unix::fs::MetadataExt;
+    let hooks: [Fs81Hook; 2] = [(fs81_touch, "mtime"), (fs81_swap_inode, "inode")];
+    for (hook, what) in hooks {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("window81");
+        let [live, ..] = telethon_files(&dir);
+        let key = random_key();
+        telethon(
+            &live,
+            Fixture {
+                version: 8,
+                dc: 2,
+                address: "149.154.167.51",
+                port: 443,
+                key: &key,
+            },
+        )
+        .await
+        .close()
+        .await
+        .unwrap();
+        let before = fs::metadata(&live).unwrap();
+
+        BEFORE_PUBLISH.with(|h| *h.borrow_mut() = Some(hook));
+        let result = import_if_missing(&dir).await;
+        BEFORE_PUBLISH.with(|h| *h.borrow_mut() = None);
+
+        // The hook changed exactly what it names.
+        let after = fs::metadata(&live).unwrap();
+        assert_eq!(after.len(), before.len(), "{what}");
+        assert_eq!(
+            after.modified().unwrap() != before.modified().unwrap(),
+            what == "mtime"
+        );
+        assert_eq!(after.ino() != before.ino(), what == "inode");
+        assert!(
+            matches!(&result, Err(Error::Invalid(m)) if *m == CHANGED),
+            "{what}: {result:?}"
+        );
+        assert!(!dir.exists(), "{what}");
+        assert!(fs81_leftovers(root.path()).is_empty(), "{what}");
+        // Nothing moves any more: the next start imports.
+        let imported = import_if_missing(&dir).await.unwrap().unwrap();
+        assert_eq!(imported.auth_key_id, key_id(&key), "{what}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_a_symlinked_session_is_checked_where_sqlite_keeps_its_log() {
+    let root = tempfile::tempdir().unwrap();
+    let real = root.path().join("real");
+    fs::create_dir(&real).unwrap();
+    let target = real.join("data.session");
+    let dir = root.path().join("link81");
+    let [live, golden, _] = telethon_files(&dir);
+    std::os::unix::fs::symlink(&target, &live).unwrap();
+    let key = random_key();
+    // 9.x opens the configured path, which is the link.
+    let mut holder = Fs81Holder::nine_x(&live, &golden, &key);
+    // SQLite resolved the link: its log sits beside the real file only.
+    assert!(fs81_wal(&target).is_file());
+    assert!(!fs81_wal(&live).exists());
+
+    let (result, copies) = fs81_counted_import(&dir).await;
+    assert!(
+        matches!(&result, Err(Error::Invalid(m)) if *m == WAL_PRESENT),
+        "{result:?}"
+    );
+    assert_eq!(copies, 0);
+    assert!(!dir.exists());
+    assert!(fs81_leftovers(root.path()).is_empty());
+
+    holder.stop();
+    assert!(!fs81_wal(&target).exists());
+    let imported = import_if_missing(&dir).await.unwrap().unwrap();
+    assert_eq!(imported.auth_key_id, key_id(&key));
+    assert_eq!(native(&dir).await.2.pts, 41);
+    assert!(
+        fs::symlink_metadata(&live)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+/// A closed Telethon session with `key`, as a stopped 9.x leaves it.
+async fn fs81_session(path: &Path, key: &[u8; 256]) {
+    telethon(
+        path,
+        Fixture {
+            version: 8,
+            dc: 2,
+            address: "127.0.0.1",
+            port: 443,
+            key,
+        },
+    )
+    .await
+    .close()
+    .await
+    .unwrap();
+}
+
+/// A 9.x that holds its session lock (9.x PR #716): a `python3` process with
+/// `flock(LOCK_EX | LOCK_NB)` on `.tg-archive.lock` in `folder`, the call 9.x
+/// makes. The lock ends with the process, on drop. The test fails, never
+/// skips, without `python3`.
+#[cfg(unix)]
+struct Fs81Lock {
+    child: std::process::Child,
+}
+
+#[cfg(unix)]
+impl Fs81Lock {
+    fn hold(folder: &Path) -> Self {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(
+                "import fcntl, os, sys\n\
+                 fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n\
+                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n\
+                 print('locked', flush=True)\n\
+                 sys.stdin.readline()\n",
+            )
+            // The name 9.x uses, spelled out: a wrong LOCK_FILE must fail here.
+            .arg(folder.join(".tg-archive.lock"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("python3 is required: this test must not pass without its lock holder");
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "locked", "python3 lock holder");
+        Self { child }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Fs81Lock {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+thread_local! {
+    /// Copies of any file, backups included, made on this test's thread.
+    static FS81_ANY_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Hook for DURING_COPY: counts every copy, whatever the source.
+#[cfg(unix)]
+fn fs81_count_any_copy(_: &Path) {
+    FS81_ANY_COPIES.with(|n| n.set(n.get() + 1));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_a_9x_holding_its_session_lock_stops_the_first_start_before_any_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("lock81");
+    let [live, ..] = telethon_files(&dir);
+    fs81_sentinels(root.path(), &dir);
+    let key = random_key();
+    fs81_session(&live, &key).await;
+    // A valid backup with another key: falling back to it would import.
+    fs81_other_backup(&dir, 443).await;
+    let holder = Fs81Lock::hold(root.path());
+    let before = fs81_tree(root.path());
+
+    // Round 1: the live file is there. Round 2: only the backup is, so the
+    // folder comes from the live path's parent.
+    let aside = root.path().join("aside.session");
+    for round in [1, 2] {
+        if round == 2 {
+            fs::rename(&live, &aside).unwrap();
+        }
+        FS81_ANY_COPIES.with(|n| n.set(0));
+        DURING_COPY.with(|hook| *hook.borrow_mut() = Some(fs81_count_any_copy));
+        let result = import_if_missing(&dir).await;
+        DURING_COPY.with(|hook| *hook.borrow_mut() = None);
+        let copies = FS81_ANY_COPIES.with(|n| n.get());
+        assert!(
+            matches!(&result, Err(Error::Invalid(m)) if *m == LOCK_HELD),
+            "round {round}: {result:?}"
+        );
+        assert_eq!(copies, 0, "round {round}");
+        assert!(!dir.exists(), "round {round}");
+        assert!(fs81_leftovers(root.path()).is_empty(), "round {round}");
+    }
+    fs::rename(&aside, &live).unwrap();
+    assert_eq!(fs81_tree(root.path()), before);
+    // The explicit import checks the same lock.
+    let explicit = root.path().join("explicit");
+    let result = import(&live, &explicit).await;
+    assert!(
+        matches!(&result, Err(Error::Invalid(m)) if *m == LOCK_HELD),
+        "{result:?}"
+    );
+    assert!(!explicit.exists());
+
+    // 9.x stops: its lock ends with it, and the next start imports the live key.
+    drop(holder);
+    let imported = import_if_missing(&dir).await.unwrap().unwrap();
+    assert_eq!(imported.auth_key_id, key_id(&key));
+    // The lock file stays, empty, as 9.x expects.
+    assert_eq!(fs::metadata(root.path().join(LOCK_FILE)).unwrap().len(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_a_symlinked_session_is_locked_in_the_folder_9x_locks() {
+    let root = tempfile::tempdir().unwrap();
+    let real = root.path().join("real");
+    fs::create_dir(&real).unwrap();
+    let target = real.join("data.session");
+    let key = random_key();
+    fs81_session(&target, &key).await;
+    let dir = root.path().join("link81");
+    let [live, ..] = telethon_files(&dir);
+    std::os::unix::fs::symlink(&target, &live).unwrap();
+    // 9.x locks the folder of the real file, not the folder of the link.
+    let holder = Fs81Lock::hold(&real);
+
+    let result = import_if_missing(&dir).await;
+    assert!(
+        matches!(&result, Err(Error::Invalid(m)) if *m == LOCK_HELD),
+        "{result:?}"
+    );
+    assert!(!dir.exists());
+
+    drop(holder);
+    let imported = import_if_missing(&dir).await.unwrap().unwrap();
+    assert_eq!(imported.auth_key_id, key_id(&key));
+    assert!(real.join(LOCK_FILE).is_file());
+    assert!(!root.path().join(LOCK_FILE).exists());
+}
+
+#[cfg(unix)]
+thread_local! {
+    /// Whether another handle found the session lock held before publication.
+    static FS81_LOCK_SEEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Hook for BEFORE_PUBLISH: a 9.x that knows the lock starts now. It must
+/// find the lock held. `source` is the real path, so its parent is the folder.
+#[cfg(unix)]
+fn fs81_try_lock_before_publish(source: &Path) {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(source.parent().unwrap().join(LOCK_FILE))
+        .unwrap();
+    let held = matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock));
+    FS81_LOCK_SEEN.with(|seen| seen.set(Some(held)));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_the_first_start_holds_the_session_lock_until_the_store_is_published() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("hold81");
+    let [live, ..] = telethon_files(&dir);
+    let key = random_key();
+    fs81_session(&live, &key).await;
+
+    FS81_LOCK_SEEN.with(|seen| seen.set(None));
+    BEFORE_PUBLISH.with(|hook| *hook.borrow_mut() = Some(fs81_try_lock_before_publish));
+    let result = import_if_missing(&dir).await;
+    BEFORE_PUBLISH.with(|hook| *hook.borrow_mut() = None);
+    assert_eq!(result.unwrap().unwrap().auth_key_id, key_id(&key));
+    assert_eq!(
+        FS81_LOCK_SEEN.with(|seen| seen.get()),
+        Some(true),
+        "a 9.x that started during the import would have run"
+    );
+    // Released after the import, and the file is still there.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.path().join(LOCK_FILE))
+        .unwrap();
+    file.try_lock().unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[test]
+fn firststart81_the_lock_falls_back_only_where_the_file_system_cannot_lock() {
+    use rustix::io::Errno;
+    let os = |errno: Errno| std::io::Error::from_raw_os_error(errno.raw_os_error());
+    for errno in [Errno::NOLCK, Errno::OPNOTSUPP, Errno::NOTSUP, Errno::NOSYS] {
+        assert!(locking_unsupported(&os(errno)), "{errno:?}");
+    }
+    assert!(locking_unsupported(&std::io::ErrorKind::Unsupported.into()));
+    for errno in [Errno::ACCESS, Errno::IO, Errno::NOSPC, Errno::BADF] {
+        assert!(!locking_unsupported(&os(errno)), "{errno:?}");
+    }
+    assert!(!locking_unsupported(&std::io::Error::other("no code")));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_a_lock_file_that_cannot_be_opened_stops_the_first_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("noopen81");
+    let [live, ..] = telethon_files(&dir);
+    let key = random_key();
+    fs81_session(&live, &key).await;
+    fs81_other_backup(&dir, 443).await;
+    let lock = root.path().join(LOCK_FILE);
+    fs::write(&lock, b"").unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::OpenOptions::new().write(true).open(&lock).is_ok() {
+        println!("FS81-SKIP unopenable lock file: running as root");
+        return;
+    }
+
+    let (result, copies) = fs81_counted_import(&dir).await;
+    assert!(
+        matches!(&result, Err(Error::File(e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+        "{result:?}"
+    );
+    assert_eq!(copies, 0);
+    assert!(!dir.exists());
+    assert!(fs81_leftovers(root.path()).is_empty());
+
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+    let imported = import_if_missing(&dir).await.unwrap().unwrap();
+    assert_eq!(imported.auth_key_id, key_id(&key));
+}
+
+#[tokio::test]
+async fn firststart81_two_accounts_in_one_folder_import_at_the_same_time() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, b) = (root.path().join("one81"), root.path().join("two81"));
+    let (key_a, key_b) = (random_key(), random_key());
+    fs81_session(&telethon_files(&a)[0], &key_a).await;
+    fs81_session(&telethon_files(&b)[0], &key_b).await;
+    let (ra, rb) = tokio::join!(import_if_missing(&a), import_if_missing(&b));
+    assert_eq!(ra.unwrap().unwrap().auth_key_id, key_id(&key_a));
+    assert_eq!(rb.unwrap().unwrap().auth_key_id, key_id(&key_b));
 }
