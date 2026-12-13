@@ -353,8 +353,16 @@ pub(crate) async fn copy_scoped(
                 if matches!(table, "media" | "media_versions")
                     && pending.contains(&(table, account, media::row_id(row)))
                 {
+                    // Python's `mark_media_for_redownload`: a row that ran
+                    // out of attempts in the source must be retried here.
                     row["file_path"] = Value::Null;
                     row["downloaded"] = 0.into();
+                    if let Some(date) = row.get_mut("download_date") {
+                        *date = Value::Null;
+                    }
+                    if let Some(attempts) = row.get_mut("download_attempts") {
+                        *attempts = 0.into();
+                    }
                 }
                 row["account_id"] = (*map.get(&account).ok_or(MergeError::Database)?).into();
                 if matches!(table, "media" | "media_versions")
