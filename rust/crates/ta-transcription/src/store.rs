@@ -1,6 +1,6 @@
 use crate::{
     Outcome, Preset, Provider, ServerInfo, TranscriptionClient, TranscriptionError, Upload,
-    attempt_key, event_data, flat_job, job_outcome, metadata_hash,
+    attempt_key, client::valid_job_id, event_data, flat_job, job_outcome, metadata_hash,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -50,7 +50,7 @@ impl TranscriptionClient {
         let mut data = flat_job(&job);
         let job_id = data["job_id"]
             .as_str()
-            .filter(|s| !s.is_empty())
+            .filter(|s| valid_job_id(s))
             .ok_or_else(|| TranscriptionError::new("invalid_job"))?
             .to_owned();
         if job["diarize"]
