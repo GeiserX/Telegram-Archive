@@ -19,3 +19,6 @@ tempfile = "3"
 
 [build-dependencies]
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+[dev-dependencies]
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
