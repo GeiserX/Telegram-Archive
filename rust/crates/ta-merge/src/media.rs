@@ -323,11 +323,16 @@ pub(crate) fn row_id(row: &Record) -> String {
     }
 }
 
-// Python's Telegram file-id rule: such a name is the same Telegram file in
-// every chat and account.
+// Python's stored file-id rule (`_STORED_FILE_ID_RE`): a name that starts
+// with a Telegram photo or document id names the same Telegram file in every
+// chat and account. Those ids are random 64-bit numbers, so a real one has 15
+// to 20 digits, then `.` or `_`. A shorter number is a timestamp or an older
+// message-id name, which differs per chat.
 fn telegram_file_name(relative: &str) -> bool {
     let name = relative.rsplit('/').next().unwrap_or_default();
-    name.bytes().take_while(u8::is_ascii_digit).count() >= 12
+    let name = name.strip_prefix('-').unwrap_or(name).as_bytes();
+    let digits = name.iter().take_while(|b| b.is_ascii_digit()).count();
+    (15..=20).contains(&digits) && matches!(name.get(digits), Some(b'.' | b'_'))
 }
 
 /// Rows whose file the merge cannot bring across keep their path only when
@@ -356,11 +361,16 @@ pub(crate) async fn pending(
                 exists(&entry) && entry.is_file()
             });
             let target = dest.join(&relative);
-            if copied || !exists(&target) || telegram_file_name(&relative) {
+            if copied || !exists(&target) {
                 continue;
             }
-            let stored = row["content_hash"].as_str().filter(|s| !s.is_empty());
-            if !stored.is_some_and(|digest| same_content(&target, digest)) {
+            // A known hash decides alone, as in Python's `media_integrity`
+            // `_matches`. Only a row without one can rely on its file-id name.
+            let same = match row["content_hash"].as_str().filter(|s| !s.is_empty()) {
+                Some(digest) => same_content(&target, digest),
+                None => telegram_file_name(&relative),
+            };
+            if !same {
                 pending.insert((table, int(&row, "account_id")?, row_id(&row)));
             }
         }

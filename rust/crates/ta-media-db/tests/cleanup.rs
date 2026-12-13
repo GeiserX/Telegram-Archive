@@ -272,3 +272,54 @@ async fn youtube_cleanup_reclaims_a_disambiguated_shared_blob() {
     assert!(!bucket.join(&alternate).exists());
     assert_eq!(fs::read(bucket.join("clip.mp4")).unwrap(), b"first");
 }
+
+// A deleted row can keep its name and hash with no path (verify marks a
+// missing file that way). Another account's hashless row that names the
+// same file still refers to the blob by its logical name, even when the
+// blob sits under a disambiguated name. Cleanup keeps it.
+#[cfg(unix)]
+#[tokio::test]
+async fn youtube_cleanup_keeps_a_disambiguated_blob_named_by_another_row() {
+    use ta_media::layout::kept_beside_name;
+    let f = Fixture::new().await;
+    let digest = |bytes: &[u8]| {
+        let path = f.root().join("probe");
+        fs::write(&path, bytes).unwrap();
+        compute_file_hash(&path).unwrap()
+    };
+    let first = digest(b"first");
+    let (second, bytes) = (0..)
+        .map(|i| format!("second {i}").into_bytes())
+        .map(|b| (digest(&b), b))
+        .find(|(hash, _)| hash[..2] == first[..2])
+        .unwrap();
+    fs::remove_file(f.root().join("probe")).unwrap();
+    let bucket = f.root().join("_shared").join(&first[..2]);
+    fs::create_dir(&bucket).unwrap();
+    fs::write(bucket.join("clip.mp4"), b"first").unwrap();
+    let alternate = kept_beside_name("clip.mp4", &second).unwrap();
+    fs::write(bucket.join(&alternate), &bytes).unwrap();
+    sqlx::query(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,mime_type,downloaded,file_name,file_path,content_hash)
+         VALUES(1,'clip',7,1,'webpage','video/mp4',0,'clip.mp4',NULL,$1),
+               (2,'other',7,1,'video','video/mp4',0,'clip.mp4',NULL,NULL)",
+    )
+    .bind(&second)
+    .execute(f.pool())
+    .await
+    .unwrap();
+    let report = cleanup_youtube_videos(&f.db, f.root(), 1, &youtube_policy())
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            report.deleted_records,
+            report.deleted_blobs,
+            report.kept,
+            report.failed
+        ),
+        (1, 0, 1, 0)
+    );
+    assert_eq!(fs::read(bucket.join(&alternate)).unwrap(), bytes);
+    assert_eq!(fs::read(bucket.join("clip.mp4")).unwrap(), b"first");
+}

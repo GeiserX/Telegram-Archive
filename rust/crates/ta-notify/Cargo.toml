@@ -14,6 +14,7 @@ reqwest = { version = "0.12.28", default-features = false, features = ["rustls-t
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres"] }
+ta-db = { path = "../ta-db" }
 tokio = { version = "1", features = ["rt", "time"] }
 
 [target.'cfg(unix)'.dependencies]
