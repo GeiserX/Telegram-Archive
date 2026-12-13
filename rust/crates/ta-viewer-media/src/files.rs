@@ -55,14 +55,26 @@ pub(super) async fn contained(root: &Path, path: &Path) -> Option<PathBuf> {
 /// only to that chat's own legacy folder: file names repeat across chats, so
 /// any other folder could hold a file of a chat the viewer may not see.
 pub(super) async fn resolve(root: &Path, stored: Option<&str>, chat_id: i64) -> Option<PathBuf> {
+    Some(locate(root, stored, chat_id).await?.0)
+}
+
+/// `resolve`, plus the entry it matched under the chat folder, before links
+/// are followed. A deduplicated file links into `_shared`; its chat folder and
+/// its name there are still what the 9.x caches were keyed by.
+pub(super) async fn locate(
+    root: &Path,
+    stored: Option<&str>,
+    chat_id: i64,
+) -> Option<(PathBuf, PathBuf)> {
     let relative = relative(root, stored?)?;
     let candidate = root.join(&relative);
     if fs::symlink_metadata(&candidate).await.is_ok() {
-        return contained(root, &candidate).await;
+        return Some((contained(root, &candidate).await?, candidate));
     }
     let (folder, tail) = relative.to_str()?.split_once('/')?;
     let other = ta_export::media::legacy_folder(folder, chat_id)?;
-    contained(root, &root.join(other).join(tail)).await
+    let candidate = root.join(other).join(tail);
+    Some((contained(root, &candidate).await?, candidate))
 }
 pub(super) fn inline(path: &Path) -> Option<&'static str> {
     let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
