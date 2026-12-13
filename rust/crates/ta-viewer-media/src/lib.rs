@@ -1,0 +1,275 @@
+//! Authenticated archive media. Mount behind the viewer's Principal middleware.
+use axum::{
+    Extension, Json, Router,
+    extract::{Path as Params, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use chrono::NaiveDateTime;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use ta_db::Database;
+use ta_scope::Principal;
+
+// Keep the same typed query on both drivers. Both accept numbered $n parameters.
+macro_rules! with_pool {
+    ($db:expr, |$pool:ident| $body:expr) => {
+        match &$db {
+            ta_db::Database::Sqlite($pool) => $body,
+            ta_db::Database::Postgres($pool) => $body,
+        }
+    };
+}
+mod files;
+mod gallery;
+mod images;
+mod open;
+mod thumbnails;
+
+#[derive(Clone, Default)]
+pub struct Options {
+    pub media_root: PathBuf,
+    pub thumbnail_cache: Option<PathBuf>,
+    pub open_file: Option<String>,
+    pub open_path: Option<String>,
+    pub transcription_enabled: bool,
+}
+
+pub fn router(db: Database) -> Router {
+    let setting = |name| {
+        ta_config::environment::var(name)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    router_with_options(
+        db,
+        Options {
+            media_root: PathBuf::from(
+                ta_config::environment::var_os("BACKUP_PATH")
+                    .unwrap_or_else(|| "/data/backups".into()),
+            )
+            .join("media"),
+            thumbnail_cache: setting("THUMBNAIL_CACHE_DIR").map(Into::into),
+            open_file: setting("MEDIA_OPEN_CMD"),
+            open_path: setting("MEDIA_OPEN_PATH_CMD"),
+            transcription_enabled: setting("TRANSCRIPTION_ENABLED")
+                .is_none_or(|s| matches!(s.to_lowercase().as_str(), "true" | "1" | "yes" | "on")),
+        },
+    )
+}
+
+pub fn router_with_options(db: Database, options: Options) -> Router {
+    let root = options
+        .media_root
+        .canonicalize()
+        .ok()
+        .filter(|p| p.is_dir());
+    let thumbs = thumbnails::Cache::new(root.as_deref(), options.thumbnail_cache.as_deref());
+    Router::new()
+        .route("/media/{chat_ref}/{media_key}", get(media))
+        .route(
+            "/media/thumb/{size}/{chat_ref}/{media_key}",
+            get(thumbnails::thumbnail),
+        )
+        .route("/media/avatar/{chat_ref}", get(images::avatar))
+        .route("/media/avatar/{chat_ref}/{message_id}", get(images::sender))
+        .route("/api/chats/{chat_ref}/avatars", get(images::history))
+        .route("/media/emoji/{document_id}", get(images::emoji))
+        .route("/api/custom-emoji", get(images::emoji_info))
+        .route("/api/chats/{chat_ref}/media", get(gallery::page))
+        .route("/api/chats/{chat_ref}/media/counts", get(gallery::counts))
+        .route("/media/open/{chat_ref}/{media_key}", post(open::file))
+        .route(
+            "/media/open-path/{chat_ref}/{media_key}",
+            post(open::folder),
+        )
+        .with_state(Arc::new(App {
+            db,
+            options,
+            root,
+            thumbs,
+            senders: images::Senders::default(),
+        }))
+}
+
+struct App {
+    db: Database,
+    options: Options,
+    root: Option<PathBuf>,
+    thumbs: thumbnails::Cache,
+    senders: images::Senders,
+}
+type Shared = Arc<App>;
+type Result<T> = std::result::Result<T, Error>;
+type Args = HashMap<String, String>;
+
+struct Error(StatusCode, Value);
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"detail":self.1}))).into_response()
+    }
+}
+impl From<sqlx::Error> for Error {
+    fn from(e: sqlx::Error) -> Self {
+        use sqlx::Error::*;
+        match e {
+            Io(_) | PoolTimedOut | PoolClosed | WorkerCrashed => Error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!("Database temporarily unavailable"),
+            ),
+            _ => Error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!("Internal server error"),
+            ),
+        }
+    }
+}
+fn missing(what: &str) -> Error {
+    Error(StatusCode::NOT_FOUND, json!(what))
+}
+fn no_file() -> Error {
+    missing("File not found")
+}
+fn forbidden(what: &str) -> Error {
+    Error(StatusCode::FORBIDDEN, json!(what))
+}
+
+fn integer(loc: &str, name: &str, raw: &str) -> Result<i64> {
+    raw.trim().parse().map_err(|_|Error(StatusCode::UNPROCESSABLE_ENTITY,json!([{
+        "type":"int_parsing","loc":[loc,name],"msg":"Input should be a valid integer, unable to parse string as an integer","input":raw
+    }])))
+}
+fn iso(time: NaiveDateTime) -> String {
+    time.format(if time.and_utc().timestamp_subsec_micros() == 0 {
+        "%Y-%m-%dT%H:%M:%S"
+    } else {
+        "%Y-%m-%dT%H:%M:%S%.6f"
+    })
+    .to_string()
+}
+struct Chat {
+    account: i64,
+    id: i64,
+    kind: String,
+}
+struct Media {
+    path: Option<String>,
+    name: Option<String>,
+}
+
+fn parse_key(key: &str) -> Option<(i64, &str)> {
+    let (id, kind) = key.split_once('_')?;
+    if kind.is_empty() {
+        return None;
+    }
+    Some((id.trim().parse().ok()?, kind))
+}
+fn digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+impl App {
+    async fn chat(&self, user: &Principal, reference: &str) -> Result<Chat> {
+        let row = with_pool!(self.db, |pool| sqlx::query_as::<_, (i64, i64, String)>(
+            "SELECT CAST(account_id AS BIGINT), id, type FROM chats WHERE ref=$1"
+        )
+        .bind(reference)
+        .fetch_optional(pool)
+        .await)?;
+        let (account, id, kind) = row
+            .filter(|(a, id, _)| user.scope.allows(*a, *id, reference))
+            .ok_or_else(|| missing("Chat not found"))?;
+        Ok(Chat { account, id, kind })
+    }
+    fn root(&self) -> Result<&Path> {
+        self.root
+            .as_deref()
+            .ok_or_else(|| missing("Media directory not configured"))
+    }
+    fn download_root(&self, user: &Principal) -> Result<&Path> {
+        let root = self.root()?;
+        if user.no_download {
+            return Err(forbidden("Downloads disabled for this account"));
+        }
+        Ok(root)
+    }
+    async fn row(&self, chat: &Chat, key: &str) -> Result<Media> {
+        let (id, kind) = parse_key(key).ok_or_else(no_file)?;
+        let version = kind
+            .strip_prefix('v')
+            .filter(|s| s.len() <= 9 && !s.starts_with('0') && digits(s))
+            .and_then(|s| s.parse::<i64>().ok());
+        let row: Option<(Option<String>, Option<String>)> = if let Some(number) = version {
+            with_pool!(self.db, |pool| sqlx::query_as(
+                "SELECT file_path,file_name FROM media_versions
+                WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 ORDER BY id LIMIT 1 OFFSET $4"
+            )
+            .bind(chat.account)
+            .bind(chat.id)
+            .bind(id)
+            .bind(number - 1)
+            .fetch_optional(pool)
+            .await)?
+        } else {
+            with_pool!(self.db, |pool| sqlx::query_as(
+                "SELECT file_path,file_name FROM media
+                WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND type=$4
+                ORDER BY downloaded DESC,id LIMIT 1"
+            )
+            .bind(chat.account)
+            .bind(chat.id)
+            .bind(id)
+            .bind(kind)
+            .fetch_optional(pool)
+            .await)?
+        };
+        let (path, name) = row.ok_or_else(no_file)?;
+        Ok(Media { path, name })
+    }
+}
+
+async fn media(
+    State(app): State<Shared>,
+    Extension(user): Extension<Principal>,
+    Params((reference, key)): Params<(String, String)>,
+    Query(args): Query<Args>,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let chat = app.chat(&user, &reference).await?;
+    let download = args
+        .get("download")
+        .map(|v| integer("query", "download", v))
+        .transpose()?
+        .unwrap_or(0);
+    let root = app.download_root(&user)?;
+    let row = app.row(&chat, &key).await?;
+    let path = files::resolve(root, row.path.as_deref())
+        .await
+        .ok_or_else(no_file)?;
+    let mime = files::inline(&path);
+    let disposition = if download != 0 || mime.is_none() {
+        let name = row
+            .name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| path.file_name()?.to_str())
+            .ok_or_else(no_file)?;
+        Some(files::attachment(name))
+    } else {
+        None
+    };
+    files::serve(
+        &path,
+        &headers,
+        mime.unwrap_or("application/octet-stream"),
+        disposition,
+        files::PRIVATE,
+    )
+    .await
+}

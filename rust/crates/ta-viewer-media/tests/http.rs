@@ -1,0 +1,413 @@
+use axum::{
+    Extension, Router,
+    body::{Body, Bytes, to_bytes},
+    http::{HeaderMap, Request},
+};
+use serde_json::{Value, json};
+use std::{fs, path::Path};
+use ta_db::Database;
+use ta_scope::{ChatScope, Principal};
+use ta_viewer_media::{Options, router_with_options};
+use tower::ServiceExt;
+
+const SEED: &str = r#"
+INSERT INTO accounts (id,label) VALUES (2,'other');
+INSERT INTO chats (account_id,id,ref,type,last_synced_message_id,avatar_photo_id)
+ VALUES (1,7,'room','private',0,4),(2,7,'other','private',0,8),(1,9,'third','private',0,NULL);
+INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+ VALUES (1,7,1,7,'2024-01-02 12:00:00','a caption',0,0),
+ (1,7,2,7,'2024-01-02 12:01:00','next',0,0),
+ (2,7,1,7,'2024-01-02 12:02:00','other',0,0),
+ (1,9,1,9,'2024-01-02 12:03:00','unrelated',0,0);
+INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,file_name,downloaded,content_hash)
+ VALUES (1,7,1,'import_7_1','photo','7/photo.png','import_7_1_a name.png',1,NULL),
+ (1,7,1,'voice_v2','voice','C:\old\media\7\sound.ogg','20_sound.ogg',1,'match'),
+ (1,7,1,'doc','document','7/unsafe.svg','10_unsafe.svg',1,NULL),
+ (1,7,2,'later','photo','7/photo.png','7_photo.png',1,NULL),
+ (1,7,1,'bad','bad','7/../outside.jpg',NULL,0,NULL),
+ (1,7,1,'link','link','7/link.jpg',NULL,0,NULL),
+ (1,7,1,'legacy','video_note','19/legacy.mp4',NULL,0,NULL),
+ (1,7,1,'absent','file',NULL,NULL,0,NULL),
+ (2,7,1,'import_7_1','photo','7/other.png',NULL,1,NULL),
+ (1,9,1,'third','sticker','7/other.png',NULL,1,NULL);
+INSERT INTO media_versions (account_id,chat_id,message_id,media_id,file_path,downloaded,date,captured_at)
+ VALUES (2,7,1,'old','7/other.png',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+ (1,7,1,'old','7/old.png',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+INSERT INTO avatar_history (account_id,chat_id,photo_id,seen_at)
+ VALUES (1,7,1,'2024-01-02 12:00:00'),(1,7,3,'2024-01-03 12:00:00'),
+ (2,7,8,'2024-01-04 12:00:00'),(1,9,NULL,'2024-01-05 12:00:00');
+INSERT INTO custom_emoji (document_id,file_name,downloaded,alt,text_color)
+ VALUES (8,'8.webp',1,'ok',1),(9,'8.webp',1,NULL,0),(9007199254740993,'9007199254740993.tgs',1,NULL,0);
+INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at,text,idempotency_key,segments)
+ VALUES (2,'voice_v2','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'hidden','match',NULL),
+ (1,'twin','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'spoken','match','[{"speaker":"s0","text":"a"},{"speaker":"s1","text":"b"}]');
+"#;
+
+fn fixtures(root: &Path) {
+    for dir in ["7", "-19", "avatars/users", "_emoji", ".thumbs/400/19"] {
+        fs::create_dir_all(root.join(dir)).unwrap()
+    }
+    let image = image::RgbImage::from_pixel(640, 240, image::Rgb([11, 90, 123]));
+    for name in [
+        "7/photo.png",
+        "avatars/users/7_4.jpg",
+        "_emoji/8.webp",
+        ".thumbs/400/19/legacy.webp",
+    ] {
+        image.save(root.join(name)).unwrap()
+    }
+    for (name, data) in [
+        ("7/sound.ogg", "0123456789"),
+        ("7/old.png", "earlier"),
+        ("7/other.png", "other"),
+        ("7/unsafe.svg", "<svg/>"),
+        ("avatars/users/7_1.jpg", "previous"),
+        ("avatars/users/7_8.jpg", "other avatar"),
+        ("avatars/users/9.jpg", "removed"),
+        ("-19/legacy.mp4", "legacy"),
+    ] {
+        fs::write(root.join(name), data).unwrap()
+    }
+    #[cfg(unix)]
+    {
+        let outside = root.parent().unwrap().join("outside.jpg");
+        fs::write(&outside, "outside").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("7/link.jpg")).unwrap();
+    }
+}
+fn client(app: &Router, role: &str, restricted: bool, refs: &str) -> Router {
+    app.clone().layer(Extension(Principal {
+        username: "sample".to_string(),
+        role: role.to_string(),
+        no_download: restricted,
+        scope: ChatScope::from_columns([], Some("[1]"), Some(refs), false),
+    }))
+}
+async fn request(
+    app: &Router,
+    url: &str,
+    headers: &[(&str, &str)],
+    status: u16,
+) -> (HeaderMap, Bytes) {
+    let mut req = Request::builder()
+        .uri(url)
+        .method(if url.starts_with("/media/open") {
+            "POST"
+        } else {
+            "GET"
+        });
+    for (name, value) in headers {
+        req = req.header(*name, *value)
+    }
+    let response = app
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), status, "{url}");
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, 2_000_000).await.unwrap();
+    if let Some(len) = parts.headers.get("content-length") {
+        assert_eq!(len.to_str().unwrap().parse::<usize>().unwrap(), bytes.len())
+    }
+    (parts.headers, bytes)
+}
+async fn get(app: &Router, url: &str) -> Bytes {
+    request(app, url, &[], 200).await.1
+}
+async fn data(app: &Router, url: &str) -> Value {
+    serde_json::from_slice(&get(app, url).await).unwrap()
+}
+
+async fn files(app: &Router, restricted: &Router) {
+    let url = "/media/room/1_voice";
+    let (headers, bytes) = request(app, url, &[], 200).await;
+    assert_eq!(bytes, "0123456789");
+    assert_eq!(headers["cache-control"], "private, no-cache");
+    assert_eq!(headers["content-type"], "audio/ogg");
+    assert!(!headers.contains_key("content-disposition"));
+    let tag = headers["etag"].to_str().unwrap();
+    let time = headers["last-modified"].to_str().unwrap();
+    for (header, value) in [
+        ("if-none-match", format!("W/{tag}")),
+        ("if-modified-since", time.to_string()),
+    ] {
+        let (h, b) = request(app, url, &[(header, &value)], 304).await;
+        assert_eq!(h["etag"], tag);
+        assert!(b.is_empty())
+    }
+    request(
+        app,
+        url,
+        &[("if-none-match", "bad"), ("if-modified-since", time)],
+        200,
+    )
+    .await;
+    let (partial, bytes) =
+        request(app, url, &[("range", "bytes=2-5"), ("if-range", tag)], 206).await;
+    assert_eq!(bytes, "2345");
+    assert_eq!(partial["content-range"], "bytes 2-5/10");
+    assert_eq!(
+        request(app, url, &[("range", "bytes=-2")], 206).await.1,
+        "89"
+    );
+    assert_eq!(
+        request(app, url, &[("range", "bytes=5-"), ("if-range", "bad")], 200)
+            .await
+            .1,
+        "0123456789"
+    );
+    let (h, b) = request(app, url, &[("range", "bytes=0-1,7-8")], 206).await;
+    assert!(
+        h["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("multipart/byteranges")
+    );
+    assert!(String::from_utf8_lossy(&b).contains("bytes 7-8/10"));
+    request(app, url, &[("range", "bytes=bad")], 400).await;
+    let (h, b) = request(app, url, &[("range", "bytes=15-20")], 416).await;
+    assert_eq!(h["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(h["content-range"], "bytes */10");
+    assert!(b.is_empty());
+    let excessive = format!("bytes={}", ["1-2"; 101].join(","));
+    request(app, url, &[("range", &excessive)], 200).await;
+    request(restricted, url, &[("if-none-match", "*")], 403).await;
+    request(restricted, "/media/thumb/320/room/1_photo", &[], 403).await;
+    let (h, _) = request(app, "/media/room/1_photo?download=1", &[], 200).await;
+    assert_eq!(
+        h["content-disposition"],
+        "attachment; filename*=utf-8''a%20name.png"
+    );
+    let (h, _) = request(app, "/media/room/1_document", &[], 200).await;
+    assert_eq!(h["content-type"], "application/octet-stream");
+    assert_eq!(
+        h["content-disposition"],
+        "attachment; filename=\"unsafe.svg\""
+    );
+    assert_eq!(get(app, "/media/room/1_v1").await, "earlier");
+    assert_eq!(get(app, "/media/room/1_video_note").await, "legacy");
+    for key in [
+        "1_v2",
+        "1_v01",
+        "1_file",
+        "1_bad",
+        "1_link",
+        "1_sticker",
+        "oops",
+    ] {
+        request(app, &format!("/media/room/{key}"), &[], 404).await;
+    }
+    request(app, "/media/room/1_photo?download=invalid", &[], 422).await;
+    request(app, "/media/thumb/111/room/1_photo", &[], 404).await;
+    let (a, b) = tokio::join!(
+        get(app, "/media/thumb/200/room/1_photo"),
+        get(app, "/media/thumb/400/room/1_photo")
+    );
+    assert_eq!(a, b);
+    assert_eq!(a, get(app, "/media/thumb/320/room/1_photo").await);
+    let thumb = image::load_from_memory_with_format(&a, image::ImageFormat::WebP).unwrap();
+    assert_eq!((thumb.width(), thumb.height()), (320, 120));
+    let still = get(app, "/media/thumb/320/room/1_video_note").await;
+    assert_eq!(still, a);
+}
+
+async fn images(app: &Router) {
+    let avatar = get(app, "/media/avatar/room").await;
+    assert_eq!(avatar, get(app, "/media/avatar/room/1").await);
+    assert!(avatar.starts_with(&[255, 216]));
+    assert_eq!(get(app, "/media/avatar/room?photo_id=1").await, "previous");
+    request(app, "/media/avatar/room?photo_id=8", &[], 404).await;
+    request(app, "/media/avatar/third", &[], 404).await;
+    let history = data(app, "/api/chats/room/avatars").await;
+    assert_eq!(
+        history[0],
+        json!({"photo_id":3,"url":"/media/avatar/room?photo_id=3","available":false,"seen_at":"2024-01-03T12:00:00"})
+    );
+    assert_eq!(history[1]["available"], true);
+    let meta = data(app, "/api/custom-emoji?ids=8,9,12,9007199254740993").await;
+    assert_eq!(
+        meta["8"],
+        json!({"kind":"image","ready":true,"alt":"ok","text_color":true})
+    );
+    assert_eq!(meta["9"]["ready"], false);
+    assert!(meta.get("12").is_none());
+    assert_eq!(meta["9007199254740993"]["kind"], "tgs");
+    assert_eq!(
+        request(app, "/media/emoji/8", &[], 200).await.0["cache-control"],
+        "private, max-age=31536000, immutable"
+    );
+    request(app, "/media/emoji/9", &[], 404).await;
+    request(app, "/api/custom-emoji?ids=0", &[], 400).await;
+    request(app, "/api/custom-emoji", &[], 422).await;
+}
+
+async fn gallery(app: &Router, restricted: &Router) {
+    assert_eq!(
+        data(app, "/api/chats/room/media/counts").await,
+        json!({"document":1,"voice":1,"photo":2})
+    );
+    let first = data(app, "/api/chats/room/media?limit=1").await;
+    assert_eq!(first["has_more"], true);
+    assert_eq!(first["items"][0]["id"], "2_photo");
+    let next = data(app, "/api/chats/room/media?before_id=2_photo").await;
+    let voice = &next["items"][0];
+    assert_eq!(voice["media_url"], "/media/room/1_voice?v=2");
+    assert_eq!(voice["transcript"]["text"], "spoken");
+    assert_eq!(voice["transcript"]["turns"][1]["speaker"], 2);
+    let after = data(app, "/api/chats/room/media?after_id=1_photo&types=photo").await;
+    assert_eq!(
+        after["items"][0]["thumb_url"],
+        "/media/thumb/320/room/2_photo"
+    );
+    for bad in ["1_sticker", "bad"] {
+        assert_eq!(
+            data(app, &format!("/api/chats/room/media?before_id={bad}")).await,
+            json!({"items":[],"has_more":false})
+        )
+    }
+    request(
+        app,
+        "/api/chats/room/media?before_id=a&after_id=b",
+        &[],
+        400,
+    )
+    .await;
+    request(app, "/api/chats/room/media?limit=201", &[], 422).await;
+    let hidden = data(restricted, "/api/chats/room/media").await;
+    for row in hidden["items"].as_array().unwrap() {
+        assert!(row["thumb_url"].is_null());
+        for key in ["file_path", "media_url", "transcript", "transcripts"] {
+            assert!(row.get(key).is_none())
+        }
+    }
+}
+
+async fn exercise(db: Database) {
+    db.migrate().await.unwrap();
+    match &db {
+        Database::Sqlite(pool) => {
+            sqlx::raw_sql(SEED).execute(pool).await.unwrap();
+        }
+        Database::Postgres(pool) => {
+            sqlx::raw_sql(SEED).execute(pool).await.unwrap();
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("media");
+    fixtures(&root);
+    let router = router_with_options(
+        db.clone(),
+        Options {
+            media_root: root,
+            transcription_enabled: true,
+            open_file: Some("test -f %PATH%".into()),
+            open_path: Some("test -d %DIR%".into()),
+            ..Options::default()
+        },
+    );
+    let refs = r#"["room","third","other"]"#;
+    let app = client(&router, "master", false, refs);
+    let restricted = client(&router, "viewer", true, refs);
+    files(&app, &restricted).await;
+    images(&restricted).await;
+    gallery(&app, &restricted).await;
+    for url in [
+        "/media/other/1_photo",
+        "/media/avatar/other",
+        "/api/chats/other/media",
+        "/media/unknown/1_photo",
+    ] {
+        let body = request(&app, url, &[("if-none-match", "*")], 404).await.1;
+        assert_eq!(body, r#"{"detail":"Chat not found"}"#)
+    }
+    let denied = client(&router, "viewer", false, "broken");
+    request(&denied, "/media/emoji/8", &[], 403).await;
+    request(&denied, "/api/custom-emoji?ids=8", &[], 403).await;
+    request(&denied, "/media/room/1_photo", &[], 404).await;
+    request(&restricted, "/media/open/room/1_photo", &[], 403).await;
+    request(
+        &app,
+        "/media/open/room/1_photo",
+        &[("x-viewer-only", "TRUE")],
+        403,
+    )
+    .await;
+    request(&app, "/media/open/room/1_document", &[], 415).await;
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            data(&app, "/media/open/room/1_photo").await,
+            json!({"ok":true})
+        );
+        assert_eq!(
+            data(&app, "/media/open-path/room/1_document").await,
+            json!({"ok":true})
+        );
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_http() {
+    exercise(Database::connect("sqlite::memory:").await.unwrap()).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires local initdb and pg_ctl binaries, no external database"]
+async fn postgres_http() {
+    use std::process::Command;
+    struct Cluster(tempfile::TempDir);
+    impl Drop for Cluster {
+        fn drop(&mut self) {
+            let _ = Command::new("pg_ctl")
+                .arg("-D")
+                .arg(self.0.path().join("data"))
+                .args(["-m", "immediate", "-w", "stop"])
+                .output();
+        }
+    }
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tmp.path().join("data");
+    assert!(
+        Command::new("initdb")
+            .arg("-D")
+            .arg(&dir)
+            .args([
+                "-U",
+                "fixture",
+                "-A",
+                "trust",
+                "--no-sync",
+                "--no-locale",
+                "-E",
+                "UTF8"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let flags = format!("-F -k {} -h ''", tmp.path().display());
+    assert!(
+        Command::new("pg_ctl")
+            .arg("-D")
+            .arg(&dir)
+            .arg("-l")
+            .arg(tmp.path().join("log"))
+            .arg("-o")
+            .arg(flags)
+            .args(["-w", "start"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let cluster = Cluster(tmp);
+    let url = format!(
+        "postgresql:///postgres?host={}&user=fixture",
+        cluster.0.path().display()
+    );
+    exercise(Database::connect(&url).await.unwrap()).await;
+}

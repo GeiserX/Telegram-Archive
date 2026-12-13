@@ -1,0 +1,481 @@
+use super::*;
+use axum::{body::to_bytes, http::Request};
+use serde_json::Value;
+use std::{fs, path::Path as FilePath, process::Command};
+use ta_scope::ChatScope;
+use tower::ServiceExt;
+
+const SEED: &str = r#"
+INSERT INTO accounts(id,label) VALUES(2,'second');
+INSERT INTO chats(account_id,id,ref,type,title,last_synced_message_id,phone) VALUES
+ (1,-7,'other','private','Other',0,'hidden'),
+ (2,-7,'mine','private','Café Room!',0,'hidden'),
+ (2,-8,'sibling','private','Sibling',0,'hidden');
+INSERT INTO users(id,first_name,last_name,username,is_bot) VALUES(4,'Test','Sender','handle',0);
+INSERT INTO users(id,is_bot) VALUES(5,0),(6,0);
+INSERT INTO messages(account_id,chat_id,id,sender_id,sender_name,date,text,is_outgoing,is_pinned,created_at,raw_data) VALUES
+ (1,-7,1,NULL,NULL,'2025-02-01 12:00:00','hidden',0,0,'2025-02-01 12:00:00',NULL),
+ (1,-7,2,NULL,NULL,'2025-02-01 12:00:00','hidden',0,0,'2025-02-01 12:00:00',NULL),
+ (2,-8,1,NULL,NULL,'2025-02-01 12:00:00','hidden',0,0,'2025-02-01 12:00:00',NULL),
+ (2,-7,2,4,NULL,'2025-02-01 12:00:00.123400','second',0,0,'2025-02-01 12:00:00',NULL),
+ (2,-7,1,4,'  Former  ','2025-02-01 12:00:00.123400','first & last',1,1,'2025-02-01 12:00:00','{"geo":{"lat":1},"private":"hidden"}'),
+ (2,-7,3,NULL,NULL,'2025-02-02 00:00:00','later',0,0,'2025-02-02 00:00:00',NULL);
+UPDATE messages SET edit_hide=1,is_deleted=1,deleted_at='2025-02-02 12:00:00' WHERE id=1;
+INSERT INTO media(account_id,chat_id,message_id,id,type,file_name,file_path,downloaded) VALUES
+ (1,-7,1,'current','video','hidden','hidden',1),
+ (2,-8,1,'other','video','hidden','hidden',1),
+ (2,-7,1,'pending','photo','pending.jpg','hidden',0),
+ (2,-7,1,'current','video','clip.mp4','-7/clip.mp4',1),
+ (2,-7,1,'unsafe','photo','unsafe.jpg','../outside.jpg',1);
+INSERT INTO message_versions(account_id,chat_id,message_id,date,change_hash,text,entities,captured_at) VALUES
+ (1,-7,1,'2025-02-01 12:00:00','other','hidden',NULL,'2025-03-10 00:00:00'),
+ (2,-7,1,'2025-02-01 12:00:00','old','draft','[]','2025-02-01 12:01:00'),
+ (2,-7,1,'2025-02-01 12:00:00','new','revised','[{"type":"bold"}]','2025-02-01 12:03:00');
+INSERT INTO media_versions(account_id,chat_id,message_id,media_id,date,captured_at,downloaded,file_path) VALUES
+ (2,-7,1,'before','2025-01-01 00:00:00','2025-01-01 00:00:01',1,'hidden'),
+ (2,-7,1,'prior','2025-02-01 12:00:00','2025-02-01 12:03:00',1,'hidden');
+INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at,text,words,diarize,copied_from_id) VALUES
+ (2,'prior','done','2025-02-01 12:00:00','2025-02-01 12:00:00','older','bad',NULL,22),
+ (2,'current','done','2025-02-01 12:01:00','2025-02-01 12:01:00','newest','[1]',TRUE,22),
+ (1,'current','done','2025-02-01 12:01:00','2025-02-01 12:01:00','hidden','[]',NULL,NULL);
+INSERT INTO message_snapshots(account_id,chat_id,message_id,kind,payload,observed_at) VALUES
+ (2,-7,1,'poll','{"votes":4}','2025-02-10 00:00:00'),
+ (2,-8,1,'poll','{"hidden":true}','2025-03-10 00:00:00');
+INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,observed_at) VALUES
+ (2,-7,1,'👍',3,'2025-02-01 12:00:00'),
+ (1,-7,2,'hidden',3,'2025-02-10 00:00:00');
+INSERT INTO reactions(account_id,chat_id,message_id,emoji,user_id,count,removed_at) VALUES
+ (2,-7,1,'👍',4,2,NULL),(2,-7,1,'👍',5,3,NULL),(2,-7,1,'gone',6,1,'2025-02-01 12:01:00');
+"#;
+
+async fn seed(db: &Database) {
+    db.migrate().await.unwrap();
+    match db {
+        Database::Sqlite(pool) => {
+            sqlx::raw_sql(SEED).execute(pool).await.unwrap();
+        }
+        Database::Postgres(pool) => {
+            sqlx::raw_sql(SEED).execute(pool).await.unwrap();
+        }
+    }
+}
+
+fn viewer() -> Principal {
+    Principal {
+        username: "reader".into(),
+        role: "viewer".into(),
+        no_download: false,
+        scope: ChatScope::from_columns([], Some("[2]"), Some(r#"["mine"]"#), false),
+    }
+}
+
+fn app(db: &Database, root: &FilePath) -> Router {
+    routes(
+        db.clone(),
+        media::Settings {
+            root: root.join("media"),
+            cache: Some(root.join("thumbs")),
+            timezone: jiff::tz::TimeZone::UTC,
+        },
+    )
+}
+
+async fn request(app: &Router, path: &str) -> Response {
+    app.clone()
+        .oneshot(
+            Request::get(format!("/api/chats/{path}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn bytes(response: Response) -> Bytes {
+    to_bytes(response.into_body(), 8 * ta_export::CHUNK)
+        .await
+        .unwrap()
+}
+
+async fn json_body(response: Response) -> Value {
+    serde_json::from_slice(&bytes(response).await).unwrap()
+}
+
+#[tokio::test]
+async fn errors_and_precedence() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let router = app(&db, FilePath::new("unused"));
+    assert_eq!(request(&router, "mine/export").await.status(), 401);
+    let allowed = router.clone().layer(Extension(viewer()));
+    let failure = request(&allowed, "mine/export").await;
+    assert_eq!(failure.status(), 500);
+    assert_eq!(
+        json_body(failure).await,
+        json!({"detail":"Internal server error"})
+    );
+    seed(&db).await;
+    for scope in [
+        ChatScope::from_columns([], Some("[1]"), None, false),
+        ChatScope::from_columns([], None, Some("[]"), false),
+        ChatScope::from_columns([], Some("malformed"), None, false),
+        ChatScope::from_columns([-8], None, None, false),
+    ] {
+        let restricted = router
+            .clone()
+            .layer(Extension(Principal { scope, ..viewer() }));
+        assert_eq!(request(&restricted, "mine/export").await.status(), 404);
+    }
+    let blocked = router.layer(Extension(Principal {
+        no_download: true,
+        ..viewer()
+    }));
+    for path in [
+        "missing/export",
+        "other/export",
+        "sibling/export",
+        "Mine/export",
+        "other/export?format=bad",
+    ] {
+        let response = request(&blocked, path).await;
+        assert_eq!(response.status(), 404);
+        assert_eq!(
+            json_body(response).await,
+            json!({"detail":"Chat not found"})
+        );
+    }
+    let denied = request(&blocked, "mine/export?format=bad").await;
+    assert_eq!(denied.status(), 403);
+    assert_eq!(
+        json_body(denied).await,
+        json!({"detail":"Downloads disabled for this account"})
+    );
+    for (options, detail) in [
+        (
+            "media=",
+            "media, max_file_mb and players apply to format=html only",
+        ),
+        ("format=HTML", "Invalid format. Use json or html."),
+        (
+            "format=html&max_file_mb=0",
+            "max_file_mb must be a whole number from 1 to 3900",
+        ),
+        ("format=html&players=0", "players must be true or false"),
+        (
+            "format=html&media=audio",
+            "Unknown media type 'audio'. Use any of: photo, video, voice, video_note, gif, sticker, file",
+        ),
+        ("from=bad", "Invalid from date. Use ISO 8601."),
+        (
+            "to=2025-01-01&from=2025-01-02",
+            "'from' must be before 'to'",
+        ),
+        (
+            "changed_since=",
+            "Invalid changed_since timestamp. Use ISO 8601.",
+        ),
+    ] {
+        let response = request(&allowed, &format!("mine/export?{options}")).await;
+        assert_eq!(response.status(), 400);
+        assert_eq!(json_body(response).await, json!({"detail":detail}));
+    }
+    db.close().await;
+    assert_eq!(request(&allowed, "mine/export").await.status(), 503);
+}
+
+async fn exercise(db: Database) {
+    seed(&db).await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let router = app(&db, root).layer(Extension(viewer()));
+    let response = request(
+        &router,
+        "mine/export?from=2025-02-01T13:00:00.123400%2B01:00&to=2025-02-01",
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/json; charset=utf-8"
+    );
+    assert_eq!(
+        response.headers()["content-disposition"],
+        "attachment; filename*=UTF-8''Caf%C3%A9%20Room_export.json"
+    );
+    assert_eq!(response.headers()["cache-control"], "private, no-store");
+    assert!(!response.headers().contains_key("content-length"));
+    let body = bytes(response).await;
+    let text = std::str::from_utf8(&body).unwrap();
+    for field in [
+        "hidden",
+        "file_path",
+        "downloaded",
+        "copied_from_id",
+        "reply_to_text",
+        "raw_data",
+        "is_pinned",
+    ] {
+        assert!(!text.contains(field), "{field}");
+    }
+    let data: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        data["chat"],
+        json!({"id":-7,"ref":"mine","type":"private","title":"Café Room!","username":null})
+    );
+    let rows = data["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], 1);
+    assert_eq!(rows[0]["date"], "2025-02-01T12:00:00.123400");
+    assert_eq!(
+        rows[0]["sender"],
+        json!({"name":"Former","username":"handle"})
+    );
+    assert_eq!(rows[1]["sender"]["name"], "Test Sender");
+    assert_eq!(rows[0]["is_deleted"], true);
+    assert_eq!(rows[0]["is_outgoing"], true);
+    assert_eq!(rows[0]["edit_hide"], 1);
+    assert_eq!(rows[0]["media_payload"], json!({"geo":{"lat":1}}));
+    assert_eq!(rows[0]["media"][0]["media_id"], "current");
+    assert_eq!(rows[0]["media"][2]["media_id"], "pending");
+    let versions = &rows[0]["versions"];
+    assert_eq!(versions[0]["media_only"], true);
+    assert_eq!(versions[1]["media"], json!([]));
+    assert_eq!(versions[2]["media"][0]["media_id"], "prior");
+    assert_eq!(versions[2]["entities"][0]["type"], "bold");
+    let transcripts = &rows[0]["transcripts"];
+    assert_eq!(transcripts[0]["words"], json!([1]));
+    assert_eq!(transcripts[0]["diarize"], true);
+    assert_eq!(transcripts[1]["words"], json!([]));
+    assert_eq!(transcripts[1]["text"], "older");
+    assert_eq!(transcripts[1]["message_id"], 1);
+    assert_eq!(rows[0]["snapshots"][0]["payload"], json!({"votes":4}));
+    assert_eq!(rows[0]["reaction_history"][0]["count"], 3);
+    let delta = json_body(request(&router, "mine/export?changed_since=2025-02-10").await).await;
+    assert_eq!(delta["filters"]["changed_since"], "2025-02-10T00:00:00");
+    assert_eq!(delta["messages"], json!([rows[0]]));
+    let empty = json_body(request(&router, "mine/export?changed_since=2025-02-11").await).await;
+    assert_eq!(empty["messages"], json!([]));
+
+    fs::create_dir_all(root.join("media/-7")).unwrap();
+    fs::write(
+        root.join("media/-7/clip.mp4"),
+        vec![42; ta_export::CHUNK + 100],
+    )
+    .unwrap();
+    fs::write(root.join("outside.jpg"), "hidden").unwrap();
+    fs::create_dir_all(root.join("thumbs/320/-7")).unwrap();
+    fs::write(root.join("thumbs/320/-7/clip.mp4.webp"), "cached").unwrap();
+    let response = request(&router, "mine/export?format=html&media=video,photo").await;
+    assert_eq!(response.headers()["content-type"], "application/zip");
+    assert_eq!(
+        response.headers()["content-disposition"],
+        "attachment; filename*=UTF-8''Caf%C3%A9%20Room_export.zip"
+    );
+    assert_eq!(response.headers()["cache-control"], "private, no-store");
+    let archive = root.join("archive.zip");
+    fs::write(&archive, bytes(response).await).unwrap();
+    let read = |entry: &str| {
+        let output = Command::new("unzip")
+            .arg("-p")
+            .arg(&archive)
+            .arg(format!("*/{entry}"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{entry}");
+        output.stdout
+    };
+    let html = String::from_utf8(read("messages.html")).unwrap();
+    let index = String::from_utf8(read("index.html")).unwrap();
+    assert!(index.contains(&format!(
+        " UTC by Telegram-Archive {}.</p>",
+        ta_export::APP_VERSION
+    )));
+    assert!(html.contains("👍 5"));
+    assert!(html.contains("first &amp; last"));
+    assert!(!html.contains("hidden") && !html.contains("gone") && !html.contains("photos/1_2"));
+    assert_eq!(
+        read("video_files/1_1.mp4"),
+        vec![42; ta_export::CHUNK + 100]
+    );
+    assert_eq!(read("video_files/1_1_thumb.webp"), b"cached");
+
+    let limited = request(
+        &router,
+        "mine/export?format=html&media=video&max_file_mb=1&players=false",
+    )
+    .await;
+    fs::write(&archive, bytes(limited).await).unwrap();
+    let html = String::from_utf8(read("messages.html")).unwrap();
+    assert!(html.contains("Larger than the 1 MB limit of this export"));
+    assert!(!html.contains("video_files/"));
+
+    // SQLite archives can contain timestamps written with fewer than six
+    // fractional digits. The same instant must select the same rows.
+    if let Database::Sqlite(pool) = &db {
+        sqlx::query("UPDATE messages SET date='2025-02-01 12:00:00.1234' WHERE account_id=2 AND chat_id=-7 AND id=1")
+            .execute(pool).await.unwrap();
+    }
+    for (bound, count) in [("from", 3), ("to", 0)] {
+        let path = format!("mine/export?{bound}=2025-02-01T12:00:00.123400");
+        let rows = json_body(request(&router, &path).await).await;
+        assert_eq!(rows["messages"].as_array().unwrap().len(), count, "{bound}");
+    }
+    let more = "WITH RECURSIVE ids(n) AS (SELECT 4 UNION ALL SELECT n+1 FROM ids WHERE n<300)
+        INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+        SELECT 2,-7,n,'2025-02-03 00:00:00','page',0,0 FROM ids";
+    match &db {
+        Database::Sqlite(pool) => {
+            sqlx::query(more).execute(pool).await.unwrap();
+        }
+        Database::Postgres(pool) => {
+            sqlx::query(more).execute(pool).await.unwrap();
+        }
+    }
+    let all = json_body(request(&router, "mine/export?from=2025-02-01").await).await;
+    let ids: Vec<_> = all["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, (1..=300).collect::<Vec<_>>());
+    db.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_export() {
+    exercise(Database::connect("sqlite::memory:").await.unwrap()).await;
+}
+
+#[tokio::test]
+#[ignore = "requires initdb and pg_ctl on PATH for a disposable socket-only cluster"]
+async fn postgres_export() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let data = dir.path().join("db");
+    let socket = dir.path().to_str().unwrap();
+    assert!(
+        Command::new("initdb")
+            .arg("-D")
+            .arg(&data)
+            .args(["-U", "fixture", "-A", "trust", "--no-locale", "-E", "UTF8"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    struct Cluster(std::path::PathBuf);
+    impl Drop for Cluster {
+        fn drop(&mut self) {
+            let _ = Command::new("pg_ctl")
+                .arg("-D")
+                .arg(&self.0)
+                .args(["-m", "fast", "-w", "stop"])
+                .output();
+        }
+    }
+    assert!(
+        Command::new("pg_ctl")
+            .arg("-D")
+            .arg(&data)
+            .arg("-l")
+            .arg(dir.path().join("pg.log"))
+            .arg("-o")
+            .arg(format!("-h '' -k {socket}"))
+            .args(["-w", "start"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let _cluster = Cluster(data);
+    let db = Database::connect(&format!(
+        "postgresql:///postgres?host={socket}&user=fixture"
+    ))
+    .await
+    .unwrap();
+    exercise(db).await;
+}
+
+#[tokio::test]
+async fn late_failures_abort_body() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    seed(&db).await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::query("DROP TABLE message_snapshots")
+        .execute(pool)
+        .await
+        .unwrap();
+    let router = app(&db, FilePath::new("unused")).layer(Extension(viewer()));
+    for path in ["mine/export", "mine/export?format=html"] {
+        let response = request(&router, path).await;
+        assert_eq!(response.status(), 200);
+        assert!(
+            to_bytes(response.into_body(), ta_export::CHUNK)
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn bounded_writes_stop_on_disconnect() {
+    let (tx, mut rx) = mpsc::channel(2);
+    let writer = tokio::task::spawn_blocking(move || {
+        let mut output = Output(tx);
+        output.write_all(&vec![1; ta_export::CHUNK * 5])
+    });
+    assert_eq!(rx.recv().await.unwrap().len(), ta_export::CHUNK);
+    drop(rx);
+    assert_eq!(
+        writer.await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg for a synthetic video"]
+async fn generates_poster_on_cache_miss() {
+    use ta_export::media::MediaSource;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    fs::create_dir(root.join("-7")).unwrap();
+    let video = root.join("-7/fixture.mp4");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:s=64x64:d=2",
+                "-c:v",
+                "mpeg4"
+            ])
+            .arg(&video)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let poster = tokio::task::spawn_blocking(move || {
+        let settings = media::Settings {
+            root,
+            cache: None,
+            timezone: jiff::tz::TimeZone::UTC,
+        };
+        let mut files = media::Files(&settings);
+        let info = json!({"file_path":"-7/fixture.mp4"});
+        assert!(files.poster(&info, &video, false).unwrap().is_none());
+        files.poster(&info, &video, true).unwrap().unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(&poster[8..12], b"WEBP");
+}

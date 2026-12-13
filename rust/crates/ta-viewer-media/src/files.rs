@@ -1,0 +1,361 @@
+use super::*;
+use axum::{
+    body::{Body, Bytes},
+    http::header::*,
+};
+use md5::{Digest, Md5};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use std::{ops::Range, time::UNIX_EPOCH};
+use tokio::{
+    fs,
+    io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
+};
+
+pub(super) const PRIVATE: &str = "private, no-cache";
+const RESERVED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+pub(super) fn encode(s: &str) -> String {
+    utf8_percent_encode(s, RESERVED).to_string()
+}
+
+pub(super) fn relative(root: &Path, stored: &str) -> Option<PathBuf> {
+    let normalized = stored.replace('\\', "/");
+    let path = if normalized.starts_with('/')
+        || matches!(normalized.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..])
+    {
+        let prefix = format!("{}/", root.to_str()?.replace('\\', "/"));
+        let anchor = format!("/{}/", root.file_name()?.to_str()?);
+        normalized
+            .strip_prefix(&prefix)
+            .or_else(|| normalized.rsplit_once(&anchor).map(|(_, tail)| tail))?
+    } else {
+        &normalized
+    };
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\0')
+        || path.split('/').any(|s| s == "..")
+        || Path::new(path).has_root()
+    {
+        return None;
+    }
+    Some(path.into())
+}
+
+pub(super) async fn contained(root: &Path, path: &Path) -> Option<PathBuf> {
+    let resolved = fs::canonicalize(path).await.ok()?;
+    (resolved.starts_with(root) && fs::metadata(&resolved).await.ok()?.is_file())
+        .then_some(resolved)
+}
+
+pub(super) async fn resolve(root: &Path, stored: Option<&str>) -> Option<PathBuf> {
+    let relative = relative(root, stored?)?;
+    let candidate = root.join(&relative);
+    if fs::symlink_metadata(&candidate).await.is_ok() {
+        return contained(root, &candidate).await;
+    }
+    let (folder, tail) = relative.to_str()?.split_once('/')?;
+    let id = folder.parse::<i64>().ok()?;
+    const OFFSET: u64 = 1_000_000_000_000;
+    let raw = id.unsigned_abs();
+    let alternates = if id > 0 {
+        vec![format!("-{folder}"), format!("-{}", OFFSET + raw)]
+    } else if id < 0 {
+        vec![(if raw > OFFSET { raw - OFFSET } else { raw }).to_string()]
+    } else {
+        return None;
+    };
+    for alt in alternates {
+        if let Some(path) = contained(root, &root.join(alt).join(tail)).await {
+            return Some(path);
+        }
+    }
+    None
+}
+pub(super) fn inline(path: &Path) -> Option<&'static str> {
+    let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "tgs" => "application/x-tgsticker",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "opus" => "audio/opus",
+        "flac" => "audio/flac",
+        "m4a" => "audio/x-m4a",
+        "svg" | "svgz" => return None,
+        _ => mime_guess::from_path(path).first_raw()?,
+    };
+    (matches!(mime, "application/pdf" | "application/x-tgsticker")
+        || (mime != "image/svg+xml"
+            && matches!(mime.split_once('/')?.0, "image" | "video" | "audio")))
+    .then_some(mime)
+}
+
+fn display_name(name: &str) -> &str {
+    if let Some((id, tail)) = name.split_once('_') {
+        if digits(id) && !tail.is_empty() {
+            return tail;
+        }
+        if id == "import"
+            && let Some((chat, rest)) = tail.split_once('_')
+            && let Some((msg, file)) = rest.split_once('_')
+            && digits(chat.strip_prefix('-').unwrap_or(chat))
+            && digits(msg)
+            && !file.is_empty()
+        {
+            return file;
+        }
+    }
+    name
+}
+pub(super) fn attachment(name: &str) -> String {
+    let name = display_name(name);
+    let encoded = encode(name);
+    if encoded == name {
+        format!("attachment; filename=\"{name}\"")
+    } else {
+        format!("attachment; filename*=utf-8''{encoded}")
+    }
+}
+
+fn validators_match(headers: &HeaderMap, etag: &str, modified: &str) -> bool {
+    if let Some(tags) = headers.get(IF_NONE_MATCH) {
+        return tags.to_str().is_ok_and(|tags| {
+            tags.split(',').any(|tag| {
+                let tag = tag.trim().trim_start_matches("W/");
+                tag == "*" || tag == etag
+            })
+        });
+    }
+    let since = headers
+        .get(IF_MODIFIED_SINCE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| httpdate::parse_http_date(s).ok());
+    since.is_some_and(|since| httpdate::parse_http_date(modified).is_ok_and(|mtime| mtime <= since))
+}
+
+enum InvalidRange {
+    Malformed(&'static str),
+    Unsatisfiable,
+}
+
+fn ranges(value: &str, len: u64) -> std::result::Result<Vec<Range<u64>>, InvalidRange> {
+    use InvalidRange::*;
+    let (unit, parts) = value
+        .split_once('=')
+        .ok_or(Malformed("Malformed range header."))?;
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return Err(Malformed("Only support bytes range"));
+    }
+    let mut result = Vec::new();
+    for part in parts.split(',') {
+        let Some((start, end)) = part.split_once('-') else {
+            continue;
+        };
+        let range = match (start.trim(), end.trim()) {
+            ("", suffix) => suffix
+                .parse::<u64>()
+                .ok()
+                .map(|n| len.saturating_sub(n)..len),
+            (start, "") => start.parse::<u64>().ok().map(|n| n..len),
+            (start, end) => start
+                .parse::<u64>()
+                .ok()
+                .zip(end.parse::<u64>().ok())
+                .map(|(a, b)| a..b.saturating_add(1).min(len)),
+        };
+        if let Some(range) = range {
+            result.push(range);
+        }
+    }
+    if result.is_empty() {
+        return Err(Malformed("Range header: range must be requested"));
+    }
+    if result.iter().any(|range| range.start >= len) {
+        return Err(Unsatisfiable);
+    }
+    if result.iter().any(Range::is_empty) {
+        return Err(Malformed("Range header: start must be less than end"));
+    }
+    result.sort_unstable_by_key(|range| range.start);
+    let mut merged: Vec<Range<u64>> = Vec::new();
+    for range in result {
+        if let Some(last) = merged.last_mut()
+            && last.end >= range.start
+        {
+            last.end = last.end.max(range.end)
+        } else {
+            merged.push(range)
+        }
+    }
+    Ok(merged)
+}
+
+fn stream(
+    mut file: fs::File,
+    parts: Vec<(String, Range<u64>)>,
+    end: String,
+) -> impl futures_core::Stream<Item = std::io::Result<Bytes>> {
+    async_stream::try_stream! {
+        for (prefix, range) in parts {
+            if !prefix.is_empty() {
+                yield Bytes::from(prefix);
+            }
+            file.seek(SeekFrom::Start(range.start)).await?;
+            let mut left = range.end - range.start;
+            while left != 0 {
+                let mut buf = vec![0; left.min(65536) as usize];
+                file.read_exact(&mut buf).await?;
+                left -= buf.len() as u64;
+                yield Bytes::from(buf);
+            }
+        }
+        if !end.is_empty() {
+            yield Bytes::from(end);
+        }
+    }
+}
+
+pub(super) async fn serve(
+    path: &Path,
+    headers: &HeaderMap,
+    mime: &str,
+    disposition: Option<String>,
+    cache: &str,
+) -> Result<Response> {
+    let file = fs::File::open(path).await.map_err(|_| no_file())?;
+    let metadata = file.metadata().await.map_err(|_| no_file())?;
+    if !metadata.is_file() {
+        return Err(no_file());
+    }
+    let len = metadata.len();
+    let time = metadata.modified().unwrap_or(UNIX_EPOCH).max(UNIX_EPOCH);
+    let modified = httpdate::fmt_http_date(time);
+    // Starlette validators hash the decimal mtime (including ".0") and length.
+    let stamp = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    let etag = format!("\"{:x}\"", Md5::digest(format!("{stamp:?}-{len}")));
+    let mut response = Response::builder()
+        .header(CACHE_CONTROL, cache)
+        .header(ETAG, &etag);
+    let request_range = headers.get(RANGE).filter(|value| {
+        // Match Starlette's limit: ignore excessive range sets and send a full response.
+        value.as_bytes().iter().filter(|&&b| b == b',').count() < 100
+            && headers
+                .get(IF_RANGE)
+                .is_none_or(|h| h == &etag || h == &modified)
+    });
+    let mut parts = Vec::new();
+    let mut end = String::new();
+    let mut content_type = mime.to_string();
+    if let Some(value) = request_range {
+        let spans = match ranges(value.to_str().unwrap_or_default(), len) {
+            Err(InvalidRange::Malformed(msg)) => {
+                return Ok((StatusCode::BAD_REQUEST, msg).into_response());
+            }
+            Err(InvalidRange::Unsatisfiable) => {
+                return Ok((
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [(CONTENT_RANGE, format!("bytes */{len}"))],
+                    "",
+                )
+                    .into_response());
+            }
+            Ok(spans) => spans,
+        };
+        response = response.status(StatusCode::PARTIAL_CONTENT);
+        if spans.len() == 1 {
+            let span = &spans[0];
+            response = response.header(
+                CONTENT_RANGE,
+                format!("bytes {}-{}/{len}", span.start, span.end - 1),
+            );
+            parts.push((String::new(), span.clone()));
+        } else {
+            let mut random = [0u8; 13];
+            getrandom::fill(&mut random).map_err(|_| {
+                Error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!("Internal server error"),
+                )
+            })?;
+            let boundary = hex::encode(random);
+            content_type = format!("multipart/byteranges; boundary={boundary}");
+            for span in spans {
+                let separator = if parts.is_empty() { "" } else { "\r\n" };
+                let prefix = format!(
+                    "{separator}--{boundary}\r\nContent-Type: {mime}\r\nContent-Range: bytes {}-{}/{len}\r\n\r\n",
+                    span.start,
+                    span.end - 1
+                );
+                parts.push((prefix, span));
+            }
+            end = format!("\r\n--{boundary}--");
+        }
+    } else if validators_match(headers, &etag, &modified) {
+        return response
+            .status(StatusCode::NOT_MODIFIED)
+            .body(Body::empty())
+            .map_err(|_| no_file());
+    } else {
+        parts.push((String::new(), 0..len))
+    }
+    if let Some(value) = disposition {
+        response = response.header(CONTENT_DISPOSITION, value)
+    }
+    let total = parts
+        .iter()
+        .map(|(prefix, range)| prefix.len() as u64 + (range.end - range.start))
+        .sum::<u64>()
+        + end.len() as u64;
+    response
+        .header(ACCEPT_RANGES, "bytes")
+        .header(LAST_MODIFIED, modified)
+        .header(CONTENT_TYPE, content_type)
+        .header(CONTENT_LENGTH, total)
+        .body(Body::from_stream(stream(file, parts, end)))
+        .map_err(|_| no_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disposition_only_strips_one_prefix_and_encodes_untrusted_bytes() {
+        assert_eq!(
+            attachment("77_2026_report.pdf"),
+            "attachment; filename=\"2026_report.pdf\""
+        );
+        assert_eq!(
+            attachment("import_-7_2_été \".jpg"),
+            "attachment; filename*=utf-8''%C3%A9t%C3%A9%20%22.jpg"
+        );
+        assert_eq!(
+            attachment("10_a\r\nB: .bin"),
+            "attachment; filename*=utf-8''a%0D%0AB%3A%20.bin"
+        );
+        assert_eq!(attachment("45_"), "attachment; filename=\"45_\"");
+    }
+
+    #[test]
+    fn reject_traversal_and_rebase_moved_archives_lexically() {
+        let root = Path::new("/new/media");
+        for raw in [
+            "../x",
+            "/etc/x",
+            r"7\..\other",
+            "/new/media//absolute",
+            "/new/media/../x",
+            "",
+        ] {
+            assert!(relative(root, raw).is_none());
+        }
+        for raw in ["7/x", "/old/media/7/x", r"C:\old\media\7\x", r"7\x"] {
+            assert_eq!(relative(root, raw).as_deref(), Some(Path::new("7/x")));
+        }
+    }
+}
