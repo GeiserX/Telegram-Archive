@@ -258,6 +258,55 @@ async fn exact_token_and_session_revocation() {
     assert!(identity.refresh(&app).await.unwrap().is_none());
 }
 
+// A session minted from a token stays bound to that token id.
+// A label edit and link expiry leave the session alive, as on HTTP; only
+// revocation ends it. The legacy push owner lookup by minted name still
+// requires a live link.
+#[tokio::test]
+async fn exact_token_session_survives_label_edit_and_link_expiry() {
+    let (app, pool) = fixture().await;
+    sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
+       VALUES (1,'shared','a','x','operator','[]','[1]');
+       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ('mock','token:shared','token',1,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("cookie", "viewer_auth=mock".parse().unwrap());
+    let identity = access::Identity::new(
+        &app,
+        Principal {
+            role: "token".into(),
+            ..user("token:shared")
+        },
+        &headers,
+    );
+    let one = app.resolve("one").await.unwrap().unwrap();
+    let two = app.resolve("two").await.unwrap().unwrap();
+    sqlx::query("UPDATE viewer_tokens SET label='renamed' WHERE id=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let current = identity.refresh(&app).await.unwrap().unwrap();
+    assert!(current.allows(&one));
+    assert!(!current.allows(&two));
+    sqlx::query("UPDATE viewer_tokens SET label='shared', expires_at='2001-01-01 00:00:00'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let current = identity.refresh(&app).await.unwrap().unwrap();
+    assert!(current.allows(&one));
+    assert!(!app.owner_allows("token:shared", &one).await.unwrap());
+    sqlx::query("UPDATE viewer_tokens SET expires_at=NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(app.owner_allows("token:shared", &one).await.unwrap());
+    sqlx::query("UPDATE viewer_tokens SET is_revoked=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(identity.refresh(&app).await.unwrap().is_none());
+}
+
 const INSERT: &str = r#"INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned,text,raw_data,sender_name)
     VALUES (1,7,5,CURRENT_TIMESTAMP,0,0,'hello','{"contact":{"vcard":"private","name":"stub"},"entities":[{"document_id":9007199254740993}]}','  Sender '),
            (2,7,5,CURRENT_TIMESTAMP,0,0,NULL,NULL,NULL);

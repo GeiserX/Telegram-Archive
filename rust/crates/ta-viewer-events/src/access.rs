@@ -190,13 +190,20 @@ impl App {
         token: bool,
     ) -> Result<bool> {
         if token {
-            // A persisted session identifies the exact token. Older push rows
-            // only have the minted name. Never combine grants across labels.
-            let rows = query!(&self.db, fetch_all, Grant,
-                "SELECT allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
-                 FROM viewer_tokens WHERE 'token:' || COALESCE(NULLIF(label,''),'token:' || CAST(id AS TEXT))=$1
-                 AND (CAST($2 AS INTEGER) IS NULL OR id=$2) AND is_revoked=0 AND (expires_at IS NULL OR expires_at>$3)",
-                 name, source, ta_clock::now().naive_utc())?;
+            // A persisted session identifies the exact token: its label may
+            // change and link expiry only stops new exchanges, so only
+            // revocation ends it. Older push rows only have the minted name,
+            // which must still name a live link. Never combine grants across labels.
+            let rows = match source {
+                Some(id) => query!(&self.db, fetch_all, Grant,
+                    "SELECT allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
+                     FROM viewer_tokens WHERE id=$1 AND is_revoked=0", id)?,
+                None => query!(&self.db, fetch_all, Grant,
+                    "SELECT allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
+                     FROM viewer_tokens WHERE 'token:' || COALESCE(NULLIF(label,''),'token:' || CAST(id AS TEXT))=$1
+                     AND is_revoked=0 AND (expires_at IS NULL OR expires_at>$2)",
+                     name, ta_clock::now().naive_utc())?,
+            };
             if rows.is_empty() {
                 return Ok(false);
             }
