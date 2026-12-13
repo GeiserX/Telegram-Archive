@@ -1,0 +1,239 @@
+//! Viewer transcript endpoints. Mount [router] behind the viewer's principal
+//! middleware and [public_router] independently. Neither contacts a provider.
+//!
+//! Protected requests require an `Extension<ta_scope::Principal>`. The reserved
+//! anonymous viewer is identified by username `anonymous` and role `viewer`.
+//! Supply `ConnectInfo<SocketAddr>` to distinguish anonymous clients and
+//! [VerifiedSession] to distinguish a user's validated login sessions. With
+//! just a principal, authenticated requests share the username's quota.
+
+mod callback;
+mod db;
+mod queue;
+mod record;
+
+use axum::{
+    Json, Router,
+    extract::{Path, Request, State},
+    http::{Method, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use ta_db::Database;
+use ta_scope::Principal;
+use tokio::sync::Mutex;
+
+pub use callback::TranscriptChange;
+pub use queue::VerifiedSession;
+
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug)]
+struct Error(StatusCode, String, Option<u64>);
+
+impl Error {
+    fn new(status: StatusCode, detail: &str) -> Self {
+        Self(status, detail.to_owned(), None)
+    }
+
+    fn file() -> Self {
+        Self::new(StatusCode::NOT_FOUND, "File not found")
+    }
+}
+
+impl From<sqlx::Error> for Error {
+    fn from(err: sqlx::Error) -> Self {
+        let unavailable = match err {
+            sqlx::Error::PoolClosed
+            | sqlx::Error::PoolTimedOut
+            | sqlx::Error::Io(_)
+            | sqlx::Error::Tls(_)
+            | sqlx::Error::WorkerCrashed => true,
+            sqlx::Error::Database(e) => e.code().is_some_and(|code| {
+                code.starts_with("08")
+                    || matches!(code.as_ref(), "53300" | "57P01" | "57P02" | "57P03")
+            }),
+            _ => false,
+        };
+        if unavailable {
+            Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Database temporarily unavailable",
+            )
+        } else {
+            Self::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+        }
+    }
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        let mut response = (self.0, Json(json!({"detail": self.1}))).into_response();
+        if let Some(seconds) = self.2 {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, seconds.into());
+        }
+        response
+    }
+}
+
+struct Settings {
+    enabled: bool,
+    configured: bool,
+    max_open: i64,
+    rate_limit: usize,
+    trust_proxy: bool,
+}
+
+fn setting(key: &str) -> String {
+    ta_config::environment::var(key)
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+impl Settings {
+    fn read(get: impl Fn(&str) -> String) -> Self {
+        let url = get("TRANSCRIPTION_URL");
+        let valid_url = url::Url::parse(&url)
+            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some());
+        let enabled = matches!(
+            get("TRANSCRIPTION_ENABLED").to_ascii_lowercase().as_str(),
+            "" | "true" | "1" | "on" | "yes"
+        ) && (url.is_empty() || valid_url);
+        let limit = |key, default| get(key).parse::<i64>().unwrap_or(default).max(0);
+        Self {
+            enabled,
+            configured: enabled && valid_url,
+            max_open: limit("TRANSCRIPTION_ASK_MAX_OPEN", 50),
+            rate_limit: limit("TRANSCRIPTION_ASK_RATE_LIMIT", 30) as usize,
+            trust_proxy: get("TRUST_PROXY_HEADERS").eq_ignore_ascii_case("true"),
+        }
+    }
+}
+
+struct Viewer {
+    db: Database,
+    settings: Settings,
+    asks: Mutex<queue::Presses>,
+}
+
+/// All five protected operations share one rate limiter.
+pub fn router(db: Database) -> Router {
+    protected(db, Settings::read(setting))
+}
+
+fn protected(db: Database, settings: Settings) -> Router {
+    Router::new()
+        .route("/api/transcription/status", get(status))
+        .route(
+            "/api/media/{media_id}/transcripts",
+            get(storage).post(storage),
+        )
+        .route(
+            "/api/chats/{chat_ref}/media/{media_key}/transcripts",
+            get(chat).post(chat),
+        )
+        .with_state(Arc::new(Viewer {
+            db,
+            settings,
+            asks: Mutex::default(),
+        }))
+}
+
+/// Only mounts the callback when enabled and a verification key is configured.
+/// Attach a broadcast sender of [TranscriptChange] as an Axum extension to
+/// forward committed changes to the viewer's realtime dispatcher.
+pub fn public_router(db: Database) -> Router {
+    callback::routes(
+        db,
+        Settings::read(setting).enabled,
+        &setting("TRANSCRIPTION_WEBHOOK_SECRET"),
+    )
+}
+
+fn principal(request: &Request) -> Result<&Principal> {
+    request
+        .extensions()
+        .get()
+        .ok_or_else(|| Error::new(StatusCode::UNAUTHORIZED, "Unauthorized"))
+}
+
+fn check_access(viewer: &Viewer, user: &Principal, ask: bool) -> Result<()> {
+    if user.no_download {
+        return Err(Error::new(
+            StatusCode::FORBIDDEN,
+            "Downloads disabled for this account",
+        ));
+    }
+    if ask && !viewer.settings.enabled {
+        return Err(Error::new(StatusCode::CONFLICT, "Transcription is off"));
+    }
+    Ok(())
+}
+
+async fn status(State(viewer): State<Arc<Viewer>>, request: Request) -> Result<Json<Value>> {
+    principal(&request)?;
+    let configured = viewer.settings.configured;
+    let server = if configured {
+        db::server(&viewer.db).await.unwrap_or_default()
+    } else {
+        db::Server::default()
+    };
+    Ok(Json(json!({
+        "enabled": viewer.settings.enabled, "configured": configured,
+        "server_name": server.name, "server_version": server.version
+    })))
+}
+
+async fn storage(
+    State(viewer): State<Arc<Viewer>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Json<Value>> {
+    let user = principal(&request)?;
+    let ask = request.method() == Method::POST;
+    check_access(&viewer, user, ask)?;
+    let visible = db::visible_media(&viewer.db, &id, &user.scope).await?;
+    let first = visible
+        .first()
+        .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "Media not found"))?;
+    if ask {
+        let client = queue::Client::resolve(&request, user, viewer.settings.trust_proxy);
+        return Ok(Json(viewer.ask(first, user, client).await?.payload(false)));
+    }
+    let mut rows = Vec::new();
+    for media in visible {
+        rows.extend(db::records(&viewer.db, &media, false).await?);
+    }
+    rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.id));
+    Ok(Json(Value::Array(
+        rows.into_iter().map(|r| r.payload(false)).collect(),
+    )))
+}
+
+async fn chat(
+    State(viewer): State<Arc<Viewer>>,
+    Path((reference, key)): Path<(String, String)>,
+    request: Request,
+) -> Result<Json<Value>> {
+    let user = principal(&request)?;
+    let ask = request.method() == Method::POST;
+    let (account, chat) = db::resolve_chat(&viewer.db, &reference, &user.scope).await?;
+    check_access(&viewer, user, ask)?;
+    let media = db::chat_media(&viewer.db, account, chat, &key, ask).await?;
+    if ask {
+        let client = queue::Client::resolve(&request, user, viewer.settings.trust_proxy);
+        return Ok(Json(viewer.ask(&media, user, client).await?.payload(true)));
+    }
+    let rows = db::records(&viewer.db, &media, true).await?;
+    Ok(Json(Value::Array(
+        rows.into_iter().map(|r| r.payload(true)).collect(),
+    )))
+}
+
+#[cfg(test)]
+mod tests;

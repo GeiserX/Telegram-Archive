@@ -1,0 +1,159 @@
+//! VAPID (RFC 8292) and the single-record aes128gcm encoding (RFC 8291).
+use crate::App;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use hkdf::Hkdf;
+use p256::{
+    PublicKey, SecretKey,
+    ecdh::EphemeralSecret,
+    ecdsa::{Signature, SigningKey, signature::Signer},
+    elliptic_curve::{
+        rand_core::{OsRng, RngCore},
+        sec1::ToEncodedPoint,
+    },
+    pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding},
+};
+use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use serde_json::json;
+use sha2::Sha256;
+use ta_db::Database;
+
+pub struct Keys {
+    private: SigningKey,
+    pub public: String,
+}
+
+fn decode(encoded: &str) -> Option<Vec<u8>> {
+    B64.decode(encoded.trim_end_matches('=')).ok()
+}
+
+impl Keys {
+    fn from_secret(key: SecretKey) -> Self {
+        let public = B64.encode(key.public_key().to_encoded_point(false));
+        Self {
+            private: key.into(),
+            public,
+        }
+    }
+
+    pub fn parse(private: &str, public: &str) -> Option<Self> {
+        let secret = if private.starts_with("-----BEGIN") {
+            SecretKey::from_pkcs8_pem(private)
+                .or_else(|_| SecretKey::from_sec1_pem(private))
+                .ok()?
+        } else {
+            let raw = decode(private)?;
+            SecretKey::from_slice(&raw)
+                .or_else(|_| SecretKey::from_pkcs8_der(&raw))
+                .or_else(|_| SecretKey::from_sec1_der(&raw))
+                .ok()?
+        };
+        let keys = Self::from_secret(secret);
+        (public.trim_end_matches('=') == keys.public).then_some(keys)
+    }
+
+    async fn load(app: &App) -> Option<Self> {
+        if let Some((secret, public)) = &app.settings.keys {
+            return Self::parse(secret, public);
+        }
+        let pair = query!(&app.db, fetch_optional, (String,String),
+            "SELECT a.value,b.value FROM metadata a CROSS JOIN metadata b
+             WHERE a.key='vapid_private_key' AND b.key='vapid_public_key' AND a.value IS NOT NULL AND b.value IS NOT NULL").ok()?;
+        if let Some((secret, public)) = pair {
+            return Self::parse(&secret, &public);
+        }
+        let key = SecretKey::random(&mut OsRng);
+        let pem = key.to_pkcs8_pem(LineEnding::LF).ok()?;
+        // Serialize first initialization on the private key. Concurrent routers
+        // derive the same public key from the winning row.
+        macro_rules! initialize {
+            ($pool:expr) => {{
+                let mut tx = $pool.begin().await.ok()?;
+                let private: String = sqlx::query_scalar(
+                    "INSERT INTO metadata (key,value) VALUES ('vapid_private_key',$1)
+                     ON CONFLICT(key) DO UPDATE SET value=COALESCE(metadata.value,excluded.value) RETURNING value")
+                    .bind(pem.as_str()).fetch_one(&mut *tx).await.ok()?;
+                let keys = Self::from_secret(SecretKey::from_pkcs8_pem(&private).or_else(|_| SecretKey::from_sec1_pem(&private)).ok()?);
+                sqlx::query("INSERT INTO metadata (key,value) VALUES ('vapid_public_key',$1)
+                             ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+                    .bind(&keys.public).execute(&mut *tx).await.ok()?;
+                tx.commit().await.ok()?;
+                keys
+            }};
+        }
+        Some(match &app.db {
+            Database::Sqlite(pool) => initialize!(pool),
+            Database::Postgres(pool) => initialize!(pool),
+        })
+    }
+
+    pub fn authorization(&self, audience: &str, contact: &str) -> String {
+        let header = B64.encode(br#"{"typ":"JWT","alg":"ES256"}"#);
+        let claims = B64.encode(
+            json!({"sub":contact,"aud":audience,"exp":ta_clock::now().timestamp()+43200})
+                .to_string(),
+        );
+        let token = format!("{header}.{claims}");
+        let signature: Signature = self.private.sign(token.as_bytes());
+        format!(
+            "vapid t={token}.{}, k={}",
+            B64.encode(signature.to_bytes()),
+            self.public
+        )
+    }
+}
+
+impl App {
+    pub async fn keys(&self) -> Option<&Keys> {
+        if self.settings.mode != "full" {
+            return None;
+        }
+        self.signing.get_or_init(|| Keys::load(self)).await.as_ref()
+    }
+}
+
+pub fn encrypt(p256dh: &str, auth: &str, data: &[u8]) -> Option<Vec<u8>> {
+    // 86 octets of record header, one delimiter and a 16-octet GCM tag.
+    if data.len() > 3993 {
+        return None;
+    }
+    let client = decode(p256dh)?;
+    let auth = decode(auth)?;
+    if client.len() != 65 || auth.len() != 16 {
+        return None;
+    }
+    let peer = PublicKey::from_sec1_bytes(&client).ok()?;
+    let ephemeral = EphemeralSecret::random(&mut OsRng);
+    let server = ephemeral.public_key().to_encoded_point(false);
+    let secret = ephemeral.diffie_hellman(&peer);
+    let mut ikm = [0; 32];
+    Hkdf::<Sha256>::new(Some(&auth), secret.raw_secret_bytes())
+        .expand_multi_info(&[b"WebPush: info\0", &client, server.as_bytes()], &mut ikm)
+        .ok()?;
+    let mut salt = [0; 16];
+    OsRng.fill_bytes(&mut salt);
+    let hkdf = Hkdf::<Sha256>::new(Some(&salt), &ikm);
+    let mut cek = [0; 16];
+    let mut nonce = [0; 12];
+    hkdf.expand(b"Content-Encoding: aes128gcm\0", &mut cek)
+        .ok()?;
+    hkdf.expand(b"Content-Encoding: nonce\0", &mut nonce).ok()?;
+    let key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &cek).ok()?);
+    let mut record = data.to_vec();
+    record.push(2);
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce),
+        Aad::empty(),
+        &mut record,
+    )
+    .ok()?;
+    Some(
+        [
+            &salt[..],
+            &4096u32.to_be_bytes(),
+            &[65],
+            server.as_bytes(),
+            &record,
+        ]
+        .concat(),
+    )
+}

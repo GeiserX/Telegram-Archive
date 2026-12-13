@@ -1,0 +1,549 @@
+use crate::{
+    App,
+    access::{Chat, Identity},
+    vapid,
+};
+use axum::{
+    Extension, Json,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode, header::USER_AGENT},
+};
+use futures_util::{StreamExt, stream};
+use serde_json::{Value, json};
+use sqlx::FromRow;
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use ta_scope::{ChatScope, Principal};
+use tokio::{sync::mpsc, time::timeout};
+use tokio_stream::wrappers::ReceiverStream;
+use url::{Host, Url};
+
+type Error = (StatusCode, Json<Value>);
+type Reply = Result<Json<Value>, Error>;
+
+fn bad(detail: &str) -> Error {
+    (StatusCode::BAD_REQUEST, Json(json!({"detail":detail})))
+}
+fn unavailable(_: sqlx::Error) -> Error {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"detail":"Database temporarily unavailable"})),
+    )
+}
+fn unauthorized() -> Error {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({"detail":"Unauthorized"})),
+    )
+}
+fn field<'a>(data: &'a Value, key: &str) -> Option<&'a str> {
+    data[key].as_str().filter(|s| !s.is_empty())
+}
+
+pub async fn config(State(app): State<Arc<App>>) -> Json<Value> {
+    let keys = app.keys().await;
+    Json(
+        json!({"mode":app.settings.mode,"enabled":keys.is_some(),"vapid_public_key":keys.map(|k|&k.public)}),
+    )
+}
+
+// Accept only global unicast addresses. Check every answer and reuse this
+// resolution for the actual POST, with redirects and proxies disabled.
+fn public(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v) => {
+            let [a, b, c, _] = v.octets();
+            !v.is_private()
+                && !v.is_loopback()
+                && !v.is_link_local()
+                && !v.is_documentation()
+                && a != 0
+                && a < 224
+                && !(a == 100 && (64..128).contains(&b))
+                && !(a == 198 && matches!(b, 18 | 19))
+                && !(a == 192 && ((b == 0 && c == 0) || (b == 88 && c == 99)))
+        }
+        IpAddr::V6(v) => {
+            let [a, b, ..] = v.segments();
+            // Match the public allocations inside 2001::/23 recognized by
+            // Python 3.14 ipaddress. All other special addresses stay excluded.
+            if a == 0x2001 && b < 0x200 {
+                let [_, _, c, d, e, f, g, h] = v.segments();
+                return match b {
+                    1 => [c, d, e, f, g] == [0; 5] && matches!(h, 1 | 2),
+                    3 | 0x20..=0x3f => true,
+                    4 => c == 0x112,
+                    _ => false,
+                };
+            }
+            (0x2000..0x4000).contains(&a)
+                && !(a == 0x2001 && (b == 0xdb8))
+                && a != 0x2002
+                && !(0x3ff0..=0x3fff).contains(&a)
+        }
+    }
+}
+
+async fn endpoint(raw: &str) -> Option<(Url, Vec<SocketAddr>)> {
+    let url = Url::parse(raw).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    let addrs = match url.host()? {
+        Host::Domain(name) => {
+            let clean = name.trim_end_matches('.');
+            if clean.is_empty()
+                || clean == "localhost"
+                || clean.ends_with(".local")
+                || clean.ends_with(".internal")
+            {
+                return None;
+            }
+            timeout(
+                Duration::from_secs(5),
+                tokio::net::lookup_host((name, port)),
+            )
+            .await
+            .ok()?
+            .ok()?
+            .collect()
+        }
+        Host::Ipv4(ip) => vec![SocketAddr::new(ip.into(), port)],
+        Host::Ipv6(ip) => vec![SocketAddr::new(ip.into(), port)],
+    };
+    (!addrs.is_empty() && addrs.iter().all(|a| public(a.ip()))).then_some((url, addrs))
+}
+
+pub async fn subscribe(
+    State(app): State<Arc<App>>,
+    user: Option<Extension<Principal>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Reply {
+    let Extension(user) = user.ok_or_else(unauthorized)?;
+    if app.keys().await.is_none() {
+        return Err(bad(
+            "Push notifications not enabled. Set PUSH_NOTIFICATIONS=full",
+        ));
+    }
+    let data: Value = serde_json::from_slice(&body).map_err(|_| bad("Invalid JSON"))?;
+    let (Some(raw), Some(p256dh), Some(auth)) = (
+        field(&data, "endpoint"),
+        field(&data["keys"], "p256dh"),
+        field(&data["keys"], "auth"),
+    ) else {
+        return Err(bad("Missing required subscription data"));
+    };
+    if !data["chat_id"].is_null() {
+        return Err(bad("chat_id is no longer accepted; send chat_ref"));
+    }
+    endpoint(raw)
+        .await
+        .ok_or_else(|| bad("Invalid subscription endpoint"))?;
+    let identity = Identity::new(&app, user, &headers);
+    let access = identity
+        .refresh(&app)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(unauthorized)?;
+    let missing = || {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail":"Chat not found"})),
+        )
+    };
+    let topic = match &data["chat_ref"] {
+        Value::Null => None,
+        Value::String(s) if s.is_empty() => None,
+        Value::String(name) => {
+            let chat = app
+                .resolve(name)
+                .await
+                .map_err(unavailable)?
+                .filter(|c| access.allows(c))
+                .ok_or_else(missing)?;
+            if !app.displayed(chat.id).await.map_err(unavailable)? {
+                return Err(missing());
+            }
+            Some(chat)
+        }
+        _ => return Err(missing()),
+    };
+    let user = &identity.user;
+    let (accounts, granted_refs) = access.snapshot();
+    // The topic column is numeric. Intersect the grant with the requested
+    // ref so equal chat ids on another account cannot match this topic.
+    let name = topic.as_ref().map(|c| c.chat_ref.as_str());
+    let refs = name.map(|r| json!([r]).to_string()).or(granted_refs);
+    let legacy = (accounts.is_some() || refs.is_some()).then_some("[]");
+    let agent: String = headers
+        .get(USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .chars()
+        .take(500)
+        .collect();
+    query!(&app.db,fetch_one,(i32,),
+        "INSERT INTO push_subscriptions (endpoint,p256dh,auth,chat_id,username,allowed_chat_ids,allowed_accounts,allowed_chat_refs,user_agent)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+         ON CONFLICT(endpoint) DO UPDATE SET p256dh=excluded.p256dh, auth=excluded.auth, chat_id=excluded.chat_id,
+         username=excluded.username, allowed_chat_ids=excluded.allowed_chat_ids, allowed_accounts=excluded.allowed_accounts,
+         allowed_chat_refs=excluded.allowed_chat_refs, user_agent=excluded.user_agent, last_used_at=CURRENT_TIMESTAMP RETURNING id",
+         raw,p256dh,auth,topic.as_ref().map(|c|c.id),&user.username,legacy,accounts,refs,agent)
+         .map_err(|_|(StatusCode::INTERNAL_SERVER_ERROR,Json(json!({"detail":"Failed to store subscription"}))))?;
+    Ok(Json(json!({"status":"subscribed","chat_ref":name})))
+}
+
+pub async fn unsubscribe(
+    State(app): State<Arc<App>>,
+    user: Option<Extension<Principal>>,
+    body: Bytes,
+) -> Reply {
+    let Extension(user) = user.ok_or_else(unauthorized)?;
+    if app.settings.mode != "full" {
+        return Err(bad("Push notifications not enabled"));
+    }
+    let data: Value = serde_json::from_slice(&body).map_err(|_| bad("Invalid JSON"))?;
+    let raw = field(&data, "endpoint").ok_or_else(|| bad("Missing endpoint"))?;
+    let result = query!(
+        &app.db,
+        fetch_optional,
+        (i32,),
+        "DELETE FROM push_subscriptions WHERE endpoint=$1 AND username=$2 RETURNING id",
+        raw,
+        &user.username
+    );
+    Ok(Json(
+        json!({"status":if result.is_ok() {"unsubscribed"} else {"not_found"}}),
+    ))
+}
+
+#[derive(FromRow)]
+pub struct Subscription {
+    id: i32,
+    endpoint: String,
+    p256dh: String,
+    auth: String,
+    username: Option<String>,
+    allowed_chat_ids: Option<String>,
+    allowed_accounts: Option<String>,
+    allowed_chat_refs: Option<String>,
+}
+
+pub async fn recipients(app: &App, chat: &Chat) -> sqlx::Result<Vec<Subscription>> {
+    if !app.displayed(chat.id).await? {
+        return Ok(vec![]);
+    }
+    let rows = query!(&app.db,fetch_all,Subscription,
+        "SELECT id, endpoint, p256dh, auth, username, allowed_chat_ids, allowed_accounts, allowed_chat_refs
+         FROM push_subscriptions WHERE chat_id IS NULL OR chat_id=$1",chat.id)?;
+    let mut out = vec![];
+    let mut live = HashMap::new();
+    for row in rows {
+        let scope = ChatScope::from_columns(
+            [],
+            row.allowed_accounts.as_deref(),
+            row.allowed_chat_refs.as_deref(),
+            row.allowed_chat_ids.is_some(),
+        );
+        if !chat.allowed(&scope) {
+            continue;
+        }
+        let name = row.username.as_deref().unwrap_or_default();
+        if !live.contains_key(name) {
+            live.insert(name.to_owned(), app.owner_allows(name, chat).await?);
+        }
+        if live[name] {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
+impl Subscription {
+    // A logout, replacement or grant change can happen while this delivery
+    // waits for a slot or for DNS. Do not send to a stale registration.
+    pub(crate) async fn current(&self, app: &App, chat: &Chat) -> sqlx::Result<bool> {
+        let name = self.username.as_deref().unwrap_or_default();
+        let existing = query!(&app.db,fetch_optional,(i32,),
+            "SELECT id FROM push_subscriptions WHERE id=$1 AND endpoint=$2 AND p256dh=$3 AND auth=$4
+             AND COALESCE(username,'')=$5 AND (chat_id IS NULL OR chat_id=$6)
+             AND allowed_accounts IS NOT DISTINCT FROM $7 AND allowed_chat_refs IS NOT DISTINCT FROM $8
+             AND allowed_chat_ids IS NOT DISTINCT FROM $9",
+             self.id,&self.endpoint,&self.p256dh,&self.auth,name,chat.id,&self.allowed_accounts,&self.allowed_chat_refs,&self.allowed_chat_ids)?;
+        Ok(existing.is_some()
+            && app.owner_allows(name, chat).await?
+            && app.resolve(&chat.chat_ref).await?.as_ref() == Some(chat))
+    }
+
+    pub async fn prune(&self, app: &App, status: u16) {
+        if matches!(status, 403 | 404 | 410) {
+            let _ = query!(&app.db,fetch_optional,(i32,),
+                "DELETE FROM push_subscriptions WHERE id=$1 AND endpoint=$2 AND p256dh=$3 AND auth=$4
+                 AND username IS NOT DISTINCT FROM $5 RETURNING id",self.id,&self.endpoint,&self.p256dh,&self.auth,&self.username);
+        }
+    }
+
+    async fn send(&self, app: &App, chat: &Chat, keys: &vapid::Keys, payload: &[u8]) -> Option<()> {
+        let body = vapid::encrypt(&self.p256dh, &self.auth, payload)?;
+        let (url, addresses) = endpoint(&self.endpoint).await?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .resolve_to_addrs(url.host_str()?, &addresses)
+            .build()
+            .ok()?;
+        let auth = keys.authorization(&url.origin().ascii_serialization(), &app.settings.contact);
+        if !self.current(app, chat).await.ok()? {
+            return None;
+        }
+        let result = client
+            .post(url)
+            .header("Authorization", auth)
+            .header("Content-Encoding", "aes128gcm")
+            .header("Content-Type", "application/octet-stream")
+            .header("TTL", "0")
+            .body(body)
+            .send()
+            .await
+            .ok()?;
+        self.prune(app, result.status().as_u16()).await;
+        Some(())
+    }
+}
+
+// Web Push follows the live notification path only, as in Python: the
+// bridge hands each resolved `new_message` frame to `notify`, which queues it
+// and returns. Rows written by backups, imports, catch-up or listener
+// backfills send no notification, so they send no push.
+//
+// The socket path never waits on a push service. A full queue drops the
+// newest notice, as the notification receiver drops callbacks past its
+// limit. At most NOTICES notices deliver at once, each to at most SENDS
+// devices at once, and the queue holds at most QUEUE notices.
+pub(crate) const QUEUE: usize = 256;
+const NOTICES: usize = 4;
+const SENDS: usize = 8;
+// Preview length in code points. A notice keeps one more to know if it was cut.
+const PREVIEW: usize = 100;
+
+pub(crate) struct Queue {
+    tx: mpsc::Sender<Notice>,
+    // Taken once by `start`. Until then notices wait here, so tests can
+    // inspect the queue without a delivery task or network access.
+    pub(super) rx: Mutex<Option<mpsc::Receiver<Notice>>>,
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel(QUEUE);
+        Self {
+            tx,
+            rx: Mutex::new(Some(rx)),
+        }
+    }
+}
+
+/// One live message, reduced to what its push needs.
+pub(crate) struct Notice {
+    pub(super) chat: Chat,
+    pub(super) message_id: i64,
+    // At most PREVIEW + 1 code points; empty or absent text is "[Media]".
+    pub(super) text: String,
+    pub(super) sender: Option<String>,
+    // Looked up only when the frame names no sender.
+    pub(super) sender_id: Option<i64>,
+}
+
+// Python truthiness for a decoded JSON value.
+fn falsy(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Bool(b) => !b,
+        Value::Number(n) => n.as_f64() == Some(0.0),
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+    }
+}
+
+// `resolve_sender_display_name`: the capture-time sender name, then the
+// user's first and last name, then the username.
+fn sender_name(
+    sender: Option<&str>,
+    first: Option<&str>,
+    last: Option<&str>,
+    username: Option<&str>,
+) -> Option<String> {
+    let full = format!("{} {}", first.unwrap_or_default(), last.unwrap_or_default());
+    [sender, Some(full.as_str()), username]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+impl Notice {
+    /// Read the `new_message` frame the bridge publishes. A shape Python
+    /// cannot read (no message object, text or id of another type) sends
+    /// no push there either.
+    pub(super) fn from_event(chat: &Chat, event: &Value) -> Option<Self> {
+        if event["type"] != "new_message" {
+            return None;
+        }
+        let message = event["message"].as_object()?;
+        static NULL: Value = Value::Null;
+        let get = |key: &str| message.get(key).unwrap_or(&NULL);
+        let text = match get("text") {
+            v if falsy(v) => "[Media]",
+            Value::String(s) => s.as_str(),
+            _ => return None,
+        };
+        let message_id = match message.get("id") {
+            None => 0,
+            Some(v) => v.as_i64()?,
+        };
+        let sender = sender_name(
+            get("sender_name").as_str(),
+            get("first_name").as_str(),
+            get("last_name").as_str(),
+            get("username").as_str(),
+        );
+        Some(Self {
+            chat: chat.clone(),
+            message_id,
+            text: text.chars().take(PREVIEW + 1).collect(),
+            sender_id: get("sender_id").as_i64().filter(|id| *id != 0),
+            sender,
+        })
+    }
+
+    pub fn payload(&self, title: Option<&str>, sender: Option<&str>) -> Value {
+        let mut chars = self.text.chars();
+        let mut preview: String = chars.by_ref().take(PREVIEW).collect();
+        if chars.next().is_some() {
+            preview.push_str("...");
+        }
+        let body = match sender {
+            Some(name) => format!("{name}: {preview}"),
+            None => preview,
+        };
+        let name = &self.chat.chat_ref;
+        let id = self.message_id;
+        json!({"title":title.filter(|s|!s.is_empty()).unwrap_or("Telegram"),
+            "body":body,"icon":"/static/favicon.ico","tag":format!("chat-{name}"),
+            "data":{"type":"new_message","chat_ref":name,"message_id":id,"url":format!("/?chat={name}&msg={id}")},
+            "timestamp":format!("{:?}",ta_clock::now().naive_utc())})
+    }
+
+    /// Complete the payload from the database: the chat title, and the
+    /// sender row when the frame named nobody.
+    pub(super) async fn render(&self, app: &App) -> sqlx::Result<Value> {
+        let title = query!(
+            &app.db,
+            fetch_optional,
+            (Option<String>,),
+            "SELECT title FROM chats WHERE account_id=$1 AND id=$2",
+            self.chat.account_id,
+            self.chat.id
+        )?
+        .and_then(|(t,)| t);
+        let mut sender = self.sender.clone();
+        if sender.is_none()
+            && let Some(id) = self.sender_id
+        {
+            let user = query!(
+                &app.db,
+                fetch_optional,
+                (Option<String>, Option<String>, Option<String>),
+                "SELECT first_name,last_name,username FROM users WHERE id=$1",
+                id
+            )?;
+            if let Some((first, last, username)) = user {
+                sender = sender_name(None, first.as_deref(), last.as_deref(), username.as_deref());
+            }
+        }
+        Ok(self.payload(title.as_deref(), sender.as_deref()))
+    }
+}
+
+/// Queue a push for a `new_message` frame after the bridge resolved its
+/// chat. Never waits: the socket delivery that follows is not delayed by
+/// the database or a push service.
+pub(super) fn notify(app: &App, chat: &Chat, event: &Value) {
+    if app.settings.mode != "full" {
+        return;
+    }
+    if let Some(notice) = Notice::from_event(chat, event) {
+        // Full or closed: drop this notice, keep the socket path moving.
+        let _ = app.push.tx.try_send(notice);
+    }
+}
+
+async fn deliver(app: &App, notice: Notice) {
+    let Some(keys) = app.keys().await else {
+        return;
+    };
+    // Scope, display filter and owner liveness are checked here, and again
+    // per device right before its POST (`Subscription::current`).
+    let Ok(subs) = recipients(app, &notice.chat).await else {
+        return;
+    };
+    if subs.is_empty() {
+        return;
+    }
+    let Ok(payload) = notice.render(app).await else {
+        return;
+    };
+    let body = payload.to_string();
+    stream::iter(&subs)
+        .for_each_concurrent(SENDS, |sub| async {
+            sub.send(app, &notice.chat, keys, body.as_bytes()).await;
+        })
+        .await;
+}
+
+/// Start the delivery task once. It holds only a weak reference: it ends
+/// when the app, and with it the queue sender, is dropped.
+pub fn start(app: &Arc<App>) -> Option<tokio::task::JoinHandle<()>> {
+    let rx = app.push.rx.lock().ok()?.take()?;
+    let weak = Arc::downgrade(app);
+    Some(tokio::spawn(ReceiverStream::new(rx).for_each_concurrent(
+        NOTICES,
+        move |notice| {
+            let weak = weak.clone();
+            async move {
+                if let Some(app) = weak.upgrade() {
+                    deliver(&app, notice).await;
+                }
+            }
+        },
+    )))
+}
+
+#[cfg(test)]
+mod address_tests {
+    #[test]
+    fn special_ipv6_allocations() {
+        for (address, global) in [
+            ("2001:3::1", true),
+            ("2001:4:112::10", true),
+            ("2001:4::1", false),
+            ("2001:db8::1", false),
+            ("::1", false),
+            ("fc00::1", false),
+            ("::ffff:127.0.0.1", false),
+        ] {
+            assert_eq!(super::public(address.parse().unwrap()), global);
+        }
+    }
+}
