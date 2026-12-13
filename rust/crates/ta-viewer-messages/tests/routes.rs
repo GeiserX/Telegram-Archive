@@ -455,3 +455,210 @@ async fn direct_ref_and_sender_entitlements_are_independent() {
         get(&viewer, "sample-room/messages", 404).await;
     }
 }
+
+// Viewer filters: rows of the otherwise empty chat (account 1, chat 8).
+async fn filter_message(db: &Database, id: i64, raw_data: Option<&str>) {
+    let Database::Sqlite(pool) = db else {
+        unreachable!()
+    };
+    sqlx::query(
+        "INSERT INTO messages(account_id,chat_id,id,date,raw_data,is_pinned,is_outgoing)
+         VALUES(1,8,$1,$2,$3,0,0)",
+    )
+    .bind(id)
+    .bind(format!("2024-01-01 00:{id:02}:00"))
+    .bind(raw_data)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn filter_media(
+    db: &Database,
+    id: &str,
+    message_id: i64,
+    kind: &str,
+    downloaded: bool,
+    attempts: i64,
+    skip: Option<&str>,
+) {
+    let Database::Sqlite(pool) = db else {
+        unreachable!()
+    };
+    sqlx::query(
+        "INSERT INTO media(account_id,chat_id,message_id,id,type,downloaded,download_attempts,skip_reason)
+         VALUES(1,8,$1,$2,$3,$4,$5,$6)",
+    )
+    .bind(message_id)
+    .bind(id)
+    .bind(kind)
+    .bind(i64::from(downloaded))
+    .bind(attempts)
+    .bind(skip)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn visible(db: &Database, query: &str) -> Vec<i64> {
+    let page = get(
+        &app(db, false),
+        &format!("empty/messages?limit=500{query}"),
+        200,
+    )
+    .await;
+    let mut ids: Vec<i64> = page
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[tokio::test]
+async fn pending_media_filter_off_returns_every_message() {
+    let db = sqlite().await;
+    for id in 1..=4 {
+        filter_message(&db, id, None).await;
+    }
+    filter_media(&db, "msg_2_video", 2, "video", false, 0, None).await;
+
+    assert_eq!(visible(&db, "").await, vec![1, 2, 3, 4]);
+    assert_eq!(
+        visible(&db, "&hide_pending_media=0").await,
+        vec![1, 2, 3, 4]
+    );
+}
+
+#[tokio::test]
+async fn pending_media_filter_hides_only_actionable_rows() {
+    let db = sqlite().await;
+    for id in 1..=7 {
+        filter_message(&db, id, None).await;
+    }
+    // No media row: plain text stays visible.
+    // Pending, attempts left: hidden.
+    filter_media(&db, "msg_2_video", 2, "video", false, 0, None).await;
+    // Downloaded: visible regardless of the old attempt counter.
+    filter_media(&db, "msg_3_photo", 3, "photo", true, 2, None).await;
+    // Terminal operator/filter decision: visible, never redownloaded.
+    filter_media(&db, "msg_4_doc", 4, "document", false, 1, Some("oversize")).await;
+    // Metadata-only kind: no file, visible.
+    filter_media(&db, "msg_5_poll", 5, "poll", false, 0, None).await;
+    // Attempt cap reached: terminal for the sweep, visible.
+    filter_media(&db, "msg_6_video", 6, "video", false, 5, None).await;
+    // One attempt left: still actionable, hidden.
+    filter_media(&db, "msg_7_video", 7, "video", false, 4, None).await;
+
+    assert_eq!(
+        visible(&db, "&hide_pending_media=1").await,
+        vec![1, 3, 4, 5, 6]
+    );
+}
+
+#[tokio::test]
+async fn pending_media_filter_checks_every_media_row_of_a_message() {
+    let db = sqlite().await;
+    for id in 1..=4 {
+        filter_message(&db, id, None).await;
+    }
+    // One finished file and one actionable file: hidden.
+    filter_media(&db, "msg_2_photo", 2, "photo", true, 0, None).await;
+    filter_media(&db, "msg_2_video", 2, "video", false, 0, None).await;
+    // Every row is finished: visible.
+    filter_media(&db, "msg_3_photo", 3, "photo", true, 0, None).await;
+    filter_media(&db, "msg_3_doc", 3, "document", true, 0, None).await;
+    // Metadata-only plus an actionable row: hidden.
+    filter_media(&db, "msg_4_poll", 4, "poll", false, 0, None).await;
+    filter_media(&db, "msg_4_video", 4, "video", false, 0, None).await;
+
+    assert_eq!(visible(&db, "&hide_pending_media=true").await, vec![1, 3]);
+}
+
+#[tokio::test]
+async fn pending_media_filter_keeps_search_count_aligned() {
+    let db = sqlite().await;
+    for id in 1..=3 {
+        filter_message(&db, id, None).await;
+    }
+    filter_media(&db, "msg_2_video", 2, "video", false, 0, None).await;
+    let viewer = app(&db, false);
+    assert_eq!(
+        get(&viewer, "empty/messages/search-count", 200).await,
+        json!({"count":3})
+    );
+    assert_eq!(
+        get(
+            &viewer,
+            "empty/messages/search-count?hide_pending_media=1",
+            200
+        )
+        .await,
+        json!({"count":2})
+    );
+}
+
+#[tokio::test]
+async fn service_filter_off_returns_service_messages() {
+    let db = sqlite().await;
+    filter_message(&db, 1, Some(r#"{"action_type":"chat_add_user"}"#)).await;
+    filter_message(&db, 2, None).await;
+    filter_message(&db, 3, Some(r#"{"foo":"bar"}"#)).await;
+
+    assert_eq!(visible(&db, "").await, vec![1, 2, 3]);
+    assert_eq!(visible(&db, "&hide_service=false").await, vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn service_filter_hides_only_action_type_rows() {
+    let db = sqlite().await;
+    filter_message(&db, 1, None).await;
+    filter_message(&db, 2, Some(r#"{"action_type":"chat_joined_by_request"}"#)).await;
+    filter_message(&db, 3, Some(r#"{"foo":"bar"}"#)).await;
+    filter_message(&db, 4, Some("{}")).await;
+    filter_message(&db, 5, Some(r#"{"action_type":null}"#)).await;
+    filter_message(
+        &db,
+        6,
+        Some(r#"{"action_type":"chat_add_user","from_id":7}"#),
+    )
+    .await;
+    // A valid JSON array has no object key: the action type reads as NULL.
+    filter_message(&db, 7, Some("[]")).await;
+
+    assert_eq!(visible(&db, "&hide_service=1").await, vec![1, 3, 4, 5, 7]);
+}
+
+#[tokio::test]
+async fn service_and_pending_filters_compose() {
+    let db = sqlite().await;
+    filter_message(&db, 1, None).await;
+    filter_message(&db, 2, None).await;
+    filter_media(&db, "msg_2_video", 2, "video", false, 0, None).await;
+    filter_message(&db, 3, Some(r#"{"action_type":"chat_joined_by_link"}"#)).await;
+    filter_message(&db, 4, Some(r#"{"action_type":"chat_add_user"}"#)).await;
+    filter_media(&db, "msg_4_video", 4, "video", false, 0, None).await;
+    filter_message(&db, 5, None).await;
+    filter_media(&db, "msg_5_photo", 5, "photo", true, 0, None).await;
+    filter_message(&db, 6, None).await;
+    filter_message(&db, 7, Some("{}")).await;
+    filter_message(&db, 8, Some(r#"{"foo":"bar"}"#)).await;
+
+    // Service only: 3 and 4 have action_type; 2 is an ordinary pending row.
+    assert_eq!(
+        visible(&db, "&hide_service=1").await,
+        vec![1, 2, 5, 6, 7, 8]
+    );
+    // Pending only: 2 and 4 wait for media; 3 is a service row with no media.
+    assert_eq!(
+        visible(&db, "&hide_pending_media=1").await,
+        vec![1, 3, 5, 6, 7, 8]
+    );
+    // Both: only the ordinary, terminal or non-service rows remain.
+    assert_eq!(
+        visible(&db, "&hide_pending_media=1&hide_service=1").await,
+        vec![1, 5, 6, 7, 8]
+    );
+}
