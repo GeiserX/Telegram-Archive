@@ -256,6 +256,51 @@ fn share(name: &str) -> Principal {
     }
 }
 
+// A rename moves a link to a new name. Its old sessions keep the old name,
+// which the link no longer mints, so they cannot register; the device opens
+// the link again and subscribes under the new name. A later link with the
+// old label owns that name alone.
+#[tokio::test]
+async fn a_renamed_share_link_subscribes_again_under_its_new_name() {
+    let (app, pool) = fixture().await;
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
+       VALUES (1,'y','a','x','operator','[]','[1]');
+       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ('before','token:x','token',1,unixepoch(),unixepoch()),
+              ('after','token:y','token',1,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+    let owners = || async {
+        sqlx::query_scalar::<_, String>("SELECT username FROM push_subscriptions")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+    // Link 1 was renamed from x to y. Its session from before the rename is
+    // refused, while no link mints x and after link 2 takes the label.
+    let before = Some("viewer_auth=before");
+    assert_eq!(subscribe_as(&app, share("token:x"), before).await.0, 403);
+    sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
+       VALUES (2,'x','b','x','operator','[]','[1]');
+       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ('other','token:x','token',2,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+    assert_eq!(subscribe_as(&app, share("token:x"), before).await.0, 403);
+    assert!(owners().await.is_empty());
+    // Link 2 registers its own device under x.
+    let other = Some("viewer_auth=other");
+    assert_eq!(subscribe_as(&app, share("token:x"), other).await.0, 200);
+    assert_eq!(owners().await, ["token:x"]);
+    assert_eq!(push::recipients(&app, &chat).await.unwrap().len(), 1);
+    // Link 1's device, opened again after the rename, registers under y.
+    sqlx::query("DELETE FROM push_subscriptions")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let after = Some("viewer_auth=after");
+    assert_eq!(subscribe_as(&app, share("token:y"), after).await.0, 200);
+    assert_eq!(owners().await, ["token:y"]);
+    assert_eq!(push::recipients(&app, &chat).await.unwrap().len(), 1);
+}
+
 // A channel records only its owner name, as in 9.x. A share link owns it
 // only while it is the one link that mints the name, counting revoked and
 // expired links, and it is live. Anything else fails closed, and a
