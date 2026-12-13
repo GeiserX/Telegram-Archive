@@ -65,6 +65,7 @@ pub fn router(db: Database) -> Router {
 }
 
 pub fn router_with_options(db: Database, options: Options) -> Router {
+    open::check(&options);
     let root = options
         .media_root
         .canonicalize()
