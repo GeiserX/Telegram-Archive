@@ -263,7 +263,8 @@ pub async fn messages(mut chat: Chat) -> Result<Response> {
 }
 
 /// Whether this chat holds at least one actionable pending media row. Uses the
-/// same predicate as the page filter, so it stops at the first row.
+/// same predicate as the page filter, so it stops at the first row. An orphan
+/// row whose message is gone hides nothing, so it never counts.
 async fn chat_has_actionable_pending_media(chat: &Chat) -> bool {
     let mut args = Args::scoped(chat);
     let predicate = actionable_pending_media_predicate(&mut args, chat.viewer.attempts);
@@ -272,6 +273,8 @@ async fn chat_has_actionable_pending_media(chat: &Chat) -> bool {
         format!(
             "SELECT 1 AS found FROM media md \
              WHERE md.account_id = $1 AND md.chat_id = $2 AND md.message_id IS NOT NULL \
+               AND EXISTS (SELECT 1 FROM messages m WHERE m.account_id = md.account_id \
+                   AND m.chat_id = md.chat_id AND m.id = md.message_id) \
                AND {predicate} LIMIT 1"
         ),
     )
