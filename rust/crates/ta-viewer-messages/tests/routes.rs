@@ -4,8 +4,10 @@ use axum::{
     http::Request,
 };
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use ta_db::Database;
 use ta_scope::{ChatScope, Principal};
+use ta_viewer_messages::ViewerSettings;
 use tower::ServiceExt;
 
 const DATA: &str = r#"
@@ -52,9 +54,24 @@ async fn sqlite() -> Database {
     db
 }
 
+// Fixed settings, so an exported MEDIA_MAX_DOWNLOAD_ATTEMPTS or
+// TRANSCRIPTION_ENABLED never changes what these tests see.
+fn settings() -> ViewerSettings {
+    ViewerSettings {
+        timezone: chrono_tz::Europe::Madrid,
+        media_root: PathBuf::from("/data/backups/media"),
+        transcripts: true,
+        attempts: 5,
+    }
+}
+
+fn router(db: &Database) -> Router {
+    ta_viewer_messages::router_with(db.clone(), settings())
+}
+
 fn app(db: &Database, restricted: bool) -> Router {
     let scope = ChatScope::from_columns([], None, Some(r#"["sample-room","empty"]"#), false);
-    ta_viewer_messages::router(db.clone()).layer(Extension(Principal {
+    router(db).layer(Extension(Principal {
         username: "viewer".into(),
         role: "viewer".into(),
         scope,
@@ -382,12 +399,7 @@ async fn postgres_archive() {
 async fn validation_and_denial() {
     let db = sqlite().await;
     let viewer = app(&db, false);
-    get(
-        &ta_viewer_messages::router(db.clone()),
-        "sample-room/messages",
-        401,
-    )
-    .await;
+    get(&router(&db), "sample-room/messages", 401).await;
     for suffix in [
         "messages?limit=bad",
         "messages/dates",
@@ -489,7 +501,7 @@ async fn direct_ref_and_sender_entitlements_are_independent() {
         no_download: false,
         scope: ChatScope::from_columns([], Some("[1,2]"), None, false),
     };
-    let both = ta_viewer_messages::router(db.clone()).layer(Extension(user.clone()));
+    let both = router(&db).layer(Extension(user.clone()));
     let page = read(&both, "?before_id=3&limit=1").await;
     assert_eq!(page[0]["sender_account_id"], 2);
     let other = get(&both, "other-room/messages", 200).await;
@@ -497,7 +509,7 @@ async fn direct_ref_and_sender_entitlements_are_independent() {
     assert_eq!(other[0]["media"]["id"], "2_file");
     for grant in ["[]", "invalid", "[2]"] {
         let scope = ChatScope::from_columns([], Some(grant), None, false);
-        let viewer = ta_viewer_messages::router(db.clone()).layer(Extension(Principal {
+        let viewer = router(&db).layer(Extension(Principal {
             scope,
             ..user.clone()
         }));
