@@ -835,7 +835,8 @@ async fn independent_receiver_opens_record_and_checks_vapid_signature() {
 }
 
 // When a full window moves forward, a dropped row that no longer
-// exists was hard-deleted, not evicted, and gets its delete frame.
+// exists was hard-deleted, not evicted, and gets its delete frame. The same
+// chat id and message ids of another account do not count as stored.
 #[tokio::test]
 async fn poll_reports_a_hard_delete_that_left_a_full_window() {
     let (app, pool) = fixture().await;
@@ -843,7 +844,7 @@ async fn poll_reports_a_hard_delete_that_left_a_full_window() {
     sqlx::query(
         "WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM n WHERE id<256)
         INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
-        SELECT 1,7,id,CURRENT_TIMESTAMP,0,0 FROM n",
+        SELECT a,7,id,CURRENT_TIMESTAMP,0,0 FROM n, (SELECT 1 AS a UNION ALL SELECT 2)",
     )
     .execute(&pool)
     .await
@@ -865,7 +866,7 @@ async fn poll_reports_a_hard_delete_that_left_a_full_window() {
     assert_eq!(events[0]["type"], "new_message");
     assert_eq!(events[0]["message"]["id"], 257);
     // A hard delete of the oldest row in the same interval as an arrival.
-    sqlx::query("DELETE FROM messages WHERE id=2")
+    sqlx::query("DELETE FROM messages WHERE account_id=1 AND id=2")
         .execute(&pool)
         .await
         .unwrap();
