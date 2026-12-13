@@ -325,7 +325,8 @@ class TelegramListener:
     Real-time event listener for Telegram.
 
     Catches message edits and deletions as they happen and updates the database.
-    Designed to run alongside the scheduled backup process.
+    It holds the session folder while it runs, so no other process can use
+    it. For backups and live updates together, run the schedule command.
 
     RATE LIMITING PROTECTION:
     Uses a sliding window to limit deletions per chat. Edits are not limited,
