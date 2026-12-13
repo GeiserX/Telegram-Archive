@@ -298,9 +298,9 @@ fn stage(
     let before = if replace {
         let meta = dest.symlink_metadata()?;
         let damaged = meta.is_file()
-            && row.hash().is_some_and(|stored| {
-                stored == EMPTY_DIGEST || compute_file_hash(dest).is_ok_and(|disk| disk == stored)
-            });
+            && row
+                .hash()
+                .is_some_and(|stored| compute_file_hash(dest).is_ok_and(|disk| disk == stored));
         Some((meta, damaged))
     } else {
         None
@@ -316,7 +316,8 @@ fn stage(
     // A digest that records the damage cannot vouch for new bytes. Then
     // the size rule decides, as for a row without a digest. The save CAS
     // still requires the old digest, so a concurrent writer wins.
-    let damaged = before.as_ref().is_some_and(|(_, damaged)| *damaged);
+    let damaged =
+        row.hash() == Some(EMPTY_DIGEST) || before.as_ref().is_some_and(|(_, damaged)| *damaged);
     let rejected = match row.hash() {
         Some(stored) if !damaged => stored != hash,
         _ => suspect(size, row.file_size),
