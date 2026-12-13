@@ -331,3 +331,57 @@ async fn sqlite_lock_returns_temporary_unavailability_then_recovers() {
     assert_eq!(get(&app, "/api/folders").await, json!({"folders":[]}));
     pool.close().await;
 }
+
+// F052 follow-on: once this account recorded photo ids, the list advertises an
+// avatar only when one of those files is on disk, as the avatar route serves.
+#[tokio::test]
+async fn avatar_url_ignores_photos_only_another_account_recorded() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "INSERT INTO accounts (id,label) VALUES (2,'second');
+        INSERT INTO chats (account_id,id,ref,type,avatar_photo_id,last_synced_message_id)
+        VALUES (1,7,'mine','private',4,0),(2,7,'theirs','private',8,0),(1,9,'legacy','private',NULL,0);
+        INSERT INTO avatar_history (account_id,chat_id,photo_id,seen_at)
+        VALUES (1,7,4,'2024-01-02 00:00:00'),(2,7,8,'2024-01-02 00:00:00');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let media = tempfile::tempdir().unwrap();
+    let users = media.path().join("avatars/users");
+    std::fs::create_dir_all(&users).unwrap();
+    std::fs::write(users.join("7_8.jpg"), b"other account").unwrap();
+    std::fs::write(users.join("9.jpg"), b"legacy").unwrap();
+    let app = as_user(
+        &router_with_media_path(db.clone(), media.path().to_owned()),
+        ChatScope::from_columns([], None, None, false),
+    );
+    let url = |chat: Value| chat["avatar_url"].clone();
+    assert_eq!(url(get(&app, "/api/chats/mine").await), Value::Null);
+    assert_eq!(
+        url(get(&app, "/api/chats/theirs").await),
+        "/media/avatar/theirs"
+    );
+    // No record at all: any cached file for the id still counts.
+    assert_eq!(
+        url(get(&app, "/api/chats/legacy").await),
+        "/media/avatar/legacy"
+    );
+    // An older sighting of this account that is on disk is served instead.
+    sqlx::raw_sql(
+        "INSERT INTO avatar_history (account_id,chat_id,photo_id,seen_at)
+         VALUES (1,7,3,'2024-01-01 00:00:00');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    std::fs::write(users.join("7_3.jpg"), b"older").unwrap();
+    assert_eq!(
+        url(get(&app, "/api/chats/mine").await),
+        "/media/avatar/mine"
+    );
+}

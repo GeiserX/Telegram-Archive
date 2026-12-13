@@ -207,6 +207,68 @@ async fn upgrade_sqlite(
     Ok(())
 }
 
+/// The fixed-width SQLite form of an archive timestamp that the change feed
+/// sorts and pages on: `YYYY-MM-DD HH:MM:SS.ffffff`. A query matches an index
+/// below only when it applies this exact expression to the table's column.
+#[macro_export]
+macro_rules! sqlite_event_at {
+    ($column:literal) => {
+        concat!(
+            "substr(replace(",
+            $column,
+            ",'T',' '),1,19) || '.' || substr(substr(",
+            $column,
+            ",21) || '000000',1,6)"
+        )
+    };
+}
+
+// One index per change stream: its fixed-width time, then its tie-break keys,
+// limited to the rows the stream reads. Transcripts lead with their status,
+// or the planner prefers the plain status index and sorts.
+const CHANGE_INDEXES: &[(&str, &str, &str, &str)] = &[
+    (
+        "message_versions",
+        "captured_at",
+        "ix_message_versions_event_at",
+        concat!(
+            "CREATE INDEX IF NOT EXISTS ix_message_versions_event_at ON message_versions (",
+            sqlite_event_at!("captured_at"),
+            ", id)"
+        ),
+    ),
+    (
+        "reaction_history",
+        "observed_at",
+        "ix_reaction_history_event_at",
+        concat!(
+            "CREATE INDEX IF NOT EXISTS ix_reaction_history_event_at ON reaction_history (",
+            sqlite_event_at!("observed_at"),
+            ", id) WHERE count<previous_count"
+        ),
+    ),
+    (
+        "messages",
+        "deleted_at",
+        "ix_messages_deleted_event_at",
+        concat!(
+            "CREATE INDEX IF NOT EXISTS ix_messages_deleted_event_at ON messages (",
+            sqlite_event_at!("deleted_at"),
+            ", account_id, chat_id, id) WHERE is_deleted=1 AND deleted_at IS NOT NULL"
+        ),
+    ),
+    (
+        "media_transcripts",
+        "completed_at",
+        "ix_media_transcripts_event_at",
+        concat!(
+            "CREATE INDEX IF NOT EXISTS ix_media_transcripts_event_at ON media_transcripts (status, ",
+            sqlite_event_at!("completed_at"),
+            ", id) WHERE completed_at IS NOT NULL"
+        ),
+    ),
+];
+
 // columns.txt is the ORM's table, ordered primary key and non-key columns.
 // Extra columns and private rollback tables can survive Python upgrades.
 fn validate(schema: &Capabilities) -> Result<()> {
@@ -241,6 +303,7 @@ impl Session<'_> {
         let sqlite = matches!(self, Self::Sqlite(_));
         let stamp = before.revision.clone();
         if stamp.as_deref() == Some(HEAD) {
+            self.extend().await?;
             return validate(&before);
         }
         if before.has_table("alembic_version")
@@ -381,6 +444,7 @@ impl Session<'_> {
         })
         .await?;
         self.add_columns(&before).await?;
+        self.extend().await?;
         self.run(include_str!("../sql/indexes.sql")).await?;
         self.search(&before).await?;
         if let Some(rev) = revision {
@@ -463,6 +527,39 @@ impl Session<'_> {
             }
             Self::Postgres(_) => {
                 dates!("TIMESTAMP WITHOUT TIME ZONE");
+            }
+        }
+        Ok(())
+    }
+
+    /// Additive v10 columns that Python 9.x ignores. The revision stays at
+    /// [HEAD], so 9.14.2 still opens the archive, and rows it writes there
+    /// leave these columns NULL. Writes only when a column is missing.
+    async fn extend(&mut self) -> Result<()> {
+        let schema = self.inspect().await?;
+        if schema.has_table("push_subscriptions")
+            && !schema.has_column("push_subscriptions", "source_token_id")
+        {
+            // A share session's push channel names the link it came from.
+            // Links that share a label share the owner name, so name alone
+            // cannot tell their channels apart.
+            self.run("ALTER TABLE push_subscriptions ADD COLUMN source_token_id INTEGER")
+                .await?;
+            self.run(include_str!("../sql/push_sources.sql")).await?;
+            self.run(
+                "CREATE INDEX IF NOT EXISTS idx_push_sub_source_token
+                 ON push_subscriptions (source_token_id)",
+            )
+            .await?;
+        }
+        if matches!(self, Self::Sqlite(_)) {
+            // The change feed orders SQLite timestamps by a fixed-width form,
+            // so Python's six-digit fractions and bare seconds tie. Index that
+            // exact expression, or every page sorts the whole stream.
+            for (table, column, name, sql) in CHANGE_INDEXES {
+                if schema.has_column(table, column) && !schema.has_index(name) {
+                    self.run(*sql).await?;
+                }
             }
         }
         Ok(())

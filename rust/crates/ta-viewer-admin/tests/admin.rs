@@ -522,6 +522,111 @@ async fn end_all_validates_first_and_clears_cookie_even_if_audit_fails() {
 }
 
 #[tokio::test]
+async fn end_all_reads_the_session_cookie_like_the_access_layer() {
+    // Quoted values and the last duplicate win, as in the authentication layer.
+    for cookie in [
+        r#"viewer_auth="current""#,
+        "viewer_auth=bogus; viewer_auth=current",
+    ] {
+        let (pool, app) = setup().await;
+        session(&pool, "current", "operator", None).await;
+        session(&pool, "bogus", "operator", None).await;
+        let headers = [("cookie", cookie)];
+        let (set, response) =
+            send(&app, "POST", END, r#"{"keep_current":true}"#, &headers, 200).await;
+        assert_eq!(
+            response,
+            json!({"success":true,"ended":1,"current_session_ended":false}),
+            "{cookie}"
+        );
+        assert!(!set.contains_key("set-cookie"));
+        assert_eq!(sessions(&pool).await, ["current"], "{cookie}");
+        let (set, response) = send(&app, "POST", END, "", &headers, 200).await;
+        assert_eq!(
+            response,
+            json!({"success":true,"ended":1,"current_session_ended":true}),
+            "{cookie}"
+        );
+        assert_eq!(set["clear-site-data"], "\"cache\"");
+        assert!(set["set-cookie"].to_str().unwrap().contains("Max-Age=0"));
+    }
+}
+
+#[tokio::test]
+async fn a_token_and_its_audit_row_commit_together() {
+    let (pool, app) = setup().await;
+    sqlx::query(
+        "CREATE TRIGGER refuse_audit BEFORE INSERT ON viewer_audit_log
+        BEGIN SELECT RAISE(ABORT, 'fixture driver detail'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let body = json!({"label":"x","allowed_chat_refs":["a"]});
+    let failed = call(&app, "POST", "tokens", body.clone(), 500).await;
+    assert_eq!(failed, json!({"detail":"Internal server error"}));
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM viewer_tokens")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(count().await, 0);
+    sqlx::query("DROP TRIGGER refuse_audit")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let created = call(&app, "POST", "tokens", body, 200).await;
+    assert_eq!(count().await, 1);
+    assert_eq!(
+        get(&app, "audit").await["logs"][0]["action"],
+        format!("token_created:{}", created["id"])
+    );
+}
+
+#[tokio::test]
+async fn revoking_a_token_removes_its_push_channels_and_keeps_its_siblings() {
+    let (pool, app) = setup().await;
+    for label in ["shared", "shared", "shared"] {
+        call(
+            &app,
+            "POST",
+            "tokens",
+            json!({"label":label,"allowed_chat_refs":["a"]}),
+            200,
+        )
+        .await;
+    }
+    sqlx::query(
+        "INSERT INTO push_subscriptions (endpoint, username, p256dh, auth, source_token_id) VALUES
+        ('https://push.invalid/1','token:shared','fixture','fixture',1),
+        ('https://push.invalid/2','token:shared','fixture','fixture',2),
+        ('https://push.invalid/3','token:shared','fixture','fixture',3)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let channels = || async {
+        sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT source_token_id FROM push_subscriptions ORDER BY source_token_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    // Token 2 has a session and a legacy channel without a source, token 1
+    // has no session left. Each revocation removes only that token's own.
+    session(&pool, "second", "token:shared", Some(2)).await;
+    call(&app, "PUT", "tokens/1", json!({"is_revoked":true}), 200).await;
+    assert_eq!(channels().await, [None, Some(2), Some(3)]);
+    call(&app, "DELETE", "tokens/2", Value::Null, 200).await;
+    assert_eq!(channels().await, [Some(3)]);
+    assert!(sessions(&pool).await.is_empty());
+    call(&app, "PUT", "tokens/3", json!({"label":"renamed"}), 200).await;
+    assert_eq!(channels().await, [Some(3)]);
+}
+
+#[tokio::test]
 async fn proxy_cannot_keep_another_users_session() {
     let (pool, app) = setup().await;
     session(&pool, "current", "reader", None).await;

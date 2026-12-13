@@ -207,9 +207,12 @@ pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Resul
         tx.commit().await?;
         row
     });
+    // Access is already revoked and stays revoked. Push cleanup is best
+    // effort here, as in Python, and push delivery checks the account again.
     admin
         .purge(Revocation::Username(&viewer.username), Default::default())
-        .await;
+        .await
+        .ok();
     admin
         .record(
             &format!("viewer_updated:{}", viewer.username),
@@ -236,9 +239,12 @@ pub async fn delete(admin: Admin, Path(raw): Path<String>) -> Result {
         tx.commit().await?;
         name
     });
+    // Access is already revoked and stays revoked. Push cleanup is best
+    // effort here, as in Python, and push delivery checks the account again.
     admin
         .purge(Revocation::Username(&username), Default::default())
-        .await;
+        .await
+        .ok();
     admin
         .record(
             &format!("viewer_deleted:{username}"),

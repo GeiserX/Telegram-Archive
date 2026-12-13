@@ -13,12 +13,14 @@ use tower::ServiceExt;
 const SEED: &str = r#"
 INSERT INTO accounts (id,label) VALUES (2,'other');
 INSERT INTO chats (account_id,id,ref,type,last_synced_message_id,avatar_photo_id)
- VALUES (1,7,'room','private',0,4),(2,7,'other','private',0,8),(1,9,'third','private',0,NULL);
+ VALUES (1,7,'room','private',0,4),(2,7,'other','private',0,8),(1,9,'third','private',0,NULL),
+ (1,-19,'group','group',0,NULL);
 INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
  VALUES (1,7,1,7,'2024-01-02 12:00:00','a caption',0,0),
  (1,7,2,7,'2024-01-02 12:01:00','next',0,0),
  (2,7,1,7,'2024-01-02 12:02:00','other',0,0),
- (1,9,1,9,'2024-01-02 12:03:00','unrelated',0,0);
+ (1,9,1,9,'2024-01-02 12:03:00','unrelated',0,0),
+ (1,-19,1,9,'2024-01-02 12:04:00','group',0,0);
 INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,file_name,downloaded,content_hash)
  VALUES (1,7,1,'import_7_1','photo','7/photo.png','import_7_1_a name.png',1,NULL),
  (1,7,1,'voice_v2','voice','C:\old\media\7\sound.ogg','20_sound.ogg',1,'match'),
@@ -29,10 +31,12 @@ INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,file_name,dow
  (1,7,1,'legacy','video_note','19/legacy.mp4',NULL,0,NULL),
  (1,7,1,'absent','file',NULL,NULL,0,NULL),
  (2,7,1,'import_7_1','photo','7/other.png',NULL,1,NULL),
- (1,9,1,'third','sticker','7/other.png',NULL,1,NULL);
+ (1,9,1,'third','sticker','7/other.png',NULL,1,NULL),
+ (1,-19,1,'group_legacy','video_note','19/legacy.mp4',NULL,0,NULL);
 INSERT INTO media_versions (account_id,chat_id,message_id,media_id,file_path,downloaded,date,captured_at)
  VALUES (2,7,1,'old','7/other.png',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
- (1,7,1,'old','7/old.png',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+ (1,7,1,'old','7/old.png',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+ (1,7,2,'twin','7/twin.ogg',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
 INSERT INTO avatar_history (account_id,chat_id,photo_id,seen_at)
  VALUES (1,7,1,'2024-01-02 12:00:00'),(1,7,3,'2024-01-03 12:00:00'),
  (2,7,8,'2024-01-04 12:00:00'),(1,9,NULL,'2024-01-05 12:00:00');
@@ -186,7 +190,8 @@ async fn files(app: &Router, restricted: &Router) {
         "attachment; filename=\"unsafe.svg\""
     );
     assert_eq!(get(app, "/media/room/1_v1").await, "earlier");
-    assert_eq!(get(app, "/media/room/1_video_note").await, "legacy");
+    // The group's row names its old folder `19/`; the file sits in `-19/`.
+    assert_eq!(get(app, "/media/group/1_video_note").await, "legacy");
     for key in [
         "1_v2",
         "1_v01",
@@ -194,6 +199,8 @@ async fn files(app: &Router, restricted: &Router) {
         "1_bad",
         "1_link",
         "1_sticker",
+        // The private chat 7 must not reach group -19's folder.
+        "1_video_note",
         "oops",
     ] {
         request(app, &format!("/media/room/{key}"), &[], 404).await;
@@ -208,7 +215,8 @@ async fn files(app: &Router, restricted: &Router) {
     assert_eq!(a, get(app, "/media/thumb/320/room/1_photo").await);
     let thumb = image::load_from_memory_with_format(&a, image::ImageFormat::WebP).unwrap();
     assert_eq!((thumb.width(), thumb.height()), (320, 120));
-    let still = get(app, "/media/thumb/320/room/1_video_note").await;
+    request(app, "/media/thumb/320/room/1_video_note", &[], 404).await;
+    let still = get(app, "/media/thumb/320/group/1_video_note").await;
     assert_eq!(still, a);
 }
 
@@ -306,7 +314,7 @@ async fn exercise(db: Database) {
             ..Options::default()
         },
     );
-    let refs = r#"["room","third","other"]"#;
+    let refs = r#"["room","third","other","group"]"#;
     let app = client(&router, "master", false, refs);
     let restricted = client(&router, "viewer", true, refs);
     files(&app, &restricted).await;
@@ -410,4 +418,157 @@ async fn postgres_http() {
         cluster.0.path().display()
     );
     exercise(Database::connect(&url).await.unwrap()).await;
+}
+
+async fn sqlite(seed: &'static str) -> Database {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    run(&db, seed).await;
+    db
+}
+async fn run(db: &Database, sql: &'static str) {
+    let Database::Sqlite(pool) = db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(sql).execute(pool).await.unwrap();
+}
+async fn post(app: &Router, url: &str) -> (u16, Value) {
+    let req = Request::builder().uri(url).method("POST");
+    let response = app
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test]
+async fn avatar_fallback_stays_within_the_accounts_own_photos() {
+    let db = sqlite(
+        "INSERT INTO accounts (id,label) VALUES (2,'other');
+        INSERT INTO chats (account_id,id,ref,type,last_synced_message_id,avatar_photo_id)
+         VALUES (1,7,'room','private',0,4),(2,7,'other','private',0,8);
+        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (1,7,1,7,'2024-01-02 12:00:00','hi',0,0);
+        INSERT INTO avatar_history (account_id,chat_id,photo_id,seen_at)
+         VALUES (1,7,3,'2024-01-03 12:00:00'),(2,7,8,'2024-01-04 12:00:00');",
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("media");
+    let avatars = root.join("avatars/users");
+    fs::create_dir_all(&avatars).unwrap();
+    // Account 1 recorded photo 4 and saw photo 3; neither file is here yet.
+    // Only account 2 saw photo 8, and the legacy file has no photo id.
+    fs::write(avatars.join("7_8.jpg"), "other account").unwrap();
+    fs::write(avatars.join("7.jpg"), "legacy").unwrap();
+    let router = router_with_options(
+        db,
+        Options {
+            media_root: root,
+            ..Options::default()
+        },
+    );
+    let app = client(&router, "viewer", false, r#"["room"]"#);
+    for url in ["/media/avatar/room", "/media/avatar/room/1"] {
+        request(&app, url, &[], 404).await;
+    }
+    fs::write(avatars.join("7_3.jpg"), "seen by account 1").unwrap();
+    for url in ["/media/avatar/room", "/media/avatar/room/1"] {
+        assert_eq!(get(&app, url).await, "seen by account 1");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn open_commands_run_in_the_shell_with_quoted_values() {
+    let name = "a$(touch pwned)'b.jpg";
+    let db = sqlite(String::leak(format!(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id) VALUES (1,7,'room','private',0);
+        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (1,7,1,7,'2024-01-02 12:00:00','hi',0,0);
+        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded)
+         VALUES (1,7,1,'q','photo','7/{}',1);",
+        name.replace('\'', "''")
+    )))
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("media");
+    fs::create_dir_all(root.join("7")).unwrap();
+    fs::write(root.join("7").join(name), "photo").unwrap();
+    let router = router_with_options(
+        db,
+        Options {
+            media_root: root.clone(),
+            // Shell syntax an operator may already use: a cd, &&, an env prefix.
+            open_file: Some("cd %DIR% && touch %FILENAME%.seen".into()),
+            open_path: Some("FOO=1 true %PATH%".into()),
+            ..Options::default()
+        },
+    );
+    let app = client(&router, "master", false, r#"["room"]"#);
+    assert_eq!(
+        post(&app, "/media/open-path/room/1_photo").await,
+        (200, json!({"ok":true}))
+    );
+    assert_eq!(
+        post(&app, "/media/open/room/1_photo").await,
+        (200, json!({"ok":true}))
+    );
+    let seen = root.join("7").join(format!("{name}.seen"));
+    for _ in 0..100 {
+        if seen.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(seen.exists());
+    assert!(!root.join("7/pwned").exists());
+}
+
+#[tokio::test]
+async fn transcript_twins_stay_inside_the_served_chat() {
+    let db = sqlite(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+         VALUES (1,7,'room','private',0),(1,9,'third','private',0);
+        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (1,7,1,7,'2024-01-02 12:00:00','a',0,0),(1,7,2,7,'2024-01-02 12:01:00','c',0,0),
+         (1,9,1,9,'2024-01-02 12:00:00','b',0,0);
+        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded,content_hash)
+         VALUES (1,7,1,'a','voice','7/a.ogg',1,'h'),(1,9,1,'b','voice','9/b.ogg',1,'h');
+        INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at,text,idempotency_key)
+         VALUES (1,'b','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'other chat','h');",
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("media");
+    fs::create_dir_all(&root).unwrap();
+    let router = router_with_options(
+        db.clone(),
+        Options {
+            media_root: root,
+            transcription_enabled: true,
+            ..Options::default()
+        },
+    );
+    // The viewer may read chat 7 only; the same audio was transcribed in chat 9.
+    let app = client(&router, "viewer", false, r#"["room"]"#);
+    let item = &data(&app, "/api/chats/room/media").await["items"][0];
+    assert_eq!(item["id"], "1_voice");
+    assert!(item["transcript"].is_null());
+    assert_eq!(item["transcripts"], json!([]));
+    // A twin whose media now lives only in chat 7's kept versions is still used.
+    run(
+        &db,
+        "INSERT INTO media_versions (account_id,chat_id,message_id,media_id,file_path,downloaded,date,captured_at)
+         VALUES (1,7,2,'gone','7/gone.ogg',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+        INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at,text,idempotency_key)
+         VALUES (1,'gone','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'same chat','h');",
+    )
+    .await;
+    let item = &data(&app, "/api/chats/room/media").await["items"][0];
+    assert_eq!(item["transcript"]["text"], "same chat");
+    assert_eq!(item["transcripts"].as_array().unwrap().len(), 1);
 }

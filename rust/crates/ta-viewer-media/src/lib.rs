@@ -70,7 +70,10 @@ pub fn router_with_options(db: Database, options: Options) -> Router {
         .canonicalize()
         .ok()
         .filter(|p| p.is_dir());
-    let thumbs = thumbnails::Cache::new(root.as_deref(), options.thumbnail_cache.as_deref());
+    let thumbs = Arc::new(thumbnails::Cache::new(
+        root.as_deref(),
+        options.thumbnail_cache.as_deref(),
+    ));
     Router::new()
         .route("/media/{chat_ref}/{media_key}", get(media))
         .route(
@@ -102,7 +105,7 @@ struct App {
     db: Database,
     options: Options,
     root: Option<PathBuf>,
-    thumbs: thumbnails::Cache,
+    thumbs: Arc<thumbnails::Cache>,
     senders: images::Senders,
 }
 type Shared = Arc<App>;
@@ -249,7 +252,7 @@ async fn media(
         .unwrap_or(0);
     let root = app.download_root(&user)?;
     let row = app.row(&chat, &key).await?;
-    let path = files::resolve(root, row.path.as_deref())
+    let path = files::resolve(root, row.path.as_deref(), chat.id)
         .await
         .ok_or_else(no_file)?;
     let mime = files::inline(&path);

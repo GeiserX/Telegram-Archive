@@ -4,9 +4,10 @@ use super::Oidc;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::TimeDelta;
 use openidconnect::{
-    AdditionalClaims, ClientId, ClientSecret, CsrfToken, EmptyExtraTokenFields, EndSessionUrl,
-    HttpRequest, HttpResponse, IdTokenFields, IdTokenVerifier, IssuerUrl, JsonWebKeySetUrl,
-    LogoutRequest, Nonce, PkceCodeChallenge, PostLogoutRedirectUrl, RedirectUrl,
+    AdditionalClaims, ClaimsVerificationError, ClientId, ClientSecret, CsrfToken,
+    EmptyExtraTokenFields, EndSessionUrl, HttpRequest, HttpResponse, IdTokenFields,
+    IdTokenVerifier, IssuerUrl, JsonWebKeySetUrl, LogoutRequest, Nonce, PkceCodeChallenge,
+    PostLogoutRedirectUrl, RedirectUrl,
     core::{
         CoreClientAuthMethod, CoreGenderClaim, CoreJsonWebKeySet,
         CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm,
@@ -50,9 +51,11 @@ struct Document {
     id_token_signing_alg_values_supported: Option<Vec<CoreJwsSigningAlgorithm>>,
 }
 
+#[derive(Clone)]
 pub(super) struct Provider {
     issuer: IssuerUrl,
     keys: CoreJsonWebKeySet,
+    jwks: Option<JsonWebKeySetUrl>,
     algorithms: Vec<CoreJwsSigningAlgorithm>,
     authorize: Url,
     token: Url,
@@ -68,6 +71,8 @@ struct Cached {
 #[derive(Default)]
 pub(super) struct Discovery {
     cached: Mutex<Option<Cached>>,
+    // Last forced key refresh. Lock only while holding `cached`.
+    refreshed: Mutex<Option<Instant>>,
     http: OnceLock<Option<reqwest::Client>>,
     #[cfg(test)]
     pub(crate) mock: Option<Arc<dyn Fn(HttpRequest) -> HttpResponse + Send + Sync>>,
@@ -174,6 +179,7 @@ impl Oidc {
         }
         // A provider without a key set may only sign with the shared secret.
         // Never accept an unsigned ID token or use public keys for HMAC.
+        let jwks = metadata.jwks_uri.clone();
         let (keys, algorithms) = match metadata.jwks_uri {
             Some(uri) => {
                 let keys = CoreJsonWebKeySet::fetch_async(&uri, &self.discovery)
@@ -224,12 +230,50 @@ impl Oidc {
         Some(Provider {
             issuer: metadata.issuer,
             keys,
+            jwks,
             algorithms,
             authorize: metadata.authorization_endpoint,
             token: metadata.token_endpoint,
             post,
             logout,
         })
+    }
+
+    /// Fetch the signing keys again after a provider rotates them, without
+    /// waiting for the hourly discovery. At most one forced fetch a minute,
+    /// so tokens with unknown keys cannot drive traffic to the provider.
+    async fn refresh_keys(&self, stale: &Arc<Provider>) -> Option<Arc<Provider>> {
+        let uri = stale.jwks.as_ref()?;
+        let mut cached = self.discovery.cached.lock().await;
+        if let Some(entry) = &*cached
+            && Instant::now() < entry.until
+            && let Some(current) = &entry.provider
+            && !Arc::ptr_eq(current, stale)
+        {
+            // Another login refreshed or rediscovered in the meantime.
+            return Some(current.clone());
+        }
+        let mut last = self.discovery.refreshed.lock().await;
+        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+            return None;
+        }
+        *last = Some(Instant::now());
+        let keys = CoreJsonWebKeySet::fetch_async(uri, &self.discovery)
+            .await
+            .ok()?;
+        let fresh = Arc::new(Provider {
+            keys,
+            ..Provider::clone(stale)
+        });
+        if let Some(entry) = cached.as_mut()
+            && entry
+                .provider
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, stale))
+        {
+            entry.provider = Some(fresh.clone());
+        }
+        Some(fresh)
     }
 
     pub(crate) async fn logout_url(&self) -> Option<String> {
@@ -292,21 +336,33 @@ impl Oidc {
             return None;
         }
         let token: Fields = serde_json::from_slice(response.body()).ok()?;
-        let verifier = IdTokenVerifier::new_confidential_client(
-            ClientId::new(self.client_id.clone()),
-            ClientSecret::new(self.secret.clone()),
-            provider.issuer.clone(),
-            provider.keys.clone(),
-        )
-        .set_allowed_algs(provider.algorithms.clone())
-        .set_time_fn(|| ta_clock::now() - TimeDelta::seconds(60))
-        // The verifier always requires our client ID. Accept additional
-        // audiences only with the authorized party check immediately below.
-        .set_other_audience_verifier_fn(|_| true);
-        let claims = token
-            .id_token()?
-            .claims(&verifier, &Nonce::new(pending.n))
-            .ok()?;
+        let verifier = |provider: &Provider| {
+            IdTokenVerifier::new_confidential_client(
+                ClientId::new(self.client_id.clone()),
+                ClientSecret::new(self.secret.clone()),
+                provider.issuer.clone(),
+                provider.keys.clone(),
+            )
+            .set_allowed_algs(provider.algorithms.clone())
+            .set_time_fn(|| ta_clock::now() - TimeDelta::seconds(60))
+            // The verifier always requires our client ID. Accept additional
+            // audiences only with the authorized party check immediately below.
+            .set_other_audience_verifier_fn(|_| true)
+        };
+        let id_token = token.id_token()?;
+        let nonce = Nonce::new(pending.n);
+        let first = verifier(&provider);
+        let claims = match id_token.claims(&first, &nonce) {
+            Ok(claims) => claims,
+            // The provider may have rotated its keys, with or without a key
+            // ID. Verify the same token once more against a fresh key set.
+            // Every claim check still applies, and the code is not reused.
+            Err(ClaimsVerificationError::SignatureVerification(_)) => {
+                let fresh = self.refresh_keys(&provider).await?;
+                id_token.claims(&verifier(&fresh), &nonce).ok()?
+            }
+            Err(_) => return None,
+        };
         if (claims.audiences().len() > 1 || claims.authorized_party().is_some())
             && claims.authorized_party().map(|p| p.as_str()) != Some(&self.client_id)
         {

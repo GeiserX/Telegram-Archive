@@ -27,14 +27,13 @@ use std::{
 pub use store::{revoke_share, revoke_viewer};
 use ta_db::Database;
 use ta_scope::{ChatScope, Principal};
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::Semaphore;
 
 type Access = Arc<Auth>;
 
 struct Auth {
     db: Database,
     cfg: Config,
-    display: OnceCell<Vec<i64>>,
     attempts: Mutex<HashMap<String, Vec<Instant>>>,
     hashing: Arc<Semaphore>,
     // A configured master can still sign in when the database is offline.
@@ -134,7 +133,28 @@ impl Identity {
     }
 }
 
+/// A remembered master session lives as long as a stored session would.
+fn temporary_live(created: f64, lifetime: u64, at: f64) -> bool {
+    at - created <= lifetime as f64
+}
+
 impl Auth {
+    /// The database could not confirm a remembered master session. The
+    /// lookup can outlast the session, so check its age again afterwards.
+    fn offline_master(&self, key: &str, at: f64) -> Result<Identity, Failure> {
+        let mut temporary = self.temporary.lock().unwrap();
+        match temporary.get(key).copied() {
+            Some(created) if temporary_live(created, self.cfg.lifetime, at) => {
+                Ok(Identity::new(&self.cfg.master, "master"))
+            }
+            Some(_) => {
+                temporary.remove(key);
+                Err(Failure(401, "Session expired"))
+            }
+            None => Err(Failure::DENIED),
+        }
+    }
+
     fn remember_master(&self, key: String) {
         let mut temporary = self.temporary.lock().unwrap();
         if temporary.len() >= 10
@@ -167,21 +187,19 @@ impl Auth {
         let key = meta.key.as_deref().ok_or(Failure::DENIED)?;
         let temporary = self.temporary.lock().unwrap().get(key).copied();
         if let Some(created) = temporary {
-            let age = now() - created;
-            if age > self.cfg.lifetime as f64 {
+            let at = now();
+            if !temporary_live(created, self.cfg.lifetime, at) {
                 self.temporary.lock().unwrap().remove(key);
                 return Err(Failure(401, "Session expired"));
             }
-            if age < 60.0 {
+            if at - created < 60.0 {
                 return Ok(Identity::new(&self.cfg.master, "master"));
             }
         }
         let result = store::session(&self.db, key, &self.cfg, touch).await;
         if temporary.is_some() {
-            if matches!(result, Err(Failure::DB))
-                && self.temporary.lock().unwrap().contains_key(key)
-            {
-                return Ok(Identity::new(&self.cfg.master, "master"));
+            if matches!(result, Err(Failure::DB)) {
+                return self.offline_master(key, now());
             }
             self.temporary.lock().unwrap().remove(key);
         }
@@ -212,10 +230,12 @@ async fn enforce(
     {
         return Err(Failure(403, "Admin access required"));
     }
-    let display = auth
-        .display
-        .get_or_try_init(|| store::normalize(&auth.db, &auth.cfg.display))
-        .await?;
+    // A cold cache must not turn a database outage into a 503 for sessions
+    // that still resolve, such as a temporary master.
+    let display = ta_scope::display_filter(&auth.cfg.display, || {
+        store::normalize(&auth.db, &auth.cfg.display)
+    })
+    .await;
     if meta.proxy.is_none()
         && !auth.cfg.unconfigured()
         && let Some(key) = meta.key.as_deref()
@@ -226,7 +246,7 @@ async fn enforce(
             id: hex::encode(digest.as_ref()),
         });
     }
-    request.extensions_mut().insert(user.principal(display));
+    request.extensions_mut().insert(user.principal(&display));
     Ok(next.run(request).await)
 }
 
@@ -240,7 +260,6 @@ fn build(db: Database, protected: Router, cfg: Config) -> Router {
     let auth = Arc::new(Auth {
         db,
         cfg,
-        display: OnceCell::new(),
         attempts: Mutex::default(),
         temporary: Mutex::default(),
         hashing: Arc::new(Semaphore::new(4)),

@@ -85,15 +85,31 @@ pub async fn create(admin: Admin, body: Bytes) -> Result {
     let secret = hex::encode(grants::random_bytes()?);
     let (digest, salt) = grants::hash(secret.clone(), true).await?;
     let created_at = now();
-    let id: i32 = with_pool!(admin.db, pool, sqlx::query_scalar(
-        "INSERT INTO viewer_tokens (label, token_hash, token_salt, created_by, allowed_chat_ids,
-          allowed_chat_refs, no_download, expires_at, created_at)
-          VALUES ($1, $2, $3, $4, '[]', $5, $6, $7, $8) RETURNING id")
-        .bind(label).bind(digest).bind(salt).bind(&admin.username).bind(&refs)
-        .bind(no_download).bind(expires_at).bind(created_at).fetch_one(pool).await?);
-    admin
-        .record(&format!("token_created:{id}"), "/api/admin/tokens")
+    // The link and its audit row commit together. A failed audit write
+    // leaves no live link that nobody holds the secret for.
+    let id: i32 = with_pool!(admin.db, pool, {
+        let mut tx = pool.begin().await?;
+        let id: i32 = sqlx::query_scalar(
+            "INSERT INTO viewer_tokens (label, token_hash, token_salt, created_by, allowed_chat_ids,
+              allowed_chat_refs, no_download, expires_at, created_at)
+              VALUES ($1, $2, $3, $4, '[]', $5, $6, $7, $8) RETURNING id",
+        )
+        .bind(label)
+        .bind(digest)
+        .bind(salt)
+        .bind(&admin.username)
+        .bind(&refs)
+        .bind(no_download)
+        .bind(expires_at)
+        .bind(created_at)
+        .fetch_one(&mut *tx)
         .await?;
+        audit!(admin, &format!("token_created:{id}"), "/api/admin/tokens")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        id
+    });
     let scope = grants::read(&None, &Some(refs));
     Ok(Json(
         json!({"id":id, "label":label, "token":secret, "allowed_chat_refs":scope.allowed_chat_refs(),
@@ -107,6 +123,9 @@ fn missing() -> Error {
 
 const DELETE_SESSIONS: &str =
     "DELETE FROM viewer_sessions WHERE source_token_id = $1 RETURNING token, username";
+// A link's push channels go by its ID, even when no session is left. Another
+// link with the same label keeps its own channels.
+const DELETE_CHANNELS: &str = "DELETE FROM push_subscriptions WHERE source_token_id = $1";
 
 pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Result {
     let id = integer(&raw, "path", "token_id")?;
@@ -143,6 +162,10 @@ pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Resul
         .await?
         .ok_or_else(missing)?;
         let ended = if invalidate {
+            sqlx::query(DELETE_CHANNELS)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
             sqlx::query_as(DELETE_SESSIONS)
                 .bind(id)
                 .fetch_all(&mut *tx)
@@ -154,9 +177,12 @@ pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Resul
         (token, ended)
     });
     if invalidate {
+        // The link's own channels went with the update. Legacy rows without
+        // a link ID are best effort.
         admin
             .purge(Revocation::SourceToken(id), ended.into_iter().collect())
-            .await;
+            .await
+            .ok();
     }
     admin
         .record(
@@ -175,6 +201,10 @@ pub async fn delete(admin: Admin, Path(raw): Path<String>) -> Result {
     let id = integer(&raw, "path", "token_id")?;
     let (deleted, ended) = with_pool!(admin.db, pool, {
         let mut tx = pool.begin().await?;
+        sqlx::query(DELETE_CHANNELS)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         let ended = sqlx::query_as(DELETE_SESSIONS)
             .bind(id)
             .fetch_all(&mut *tx)
@@ -189,7 +219,8 @@ pub async fn delete(admin: Admin, Path(raw): Path<String>) -> Result {
     });
     admin
         .purge(Revocation::SourceToken(id), ended.into_iter().collect())
-        .await;
+        .await
+        .ok();
     if deleted == 0 {
         return Err(missing());
     }

@@ -3,7 +3,74 @@
 
 pub mod query;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+};
+
+/// Name of the viewer session cookie.
+pub const SESSION_COOKIE: &str = "viewer_auth";
+
+/// Read one cookie from every `Cookie` header value, in request order, with
+/// the rule the authentication layer uses: an exact name match, surrounding
+/// double quotes removed, and the last occurrence wins. An empty last value
+/// means no cookie. Every handler that reads the session cookie again must
+/// use this, or it can resolve a different session than the one authenticated.
+///
+/// ```
+/// let headers = ["viewer_auth=stale; theme=dark", "viewer_auth=\"fresh\""];
+/// assert_eq!(ta_scope::cookie(headers, "viewer_auth"), Some("fresh"));
+/// assert_eq!(ta_scope::cookie(["viewer_auth=a; viewer_auth="], "viewer_auth"), None);
+/// ```
+pub fn cookie<'a>(headers: impl IntoIterator<Item = &'a str>, name: &str) -> Option<&'a str> {
+    headers
+        .into_iter()
+        .flat_map(|v| v.split(';'))
+        .filter_map(|v| v.trim().split_once('='))
+        .filter(|(k, _)| *k == name)
+        .map(|(_, v)| v.trim_matches('"'))
+        .last()
+        .filter(|v| !v.is_empty())
+}
+
+/// The viewer session key, read with [cookie].
+pub fn session_cookie<'a>(headers: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    cookie(headers, SESSION_COOKIE)
+}
+
+// Normalized display filters by their configured ids.
+type Normalized = HashMap<Vec<i64>, Arc<[i64]>>;
+
+/// The operator display filter (`DISPLAY_CHAT_IDS`) after normalization,
+/// shared by every part of the process. A positive id becomes its marked
+/// `-100...` channel id when only that channel is archived. The first
+/// successful `normalize` result is kept for the life of the process, so HTTP
+/// reads, live updates and push all filter on the same ids. A failed
+/// `normalize` is not kept: that caller gets the configured ids unchanged,
+/// which match no more chats than the normalized ids, and the next caller
+/// tries again. An empty configuration never calls `normalize`.
+pub async fn display_filter<E, F>(configured: &[i64], normalize: impl FnOnce() -> F) -> Arc<[i64]>
+where
+    F: Future<Output = Result<Vec<i64>, E>>,
+{
+    // Keyed by the configured ids, so one process holds one entry in practice.
+    static NORMALIZED: OnceLock<Mutex<Normalized>> = OnceLock::new();
+    if configured.is_empty() {
+        return Arc::from([]);
+    }
+    let cache = NORMALIZED.get_or_init(Mutex::default);
+    let lock = || cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(ids) = lock().get(configured) {
+        return ids.clone();
+    }
+    match normalize().await {
+        Ok(ids) => lock()
+            .entry(configured.to_vec())
+            .or_insert_with(|| ids.into())
+            .clone(),
+        Err(_) => configured.into(),
+    }
+}
 
 /// The intersection of the display filter, account grants and chat grants.
 /// An absent grant (`None`) imposes no restriction. A present empty grant
@@ -226,6 +293,64 @@ mod tests {
             refs(&ChatScope::from_columns([], Some("[1,1]"), None, true)),
             ["one", "first"]
         );
+    }
+
+    #[test]
+    fn session_cookie_matches_the_authentication_rule() {
+        for (headers, expected) in [
+            (vec!["viewer_auth=one"], Some("one")),
+            (vec!["viewer_auth=\"quoted\""], Some("quoted")),
+            (vec!["viewer_auth=stale; viewer_auth=fresh"], Some("fresh")),
+            (
+                vec!["viewer_auth=stale", "a=b; viewer_auth=fresh"],
+                Some("fresh"),
+            ),
+            (
+                vec!["viewer_auth=bogus;  viewer_auth=\"fresh\" "],
+                Some("fresh"),
+            ),
+            (vec!["xviewer_auth=x; viewer_authx=y"], None),
+            (vec!["viewer_auth=one; viewer_auth="], None),
+            (vec!["viewer_auth=\"\""], None),
+            (vec!["theme=dark"], None),
+            (vec![], None),
+        ] {
+            assert_eq!(session_cookie(headers.clone()), expected, "{headers:?}");
+        }
+        assert_eq!(cookie(["oidc_session=1"], "oidc_session"), Some("1"));
+    }
+
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        use std::task::{Context, Poll, Waker};
+        match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("test futures complete at once"),
+        }
+    }
+
+    #[test]
+    fn display_filter_keeps_only_a_successful_normalization() {
+        // Ids unique to this test: the cache is shared by the whole process.
+        let configured = [990_001, -990_002];
+        let calls = std::cell::Cell::new(0);
+        let failing = || {
+            calls.set(calls.get() + 1);
+            async { Err::<Vec<i64>, ()>(()) }
+        };
+        assert_eq!(*ready(display_filter(&configured, failing)), configured);
+        assert_eq!(*ready(display_filter(&configured, failing)), configured);
+        assert_eq!(calls.get(), 2);
+        let marked = [-1_000_000_990_001, -990_002];
+        let working = || {
+            calls.set(calls.get() + 1);
+            async move { Ok::<_, ()>(marked.to_vec()) }
+        };
+        assert_eq!(*ready(display_filter(&configured, working)), marked);
+        assert_eq!(*ready(display_filter(&configured, failing)), marked);
+        assert_eq!(*ready(display_filter(&configured, working)), marked);
+        assert_eq!(calls.get(), 3);
+        assert!(ready(display_filter(&[], failing)).is_empty());
+        assert_eq!(calls.get(), 3);
     }
 
     #[test]

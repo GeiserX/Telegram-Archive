@@ -276,6 +276,36 @@ pub(crate) async fn removals(
     Ok(rows.into_iter().collect())
 }
 
+/// Photo ids each chat's own account recorded. The avatar route serves only
+/// these files once an account has any record, so the list must not
+/// advertise another account's photo either.
+pub(crate) async fn sightings(
+    db: &Database,
+    pairs: &[(i32, i64)],
+) -> Result<HashMap<(i32, i64), HashSet<i64>>, Error> {
+    if pairs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = with_pool!(db, pool, {
+        let mut q = QueryBuilder::new(
+            "SELECT account_id,chat_id,photo_id FROM avatar_history
+             WHERE photo_id IS NOT NULL AND (account_id,chat_id) IN (",
+        );
+        q.push_values(pairs, |mut row, &(account, id)| {
+            row.push_bind(account).push_bind(id);
+        });
+        q.push(")")
+            .build_query_as::<(i32, i64, i64)>()
+            .fetch_all(pool)
+            .await?
+    });
+    let mut seen = HashMap::<_, HashSet<i64>>::new();
+    for (account, chat, photo) in rows {
+        seen.entry((account, chat)).or_default().insert(photo);
+    }
+    Ok(seen)
+}
+
 pub(crate) async fn topics(db: &Database, c: &Chat) -> Result<Vec<Value>, Error> {
     const SQL:&str="WITH counts AS (
         SELECT reply_to_top_id, COUNT(*) AS n, MAX(date) AS latest FROM messages

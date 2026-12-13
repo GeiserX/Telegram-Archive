@@ -340,3 +340,137 @@ async fn unstamped_phantoms_remove_only_their_own_history() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn push_channels_gain_their_share_link_on_a_head_archive() {
+    let db = connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let schema = db.capabilities().await.unwrap();
+    assert!(schema.has_column("push_subscriptions", "source_token_id"));
+    assert!(schema.has_index("idx_push_sub_source_token"));
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    // A 9.14.2 archive at the same revision has no such column.
+    let long = "l".repeat(300);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP INDEX idx_push_sub_source_token;
+        ALTER TABLE push_subscriptions DROP COLUMN source_token_id;
+        INSERT INTO viewer_tokens
+            (id,label,token_hash,token_salt,created_by,allowed_chat_ids,is_revoked) VALUES
+            (1,'solo','h1','s','fixture','[]',0), (2,'pair','h2','s','fixture','[]',0),
+            (3,'pair','h3','s','fixture','[]',0), (4,'old','h4','s','fixture','[]',1),
+            (5,NULL,'h5','s','fixture','[]',0), (6,'{long}','h6','s','fixture','[]',0),
+            (7,'mixed','h7','s','fixture','[]',0), (8,'mixed','h8','s','fixture','[]',1);
+        INSERT INTO push_subscriptions (endpoint,p256dh,auth,username) VALUES
+            ('https://push.invalid/1','k','a','token:solo'),
+            ('https://push.invalid/2','k','a','token:pair'),
+            ('https://push.invalid/3','k','a','token:old'),
+            ('https://push.invalid/4','k','a','token:token:5'),
+            ('https://push.invalid/5','k','a','{}'),
+            ('https://push.invalid/6','k','a','token:mixed'),
+            ('https://push.invalid/7','k','a','operator'),
+            ('https://push.invalid/8','k','a','token:missing');",
+        format!("token:{long}")
+            .chars()
+            .take(255)
+            .collect::<String>()
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    db.migrate().await.unwrap();
+    let schema = db.capabilities().await.unwrap();
+    assert_eq!(schema.revision.as_deref(), Some(HEAD));
+    assert!(schema.has_index("idx_push_sub_source_token"));
+    let sources = || async {
+        sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT source_token_id FROM push_subscriptions ORDER BY endpoint",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(
+        sources().await,
+        [Some(1), None, None, Some(5), Some(6), Some(7), None, None]
+    );
+    // The backfill runs once, when the column is added.
+    sqlx::query("UPDATE push_subscriptions SET source_token_id=NULL")
+        .execute(pool)
+        .await
+        .unwrap();
+    db.migrate().await.unwrap();
+    assert!(sources().await.iter().all(Option::is_none));
+}
+
+#[tokio::test]
+async fn sqlite_change_pages_read_in_index_order() {
+    let db = connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    // A 9.14.2 archive at the same revision gains the indexes on open.
+    for name in [
+        "ix_message_versions_event_at",
+        "ix_reaction_history_event_at",
+        "ix_messages_deleted_event_at",
+        "ix_media_transcripts_event_at",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX {name}")))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    db.migrate().await.unwrap();
+    let plan = |sql: String| async move {
+        let rows: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        rows.into_iter().map(|r| r.3).collect::<Vec<_>>().join("\n")
+    };
+    for (table, column, keys, filter, index) in [
+        (
+            "message_versions",
+            "captured_at",
+            "id",
+            "",
+            "ix_message_versions_event_at",
+        ),
+        (
+            "reaction_history",
+            "observed_at",
+            "id",
+            "count<previous_count AND",
+            "ix_reaction_history_event_at",
+        ),
+        (
+            "messages",
+            "deleted_at",
+            "account_id DESC, chat_id DESC, id",
+            "is_deleted=1 AND deleted_at IS NOT NULL AND",
+            "ix_messages_deleted_event_at",
+        ),
+        (
+            "media_transcripts",
+            "completed_at",
+            "id",
+            "status='done' AND completed_at IS NOT NULL AND",
+            "ix_media_transcripts_event_at",
+        ),
+    ] {
+        let at = format!(
+            "substr(replace({column},'T',' '),1,19) || '.' || substr(substr({column},21) || '000000',1,6)"
+        );
+        let found = plan(format!(
+            "SELECT * FROM {table} WHERE {filter} {at} < '2026-01-01 00:00:00.000000'
+             ORDER BY {at} DESC, {keys} DESC LIMIT 1"
+        ))
+        .await;
+        assert!(found.contains(index), "{table}: {found}");
+        assert!(!found.contains("TEMP B-TREE"), "{table}: {found}");
+    }
+}

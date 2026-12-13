@@ -159,7 +159,19 @@ impl Viewer {
         let removed = storage::removals(&self.db, &pairs)
             .await
             .unwrap_or_default();
-        let keys = chats.iter().map(|c| (c.id, c.kind == "private")).collect();
+        let all = chats
+            .iter()
+            .map(|c| (c.account_id, c.id))
+            .collect::<Vec<_>>();
+        let mut seen = storage::sightings(&self.db, &all).await.unwrap_or_default();
+        let keys = chats
+            .iter()
+            .map(|c| {
+                let mut photos = seen.remove(&(c.account_id, c.id)).unwrap_or_default();
+                photos.extend(c.avatar_photo_id);
+                (c.id, c.kind == "private", photos)
+            })
+            .collect();
         let present = self.avatars.present(self.avatar_dir.clone(), keys).await;
         Ok(chats
             .iter()

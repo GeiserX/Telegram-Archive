@@ -69,12 +69,7 @@ impl Params {
         } else {
             ("query", self.string(key)?)
         };
-        let text = raw.trim();
-        let integer = text
-            .split_once('.')
-            .filter(|(_, frac)| !frac.is_empty() && frac.bytes().all(|b| b == b'0'))
-            .map_or(text, |(whole, _)| whole);
-        let Ok(n) = integer.parse::<i64>() else {
+        let Some(n) = ta_scope::query::integer(&raw) else {
             self.errors.push(json!({"type":"int_parsing","loc":[location,key],
                 "msg":"Input should be a valid integer, unable to parse string as an integer","input":raw}));
             return None;

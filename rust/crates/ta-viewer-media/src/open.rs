@@ -19,10 +19,34 @@ pub(super) async fn folder(
     launch(&app, &user, &headers, &reference, &key, true).await
 }
 
-// Substitution is single-pass, after splitting the operator's template.
-// An archive filename is always data in one argument, never shell syntax.
-fn render(word: &str, path: &Path) -> Option<String> {
-    let mut rest = word;
+// The template is a shell command, as in 9.x. Each filled-in value is quoted
+// as one shell word and substitution is single-pass, so an archive filename is
+// always data, never shell syntax, and a name that spells a placeholder is not
+// expanded again.
+fn quote(value: &str) -> Option<String> {
+    if cfg!(windows) {
+        // cmd.exe expands %NAME% even inside quotes and has no escape for it,
+        // and a quote or a line break would end the word or the command.
+        if value.contains(['%', '"', '\r', '\n']) {
+            return None;
+        }
+        return Some(format!("\"{value}\""));
+    }
+    // Python's shlex.quote.
+    if value.is_empty() {
+        return Some("''".into());
+    }
+    if value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"@%+=:,./_-".contains(&b))
+    {
+        return Some(value.into());
+    }
+    Some(format!("'{}'", value.replace('\'', r#"'"'"'"#)))
+}
+
+fn render(template: &str, path: &Path) -> Option<String> {
+    let mut rest = template;
     let mut result = String::new();
     while let Some((prefix, suffix)) = rest.split_once('%') {
         result.push_str(prefix);
@@ -34,7 +58,7 @@ fn render(word: &str, path: &Path) -> Option<String> {
                 _ => None,
             };
             if let Some(value) = value {
-                result.push_str(value);
+                result.push_str(&quote(value)?);
                 rest = tail;
                 continue;
             }
@@ -44,6 +68,43 @@ fn render(word: &str, path: &Path) -> Option<String> {
     }
     result.push_str(rest);
     Some(result)
+}
+
+// Hygiene, not a boundary: the command runs as the operator. The archive's own
+// credentials stay out of an environment a desktop opener has no use for.
+fn secret(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy().to_ascii_uppercase();
+    [
+        "PASSWORD",
+        "SECRET",
+        "TOKEN",
+        "API_HASH",
+        "PRIVATE_KEY",
+        "DATABASE_URL",
+        "WEBHOOK",
+        "TELEGRAM_PHONE",
+    ]
+    .iter()
+    .any(|word| name.contains(word))
+}
+
+fn shell(command: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let comspec = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
+        let mut shell = Command::new(comspec);
+        shell.raw_arg(format!("/c \"{command}\""));
+        shell
+    }
+    #[cfg(not(windows))]
+    {
+        let mut shell = Command::new("/bin/sh");
+        shell.arg("-c").arg(command);
+        // Its own process group: a viewer app keeps running when the server
+        // gets a terminal signal.
+        shell.process_group(0);
+        shell
+    }
 }
 
 fn failed() -> Error {
@@ -79,7 +140,7 @@ async fn launch(
         .ok_or_else(|| missing("Not configured"))?;
     let root = app.download_root(user)?;
     let row = app.row(&chat, key).await?;
-    let path = files::resolve(root, row.path.as_deref())
+    let path = files::resolve(root, row.path.as_deref(), chat.id)
         .await
         .ok_or_else(no_file)?;
     if !folder && matches!(files::inline(&path), None | Some("application/x-tgsticker")) {
@@ -88,40 +149,20 @@ async fn launch(
             json!("File type cannot be opened"),
         ));
     }
-    let words = shell_words::split(template).map_err(|_| failed())?;
-    let (binary, words) = words.split_first().ok_or_else(failed)?;
-    if binary.contains('%') {
-        return Err(failed());
-    }
-    let args = words
-        .iter()
-        .map(|w| render(w, &path))
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| {
-            Error(
-                StatusCode::BAD_REQUEST,
-                json!("File name cannot be passed to the command"),
-            )
-        })?;
-    let mut command = Command::new(binary);
+    let rendered = render(template, &path).ok_or_else(|| {
+        Error(
+            StatusCode::BAD_REQUEST,
+            json!("File name cannot be passed to the command"),
+        )
+    })?;
+    let mut command = shell(&rendered);
     command
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .env_clear();
-    for name in [
-        "PATH",
-        "HOME",
-        "LANG",
-        "DISPLAY",
-        "WAYLAND_DISPLAY",
-        "XDG_RUNTIME_DIR",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "SystemRoot",
-    ] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
+        .stderr(Stdio::null());
+    for (name, _) in std::env::vars_os() {
+        if secret(&name) {
+            command.env_remove(name);
         }
     }
     let mut child = command.spawn().map_err(|_| failed())?;
@@ -149,12 +190,37 @@ async fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     #[test]
     fn placeholder_values_are_never_expanded_recursively() {
         let path = Path::new("/dir/a %DIR% %PATH%.jpg");
         assert_eq!(
-            render("arg=%filename%", path).as_deref(),
-            Some("arg=a %DIR% %PATH%.jpg")
+            render("open %filename%", path).as_deref(),
+            Some("open 'a %DIR% %PATH%.jpg'")
         );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn values_are_one_shell_word() {
+        let path = Path::new("/media/7/it's $(x).jpg");
+        assert_eq!(
+            render("LANG=C open %Path% %unknown% %DIR%", path).as_deref(),
+            Some(r#"LANG=C open '/media/7/it'"'"'s $(x).jpg' %unknown% /media/7"#)
+        );
+        assert_eq!(quote("").as_deref(), Some("''"));
+    }
+    #[test]
+    fn secret_looking_names_are_dropped() {
+        for name in [
+            "VIEWER_PASSWORD",
+            "bot_token",
+            "DATABASE_URL",
+            "TELEGRAM_PHONE",
+        ] {
+            assert!(secret(name.as_ref()), "{name}");
+        }
+        for name in ["PATH", "HOME", "DISPLAY", "LANG"] {
+            assert!(!secret(name.as_ref()), "{name}");
+        }
     }
 }
