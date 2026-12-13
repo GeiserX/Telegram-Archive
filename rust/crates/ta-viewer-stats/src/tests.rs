@@ -191,6 +191,38 @@ async fn mixed_precision_change_cursor_terminates_after_the_last_tie() {
     );
 }
 
+// On SQLite the newest page of a change stream reads the stream's event
+// index in order and stops, instead of sorting every row in a temporary
+// B-tree. The query must apply the indexed expression to the base column.
+#[tokio::test]
+async fn sqlite_change_streams_read_their_event_index_in_order() {
+    let db = setup().await;
+    for (kind, index) in [
+        (cursor::Kind::Edited, "ix_message_versions_event_at"),
+        (cursor::Kind::Reaction, "ix_reaction_history_event_at"),
+        (cursor::Kind::Deleted, "ix_messages_deleted_event_at"),
+    ] {
+        let sql = format!("EXPLAIN QUERY PLAN {}", changes::stream_sql(&db, kind));
+        let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(sql));
+        for _ in 0..12 {
+            query = query.bind(None::<String>);
+        }
+        let plan: Vec<String> = query
+            .bind(1_i64)
+            .fetch_all(pool(&db))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.3)
+            .collect();
+        assert!(plan.iter().any(|step| step.contains(index)), "{plan:#?}");
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{plan:#?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn feed_walk_survives_restart_ties_and_duplicate_copies() {
     let db = setup().await;
