@@ -57,39 +57,72 @@ pub struct ChatArgs {
     pub force: bool,
 }
 
+/// A publication found the destination taken. Writer errors never take this form.
+struct Exists;
+
+/// Write through a staging file, then publish it at `path`. The staging file is
+/// owner-only while it is written. A replaced file keeps its own mode; a new
+/// file gets 0o666 less the umask.
 fn atomic<T>(
     path: &Path,
     force: bool,
     write: impl FnOnce(&mut BufWriter<&mut fs::File>) -> io::Result<T>,
-) -> io::Result<T> {
+) -> io::Result<Result<T, Exists>> {
+    let dir = path.parent().unwrap_or(Path::new("."));
     let mut builder = tempfile::Builder::new();
     builder.prefix(".export-").suffix(".part");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o666));
+        builder.permissions(fs::Permissions::from_mode(0o600));
     }
-    let mut temp = builder.tempfile_in(path.parent().unwrap_or(Path::new(".")))?;
+    let mut temp = builder.tempfile_in(dir)?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        match fs::symlink_metadata(path) {
+            Ok(m) if force && m.is_file() => {
+                fs::Permissions::from_mode(m.permissions().mode() & 0o777)
+            }
+            // An empty probe created 0o666 shows the umask without ever
+            // widening the staging file or touching the process umask.
+            _ => tempfile::Builder::new()
+                .prefix(".export-")
+                .suffix(".mode")
+                .permissions(fs::Permissions::from_mode(0o666))
+                .tempfile_in(dir)?
+                .as_file()
+                .metadata()?
+                .permissions(),
+        }
+    };
     let result = {
         let mut out = BufWriter::new(temp.as_file_mut());
         let result = write(&mut out)?;
         out.flush()?;
         result
     };
+    #[cfg(unix)]
+    temp.as_file().set_permissions(mode)?;
     if force {
         temp.persist(path).map_err(|e| e.error)?;
     } else if let Err(e) = temp.persist_noclobber(path) {
         if e.error.kind() == io::ErrorKind::AlreadyExists {
-            return Err(e.error);
+            return Ok(Err(Exists));
         }
         // A filesystem without hard links. Claim a vacant name first.
-        fs::File::create_new(path)?;
+        if let Err(err) = fs::File::create_new(path) {
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                return Ok(Err(Exists));
+            }
+            return Err(err);
+        }
         if let Err(err) = e.file.persist(path) {
             let _ = fs::remove_file(path);
             return Err(err.error);
         }
     }
-    Ok(result)
+    Ok(Ok(result))
 }
 
 impl ChatArgs {
@@ -225,15 +258,10 @@ impl ChatArgs {
             }
             Ok(())
         });
-        if !self.force
-            && result
-                .as_ref()
-                .is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
-        {
+        if result?.is_err() {
             writeln!(stderr, "{exists}")?;
             return Ok(2);
         }
-        result?;
         writeln!(stderr, "Exported to {}", path.display())?;
         Ok(0)
     }
@@ -313,7 +341,8 @@ impl BackupArgs {
                 }
                 let count = atomic(output, true, |out| {
                     backup::write_backup(source, &filters, out)
-                })?;
+                })?
+                .map_err(|Exists| io::Error::from(io::ErrorKind::AlreadyExists))?;
                 writeln!(stderr, "Exported {count} messages to {}", output.display())?;
                 writeln!(
                     stderr,

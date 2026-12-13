@@ -79,23 +79,14 @@ pub(crate) async fn accounts(
         }
     }
     let mut owners = HashMap::new();
-    let mut highest = 0;
     for row in target
         .rows("SELECT id,telegram_user_id FROM accounts")
         .await?
     {
         let owner = int(&row,"telegram_user_id").map_err(|_| refused("the target has an account that has never logged in. Start the target install once so every account claims its row"))?;
-        let id = int(&row, "id")?;
-        highest = highest.max(id);
-        owners.insert(owner, id);
+        owners.insert(owner, int(&row, "id")?);
     }
-    for &(table, _) in SCOPED {
-        highest = highest.max(
-            target
-                .number(format!("SELECT COALESCE(MAX(account_id),0) FROM {table}"))
-                .await?,
-        );
-    }
+    let mut highest = reserved_account_ceiling(target).await?;
     let mut map = AccountMap::new();
     for row in &mut rows {
         let old = int(row, "id")?;
@@ -113,7 +104,60 @@ pub(crate) async fn accounts(
     Ok((rows, map))
 }
 
-pub fn remap_metadata_key(key: &str, map: &AccountMap) -> Option<String> {
+// Grant columns hold a JSON array of account ids. NULL means unrestricted.
+const GRANTS: &[&str] = &[
+    "viewer_accounts",
+    "viewer_sessions",
+    "viewer_tokens",
+    "push_subscriptions",
+];
+
+/// The highest account id the target names anywhere. A new account must be
+/// above it: leftover capture state or a viewer grant for a free-looking id
+/// would otherwise attach to the merged account. Grants are never rewritten.
+pub(crate) async fn reserved_account_ceiling(target: &mut Db) -> Result<i64> {
+    let mut highest = target
+        .number("SELECT COALESCE(MAX(id),0) FROM accounts")
+        .await?;
+    for &(table, _) in SCOPED {
+        highest = highest.max(
+            target
+                .number(format!("SELECT COALESCE(MAX(account_id),0) FROM {table}"))
+                .await?,
+        );
+    }
+    let keys = target
+        .strings("SELECT key FROM metadata".into(), &[])
+        .await?;
+    for key in keys.iter().flatten() {
+        if let Some((_, account)) = metadata_key_account(key) {
+            highest = highest.max(account);
+        }
+    }
+    for table in GRANTS {
+        let sql =
+            format!("SELECT allowed_accounts FROM {table} WHERE allowed_accounts IS NOT NULL");
+        for grant in target.strings(sql, &[]).await?.iter().flatten() {
+            highest = highest.max(granted_ceiling(grant));
+        }
+    }
+    Ok(highest)
+}
+
+// The viewer denies everything for a grant it cannot read, so such a grant
+// reserves nothing. Reserving extra ids is harmless.
+fn granted_ceiling(grant: &str) -> i64 {
+    serde_json::from_str::<Vec<Value>>(grant)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Value::as_i64)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The base and account id of a per-account metadata key. A key without a
+/// suffix belongs to account 1.
+fn metadata_key_account(key: &str) -> Option<(&str, i64)> {
     let (base, account) = match key.rsplit_once("_account_") {
         Some((base, id)) if id.bytes().all(|c| c.is_ascii_digit()) => (base, id.parse().ok()?),
         _ => (key, 1),
@@ -131,6 +175,11 @@ pub fn remap_metadata_key(key: &str, map: &AccountMap) -> Option<String> {
             }
         }
     }
+    Some((base, account))
+}
+
+pub fn remap_metadata_key(key: &str, map: &AccountMap) -> Option<String> {
+    let (base, account) = metadata_key_account(key)?;
     Some(match map.get(&account)? {
         1 => base.to_owned(),
         target => format!("{base}_account_{target}"),
@@ -282,8 +331,10 @@ pub(crate) async fn copy_scoped(
     selected: &str,
     map: &AccountMap,
     missing: &Missing,
+    pending: &media::Pending,
 ) -> Result<u64> {
     let mut transcripts = HashMap::new();
+    let mut links = Vec::new();
     let mut dropped = 0;
     for &(table, order) in SCOPED {
         if order == "id" {
@@ -296,6 +347,12 @@ pub(crate) async fn copy_scoped(
             let mut rows = batch.into_iter().collect::<Result<Vec<_>>>()?;
             for row in &mut rows {
                 let account = int(row, "account_id")?;
+                if matches!(table, "media" | "media_versions")
+                    && pending.contains(&(table, account, media::row_id(row)))
+                {
+                    row["file_path"] = Value::Null;
+                    row["downloaded"] = 0.into();
+                }
                 row["account_id"] = (*map.get(&account).ok_or(MergeError::Database)?).into();
                 if matches!(table, "media" | "media_versions")
                     && let Some(path) = row
@@ -309,16 +366,16 @@ pub(crate) async fn copy_scoped(
                     let old_id = int(row, "id")?;
                     row.remove("id");
                     if table == "media_transcripts" {
-                        if let Some(old) = row.get("copied_from_id").and_then(Value::as_i64) {
-                            let new = transcripts.get(&old).copied();
-                            dropped += u64::from(new.is_none());
-                            row["copied_from_id"] = Value::from(new);
-                        }
+                        let parent = row
+                            .get_mut("copied_from_id")
+                            .map(Value::take)
+                            .and_then(|old| old.as_i64());
                         let id = target
                             .insert(table, std::slice::from_ref(row))
                             .await?
                             .ok_or(MergeError::Database)?;
                         transcripts.insert(old_id, id);
+                        links.extend(parent.map(|old| (id, old)));
                     }
                 }
             }
@@ -327,6 +384,20 @@ pub(crate) async fn copy_scoped(
             }
         }
         missing.insert(target, table, map).await?;
+    }
+    // An older queued transcript can reuse a newer one. Link only after every
+    // selected transcript has its new id; a parent outside the merge is dropped.
+    for (id, old) in links {
+        match transcripts.get(&old) {
+            Some(new) => {
+                target
+                    .execute(format!(
+                        "UPDATE media_transcripts SET copied_from_id={new} WHERE id={id}"
+                    ))
+                    .await?
+            }
+            None => dropped += 1,
+        }
     }
     Ok(dropped)
 }

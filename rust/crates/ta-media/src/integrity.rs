@@ -84,6 +84,11 @@ fn matches_copy(row: &MediaRow, name: &str, candidate: &Path) -> bool {
     if !meta.is_file() {
         return false;
     }
+    // An empty file is damage, even when the stored digest records it.
+    // It can stand in only for an attachment known to be empty.
+    if meta.len() == 0 && row.file_size != Some(0) {
+        return false;
+    }
     if let Some(hash) = row.hash() {
         return compute_file_hash(candidate).is_ok_and(|h| h == hash);
     }

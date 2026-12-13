@@ -19,5 +19,8 @@ CREATE TABLE avatar_history(id INTEGER PRIMARY KEY,account_id INTEGER,chat_id BI
 CREATE TABLE media_transcripts(id INTEGER PRIMARY KEY,account_id INTEGER,media_id TEXT,copied_from_id INTEGER,diarize BOOLEAN,confidence FLOAT);
 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT);
 CREATE TABLE custom_emoji(document_id BIGINT PRIMARY KEY,file_name TEXT,alt TEXT,downloaded INTEGER,attempts INTEGER,download_date DATETIME);
-CREATE TABLE viewer_accounts(id INTEGER PRIMARY KEY);
+CREATE TABLE viewer_accounts(id INTEGER PRIMARY KEY,allowed_accounts TEXT);
+CREATE TABLE viewer_sessions(id TEXT PRIMARY KEY,allowed_accounts TEXT);
+CREATE TABLE viewer_tokens(id INTEGER PRIMARY KEY,allowed_accounts TEXT);
+CREATE TABLE push_subscriptions(id INTEGER PRIMARY KEY,allowed_accounts TEXT);
 CREATE TABLE app_settings(key TEXT PRIMARY KEY);
