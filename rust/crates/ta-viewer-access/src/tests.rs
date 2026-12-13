@@ -1,0 +1,521 @@
+use super::*;
+use axum::{
+    Extension,
+    body::{Body, to_bytes},
+    extract::ConnectInfo,
+    http::{HeaderMap, header},
+};
+use serde_json::Value;
+use sqlx::{
+    postgres::{PgConnectOptions, PgPoolOptions},
+    sqlite::SqlitePoolOptions,
+};
+use tower::ServiceExt;
+
+const MASTER: &str = r#"{"username":"operator","password":"example-master"}"#;
+const VIEWER: &str = r#"{"username":"reader","password":" example-viewer "}"#;
+const SHARE: &str = r#"{"token":" example-share "}"#;
+const CHECK: &str = "/api/auth/check";
+const END: &str = "/api/admin/sessions/end-all";
+
+async fn memory() -> Database {
+    let db = Database::Sqlite(
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap(),
+    );
+    db.migrate().await.unwrap();
+    db
+}
+
+fn config() -> Config {
+    Config::from_vars(|key| {
+        match key {
+            "VIEWER_USERNAME" => "operator",
+            "VIEWER_PASSWORD" => " example-master ",
+            "AUTH_PROXY_HEADER" => "X-Identity",
+            "AUTH_PROXY_ADMIN_USERS" => "proxy-admin",
+            "AUTH_SESSION_DAYS" => "2",
+            "DISPLAY_CHAT_IDS" => "-7",
+            "TRUST_PROXY_HEADERS" => "true",
+            _ => "",
+        }
+        .to_owned()
+    })
+    .unwrap()
+}
+
+fn app(db: &Database, cfg: Config) -> Router {
+    async fn who(Extension(p): Extension<Principal>) -> Json<Value> {
+        Json(json!([
+            p.role,
+            p.username,
+            p.scope.allows(2, -7, "room"),
+            p.scope.allows(3, -7, "room"),
+            p.scope.allows(2, -8, "room"),
+            p.scope.allows(2, -7, "other"),
+            p.no_download
+        ]))
+    }
+    build(
+        db.clone(),
+        Router::new()
+            .route("/private", get(who))
+            .route("/api/admin/test", get(who)),
+        cfg,
+    )
+}
+
+struct Reply {
+    headers: HeaderMap,
+    body: Value,
+}
+impl Reply {
+    fn cookie(&self) -> String {
+        let value = self.headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(value.starts_with("viewer_auth="));
+        assert!(value.contains("HttpOnly; Max-Age=172800; Path=/; SameSite=lax"));
+        assert_eq!(self.headers.get_all(header::SET_COOKIE).iter().count(), 2);
+        let pair = value.split(';').next().unwrap();
+        assert_eq!(pair.len(), "viewer_auth=".len() + 43);
+        pair.into()
+    }
+}
+
+async fn request(
+    app: &Router,
+    path: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+    status: u16,
+) -> Reply {
+    let method =
+        if path.starts_with(END) || matches!(path, "/api/login" | "/auth/token" | "/api/logout") {
+            "POST"
+        } else {
+            "GET"
+        };
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .extension(ConnectInfo(
+            "192.0.2.1:9000".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+    for &(k, v) in headers {
+        req = req.header(k, v)
+    }
+    let response = app
+        .clone()
+        .oneshot(req.body(Body::from(body.to_owned())).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), status, "{path}");
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+    Reply {
+        headers,
+        body: if status == 302 {
+            assert!(bytes.is_empty());
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        },
+    }
+}
+
+macro_rules! execute {
+    ($db:expr,$query:literal) => {{
+        match $db {
+            Database::Sqlite(pool) => {
+                sqlx::query($query).execute(pool).await.unwrap();
+            }
+            Database::Postgres(pool) => {
+                sqlx::query($query).execute(pool).await.unwrap();
+            }
+        }
+    }};
+}
+macro_rules! count {
+    ($db:expr,$query:literal) => {{
+        let n: i64 = match $db {
+            Database::Sqlite(pool) => sqlx::query_scalar($query).fetch_one(pool).await.unwrap(),
+            Database::Postgres(pool) => sqlx::query_scalar($query).fetch_one(pool).await.unwrap(),
+        };
+        n
+    }};
+}
+
+async fn lifecycle(db: &Database) {
+    execute!(
+        db,
+        "INSERT INTO chats(id,ref,type,last_synced_message_id)
+        VALUES (-1000000000007,'example','channel',0)"
+    );
+    assert_eq!(
+        store::normalize(db, &[7, -8]).await.unwrap(),
+        [-1000000000007, -8]
+    );
+    // Python hashlib.pbkdf2_hmac with the same synthetic salt as text for
+    // viewer passwords and decoded from hex for share links.
+    execute!(db,"INSERT INTO viewer_accounts(username,password_hash,salt,allowed_accounts,allowed_chat_refs,no_download)
+        VALUES ('reader','108b0ee61f369754a82aa5b0e1af81102165da8ca75cae6c00536160de790b58','616263','[2,2]','[\"room\"]',1)");
+    execute!(db,"INSERT INTO viewer_tokens(token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs,no_download)
+        VALUES ('ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263','demo','operator','[]','[\"room\"]',1)");
+    let router = app(db, config());
+    let a = &router;
+    assert_eq!(
+        request(a, CHECK, "", &[], 200).await.body,
+        json!({"authenticated":false,"auth_required":true,"oidc_enabled":false})
+    );
+    request(a, "/private", "", &[], 401).await;
+    request(a, "/api/login", MASTER, &[("x-viewer-only", "TRUE")], 401).await;
+    let signed = request(
+        a,
+        "/api/login",
+        MASTER,
+        &[
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-for", "192.0.2.5, 192.0.2.6"),
+        ],
+        200,
+    )
+    .await;
+    assert!(
+        signed.headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Secure")
+    );
+    assert_eq!(
+        signed.body,
+        json!({"success":true,"username":"operator","role":"master"})
+    );
+    let master = signed.cookie();
+    let m = [("cookie", master.as_str())];
+    assert_eq!(
+        request(a, "/private", "", &m, 200).await.body,
+        json!(["master", "operator", true, true, false, true, false])
+    );
+    assert_eq!(
+        count!(
+            db,
+            "SELECT COUNT(*) FROM viewer_audit_log WHERE action='login_success' AND ip_address='192.0.2.5'"
+        ),
+        1
+    );
+    let v = request(a, "/api/login", VIEWER, &[], 200).await.cookie();
+    let reader = [("cookie", v.as_str())];
+    assert_eq!(
+        request(&app(db, config()), "/private", "", &reader, 200)
+            .await
+            .body,
+        json!(["viewer", "reader", true, false, false, false, true])
+    );
+    assert_eq!(
+        count!(
+            db,
+            "SELECT COUNT(*) FROM viewer_sessions WHERE role='viewer' AND allowed_chat_ids='[]' AND allowed_accounts='[2]'"
+        ),
+        1
+    );
+    request(a, "/api/admin/test", "", &reader, 403).await;
+    request(a, END, "", &[m[0], ("x-viewer-only", "true")], 403).await;
+    request(a, END, "", &reader, 403).await;
+    let exchange = request(a, "/auth/token", SHARE, &[], 200).await;
+    assert_eq!(
+        exchange.body,
+        json!({"success":true,"username":"token:demo","role":"token","no_download":true})
+    );
+    let s = exchange.cookie();
+    let token = [("cookie", s.as_str())];
+    assert_eq!(
+        request(a, "/private", "", &token, 200).await.body,
+        json!(["token", "token:demo", true, true, false, false, true])
+    );
+    assert_eq!(
+        count!(
+            db,
+            "SELECT COUNT(*) FROM viewer_tokens t JOIN viewer_sessions s ON t.id=s.source_token_id WHERE use_count=1 AND last_used_at IS NOT NULL"
+        ),
+        1
+    );
+    let candidate = store::candidates(db).await.unwrap().pop().unwrap();
+    execute!(
+        db,
+        "UPDATE viewer_tokens SET expires_at='2000-01-01 00:00:00'"
+    );
+    assert!(matches!(
+        store::issue(db, "synthetic", store::Login::Share(candidate)).await,
+        Err(Failure::TOKEN)
+    ));
+    request(a, "/auth/token", SHARE, &[], 401).await;
+    request(a, "/private", "", &token, 200).await;
+    execute!(db, "UPDATE viewer_tokens SET is_revoked=1,expires_at=NULL");
+    request(a, "/private", "", &token, 401).await;
+    request(a, "/auth/token", SHARE, &[], 401).await;
+    assert_eq!(
+        count!(db, "SELECT COUNT(*) FROM viewer_tokens WHERE use_count=1"),
+        1
+    );
+    assert_eq!(
+        request(a, CHECK, "", &[m[0], ("x-identity", " new-user ")], 200)
+            .await
+            .body,
+        json!({"authenticated":true,"auth_required":true,"proxy_auth":true,"username":"new-user","role":"viewer","no_download":false})
+    );
+    assert_eq!(
+        count!(
+            db,
+            "SELECT COUNT(*) FROM viewer_accounts WHERE username='new-user' AND allowed_chat_refs='[]' AND allowed_chat_ids='[]' AND created_by='proxy-auth'"
+        ),
+        1
+    );
+    execute!(
+        db,
+        "UPDATE viewer_accounts SET is_active=0 WHERE username='reader'"
+    );
+    request(a, "/private", "", &reader, 401).await;
+    request(a, "/private", "", &[m[0], ("x-identity", "reader")], 403).await;
+    request(
+        a,
+        "/api/admin/test",
+        "",
+        &[("x-identity", "proxy-admin")],
+        200,
+    )
+    .await;
+    execute!(
+        db,
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+        VALUES ('https://example.invalid/viewer','sample','sample','reader'),
+        ('https://example.invalid/share','sample','sample','token:demo')"
+    );
+    revoke_viewer(db, "reader").await.unwrap();
+    revoke_share(db, 1).await.unwrap();
+    assert_eq!(count!(db, "SELECT COUNT(*) FROM push_subscriptions"), 0);
+    request(a, "/api/login", MASTER, &[], 200).await;
+    request(a, "/api/login", MASTER, &[], 200).await;
+    request(a, END, "[]", &m, 400).await;
+    request(
+        a,
+        "/api/admin/sessions/end-all?keep_current=bad",
+        "",
+        &m,
+        422,
+    )
+    .await;
+    assert_eq!(
+        request(
+            a,
+            "/api/admin/sessions/end-all?keep_current=yes",
+            "invalid",
+            &m,
+            200
+        )
+        .await
+        .body,
+        json!({"success":true,"ended":2,"current_session_ended":false})
+    );
+    request(a, "/private", "", &m, 200).await;
+    let another = request(a, "/api/login", MASTER, &[], 200).await.cookie();
+    execute!(
+        db,
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username) VALUES ('https://example.invalid/test','sample','sample','operator')"
+    );
+    let logout = request(
+        a,
+        "/api/logout",
+        "",
+        &[("cookie", &format!("{another}; oidc_session=1"))],
+        200,
+    )
+    .await;
+    assert_eq!(logout.headers["clear-site-data"], "\"cache\"");
+    assert_eq!(logout.headers.get_all(header::SET_COOKIE).iter().count(), 2);
+    assert_eq!(count!(db, "SELECT COUNT(*) FROM push_subscriptions"), 0);
+    request(a, "/private", "", &[("cookie", &another)], 401).await;
+    assert!(
+        !request(a, "/api/logout", "", &[], 200)
+            .await
+            .headers
+            .contains_key("clear-site-data")
+    );
+    let ended = request(a, END, "{}", &m, 200).await;
+    assert_eq!(
+        ended.body,
+        json!({"success":true,"ended":1,"current_session_ended":true})
+    );
+    assert_eq!(ended.headers["clear-site-data"], "\"cache\"");
+    request(a, "/private", "", &m, 401).await;
+    assert_eq!(count!(db, "SELECT COUNT(*) FROM viewer_sessions"), 0);
+}
+
+#[tokio::test]
+async fn sqlite_lifecycle() {
+    lifecycle(&memory().await).await
+}
+
+#[tokio::test]
+#[ignore = "requires an empty access_test database on a private PostgreSQL socket"]
+async fn postgres_lifecycle() {
+    let socket = std::env::var("TA_ACCESS_TEST_SOCKET").unwrap();
+    let options = PgConnectOptions::new()
+        .socket(socket)
+        .port(5432)
+        .username("viewer_test")
+        .database("access_test")
+        .ssl_mode(sqlx::postgres::PgSslMode::Disable);
+    let db = Database::Postgres(PgPoolOptions::new().connect_with(options).await.unwrap());
+    db.migrate().await.unwrap();
+    lifecycle(&db).await;
+    sso::lifecycle(&db).await;
+    db.close().await;
+}
+
+#[tokio::test]
+async fn setup_proxy_and_anonymous() {
+    let db = memory().await;
+    let a = app(&db, Config::default());
+    assert_eq!(
+        request(&a, CHECK, "", &[], 200).await.body["setup_required"],
+        true
+    );
+    request(&a, "/private", "", &[], 503).await;
+    let cfg = Config {
+        anonymous: true,
+        ..Default::default()
+    };
+    let a = app(&db, cfg);
+    assert_eq!(
+        request(&a, CHECK, "", &[], 200).await.body,
+        json!({"authenticated":true,"auth_required":false,"role":"viewer","username":"anonymous","no_download":false})
+    );
+    request(&a, "/api/admin/test", "", &[], 403).await;
+    let cookie = request(&app(&db, config()), "/api/login", MASTER, &[], 200)
+        .await
+        .cookie();
+    let mut cfg = config();
+    cfg.password.clear();
+    cfg.proxy_all = true;
+    let a = app(&db, cfg);
+    request(&a, "/private", "", &[("cookie", &cookie)], 401).await;
+    assert_eq!(
+        request(&a, "/private", "", &[("x-identity", "sample")], 200)
+            .await
+            .body[2],
+        true
+    );
+    execute!(&db, "UPDATE viewer_accounts SET allowed_chat_ids='[7]'");
+    assert_eq!(
+        request(&a, "/private", "", &[("x-identity", "sample")], 200)
+            .await
+            .body[2],
+        false
+    );
+    execute!(&db, "UPDATE viewer_accounts SET allowed_chat_refs='broken'");
+    assert_eq!(
+        request(&a, "/private", "", &[("x-identity", "sample")], 200)
+            .await
+            .body[2],
+        false
+    );
+}
+
+#[tokio::test]
+async fn rate_limit_shared_and_invalid_input_is_free() {
+    let db = memory().await;
+    let mut cfg = config();
+    cfg.trust_forwarded = false;
+    let a = app(&db, cfg);
+    for bad in ["{", "[]", "{}", "{\"username\":null}"] {
+        request(&a, "/api/login", bad, &[], 400).await;
+    }
+    request(&a, "/auth/token", "{\"token\":false}", &[], 400).await;
+    for _ in 0..14 {
+        request(
+            &a,
+            "/api/login",
+            r#"{"username":"reader","password":"wrong"}"#,
+            &[],
+            401,
+        )
+        .await;
+    }
+    request(&a, "/api/login", MASTER, &[], 200).await;
+    request(&a, "/auth/token", SHARE, &[("x-real-ip", "192.0.2.3")], 429).await;
+    request(&a, "/api/login", MASTER, &[], 429).await;
+    assert_eq!(
+        count!(
+            &db,
+            "SELECT COUNT(*) FROM viewer_audit_log WHERE action='login_failed' AND ip_address='192.0.2.1'"
+        ),
+        14
+    );
+}
+
+#[tokio::test]
+async fn session_cap_expiry_and_configuration_changes() {
+    let db = memory().await;
+    let a = app(&db, config());
+    let first = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    for _ in 0..10 {
+        request(&a, "/api/login", MASTER, &[], 200).await;
+    }
+    request(&a, "/private", "", &[("cookie", &first)], 401).await;
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 10);
+    let current = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    let mut cfg = config();
+    cfg.master = "new-name".into();
+    request(&app(&db, cfg), "/private", "", &[("cookie", &current)], 401).await;
+    request(&a, "/private", "", &[("cookie", &current)], 401).await;
+    let current = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    execute!(&db, "UPDATE viewer_sessions SET created_at=0");
+    assert_eq!(
+        request(&a, "/private", "", &[("cookie", &current)], 401)
+            .await
+            .body["detail"],
+        "Session expired"
+    );
+}
+
+#[tokio::test]
+async fn unavailable_database_and_unsupported_identity() {
+    let db = memory().await;
+    let a = app(&db, config());
+    request(&a, "/api/oidc/login", "", &[], 404).await;
+    request(&a, "/api/oidc/callback", "", &[], 404).await;
+    let cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    execute!(&db, "UPDATE viewer_sessions SET role='unsupported'");
+    request(&a, "/private", "", &[("cookie", &cookie)], 401).await;
+    db.close().await;
+    request(&a, "/api/login", VIEWER, &[], 503).await;
+    let temporary = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    let headers = [("cookie", temporary.as_str())];
+    request(&a, "/private", "", &headers, 200).await;
+    request(&a, "/api/logout", "", &headers, 200).await;
+    request(&a, "/private", "", &headers, 401).await;
+}
+
+#[test]
+fn invalid_config_cannot_disable_restrictions() {
+    assert!(
+        Config::from_vars(|key| if key == "DISPLAY_CHAT_IDS" {
+            "bad".into()
+        } else {
+            String::new()
+        })
+        .is_none()
+    );
+    assert!(
+        Config::from_vars(|key| if key == "AUTH_PROXY_HEADER" {
+            "invalid header".into()
+        } else {
+            String::new()
+        })
+        .is_none()
+    );
+}
+
+mod sso;

@@ -1,0 +1,340 @@
+//! Provider transport, discovery and verification. Only the selected identity
+//! leaves this module. The viewer never stores provider tokens.
+use super::Oidc;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use chrono::TimeDelta;
+use openidconnect::{
+    AdditionalClaims, ClientId, ClientSecret, CsrfToken, EmptyExtraTokenFields, EndSessionUrl,
+    HttpRequest, HttpResponse, IdTokenFields, IdTokenVerifier, IssuerUrl, JsonWebKeySetUrl,
+    LogoutRequest, Nonce, PkceCodeChallenge, PostLogoutRedirectUrl, RedirectUrl,
+    core::{
+        CoreClientAuthMethod, CoreGenderClaim, CoreJsonWebKeySet,
+        CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm,
+    },
+    http, reqwest,
+    url::Url,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
+use unicode_general_category::{GeneralCategory as Category, get_general_category};
+
+// CoreClient drops unknown claims. Keep them for OIDC_USERNAME_CLAIM, using
+// the same typed token parser and signature verifier for every claim.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ExtraClaims(HashMap<String, Value>);
+impl AdditionalClaims for ExtraClaims {}
+type Fields = IdTokenFields<
+    ExtraClaims,
+    EmptyExtraTokenFields,
+    CoreGenderClaim,
+    CoreJweContentEncryptionAlgorithm,
+    CoreJwsSigningAlgorithm,
+>;
+// The viewer needs only these discovery fields. Some providers return
+// just an ID token from the code exchange, with no OAuth access token.
+#[derive(Deserialize)]
+struct Document {
+    issuer: IssuerUrl,
+    authorization_endpoint: Url,
+    token_endpoint: Url,
+    end_session_endpoint: Option<EndSessionUrl>,
+    token_endpoint_auth_methods_supported: Option<Vec<CoreClientAuthMethod>>,
+    jwks_uri: Option<JsonWebKeySetUrl>,
+    id_token_signing_alg_values_supported: Option<Vec<CoreJwsSigningAlgorithm>>,
+}
+
+pub(super) struct Provider {
+    issuer: IssuerUrl,
+    keys: CoreJsonWebKeySet,
+    algorithms: Vec<CoreJwsSigningAlgorithm>,
+    authorize: Url,
+    token: Url,
+    post: bool,
+    logout: Option<Url>,
+}
+
+struct Cached {
+    until: Instant,
+    provider: Option<Arc<Provider>>,
+}
+
+#[derive(Default)]
+pub(super) struct Discovery {
+    cached: Mutex<Option<Cached>>,
+    http: OnceLock<Option<reqwest::Client>>,
+    #[cfg(test)]
+    pub(crate) mock: Option<Arc<dyn Fn(HttpRequest) -> HttpResponse + Send + Sync>>,
+}
+
+impl<'a> openidconnect::AsyncHttpClient<'a> for Discovery {
+    type Error = io::Error;
+    type Future = std::pin::Pin<Box<dyn Future<Output = io::Result<HttpResponse>> + Send + 'a>>;
+
+    fn call(&'a self, request: HttpRequest) -> Self::Future {
+        Box::pin(self.send(request))
+    }
+}
+
+impl Discovery {
+    async fn send(&self, request: HttpRequest) -> io::Result<HttpResponse> {
+        if request.uri().scheme_str() != Some("https") {
+            return Err(io::Error::other("HTTPS required"));
+        }
+        #[cfg(test)]
+        if let Some(mock) = &self.mock {
+            return Ok(mock(request));
+        }
+        let client = self
+            .http
+            .get_or_init(|| {
+                let mut builder = reqwest::Client::builder();
+                if let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty()) {
+                    let bytes = std::fs::read(path).ok()?;
+                    let certs = reqwest::Certificate::from_pem_bundle(&bytes).ok()?;
+                    if certs.is_empty() {
+                        return None;
+                    }
+                    builder = builder.tls_built_in_root_certs(false);
+                    for cert in certs {
+                        builder = builder.add_root_certificate(cert);
+                    }
+                }
+                builder
+                    .https_only(true)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(10))
+                    .build()
+                    .ok()
+            })
+            .as_ref()
+            .ok_or_else(|| io::Error::other("HTTP client unavailable"))?;
+        let mut response = client
+            .execute(request.try_into().map_err(io::Error::other)?)
+            .await
+            .map_err(io::Error::other)?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(io::Error::other)? {
+            if bytes.len() + chunk.len() > 1_000_000 {
+                return Err(io::Error::other("oversized response"));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let mut result = HttpResponse::new(bytes);
+        *result.status_mut() = response.status();
+        *result.headers_mut() = std::mem::take(response.headers_mut());
+        Ok(result)
+    }
+}
+
+impl Oidc {
+    async fn discover(&self) -> Option<Arc<Provider>> {
+        // Share one in-flight lookup, including during the outage backoff.
+        let mut cached = self.discovery.cached.lock().await;
+        if let Some(entry) = &*cached
+            && Instant::now() < entry.until
+        {
+            return entry.provider.clone();
+        }
+        let provider = self.fetch().await.map(Arc::new);
+        let ttl = if provider.is_some() { 3600 } else { 30 };
+        *cached = Some(Cached {
+            until: Instant::now() + Duration::from_secs(ttl),
+            provider: provider.clone(),
+        });
+        provider
+    }
+
+    async fn fetch(&self) -> Option<Provider> {
+        let issuer = IssuerUrl::new(self.issuer.clone()).ok()?;
+        let redirect = RedirectUrl::new(self.redirect.clone()).ok()?;
+        let url = issuer.join(".well-known/openid-configuration").ok()?;
+        let request = http::Request::get(url.as_str())
+            .header("Accept", "application/json")
+            .body(Vec::new())
+            .ok()?;
+        let response = self.discovery.send(request).await.ok()?;
+        if response.status() != http::StatusCode::OK {
+            return None;
+        }
+        let metadata: Document = serde_json::from_slice(response.body()).ok()?;
+        // Python strips the configured trailing slash. Preserve the provider's
+        // exact spelling for the subsequent signed ID token issuer check.
+        if metadata.issuer.as_str().trim_end_matches('/') != self.issuer
+            || metadata.authorization_endpoint.scheme() != "https"
+            || metadata.token_endpoint.scheme() != "https"
+        {
+            return None;
+        }
+        // A provider without a key set may only sign with the shared secret.
+        // Never accept an unsigned ID token or use public keys for HMAC.
+        let (keys, algorithms) = match metadata.jwks_uri {
+            Some(uri) => {
+                let keys = CoreJsonWebKeySet::fetch_async(&uri, &self.discovery)
+                    .await
+                    .ok()?;
+                (keys, metadata.id_token_signing_alg_values_supported?)
+            }
+            None => {
+                let hs = CoreJwsSigningAlgorithm::HmacSha256;
+                if self.secret.len() < 32
+                    || metadata
+                        .id_token_signing_alg_values_supported
+                        .as_ref()
+                        .is_some_and(|v| !v.contains(&hs))
+                {
+                    return None;
+                }
+                (CoreJsonWebKeySet::default(), vec![hs])
+            }
+        };
+        let id = ClientId::new(self.client_id.clone());
+        let logout = metadata
+            .end_session_endpoint
+            .clone()
+            .filter(|u| u.url().scheme() == "https")
+            .and_then(|endpoint| {
+                let mut back = redirect.url().clone();
+                let path = back
+                    .path()
+                    .strip_suffix(super::CALLBACK)
+                    .unwrap_or(back.path());
+                back.set_path(&format!("{}/", path.trim_end_matches('/')));
+                back.set_query(None);
+                back.set_fragment(None);
+                Some(
+                    LogoutRequest::from(endpoint)
+                        .set_client_id(id.clone())
+                        .set_post_logout_redirect_uri(PostLogoutRedirectUrl::new(back.into()).ok()?)
+                        .http_get_url(),
+                )
+            });
+        let post = metadata
+            .token_endpoint_auth_methods_supported
+            .is_some_and(|methods| {
+                methods.contains(&CoreClientAuthMethod::ClientSecretPost)
+                    && !methods.contains(&CoreClientAuthMethod::ClientSecretBasic)
+            });
+        Some(Provider {
+            issuer: metadata.issuer,
+            keys,
+            algorithms,
+            authorize: metadata.authorization_endpoint,
+            token: metadata.token_endpoint,
+            post,
+            logout,
+        })
+    }
+
+    pub(crate) async fn logout_url(&self) -> Option<String> {
+        Some(self.discover().await?.logout.as_ref()?.to_string())
+    }
+
+    pub(super) async fn authorize(&self) -> Option<(Url, super::Pending)> {
+        let provider = self.discover().await?;
+        let (challenge, verifier) = PkceCodeChallenge::new_random_sha256_len(48);
+        let state = CsrfToken::new_random_len(24);
+        let nonce = Nonce::new_random_len(24);
+        let mut url = provider.authorize.clone();
+        url.query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair("client_id", &self.client_id)
+            .append_pair("redirect_uri", &self.redirect)
+            .append_pair("scope", &self.scopes)
+            .append_pair("state", state.secret())
+            .append_pair("nonce", nonce.secret())
+            .append_pair("code_challenge", challenge.as_str())
+            .append_pair("code_challenge_method", "S256");
+        Some((
+            url,
+            super::Pending {
+                s: state.into_secret(),
+                n: nonce.into_secret(),
+                v: verifier.into_secret(),
+                e: crate::now() as u64 + super::TTL,
+            },
+        ))
+    }
+
+    pub(super) async fn exchange(&self, pending: super::Pending, code: String) -> Option<String> {
+        let provider = self.discover().await?;
+        let request = {
+            let mut fields = form_urlencoded::Serializer::new(String::new());
+            fields
+                .append_pair("grant_type", "authorization_code")
+                .append_pair("code", &code)
+                .append_pair("redirect_uri", &self.redirect)
+                .append_pair("code_verifier", &pending.v);
+            let mut req = http::Request::post(provider.token.as_str())
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .header("Accept", "application/json");
+            if provider.post {
+                fields
+                    .append_pair("client_id", &self.client_id)
+                    .append_pair("client_secret", &self.secret);
+            } else {
+                let encode = |value: &str| {
+                    form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>()
+                };
+                let pair = format!("{}:{}", encode(&self.client_id), encode(&self.secret));
+                req = req.header("Authorization", format!("Basic {}", STANDARD.encode(pair)));
+            }
+            req.body(fields.finish().into_bytes()).ok()?
+        };
+        let response = self.discovery.send(request).await.ok()?;
+        if response.status() != http::StatusCode::OK {
+            return None;
+        }
+        let token: Fields = serde_json::from_slice(response.body()).ok()?;
+        let verifier = IdTokenVerifier::new_confidential_client(
+            ClientId::new(self.client_id.clone()),
+            ClientSecret::new(self.secret.clone()),
+            provider.issuer.clone(),
+            provider.keys.clone(),
+        )
+        .set_allowed_algs(provider.algorithms.clone())
+        .set_time_fn(|| ta_clock::now() - TimeDelta::seconds(60))
+        // The verifier always requires our client ID. Accept additional
+        // audiences only with the authorized party check immediately below.
+        .set_other_audience_verifier_fn(|_| true);
+        let claims = token
+            .id_token()?
+            .claims(&verifier, &Nonce::new(pending.n))
+            .ok()?;
+        if (claims.audiences().len() > 1 || claims.authorized_party().is_some())
+            && claims.authorized_party().map(|p| p.as_str()) != Some(&self.client_id)
+        {
+            return None;
+        }
+        if self.claim == "email" && claims.email_verified() == Some(false) {
+            return None;
+        }
+        let values = serde_json::to_value(claims).ok()?;
+        let name = values.get(&self.claim)?.as_str()?.trim().to_lowercase();
+        if name.is_empty()
+            || name.chars().count() > 254
+            || name.chars().any(|c| {
+                c != ' '
+                    && matches!(
+                        get_general_category(c),
+                        Category::Control
+                            | Category::Format
+                            | Category::PrivateUse
+                            | Category::Unassigned
+                            | Category::SpaceSeparator
+                            | Category::LineSeparator
+                            | Category::ParagraphSeparator
+                    )
+            })
+        {
+            return None;
+        }
+        Some(name)
+    }
+}
