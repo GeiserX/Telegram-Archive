@@ -113,6 +113,7 @@ async def test_connection_passes_flood_sleep_threshold_to_client(fake_db):
         patch("telegram_archive.connection.TelegramClient", return_value=client) as client_cls,
         patch.object(TelegramConnection, "_session_has_auth", return_value=False),
         patch("telegram_archive.connection.shutil.copy2"),
+        patch("telegram_archive.connection.copy_live_session"),
     ):
         connection = TelegramConnection(config)
         await connection.connect()

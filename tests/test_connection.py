@@ -273,9 +273,10 @@ async def test_connect_creates_client_and_authenticates():
     try:
         session_path = os.path.join(temp_dir, "test_session")
         session_file = session_path + ".session"
-        # Create session file on disk so shutil.copy2 succeeds after auth
+        # An empty file is a valid empty SQLite database, so the golden copy
+        # after auth succeeds.
         with open(session_file, "wb") as f:
-            f.write(b"placeholder")
+            f.write(b"")
 
         config = MagicMock()
         config.session_path = session_path
@@ -330,6 +331,7 @@ async def test_connect_sends_the_device_identity():
         patch("telegram_archive.connection.TelegramClient", return_value=mock_client) as client_cls,
         patch.object(TelegramConnection, "_session_has_auth", return_value=False),
         patch("telegram_archive.connection.shutil.copy2"),
+        patch("telegram_archive.connection.copy_live_session"),
     ):
         await conn.connect()
 
@@ -517,7 +519,7 @@ async def test_connect_flushes_wal_on_success():
         session_path = os.path.join(temp_dir, "test_session")
         session_file = session_path + ".session"
         with open(session_file, "wb") as f:
-            f.write(b"placeholder")
+            f.write(b"")
 
         config = MagicMock()
         config.session_path = session_path
@@ -551,7 +553,7 @@ async def test_connect_wal_flush_exception_is_suppressed():
         session_path = os.path.join(temp_dir, "test_session")
         session_file = session_path + ".session"
         with open(session_file, "wb") as f:
-            f.write(b"placeholder")
+            f.write(b"")
 
         config = MagicMock()
         config.session_path = session_path
