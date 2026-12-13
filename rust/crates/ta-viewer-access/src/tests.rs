@@ -494,8 +494,10 @@ async fn unavailable_database_and_unsupported_identity() {
     let temporary = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
     let headers = [("cookie", temporary.as_str())];
     request(&a, "/private", "", &headers, 200).await;
-    request(&a, "/api/logout", "", &headers, 200).await;
-    request(&a, "/private", "", &headers, 401).await;
+    // Logout cannot remove the master's push channels while the database is
+    // down, so it fails and the session stays usable for a retry.
+    request(&a, "/api/logout", "", &headers, 503).await;
+    request(&a, "/private", "", &headers, 200).await;
 }
 
 #[test]
@@ -639,6 +641,87 @@ async fn a_new_login_survives_the_session_cap_whatever_the_clock_says() {
         count!(&db, "SELECT COUNT(*) FROM viewer_sessions WHERE token='~0'"),
         0
     );
+}
+
+#[tokio::test]
+async fn logout_and_end_all_fail_rather_than_leave_push_channels() {
+    let db = memory().await;
+    let a = app(&db, config());
+    let cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    let m = [("cookie", cookie.as_str())];
+    execute!(
+        &db,
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+        VALUES ('https://example.invalid/master','sample','sample','operator')"
+    );
+    execute!(
+        &db,
+        "CREATE TRIGGER refuse_purge BEFORE DELETE ON push_subscriptions
+        BEGIN SELECT RAISE(FAIL,'fixture'); END"
+    );
+    request(&a, "/api/logout", "", &m, 503).await;
+    request(&a, END, "", &m, 503).await;
+    request(&a, "/private", "", &m, 200).await;
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 1);
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM push_subscriptions"), 1);
+    execute!(&db, "DROP TRIGGER refuse_purge");
+    request(&a, "/api/logout", "", &m, 200).await;
+    request(&a, "/private", "", &m, 401).await;
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 0);
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM push_subscriptions"), 0);
+}
+
+#[tokio::test]
+async fn share_links_with_one_label_keep_separate_push_channels() {
+    let db = memory().await;
+    execute!(&db,"INSERT INTO viewer_tokens(id,token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs) VALUES
+        (1,'ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263','shared','operator','[]','[\"a\"]'),
+        (2,'unused','616263','shared','operator','[]','[\"b\"]')");
+    execute!(
+        &db,
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username,source_token_id) VALUES
+        ('https://example.invalid/1','sample','sample','token:shared',1),
+        ('https://example.invalid/2','sample','sample','token:shared',2),
+        ('https://example.invalid/legacy','sample','sample','token:shared',NULL)"
+    );
+    let channels = || async {
+        match &db {
+            Database::Sqlite(pool) => sqlx::query_scalar::<_, String>(
+                "SELECT endpoint FROM push_subscriptions ORDER BY endpoint",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap(),
+            Database::Postgres(_) => unreachable!(),
+        }
+    };
+    // Link 1 has no session left, as after the expiry sweep.
+    revoke_share(&db, 1).await.unwrap();
+    assert_eq!(
+        channels().await,
+        [
+            "https://example.invalid/2",
+            "https://example.invalid/legacy"
+        ]
+    );
+    // Logging out of link 2 removes its own and legacy channels only.
+    execute!(
+        &db,
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username,source_token_id)
+        VALUES ('https://example.invalid/3','sample','sample','token:shared',3)"
+    );
+    execute!(
+        &db,
+        "UPDATE viewer_tokens SET is_revoked=1,token_hash='retired' WHERE id=1"
+    );
+    execute!(
+        &db,
+        "UPDATE viewer_tokens SET token_hash='ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549' WHERE id=2"
+    );
+    let a = app(&db, config());
+    let cookie = request(&a, "/auth/token", SHARE, &[], 200).await.cookie();
+    request(&a, "/api/logout", "", &[("cookie", &cookie)], 200).await;
+    assert_eq!(channels().await, ["https://example.invalid/3"]);
 }
 
 mod sso;

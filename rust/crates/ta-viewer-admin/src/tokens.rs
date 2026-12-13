@@ -123,6 +123,9 @@ fn missing() -> Error {
 
 const DELETE_SESSIONS: &str =
     "DELETE FROM viewer_sessions WHERE source_token_id = $1 RETURNING token, username";
+// A link's push channels go by its ID, even when no session is left. Another
+// link with the same label keeps its own channels.
+const DELETE_CHANNELS: &str = "DELETE FROM push_subscriptions WHERE source_token_id = $1";
 
 pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Result {
     let id = integer(&raw, "path", "token_id")?;
@@ -159,6 +162,10 @@ pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Resul
         .await?
         .ok_or_else(missing)?;
         let ended = if invalidate {
+            sqlx::query(DELETE_CHANNELS)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
             sqlx::query_as(DELETE_SESSIONS)
                 .bind(id)
                 .fetch_all(&mut *tx)
@@ -170,9 +177,12 @@ pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Resul
         (token, ended)
     });
     if invalidate {
+        // The link's own channels went with the update. Legacy rows without
+        // a link ID are best effort.
         admin
             .purge(Revocation::SourceToken(id), ended.into_iter().collect())
-            .await;
+            .await
+            .ok();
     }
     admin
         .record(
@@ -191,6 +201,10 @@ pub async fn delete(admin: Admin, Path(raw): Path<String>) -> Result {
     let id = integer(&raw, "path", "token_id")?;
     let (deleted, ended) = with_pool!(admin.db, pool, {
         let mut tx = pool.begin().await?;
+        sqlx::query(DELETE_CHANNELS)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         let ended = sqlx::query_as(DELETE_SESSIONS)
             .bind(id)
             .fetch_all(&mut *tx)
@@ -205,7 +219,8 @@ pub async fn delete(admin: Admin, Path(raw): Path<String>) -> Result {
     });
     admin
         .purge(Revocation::SourceToken(id), ended.into_iter().collect())
-        .await;
+        .await
+        .ok();
     if deleted == 0 {
         return Err(missing());
     }
