@@ -206,7 +206,10 @@ async fn sqlite_change_streams_read_their_event_index_in_order() {
         (cursor::Kind::Reaction, "ix_reaction_history_event_at"),
         (cursor::Kind::Deleted, "ix_messages_deleted_event_at"),
     ] {
-        let sql = format!("EXPLAIN QUERY PLAN {}", changes::stream_sql(&db, kind));
+        let sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            changes::stream_sql(&db, kind, false)
+        );
         let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(sql));
         for _ in 0..12 {
             query = query.bind(None::<String>);
@@ -220,6 +223,51 @@ async fn sqlite_change_streams_read_their_event_index_in_order() {
             .map(|row| row.3)
             .collect();
         assert!(plan.iter().any(|step| step.contains(index)), "{plan:#?}");
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{plan:#?}"
+        );
+    }
+}
+
+// A deep page bounds the same index at the cursor, so SQLite seeks to it
+// instead of reading every newer event first.
+#[tokio::test]
+async fn sqlite_change_streams_seek_their_event_index_to_the_cursor() {
+    let db = setup().await;
+    for (kind, index) in [
+        (cursor::Kind::Edited, "ix_message_versions_event_at"),
+        (cursor::Kind::Reaction, "ix_reaction_history_event_at"),
+        (cursor::Kind::Deleted, "ix_messages_deleted_event_at"),
+    ] {
+        let sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            changes::stream_sql(&db, kind, true)
+        );
+        let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(sql));
+        for _ in 0..7 {
+            query = query.bind(None::<String>);
+        }
+        let plan: Vec<String> = query
+            .bind("2024-01-02 00:00:10.000000")
+            .bind(0_i64)
+            .bind(1_i64)
+            .bind(0_i64)
+            .bind(0_i64)
+            .bind(1_i64)
+            .fetch_all(pool(&db))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.3)
+            .collect();
+        eprintln!("{index} {plan:#?}");
+        assert!(
+            plan.iter().any(|step| step.starts_with("SEARCH")
+                && step.contains(index)
+                && step.contains("<?")),
+            "{plan:#?}"
+        );
         assert!(
             !plan.iter().any(|step| step.contains("TEMP B-TREE")),
             "{plan:#?}"

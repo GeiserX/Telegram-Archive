@@ -311,7 +311,11 @@ fn identity(db: &Database, kind: Kind) -> &'static str {
     }
 }
 
-pub(crate) fn stream_sql(db: &Database, kind: Kind) -> String {
+// With a cursor, `after` adds a plain `event_at <= cursor` beside the
+// cursor's OR, as 9.x does, so a deep page seeks the event index to the
+// cursor instead of reading every newer row (adapter.py:215-236).
+pub(crate) fn stream_sql(db: &Database, kind: Kind, after: bool) -> String {
+    let bound = if after { "AND e.event_at <= $8" } else { "" };
     let (body, old_text) = match kind {
         Kind::Transcript => ("e.detail", "NULL"),
         Kind::Edited => ("m.text", "e.detail"),
@@ -344,14 +348,15 @@ pub(crate) fn stream_sql(db: &Database, kind: Kind) -> String {
         ))
         AND ($8 IS NULL OR e.event_at < $8 OR (e.event_at=$8 AND
             (CAST($9 AS BIGINT)>0 OR ($9=0 AND (e.k0,e.k1,e.k2) < ($10,$11,$12)))))
+        {bound}
         ORDER BY e.event_at DESC, e.k0 DESC, e.k1 DESC, e.k2 DESC LIMIT $13",
         visible_sql(db), source(db, kind), identity(db,kind))
 }
 
 async fn stream(db: &Database, filter: &Filter, kind: Kind) -> Result<Vec<Event>> {
-    let sql = stream_sql(db, kind);
     let Grants([ids, accounts, refs]) = &filter.grants;
     let after = filter.after.as_ref();
+    let sql = stream_sql(db, kind, after.is_some());
     let rank = after.map_or(0, |p| kind as i64 - p.kind.0 as i64);
     let [a, b, c] = after.map_or([0; 3], |p| p.keys);
     macro_rules! fetch {
