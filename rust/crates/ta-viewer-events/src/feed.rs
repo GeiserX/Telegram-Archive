@@ -293,8 +293,9 @@ pub async fn snapshot(db: &Database, chat: &Chat, after: Option<i64>) -> Result<
          f.file_path, f.file_name, f.file_size, f.mime_type, f.width, f.height, f.duration, f.skip_reason, f.downloaded
          FROM recent m LEFT JOIN users u ON u.id=m.sender_id
          LEFT JOIN media f ON f.account_id=m.account_id AND f.chat_id=m.chat_id AND f.message_id=m.id
-         ORDER BY m.id, f.id", chat.account_id, chat.id, after, WINDOW-1, i64::MAX, WINDOW)?;
+         ORDER BY m.id, COALESCE(f.downloaded,0) DESC, f.id", chat.account_id, chat.id, after, WINDOW-1, i64::MAX, WINDOW)?;
     let mut state = Snapshot::new();
+    // Like the media route, a downloaded row wins over an older pending one.
     for row in rows {
         state.entry(row.id).or_insert_with(|| row.into_state(chat));
     }

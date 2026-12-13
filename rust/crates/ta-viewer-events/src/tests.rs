@@ -376,6 +376,28 @@ async fn offline_polling_frames_and_redaction() {
     assert!(feed::changes(&chat, &after, &after).is_empty());
 }
 
+// A downloaded media row wins over an older pending row, as on the
+// media route.
+#[tokio::test]
+async fn snapshot_prefers_the_downloaded_media_row() {
+    let (app, pool) = fixture().await;
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+           VALUES(1,7,5,CURRENT_TIMESTAMP,0,0);
+         INSERT INTO media(account_id,chat_id,message_id,id,type,file_path,downloaded) VALUES
+           (1,7,5,'7_5_photo_a','photo',NULL,0),(1,7,5,'7_5_photo_b','photo','media/b.jpg',1);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let state = feed::snapshot(&app.db, &chat, None).await.unwrap();
+    let events = feed::changes(&chat, &Default::default(), &state);
+    let media = &events[0]["message"]["media"];
+    assert_eq!(media["downloaded"], true, "{media}");
+    assert_eq!(media["file_path"], "media/b.jpg");
+}
+
 // A listener-style notification payload for account 1.
 fn live(message: Value) -> Value {
     json!({"type":"new_message","account_id":1,"chat_id":7,"data":{"message":message}})
