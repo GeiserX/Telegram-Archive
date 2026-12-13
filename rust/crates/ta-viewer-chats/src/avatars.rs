@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -8,6 +8,8 @@ use std::{
 
 // The URL only advertises availability. The media route resolves the actual
 // file again when serving it. Key the directory index on its modification time.
+// Once the chat's account recorded photo ids, only those files count, as in
+// the avatar route; with no record any cached file for the id counts.
 #[derive(Clone, Default)]
 pub(crate) struct Avatars(Arc<Mutex<HashMap<PathBuf, Directory>>>);
 
@@ -33,7 +35,7 @@ impl Directory {
 }
 
 impl Avatars {
-    pub async fn present(&self, root: PathBuf, keys: Vec<(i64, bool)>) -> Vec<bool> {
+    pub async fn present(&self, root: PathBuf, keys: Vec<(i64, bool, HashSet<i64>)>) -> Vec<bool> {
         let index = self.clone();
         tokio::task::spawn_blocking(move || {
             let Ok(mut cache) = index.0.lock() else {
@@ -41,7 +43,10 @@ impl Avatars {
             };
             let dirs = ["chats", "users"].map(|name| root.join(name));
             for (i, dir) in dirs.iter().enumerate() {
-                if !keys.iter().any(|&(_, private)| usize::from(private) == i) {
+                if !keys
+                    .iter()
+                    .any(|&(_, private, _)| usize::from(private) == i)
+                {
                     continue;
                 }
                 let Some(stamp) = fs::metadata(dir).and_then(|m| m.modified()).ok() else {
@@ -56,15 +61,31 @@ impl Avatars {
                 }
             }
             keys.into_iter()
-                .map(|(id, private)| {
+                .map(|(id, private, photos)| {
                     cache
                         .get(&dirs[usize::from(private)])
                         .and_then(|d| d.names.get(&id))
-                        .is_some_and(|paths| paths.iter().any(|p| p.exists()))
+                        .is_some_and(|paths| {
+                            paths
+                                .iter()
+                                .filter(|p| photos.is_empty() || recorded(p, id, &photos))
+                                .any(|p| p.exists())
+                        })
                 })
                 .collect()
         })
         .await
         .unwrap_or_default()
     }
+}
+
+// `{id}_{photo}.jpg` with a recorded photo id; the bare legacy `{id}.jpg`
+// carries no photo id, so it never matches a record.
+fn recorded(path: &std::path::Path, id: i64, photos: &HashSet<i64>) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(".jpg"))
+        .and_then(|stem| stem.strip_prefix(&format!("{id}_")))
+        .and_then(|photo| photo.parse().ok())
+        .is_some_and(|photo| photos.contains(&photo))
 }
