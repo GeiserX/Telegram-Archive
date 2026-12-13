@@ -258,10 +258,20 @@ pub(crate) async fn apply(
             i32::try_from(width).map_err(|_| Error::Storage)?,
             i32::try_from(height).map_err(|_| Error::Storage)?
         ),
-        StorageAction::Repoint(path) => update!(
-            "UPDATE media SET file_path = $5 WHERE TRUE",
-            path.to_str().ok_or(Error::Storage)?
-        ),
+        StorageAction::Repoint(path) => {
+            let new = path.to_str().ok_or(Error::Storage)?;
+            if update!("UPDATE media SET file_path = $5 WHERE TRUE", new) == 0 {
+                // The file already moved. Only a row that names the new path
+                // completes the repair; else the pass defers, as Python's
+                // repair_media_extensions does for a failed repoint.
+                let now = current(db, &row.key).await?;
+                return Ok(match now.and_then(|r| r.file_path) {
+                    Some(stored) if stored == path => WriteOutcome::Changed,
+                    _ => WriteOutcome::Failed,
+                });
+            }
+            1
+        }
     };
     Ok(if changed == 0 {
         WriteOutcome::Unchanged
