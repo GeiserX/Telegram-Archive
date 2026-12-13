@@ -2,6 +2,7 @@ use crate::App;
 use axum::http::{HeaderMap, header::COOKIE};
 use sqlx::{FromRow, Result};
 use std::collections::BTreeSet;
+use ta_db::PushOwner;
 use ta_scope::{ChatScope, Principal};
 
 #[derive(FromRow, Clone, Eq, PartialEq, Hash)]
@@ -131,7 +132,6 @@ impl Identity {
                     &self.user.username,
                     source,
                     self.user.role == "token",
-                    false,
                 )
                 .await?
         {
@@ -188,38 +188,40 @@ impl App {
         Ok(ids.contains(&id))
     }
 
-    // `channel` asks whether a push channel is live rather than a session.
     async fn owner(
         &self,
         access: &mut Access,
         name: &str,
         source: Option<i32>,
         token: bool,
-        channel: bool,
     ) -> Result<bool> {
         if token {
             // A persisted session identifies the exact token: its label may
             // change and link expiry only stops new exchanges, so only
-            // revocation ends it. A push channel stays live only while the
-            // link that registered it still mints its owner name and has not
-            // expired, as in 9.x delivery. A channel with no recorded link
-            // cannot be attributed and is never live. Never combine grants
-            // across labels.
-            let rows = match (source, channel) {
-                (Some(id), false) => query!(&self.db, fetch_all, Grant,
+            // revocation ends it. Never combine grants across labels.
+            let rows = match source {
+                Some(id) => query!(
+                    &self.db,
+                    fetch_all,
+                    Grant,
                     "SELECT allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
-                     FROM viewer_tokens WHERE id=$1 AND is_revoked=0", id)?,
-                (Some(id), true) => query!(&self.db, fetch_all, Grant,
-                    "SELECT allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
-                     FROM viewer_tokens WHERE 'token:' || COALESCE(NULLIF(label,''),'token:' || CAST(id AS TEXT))=$1
-                     AND id=$2 AND is_revoked=0 AND (expires_at IS NULL OR expires_at>$3)",
-                     name, id, ta_clock::now().naive_utc())?,
-                (None, false) => query!(&self.db, fetch_all, Grant,
-                    "SELECT allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
-                     FROM viewer_tokens WHERE 'token:' || COALESCE(NULLIF(label,''),'token:' || CAST(id AS TEXT))=$1
-                     AND is_revoked=0 AND (expires_at IS NULL OR expires_at>$2)",
-                     name, ta_clock::now().naive_utc())?,
-                (None, true) => return Ok(false),
+                     FROM viewer_tokens WHERE id=$1 AND is_revoked=0",
+                    id
+                )?,
+                None => query!(
+                    &self.db,
+                    fetch_all,
+                    Grant,
+                    concat!(
+                        "SELECT allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
+                     FROM viewer_tokens WHERE ",
+                        ta_db::share_name!(),
+                        "=$1
+                     AND is_revoked=0 AND (expires_at IS NULL OR expires_at>$2)"
+                    ),
+                    name,
+                    ta_clock::now().naive_utc()
+                )?,
             };
             if rows.is_empty() {
                 return Ok(false);
@@ -244,20 +246,65 @@ impl App {
         Ok(true)
     }
 
-    // Whether the owner of a push channel, named by its username and the
-    // share link recorded at registration, may still receive this chat.
-    pub async fn owner_allows(&self, name: &str, source: Option<i32>, chat: &Chat) -> Result<bool> {
+    /// Who may receive the push channels stored under `name`. A channel
+    /// records only its owner name, so the name alone decides, never the
+    /// `token:` prefix. Registration and delivery both use this.
+    pub async fn channel_owner(&self, name: &str) -> Result<Channel> {
+        if self.settings.configured.contains(name) {
+            return Ok(Channel::Configured);
+        }
+        Ok(Channel::Owner(
+            self.db
+                .push_owner(name, ta_clock::now().naive_utc())
+                .await?,
+        ))
+    }
+
+    // Whether the owner of a push channel, named by its username, may still
+    // receive this chat.
+    pub async fn owner_allows(&self, name: &str, chat: &Chat) -> Result<bool> {
         if name.is_empty() {
             return Ok(true);
+        }
+        let rows = match self.channel_owner(name).await? {
+            Channel::Configured => return Ok(true),
+            Channel::Owner(PushOwner::Viewer) => query!(
+                &self.db,
+                fetch_all,
+                Grant,
+                "SELECT allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
+                 FROM viewer_accounts WHERE username=$1 AND is_active=1",
+                name
+            )?,
+            Channel::Owner(PushOwner::Share(id)) => query!(
+                &self.db,
+                fetch_all,
+                Grant,
+                "SELECT allowed_accounts, allowed_chat_refs, allowed_chat_ids, no_download
+                 FROM viewer_tokens WHERE id=$1 AND is_revoked=0",
+                id
+            )?,
+            Channel::Owner(_) => return Ok(false),
+        };
+        if rows.is_empty() {
+            return Ok(false);
         }
         let mut access = Access {
             scopes: vec![],
             no_download: false,
             source: None,
         };
-        Ok(self
-            .owner(&mut access, name, source, name.starts_with("token:"), true)
-            .await?
-            && access.allows(chat))
+        for row in rows {
+            access.add(row);
+        }
+        Ok(access.allows(chat))
     }
+}
+
+/// The owner of the push channels stored under one name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Channel {
+    /// A configured master or proxy principal.
+    Configured,
+    Owner(PushOwner),
 }

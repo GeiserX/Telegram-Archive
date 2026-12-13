@@ -1,6 +1,6 @@
 use crate::{
     App,
-    access::{Chat, Identity},
+    access::{Channel, Chat, Identity},
     vapid,
 };
 use axum::{
@@ -18,6 +18,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use ta_db::PushOwner;
 use ta_scope::{ChatScope, Principal};
 use tokio::{sync::mpsc, time::timeout};
 use tokio_stream::wrappers::ReceiverStream;
@@ -152,6 +153,44 @@ pub async fn subscribe(
         .await
         .map_err(unavailable)?
         .ok_or_else(unauthorized)?;
+    // A channel records only its owner name, and delivery decides by that
+    // name. Refuse a registration delivery would not honour, and say why;
+    // the session itself stays valid for reads and sockets.
+    let owner = app
+        .channel_owner(&identity.user.username)
+        .await
+        .map_err(unavailable)?;
+    let token = identity.user.role == "token";
+    let refused = |status: StatusCode, detail: &str| (status, Json(json!({ "detail": detail })));
+    match owner {
+        Channel::Configured => {}
+        Channel::Owner(PushOwner::Share(id)) if token && access.source.is_none_or(|s| s == id) => {}
+        Channel::Owner(PushOwner::Viewer) if !token => {}
+        Channel::Owner(PushOwner::Ambiguous) => {
+            return Err(refused(
+                StatusCode::CONFLICT,
+                "Push is unavailable: more than one share link has this label. Rename one of the links.",
+            ));
+        }
+        Channel::Owner(PushOwner::Collision) => {
+            return Err(refused(
+                StatusCode::CONFLICT,
+                "Push is unavailable: this name is shared by a viewer account and a share link. Rename one of them.",
+            ));
+        }
+        _ if token => {
+            return Err(refused(
+                StatusCode::FORBIDDEN,
+                "Push is unavailable: this share link has expired or was revoked.",
+            ));
+        }
+        _ => {
+            return Err(refused(
+                StatusCode::FORBIDDEN,
+                "Push is unavailable for this account.",
+            ));
+        }
+    }
     let missing = || {
         (
             StatusCode::NOT_FOUND,
@@ -190,13 +229,13 @@ pub async fn subscribe(
         .take(500)
         .collect();
     query!(&app.db,fetch_one,(i32,),
-        "INSERT INTO push_subscriptions (endpoint,p256dh,auth,chat_id,username,allowed_chat_ids,allowed_accounts,allowed_chat_refs,user_agent,source_token_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+        "INSERT INTO push_subscriptions (endpoint,p256dh,auth,chat_id,username,allowed_chat_ids,allowed_accounts,allowed_chat_refs,user_agent)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
          ON CONFLICT(endpoint) DO UPDATE SET p256dh=excluded.p256dh, auth=excluded.auth, chat_id=excluded.chat_id,
          username=excluded.username, allowed_chat_ids=excluded.allowed_chat_ids, allowed_accounts=excluded.allowed_accounts,
-         allowed_chat_refs=excluded.allowed_chat_refs, user_agent=excluded.user_agent, source_token_id=excluded.source_token_id,
+         allowed_chat_refs=excluded.allowed_chat_refs, user_agent=excluded.user_agent,
          last_used_at=CURRENT_TIMESTAMP RETURNING id",
-         raw,p256dh,auth,topic.as_ref().map(|c|c.id),&user.username,legacy,accounts,refs,agent,access.source)
+         raw,p256dh,auth,topic.as_ref().map(|c|c.id),&user.username,legacy,accounts,refs,agent)
          .map_err(|_|(StatusCode::INTERNAL_SERVER_ERROR,Json(json!({"detail":"Failed to store subscription"}))))?;
     Ok(Json(json!({"status":"subscribed","chat_ref":name})))
 }
@@ -235,7 +274,6 @@ pub struct Subscription {
     allowed_chat_ids: Option<String>,
     allowed_accounts: Option<String>,
     allowed_chat_refs: Option<String>,
-    source_token_id: Option<i32>,
 }
 
 pub async fn recipients(app: &App, chat: &Chat) -> sqlx::Result<Vec<Subscription>> {
@@ -243,7 +281,7 @@ pub async fn recipients(app: &App, chat: &Chat) -> sqlx::Result<Vec<Subscription
         return Ok(vec![]);
     }
     let rows = query!(&app.db,fetch_all,Subscription,
-        "SELECT id, endpoint, p256dh, auth, username, allowed_chat_ids, allowed_accounts, allowed_chat_refs, source_token_id
+        "SELECT id, endpoint, p256dh, auth, username, allowed_chat_ids, allowed_accounts, allowed_chat_refs
          FROM push_subscriptions WHERE chat_id IS NULL OR chat_id=$1",chat.id)?;
     let mut out = vec![];
     let mut live = HashMap::new();
@@ -257,12 +295,9 @@ pub async fn recipients(app: &App, chat: &Chat) -> sqlx::Result<Vec<Subscription
         if !chat.allowed(&scope) {
             continue;
         }
-        let owner = (
-            row.username.clone().unwrap_or_default(),
-            row.source_token_id,
-        );
+        let owner = row.username.clone().unwrap_or_default();
         if !live.contains_key(&owner) {
-            let allowed = app.owner_allows(&owner.0, owner.1, chat).await?;
+            let allowed = app.owner_allows(&owner, chat).await?;
             live.insert(owner.clone(), allowed);
         }
         if live[&owner] {
@@ -281,10 +316,10 @@ impl Subscription {
             "SELECT id FROM push_subscriptions WHERE id=$1 AND endpoint=$2 AND p256dh=$3 AND auth=$4
              AND COALESCE(username,'')=$5 AND (chat_id IS NULL OR chat_id=$6)
              AND allowed_accounts IS NOT DISTINCT FROM $7 AND allowed_chat_refs IS NOT DISTINCT FROM $8
-             AND allowed_chat_ids IS NOT DISTINCT FROM $9 AND source_token_id IS NOT DISTINCT FROM $10",
-             self.id,&self.endpoint,&self.p256dh,&self.auth,name,chat.id,&self.allowed_accounts,&self.allowed_chat_refs,&self.allowed_chat_ids,self.source_token_id)?;
+             AND allowed_chat_ids IS NOT DISTINCT FROM $9",
+             self.id,&self.endpoint,&self.p256dh,&self.auth,name,chat.id,&self.allowed_accounts,&self.allowed_chat_refs,&self.allowed_chat_ids)?;
         Ok(existing.is_some()
-            && app.owner_allows(name, self.source_token_id, chat).await?
+            && app.owner_allows(name, chat).await?
             && app.resolve(&chat.chat_ref).await?.as_ref() == Some(chat))
     }
 
