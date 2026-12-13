@@ -85,15 +85,31 @@ pub async fn create(admin: Admin, body: Bytes) -> Result {
     let secret = hex::encode(grants::random_bytes()?);
     let (digest, salt) = grants::hash(secret.clone(), true).await?;
     let created_at = now();
-    let id: i32 = with_pool!(admin.db, pool, sqlx::query_scalar(
-        "INSERT INTO viewer_tokens (label, token_hash, token_salt, created_by, allowed_chat_ids,
-          allowed_chat_refs, no_download, expires_at, created_at)
-          VALUES ($1, $2, $3, $4, '[]', $5, $6, $7, $8) RETURNING id")
-        .bind(label).bind(digest).bind(salt).bind(&admin.username).bind(&refs)
-        .bind(no_download).bind(expires_at).bind(created_at).fetch_one(pool).await?);
-    admin
-        .record(&format!("token_created:{id}"), "/api/admin/tokens")
+    // The link and its audit row commit together. A failed audit write
+    // leaves no live link that nobody holds the secret for.
+    let id: i32 = with_pool!(admin.db, pool, {
+        let mut tx = pool.begin().await?;
+        let id: i32 = sqlx::query_scalar(
+            "INSERT INTO viewer_tokens (label, token_hash, token_salt, created_by, allowed_chat_ids,
+              allowed_chat_refs, no_download, expires_at, created_at)
+              VALUES ($1, $2, $3, $4, '[]', $5, $6, $7, $8) RETURNING id",
+        )
+        .bind(label)
+        .bind(digest)
+        .bind(salt)
+        .bind(&admin.username)
+        .bind(&refs)
+        .bind(no_download)
+        .bind(expires_at)
+        .bind(created_at)
+        .fetch_one(&mut *tx)
         .await?;
+        audit!(admin, &format!("token_created:{id}"), "/api/admin/tokens")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        id
+    });
     let scope = grants::read(&None, &Some(refs));
     Ok(Json(
         json!({"id":id, "label":label, "token":secret, "allowed_chat_refs":scope.allowed_chat_refs(),
