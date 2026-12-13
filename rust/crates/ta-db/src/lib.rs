@@ -12,7 +12,10 @@ mod viewer;
 pub use connect::{connect, postgres_options};
 pub use migrate::{HEAD, migrate};
 pub use schema::Capabilities;
-pub use share::{PushOwner, share_username};
+pub use share::{
+    Claimant, Collision, PushOwner, PushStore, purge_channels, push_owner, share_link_name,
+    share_username,
+};
 use sqlx::{PgPool, SqlitePool};
 pub use viewer::AvatarPhotos;
 

@@ -1,12 +1,19 @@
-//! Share links and the owner name their sessions and push channels carry.
+//! Share links, the owner name their sessions and push channels carry, and
+//! the two functions that own push channels: [push_owner] decides who owns a
+//! name and [purge_channels] removes a name's channels.
 //!
-//! Every link with the same label mints the same owner name, and a push
-//! channel records only that name, as in 9.x. A channel can therefore be
-//! attributed to a link only when exactly one link mints its name, and to a
-//! viewer account only when no live link mints the account's name.
+//! The 9.x schema stores a push channel under its owner name only. A channel
+//! therefore cannot say which principal registered it, so a name may have an
+//! owner only while exactly one principal can claim it, and every change that
+//! ends or moves a principal removes the channels of its names in the same
+//! transaction. Nothing else decides ownership or writes channels, apart from
+//! the subscribe upsert, the unsubscribe and the prune of a dead endpoint.
+
+use std::{collections::HashSet, future::Future};
 
 use crate::Database;
 use chrono::NaiveDateTime;
+use sqlx::{PgConnection, SqliteConnection};
 
 /// SQL for the owner name the `viewer_tokens` row in scope mints. It matches
 /// [share_username] on SQLite and PostgreSQL, both of which count characters.
@@ -29,64 +36,221 @@ pub fn share_username(id: i32, label: Option<&str>) -> String {
     format!("token:{label}").chars().take(255).collect()
 }
 
-/// Who may receive the push channels stored under one owner name. The 044
-/// schema records only that name, so the name alone decides. Every caller
-/// that registers, delivers or prunes a channel uses [Database::push_owner].
+/// The principal that owns the push channels of a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claimant {
+    /// A configured master, proxy admin, OIDC admin or anonymous viewer.
+    Configured,
+    /// An active viewer account.
+    Viewer,
+    /// The share link with this id.
+    Share(i32),
+}
+
+/// Why a name has no owner although something claims it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Collision {
+    /// More than one share link mints the name, live or not.
+    SharedLabel,
+    /// A viewer account or configured principal carries the name, and an
+    /// expired or revoked share link still mints it.
+    DeadLink,
+    /// Two live principals claim the name: a viewer account, a configured
+    /// principal or a live share link.
+    SharedName,
+}
+
+/// Who receives the push channels stored under one name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PushOwner {
-    /// An active viewer account, and no live share link mints the name.
-    Viewer,
-    /// Exactly one share link mints the name, counting revoked and expired
-    /// links, it is unrevoked, its expiry time is still ahead, and no active
-    /// viewer account carries the name.
-    Share(i32),
-    /// More than one share link mints the name. No channel with this name
-    /// can be attributed to one link, so none is live.
-    Ambiguous,
-    /// An active viewer account and a live share link both claim the name.
-    Collision,
-    /// No active account and no live share link own the name.
-    Dead,
+    /// Exactly one principal claims the name, and it is live.
+    Owner(Claimant),
+    /// More than one principal claims the name. Nobody receives its
+    /// channels, and nobody may register one.
+    Collision(Collision),
+    /// Nothing live claims the name.
+    Nobody,
+}
+
+/// What claims a name in the database: the share links that mint it, in any
+/// state, the first of them, and whether an active viewer account has it.
+#[doc(hidden)]
+pub struct Claims {
+    links: i64,
+    first: Option<(i32, i32, Option<NaiveDateTime>)>,
+    viewer: bool,
+}
+
+/// The ownership rule. Every principal that claims the name counts: each
+/// share link that mints it, live, expired or revoked; an active viewer
+/// account; a configured principal. Only a single claimant can own the name,
+/// and only while it is live. A dead link keeps claiming its name, so its old
+/// channels never pass to a viewer or configured principal created later.
+fn decide(claims: &Claims, configured: bool, now: NaiveDateTime) -> PushOwner {
+    let others = usize::from(claims.viewer) + usize::from(configured);
+    let live = claims
+        .first
+        .is_some_and(|(_, revoked, expires)| revoked == 0 && expires.is_none_or(|at| at > now));
+    match (claims.links, others) {
+        (0, 0) => PushOwner::Nobody,
+        (0, 1) if configured => PushOwner::Owner(Claimant::Configured),
+        (0, 1) => PushOwner::Owner(Claimant::Viewer),
+        (0, _) => PushOwner::Collision(Collision::SharedName),
+        (1, 0) => match claims.first {
+            Some((id, _, _)) if live => PushOwner::Owner(Claimant::Share(id)),
+            _ => PushOwner::Nobody,
+        },
+        (1, _) if live => PushOwner::Collision(Collision::SharedName),
+        (1, _) => PushOwner::Collision(Collision::DeadLink),
+        _ => PushOwner::Collision(Collision::SharedLabel),
+    }
+}
+
+/// A connection or open transaction on either backend. Callers pass
+/// `&mut *tx`, so ownership is read and channels are removed inside the
+/// caller's transaction.
+pub trait PushStore: Send {
+    #[doc(hidden)]
+    fn claims<'a>(
+        &'a mut self,
+        name: &'a str,
+    ) -> impl Future<Output = sqlx::Result<Claims>> + Send + 'a;
+
+    #[doc(hidden)]
+    fn purge_channels<'a>(
+        &'a mut self,
+        name: &'a str,
+    ) -> impl Future<Output = sqlx::Result<()>> + Send + 'a;
+
+    #[doc(hidden)]
+    fn link_name(&mut self, id: i64) -> impl Future<Output = sqlx::Result<Option<String>>> + Send;
+}
+
+macro_rules! push_store {
+    ($connection:ty) => {
+        impl PushStore for $connection {
+            fn claims<'a>(
+                &'a mut self,
+                name: &'a str,
+            ) -> impl Future<Output = sqlx::Result<Claims>> + Send + 'a {
+                async move {
+                    const LINKS: &str = concat!(
+                        "SELECT COUNT(*) FROM viewer_tokens WHERE ",
+                        share_name!(),
+                        " = $1"
+                    );
+                    const FIRST: &str = concat!(
+                        "SELECT id, is_revoked, expires_at FROM viewer_tokens WHERE ",
+                        share_name!(),
+                        " = $1 ORDER BY id LIMIT 1"
+                    );
+                    const VIEWER: &str = "SELECT EXISTS(SELECT 1 FROM viewer_accounts \
+                         WHERE username = $1 AND is_active = 1)";
+                    let links: i64 = sqlx::query_scalar(LINKS)
+                        .bind(name)
+                        .fetch_one(&mut *self)
+                        .await?;
+                    let first = if links == 1 {
+                        sqlx::query_as(FIRST)
+                            .bind(name)
+                            .fetch_optional(&mut *self)
+                            .await?
+                    } else {
+                        None
+                    };
+                    let viewer: bool = sqlx::query_scalar(VIEWER)
+                        .bind(name)
+                        .fetch_one(&mut *self)
+                        .await?;
+                    Ok(Claims {
+                        links,
+                        first,
+                        viewer,
+                    })
+                }
+            }
+
+            fn purge_channels<'a>(
+                &'a mut self,
+                name: &'a str,
+            ) -> impl Future<Output = sqlx::Result<()>> + Send + 'a {
+                async move {
+                    sqlx::query("DELETE FROM push_subscriptions WHERE username = $1")
+                        .bind(name)
+                        .execute(&mut *self)
+                        .await?;
+                    Ok(())
+                }
+            }
+
+            fn link_name(
+                &mut self,
+                id: i64,
+            ) -> impl Future<Output = sqlx::Result<Option<String>>> + Send {
+                async move {
+                    sqlx::query_scalar(concat!(
+                        "SELECT ",
+                        share_name!(),
+                        " FROM viewer_tokens WHERE id = $1"
+                    ))
+                    .bind(id)
+                    .fetch_optional(&mut *self)
+                    .await
+                }
+            }
+        }
+    };
+}
+
+push_store!(SqliteConnection);
+push_store!(PgConnection);
+
+/// Decide who owns the push channels stored under `name`. `configured` holds
+/// the configured principals' names; this crate never reads the environment.
+/// This is the only place that decides ownership: registration, delivery and
+/// the notification settings route all call it.
+pub async fn push_owner<C: PushStore + ?Sized>(
+    conn: &mut C,
+    name: &str,
+    configured: &HashSet<String>,
+    now: NaiveDateTime,
+) -> sqlx::Result<PushOwner> {
+    let claims = conn.claims(name).await?;
+    Ok(decide(&claims, configured.contains(name), now))
+}
+
+/// Remove every push channel stored under `name`, inside the caller's
+/// transaction. Every change that ends or moves a principal calls it for
+/// each name the principal or its ended sessions carried, before it commits.
+pub async fn purge_channels<C: PushStore + ?Sized>(conn: &mut C, name: &str) -> sqlx::Result<()> {
+    conn.purge_channels(name).await
+}
+
+/// The owner name the share link `id` mints now, if the link exists.
+pub async fn share_link_name<C: PushStore + ?Sized>(
+    conn: &mut C,
+    id: i64,
+) -> sqlx::Result<Option<String>> {
+    conn.link_name(id).await
 }
 
 impl Database {
-    /// Resolve the owner of the push channels stored under `name`. Only
-    /// [PushOwner::Viewer] and [PushOwner::Share] are live: anything else
-    /// fails closed. Configured master and proxy names are the caller's.
-    pub async fn push_owner(&self, name: &str, now: NaiveDateTime) -> sqlx::Result<PushOwner> {
-        const LINKS: &str = concat!(
-            "SELECT id, is_revoked, expires_at FROM viewer_tokens WHERE ",
-            share_name!(),
-            " = $1 ORDER BY id LIMIT 2"
-        );
-        const VIEWER: &str =
-            "SELECT EXISTS(SELECT 1 FROM viewer_accounts WHERE username = $1 AND is_active = 1)";
-        type Link = (i32, i32, Option<NaiveDateTime>);
-        let (links, viewer): (Vec<Link>, bool) = match self {
-            Database::Sqlite(pool) => (
-                sqlx::query_as(LINKS).bind(name).fetch_all(pool).await?,
-                sqlx::query_scalar(VIEWER)
-                    .bind(name)
-                    .fetch_one(pool)
-                    .await?,
-            ),
-            Database::Postgres(pool) => (
-                sqlx::query_as(LINKS).bind(name).fetch_all(pool).await?,
-                sqlx::query_scalar(VIEWER)
-                    .bind(name)
-                    .fetch_one(pool)
-                    .await?,
-            ),
-        };
-        let live =
-            |(_, revoked, expires): &Link| *revoked == 0 && expires.is_none_or(|at| at > now);
-        Ok(match (viewer, links.as_slice()) {
-            (true, links) if links.iter().any(live) => PushOwner::Collision,
-            (true, _) => PushOwner::Viewer,
-            (false, [link]) if live(link) => PushOwner::Share(link.0),
-            (false, [_, _]) => PushOwner::Ambiguous,
-            (false, _) => PushOwner::Dead,
-        })
+    /// [push_owner] on a pooled connection, for callers outside a
+    /// transaction.
+    pub async fn push_owner(
+        &self,
+        name: &str,
+        configured: &HashSet<String>,
+        now: NaiveDateTime,
+    ) -> sqlx::Result<PushOwner> {
+        match self {
+            Database::Sqlite(pool) => {
+                push_owner(&mut *pool.acquire().await?, name, configured, now).await
+            }
+            Database::Postgres(pool) => {
+                push_owner(&mut *pool.acquire().await?, name, configured, now).await
+            }
+        }
     }
 }
 
@@ -94,66 +258,100 @@ impl Database {
 mod tests {
     use super::*;
 
+    const LINKS: &str = "INSERT INTO viewer_tokens
+        (id,label,token_hash,token_salt,created_by,allowed_chat_ids,is_revoked,expires_at) VALUES
+        (1,'solo','h1','s','f','[]',0,NULL), (2,'pair','h2','s','f','[]',0,NULL),
+        (3,'pair','h3','s','f','[]',0,NULL), (4,'old','h4','s','f','[]',1,NULL),
+        (5,NULL,'h5','s','f','[]',0,NULL), (6,'{long}','h6','s','f','[]',0,NULL),
+        (7,'mixed','h7','s','f','[]',0,NULL), (8,'mixed','h8','s','f','[]',1,NULL),
+        (9,'late','h9','s','f','[]',0,'2020-01-01 00:00:00'),
+        (10,'gone','h10','s','f','[]',0,'2020-01-01 00:00:00'),
+        (11,'gone','h11','s','f','[]',1,NULL), (12,'','h12','s','f','[]',0,NULL),
+        (13,'reader','h13','s','f','[]',0,NULL), (14,'retired','h14','s','f','[]',1,NULL),
+        (15,'crowd','h15','s','f','[]',1,NULL), (16,'crowd','h16','s','f','[]',0,'2020-01-01 00:00:00'),
+        (17,'crowd','h17','s','f','[]',0,NULL), (18,'ops','h18','s','f','[]',0,'2020-01-01 00:00:00'),
+        (19,'live-ops','h19','s','f','[]',0,NULL);
+        INSERT INTO viewer_accounts (username,password_hash,salt,created_by,is_active) VALUES
+        ('token:reader','h','s','f',1), ('token:retired','h','s','f',1), ('token:crowd','h','s','f',1),
+        ('plain','h','s','f',1), ('off','h','s','f',0), ('token:solo','h','s','f',0),
+        ('both','h','s','f',1)";
+
     #[tokio::test]
-    async fn one_live_owner_per_name_or_none() {
+    async fn one_live_claimant_per_name_or_none() {
         let db = Database::connect("sqlite::memory:").await.unwrap();
         db.initialize_viewer().await.unwrap();
         let Database::Sqlite(pool) = &db else {
             unreachable!()
         };
         let long = "é".repeat(300);
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO viewer_tokens
-                (id,label,token_hash,token_salt,created_by,allowed_chat_ids,is_revoked,expires_at) VALUES
-                (1,'solo','h1','s','f','[]',0,NULL), (2,'pair','h2','s','f','[]',0,NULL),
-                (3,'pair','h3','s','f','[]',0,NULL), (4,'old','h4','s','f','[]',1,NULL),
-                (5,NULL,'h5','s','f','[]',0,NULL), (6,'{long}','h6','s','f','[]',0,NULL),
-                (7,'mixed','h7','s','f','[]',0,NULL), (8,'mixed','h8','s','f','[]',1,NULL),
-                (9,'late','h9','s','f','[]',0,'2020-01-01 00:00:00'),
-                (10,'gone','h10','s','f','[]',0,'2020-01-01 00:00:00'),
-                (11,'gone','h11','s','f','[]',1,NULL), (12,'','h12','s','f','[]',0,NULL),
-                (13,'reader','h13','s','f','[]',0,NULL), (14,'retired','h14','s','f','[]',1,NULL);
-            INSERT INTO viewer_accounts (username,password_hash,salt,created_by,is_active) VALUES
-                ('token:reader','h','s','f',1), ('token:retired','h','s','f',1),
-                ('plain','h','s','f',1), ('off','h','s','f',0), ('token:solo','h','s','f',0)"
-        )))
-        .execute(pool)
-        .await
-        .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(LINKS.replace("{long}", &long)))
+            .execute(pool)
+            .await
+            .unwrap();
+        let configured: HashSet<String> = ["operator", "both", "token:ops", "token:live-ops"]
+            .map(String::from)
+            .into();
         let at = |s| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap();
         let now = at("2024-01-01 00:00:00");
+        use super::Collision::*;
+        use Claimant::*;
+        use PushOwner::{Collision, Nobody, Owner};
         for (name, expected) in [
-            ("token:solo", PushOwner::Share(1)),
-            ("token:pair", PushOwner::Ambiguous),
-            ("token:old", PushOwner::Dead),
-            ("token:token:5", PushOwner::Share(5)),
-            ("token:token:12", PushOwner::Share(12)),
-            (&share_username(6, Some(&long)), PushOwner::Share(6)),
-            ("token:mixed", PushOwner::Ambiguous),
-            ("token:late", PushOwner::Dead),
-            ("token:gone", PushOwner::Ambiguous),
-            ("token:missing", PushOwner::Dead),
-            ("token:reader", PushOwner::Collision),
-            ("token:retired", PushOwner::Viewer),
-            ("plain", PushOwner::Viewer),
-            ("off", PushOwner::Dead),
-            ("operator", PushOwner::Dead),
+            ("token:solo", Owner(Share(1))),
+            ("token:pair", Collision(SharedLabel)),
+            ("token:old", Nobody),
+            ("token:token:5", Owner(Share(5))),
+            ("token:token:12", Owner(Share(12))),
+            (&share_username(6, Some(&long)), Owner(Share(6))),
+            ("token:mixed", Collision(SharedLabel)),
+            ("token:late", Nobody),
+            ("token:gone", Collision(SharedLabel)),
+            ("token:missing", Nobody),
+            // A viewer account and a live link both claim the name.
+            ("token:reader", Collision(SharedName)),
+            // A revoked link still claims its name against a viewer account.
+            ("token:retired", Collision(DeadLink)),
+            // Two dead links and one live link besides a viewer account: the
+            // whole set counts, not the first two rows.
+            ("token:crowd", Collision(SharedLabel)),
+            ("plain", Owner(Viewer)),
+            ("off", Nobody),
+            ("operator", Owner(Configured)),
+            // A viewer account and a configured principal with one name.
+            ("both", Collision(SharedName)),
+            // An expired link still claims its name against a configured one.
+            ("token:ops", Collision(DeadLink)),
+            ("token:live-ops", Collision(SharedName)),
         ] {
-            assert_eq!(db.push_owner(name, now).await.unwrap(), expected, "{name}");
+            assert_eq!(
+                db.push_owner(name, &configured, now).await.unwrap(),
+                expected,
+                "{name}"
+            );
         }
         // A link expires at its expiry time, as 9.x push delivery decides.
         let before = at("2019-12-31 23:59:59");
         assert_eq!(
-            db.push_owner("token:late", before).await.unwrap(),
-            PushOwner::Share(9)
+            db.push_owner("token:late", &configured, before)
+                .await
+                .unwrap(),
+            Owner(Share(9))
         );
         let edge = at("2020-01-01 00:00:00");
         assert_eq!(
-            db.push_owner("token:late", edge).await.unwrap(),
-            PushOwner::Dead
+            db.push_owner("token:late", &configured, edge)
+                .await
+                .unwrap(),
+            Nobody
         );
         assert_eq!(share_username(6, Some(&long)).chars().count(), 255);
         assert_eq!(share_username(5, None), "token:token:5");
         assert_eq!(share_username(12, Some("")), "token:token:12");
+        let mut tx = pool.begin().await.unwrap();
+        assert_eq!(
+            share_link_name(&mut *tx, 6).await.unwrap(),
+            Some(share_username(6, Some(&long)))
+        );
+        assert_eq!(share_link_name(&mut *tx, 99).await.unwrap(), None);
     }
 }

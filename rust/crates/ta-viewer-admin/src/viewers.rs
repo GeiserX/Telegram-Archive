@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use axum::{Json, body::Bytes, extract::Path, http::StatusCode};
 use chrono::NaiveDateTime;
 use serde_json::{Value, json};
@@ -202,21 +204,15 @@ pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Resul
         .ok_or_else(missing)?;
         // Sessions and push channels end with the account change, or neither
         // does: a password reset must not leave an old device armed.
-        for sql in [
-            "DELETE FROM viewer_sessions WHERE username = $1",
-            "DELETE FROM push_subscriptions WHERE username = $1",
-        ] {
-            sqlx::query(sql)
-                .bind(&row.username)
-                .execute(&mut *tx)
-                .await?;
-        }
+        sqlx::query("DELETE FROM viewer_sessions WHERE username = $1")
+            .bind(&row.username)
+            .execute(&mut *tx)
+            .await?;
+        ta_db::purge_channels(&mut *tx, &row.username).await?;
         tx.commit().await?;
         row
     });
-    admin
-        .purge(Revocation::Username(&viewer.username), Default::default())
-        .await?;
+    admin.end_cached(Revocation::Username(&viewer.username), HashMap::new());
     admin
         .record(
             &format!("viewer_updated:{}", viewer.username),
@@ -237,18 +233,15 @@ pub async fn delete(admin: Admin, Path(raw): Path<String>) -> Result {
                 .await?
                 .ok_or_else(missing)?;
         // A recreated account with the same name must not inherit channels.
-        for sql in [
-            "DELETE FROM viewer_sessions WHERE username = $1",
-            "DELETE FROM push_subscriptions WHERE username = $1",
-        ] {
-            sqlx::query(sql).bind(&name).execute(&mut *tx).await?;
-        }
+        sqlx::query("DELETE FROM viewer_sessions WHERE username = $1")
+            .bind(&name)
+            .execute(&mut *tx)
+            .await?;
+        ta_db::purge_channels(&mut *tx, &name).await?;
         tx.commit().await?;
         name
     });
-    admin
-        .purge(Revocation::Username(&username), Default::default())
-        .await?;
+    admin.end_cached(Revocation::Username(&username), HashMap::new());
     admin
         .record(
             &format!("viewer_deleted:{username}"),

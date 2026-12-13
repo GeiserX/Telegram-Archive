@@ -699,14 +699,20 @@ async fn share_links_with_one_label_lose_push_and_revoking_one_clears_the_name()
     let owner = |name: &'static str| {
         let db = &db;
         async move {
-            db.push_owner(name, ta_clock::now().naive_utc())
+            db.push_owner(name, &Default::default(), ta_clock::now().naive_utc())
                 .await
                 .unwrap()
         }
     };
     // Two live links mint one name, so no channel with it is live.
-    assert_eq!(owner("token:shared").await, ta_db::PushOwner::Ambiguous);
-    assert_eq!(owner("token:other").await, ta_db::PushOwner::Share(3));
+    assert_eq!(
+        owner("token:shared").await,
+        ta_db::PushOwner::Collision(ta_db::Collision::SharedLabel)
+    );
+    assert_eq!(
+        owner("token:other").await,
+        ta_db::PushOwner::Owner(ta_db::Claimant::Share(3))
+    );
     // A share session of link 2 still signs in: only push is affected.
     let a = app(&db, config());
     let cookie = request(&a, "/auth/token", SHARE, &[], 200).await.cookie();
@@ -717,9 +723,15 @@ async fn share_links_with_one_label_lose_push_and_revoking_one_clears_the_name()
     revoke_share(&db, 1).await.unwrap();
     assert_eq!(channels().await, ["https://example.invalid/3"]);
     execute!(&db, "UPDATE viewer_tokens SET is_revoked=1 WHERE id=1");
-    assert_eq!(owner("token:shared").await, ta_db::PushOwner::Ambiguous);
+    assert_eq!(
+        owner("token:shared").await,
+        ta_db::PushOwner::Collision(ta_db::Collision::SharedLabel)
+    );
     execute!(&db, "DELETE FROM viewer_tokens WHERE id=1");
-    assert_eq!(owner("token:shared").await, ta_db::PushOwner::Share(2));
+    assert_eq!(
+        owner("token:shared").await,
+        ta_db::PushOwner::Owner(ta_db::Claimant::Share(2))
+    );
     // Logging out of a share session removes the channels of its name.
     execute!(
         &db,

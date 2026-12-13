@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use axum::{Json, body::Bytes, extract::Path, http::StatusCode};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, SubsecRound};
 use serde_json::{Value, json};
@@ -123,22 +125,6 @@ fn missing() -> Error {
 
 const DELETE_SESSIONS: &str =
     "DELETE FROM viewer_sessions WHERE source_token_id = $1 RETURNING token, username";
-// A channel records only its owner name, and every link with the same label
-// mints that name, so every channel with the link's name goes, the siblings'
-// too. Run it before any label change, while the row still holds the name.
-const DELETE_CHANNELS: &str = concat!(
-    "DELETE FROM push_subscriptions WHERE username IN (SELECT ",
-    ta_db::share_name!(),
-    " FROM viewer_tokens WHERE id = $1)"
-);
-// A rename moves the link to a new name. A later link with the old label
-// would own the old name's channels, so they go with the rename, and the
-// device subscribes again under the new name.
-const RENAME_CHANNELS: &str = concat!(
-    "DELETE FROM push_subscriptions WHERE username <> $2 AND username IN (SELECT ",
-    ta_db::share_name!(),
-    " FROM viewer_tokens WHERE id = $1)"
-);
 
 pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Result {
     let id = integer(&raw, "path", "token_id")?;
@@ -154,22 +140,15 @@ pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Resul
     if !invalidate && new_label.is_none() {
         return Err(bad("No fields to update"));
     }
+    let target = Revocation::SourceToken(id);
+    let cached = if invalidate {
+        admin.cached(target)
+    } else {
+        HashMap::new()
+    };
     let (token, ended) = with_pool!(admin.db, pool, {
         let mut tx = pool.begin().await?;
-        if invalidate {
-            sqlx::query(DELETE_CHANNELS)
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-        } else if let Some(label) = new_label {
-            // Link ids are 32-bit, so a larger id names no link.
-            let link = i32::try_from(id).map_err(|_| missing())?;
-            sqlx::query(RENAME_CHANNELS)
-                .bind(id)
-                .bind(ta_db::share_username(link, label))
-                .execute(&mut *tx)
-                .await?;
-        }
+        let before = ta_db::share_link_name(&mut *tx, id).await?;
         let token = sqlx::query_as::<_, Token>(
             "UPDATE viewer_tokens SET
             label = CASE WHEN $1 THEN $2 ELSE label END,
@@ -188,7 +167,8 @@ pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Resul
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(missing)?;
-        let ended = if invalidate {
+        let after = ta_db::share_link_name(&mut *tx, id).await?;
+        let ended: Vec<(String, String)> = if invalidate {
             sqlx::query_as(DELETE_SESSIONS)
                 .bind(id)
                 .fetch_all(&mut *tx)
@@ -196,15 +176,24 @@ pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Resul
         } else {
             Vec::new()
         };
+        // Every link with the same label mints the same name, so a change
+        // of access ends every channel with the link's name, the siblings'
+        // too. A rename ends the old name's channels: a later link with the
+        // old label would own them. Ended sessions may carry an older name
+        // still, from before an earlier rename.
+        let mut names: HashSet<&str> = ended.iter().map(|(_, name)| name.as_str()).collect();
+        names.extend(cached.values().map(String::as_str));
+        if invalidate || before != after {
+            names.extend(before.as_deref());
+        }
+        for name in names {
+            ta_db::purge_channels(&mut *tx, name).await?;
+        }
         tx.commit().await?;
         (token, ended)
     });
     if invalidate {
-        // The channels of the link's name went with the update. The ended
-        // sessions' names and cached sessions go here; a failure is an error.
-        admin
-            .purge(Revocation::SourceToken(id), ended.into_iter().collect())
-            .await?;
+        admin.end_cached(target, ended.into_iter().chain(cached).collect());
     }
     admin
         .record(
@@ -221,13 +210,12 @@ pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Resul
 
 pub async fn delete(admin: Admin, Path(raw): Path<String>) -> Result {
     let id = integer(&raw, "path", "token_id")?;
+    let target = Revocation::SourceToken(id);
+    let cached = admin.cached(target);
     let (deleted, ended) = with_pool!(admin.db, pool, {
         let mut tx = pool.begin().await?;
-        sqlx::query(DELETE_CHANNELS)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        let ended = sqlx::query_as(DELETE_SESSIONS)
+        let before = ta_db::share_link_name(&mut *tx, id).await?;
+        let ended: Vec<(String, String)> = sqlx::query_as(DELETE_SESSIONS)
             .bind(id)
             .fetch_all(&mut *tx)
             .await?;
@@ -236,12 +224,16 @@ pub async fn delete(admin: Admin, Path(raw): Path<String>) -> Result {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+        let mut names: HashSet<&str> = ended.iter().map(|(_, name)| name.as_str()).collect();
+        names.extend(cached.values().map(String::as_str));
+        names.extend(before.as_deref());
+        for name in names {
+            ta_db::purge_channels(&mut *tx, name).await?;
+        }
         tx.commit().await?;
         (deleted, ended)
     });
-    admin
-        .purge(Revocation::SourceToken(id), ended.into_iter().collect())
-        .await?;
+    admin.end_cached(target, ended.into_iter().chain(cached).collect());
     if deleted == 0 {
         return Err(missing());
     }

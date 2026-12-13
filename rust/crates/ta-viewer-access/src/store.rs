@@ -274,16 +274,9 @@ pub(super) async fn remove(db: &Database, key: &str) -> Result<Option<(String, S
     )
 }
 
-// A channel records only its owner name, so cleanup goes by that name. Every
-// share link with the same label mints the same name.
-const PURGE: &str = "DELETE FROM push_subscriptions WHERE username=$1";
-
 /// End one session and remove its owner's push channels in one transaction.
 /// On an error nothing changes, so the same cookie can retry the logout.
-pub(super) async fn end_session(
-    db: &Database,
-    key: &str,
-) -> Result<Option<(String, String)>, Error> {
+pub async fn end_session(db: &Database, key: &str) -> Result<Option<(String, String)>, Error> {
     on_pool!(db, pool, {
         let mut tx = pool.begin().await?;
         let row: Option<(String, String)> =
@@ -292,7 +285,7 @@ pub(super) async fn end_session(
                 .fetch_optional(&mut *tx)
                 .await?;
         if let Some((name, _)) = &row {
-            sqlx::query(PURGE).bind(name).execute(&mut *tx).await?;
+            ta_db::purge_channels(&mut *tx, name).await?;
         }
         tx.commit().await?;
         Ok(row)
@@ -321,7 +314,7 @@ pub(super) async fn end_all(
             .chain(extra)
             .collect();
         for name in owners {
-            sqlx::query(PURGE).bind(name).execute(&mut *tx).await?;
+            ta_db::purge_channels(&mut *tx, name).await?;
         }
         tx.commit().await?;
         Ok(ended)
@@ -331,7 +324,9 @@ pub(super) async fn end_all(
 /// Remove the push channels of a session owner that has no stored session.
 pub(super) async fn purge(db: &Database, name: &str) -> Result<(), Error> {
     on_pool!(db, pool, {
-        sqlx::query(PURGE).bind(name).execute(pool).await?;
+        let mut tx = pool.begin().await?;
+        ta_db::purge_channels(&mut *tx, name).await?;
+        tx.commit().await?;
     });
     Ok(())
 }
@@ -395,10 +390,7 @@ pub async fn revoke_viewer(db: &Database, username: &str) -> ta_db::Result<()> {
             .bind(username)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM push_subscriptions WHERE username=$1")
-            .bind(username)
-            .execute(&mut *tx)
-            .await?;
+        ta_db::purge_channels(&mut *tx, username).await?;
         tx.commit().await?;
     });
     Ok(())
@@ -411,23 +403,16 @@ pub async fn revoke_viewer(db: &Database, username: &str) -> ta_db::Result<()> {
 pub async fn revoke_share(db: &Database, source_id: i32) -> ta_db::Result<()> {
     on_pool!(db, pool, {
         let mut tx = pool.begin().await?;
+        // Ended sessions may carry a name from before a rename.
         let mut owners: Vec<String> = sqlx::query_scalar(
             "DELETE FROM viewer_sessions WHERE source_token_id=$1 RETURNING username",
         )
         .bind(source_id)
         .fetch_all(&mut *tx)
         .await?;
-        let minted: Option<String> = sqlx::query_scalar(concat!(
-            "SELECT ",
-            ta_db::share_name!(),
-            " FROM viewer_tokens WHERE id=$1"
-        ))
-        .bind(source_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        owners.extend(minted);
+        owners.extend(ta_db::share_link_name(&mut *tx, source_id.into()).await?);
         for username in owners.into_iter().collect::<std::collections::HashSet<_>>() {
-            sqlx::query(PURGE).bind(username).execute(&mut *tx).await?;
+            ta_db::purge_channels(&mut *tx, &username).await?;
         }
         tx.commit().await?;
     });

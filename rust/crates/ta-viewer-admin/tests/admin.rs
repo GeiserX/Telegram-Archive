@@ -8,7 +8,7 @@ use axum::{
 use ring::pbkdf2;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
-use ta_db::{Database, PushOwner};
+use ta_db::{Claimant, Database, PushOwner};
 use ta_scope::{ChatScope, Principal};
 use ta_viewer_admin::{LiveSessions, Revocation, router};
 use tower::ServiceExt;
@@ -669,8 +669,10 @@ async fn renaming_a_share_link_turns_off_its_push_until_it_subscribes_again() {
     .unwrap();
     call(&app, "PUT", "tokens/1", json!({"label":"y"}), 500).await;
     assert_eq!(
-        db.push_owner("token:x", now).await.unwrap(),
-        PushOwner::Share(1)
+        db.push_owner("token:x", &Default::default(), now)
+            .await
+            .unwrap(),
+        PushOwner::Owner(Claimant::Share(1))
     );
     assert_eq!(owners(&pool).await, ["token:x"]);
     sqlx::query("DROP TRIGGER refuse_purge")
@@ -691,12 +693,16 @@ async fn renaming_a_share_link_turns_off_its_push_until_it_subscribes_again() {
     )
     .await;
     assert_eq!(
-        db.push_owner("token:x", now).await.unwrap(),
-        PushOwner::Share(2)
+        db.push_owner("token:x", &Default::default(), now)
+            .await
+            .unwrap(),
+        PushOwner::Owner(Claimant::Share(2))
     );
     assert_eq!(
-        db.push_owner("token:y", now).await.unwrap(),
-        PushOwner::Share(1)
+        db.push_owner("token:y", &Default::default(), now)
+            .await
+            .unwrap(),
+        PushOwner::Owner(Claimant::Share(1))
     );
     channel(2, "token:y").await;
     assert_eq!(owners(&pool).await, ["token:y"]);
@@ -887,4 +893,114 @@ async fn failed_revocation_rolls_back_access_changes_without_exposing_driver_err
             .unwrap()
             .is_empty()
     );
+}
+
+const REFUSE_PURGE: &str = "CREATE TRIGGER refuse_purge BEFORE DELETE ON push_subscriptions
+    BEGIN SELECT RAISE(ABORT, 'fixture'); END;";
+
+async fn link(app: &Router, label: &str) {
+    call(
+        app,
+        "POST",
+        "tokens",
+        json!({"label":label,"allowed_chat_refs":["a"]}),
+        200,
+    )
+    .await;
+}
+
+async fn run(pool: &SqlitePool, sql: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+// A session keeps the name it was redeemed under. After a rename, revoking or
+// deleting the link must still remove that older name's channels, in the same
+// transaction as the change, so a failure leaves everything for the retry.
+#[tokio::test]
+async fn revoking_or_deleting_a_renamed_link_removes_its_sessions_older_names() {
+    for (method, body) in [("PUT", json!({"is_revoked":true})), ("DELETE", Value::Null)] {
+        let (pool, app) = setup().await;
+        link(&app, "old").await;
+        session(&pool, "redeemed", "token:old", Some(1)).await;
+        call(&app, "PUT", "tokens/1", json!({"label":"new"}), 200).await;
+        // The rename removed the old name's channel. One that 9.x wrote under
+        // the old name afterwards still belongs to the redeemed session.
+        assert!(owners(&pool).await.is_empty());
+        run(
+            &pool,
+            "INSERT INTO push_subscriptions (endpoint, username, p256dh, auth)
+            VALUES ('https://push.invalid/late', 'token:old', 'fixture', 'fixture')",
+        )
+        .await;
+        run(&pool, REFUSE_PURGE).await;
+        call(&app, method, "tokens/1", body.clone(), 500).await;
+        assert_eq!(sessions(&pool).await, ["redeemed"]);
+        assert_eq!(owners(&pool).await, ["token:old"]);
+        run(&pool, "DROP TRIGGER refuse_purge").await;
+        call(&app, method, "tokens/1", body, 200).await;
+        assert!(sessions(&pool).await.is_empty(), "{method}");
+        assert!(owners(&pool).await.is_empty(), "{method}");
+    }
+}
+
+// Two links share a label, so neither owns its name. Renaming one leaves the
+// other the only owner, and none of the renamed link's channels go with it.
+#[tokio::test]
+async fn renaming_one_of_two_links_with_a_label_hands_over_no_channels() {
+    let (pool, app) = setup().await;
+    let db = Database::Sqlite(pool.clone());
+    let now = ta_clock::now().naive_utc();
+    link(&app, "shared").await;
+    link(&app, "shared").await;
+    assert_eq!(
+        db.push_owner("token:shared", &Default::default(), now)
+            .await
+            .unwrap(),
+        PushOwner::Collision(ta_db::Collision::SharedLabel)
+    );
+    session(&pool, "first", "token:shared", Some(1)).await;
+    assert_eq!(owners(&pool).await, ["token:shared"]);
+    call(&app, "PUT", "tokens/1", json!({"label":"renamed"}), 200).await;
+    assert_eq!(
+        db.push_owner("token:shared", &Default::default(), now)
+            .await
+            .unwrap(),
+        PushOwner::Owner(Claimant::Share(2))
+    );
+    assert!(owners(&pool).await.is_empty());
+}
+
+// A committed account change always ends the cached sessions, even when a
+// later database step of the same request fails: only memory is touched
+// after the commit, and the cache goes first.
+#[tokio::test]
+async fn a_committed_account_delete_ends_cached_sessions_when_the_audit_fails() {
+    let (pool, app) = setup().await;
+    let memory = Arc::new(Memory(std::sync::Mutex::new(vec![(
+        "memory".into(),
+        "reader".into(),
+    )])));
+    let cache: Arc<dyn LiveSessions> = memory.clone();
+    let app = app.layer(Extension(cache));
+    run(
+        &pool,
+        "INSERT INTO viewer_accounts (username, password_hash, salt)
+        VALUES ('reader', 'fixture', 'fixture');
+        INSERT INTO push_subscriptions (endpoint, username, p256dh, auth)
+        VALUES ('https://push.invalid/reader', 'reader', 'fixture', 'fixture');
+        CREATE TRIGGER refuse_audit BEFORE INSERT ON viewer_audit_log
+        BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+    )
+    .await;
+    call(&app, "DELETE", "viewers/1", Value::Null, 500).await;
+    let accounts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM viewer_accounts")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(accounts, 0);
+    assert!(owners(&pool).await.is_empty());
+    assert!(memory.0.lock().unwrap().is_empty());
 }

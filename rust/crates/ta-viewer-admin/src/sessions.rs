@@ -43,58 +43,32 @@ pub enum Revocation<'a> {
 }
 
 impl Admin {
-    /// End matching cached sessions and remove the push channels of every
-    /// owner that lost a session. A channel records only its owner name, so
-    /// cleanup goes by name. The channels go first, in one transaction, and
-    /// the cache only after that succeeds: on an error the cached sessions
-    /// stay, so a retry finds their owners again.
-    pub(super) async fn purge(
+    /// The cached sessions `revoke` would end now, as (session key,
+    /// username). Read before the transaction, so their owners' channels go
+    /// in it: a session that lives only in memory has no row to return.
+    /// Reading changes nothing, so a failed transaction leaves them cached.
+    pub(super) fn cached(&self, target: Revocation<'_>) -> HashMap<String, String> {
+        self.live
+            .as_ref()
+            .map(|live| live.matching(target).into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    /// After the commit, end the matching cached sessions and close their
+    /// sockets. Their channels went in the transaction. This touches memory
+    /// only and cannot fail, so a committed change always ends them, even
+    /// if a later step such as the audit record fails.
+    pub(super) fn end_cached(
         &self,
         target: Revocation<'_>,
         mut ended: HashMap<String, String>,
-    ) -> Result<HashMap<String, String>> {
+    ) -> HashMap<String, String> {
         if let Some(live) = &self.live {
-            for (key, username) in live.matching(target) {
-                ended.entry(key).or_insert(username);
-            }
-        }
-        self.delete_channels(target, ended.values()).await?;
-        if let Some(live) = &self.live {
-            // A session cached between the two calls still loses its channels.
-            let mut late = Vec::new();
             for (key, username) in live.revoke(target) {
-                if !ended.contains_key(&key) {
-                    late.push(username.clone());
-                }
                 ended.entry(key).or_insert(username);
             }
-            if !late.is_empty() {
-                self.delete_channels(target, late.iter()).await?;
-            }
         }
-        Ok(ended)
-    }
-
-    async fn delete_channels(
-        &self,
-        target: Revocation<'_>,
-        owners: impl Iterator<Item = &String>,
-    ) -> Result<()> {
-        let mut owners: HashSet<&str> = owners.map(String::as_str).collect();
-        if let Revocation::Username(name) = target {
-            owners.insert(name);
-        }
-        with_pool!(self.db, pool, {
-            let mut tx = pool.begin().await?;
-            for owner in owners {
-                sqlx::query("DELETE FROM push_subscriptions WHERE username = $1")
-                    .bind(owner)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            tx.commit().await?;
-        });
-        Ok(())
+        ended
     }
 }
 
@@ -147,6 +121,10 @@ pub async fn end_all(
     // user's session by presenting an unrelated cookie. Stored sessions and
     // their owners' push channels end together. A failed cleanup is an error,
     // never a success that leaves logged-out devices receiving alerts.
+    let target = Revocation::All {
+        keep: candidate.map(|key| (key, admin.username.as_str())),
+    };
+    let mut ended = admin.cached(target);
     let deleted: Vec<(String, String)> = with_pool!(admin.db, pool, {
         let mut tx = pool.begin().await?;
         let deleted: Vec<(String, String)> = sqlx::query_as(
@@ -157,19 +135,16 @@ pub async fn end_all(
         .bind(&admin.username)
         .fetch_all(&mut *tx)
         .await?;
-        for owner in deleted.iter().map(|(_, name)| name).collect::<HashSet<_>>() {
-            sqlx::query("DELETE FROM push_subscriptions WHERE username = $1")
-                .bind(owner)
-                .execute(&mut *tx)
-                .await?;
+        let mut owners: HashSet<&String> = deleted.iter().map(|(_, name)| name).collect();
+        owners.extend(ended.values());
+        for owner in owners {
+            ta_db::purge_channels(&mut *tx, owner).await?;
         }
         tx.commit().await?;
         deleted
     });
-    let target = Revocation::All {
-        keep: candidate.map(|key| (key, admin.username.as_str())),
-    };
-    let ended = admin.purge(target, deleted.into_iter().collect()).await?;
+    ended.extend(deleted);
+    let ended = admin.end_cached(target, ended);
     let current_ended = caller.is_some_and(|key| ended.get(key) == Some(&admin.username));
     let kept = if let Some(key) = candidate {
         admin
