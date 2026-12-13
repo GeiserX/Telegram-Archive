@@ -2970,3 +2970,110 @@ async fn firststart81_the_lock_is_held_across_the_live_file_and_its_backups() {
         "a 9.x could start between the live file and its backup"
     );
 }
+
+#[tokio::test]
+async fn firststart81_a_name_too_long_only_for_the_backups_still_imports_the_live_file() {
+    let root = tempfile::tempdir().unwrap();
+    // `<name>.session` and its `-journal` fit in 255 bytes,
+    // `<name>.session.authenticated` does not: probing it fails.
+    let dir = root.path().join("n".repeat(238));
+    let [live, golden, _] = telethon_files(&dir);
+    assert!(golden.file_name().unwrap().len() > 255);
+    let key = random_key();
+    fs81_session(&live, &key).await;
+
+    let result = import_if_missing(&dir).await;
+    assert_eq!(result.unwrap().unwrap().auth_key_id, key_id(&key));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_an_explicit_import_reports_an_existing_store_even_while_9x_runs() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("exists81");
+    fs::create_dir(store_dir(&dir)).unwrap();
+    let source = root.path().join("backup.session");
+    fs81_session(&source, &random_key()).await;
+    let _holder = Fs81Lock::hold(root.path());
+
+    let result = import(&source, &dir).await;
+    assert!(
+        matches!(&result, Err(Error::File(e)) if e.kind() == std::io::ErrorKind::AlreadyExists),
+        "{result:?}"
+    );
+}
+
+thread_local! {
+    /// Candidates tried so far on this test's thread.
+    static FS81_TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The configured live link and the folder it is moved to.
+    static FS81_RELINK: std::cell::RefCell<Option<(PathBuf, PathBuf)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Hook for BEFORE_CANDIDATE: before the backup is tried, an older 9.x
+/// restores the live file from it (`shutil.copy2`, its first backup tier).
+fn fs81_restore_live_before_backup(live: &Path) {
+    let tried = FS81_TRIED.with(|n| {
+        n.set(n.get() + 1);
+        n.get()
+    });
+    if tried == 2 {
+        let mut golden = live.as_os_str().to_owned();
+        golden.push(".authenticated");
+        fs::copy(PathBuf::from(golden), live).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn firststart81_a_live_file_restored_before_its_backup_is_tried_stops_the_import() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("restore81");
+    let [live, golden, _] = telethon_files(&dir);
+    // A damaged live file, so the import moves on to the backup.
+    fs::write(&live, b"not a database").unwrap();
+    fs81_session(&golden, &random_key()).await;
+
+    FS81_TRIED.with(|n| n.set(0));
+    BEFORE_CANDIDATE.with(|hook| *hook.borrow_mut() = Some(fs81_restore_live_before_backup));
+    let result = import_if_missing(&dir).await;
+    BEFORE_CANDIDATE.with(|hook| *hook.borrow_mut() = None);
+    assert_eq!(FS81_TRIED.with(|n| n.get()), 2);
+    assert!(
+        matches!(&result, Err(Error::Invalid(m)) if *m == CHANGED),
+        "{result:?}"
+    );
+    assert!(!store_dir(&dir).exists());
+}
+
+/// Hook for BEFORE_PUBLISH: the live link now points into another folder.
+#[cfg(unix)]
+fn fs81_relink_live(_: &Path) {
+    let (link, folder) = FS81_RELINK.with(|r| r.borrow().clone().unwrap());
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(folder.join("data.session"), &link).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_a_live_link_moved_to_another_folder_during_the_import_stops_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, b) = (root.path().join("a"), root.path().join("b"));
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    fs81_session(&a.join("data.session"), &random_key()).await;
+    fs81_session(&b.join("data.session"), &random_key()).await;
+    let dir = root.path().join("relink81");
+    let live = telethon_files(&dir)[0].clone();
+    std::os::unix::fs::symlink(a.join("data.session"), &live).unwrap();
+
+    FS81_RELINK.with(|r| *r.borrow_mut() = Some((live, b)));
+    BEFORE_PUBLISH.with(|hook| *hook.borrow_mut() = Some(fs81_relink_live));
+    let result = import_if_missing(&dir).await;
+    BEFORE_PUBLISH.with(|hook| *hook.borrow_mut() = None);
+    assert!(
+        matches!(&result, Err(Error::Invalid(m)) if *m == CHANGED),
+        "{result:?}"
+    );
+    assert!(!store_dir(&dir).exists());
+}
