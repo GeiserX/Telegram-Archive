@@ -1037,3 +1037,57 @@ async fn transcript_twins_stay_inside_the_served_chat() {
     assert_eq!(page[0]["media"]["transcript"]["text"], "Same chat");
     assert_eq!(page[0]["media"]["transcripts"].as_array().unwrap().len(), 1);
 }
+
+// F052 follow-on: a sender avatar URL appears only when the sender route's
+// account rule (ta_db::AvatarPhotos) admits a cached file.
+#[tokio::test]
+async fn sender_avatar_urls_follow_the_account_rule() {
+    let db = sqlite().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let root = std::env::temp_dir().join(format!("ta-sender-avatars-{}", std::process::id()));
+    let users = root.join("avatars/users");
+    std::fs::create_dir_all(&users).unwrap();
+    let viewer = router_with_root(&db, &root);
+    let urls = |page: Value| {
+        page.as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["sender_id"] == 70)
+            .map(|row| row["sender_avatar_url"].is_string())
+            .collect::<Vec<_>>()
+    };
+    // No record and no sighting: a legacy file counts.
+    std::fs::write(users.join("70.jpg"), b"legacy").unwrap();
+    assert_eq!(urls(read(&viewer, "").await), [true, true]);
+    // Account 1 saw photo 4; only account 2's photo 9 and the legacy file exist.
+    sqlx::raw_sql(
+        "INSERT INTO avatar_history(account_id,chat_id,photo_id,seen_at) VALUES
+         (1,70,4,'2024-01-01 00:00:00'),(2,70,9,'2024-01-01 00:00:00');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    std::fs::write(users.join("70_9.jpg"), b"other").unwrap();
+    assert_eq!(urls(read(&viewer, "").await), [false, false]);
+    std::fs::write(users.join("70_4.jpg"), b"own").unwrap();
+    assert_eq!(urls(read(&viewer, "").await), [true, true]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn router_with_root(db: &Database, root: &std::path::Path) -> Router {
+    ta_viewer_messages::router_with(
+        db.clone(),
+        ViewerSettings {
+            media_root: root.to_owned(),
+            ..settings()
+        },
+    )
+    .layer(Extension(Principal {
+        username: "viewer".into(),
+        role: "viewer".into(),
+        scope: ChatScope::from_columns([], None, Some(r#"["sample-room"]"#), false),
+        no_download: false,
+    }))
+}

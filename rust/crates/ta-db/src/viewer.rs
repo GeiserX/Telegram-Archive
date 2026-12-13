@@ -77,7 +77,8 @@ mod tests {
 /// recorded a photo (`chats.avatar_photo_id`) or has any `avatar_history`
 /// sighting for the id, only photos this account saw count, and the bare
 /// legacy `{id}.jpg` does not. An id with no record and no sighting keeps the
-/// newest-file fallback over `{id}.jpg` and `{id}_*.jpg`.
+/// newest-file fallback over `{id}.jpg` and `{id}_*.jpg`. `Only` with an empty
+/// set serves nothing (a removed avatar).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum AvatarPhotos {
     #[default]
@@ -101,58 +102,77 @@ impl AvatarPhotos {
     }
 }
 
-impl Database {
-    /// The avatar rule for each (account, id, recorded photo id). Archives
-    /// without avatar_history have no sightings, so only the recorded id
-    /// narrows the rule there.
-    pub async fn avatar_photos(
-        &self,
-        chats: &[(i32, i64, Option<i64>)],
-    ) -> HashMap<(i32, i64), AvatarPhotos> {
-        let pairs: Vec<(i32, i64)> = chats.iter().map(|&(a, id, _)| (a, id)).collect();
-        let sightings = self.avatar_sightings(&pairs).await.unwrap_or_default();
-        let mut seen = HashMap::<(i32, i64), HashSet<i64>>::new();
-        for (account, chat, photo) in sightings {
-            seen.entry((account, chat)).or_default().extend(photo);
-        }
-        chats
-            .iter()
-            .map(|&(account, id, recorded)| {
-                let rule = match (recorded, seen.get(&(account, id))) {
-                    (None, None) => AvatarPhotos::Any,
-                    (recorded, photos) => {
-                        let mut only = photos.cloned().unwrap_or_default();
-                        only.extend(recorded);
-                        AvatarPhotos::Only(only)
-                    }
-                };
-                ((account, id), rule)
-            })
-            .collect()
-    }
-
-    async fn avatar_sightings(&self, pairs: &[(i32, i64)]) -> Result<Vec<(i32, i64, Option<i64>)>> {
-        if pairs.is_empty() {
-            return Ok(Vec::new());
-        }
-        const HEAD: &str = "SELECT account_id,chat_id,photo_id FROM avatar_history
-             WHERE (account_id,chat_id) IN (";
-        Ok(match self {
+// Rows for a list of (account, id) pairs; values are bound, never formatted.
+macro_rules! for_pairs {
+    ($db:expr, $pairs:expr, $head:expr, $tail:expr) => {
+        match $db {
             Database::Sqlite(pool) => {
-                let mut q = sqlx::QueryBuilder::new(HEAD);
-                q.push_values(pairs, |mut row, &(account, id)| {
+                let mut q = sqlx::QueryBuilder::new($head);
+                q.push_values($pairs, |mut row, &(account, id)| {
                     row.push_bind(account).push_bind(id);
                 });
-                q.push(")").build_query_as().fetch_all(pool).await?
+                q.push($tail).build_query_as().fetch_all(pool).await
             }
             Database::Postgres(pool) => {
-                let mut q = sqlx::QueryBuilder::new(HEAD);
-                q.push_values(pairs, |mut row, &(account, id)| {
+                let mut q = sqlx::QueryBuilder::new($head);
+                q.push_values($pairs, |mut row, &(account, id)| {
                     row.push_bind(account).push_bind(id);
                 });
-                q.push(")").build_query_as().fetch_all(pool).await?
+                q.push($tail).build_query_as().fetch_all(pool).await
             }
-        })
+        }
+    };
+}
+
+impl Database {
+    /// The avatar route's rule for each (account, chat or user id), read from
+    /// `chats.avatar_photo_id` and `avatar_history`. An id whose account has
+    /// no recorded photo and whose newest sighting has no photo was removed,
+    /// so nothing is served. Archives without these rows keep `Any`.
+    pub async fn avatar_photos(&self, pairs: &[(i32, i64)]) -> HashMap<(i32, i64), AvatarPhotos> {
+        let mut rules = HashMap::new();
+        if pairs.is_empty() {
+            return rules;
+        }
+        let recorded: Vec<(i32, i64, Option<i64>)> = for_pairs!(
+            self,
+            pairs,
+            "SELECT account_id,id,avatar_photo_id FROM chats WHERE (account_id,id) IN (",
+            ")"
+        )
+        .unwrap_or_default();
+        let sightings: Vec<(i32, i64, Option<i64>)> = for_pairs!(
+            self,
+            pairs,
+            "SELECT account_id,chat_id,photo_id FROM avatar_history WHERE (account_id,chat_id) IN (",
+            ") ORDER BY account_id, chat_id, seen_at DESC, id DESC"
+        )
+        .unwrap_or_default();
+        let recorded: HashMap<_, _> = recorded
+            .into_iter()
+            .filter_map(|(account, id, photo)| Some(((account, id), photo?)))
+            .collect();
+        // Newest sighting first per key, then the photo ids it saw.
+        let mut seen = HashMap::<(i32, i64), (Option<i64>, HashSet<i64>)>::new();
+        for (account, id, photo) in sightings {
+            seen.entry((account, id))
+                .or_insert((photo, HashSet::new()))
+                .1
+                .extend(photo);
+        }
+        for &key in pairs {
+            let rule = match (recorded.get(&key), seen.get(&key)) {
+                (None, None) => AvatarPhotos::Any,
+                (None, Some((None, _))) => AvatarPhotos::Only(HashSet::new()),
+                (photo, sighted) => {
+                    let mut only = sighted.map(|(_, s)| s.clone()).unwrap_or_default();
+                    only.extend(photo);
+                    AvatarPhotos::Only(only)
+                }
+            };
+            rules.insert(key, rule);
+        }
+        rules
     }
 }
 
