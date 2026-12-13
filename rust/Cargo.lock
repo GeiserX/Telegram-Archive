@@ -3399,6 +3399,7 @@ dependencies = [
  "grammers-crypto",
  "grammers-mtproto",
  "grammers-session",
+ "libc",
  "num-bigint",
  "rsa",
  "rustix",

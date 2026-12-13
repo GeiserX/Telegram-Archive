@@ -1,8 +1,10 @@
 //! One-way import of a Telethon (9.x) SQLite session into the native store.
 //!
-//! The Telethon file is never opened in place. Its bytes (and any write-ahead
-//! log) are copied into a private staging directory next to the target, and
-//! only the copy is opened. The native store is built in that staging
+//! The Telethon file is never opened in place. Its bytes are copied into a
+//! private staging directory next to the target, and only the copy is
+//! opened. A 9.x that holds its session lock is refused, and as a
+//! best-effort guard for an older 9.x, so is a file that shows signs of a
+//! running 9.x. Neither is copied. The native store is built in that staging
 //! directory and renamed into place once complete, so a crash leaves either
 //! no store or a whole one. Rolling back to 9.x keeps using the old file.
 use crate::{Error, Result, store};
@@ -96,16 +98,39 @@ pub async fn import_if_missing(session_path: &Path) -> Result<Option<Imported>> 
     if exists(store_dir)? {
         return Ok(None);
     }
+    let files = telethon_files(session_path);
+    // Probe in 9.x's order and stop at the first file present: a backup name
+    // is looked at only when the files before it cannot be used, so a name
+    // too long for the backup suffix never blocks the live file.
+    let mut present = false;
+    for file in &files {
+        if exists(file)? {
+            present = true;
+            break;
+        }
+    }
+    if !present {
+        return Ok(None);
+    }
+    // One lock for every candidate, taken before any is chosen and held
+    // until the store is published or the import gives up: no 9.x can start
+    // between the live file and its backups.
+    let _one = IMPORTS.lock().await;
+    let live = session_lock(&files[0])?;
     let (mut damaged, mut keyless) = (None, false);
-    for source in telethon_files(session_path) {
-        if !exists(&source)? {
+    for source in &files {
+        if !exists(source)? {
             continue;
         }
-        match import(&source, store_dir).await {
+        #[cfg(test)]
+        tests::BEFORE_CANDIDATE.with(|hook| hook.borrow().as_ref().map(|f| f(&files[0])));
+        // 9.x only ever opens the live file, so it stays watched while a
+        // backup is imported.
+        match import_watching(source, store_dir, &live).await {
             Ok(imported) => return Ok(Some(imported)),
-            // A file still being written is not damage: stop, never fall
-            // back to an older backup while 9.x may still be running.
-            Err(Error::Invalid(BUSY)) => return Err(Error::Invalid(BUSY)),
+            // Signs of a running 9.x are not damage: stop, never fall back
+            // to an older backup while 9.x may still be running.
+            Err(e) if busy(&e) => return Err(e),
             // Mirror 9.x: an empty, damaged or logged-out file falls through
             // to its backups. Report the first damage if none can be used.
             Err(e @ Error::Invalid(_)) => {
@@ -127,14 +152,157 @@ pub async fn import_if_missing(session_path: &Path) -> Result<Option<Imported>> 
     }
 }
 
-/// Why an import stops instead of trying the 9.x backups.
-const BUSY: &str = "Telethon session still being written; stop 9.x first";
+/// Why an import stops instead of trying the 9.x backups. The lock is the
+/// exact guard against a 9.x that takes it. The other two are best effort for
+/// an older 9.x: stopping 9.x before the first start is what makes an import
+/// safe.
+const LOCK_HELD: &str = "Telethon session: 9.x holds .tg-archive.lock in the session folder, \
+    so it is running. Stop 9.x, then try again";
+/// 9.x would follow the link to the folder it names; that folder is unknown
+/// here, so its lock cannot be checked.
+const DANGLING: &str = "Telethon session: it is a symbolic link to a file that does not exist, \
+    so the folder 9.x locks is unknown. Fix or remove the link, then try again";
+const WAL_PRESENT: &str = "Telethon session: a -wal file is present next to it, so 9.x may \
+    still have it open. Stop 9.x. If 9.x is already stopped, start and stop it once so SQLite \
+    can check the log in, then try again";
+const CHANGED: &str = "Telethon session: it changed during the import, so 9.x may still be \
+    running. Stop 9.x. If 9.x is already stopped, start and stop it once so SQLite can check \
+    the log in, then try again";
 
-/// Build a new native store at `store_dir` from the Telethon file `source`.
-/// Refuses an existing `store_dir` with `ErrorKind::AlreadyExists`, and a file
-/// without an authorization key with `Error::Unauthorized`. `source` is only
-/// read, never opened for writing.
-pub async fn import(source: &Path, store_dir: &Path) -> Result<Imported> {
+fn busy(e: &Error) -> bool {
+    matches!(e, Error::Invalid(m) if *m == LOCK_HELD || *m == WAL_PRESENT || *m == CHANGED)
+}
+
+/// The lock file a 9.x that knows it (9.x PR #716 and later) holds in the
+/// folder of its session for as long as it runs.
+const LOCK_FILE: &str = ".tg-archive.lock";
+
+/// One import at a time in this process: a second handle on the same lock
+/// file would find it held and refuse as if 9.x were running.
+static IMPORTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The account's live Telethon file while the import holds its lock.
+struct Live {
+    /// The configured path, kept to check before publishing that it still
+    /// resolves to `real`.
+    given: PathBuf,
+    /// The real file, resolved once when the lock was taken, as 9.x does.
+    real: PathBuf,
+    /// The file and its `-wal` as seen right after the lock was taken.
+    seen: (Stamp, Stamp),
+    /// Kept open for the whole import; `None` where locking is unsupported.
+    _lock: Option<fs::File>,
+}
+
+/// The real path of the live file `session`: the real file, or, while it is
+/// missing, its name in the real folder. Its folder is the one 9.x locks
+/// (`dirname(realpath(file))`).
+fn resolve_live(session: &Path) -> Result<PathBuf> {
+    match fs::canonicalize(session) {
+        Ok(real) => Ok(real),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if session
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return Err(Error::Invalid(DANGLING));
+            }
+            let folder = match session.parent() {
+                Some(p) if !p.as_os_str().is_empty() => fs::canonicalize(p)?,
+                _ => fs::canonicalize(".")?,
+            };
+            Ok(folder.join(session.file_name().unwrap_or_default()))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Take the lock 9.x holds while it runs: `.tg-archive.lock` in the folder
+/// 9.x locks for `session`, the real folder of the real file. The returned
+/// [`Live`] keeps the lock for the whole import, so a 9.x that starts
+/// meanwhile refuses to run. Where the file system cannot lock files, 9.x
+/// runs without the lock, and so does the import. An older 9.x takes no
+/// lock, so the best-effort checks run in every case.
+fn session_lock(session: &Path) -> Result<Live> {
+    let real = resolve_live(session)?;
+    let folder = real.parent().unwrap_or(&real);
+    let mut options = fs::OpenOptions::new();
+    // Never truncate or delete it: 9.x may hold it, and its existence means
+    // nothing.
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(folder.join(LOCK_FILE))?;
+    let lock = match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(fs::TryLockError::WouldBlock) => return Err(Error::Invalid(LOCK_HELD)),
+        Err(fs::TryLockError::Error(e)) if locking_unsupported(&e) => {
+            eprintln!(
+                "The session folder cannot lock files, so only best-effort checks can tell whether 9.x is running. Make sure 9.x is stopped."
+            );
+            None
+        }
+        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+    };
+    // Seen only with the lock held: every candidate must find the live file
+    // as it was here, so a write or a restore between candidates stops the
+    // import instead of passing unseen.
+    let seen = (stamp(&real)?, stamp(&wal_path(&real))?);
+    Ok(Live {
+        given: session.to_owned(),
+        real,
+        seen,
+        _lock: lock,
+    })
+}
+
+/// The errors 9.x also treats as "this file system cannot lock": then it runs
+/// without the lock. Any other error refuses.
+fn locking_unsupported(e: &std::io::Error) -> bool {
+    let Some(code) = e.raw_os_error() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        [libc::ENOLCK, libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS].contains(&code)
+    }
+    // ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED.
+    #[cfg(windows)]
+    {
+        code == 1 || code == 50
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = code;
+        false
+    }
+}
+
+/// Build a new native store for the configured `session_path` (at
+/// [`store_dir`]) from the Telethon file `source`, which may sit anywhere.
+/// The lock and the `-wal` check cover the account's live Telethon file as
+/// well as `source`, because that is the file 9.x opens. Refuses an existing
+/// store with `ErrorKind::AlreadyExists`, and a file without an
+/// authorization key with `Error::Unauthorized`. `source` is only read,
+/// never opened for writing.
+pub async fn import(source: &Path, session_path: &Path) -> Result<Imported> {
+    let store_dir = &store_dir(session_path);
+    // An existing store is the answer whether or not 9.x runs, so report it
+    // before the lock can refuse. The check after the lock stays.
+    if exists(store_dir)? {
+        return Err(already_exists());
+    }
+    let _one = IMPORTS.lock().await;
+    let live = session_lock(&telethon_files(session_path)[0])?;
+    import_watching(source, store_dir, &live).await
+}
+
+/// Build the store from `source`, also watching `live`, the file 9.x would
+/// open. `live` holds the session lock until this returns.
+async fn import_watching(source: &Path, store_dir: &Path, live: &Live) -> Result<Imported> {
     if exists(store_dir)? {
         return Err(already_exists());
     }
@@ -145,9 +313,31 @@ pub async fn import(source: &Path, store_dir: &Path) -> Result<Imported> {
     // Private staging on the same file system, so the final rename is atomic
     // and the copied key never lands in a shared temporary directory.
     let holder = staging(&parent)?;
-    let session = read(source, holder.path()).await?;
+    let source = &real_path(source);
+    let watched = Watched::new(source, &live.real);
+    let (session, copied) = read(source, &watched, holder.path()).await?;
+    // The live file must still be as the lock found it. A change means a
+    // 9.x older than the lock wrote or restored it; a 9.x that takes the
+    // lock cannot. The live file is the last watched path.
+    if copied.last() != Some(&live.seen) {
+        return Err(Error::Invalid(CHANGED));
+    }
     let staged = holder.path().join("store");
     let imported = write(&session, &staged).await?;
+    #[cfg(test)]
+    tests::BEFORE_PUBLISH.with(|hook| hook.borrow().as_ref().map(|f| f(source)));
+    // 9.x resolves the folder it locks once, when it starts. If the live
+    // path now resolves elsewhere, a 9.x starting now locks another folder.
+    if resolve_live(&live.given)? != live.real {
+        return Err(Error::Invalid(CHANGED));
+    }
+    // A last look before the rename, for a 9.x that started meanwhile.
+    // Metadata cannot prove that no process holds the file: this narrows
+    // the window, it does not close it.
+    watched.no_wal()?;
+    if watched.stamps()? != copied {
+        return Err(Error::Invalid(CHANGED));
+    }
     publish(&staged, store_dir, &parent)?;
     Ok(imported)
 }
@@ -193,44 +383,32 @@ fn invalid() -> Error {
     Error::Invalid("Telethon session")
 }
 
-async fn read(source: &Path, scratch: &Path) -> Result<Telethon> {
+async fn read(source: &Path, watched: &Watched, scratch: &Path) -> Result<(Telethon, Stamps)> {
     let metadata = fs::metadata(source)?;
     if !metadata.is_file() {
         return Err(invalid());
     }
-    // A 9.x container sets WAL mode, so the newest key can still sit in the
-    // log. Copy both; SQLite replays the log into the copy, not the original.
     let copy = scratch.join("telethon.sqlite");
-    let mut wal = source.as_os_str().to_owned();
-    wal.push("-wal");
-    let wal = PathBuf::from(wal);
     // The upgrade stops 9.x first. If something still writes the file, the
-    // database and its log could be copied from different moments, so
-    // retry until both are unchanged across the copy, then give up.
-    let mut stable = false;
+    // copy could mix moments, so retry until every watched file and its log
+    // are unchanged across the copy, then give up.
+    let mut stable = None;
     for _ in 0..3 {
-        let before = (stamp(source)?, stamp(&wal)?);
+        // Never copy while a log exists: then the main file alone is whole.
+        watched.no_wal()?;
+        let before = watched.stamps()?;
         private_copy(source, &copy)?;
         #[cfg(test)]
         tests::DURING_COPY.with(|hook| hook.borrow().as_ref().map(|f| f(source)));
-        let _ = fs::remove_file(scratch.join("telethon.sqlite-wal"));
-        if before.1.is_some() {
-            // A checkpoint can delete the log between the stamp and the
-            // copy. The stamps then differ, so the attempt is retried.
-            match private_copy(&wal, &scratch.join("telethon.sqlite-wal")) {
-                Err(Error::File(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-                other => other?,
-            }
-        }
-        if before == (stamp(source)?, stamp(&wal)?) {
-            stable = true;
+        if before == watched.stamps()? {
+            stable = Some(before);
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-    if !stable {
-        return Err(Error::Invalid(BUSY));
-    }
+    let Some(copied) = stable else {
+        return Err(Error::Invalid(CHANGED));
+    };
     let mut db = SqliteConnectOptions::new()
         .filename(&copy)
         .create_if_missing(false)
@@ -240,17 +418,84 @@ async fn read(source: &Path, scratch: &Path) -> Result<Telethon> {
         .map_err(|_| invalid())?;
     let result = parse(&mut db).await;
     let _ = db.close().await;
-    result
+    Ok((result?, copied))
 }
 
-type Stamp = Option<(u64, std::time::SystemTime)>;
+/// The real path of a file: SQLite resolves symlinks and keeps its `-wal`
+/// beside the real file, so the copy, the log check and the stamps use it.
+/// A missing file keeps its given path.
+fn real_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+fn wal_path(path: &Path) -> PathBuf {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    PathBuf::from(wal)
+}
+
+/// The files whose state decides whether a copy can be published: the
+/// source and, while a backup is imported, the live file.
+///
+/// A best-effort guard, not exclusion. 9.x sets WAL mode on its session,
+/// and SQLite deletes `<file>-wal` when the last connection closes cleanly,
+/// so the log is usually there while 9.x runs, even right after a
+/// checkpoint empties it, and after 9.x died with the file open. But 9.x
+/// ignores a failed WAL setup, some 9.x paths never ask for WAL, and another
+/// process can remove a running 9.x's log. The exact guard is the lock in
+/// [`session_lock`]; this net is for a 9.x older than that lock.
+struct Watched {
+    paths: Vec<PathBuf>,
+}
+
+type Stamp = Option<(u64, std::time::SystemTime, u64)>;
+type Stamps = Vec<(Stamp, Stamp)>;
+
+impl Watched {
+    /// `live` is already resolved, once, when the lock was taken.
+    fn new(source: &Path, live: &Path) -> Self {
+        let mut paths = vec![source.to_owned()];
+        if live != source {
+            paths.push(live.to_owned());
+        }
+        Self { paths }
+    }
+
+    /// Refuse when any watched file has a write-ahead log, of any size.
+    fn no_wal(&self) -> Result<()> {
+        for path in &self.paths {
+            if exists(&wal_path(path))? {
+                return Err(Error::Invalid(WAL_PRESENT));
+            }
+        }
+        Ok(())
+    }
+
+    /// Size, mtime and inode of every watched file and its log.
+    fn stamps(&self) -> Result<Stamps> {
+        self.paths
+            .iter()
+            .map(|path| Ok((stamp(path)?, stamp(&wal_path(path))?)))
+            .collect()
+    }
+}
 
 fn stamp(path: &Path) -> Result<Stamp> {
     match fs::metadata(path) {
-        Ok(m) => Ok(Some((m.len(), m.modified()?))),
+        Ok(m) => Ok(Some((m.len(), m.modified()?, inode(&m)))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+#[cfg(unix)]
+fn inode(metadata: &fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(metadata)
+}
+
+#[cfg(not(unix))]
+fn inode(_: &fs::Metadata) -> u64 {
+    0
 }
 
 // Copy into a new file the owner alone can read, whatever the source mode.
