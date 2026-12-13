@@ -356,6 +356,8 @@ async fn avatar_url_ignores_photos_only_another_account_recorded() {
     std::fs::create_dir_all(&users).unwrap();
     std::fs::write(users.join("7_8.jpg"), b"other account").unwrap();
     std::fs::write(users.join("9.jpg"), b"legacy").unwrap();
+    // A legacy file carries no photo id, so it never stands for a record.
+    std::fs::write(users.join("7.jpg"), b"legacy").unwrap();
     let app = as_user(
         &router_with_media_path(db.clone(), media.path().to_owned()),
         ChatScope::from_columns([], None, None, false),

@@ -197,6 +197,7 @@ A separate debug test exercised the history writer with sparse 1 MiB and 128 MiB
 - An invalid optional notification endpoint disables that delivery path and leaves live capture running. A successful webhook response acknowledges delivery even if its body ends early. Internal push uses a direct connection. A shared push token file must have private permissions.
 - A missing media mount defers cleanup of rows with files. Verification may replace a digest that describes the damaged file itself once a fresh download passes the size checks.
 - A transcript borrowed from identical audio (a twin with the same content hash) is shown only when the media that owns it sits in the served chat, in `media` or in `media_versions`. This holds on the message page, the chat media gallery and the chat transcript route. Python 9.x matches twins by account and content hash alone, so a viewer granted one chat can read the transcript of the same audio in a chat outside the grant (`telegram_archive/db/adapter.py:11017-11073`, `telegram_archive/web/main.py:4212`, `4420`, `4523`). A twin whose owner chat cannot be resolved is not shown.
+- The chat list and global search advertise a chat avatar under the same rule as the avatar route: once the chat's account recorded photo ids, only a file for one of those ids counts, and a photo only another account recorded does not.
 
 ## Delivery and rollback
 

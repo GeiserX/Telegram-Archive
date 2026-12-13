@@ -1,4 +1,5 @@
 use crate::{Database, Result};
+use std::collections::{HashMap, HashSet};
 
 impl Database {
     /// Match the Python viewer fallback. Only the backup process owns
@@ -68,5 +69,106 @@ mod tests {
             .unwrap();
         db.initialize_viewer().await.unwrap();
         assert!(!db.capabilities().await.unwrap().has_table("messages"));
+    }
+}
+
+/// Which cached avatar files the avatar route may serve for one account's
+/// chat or user. The folder is shared by every account, so once the account
+/// recorded a photo (`chats.avatar_photo_id`) or has any `avatar_history`
+/// sighting for the id, only photos this account saw count, and the bare
+/// legacy `{id}.jpg` does not. An id with no record and no sighting keeps the
+/// newest-file fallback over `{id}.jpg` and `{id}_*.jpg`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AvatarPhotos {
+    #[default]
+    Any,
+    Only(HashSet<i64>),
+}
+
+impl AvatarPhotos {
+    /// Whether the file `file_name` in the avatar folder may stand for `id`.
+    pub fn allows(&self, file_name: &str, id: i64) -> bool {
+        let Some(stem) = file_name.strip_suffix(".jpg") else {
+            return false;
+        };
+        match self {
+            Self::Any => stem.split('_').next() == Some(id.to_string().as_str()),
+            Self::Only(photos) => stem
+                .strip_prefix(&format!("{id}_"))
+                .and_then(|photo| photo.parse().ok())
+                .is_some_and(|photo| photos.contains(&photo)),
+        }
+    }
+}
+
+impl Database {
+    /// The avatar rule for each (account, id, recorded photo id). Archives
+    /// without avatar_history have no sightings, so only the recorded id
+    /// narrows the rule there.
+    pub async fn avatar_photos(
+        &self,
+        chats: &[(i32, i64, Option<i64>)],
+    ) -> HashMap<(i32, i64), AvatarPhotos> {
+        let pairs: Vec<(i32, i64)> = chats.iter().map(|&(a, id, _)| (a, id)).collect();
+        let sightings = self.avatar_sightings(&pairs).await.unwrap_or_default();
+        let mut seen = HashMap::<(i32, i64), HashSet<i64>>::new();
+        for (account, chat, photo) in sightings {
+            seen.entry((account, chat)).or_default().extend(photo);
+        }
+        chats
+            .iter()
+            .map(|&(account, id, recorded)| {
+                let rule = match (recorded, seen.get(&(account, id))) {
+                    (None, None) => AvatarPhotos::Any,
+                    (recorded, photos) => {
+                        let mut only = photos.cloned().unwrap_or_default();
+                        only.extend(recorded);
+                        AvatarPhotos::Only(only)
+                    }
+                };
+                ((account, id), rule)
+            })
+            .collect()
+    }
+
+    async fn avatar_sightings(&self, pairs: &[(i32, i64)]) -> Result<Vec<(i32, i64, Option<i64>)>> {
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        const HEAD: &str = "SELECT account_id,chat_id,photo_id FROM avatar_history
+             WHERE (account_id,chat_id) IN (";
+        Ok(match self {
+            Database::Sqlite(pool) => {
+                let mut q = sqlx::QueryBuilder::new(HEAD);
+                q.push_values(pairs, |mut row, &(account, id)| {
+                    row.push_bind(account).push_bind(id);
+                });
+                q.push(")").build_query_as().fetch_all(pool).await?
+            }
+            Database::Postgres(pool) => {
+                let mut q = sqlx::QueryBuilder::new(HEAD);
+                q.push_values(pairs, |mut row, &(account, id)| {
+                    row.push_bind(account).push_bind(id);
+                });
+                q.push(")").build_query_as().fetch_all(pool).await?
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod avatar_tests {
+    use super::AvatarPhotos;
+    use std::collections::HashSet;
+
+    #[test]
+    fn avatar_rule_matches_the_served_files() {
+        let any = AvatarPhotos::Any;
+        assert!(any.allows("8.jpg", 8) && any.allows("8_45.jpg", 8));
+        assert!(!any.allows("80_1.jpg", 8) && !any.allows("8_45.png", 8));
+        let only = AvatarPhotos::Only(HashSet::from([45]));
+        assert!(only.allows("8_45.jpg", 8));
+        assert!(!only.allows("8.jpg", 8) && !only.allows("8_46.jpg", 8));
+        assert!(!AvatarPhotos::Only(HashSet::new()).allows("8_45.jpg", 8));
     }
 }
