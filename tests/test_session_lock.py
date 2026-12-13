@@ -183,8 +183,13 @@ def test_a_second_instance_refuses_to_start(tmp_path, command):
 
 @pytest.fixture
 def fresh_lock_state(monkeypatch):
-    monkeypatch.setattr(session_lock, "_held", {})
+    """Empty lock state for one test; the locks it took are released after it."""
+    held = {}
+    monkeypatch.setattr(session_lock, "_held", held)
     monkeypatch.setattr(session_lock, "_warned", set())
+    yield held
+    for fd in held.values():
+        os.close(fd)
 
 
 class _FakeWinError(OSError):
@@ -246,6 +251,92 @@ def test_any_other_lock_error_refuses_to_start(tmp_path, monkeypatch, caplog, fr
         session_lock.hold_session_locks_or_exit([os.path.join(session_dir, "account")])
     assert exited.value.code == 1
     assert session_dir in caplog.text
+
+
+# In this process too, not only in child processes, so the lock code itself runs
+# under the coverage of the test job.
+
+
+def test_this_process_holds_the_lock_until_it_closes_it(tmp_path, fresh_lock_state):
+    session_dir = str(tmp_path / "session")
+    assert session_lock.hold_session_lock(session_dir) is True
+    assert session_lock.hold_session_lock(session_dir) is True  # kept, not taken twice
+    assert len(fresh_lock_state) == 1
+    assert _probe(session_dir) == "held"
+    os.close(fresh_lock_state.popitem()[1])
+    assert _eventually(lambda: _probe(session_dir), "free") == "free"
+
+
+def test_this_process_refuses_while_another_process_holds_the_lock(tmp_path, fresh_lock_state):
+    session_dir = str(tmp_path / "session")
+    holder = _start_holder(session_dir)
+    try:
+        with pytest.raises(session_lock.SessionLockHeld) as raised:
+            session_lock.hold_session_lock(session_dir)
+        assert os.path.realpath(session_dir) in str(raised.value)
+        assert "docker compose stop telegram-backup" in str(raised.value)
+        assert fresh_lock_state == {}
+        assert _probe(session_dir) == "held"  # the holder keeps it
+    finally:
+        _stop(holder)
+
+
+def test_a_lock_folder_that_cannot_be_created_refuses_to_start(tmp_path, fresh_lock_state):
+    blocker = tmp_path / "a-file"
+    blocker.write_bytes(b"")
+    session_dir = str(blocker / "session")
+    with pytest.raises(session_lock.SessionLockError) as raised:
+        session_lock.hold_session_lock(session_dir)
+    assert not isinstance(raised.value, session_lock.SessionLockHeld)
+    assert os.path.realpath(session_dir) in str(raised.value)
+    assert fresh_lock_state == {}
+
+
+def test_a_folder_without_a_file_id_is_known_by_its_path(tmp_path, monkeypatch, fresh_lock_state):
+    # FAT and some network shares report no file ID (st_ino 0).
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    real_stat = os.stat
+
+    def no_file_id(path, *args, **kwargs):
+        st = real_stat(path, *args, **kwargs)
+        fields = list(st[:10])
+        fields[1] = 0  # st_ino
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(session_lock.os, "stat", no_file_id)
+    assert session_lock.hold_session_lock(str(session_dir)) is True
+    assert session_lock.hold_session_lock(str(session_dir)) is True
+    assert list(fresh_lock_state) == [("path", os.path.normcase(os.path.realpath(session_dir)))]
+
+
+def test_a_lock_failure_that_is_not_contention_is_not_reported_as_held(tmp_path, monkeypatch):
+    lock_file = tmp_path / session_lock.LOCK_FILE_NAME
+    lock_file.write_bytes(b"")
+    fd = os.open(lock_file, os.O_RDWR)
+    try:
+        if os.name == "nt":
+            # LockFileEx fails with ERROR_ACCESS_DENIED instead of a lock violation.
+            import ctypes
+
+            def denied(*args):
+                ctypes.set_last_error(5)
+                return 0
+
+            monkeypatch.setattr(session_lock, "_LockFileEx", denied)
+            with pytest.raises(OSError) as raised:
+                session_lock._try_lock(fd)
+            assert raised.value.winerror == 5
+        else:
+            # flock on a descriptor that is no longer open fails with EBADF.
+            os.close(fd)
+            with pytest.raises(OSError) as raised:
+                session_lock._try_lock(fd)
+            assert raised.value.errno == errno.EBADF
+        assert not isinstance(raised.value, BlockingIOError)
+    finally:
+        if os.name == "nt":
+            os.close(fd)
 
 
 def _deny_access(path):
