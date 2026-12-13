@@ -95,16 +95,12 @@ fn keep_current(params: &Params, body: &[u8]) -> Result<bool> {
 }
 
 fn cookie(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|h| h.to_str().ok())
-        .flat_map(|s| s.split(';'))
-        .find_map(|s| {
-            s.trim()
-                .strip_prefix("viewer_auth=")
-                .filter(|v| !v.is_empty())
-        })
+    ta_scope::session_cookie(
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|h| h.to_str().ok()),
+    )
 }
 
 pub async fn end_all(

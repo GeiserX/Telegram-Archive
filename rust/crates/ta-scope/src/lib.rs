@@ -4,6 +4,36 @@
 pub mod query;
 
 use std::collections::{BTreeMap, BTreeSet};
+/// Name of the viewer session cookie.
+pub const SESSION_COOKIE: &str = "viewer_auth";
+
+/// Read one cookie from every `Cookie` header value, in request order, with
+/// the rule the authentication layer uses: an exact name match, surrounding
+/// double quotes removed, and the last occurrence wins. An empty last value
+/// means no cookie. Every handler that reads the session cookie again must
+/// use this, or it can resolve a different session than the one authenticated.
+///
+/// ```
+/// let headers = ["viewer_auth=stale; theme=dark", "viewer_auth=\"fresh\""];
+/// assert_eq!(ta_scope::cookie(headers, "viewer_auth"), Some("fresh"));
+/// assert_eq!(ta_scope::cookie(["viewer_auth=a; viewer_auth="], "viewer_auth"), None);
+/// ```
+pub fn cookie<'a>(headers: impl IntoIterator<Item = &'a str>, name: &str) -> Option<&'a str> {
+    headers
+        .into_iter()
+        .flat_map(|v| v.split(';'))
+        .filter_map(|v| v.trim().split_once('='))
+        .filter(|(k, _)| *k == name)
+        .map(|(_, v)| v.trim_matches('"'))
+        .last()
+        .filter(|v| !v.is_empty())
+}
+
+/// The viewer session key, read with [cookie].
+pub fn session_cookie<'a>(headers: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    cookie(headers, SESSION_COOKIE)
+}
+
 
 /// The intersection of the display filter, account grants and chat grants.
 /// An absent grant (`None`) imposes no restriction. A present empty grant
@@ -226,6 +256,31 @@ mod tests {
             refs(&ChatScope::from_columns([], Some("[1,1]"), None, true)),
             ["one", "first"]
         );
+    }
+
+    #[test]
+    fn session_cookie_matches_the_authentication_rule() {
+        for (headers, expected) in [
+            (vec!["viewer_auth=one"], Some("one")),
+            (vec!["viewer_auth=\"quoted\""], Some("quoted")),
+            (vec!["viewer_auth=stale; viewer_auth=fresh"], Some("fresh")),
+            (
+                vec!["viewer_auth=stale", "a=b; viewer_auth=fresh"],
+                Some("fresh"),
+            ),
+            (
+                vec!["viewer_auth=bogus;  viewer_auth=\"fresh\" "],
+                Some("fresh"),
+            ),
+            (vec!["xviewer_auth=x; viewer_authx=y"], None),
+            (vec!["viewer_auth=one; viewer_auth="], None),
+            (vec!["viewer_auth=\"\""], None),
+            (vec!["theme=dark"], None),
+            (vec![], None),
+        ] {
+            assert_eq!(session_cookie(headers.clone()), expected, "{headers:?}");
+        }
+        assert_eq!(cookie(["oidc_session=1"], "oidc_session"), Some("1"));
     }
 
     #[test]
