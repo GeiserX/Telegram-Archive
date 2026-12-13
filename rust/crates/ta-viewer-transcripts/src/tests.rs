@@ -61,7 +61,58 @@ fn user() -> Principal {
 }
 
 fn settings() -> Settings {
-    Settings::read(|_| String::new())
+    Settings::read(|_| String::new()).unwrap()
+}
+
+// With the raw flag on, a limit that is not an integer stops startup,
+// even when a bad URL turns transcription off. With the flag off it is
+// never read.
+#[test]
+fn invalid_ask_limits_fail_only_when_the_flag_is_on() {
+    let read = |pairs: &[(&str, &str)]| {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        Settings::read(move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        })
+    };
+    assert_eq!(
+        read(&[("TRANSCRIPTION_ASK_RATE_LIMIT", "3o")])
+            .err()
+            .unwrap(),
+        "TRANSCRIPTION_ASK_RATE_LIMIT must be an integer"
+    );
+    assert_eq!(
+        read(&[
+            ("TRANSCRIPTION_ENABLED", "true"),
+            ("TRANSCRIPTION_URL", "ftp://bad"),
+            ("TRANSCRIPTION_ASK_MAX_OPEN", "many"),
+        ])
+        .err()
+        .unwrap(),
+        "TRANSCRIPTION_ASK_MAX_OPEN must be an integer"
+    );
+    let off = read(&[
+        ("TRANSCRIPTION_ENABLED", "false"),
+        ("TRANSCRIPTION_ASK_RATE_LIMIT", "3o"),
+    ])
+    .unwrap();
+    assert_eq!(off.rate_limit, 30);
+    let ok = read(&[
+        ("TRANSCRIPTION_ASK_RATE_LIMIT", "  "),
+        ("TRANSCRIPTION_ASK_MAX_OPEN", "-5"),
+    ])
+    .unwrap();
+    assert_eq!((ok.rate_limit, ok.max_open), (30, 0));
+    let grouped = read(&[("TRANSCRIPTION_ASK_RATE_LIMIT", " 1_000 ")]).unwrap();
+    assert_eq!(grouped.rate_limit, 1000);
+    assert!(read(&[("TRANSCRIPTION_ASK_RATE_LIMIT", "1__0")]).is_err());
 }
 
 fn request(method: &str, uri: &str, user: Principal) -> Request {
@@ -101,7 +152,8 @@ async fn status_checks_identity_hides_url_and_tolerates_unavailable_metadata() {
     let settings = Settings::read(|key| match key {
         "TRANSCRIPTION_URL" => "https://example.invalid/provider".into(),
         _ => String::new(),
-    });
+    })
+    .unwrap();
     let app = protected(db.clone(), settings);
     send(
         &app,

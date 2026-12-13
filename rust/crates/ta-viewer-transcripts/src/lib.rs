@@ -95,23 +95,46 @@ fn setting(key: &str) -> String {
         .to_owned()
 }
 
+// Python int() syntax: an optional sign, digits, single underscores
+// between digits, surrounding whitespace.
+fn integer(raw: &str) -> Option<i64> {
+    let raw = raw.trim();
+    let bytes = raw.as_bytes();
+    let grouped = raw.match_indices('_').all(|(i, _)| {
+        i > 0 && bytes[i - 1].is_ascii_digit() && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+    });
+    grouped.then(|| raw.replace('_', "").parse().ok())?
+}
+
 impl Settings {
-    fn read(get: impl Fn(&str) -> String) -> Self {
+    /// When the raw TRANSCRIPTION_ENABLED flag is on, a limit that is not an
+    /// integer stops startup, as in 9.x, even if a bad URL turns
+    /// transcription off later. Unset or blank keeps the default.
+    fn read(get: impl Fn(&str) -> String) -> std::result::Result<Self, String> {
         let url = get("TRANSCRIPTION_URL");
         let valid_url = url::Url::parse(&url)
             .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some());
-        let enabled = matches!(
+        let flag = matches!(
             get("TRANSCRIPTION_ENABLED").to_ascii_lowercase().as_str(),
             "" | "true" | "1" | "on" | "yes"
-        ) && (url.is_empty() || valid_url);
-        let limit = |key, default| get(key).parse::<i64>().unwrap_or(default).max(0);
-        Self {
+        );
+        let enabled = flag && (url.is_empty() || valid_url);
+        let limit = |key: &str, default: i64| -> std::result::Result<i64, String> {
+            let raw = get(key);
+            if !flag || raw.trim().is_empty() {
+                return Ok(default);
+            }
+            integer(&raw)
+                .map(|v| v.max(0))
+                .ok_or_else(|| format!("{key} must be an integer"))
+        };
+        Ok(Self {
             enabled,
             configured: enabled && valid_url,
-            max_open: limit("TRANSCRIPTION_ASK_MAX_OPEN", 50),
-            rate_limit: limit("TRANSCRIPTION_ASK_RATE_LIMIT", 30) as usize,
+            max_open: limit("TRANSCRIPTION_ASK_MAX_OPEN", 50)?,
+            rate_limit: limit("TRANSCRIPTION_ASK_RATE_LIMIT", 30)? as usize,
             trust_proxy: get("TRUST_PROXY_HEADERS").eq_ignore_ascii_case("true"),
-        }
+        })
     }
 }
 
@@ -122,8 +145,9 @@ struct Viewer {
 }
 
 /// All five protected operations share one rate limiter.
-pub fn router(db: Database) -> Router {
-    protected(db, Settings::read(setting))
+/// Fails when a transcription setting is invalid; the caller must not start.
+pub fn router(db: Database) -> std::result::Result<Router, String> {
+    Ok(protected(db, Settings::read(setting)?))
 }
 
 fn protected(db: Database, settings: Settings) -> Router {
@@ -147,12 +171,12 @@ fn protected(db: Database, settings: Settings) -> Router {
 /// Only mounts the callback when enabled and a verification key is configured.
 /// Attach a broadcast sender of [TranscriptChange] as an Axum extension to
 /// forward committed changes to the viewer's realtime dispatcher.
-pub fn public_router(db: Database) -> Router {
-    callback::routes(
+pub fn public_router(db: Database) -> std::result::Result<Router, String> {
+    Ok(callback::routes(
         db,
-        Settings::read(setting).enabled,
+        Settings::read(setting)?.enabled,
         &setting("TRANSCRIPTION_WEBHOOK_SECRET"),
-    )
+    ))
 }
 
 fn principal(request: &Request) -> Result<&Principal> {
