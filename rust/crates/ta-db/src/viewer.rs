@@ -97,6 +97,15 @@ mod tests {
         .unwrap();
         let rules = db.avatar_photos(&[(1, 7)]).await;
         assert!(rules[&(1, 7)].allows("7.jpg", 7));
+        // The other way round: the history reads as empty and the `chats`
+        // read fails. That photo may have been recorded, so nothing is served.
+        sqlx::raw_sql("ALTER TABLE chats RENAME TO chats_away")
+            .execute(pool)
+            .await
+            .unwrap();
+        let rules = db.avatar_photos(&[(1, 7)]).await;
+        assert!(!rules[&(1, 7)].allows("7.jpg", 7));
+        assert!(!rules[&(1, 7)].allows("7_5.jpg", 7));
     }
 }
 
