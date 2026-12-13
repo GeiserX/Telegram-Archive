@@ -256,7 +256,9 @@ fn entry(root: &Path, stored: &str) -> io::Result<Option<PathBuf>> {
 #[derive(Default)]
 struct Candidates {
     entries: HashSet<PathBuf>,
-    blobs: HashMap<PathBuf, (String, String)>,
+    // Every logical name a deleted row gave the blob, and its digest.
+    // find_shared_blob verifies the digest, so one path has one hash.
+    blobs: HashMap<PathBuf, (BTreeSet<String>, String)>,
 }
 
 impl Candidates {
@@ -276,7 +278,11 @@ impl Candidates {
         let wanted_hashes: HashSet<_> = self.blobs.values().map(|(_, hash)| hash.clone()).collect();
         // A blob is named by its logical file name, which a disambiguated
         // blob does not share with its physical basename.
-        let wanted_names: HashSet<_> = self.blobs.values().map(|(name, _)| name.clone()).collect();
+        let wanted_names: HashSet<_> = self
+            .blobs
+            .values()
+            .flat_map(|(names, _)| names.iter().cloned())
+            .collect();
         // Stream once, retaining only matches. Include pending and saved rows,
         // and normalize imports and absolute paths to the same directory entry.
         with_pool!(db, pool, {
@@ -314,8 +320,9 @@ impl Candidates {
                 }
             }
         });
-        self.blobs
-            .retain(|_, (name, hash)| !names.contains(name) && !hashes.contains(hash));
+        self.blobs.retain(|_, (wanted, hash)| {
+            !wanted.iter().any(|n| names.contains(n)) && !hashes.contains(hash)
+        });
         Ok(())
     }
 
@@ -415,7 +422,12 @@ fn prune(
             && let Ok(real) = blob.canonicalize()
             && real.starts_with(&shared)
         {
-            files.blobs.insert(real, (name, hash));
+            files
+                .blobs
+                .entry(real)
+                .or_insert_with(|| (BTreeSet::new(), hash))
+                .0
+                .insert(name);
         }
     }
     let count = files.count();
