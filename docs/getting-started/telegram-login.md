@@ -15,7 +15,9 @@ You need three values in your `.env` file:
 ```ini
 TELEGRAM_API_ID=12345678
 TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
-TELEGRAM_PHONE=+15550100000
+TELEGRAM_PHONE=+1555010000docker compose run --rm telegram-backup \
+  python -m telegram_archive merge --source postgresql://telegram:change-me@other-db:5432/telegram_backup \
+  --source-media /data/incoming/media --dry-run0
 ```
 
 `TELEGRAM_API_ID` must be a number. If it still holds a placeholder or a typo, startup stops with a message that points you back to my.telegram.org.
