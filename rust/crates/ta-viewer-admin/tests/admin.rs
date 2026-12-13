@@ -522,6 +522,37 @@ async fn end_all_validates_first_and_clears_cookie_even_if_audit_fails() {
 }
 
 #[tokio::test]
+async fn end_all_reads_the_session_cookie_like_the_access_layer() {
+    // Quoted values and the last duplicate win, as in the authentication layer.
+    for cookie in [
+        r#"viewer_auth="current""#,
+        "viewer_auth=bogus; viewer_auth=current",
+    ] {
+        let (pool, app) = setup().await;
+        session(&pool, "current", "operator", None).await;
+        session(&pool, "bogus", "operator", None).await;
+        let headers = [("cookie", cookie)];
+        let (set, response) =
+            send(&app, "POST", END, r#"{"keep_current":true}"#, &headers, 200).await;
+        assert_eq!(
+            response,
+            json!({"success":true,"ended":1,"current_session_ended":false}),
+            "{cookie}"
+        );
+        assert!(!set.contains_key("set-cookie"));
+        assert_eq!(sessions(&pool).await, ["current"], "{cookie}");
+        let (set, response) = send(&app, "POST", END, "", &headers, 200).await;
+        assert_eq!(
+            response,
+            json!({"success":true,"ended":1,"current_session_ended":true}),
+            "{cookie}"
+        );
+        assert_eq!(set["clear-site-data"], "\"cache\"");
+        assert!(set["set-cookie"].to_str().unwrap().contains("Max-Age=0"));
+    }
+}
+
+#[tokio::test]
 async fn proxy_cannot_keep_another_users_session() {
     let (pool, app) = setup().await;
     session(&pool, "current", "reader", None).await;

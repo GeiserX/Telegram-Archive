@@ -93,17 +93,11 @@ pub(super) struct RequestInfo {
 }
 
 pub(super) fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
+    let values = headers
         .get_all(header::COOKIE)
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|v| v.trim().split_once('='))
-        .filter(|(k, _)| *k == name)
-        .map(|(_, v)| v.trim_matches('"'))
-        .next_back()
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned)
+        .filter_map(|v| v.to_str().ok());
+    ta_scope::cookie(values, name).map(str::to_owned)
 }
 
 impl RequestInfo {
@@ -155,7 +149,7 @@ impl RequestInfo {
             }),
             viewer_only: header("x-viewer-only").eq_ignore_ascii_case("true"),
             proxy,
-            key: cookie(headers, "viewer_auth"),
+            key: cookie(headers, ta_scope::SESSION_COOKIE),
             marker: cookie(headers, "oidc_session").is_some(),
         }
     }
