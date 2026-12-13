@@ -64,6 +64,11 @@ def _env(tmp_path, session_dir, **extra):
     )
     for name in ("DATABASE_URL", "DB_TYPE", "SESSION_NAME"):
         env.pop(name, None)
+    # Keep the synthetic single account: drop a developer's own accounts, and
+    # stop config.py's load_dotenv() from reading a local .env back in.
+    for name in [key for key in env if key.startswith("TG_ACCOUNT_")]:
+        del env[name]
+    env["PYTHON_DOTENV_DISABLED"] = "1"
     env.update(extra)
     return env
 
