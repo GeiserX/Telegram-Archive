@@ -1,0 +1,564 @@
+use super::*;
+use axum::{
+    body::{Body, to_bytes},
+    http::Request,
+};
+use chrono::Utc;
+use settings::Config;
+use std::path::PathBuf;
+use tower::ServiceExt;
+
+fn pool(db: &Database) -> &sqlx::SqlitePool {
+    let Database::Sqlite(pool) = db else {
+        unreachable!()
+    };
+    pool
+}
+
+async fn setup() -> Database {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    sqlx::raw_sql("
+        INSERT INTO accounts (id) VALUES (2);
+        INSERT INTO chats (account_id,id,ref,type,title,last_synced_message_id) VALUES
+        (1,41,'a','private',NULL,0),(2,41,'b','private','Beta',0),
+        (1,-44,'x','channel','Group',0),(2,-44,'y','channel','Other',0);
+        UPDATE chats SET first_name='Test',last_name='User' WHERE ref='a';
+        INSERT INTO messages (account_id,chat_id,id,date,is_outgoing,is_pinned,is_deleted,deleted_at,text) VALUES
+        (1,41,1,'2025-01-01',0,0,1,'2025-02-01 12:00:00.000000','a1'),
+        (2,41,1,'2025-01-01',0,0,1,'2025-02-01 12:00:00','b1'),
+        (2,41,2,'2025-01-01',0,0,1,'2025-02-01 12:00:00','b2'),
+        (1,-44,1,'2025-01-01',0,0,1,'2025-02-01 12:00:00','x1'),
+        (2,-44,1,'2025-01-01',0,0,1,'2025-02-01 12:00:01','y1'),
+        (2,-44,2,'2025-01-01',0,0,1,'2025-02-01 12:00:00','y2');
+        INSERT INTO message_versions (account_id,chat_id,message_id,text,date,captured_at,change_hash) VALUES
+        (1,-44,1,'old','2025-01-01','2025-02-01 12:00:00','a'),
+        (2,-44,1,'old','2025-01-01','2025-02-01 12:00:01','b'),
+        (2,-44,1,'older','2025-01-01','2025-02-01 12:00:00','c');
+        INSERT INTO media (account_id,chat_id,message_id,id,type,file_name,content_hash,file_size,downloaded) VALUES
+        (1,41,1,'i','audio','same','hash',1048576,1),
+        (1,-44,1,'j','audio','same','hash',2097152,1),
+        (2,41,1,'i','audio','same','hash',4194304,1),
+        (2,-44,1,'j','audio','same','hash',4194304,1),
+        (1,41,1,'k','photo',NULL,NULL,1048576,1),
+        (1,NULL,NULL,'l','photo',NULL,NULL,1048576,1);
+        INSERT INTO media_versions (account_id,chat_id,message_id,media_id,downloaded,date,captured_at)
+        VALUES (1,41,1,'previous',1,'2025-01-01','2025-02-01');
+        INSERT INTO media_transcripts (account_id,media_id,text,language,status,requested_at,created_at,completed_at) VALUES
+        (1,'previous','kept','en','done','2025-01-01','2025-01-01','2025-02-01 12:00:00'),
+        (1,'j','spoken','en','done','2025-01-01','2025-01-01','2025-02-01 12:00:00'),
+        (2,'j','spoken','en','done','2025-01-01','2025-01-01','2025-02-01 12:00:01');
+        INSERT INTO reaction_history (account_id,chat_id,message_id,emoji,count,previous_count,observed_at) VALUES
+        (1,-44,1,'+',1,3,'2025-02-01 12:00:00'),
+        (2,-44,1,'+',1,3,'2025-02-01 12:00:01'),
+        (2,-44,1,'+',1,3,'2025-02-01 11:00:00'),
+        (1,-44,1,'+',4,3,'2025-02-01 12:00:02');
+    ").execute(pool(&db)).await.unwrap();
+    db
+}
+
+fn viewer() -> Principal {
+    Principal {
+        username: "sample".into(),
+        role: "viewer".into(),
+        scope: ChatScope::from_columns([], None, None, false),
+        no_download: false,
+    }
+}
+
+fn admin() -> Principal {
+    Principal {
+        role: "master".into(),
+        ..viewer()
+    }
+}
+
+fn app(db: &Database) -> Router {
+    let mut cfg = Config::load(|_| None);
+    cfg.storage = PathBuf::new();
+    routes(db.clone(), cfg)
+}
+
+async fn call(
+    app: &Router,
+    path: &str,
+    principal: Option<Principal>,
+    headers: &[(&str, &str)],
+    status: u16,
+) -> Value {
+    let mut req = Request::builder()
+        .uri(path)
+        .method(if path == "/api/stats/refresh" {
+            "POST"
+        } else {
+            "GET"
+        });
+    if let Some(p) = principal {
+        req = req.extension(p);
+    }
+    for &(key, val) in headers {
+        req = req.header(key, val);
+    }
+    let response = app
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), status, "{path}");
+    if status == 200 && (path == "/api/status" || path.starts_with("/api/changes")) {
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+    }
+    serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap()
+}
+
+async fn get(app: &Router, path: &str, p: Principal) -> Value {
+    call(app, path, Some(p), &[], 200).await
+}
+
+#[tokio::test]
+async fn totals_are_scoped_by_pair_and_distinct_blob() {
+    let db = setup().await;
+    let app = app(&db);
+    let refresh = get(&app, "/api/stats/refresh", admin()).await;
+    assert_eq!(
+        refresh,
+        json!({"chats":4,"messages":6,"media_files":6,"total_size_mb":13.0,"timezone":"Europe/Madrid"})
+    );
+    let global = get(&app, "/api/stats", viewer()).await;
+    assert!(global["stats_calculated_at"].is_string());
+    assert_eq!(global["messages"], 6);
+    assert!(!global.to_string().contains("per_account"));
+    let mut p = viewer();
+    p.scope = ChatScope::from_columns([], Some("[1]"), None, false);
+    let stats = get(&app, "/api/stats", p.clone()).await;
+    assert_eq!(stats["chats"], 2);
+    assert_eq!(stats["messages"], 2);
+    assert_eq!(stats["media_files"], 3);
+    assert_eq!(stats["total_size_mb"], 3.0);
+    p.scope = ChatScope::from_columns([41], Some("[2]"), Some(r#"["a","b","y"]"#), false);
+    let stats = get(&app, "/api/stats", p.clone()).await;
+    assert_eq!(stats["chats"], 1);
+    assert_eq!(stats["messages"], 2);
+    assert_eq!(stats["media_files"], 1);
+    assert_eq!(stats["total_size_mb"], 4.0);
+    p.scope = ChatScope::from_columns([], None, Some("bad"), false);
+    let stats = get(&app, "/api/stats", p).await;
+    assert_eq!(stats["messages"], 0);
+    assert_eq!(stats["media_files"], 0);
+    assert_eq!(stats["total_size_mb"], 0.0);
+}
+
+#[tokio::test]
+async fn lowercase_utc_is_published_as_a_calendar_timezone() {
+    let db = setup().await;
+    let mut config = Config::load(|key| (key == "VIEWER_TIMEZONE").then(|| "utc".to_owned()));
+    config.storage = PathBuf::new();
+    let app = routes(db, config);
+    assert_eq!(
+        get(&app, "/api/stats/refresh", admin()).await["timezone"],
+        "UTC"
+    );
+    assert_eq!(get(&app, "/api/stats", viewer()).await["timezone"], "UTC");
+}
+
+#[tokio::test]
+async fn mixed_precision_change_cursor_terminates_after_the_last_tie() {
+    let db = setup().await;
+    sqlx::raw_sql(
+        "UPDATE messages SET deleted_at='2025-02-01 12:00:00.1'
+         WHERE account_id=2 AND chat_id=41 AND id=2;
+         UPDATE messages SET deleted_at='2025-02-01 12:00:00.100000'
+         WHERE account_id=2 AND chat_id=41 AND id=1;
+         INSERT INTO message_versions(account_id,chat_id,message_id,date,captured_at,text,change_hash)
+         VALUES(2,41,1,'2025-01-01','2025-02-01 12:00:00','previous','legacy')"
+    ).execute(pool(&db)).await.unwrap();
+    let app = app(&db);
+    let base = "/api/changes?chat_ref=b&limit=1";
+    let mut path = base.to_owned();
+    for (kind, id) in [("deleted", 2), ("deleted", 1), ("edited", 1)] {
+        let page = get(&app, &path, viewer()).await;
+        assert_eq!(page["changes"][0]["kind"], kind);
+        assert_eq!(page["changes"][0]["message_id"], id);
+        path = format!("{base}&cursor={}", page["next_cursor"].as_str().unwrap());
+    }
+    let end = get(&app, &path, viewer()).await;
+    assert_eq!(
+        end,
+        json!({"changes":[],"next_cursor":null,"next_before":null})
+    );
+}
+
+#[tokio::test]
+async fn feed_walk_survives_restart_ties_and_duplicate_copies() {
+    let db = setup().await;
+    let mut path = "/api/changes?limit=1&reactions=true".to_owned();
+    let mut rows = vec![];
+    for _ in 0..13 {
+        let result = get(&app(&db), &path, viewer()).await;
+        if result["next_cursor"].is_null() {
+            assert_eq!(
+                result,
+                json!({"changes":[],"next_cursor":null,"next_before":null})
+            );
+            break;
+        }
+        let row = &result["changes"][0];
+        assert_eq!(result["next_cursor"], row["cursor"]);
+        assert_eq!(result["next_before"], row["date"]);
+        assert!(row.get("chat_id").is_none());
+        assert!(row["chat"].get("account_id").is_none());
+        path = format!(
+            "/api/changes?limit=1&reactions=true&cursor={}",
+            row["cursor"].as_str().unwrap()
+        );
+        rows.push(row.clone());
+    }
+    let kinds: Vec<_> = rows.iter().map(|v| v["kind"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "deleted",
+            "deleted",
+            "deleted",
+            "deleted",
+            "deleted",
+            "edited",
+            "edited",
+            "transcript",
+            "transcript",
+            "reaction",
+            "reaction"
+        ]
+    );
+    let texts: Vec<_> = rows[..5]
+        .iter()
+        .map(|v| v["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["b2", "b1", "y2", "a1", "x1"]);
+    assert_eq!(rows[3]["chat"]["title"], "Test User");
+    assert_eq!(rows[5]["old_text"], "older");
+    assert_eq!(rows[5]["new_text"], "y1");
+    assert_eq!(rows[7]["text"], "spoken");
+    assert_eq!(rows[8]["text"], "kept");
+    assert_eq!(rows[9]["count"], 2);
+    assert_eq!(rows[10]["chat"]["ref"], "y");
+}
+
+#[tokio::test]
+async fn feed_filters_apply_to_both_copies_and_every_page() {
+    let db = setup().await;
+    let app = app(&db);
+    let first = get(&app, "/api/changes?limit=1", viewer()).await;
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let mut p = viewer();
+    p.scope = ChatScope::from_columns([-44], Some("[2]"), Some(r#"["y","x","b"]"#), false);
+    let filtered = get(&app, &format!("/api/changes?cursor={cursor}"), p.clone()).await;
+    let rows = filtered["changes"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r["chat"]["ref"] == "y"));
+    let scoped = get(&app, "/api/changes?chat_ref=y&reactions=on", p.clone()).await;
+    let rows = scoped["changes"].as_array().unwrap();
+    assert_eq!(rows.len(), 7);
+    assert!(rows.iter().all(|r| r["chat"]["ref"] == "y"));
+    for name in ["x", "b", "missing", ""] {
+        assert_eq!(
+            call(
+                &app,
+                &format!("/api/changes?chat_ref={name}"),
+                Some(p.clone()),
+                &[],
+                404
+            )
+            .await,
+            json!({"detail":"Chat not found"})
+        );
+    }
+    let shared = get(&app, "/api/changes?chat_ref=y", viewer()).await;
+    assert_eq!(shared["changes"].as_array().unwrap().len(), 5);
+    assert_eq!(shared["changes"][1]["chat"]["ref"], "x");
+    let private = get(
+        &app,
+        "/api/changes?chat_ref=a",
+        Principal {
+            no_download: true,
+            ..viewer()
+        },
+    )
+    .await;
+    assert_eq!(private["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(private["changes"][0]["text"], "a1");
+    let denied = Principal {
+        scope: ChatScope::from_columns([], None, None, true),
+        ..viewer()
+    };
+    let empty = get(&app, "/api/changes?reactions=true", denied).await;
+    assert_eq!(empty["changes"], json!([]));
+}
+
+#[tokio::test]
+async fn window_bounds_and_invalid_inputs() {
+    let db = setup().await;
+    let app = app(&db);
+    let result = get(
+        &app,
+        "/api/changes?since=2025-02-01T14:00:01%2B02:00&before=2025-02-02",
+        viewer(),
+    )
+    .await;
+    let rows = result["changes"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|r| r["chat"]["ref"] == "y"));
+    let older = get(&app, "/api/changes?before=2025-02-01T12:00:00Z", viewer()).await;
+    assert_eq!(older["changes"], json!([]));
+    let token = rows[0]["cursor"].as_str().unwrap();
+    let tampered = format!(
+        "cursor={}{}",
+        if token.starts_with('A') { "B" } else { "A" },
+        &token[1..]
+    );
+    for query in [
+        "since=bad",
+        "before=2025-02-30",
+        "cursor=",
+        "cursor=bad",
+        &tampered,
+    ] {
+        let body = call(
+            &app,
+            &format!("/api/changes?{query}"),
+            Some(viewer()),
+            &[],
+            400,
+        )
+        .await;
+        assert!(body["detail"].as_str().unwrap().starts_with("Invalid "));
+    }
+    for query in ["limit=0", "limit=201", "limit=a", "reactions=unknown"] {
+        let body = call(
+            &app,
+            &format!("/api/changes?{query}"),
+            Some(viewer()),
+            &[],
+            422,
+        )
+        .await;
+        assert_eq!(body["detail"][0]["loc"][0], "query");
+    }
+}
+
+#[tokio::test]
+async fn legacy_missing_and_malformed_maps_do_not_expose_archive_totals() {
+    let db = setup().await;
+    let app = app(&db);
+    let p = Principal {
+        scope: ChatScope::from_columns([], None, Some(r#"["a"]"#), false),
+        ..viewer()
+    };
+    for blob in [
+        "bad",
+        r#"{"messages":99,"chats":8,"media_files":90,"per_chat_message_counts":{"41":9}}"#,
+        r#"{"messages":99,"per_account_chat_message_counts":{"41":99,"1:41":true,"2:41":10},"per_account_chat_media_counts":{}}"#,
+    ] {
+        sqlx::query("INSERT OR REPLACE INTO metadata VALUES ('cached_stats',$1)")
+            .bind(blob)
+            .execute(pool(&db))
+            .await
+            .unwrap();
+        let stats = get(&app, "/api/stats", p.clone()).await;
+        assert_eq!(stats["chats"], 0);
+        assert_eq!(stats["messages"], 0);
+        assert!(stats.get("media_files").is_none() && stats.get("total_size_mb").is_none());
+        let global = get(&app, "/api/stats", viewer()).await;
+        assert!(!global.to_string().contains("message_counts"));
+    }
+}
+
+#[tokio::test]
+async fn storage_walk_caps_scoped_bytes_and_skips_links() {
+    let db = setup().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::File::create(&file)
+        .unwrap()
+        .set_len(524288)
+        .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&file, dir.path().join("copy")).unwrap();
+    let totals = calculate_and_store_statistics(&db, Some(dir.path().to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(totals["total_size_mb"], 0.5);
+    let stats = get(
+        &app(&db),
+        "/api/stats",
+        Principal {
+            scope: ChatScope::from_columns([], Some("[2]"), None, false),
+            ..viewer()
+        },
+    )
+    .await;
+    assert_eq!(stats["total_size_mb"], 0.5);
+}
+
+#[tokio::test]
+async fn master_only_status_and_refresh_include_viewer_only_guard() {
+    let db = setup().await;
+    let app = app(&db);
+    for path in [
+        "/api/status",
+        "/api/stats/refresh",
+        "/api/stats",
+        "/api/changes",
+    ] {
+        call(&app, path, None, &[], 401).await;
+    }
+    for path in ["/api/status", "/api/stats/refresh"] {
+        let denied = call(&app, path, Some(viewer()), &[], 403).await;
+        assert_eq!(denied, json!({"detail":"Admin access required"}));
+        call(&app, path, Some(admin()), &[("X-Viewer-Only", "TrUe")], 403).await;
+    }
+    sqlx::query("INSERT INTO metadata (key,value) VALUES
+        ('backup_in_progress','1'),('last_backup_time','2025-01-01'),
+        ('listener_active_since','2024-01-01'),('listener_heartbeat','2024-01-02'),
+        ('listener_active_since_account_2','2025-01-02'),('listener_heartbeat_account_2',$1),
+        ('listener_deletions_blocked','bad'),('listener_deletions_blocked_account_2','12'),
+        ('listener_last_update_account_2','2025-01-05'),('listener_last_rate_limit_account_2','2025-01-04')")
+        .bind(Utc::now().to_rfc3339()).execute(pool(&db)).await.unwrap();
+    sqlx::query("INSERT INTO media (id,type,downloaded,download_attempts,skip_reason) VALUES
+        ('wait','photo',0,4,NULL),('stop','photo',0,5,NULL),('omit','photo',0,8,'limit'),('meta','poll',0,0,NULL)")
+        .execute(pool(&db)).await.unwrap();
+    let status = get(&app, "/api/status", admin()).await;
+    assert_eq!(
+        status["media"],
+        json!({"downloaded":6,"pending":1,"exhausted":1,"skipped":1})
+    );
+    assert_eq!(
+        status["backup"],
+        json!({"in_progress":true,"last_run":"2025-01-01"})
+    );
+    assert_eq!(
+        status["database"],
+        json!({"backend":"sqlite","size_bytes":null})
+    );
+    assert_eq!(status["listeners"][0]["active"], false);
+    assert_eq!(status["listeners"][0]["deletions_blocked"], Value::Null);
+    assert_eq!(
+        status["listeners"][1],
+        json!({"account_id":2,"active":true,"active_since":"2025-01-02",
+        "last_update_at":"2025-01-05","deletions_blocked":12,"last_rate_limit_at":"2025-01-04"})
+    );
+    let stats = get(&app, "/api/stats", viewer()).await;
+    assert_eq!(stats["listener_active_since"], "2025-01-02");
+    assert_eq!(stats["last_backup_time_source"], "metadata");
+    assert_eq!(stats["backup_in_progress"], true);
+    assert_eq!(stats["stats_calculated_at"], Value::Null);
+    assert_eq!(stats["enable_notifications"], true);
+    assert_eq!(stats["push_enabled"], false);
+}
+
+#[tokio::test]
+async fn notifications_require_a_current_cookie_when_password_auth_is_on() {
+    let db = setup().await;
+    let path = "/api/notifications/settings";
+    let public = call(&app(&db), path, None, &[], 200).await;
+    assert_eq!(
+        public,
+        json!({"enabled":true,"mode":"basic","websocket_url":"/ws/updates"})
+    );
+    let config = Config::load(|key| {
+        Some(
+            match key {
+                "VIEWER_USERNAME" | "VIEWER_PASSWORD" => "synthetic",
+                "PUSH_NOTIFICATIONS" => "off",
+                "ENABLE_NOTIFICATIONS" => "yes",
+                _ => return None,
+            }
+            .into(),
+        )
+    });
+    let app = routes(db.clone(), config);
+    sqlx::query("INSERT INTO viewer_sessions (token,username,role,created_at,last_accessed) VALUES
+        ('fresh','sample','viewer',$1,$1),('stale','sample','viewer',0,$1),('old','past','master',$1,$1)")
+        .bind(Utc::now().timestamp() as f64).execute(pool(&db)).await.unwrap();
+    for cookie in [
+        "",
+        "viewer_auth=missing",
+        "viewer_auth=stale",
+        "viewer_auth=old",
+    ] {
+        let body = call(&app, path, Some(admin()), &[("cookie", cookie)], 200).await;
+        assert_eq!(body, json!({"enabled":false,"reason":"Not authenticated"}));
+    }
+    let body = call(
+        &app,
+        path,
+        None,
+        &[("cookie", "other=a; viewer_auth=fresh")],
+        200,
+    )
+    .await;
+    assert_eq!(
+        body,
+        json!({"enabled":true,"mode":"off","websocket_url":"/ws/updates"})
+    );
+}
+
+#[tokio::test]
+async fn closed_database_returns_sanitized_service_errors() {
+    let db = setup().await;
+    let app = app(&db);
+    db.close().await;
+    for path in [
+        "/api/status",
+        "/api/stats/refresh",
+        "/api/stats",
+        "/api/changes",
+    ] {
+        let body = call(&app, path, Some(admin()), &[], 503).await;
+        assert_eq!(body, json!({"detail":"Database temporarily unavailable"}));
+    }
+}
+
+#[tokio::test]
+async fn accepts_existing_v1_cursor_only_with_its_database_key() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE};
+
+    // Independently sealed AES-256-GCM fixture. Nonce [7;12], key [42;32],
+    // payload ["2025-02-01T12:00:00.000000", "deleted", [2, 41, 1]].
+    let path = concat!(
+        "/api/changes?limit=1&cursor=",
+        "BwcHBwcHBwcHBwcHZN3NlWehCAHLZ0CR3s2FAQq2V0OuE1AFmgqyp34QIjCayZh-Crjq3dyvqmjmJ9LwX6KYBLjswmdA22N9KOiOA-ILOuGH"
+    );
+    let db = setup().await;
+    call(&app(&db), path, Some(viewer()), &[], 400).await;
+    sqlx::query("UPDATE metadata SET value=$1 WHERE key='changes_cursor_key'")
+        .bind(URL_SAFE.encode([42; 32]))
+        .execute(pool(&db))
+        .await
+        .unwrap();
+    let page = get(&app(&db), path, viewer()).await;
+    assert_eq!(page["changes"][0]["text"], "y2");
+}
+
+#[tokio::test]
+async fn byte_cache_is_scoped_and_manual_refresh_invalidates_it() {
+    let db = setup().await;
+    let app = app(&db);
+    get(&app, "/api/stats/refresh", admin()).await;
+    let p = Principal {
+        scope: ChatScope::from_columns([], None, Some(r#"["b"]"#), false),
+        ..viewer()
+    };
+    let size = |stats: Value| stats["total_size_mb"].as_f64().unwrap();
+    assert_eq!(size(get(&app, "/api/stats", p.clone()).await), 4.0);
+    sqlx::query("UPDATE media SET file_size=1048576 WHERE account_id=2 AND chat_id=41")
+        .execute(pool(&db))
+        .await
+        .unwrap();
+    assert_eq!(size(get(&app, "/api/stats", p.clone()).await), 4.0);
+    get(&app, "/api/stats/refresh", admin()).await;
+    assert_eq!(size(get(&app, "/api/stats", p).await), 1.0);
+}

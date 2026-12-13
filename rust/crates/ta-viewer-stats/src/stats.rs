@@ -1,0 +1,258 @@
+use crate::{Grants, PushEnabled, Result, Shared, User, iso, master, status, user, visible_sql};
+use axum::{Extension, Json, extract::State, http::HeaderMap};
+use serde_json::{Map, Value, json};
+use sqlx::AssertSqlSafe;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use ta_db::Database;
+use ta_scope::ChatScope;
+use tokio::sync::Mutex;
+
+const MESSAGES: &str = "per_account_chat_message_counts";
+const FILES: &str = "per_account_chat_media_counts";
+const BYTES: &str = "per_account_chat_media_bytes";
+
+type Pair = (i64, i64);
+pub(crate) type SizeCache = Mutex<HashMap<Vec<Pair>, (Instant, i64)>>;
+
+fn mb(bytes: i64) -> f64 {
+    (bytes as f64 * 100.0 / 1_048_576.0).round_ties_even() / 100.0
+}
+
+async fn visible_pairs(db: &Database, scope: &ChatScope) -> Result<Vec<Pair>> {
+    let Grants([ids, accounts, refs]) = Grants::new(scope);
+    let sql = format!(
+        "SELECT CAST(account_id AS BIGINT), id FROM ({}) AS visible ORDER BY account_id,id",
+        visible_sql(db)
+    );
+    Ok(with_pool!(db, |pool| sqlx::query_as(AssertSqlSafe(sql))
+        .bind(ids)
+        .bind(accounts)
+        .bind(refs)
+        .fetch_all(pool)
+        .await)?)
+}
+
+// Bind the exact pairs used for the cache key, even if grants or chat rows
+// change between queries. Unhashed rows each occupy their own file.
+async fn visible_bytes(state: &Shared, pairs: Vec<Pair>) -> Result<i64> {
+    if pairs.is_empty() {
+        return Ok(0);
+    }
+    if let Some((at, bytes)) = state.bytes.lock().await.get(&pairs)
+        && at.elapsed() < Duration::from_secs(300)
+    {
+        return Ok(*bytes);
+    }
+    let pairs_sql = match &state.db {
+        Database::Sqlite(_) => {
+            "SELECT json_extract(value, '$[0]') AS account_id,
+            json_extract(value, '$[1]') AS chat_id FROM json_each($1)"
+        }
+        Database::Postgres(_) => {
+            "SELECT (value->>0)::bigint AS account_id,
+            (value->>1)::bigint AS chat_id FROM json_array_elements($1::text::json)"
+        }
+    };
+    let sql = format!(
+        "WITH visible AS ({pairs_sql})
+        SELECT CAST(COALESCE(SUM(bytes),0) AS BIGINT) FROM (
+            SELECT CASE WHEN NULLIF(content_hash,'') IS NULL THEN SUM(file_size)
+                   ELSE MAX(CASE WHEN file_size>0 THEN file_size ELSE 0 END) END AS bytes
+            FROM media JOIN visible USING (account_id,chat_id)
+            WHERE downloaded=1 GROUP BY content_hash,file_name
+        ) AS blobs"
+    );
+    let value = with_pool!(&state.db, |pool| sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(json!(pairs).to_string())
+        .fetch_one(pool)
+        .await)?;
+    let mut cache = state.bytes.lock().await;
+    if cache.len() >= 256 {
+        cache.clear();
+    }
+    cache.insert(pairs, (Instant::now(), value));
+    Ok(value)
+}
+
+fn scoped_counts(raw: &Value, pairs: &[Pair]) -> (usize, i64) {
+    let mut count = 0;
+    let mut total: i64 = 0;
+    for (account, chat) in pairs {
+        if let Some(n) = raw.get(format!("{account}:{chat}")).and_then(Value::as_i64) {
+            count += 1;
+            total = total.saturating_add(n);
+        }
+    }
+    (count, total)
+}
+
+pub(crate) async fn read(
+    State(state): State<Shared>,
+    principal: User,
+    push: Option<Extension<PushEnabled>>,
+) -> Result<Json<Value>> {
+    let principal = user(principal)?;
+    let cached = with_pool!(&state.db, |pool| sqlx::query_scalar::<_, Option<String>>(
+        "SELECT value FROM metadata WHERE key='cached_stats'"
+    )
+    .fetch_optional(pool)
+    .await)?
+    .flatten();
+    let cache = cached
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_default();
+
+    // Whitelist public fields. Bare chat ids in pre-upgrade blobs cannot
+    // attribute any counts to a restricted principal.
+    let mut out = json!({});
+    for key in ["chats", "messages", "media_files", "total_size_mb"] {
+        out[key] = cache
+            .get(key)
+            .filter(|v| v.is_number())
+            .cloned()
+            .unwrap_or(json!(0));
+    }
+    if !principal.scope.unrestricted() {
+        let pairs = visible_pairs(&state.db, &principal.scope).await?;
+        let (chats, messages) = scoped_counts(&cache[MESSAGES], &pairs);
+        out["chats"] = json!(chats);
+        out["messages"] = json!(messages);
+        if cache[FILES].is_object() && cache[BYTES].is_object() {
+            out["media_files"] = json!(scoped_counts(&cache[FILES], &pairs).1);
+            let size = mb(visible_bytes(&state, pairs).await?);
+            out["total_size_mb"] = json!(size.min(out["total_size_mb"].as_f64().unwrap_or(size)));
+        } else if let Some(map) = out.as_object_mut() {
+            map.remove("media_files");
+            map.remove("total_size_mb");
+        }
+    }
+    let signals = status::signals(&state.db).await?;
+    let since = signals
+        .listeners
+        .iter()
+        .filter(|s| s.active)
+        .filter_map(|s| s.active_since.as_deref())
+        .min();
+    out["stats_calculated_at"] = json!(signals.calculated);
+    if let Some(last) = signals.last_run.filter(|v| !v.is_empty()) {
+        out["last_backup_time"] = json!(last);
+        out["last_backup_time_source"] = json!("metadata");
+    }
+    out["listener_active"] = json!(since.is_some());
+    out["listener_active_since"] = json!(since);
+    out["backup_in_progress"] = json!(signals.in_progress);
+    out["timezone"] = json!(state.config.timezone);
+    out["stats_calculation_hour"] = json!(state.config.hour);
+    out["show_stats"] = json!(state.config.show_stats);
+    out["push_notifications"] = json!(state.config.mode);
+    out["push_enabled"] = json!(push.is_some_and(|Extension(PushEnabled(on))| on));
+    out["enable_notifications"] = json!(state.config.enabled);
+    Ok(Json(out))
+}
+
+fn directory_size(root: PathBuf) -> i64 {
+    let mut dirs = vec![root];
+    let mut total = 0;
+    while let Some(path) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                dirs.push(entry.path());
+            } else if meta.is_file() {
+                total += meta.len() as i64;
+            }
+        }
+    }
+    total
+}
+
+/// Calculate and publish a new cache for the viewer's startup or daily job.
+/// The response contains only archive-wide figures.
+pub async fn calculate_and_store_statistics(
+    db: &Database,
+    storage: Option<PathBuf>,
+) -> ta_db::Result<Value> {
+    Ok(calculate(db, storage).await?)
+}
+
+async fn calculate(db: &Database, storage: Option<PathBuf>) -> sqlx::Result<Value> {
+    let chats: i64 = with_pool!(db, |pool| sqlx::query_scalar("SELECT COUNT(*) FROM chats")
+        .fetch_one(pool)
+        .await)?;
+    let counts: Vec<(i64, i64, i64)> = with_pool!(db, |pool| {
+        sqlx::query_as(
+        "SELECT CAST(account_id AS BIGINT), chat_id, COUNT(*) FROM messages GROUP BY account_id, chat_id"
+    ).fetch_all(pool).await
+    })?;
+    let mut messages = 0;
+    let mut by_chat = Map::new();
+    for (account, chat, count) in counts {
+        messages += count;
+        by_chat.insert(format!("{account}:{chat}"), json!(count));
+    }
+    let media: Vec<(i64, Option<i64>, i64, i64)> = with_pool!(db, |pool| {
+        sqlx::query_as(
+        "SELECT CAST(account_id AS BIGINT), chat_id, COUNT(*), CAST(COALESCE(SUM(file_size),0) AS BIGINT)
+         FROM media WHERE downloaded=1 GROUP BY account_id, chat_id"
+    ).fetch_all(pool).await
+    })?;
+    let mut files = Map::new();
+    let mut bytes = Map::new();
+    let mut media_files = 0;
+    let mut logical_size = 0;
+    for (account, chat, count, size) in media {
+        media_files += count;
+        logical_size += size;
+        if let Some(chat) = chat {
+            let key = format!("{account}:{chat}");
+            files.insert(key.clone(), json!(count));
+            bytes.insert(key, json!(size));
+        }
+    }
+    // Release the database connection before walking a potentially slow mount.
+    let disk_size = match storage {
+        Some(path) => tokio::task::spawn_blocking(move || directory_size(path))
+            .await
+            .unwrap_or(0),
+        None => 0,
+    };
+    let size = if disk_size > 0 {
+        disk_size
+    } else {
+        logical_size
+    };
+    let totals = json!({"chats":chats,"messages":messages,"media_files":media_files,"total_size_mb":mb(size)});
+    let mut cache = totals.clone();
+    cache[MESSAGES] = Value::Object(by_chat);
+    cache[FILES] = Value::Object(files);
+    cache[BYTES] = Value::Object(bytes);
+    with_pool!(db, |pool| sqlx::query(
+        "INSERT INTO metadata (key,value) VALUES ('cached_stats',$1),('stats_calculated_at',$2)
+         ON CONFLICT (key) DO UPDATE SET value=excluded.value"
+    )
+    .bind(cache.to_string())
+    .bind(iso(ta_clock::now().naive_utc()))
+    .execute(pool)
+    .await
+    .map(|_| ()))?;
+    Ok(totals)
+}
+
+pub(crate) async fn refresh(
+    State(state): State<Shared>,
+    principal: User,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    master(principal, &headers)?;
+    let mut totals = calculate(&state.db, Some(state.config.storage.clone())).await?;
+    state.bytes.lock().await.clear();
+    totals["timezone"] = json!(state.config.timezone);
+    Ok(Json(totals))
+}

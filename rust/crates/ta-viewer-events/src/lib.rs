@@ -1,0 +1,207 @@
+//! Viewer live updates and Web Push. Mount once, inside the viewer's Tokio runtime.
+//! Authentication populates the Principal extension on protected routes.
+use std::{collections::HashSet, sync::Arc, time::Duration};
+
+use axum::{
+    Router,
+    routing::{get, post},
+};
+use ta_db::Database;
+use tokio::sync::{OnceCell, Semaphore};
+
+// The archive uses the same column types on both engines. Keep each statement
+// in one place and let SQLx type-check its binds/row decoders for both.
+macro_rules! query {
+    ($db:expr, $method:ident, $ty:ty, $sql:expr $(, $arg:expr)* $(,)?) => {{
+        match $db {
+            ta_db::Database::Sqlite(pool) => sqlx::query_as::<_, $ty>($sql)$(.bind($arg))*.$method(pool).await,
+            ta_db::Database::Postgres(pool) => sqlx::query_as::<_, $ty>($sql)$(.bind($arg))*.$method(pool).await,
+        }
+    }};
+}
+
+mod access;
+mod bridge;
+mod edits;
+mod feed;
+mod push;
+mod socket;
+#[cfg(test)]
+mod tests;
+mod vapid;
+
+struct Settings {
+    mode: String,
+    contact: String,
+    keys: Option<(String, String)>,
+    configured: HashSet<String>,
+    display: Option<HashSet<i64>>,
+    origins: HashSet<String>,
+    proxy_header: String,
+    lifetime: Duration,
+    connections: usize,
+    subscriptions: usize,
+}
+
+impl Settings {
+    fn from_env() -> Self {
+        let var = |key| {
+            ta_config::environment::var(key)
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        };
+        let list = |key| {
+            var(key)
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect::<HashSet<_>>()
+        };
+        let mut configured = list("AUTH_PROXY_ADMIN_USERS");
+        if !var("VIEWER_USERNAME").is_empty() {
+            configured.insert(var("VIEWER_USERNAME"));
+        }
+        if var("ALLOW_ANONYMOUS_VIEWER").eq_ignore_ascii_case("true") {
+            configured.insert("anonymous".into());
+        }
+        if [
+            "OIDC_ISSUER",
+            "OIDC_CLIENT_ID",
+            "OIDC_CLIENT_SECRET",
+            "OIDC_REDIRECT_URI",
+        ]
+        .iter()
+        .all(|k| !var(k).is_empty())
+        {
+            configured.extend(list("OIDC_ADMIN_USERS"));
+        }
+        let keys = (var("VAPID_PRIVATE_KEY"), var("VAPID_PUBLIC_KEY"));
+        Self {
+            mode: match var("PUSH_NOTIFICATIONS").to_lowercase().as_str() {
+                "full" => "full",
+                "off" => "off",
+                _ => "basic",
+            }
+            .into(),
+            contact: ta_config::environment::var("VAPID_CONTACT")
+                .unwrap_or_else(|_| "mailto:admin@example.com".into()),
+            keys: (!keys.0.is_empty() && !keys.1.is_empty()).then_some(keys),
+            configured,
+            display: list("DISPLAY_CHAT_IDS")
+                .iter()
+                .map(|s| s.parse().ok())
+                .collect(),
+            origins: list("CORS_ORIGINS"),
+            proxy_header: var("AUTH_PROXY_HEADER"),
+            lifetime: Duration::from_secs(
+                var("AUTH_SESSION_DAYS")
+                    .parse::<u64>()
+                    .unwrap_or(30)
+                    .saturating_mul(86400),
+            ),
+            connections: var("MAX_WS_CONNECTIONS").parse().unwrap_or(200),
+            subscriptions: var("MAX_WS_SUBSCRIPTIONS_PER_CONNECTION")
+                .parse()
+                .unwrap_or(16),
+        }
+    }
+}
+
+struct App {
+    db: Database,
+    settings: Settings,
+    connections: Semaphore,
+    feeds: feed::Feeds,
+    push: push::Queue,
+    signing: OnceCell<Option<vapid::Keys>>,
+    display: OnceCell<HashSet<i64>>,
+}
+
+impl App {
+    fn new(db: Database, settings: Settings) -> Arc<Self> {
+        Arc::new(Self {
+            db,
+            connections: Semaphore::new(settings.connections.min(Semaphore::MAX_PERMITS)),
+            settings,
+            feeds: Default::default(),
+            push: Default::default(),
+            signing: OnceCell::new(),
+            display: OnceCell::new(),
+        })
+    }
+}
+
+/// Construct the three push endpoints and the updates socket. Only push
+/// configuration is public. In full mode the router starts a background
+/// delivery task on the current Tokio runtime. Dropping the router and its
+/// active connections releases the task.
+///
+/// Web Push is sent only for live `new_message` notifications. This router
+/// has no notification receiver, so it stores subscriptions but sends no
+/// pushes; `split_routes` connects the receiver.
+///
+/// Each chat feed watches the latest 256 messages and advances in pages
+/// during bursts. Changes to older rows and intermediate states between
+/// polls are outside the live window.
+pub fn router(db: Database) -> axum::Router {
+    let app = App::new(db, Settings::from_env());
+    if app.settings.mode == "full" {
+        push::start(&app);
+    }
+    routes(app)
+}
+
+fn routes(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/api/push/config", get(push::config))
+        .route("/api/push/subscribe", post(push::subscribe))
+        .route("/api/push/unsubscribe", post(push::unsubscribe))
+        .route("/ws/updates", get(socket::upgrade))
+        .with_state(app)
+}
+
+/// Share one subscription registry with the authenticated socket routes and
+/// the independently authenticated SQLite notification receiver. In full
+/// mode each live `new_message` notification also queues one Web Push.
+pub async fn split_routes(db: Database, file: &std::path::Path) -> (Router, Router, bool, Updates) {
+    let app = App::new(db, Settings::from_env());
+    if app.settings.mode == "full" {
+        push::start(&app);
+    }
+    let enabled = app.keys().await.is_some();
+    let updates = Updates(Arc::downgrade(&app));
+    (
+        routes(app.clone()),
+        bridge::routes(app, file),
+        enabled,
+        updates,
+    )
+}
+
+/// Share the same scoped delivery path with local transcript callbacks.
+pub struct Updates(std::sync::Weak<App>);
+
+impl Updates {
+    pub async fn transcript(
+        &self,
+        account: i64,
+        chat: i64,
+        message: Option<i64>,
+        transcript: i64,
+        status: &str,
+    ) -> sqlx::Result<()> {
+        let Some(app) = self.0.upgrade() else {
+            return Ok(());
+        };
+        bridge::deliver(
+            &app,
+            serde_json::json!({
+                "type":"transcript", "account_id":account, "chat_id":chat,
+                "data":{"message_id":message, "transcript_id":transcript, "status":status}
+            }),
+        )
+        .await
+    }
+}

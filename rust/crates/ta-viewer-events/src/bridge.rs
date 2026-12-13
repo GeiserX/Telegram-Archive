@@ -1,0 +1,134 @@
+use crate::{App, access::Chat};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{ConnectInfo, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use serde_json::{Value, json};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
+use subtle::ConstantTimeEq;
+use ta_db::Database;
+use ta_notify::realtime::{RealtimeListener, RealtimeNotifier, resolve_internal_push_secret};
+
+struct Bridge {
+    app: Arc<App>,
+    secret: Option<String>,
+    _listener: Option<RealtimeListener>,
+}
+
+pub(super) fn routes(app: Arc<App>, sqlite_path: &std::path::Path) -> Router {
+    app.feeds.attach_bridge();
+    let explicit = ta_config::environment::var("INTERNAL_PUSH_SECRET").ok();
+    let (secret, listener) = match &app.db {
+        Database::Postgres(pool) => {
+            let weak = Arc::downgrade(&app);
+            let listener =
+                RealtimeNotifier::postgres(pool.clone()).listen_ordered(move |payload| {
+                    let weak = weak.clone();
+                    async move {
+                        if let Some(app) = weak.upgrade() {
+                            // A blocked lookup must not stall the entire channel.
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(15),
+                                deliver(&app, payload),
+                            )
+                            .await;
+                        }
+                    }
+                });
+            (explicit.filter(|s| !s.is_empty()), Some(listener))
+        }
+        Database::Sqlite(_) => {
+            let url = ta_config::environment::var("DATABASE_URL")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("sqlite:///{}", sqlite_path.display()));
+            (
+                resolve_internal_push_secret(&url, explicit.as_deref()),
+                None,
+            )
+        }
+    };
+    Router::new()
+        .route("/internal/push", post(internal))
+        .with_state(Arc::new(Bridge {
+            app,
+            secret,
+            _listener: listener,
+        }))
+}
+
+async fn internal(
+    State(bridge): State<Arc<Bridge>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let ip = peer.ip().to_canonical();
+    let private = match ip {
+        IpAddr::V4(addr) => addr.is_private() || addr.is_link_local(),
+        IpAddr::V6(addr) => addr.is_unique_local() || addr.is_unicast_link_local(),
+    };
+    let forbidden =
+        |reason| (StatusCode::FORBIDDEN, Json(json!({"detail":reason}))).into_response();
+    if !ip.is_loopback() && !private {
+        return forbidden("Forbidden");
+    }
+    if let Some(expected) = &bridge.secret {
+        let auth = headers
+            .get("authorization")
+            .map_or(&[][..], |h| h.as_bytes());
+        if !bool::from(auth.ct_eq(format!("Bearer {expected}").as_bytes())) {
+            return forbidden("Forbidden");
+        }
+    } else if !ip.is_loopback() {
+        return forbidden("INTERNAL_PUSH_SECRET required");
+    }
+    if let Ok(payload @ Value::Object(_)) = serde_json::from_slice(&body)
+        && deliver(&bridge.app, payload).await.is_ok()
+    {
+        return Json(json!({"status":"ok"})).into_response();
+    }
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"status":"error","detail":"Internal push processing failed"})),
+    )
+        .into_response()
+}
+
+pub(super) async fn deliver(app: &App, payload: Value) -> sqlx::Result<()> {
+    let Some(id) = payload["chat_id"].as_i64() else {
+        return Ok(());
+    };
+    if !app.displayed(id).await? {
+        return Ok(());
+    }
+    let account = payload["account_id"].as_i64();
+    // Only a missing or null account can use legacy chat resolution.
+    if account.is_none() && !payload["account_id"].is_null() {
+        return Ok(());
+    }
+    let chats = query!(
+        &app.db,
+        fetch_all,
+        Chat,
+        "SELECT account_id,id,ref AS chat_ref FROM chats WHERE id=$1 AND (CAST($2 AS BIGINT) IS NULL OR account_id=$2) ORDER BY account_id LIMIT 2",
+        id,
+        account
+    )?;
+    // Unscoped legacy notifications cannot identify one of several copies.
+    if let [chat] = chats.as_slice()
+        && !chat.chat_ref.is_empty()
+        && let Some(event) = super::feed::incoming(chat, &payload)
+    {
+        super::push::notify(app, chat, &event);
+        app.feeds.publish(chat, event).await;
+    }
+    Ok(())
+}
