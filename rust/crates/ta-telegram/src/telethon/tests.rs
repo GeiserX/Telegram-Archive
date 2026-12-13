@@ -1780,8 +1780,14 @@ async fn firststart81_a_failed_discard_keeps_the_whole_store_and_never_deletes_b
     // Nothing moved and nothing was deleted by path: the whole store stays,
     // still usable, and every original is unchanged.
     assert!(dir.is_dir());
-    let (_, dcs, _, store) = native(&dir).await;
+    // The start armed a recovery guard for the empty head. The failed
+    // discard keeps it, so the first reopen rewinds the head to 1.
+    let (_, dcs, state, store) = native(&dir).await;
     assert_eq!(dcs[&2].auth_key, Some(key));
+    assert_eq!(
+        state.pts, 1,
+        "the failed discard dropped the recovery guard"
+    );
     drop(store);
     assert!(fs81_leftovers(&parent).is_empty());
     assert_eq!(fs81_tree_without(&parent, &["keep81"], &[]), before);
@@ -1830,12 +1836,16 @@ struct Fs81Mock {
     seen: std::sync::Arc<std::sync::Mutex<mock::Seen>>,
     stop: Option<std::sync::mpsc::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Gone once the mock thread has dropped its runtime and listener.
+    alive: std::sync::Weak<()>,
 }
 
 impl Fs81Mock {
     fn start(key: [u8; 256]) -> Self {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let token = std::sync::Arc::new(());
+        let alive = std::sync::Arc::downgrade(&token);
         let thread = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1848,11 +1858,13 @@ impl Fs81Mock {
                 let _ = tokio::task::spawn_blocking(move || stopped.recv()).await;
             });
             drop(runtime);
+            drop(token);
         });
         let (port, seen) = started_rx.recv().unwrap();
         Self {
             port,
             seen,
+            alive,
             stop: Some(stop),
             thread: Some(thread),
         }
@@ -1888,6 +1900,9 @@ struct Fs81Second {
 
 static FS81_SECOND: std::sync::Mutex<Vec<Fs81Second>> = std::sync::Mutex::new(Vec::new());
 
+/// A file only the second start's store has.
+const FS81_SECOND_MARK: &str = "fs81-second-start";
+
 /// Hook for AFTER_DISCARD: a second process with the right phone starts on
 /// its own thread and runtime while the first start holds the moved store,
 /// and the first start waits for it to finish.
@@ -1904,7 +1919,10 @@ fn fs81_second_start_inside_the_discard(store: &Path) {
             let account = crate::Account::resume(&store, crate::Options::new(1), "15550100")
                 .await
                 .map_err(|e| format!("{e:?}"))?;
-            account.shutdown().await.map_err(|e| format!("{e:?}"))
+            account.shutdown().await.map_err(|e| format!("{e:?}"))?;
+            // Both starts import the same key: mark the second one's store,
+            // so a cleanup that swaps the first one back in is seen.
+            fs::write(store.join(FS81_SECOND_MARK), b"second").map_err(|e| e.to_string())
         });
         Fs81Second { in_window, resumed }
     });
@@ -1947,6 +1965,10 @@ async fn firststart81_a_second_start_inside_the_discard_keeps_its_own_store() {
         // The first start's cleanup never removed the second start's store:
         // it is at its path, whole, with the key, and nothing else changed.
         assert!(dir.is_dir(), "round {round}");
+        assert!(
+            dir.join(FS81_SECOND_MARK).is_file(),
+            "round {round}: not the second store"
+        );
         let (_, dcs, _, _store) = native(&dir).await;
         assert_eq!(dcs[&2].auth_key, Some(key), "round {round}");
         assert!(fs81_leftovers(root.path()).is_empty(), "round {round}");
@@ -1956,10 +1978,12 @@ async fn firststart81_a_second_start_inside_the_discard_keeps_its_own_store() {
             "round {round}"
         );
         assert_eq!(seen.lock().unwrap().plain, 0, "round {round}");
-        // The mock's thread ended: nothing listens on its port any more.
+        // The mock's thread ended, and with it the runtime that held its
+        // listener. Checked without the port, which another test may reuse.
+        let alive = mock.alive.clone();
         drop(mock);
         assert!(
-            std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+            alive.upgrade().is_none(),
             "round {round}: the mock thread still serves"
         );
     }
