@@ -31,6 +31,7 @@ struct Viewer {
     transcripts: bool,
     attempts: i64,
     indexes: OnceCell<(bool, bool)>,
+    json_input_check: OnceCell<bool>,
     avatars: media::Avatars,
 }
 
@@ -57,6 +58,7 @@ pub fn router(db: Database) -> Router {
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(5),
         indexes: OnceCell::new(),
+        json_input_check: OnceCell::new(),
         avatars: media::Avatars::default(),
     };
     Router::new()
