@@ -1046,3 +1046,47 @@ async fn polling_distinguishes_message_content_from_metadata() {
     assert_eq!(events[0]["media"]["downloaded"], false);
     assert!(events[0]["media"]["url"].is_null());
 }
+
+// A database failure while loading the VAPID keys is retried on the
+// next call. A stored pair that does not match stays rejected.
+#[tokio::test]
+async fn vapid_key_load_retries_after_a_database_error() {
+    let (app, pool) = fixture().await;
+    sqlx::query("ALTER TABLE metadata RENAME TO metadata_away")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(app.keys().await.is_none());
+    sqlx::query("ALTER TABLE metadata_away RENAME TO metadata")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let public = app.keys().await.unwrap().public.clone();
+    let stored: String =
+        sqlx::query_scalar("SELECT value FROM metadata WHERE key='vapid_public_key'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, public);
+    assert!(
+        sqlx::query_scalar::<_, String>("SELECT value FROM metadata WHERE key='vapid_private_key'")
+            .fetch_one(&pool)
+            .await
+            .is_ok()
+    );
+
+    use p256::pkcs8::EncodePrivateKey;
+    let (app, pool) = fixture().await;
+    let pem = p256::SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng)
+        .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO metadata(key,value) VALUES('vapid_private_key',$1),('vapid_public_key','mismatch')",
+    )
+    .bind(pem.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(app.keys().await.is_none());
+    assert!(app.keys().await.is_none());
+}
