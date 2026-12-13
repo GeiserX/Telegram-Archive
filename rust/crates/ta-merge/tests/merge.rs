@@ -535,6 +535,58 @@ async fn plain_file_conflict_and_unusable_paths() {
 }
 
 #[tokio::test]
+async fn a_missing_source_file_never_adopts_another_target_file() {
+    let mut f = Fixture::new().await;
+    let dst = f.options.target_media.clone();
+    // Account 1's photo is missing in the source; the target holds another
+    // account's file at that path. Account 2's voice has no source file either,
+    // but the target file there has the stored hash.
+    write(f.media.join("other"), b"unrelated");
+    write(dst.join("-7/photo"), b"another account");
+    write(dst.join("14/voice"), b"voice");
+    write(dst.join("-7/123456789012.jpg"), b"telegram file");
+    let mut db = connect(&f.src).await;
+    sqlx::query("UPDATE media SET content_hash=$1 WHERE id='voice'")
+        .bind(format!("{:x}", Sha256::digest(b"voice")))
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    exec(
+        &f.src,
+        "UPDATE media_versions SET file_path='-7/123456789012.jpg'",
+    )
+    .await;
+    let report = f.dry_then_real().await;
+    assert_eq!(report.media_pending, 1);
+    assert!(format_report(&report).iter().any(|l| {
+        l.ends_with("queued for download (another file holds their path in the target): 1")
+    }));
+    assert_eq!(
+        f.number(
+            "SELECT count(*) FROM media WHERE id='photo' AND file_path IS NULL AND downloaded=0"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        f.text("SELECT file_path FROM media WHERE id='voice'").await,
+        "14/voice"
+    );
+    assert_eq!(
+        f.text("SELECT file_path FROM media_versions WHERE account_id=2")
+            .await,
+        "-7/123456789012.jpg"
+    );
+    assert_eq!(fs::read(dst.join("-7/photo")).unwrap(), b"another account");
+    // Without a source media folder every file is missing; the rule still holds.
+    let mut f = Fixture::new().await;
+    write(f.options.target_media.join("-7/photo"), b"another account");
+    f.options.source_media = None;
+    assert_eq!(f.dry_then_real().await.media_pending, 1);
+}
+
+#[tokio::test]
 async fn retry_does_not_reuse_old_bytes_when_the_source_hash_is_stale() {
     let mut f = Fixture::new().await;
     let copied = f.options.target_media.join("-7/photo");
