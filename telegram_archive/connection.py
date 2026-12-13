@@ -213,6 +213,30 @@ def copy_live_session(source: str, target: str) -> None:
             os.close(dir_fd)
 
 
+async def _copy_live_session_in_thread(source: str, target: str) -> None:
+    """``copy_live_session`` in a worker thread, awaited to its end even if cancelled.
+
+    The copy can wait up to ``COPY_LOCK_WAIT_SECONDS`` for a lock on the
+    session. On the event-loop thread that wait would stop every other task of
+    the loop: the listeners, the keepalive, the other accounts. A thread cannot
+    be stopped, so a cancelled caller still waits for the copy to end before
+    the cancellation goes on. The caller holds ``_connect_lock``, and no other
+    task may touch the session files while the copy runs.
+    """
+    worker = asyncio.get_running_loop().run_in_executor(None, copy_live_session, source, target)
+    cancelled = None
+    while not worker.done():
+        try:
+            await asyncio.wait([worker])
+        except asyncio.CancelledError as e:
+            cancelled = e
+    if cancelled is not None:
+        if not worker.cancelled() and worker.exception() is not None:
+            logger.warning("A session copy failed after its caller was cancelled: %s", worker.exception())
+        raise cancelled
+    worker.result()
+
+
 class TelegramConnection:
     """
     Manages a single shared Telegram client connection.
@@ -366,7 +390,7 @@ class TelegramConnection:
 
         # Tier 2: snapshot the current state before TelegramClient can modify it.
         if self._session_has_auth(session_file):
-            copy_live_session(session_file, snapshot_file)
+            await _copy_live_session_in_thread(session_file, snapshot_file)
 
         # Revive the SAME client object whenever we still have one. Callers hold
         # `connection.client` across long awaits — a backup keeps the client it
@@ -435,7 +459,7 @@ class TelegramConnection:
                 self._client.session._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         except Exception:
             pass
-        copy_live_session(session_file, golden_file)
+        await _copy_live_session_in_thread(session_file, golden_file)
 
         # Deliberately anonymous: the account's name and phone are PII and must
         # not reach the logs (the same rule that keeps chat ids and message text

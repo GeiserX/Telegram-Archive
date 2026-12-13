@@ -4,6 +4,7 @@ The running client keeps its Telethon session open in WAL mode, so a plain file
 copy loses data in two ways. These tests cover both, with synthetic data only.
 """
 
+import asyncio
 import faulthandler
 import os
 import shutil
@@ -14,6 +15,8 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -236,6 +239,112 @@ def test_a_read_only_session_is_still_copied(tmp_path):
         assert [name for name in os.listdir(tmp_path) if name.endswith(".tmp")] == []
     finally:
         holder.close()
+
+
+# The lock on the session in the two tests below is let go this long after the
+# connect starts. Long enough for a blocked event loop to show, short for CI.
+LOCK_HELD_SECONDS = 1.0
+
+
+def _locked_session_connection(tmp_path, on_release=lambda: None):
+    """A TelegramConnection whose session an exclusive writer holds for LOCK_HELD_SECONDS.
+
+    The writer uses rollback-journal mode, where it blocks every reader, so the
+    first copy in connect() waits for it. Returns the connection, the timer that
+    ends the lock, and an Event that is set when the lock ends. ``on_release``
+    runs in the timer thread right after the lock ends.
+    """
+    live = str(tmp_path / "account.session")
+    holder = sqlite3.connect(live, isolation_level=None, check_same_thread=False)
+    holder.execute("CREATE TABLE sessions (dc_id INTEGER PRIMARY KEY, auth_key BLOB)")
+    holder.execute("INSERT INTO sessions VALUES (2, ?)", (FAKE_KEY,))
+    holder.execute("BEGIN EXCLUSIVE")
+    released = threading.Event()
+
+    def release():
+        holder.execute("ROLLBACK")
+        holder.close()
+        on_release()
+        released.set()
+
+    account = MagicMock()
+    account.session_path = str(tmp_path / "account")
+    config = MagicMock()
+    config.get_telegram_client_kwargs.return_value = {}
+    conn = connection.TelegramConnection(config, account=account)
+    return conn, threading.Timer(LOCK_HELD_SECONDS, release), released
+
+
+def _authorized_client():
+    client = AsyncMock()
+    client.is_user_authorized = AsyncMock(return_value=True)
+    client.get_me = AsyncMock(return_value=MagicMock())
+    client.session = MagicMock()
+    client.session._conn = None
+    return client
+
+
+def _connect_patches():
+    return (
+        patch("telegram_archive.connection.TelegramClient", return_value=_authorized_client()),
+        patch("telegram_archive.connection.hold_session_lock_for"),
+        # The pre-check reads the session and would itself wait for the lock.
+        patch.object(connection.TelegramConnection, "_session_has_auth", return_value=True),
+    )
+
+
+async def test_the_event_loop_keeps_running_while_a_copy_waits_for_a_lock(tmp_path):
+    ticks = 0
+    ticks_at_release = []
+    conn, unlock, released = _locked_session_connection(tmp_path, lambda: ticks_at_release.append(ticks))
+
+    async def ticker():
+        nonlocal ticks
+        while True:
+            ticks += 1
+            await asyncio.sleep(0.02)
+
+    p1, p2, p3 = _connect_patches()
+    with p1, p2, p3:
+        ticking = asyncio.create_task(ticker())
+        await asyncio.sleep(0)
+        started = ticks
+        unlock.start()
+        try:
+            await conn.connect()
+        finally:
+            unlock.join()  # never leave the lock held: a waiting copy would sit out its full wait
+            ticking.cancel()
+
+    assert released.is_set()
+    assert _rows(str(tmp_path / "account.session.bak")) == [(2, FAKE_KEY)]
+    # About LOCK_HELD_SECONDS / 0.02 = 50 ticks when the loop runs. A copy on
+    # the loop thread stops the ticker for the whole wait.
+    assert ticks_at_release[0] - started >= 10
+
+
+async def test_a_cancelled_connect_holds_its_lock_until_the_copy_ends(tmp_path):
+    conn, unlock, released = _locked_session_connection(tmp_path)
+    p1, p2, p3 = _connect_patches()
+    with p1, p2, p3:
+        unlock.start()
+        try:
+            connecting = asyncio.create_task(conn.connect())
+            # Let the connect reach the copy, which now waits for the lock.
+            deadline = time.monotonic() + LOCK_HELD_SECONDS / 2
+            while not conn._connect_lock.locked() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.2)
+            assert not released.is_set()
+            connecting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await connecting
+            # The copy thread could not be stopped, so the cancellation waited for it.
+            assert released.is_set()
+            assert not conn._connect_lock.locked()
+        finally:
+            unlock.join()  # never leave the lock held: a waiting copy would sit out its full wait
+    assert [name for name in os.listdir(tmp_path) if name.endswith(".tmp")] == []
 
 
 def _link_file(link, target):
