@@ -265,6 +265,21 @@ async fn sqlite_transcript_stream_looks_owners_up_by_key() {
             .any(|step| step.starts_with("SCAN media") || step.contains("AUTOMATIC")),
         "{plan:#?}"
     );
+    // The duplicate check finds a lower copy from the message, as 9.x does,
+    // not by reading every done transcript for each row.
+    for step in [
+        "SEARCH o USING INDEX idx_media_message (message_id=? AND chat_id=?)",
+        "SEARCH t USING INDEX ix_media_transcripts_account_media (account_id=? AND media_id=?)",
+    ] {
+        assert!(plan.iter().any(|s| s == step), "{step} {plan:#?}");
+    }
+    assert_eq!(
+        plan.iter()
+            .filter(|s| s.contains("ix_media_transcripts_status"))
+            .count(),
+        2,
+        "{plan:#?}"
+    );
 }
 
 // A deep page bounds the same index at the cursor, so SQLite seeks to it

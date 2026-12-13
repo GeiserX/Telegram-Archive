@@ -240,7 +240,9 @@ impl Event {
 // timestamp; that exact expression on the table's own column is what the
 // change indexes cover, so the newest page reads the index instead of sorting
 // the whole stream.
-fn source(db: &Database, kind: Kind) -> String {
+// `lower` builds the rows the duplicate check reads for a lower copy of an
+// event, which it looks up by message.
+fn source(db: &Database, kind: Kind, lower: bool) -> String {
     let sqlite = matches!(db, Database::Sqlite(_));
     macro_rules! at {
         ($column:literal) => {
@@ -272,23 +274,44 @@ fn source(db: &Database, kind: Kind) -> String {
         // owner by primary key. A join against the union of both tables made
         // SQLite read every media row to index the union first.
         Kind::Transcript => {
-            let owner = |table: &str, id: &str, current: u8| {
+            let owner = |id: &str, current: u8, join: &str| {
                 format!(
                     "SELECT t.account_id, o.chat_id, o.message_id, t.completed_at AS observed,
                     {} AS event_at,
                     t.id AS k0, o.chat_id AS k1, o.message_id AS k2, t.text AS detail,
                     t.language, NULL AS emoji, NULL AS previous_count, NULL AS count,
                     {current} AS is_current
-                    FROM media_transcripts t JOIN {table} o
+                    {join}
                       ON o.account_id=t.account_id AND o.{id}=t.media_id
                     WHERE t.status='done' AND t.completed_at IS NOT NULL",
                     at!("t.completed_at")
                 )
             };
+            if lower {
+                // A lower copy counts only as current media (`identity`), so
+                // only `media` is read, from the message: idx_media_message,
+                // then the transcript by (account_id, media_id), as 9.x does.
+                // Without statistics SQLite would start from every done
+                // transcript; CROSS JOIN keeps `media` outer. PostgreSQL has
+                // no CROSS JOIN ... ON and plans from its own statistics.
+                return owner(
+                    "id",
+                    1,
+                    if sqlite {
+                        "FROM media o CROSS JOIN media_transcripts t"
+                    } else {
+                        "FROM media o JOIN media_transcripts t"
+                    },
+                );
+            }
             format!(
                 "{} UNION ALL {}",
-                owner("media", "id", 1),
-                owner("media_versions", "media_id", 0)
+                owner("id", 1, "FROM media_transcripts t JOIN media o"),
+                owner(
+                    "media_id",
+                    0,
+                    "FROM media_transcripts t JOIN media_versions o"
+                )
             )
         }
         Kind::Reaction => format!(
@@ -332,19 +355,29 @@ pub(crate) fn stream_sql(db: &Database, kind: Kind, after: bool) -> String {
         Kind::Edited => ("m.text", "e.detail"),
         _ => ("m.text", "NULL"),
     };
-    format!("WITH visible AS NOT MATERIALIZED ({}),
-        events AS NOT MATERIALIZED (
-            SELECT src.* FROM ({}) src
-        ),
-        eligible AS NOT MATERIALIZED (
+    // The duplicate check reads `lower_copies` with the same chat, filter and
+    // window rules as `eligible`, from rows it can look up by message.
+    let eligible = |name: &str, rows: &str| {
+        format!(
+            "{name} AS NOT MATERIALIZED (
             SELECT s.*, c.ref AS chat_ref, c.type AS chat_type,
                    c.title, c.first_name, c.last_name, c.username
-            FROM events s JOIN visible c ON c.account_id=s.account_id AND c.id=s.chat_id
+            FROM ({rows}) s JOIN visible c ON c.account_id=s.account_id AND c.id=s.chat_id
             WHERE (CAST($4 AS BIGINT) IS NULL OR
                 (s.chat_id=$4 AND ((CAST($5 AS BIGINT) IS NULL AND c.type<>'private') OR s.account_id=$5)))
               AND ($6 IS NULL OR s.event_at >= $6)
               AND ($7 IS NULL OR s.event_at < $7)
+        )"
         )
+    };
+    let events = eligible("eligible", "SELECT * FROM events");
+    let lower = eligible("lower_copies", &source(db, kind, true));
+    format!("WITH visible AS NOT MATERIALIZED ({}),
+        events AS NOT MATERIALIZED (
+            SELECT src.* FROM ({}) src
+        ),
+        {events},
+        {lower}
         SELECT e.event_at AS at, CAST(e.k0 AS BIGINT) AS k0, CAST(e.k1 AS BIGINT) AS k1,
                CAST(e.k2 AS BIGINT) AS k2, e.message_id, m.sender_name, e.chat_ref, e.chat_type,
                e.title, e.first_name, e.last_name, e.username, {body} AS body,
@@ -353,7 +386,7 @@ pub(crate) fn stream_sql(db: &Database, kind: Kind, after: bool) -> String {
         FROM eligible e JOIN messages m
           ON m.account_id=e.account_id AND m.chat_id=e.chat_id AND m.id=e.message_id
         WHERE (e.chat_type='private' OR NOT EXISTS (
-            SELECT 1 FROM eligible lo
+            SELECT 1 FROM lower_copies lo
             WHERE lo.chat_type<>'private' AND lo.account_id<e.account_id
               AND lo.chat_id=e.chat_id AND lo.message_id=e.message_id AND {}
         ))
@@ -361,7 +394,7 @@ pub(crate) fn stream_sql(db: &Database, kind: Kind, after: bool) -> String {
             (CAST($9 AS BIGINT)>0 OR ($9=0 AND (e.k0,e.k1,e.k2) < ($10,$11,$12)))))
         {bound}
         ORDER BY e.event_at DESC, e.k0 DESC, e.k1 DESC, e.k2 DESC LIMIT $13",
-        visible_sql(db), source(db, kind), identity(db,kind))
+        visible_sql(db), source(db, kind, false), identity(db,kind))
 }
 
 async fn stream(db: &Database, filter: &Filter, kind: Kind) -> Result<Vec<Event>> {
