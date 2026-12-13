@@ -191,9 +191,12 @@ def copy_live_session(source: str, target: str) -> None:
                 dst.close()
         finally:
             src.close()
-        # Same metadata as shutil.copy2 gave the target: mode bits and times.
-        shutil.copystat(source, tmp)
+        # Open before copystat: a read-only source (mode 0400) makes the copy
+        # read-only too, and then it could no longer be opened for writing.
+        # Windows needs write access to flush a file.
         with open(tmp, "rb+") as f:
+            # Same metadata as shutil.copy2 gave the target: mode bits and times.
+            shutil.copystat(source, tmp)
             os.fsync(f.fileno())
         os.replace(tmp, target)
     except BaseException:

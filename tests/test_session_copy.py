@@ -216,6 +216,28 @@ def test_a_session_locked_longer_than_the_wait_fails_instead_of_hanging(tmp_path
     assert [name for name in os.listdir(tmp_path) if name.endswith(".tmp")] == []
 
 
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0,
+    reason="Windows has no 0400 mode bits, and root opens a read-only file for writing anyway",
+)
+def test_a_read_only_session_is_still_copied(tmp_path):
+    # The running client keeps writing a session whose mode became 0400. The
+    # copy gets the same mode, and must still be written and flushed.
+    live = str(tmp_path / "account.session")
+    holder = _make_live_session(live)
+    try:
+        os.chmod(live, 0o400)
+        target = str(tmp_path / "account.session.bak")
+
+        copy_live_session(live, target)
+
+        assert _rows(target) == [(2, FAKE_KEY)]
+        assert stat.S_IMODE(os.stat(target).st_mode) == 0o400
+        assert [name for name in os.listdir(tmp_path) if name.endswith(".tmp")] == []
+    finally:
+        holder.close()
+
+
 def _link_file(link, target):
     """A file symlink; on Windows without the symlink right, a hard link."""
     try:
