@@ -136,7 +136,7 @@ pub(super) async fn issue(db: &Database, key: &str, login: Login<'_>) -> Result<
                     let (label, accounts, refs, legacy, no_download) = row.ok_or(Failure::TOKEN)?;
                     let label = label.filter(|v| !v.is_empty()).unwrap_or_else(|| format!("token:{id}"));
                     let mut user = Identity::viewer(
-                        &format!("token:{label}"), (accounts, refs, Some(legacy), no_download)
+                        &share_username(&label), (accounts, refs, Some(legacy), no_download)
                     );
                     user.role = "token";
                     (user, Some(id))
@@ -259,6 +259,12 @@ pub(super) async fn session(
         }
     }
     Ok(user)
+}
+
+/// The session username of a share link. `viewer_sessions.username` holds
+/// 255 characters, so a long label is cut to fit, counting characters.
+pub(super) fn share_username(label: &str) -> String {
+    format!("token:{label}").chars().take(255).collect()
 }
 
 pub(super) async fn remove(db: &Database, key: &str) -> Result<Option<(String, String)>, Error> {

@@ -592,4 +592,26 @@ async fn offline_master_is_checked_against_its_lifetime_after_the_lookup() {
     assert!(auth.offline_master("kept", 0.0).err() == Some(Failure::DENIED));
 }
 
+#[tokio::test]
+async fn long_share_labels_mint_a_username_that_fits() {
+    let db = memory().await;
+    execute!(&db,"INSERT INTO viewer_tokens(token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs)
+        VALUES ('ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263',
+        'é' || substr(hex(zeroblob(200)),1,299),'operator','[]','[\"room\"]')");
+    let a = app(&db, config());
+    let reply = request(&a, "/auth/token", SHARE, &[], 200).await;
+    let name = reply.body["username"].as_str().unwrap();
+    assert_eq!(name.chars().count(), 255);
+    assert!(name.starts_with("token:é0000"));
+    assert_eq!(
+        count!(
+            &db,
+            "SELECT COUNT(*) FROM viewer_sessions WHERE length(username)=255 AND source_token_id=1"
+        ),
+        1
+    );
+    let cookie = reply.cookie();
+    request(&a, "/private", "", &[("cookie", &cookie)], 200).await;
+}
+
 mod sso;
