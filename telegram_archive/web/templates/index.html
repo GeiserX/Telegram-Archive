@@ -12849,8 +12849,9 @@
                 // v6.2.0: Navigate back from topics view to parent chat list (pops all topic-related entries)
                 const navigateBackToChats = () => {
                     // Leaving a linked forum's topic list abandons the link, or its
-                    // topic lookup would reopen the topic when it answers.
-                    if (pendingLink) noteViewPick()
+                    // topic lookup would reopen the topic when it answers, and a
+                    // refresh would reopen a link kept for a retry.
+                    if (linkHistory === 'held') noteViewPick()
                     while (navStack.value.length > 1) {
                         const top = navStack.value[navStack.value.length - 1]
                         if (top.type === 'topics' || (top.type === 'chat' && top.topicId)) {
@@ -14400,7 +14401,7 @@
 
                 // Remove link fields from the address bar, keeping everything else.
                 const dropLinkParams = (...names) => {
-                    if (names.includes('chat')) linkParamsDropped = true
+                    if (names.includes('chat')) linkHistory = 'dropped'
                     const url = new URL(location.href)
                     for (const name of names) url.searchParams.delete(name)
                     history.replaceState(history.state, '', url)
@@ -14408,9 +14409,12 @@
                 // The shared link being opened ({ chatRef, messageId }), or null. The
                 // reader picking a chat or a topic abandons it at once.
                 let pendingLink = null
-                // Set once the link left the address bar: popstate keeps it out of
-                // every entry after that, the one under the Back guard included.
-                let linkParamsDropped = false
+                // Where the shared link stands in the browser history. 'held': the
+                // address bar, or the entry under the Back guard, still holds it,
+                // while it loads or after a failure kept it for a retry. 'dropped':
+                // it left the address bar, and popstate keeps it out of every entry
+                // after that, the one under the Back guard included. null: no link.
+                let linkHistory = null
                 // True only while the link itself calls selectChat or selectTopic.
                 let linkPicking = false
 
@@ -14434,12 +14438,11 @@
                     jumpTarget.value = null
                     stopHoldingJumpTarget()
                     if (linkPicking) return
-                    // The guard entry of a link still loading holds no link, but the
-                    // entry under it does: mark the link dropped for popstate too.
-                    const leftLink = pendingLink !== null
+                    // The guard entry of a held link holds no link, but the entry
+                    // under it does: mark the link dropped for popstate too.
                     pendingLink = null
                     const params = new URL(location.href).searchParams
-                    if (leftLink || params.has('chat') || params.has('msg')) dropLinkParams('chat', 'msg')
+                    if (linkHistory === 'held' || params.has('chat') || params.has('msg')) dropLinkParams('chat', 'msg')
                     // The link left the URL, so the Back guard no longer waits for it.
                     if (appGuardSuppressed) {
                         appGuardSuppressed = false
@@ -14484,6 +14487,7 @@
                     console.log('[Link] Opening a linked chat')
                     const link = { chatRef, messageId }
                     pendingLink = link
+                    linkHistory = 'held'
                     const current = () => pendingLink === link
                     // Once the linked chat is on screen, the first Back must close it,
                     // even while its messages still load. The guard entry leaves the
@@ -23679,7 +23683,7 @@
                     // A shared link the reader left stays out of the address bar.
                     // The entry under the guard still holds ?chat= when the link
                     // was left on the guard entry, and a re-armed guard copies it.
-                    if (linkParamsDropped) {
+                    if (linkHistory === 'dropped') {
                         const params = new URL(location.href).searchParams
                         if (params.has('chat') || params.has('msg')) dropLinkParams('chat', 'msg')
                     }

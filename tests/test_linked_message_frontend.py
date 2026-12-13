@@ -1088,10 +1088,41 @@ const chatSearchPanelOn = () => messageFilterOn()
             "WINDOW_MS = 30",
             "const link = openLinkedMessage()\nawait sleep(10)\n"
             + "location = new URL('https://archive.example/?keep=1#frag')  // the guard entry\n"
-            + "await selectChat(CHATS.other)\nawait link\nSEEN.dropped = linkParamsDropped",
+            + "await selectChat(CHATS.other)\nawait link\nSEEN.dropped = linkHistory === 'dropped'",
         )
         self.assertEqual(out["seen"], {"dropped": True})
         self.assertEqual(out["chat"], "other")
+
+    def test_leaving_a_link_kept_for_a_retry_from_its_clean_guard_entry_marks_it_dropped(self) -> None:
+        # The link failed on the way and stays for a retry: its window (or the
+        # forum's topic lookup) and the missing-message probe both fail, so the
+        # request ends with the link still on the entry under the Back guard.
+        # Leaving from the clean guard entry (the header Back, or the topic
+        # list's Back) must still mark it dropped, or Back lands on the link
+        # entry and a refresh reopens it.
+        for name, url, setup, leave in (
+            (
+                "header Back on a chat",
+                "?chat=target&msg=42&keep=1#frag",
+                "WINDOW = () => ({ ok: false, status: 500 })\nPROBE = () => ({ ok: false, status: 502 })",
+                "closeChat()",
+            ),
+            (
+                "topic list Back on a forum",
+                "?chat=forum&msg=42&keep=1#frag",
+                "PROBE = () => ({ ok: false, status: 502 })",
+                "navigateBackToChats()",
+            ),
+        ):
+            with self.subTest(name):
+                out = self._run(
+                    f"location = new URL('https://archive.example/{url}')\n{setup}",
+                    "await openLinkedMessage()\nSEEN.kept = location.search\n"
+                    + "location = new URL('https://archive.example/?keep=1#frag')  // the guard entry\n"
+                    + f"{leave}\nSEEN.dropped = linkHistory === 'dropped'",
+                )
+                self.assertEqual(out["seen"], {"kept": url.split("#")[0], "dropped": True})
+                self.assertEqual(out["url"], "?keep=1#frag")
 
     def test_leaving_a_linked_forum_topic_list_abandons_the_link(self) -> None:
         # The topic-list header's Back while the forum lookup still runs: the

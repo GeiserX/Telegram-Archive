@@ -1935,6 +1935,7 @@ const messageHighlight = ref(null);
 const jumpTarget = ref(null);
 let viewPickSeq = 0;
 let pendingLink = null;
+let linkHistory = null;
 let linkPicking = false;
 const appGuardSuppressed = false;
 const stopHoldingJumpTarget = () => {};
