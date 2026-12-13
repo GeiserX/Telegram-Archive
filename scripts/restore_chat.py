@@ -58,6 +58,7 @@ from telethon import TelegramClient
 from telethon.errors import FloodWaitError, SlowModeWaitError
 
 from telegram_archive.config import build_telegram_client_kwargs
+from telegram_archive.session_lock import hold_session_locks_or_exit
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 # Telethon logs the connect address at INFO; with MTProxy that is the proxy host.
@@ -87,6 +88,7 @@ async def get_telegram_client():
         session_dir = os.getenv("SESSION_DIR", "/data/session")
         session_path = os.path.join(session_dir, session_name)
 
+    hold_session_locks_or_exit([session_path])
     client = TelegramClient(session_path, int(api_id), api_hash, **build_telegram_client_kwargs())
     await client.connect()
 

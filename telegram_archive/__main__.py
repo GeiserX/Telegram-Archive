@@ -664,6 +664,7 @@ async def run_list_chats(args) -> int:
 async def run_fill_gaps_cmd(args) -> int:
     """Run fill-gaps command."""
     from .config import Config, setup_logging
+    from .session_lock import hold_session_locks_or_exit
     from .telegram_backup import run_fill_gaps
 
     try:
@@ -671,6 +672,7 @@ async def run_fill_gaps_cmd(args) -> int:
         if args.threshold is not None:
             config.gap_threshold = args.threshold
         setup_logging(config)
+        hold_session_locks_or_exit(account.session_path for account in config.accounts)
         config.log_summary()
 
         summary = await run_fill_gaps(config, chat_id=args.chat_id)
@@ -801,11 +803,13 @@ def run_merge(args) -> int:
 def run_reclassify_round_videos(args) -> int:
     """Ask Telegram which archived videos are round, and re-type those rows."""
     from .config import Config, setup_logging
+    from .session_lock import hold_session_locks_or_exit
     from .telegram_backup import run_reclassify_round_videos as reclassify
 
     try:
         config = Config()
         setup_logging(config)
+        hold_session_locks_or_exit(account.session_path for account in config.accounts)
         config.log_summary()
         summary = asyncio.run(reclassify(config, chat_id=args.chat_id, dry_run=args.dry_run))
     except Exception as e:
@@ -825,11 +829,13 @@ def run_reclassify_round_videos(args) -> int:
 def run_backfill_details(args) -> int:
     """Re-read old messages and add the payload or edit flag older releases did not keep."""
     from .config import Config, setup_logging
+    from .session_lock import hold_session_locks_or_exit
     from .telegram_backup import run_backfill_details as backfill
 
     try:
         config = Config()
         setup_logging(config)
+        hold_session_locks_or_exit(account.session_path for account in config.accounts)
         config.log_summary()
         summary = asyncio.run(backfill(config, chat_id=args.chat_id, apply=args.apply))
     except Exception as e:
@@ -889,7 +895,9 @@ def run_backfill_topics(args) -> int:
     os.environ["VERIFY_MEDIA"] = "false"
     os.environ["CHAT_IDS"] = str(args.chat_id)
 
+    from .config import Config
     from .db import create_adapter
+    from .session_lock import hold_session_locks_or_exit
 
     async def _reset_cursor() -> int:
         db = await create_adapter()
@@ -899,6 +907,8 @@ def run_backfill_topics(args) -> int:
             await db.close()
 
     try:
+        # Before the cursor reset, so nothing changes beside a running backup.
+        hold_session_locks_or_exit(account.session_path for account in Config().accounts)
         known_chat_rows = asyncio.run(_reset_cursor())
     except Exception as e:
         print(f"Topic backfill failed: {e}", file=sys.stderr)

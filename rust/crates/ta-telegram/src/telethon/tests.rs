@@ -1016,6 +1016,8 @@ mod mock {
 
     #[derive(Default)]
     pub(super) struct Seen {
+        /// TCP connections accepted, counted before any byte is read.
+        pub connections: usize,
         pub key_ids: Vec<u64>,
         /// Unencrypted packets: a client would send these to create a new key.
         pub plain: usize,
@@ -1038,6 +1040,7 @@ mod mock {
         let shared = seen.clone();
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
+                shared.lock().unwrap().connections += 1;
                 tokio::spawn(serve(socket, key, reply.clone(), shared.clone()));
             }
         });
@@ -1407,4 +1410,621 @@ async fn an_imported_session_resumes_against_a_data_center_that_knows_only_its_k
         Err(Error::Unauthorized)
     ));
     assert_eq!(seen.lock().unwrap().plain, 0);
+}
+
+// ---- firststart81: first start against a WAL-only 9.x writer, a wrong
+// phone with a failed discard, and a second start inside the discard ----
+// Synthetic data only: random keys, the loopback mock data center above, and
+// placeholder phones from the 555-01xx fiction range.
+
+type Fs81Entry = (PathBuf, Option<Vec<u8>>, std::time::SystemTime);
+
+/// Every entry under `root`, recursively: (relative path, bytes or None for a
+/// directory, mtime). Detects any created, removed or modified file.
+fn fs81_tree(root: &Path) -> Vec<Fs81Entry> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<Fs81Entry>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = path.symlink_metadata().unwrap();
+            let rel = path.strip_prefix(base).unwrap().to_owned();
+            if meta.is_dir() {
+                out.push((rel, None, meta.modified().unwrap()));
+                walk(base, &path, out);
+            } else {
+                out.push((
+                    rel,
+                    Some(fs::read(&path).unwrap()),
+                    meta.modified().unwrap(),
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// The tree without the entries under `skip` (component-wise, so the store
+/// `acct` is dropped but the Telethon file `acct.session` is kept) and
+/// without the named files.
+fn fs81_tree_without(root: &Path, skip: &[&str], files: &[&str]) -> Vec<Fs81Entry> {
+    fs81_tree(root)
+        .into_iter()
+        .filter(|(p, ..)| !skip.iter().any(|s| p.starts_with(Path::new(s))))
+        .filter(|(p, ..)| !files.iter().any(|f| p.as_path() == Path::new(f)))
+        .collect()
+}
+
+fn fs81_leftovers(root: &Path) -> Vec<PathBuf> {
+    fs81_tree(root)
+        .into_iter()
+        .map(|(p, ..)| p)
+        .filter(|p| {
+            p.components().any(|c| {
+                c.as_os_str()
+                    .to_string_lossy()
+                    .starts_with(".ta-telethon-import-")
+            })
+        })
+        .collect()
+}
+
+/// Files a first start must never touch: a 9.x snapshot, an unrelated file
+/// and another account's directory, all beside the session.
+fn fs81_sentinels(parent: &Path, dir: &Path) {
+    let [_, _, bak] = telethon_files(dir);
+    fs::write(&bak, b"FS81-SENTINEL bak backup").unwrap();
+    fs::write(parent.join("unrelated.txt"), b"FS81-SENTINEL unrelated").unwrap();
+    fs::create_dir(parent.join("other-account")).unwrap();
+    fs::write(
+        parent.join("other-account").join("data"),
+        b"FS81-SENTINEL other",
+    )
+    .unwrap();
+}
+
+/// A valid, importable 9.x backup with another key: an import that fell back
+/// to it would publish a store with the wrong key.
+async fn fs81_other_backup(dir: &Path, port: u16) {
+    let [_, golden, _] = telethon_files(dir);
+    telethon(
+        &golden,
+        Fixture {
+            version: 8,
+            dc: 2,
+            address: "127.0.0.1",
+            port: port.into(),
+            key: &random_key(),
+        },
+    )
+    .await
+    .close()
+    .await
+    .unwrap();
+}
+
+/// No TCP connection reached the mock, not just no complete packet. The
+/// pause lets the mock accept a connection already on its way.
+async fn fs81_assert_no_network(seen: &std::sync::Mutex<mock::Seen>) {
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.connections, 0, "a connection was opened");
+    assert!(seen.key_ids.is_empty(), "{:?}", seen.key_ids);
+    assert_eq!(seen.plain, 0);
+    assert!(seen.requests.is_empty(), "{:x?}", seen.requests);
+}
+
+// A running 9.x in WAL mode, as 9.x sets it: one open SQLite connection on its
+// own thread, with automatic checkpoints off so every commit lands in `-wal`
+// and the main file keeps its bytes and mtime.
+static FS81_WRITER: std::sync::Mutex<
+    Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+> = std::sync::Mutex::new(None);
+thread_local! {
+    /// Commits made by the DURING_COPY hook on this test's thread.
+    static FS81_COMMITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Hook for DURING_COPY: the writer commits one transaction while the import
+/// is between copying the main file and copying its log.
+fn fs81_commit_to_wal(path: &Path) {
+    if path.extension().is_some_and(|e| e == "session") {
+        let writer = FS81_WRITER.lock().unwrap();
+        let (go, done) = writer.as_ref().expect("writer running");
+        go.send(()).unwrap();
+        done.recv().unwrap();
+        FS81_COMMITS.with(|n| n.set(n.get() + 1));
+    }
+}
+
+/// Start the writer on `live` and wait until it holds the key in WAL mode.
+/// Dropping the channel in FS81_WRITER stops it: the connection closes,
+/// SQLite checkpoints and removes the log, as when 9.x stops.
+fn fs81_start_writer(live: PathBuf, port: u16, key: [u8; 256]) -> std::thread::JoinHandle<()> {
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let mut db = connect(&live).await;
+            sqlx::raw_sql("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+                .execute(&mut db)
+                .await
+                .unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(ddl(8)))
+                .execute(&mut db)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO sessions VALUES (2, '127.0.0.1', ?, ?, NULL, x'')")
+                .bind(i64::from(port))
+                .bind(&key[..])
+                .execute(&mut db)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO update_state VALUES (0, 40, 3, 1700000000, 4)")
+                .execute(&mut db)
+                .await
+                .unwrap();
+            done_tx.send(()).unwrap();
+            // Each commit is what 9.x does when it saves its update state.
+            while go_rx.recv().is_ok() {
+                sqlx::query("UPDATE update_state SET pts = pts + 1 WHERE id = 0")
+                    .execute(&mut db)
+                    .await
+                    .unwrap();
+                done_tx.send(()).unwrap();
+            }
+            db.close().await.unwrap();
+        });
+    });
+    done_rx.recv().unwrap();
+    *FS81_WRITER.lock().unwrap() = Some((go_tx, done_rx));
+    thread
+}
+
+#[tokio::test]
+async fn firststart81_a_writer_that_changes_only_the_wal_stops_the_first_start() {
+    let root = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let (port, seen) = mock::start(key, mock::Reply::Authorized { phone: "15550100" }).await;
+    let dir = root.path().join("wal81");
+    let [live, ..] = telethon_files(&dir);
+    let wal = PathBuf::from(format!("{}-wal", live.display()));
+    fs81_sentinels(root.path(), &dir);
+    fs81_other_backup(&dir, port).await;
+    let writer = fs81_start_writer(live.clone(), port, key);
+    // The key and the account head are only in the log so far.
+    assert!(wal.is_file());
+    let (main_bytes, main_mtime) = (
+        fs::read(&live).unwrap(),
+        fs::metadata(&live).unwrap().modified().unwrap(),
+    );
+    let wal_len = fs::metadata(&wal).unwrap().len();
+    // Only the writer's -wal and -shm may change; everything else is fixed.
+    let volatile = ["wal81.session-wal", "wal81.session-shm"];
+    let before = fs81_tree_without(root.path(), &[], &volatile);
+
+    FS81_COMMITS.with(|n| n.set(0));
+    DURING_COPY.with(|hook| *hook.borrow_mut() = Some(fs81_commit_to_wal));
+    let result = crate::Account::resume(&dir, crate::Options::new(1), "15550100").await;
+    DURING_COPY.with(|hook| *hook.borrow_mut() = None);
+
+    assert!(
+        matches!(result, Err(Error::Invalid(BUSY))),
+        "{:?}",
+        result.err()
+    );
+    // The writer really ran during every copy attempt, and it changed only
+    // the log: the main file kept its bytes and its mtime.
+    assert_eq!(FS81_COMMITS.with(|n| n.get()), 3);
+    assert!(fs::metadata(&wal).unwrap().len() > wal_len);
+    assert_eq!(fs::read(&live).unwrap(), main_bytes);
+    assert_eq!(fs::metadata(&live).unwrap().modified().unwrap(), main_mtime);
+    // No store, not even from the valid backup, and no staging leftovers.
+    assert!(!dir.exists());
+    assert!(fs81_leftovers(root.path()).is_empty());
+    assert_eq!(fs81_tree_without(root.path(), &[], &volatile), before);
+    // The refusal came before any connection: no capture can have started.
+    fs81_assert_no_network(&seen).await;
+
+    // The writer stops: its connection closes and SQLite folds the log into
+    // the main file. The next start imports the newest head and resumes.
+    drop(FS81_WRITER.lock().unwrap().take());
+    writer.join().unwrap();
+    assert!(!wal.exists());
+    let stopped = fs81_tree(root.path());
+    let account = crate::Account::resume(&dir, crate::Options::new(1), "15550100")
+        .await
+        .expect("the first start after the writer stopped imports and resumes");
+    account.shutdown().await.unwrap();
+    let (home, dcs, state, _store) = native(&dir).await;
+    assert_eq!(home, 2);
+    assert_eq!(
+        dcs[&2].auth_key,
+        Some(key),
+        "the live key, not the backup's"
+    );
+    assert_eq!(state.pts, 43, "the head the writer committed last");
+    assert!(fs81_leftovers(root.path()).is_empty());
+    assert_eq!(
+        fs81_tree_without(root.path(), &["wal81"], &[]),
+        stopped,
+        "the import only added the store"
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.plain, 0, "no new key exchange");
+    assert!(seen.key_ids.iter().all(|id| *id == key_id(&key)));
+}
+
+#[tokio::test]
+async fn firststart81_a_wrong_phone_discards_only_the_staged_store_and_retries() {
+    use tl::Identifiable;
+    let get_users = tl::functions::users::GetUsers::CONSTRUCTOR_ID;
+    let root = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let (port, seen) = mock::start(key, mock::Reply::Authorized { phone: "15550100" }).await;
+    let dir = mock_session(root.path(), "acct81", port, &key, Some(60)).await;
+    fs81_sentinels(root.path(), &dir);
+    fs81_other_backup(&dir, port).await;
+    let before = fs81_tree(root.path());
+
+    // Twice: a repeated wrong phone behaves the same and never accumulates.
+    for attempt in 0..2 {
+        let result = crate::Account::resume(&dir, crate::Options::new(1), "15550199").await;
+        assert!(
+            matches!(result, Err(Error::WrongAccount)),
+            "attempt {attempt}: {:?}",
+            result.err()
+        );
+        assert!(!dir.exists(), "attempt {attempt}");
+        assert!(fs81_leftovers(root.path()).is_empty(), "attempt {attempt}");
+        assert_eq!(fs81_tree(root.path()), before, "attempt {attempt}");
+    }
+    // The identity check is the only RPC the mock saw: no state, difference,
+    // dialog or history RPC. (The start still opened its capture guard in the
+    // store before the check; the discard removed it with the store.)
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.plain, 0);
+        assert!(seen.key_ids.iter().all(|id| *id == key_id(&key)));
+        assert_eq!(
+            seen.requests,
+            [get_users, get_users],
+            "{:x?}",
+            seen.requests
+        );
+    }
+
+    let account = crate::Account::resume(&dir, crate::Options::new(1), "+1 555 0100")
+        .await
+        .expect("the right phone imports and resumes");
+    account.shutdown().await.unwrap();
+    let (_, dcs, state, _store) = native(&dir).await;
+    assert_eq!(dcs[&2].auth_key, Some(key));
+    assert_eq!(state.pts, 60, "the carried-over head survives the discards");
+    assert_eq!(fs81_tree_without(root.path(), &["acct81"], &[]), before);
+    assert!(fs81_leftovers(root.path()).is_empty());
+}
+
+/// A loopback relay to the mock that, when armed, takes write permission
+/// away from `parent` as the first connection arrives. By then the import
+/// has published its store, so only the discard needs the room.
+#[cfg(unix)]
+async fn fs81_relay(
+    target: u16,
+    parent: PathBuf,
+    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> u16 {
+    use std::os::unix::fs::PermissionsExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            if armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+            }
+            let mut outbound = tokio::net::TcpStream::connect(("127.0.0.1", target))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+            });
+        }
+    });
+    port
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_a_failed_discard_keeps_the_whole_store_and_never_deletes_by_path() {
+    use std::os::unix::fs::PermissionsExt;
+    use tl::Identifiable;
+    let get_users = tl::functions::users::GetUsers::CONSTRUCTOR_ID;
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("sessions");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+    let root_user = fs::create_dir(parent.join("probe")).is_ok();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    if root_user {
+        // Root ignores the mode, so this failure cannot be staged here. The
+        // marker makes the skip visible; the evidence scripts fail on it.
+        println!("FS81-SKIP failed discard: running as root");
+        return;
+    }
+    let key = random_key();
+    let (mock_port, seen) = mock::start(key, mock::Reply::Authorized { phone: "15550100" }).await;
+    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let port = fs81_relay(mock_port, parent.clone(), armed.clone()).await;
+    let dir = mock_session(&parent, "keep81", port, &key, None).await;
+    fs81_sentinels(&parent, &dir);
+    // The tree of the session directory itself: its own mtime changes with
+    // every entry added or removed, so it is not part of the comparison.
+    let before = fs81_tree(&parent);
+
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    println!("firststart81: failed discard starts");
+    let result = crate::Account::resume(&dir, crate::Options::new(1), "15550199").await;
+    let locked = fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(locked, 0o500, "the relay staged the failure");
+    assert!(
+        matches!(result, Err(Error::WrongAccount)),
+        "{:?}",
+        result.err()
+    );
+    // Nothing moved and nothing was deleted by path: the whole store stays,
+    // still usable, and every original is unchanged.
+    assert!(dir.is_dir());
+    // The start armed a recovery guard for the empty head. The failed
+    // discard keeps it, so the first reopen rewinds the head to 1.
+    let (_, dcs, state, store) = native(&dir).await;
+    assert_eq!(dcs[&2].auth_key, Some(key));
+    assert_eq!(
+        state.pts, 1,
+        "the failed discard dropped the recovery guard"
+    );
+    drop(store);
+    assert!(fs81_leftovers(&parent).is_empty());
+    assert_eq!(fs81_tree_without(&parent, &["keep81"], &[]), before);
+    assert_eq!(seen.lock().unwrap().requests, [get_users]);
+
+    // The kept store is no longer "just imported": the same wrong phone fails
+    // closed again and keeps it, as for any existing store.
+    let kept = fs81_tree(&parent);
+    assert!(matches!(
+        crate::Account::resume(&dir, crate::Options::new(1), "15550199").await,
+        Err(Error::WrongAccount)
+    ));
+    assert!(dir.is_dir());
+    assert_eq!(
+        fs81_tree_without(&parent, &["keep81"], &[]),
+        kept.into_iter()
+            .filter(|(p, ..)| !p.starts_with(Path::new("keep81")))
+            .collect::<Vec<_>>()
+    );
+    // Following the printed hint: delete the store, and the next start
+    // imports again and discards it cleanly.
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(matches!(
+        crate::Account::resume(&dir, crate::Options::new(1), "15550199").await,
+        Err(Error::WrongAccount)
+    ));
+    assert!(!dir.exists());
+    assert!(fs81_leftovers(&parent).is_empty());
+    assert_eq!(fs81_tree(&parent), before);
+    // And the right phone imports and resumes without a new key.
+    crate::Account::resume(&dir, crate::Options::new(1), "15550100")
+        .await
+        .expect("the right phone imports and resumes")
+        .shutdown()
+        .await
+        .unwrap();
+    assert_eq!(native(&dir).await.1[&2].auth_key, Some(key));
+    assert_eq!(seen.lock().unwrap().plain, 0);
+}
+
+/// The mock data center on its own thread and runtime, so it keeps answering
+/// while a hook blocks the test's runtime. Dropping it ends that runtime,
+/// with the mock's listener and connections, and joins the thread.
+struct Fs81Mock {
+    port: u16,
+    seen: std::sync::Arc<std::sync::Mutex<mock::Seen>>,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// Gone once the mock thread has dropped its runtime and listener.
+    alive: std::sync::Weak<()>,
+}
+
+impl Fs81Mock {
+    fn start(key: [u8; 256]) -> Self {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let token = std::sync::Arc::new(());
+        let alive = std::sync::Arc::downgrade(&token);
+        let thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let started = mock::start(key, mock::Reply::Authorized { phone: "15550100" }).await;
+                started_tx.send(started).unwrap();
+                // Wait off this thread, so the mock keeps serving meanwhile.
+                let _ = tokio::task::spawn_blocking(move || stopped.recv()).await;
+            });
+            drop(runtime);
+            drop(token);
+        });
+        let (port, seen) = started_rx.recv().unwrap();
+        Self {
+            port,
+            seen,
+            alive,
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Fs81Mock {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Whether a discard's private holder with a moved store sits in `parent`.
+fn fs81_moved_store_beside(parent: &Path) -> bool {
+    fs::read_dir(parent).unwrap().flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".ta-telethon-import-")
+            && entry.path().join("store").is_dir()
+    })
+}
+
+/// What the second start saw when it ran inside the first one's discard.
+struct Fs81Second {
+    /// The store had left its path and the first start's holder still had it.
+    in_window: bool,
+    resumed: std::result::Result<(), String>,
+}
+
+static FS81_SECOND: std::sync::Mutex<Vec<Fs81Second>> = std::sync::Mutex::new(Vec::new());
+
+/// A file only the second start's store has.
+const FS81_SECOND_MARK: &str = "fs81-second-start";
+
+/// Hook for AFTER_DISCARD: a second process with the right phone starts on
+/// its own thread and runtime while the first start holds the moved store,
+/// and the first start waits for it to finish.
+fn fs81_second_start_inside_the_discard(store: &Path) {
+    let store = store.to_owned();
+    let parent = store.parent().unwrap().to_owned();
+    let second = std::thread::spawn(move || {
+        let in_window = !store.exists() && fs81_moved_store_beside(&parent);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let resumed = runtime.block_on(async {
+            let account = crate::Account::resume(&store, crate::Options::new(1), "15550100")
+                .await
+                .map_err(|e| format!("{e:?}"))?;
+            account.shutdown().await.map_err(|e| format!("{e:?}"))?;
+            // Both starts import the same key: mark the second one's store,
+            // so a cleanup that swaps the first one back in is seen.
+            fs::write(store.join(FS81_SECOND_MARK), b"second").map_err(|e| e.to_string())
+        });
+        Fs81Second { in_window, resumed }
+    });
+    let seen = second.join().unwrap();
+    FS81_SECOND.lock().unwrap().push(seen);
+}
+
+#[tokio::test]
+async fn firststart81_a_second_start_inside_the_discard_keeps_its_own_store() {
+    for round in 0..4 {
+        let root = tempfile::tempdir().unwrap();
+        let key = random_key();
+        let mock = Fs81Mock::start(key);
+        let (port, seen) = (mock.port, mock.seen.clone());
+        let name = format!("race81-{round}");
+        let dir = mock_session(root.path(), &name, port, &key, None).await;
+        fs81_sentinels(root.path(), &dir);
+        let before = fs81_tree(root.path());
+
+        FS81_SECOND.lock().unwrap().clear();
+        crate::account::AFTER_DISCARD
+            .with(|hook| *hook.borrow_mut() = Some(fs81_second_start_inside_the_discard));
+        // The first start has the wrong phone, so it discards what it imported.
+        let first = crate::Account::resume(&dir, crate::Options::new(1), "15550199")
+            .await
+            .err();
+        crate::account::AFTER_DISCARD.with(|hook| *hook.borrow_mut() = None);
+        assert!(
+            matches!(first, Some(Error::WrongAccount)),
+            "round {round}: {first:?}"
+        );
+        // The barrier ran the second start exactly once, inside the window.
+        let second = std::mem::take(&mut *FS81_SECOND.lock().unwrap());
+        assert_eq!(second.len(), 1, "round {round}: the discard never ran");
+        assert!(second[0].in_window, "round {round}");
+        assert_eq!(second[0].resumed, Ok(()), "round {round}");
+        println!(
+            "firststart81 round {round}: first={first:?} second ran inside the discard and resumed"
+        );
+        // The first start's cleanup never removed the second start's store:
+        // it is at its path, whole, with the key, and nothing else changed.
+        assert!(dir.is_dir(), "round {round}");
+        assert!(
+            dir.join(FS81_SECOND_MARK).is_file(),
+            "round {round}: not the second store"
+        );
+        let (_, dcs, _, _store) = native(&dir).await;
+        assert_eq!(dcs[&2].auth_key, Some(key), "round {round}");
+        assert!(fs81_leftovers(root.path()).is_empty(), "round {round}");
+        assert_eq!(
+            fs81_tree_without(root.path(), &[name.as_str()], &[]),
+            before,
+            "round {round}"
+        );
+        assert_eq!(seen.lock().unwrap().plain, 0, "round {round}");
+        // The mock's thread ended, and with it the runtime that held its
+        // listener. Checked without the port, which another test may reuse.
+        let alive = mock.alive.clone();
+        drop(mock);
+        assert!(
+            alive.upgrade().is_none(),
+            "round {round}: the mock thread still serves"
+        );
+    }
+}
+
+/// A live file this process cannot read stops the start with that error. It
+/// is not damage, so the 9.x backups are not tried.
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_an_unreadable_live_file_fails_closed_without_the_backups() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("closed81");
+    let [live, ..] = telethon_files(&dir);
+    fs81_other_backup(&dir, 443).await;
+    telethon(
+        &live,
+        Fixture {
+            version: 8,
+            dc: 2,
+            address: "149.154.167.51",
+            port: 443,
+            key: &random_key(),
+        },
+    )
+    .await
+    .close()
+    .await
+    .unwrap();
+    fs::set_permissions(&live, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&live).is_ok() {
+        fs::set_permissions(&live, fs::Permissions::from_mode(0o600)).unwrap();
+        println!("FS81-SKIP unreadable file: running as root");
+        return;
+    }
+    let result = import_if_missing(&dir).await;
+    fs::set_permissions(&live, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        matches!(&result, Err(Error::File(e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+        "{result:?}"
+    );
+    assert!(!dir.exists());
+    assert!(fs81_leftovers(root.path()).is_empty());
 }

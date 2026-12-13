@@ -47,9 +47,24 @@ if "BACKUP_PATH" not in os.environ:
 import sqlalchemy as sa
 from sqlalchemy import text
 
+from telegram_archive import session_lock
 from telegram_archive.db.adapter import DatabaseAdapter
 from telegram_archive.db.base import DatabaseManager
 from telegram_archive.db.models import Base
+
+
+@pytest.fixture(autouse=True)
+def _no_session_lock_in_process(request, monkeypatch):
+    """Keep in-process entry point tests away from the real session lock.
+
+    Most of them run ``main()`` with a mocked Config, so the lock file would be
+    created next to a mock's path and held for the rest of the run.
+    tests/test_session_lock.py tests the real lock, mostly in child processes.
+    """
+    if request.module.__name__.rsplit(".", 1)[-1] == "test_session_lock":
+        return
+    monkeypatch.setattr(session_lock, "hold_session_lock", lambda lock_dir: True)
+
 
 # Backends every ``real_adapter`` test runs against. PostgreSQL is a
 # first-class supported backend, so it is in this list unconditionally and is

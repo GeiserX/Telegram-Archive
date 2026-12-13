@@ -121,6 +121,7 @@ from .parallel_download import (
     ParallelDownloadUnavailable,
     supports_parallel_download,
 )
+from .session_lock import hold_session_lock_for
 from .transcription import drain_transcriptions
 from .web.media_utils import resolve_stored_media_path
 
@@ -1242,6 +1243,8 @@ class TelegramBackup:
             logger.debug("Using shared Telegram client")
         else:
             # Create new client
+            # Every client that owns a session holds its lock (library callers too).
+            hold_session_lock_for(self.account.session_path)
             logger.info(f"Using Telethon session database: {self.account.session_path}.session")
             self.client = TelegramClient(
                 self.account.session_path,
@@ -6385,6 +6388,8 @@ async def run_backup(config: Config, client: TelegramClient | None = None, *, ac
     failed = 0
     for account in config.accounts:
         try:
+            # Before any archive database work: a refused account changes nothing.
+            hold_session_lock_for(account.session_path)
             backup = await TelegramBackup.create(
                 config.for_account(account.index), account=account, account_resolver=_account_row_resolver(account)
             )
@@ -6599,9 +6604,11 @@ def main():
 
     from .config import Config, setup_logging
     from .migrate_shared_media import migrate_shared_media
+    from .session_lock import hold_session_locks_or_exit
 
     config = Config()
     setup_logging(config)
+    hold_session_locks_or_exit(account.session_path for account in config.accounts)
     config.log_summary()
 
     migrate_shared_media(config.media_path)

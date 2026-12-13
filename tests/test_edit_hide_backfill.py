@@ -334,7 +334,10 @@ class TestCommandLine:
             return summary
 
         monkeypatch.setattr(telegram_backup, "run_backfill_details", _fake)
-        monkeypatch.setattr("telegram_archive.config.Config", lambda: SimpleNamespace(log_summary=lambda: None))
+        monkeypatch.setattr(
+            "telegram_archive.config.Config",
+            lambda: SimpleNamespace(log_summary=lambda: None, accounts=[]),
+        )
         monkeypatch.setattr("telegram_archive.config.setup_logging", lambda config: None)
         args = cli.create_parser().parse_args(["backfill-details", "--apply"])
 

@@ -30,6 +30,7 @@ from telethon.errors import FloodPremiumWaitError, FloodWaitError
 from . import LOGIN_DOCS_URL
 from .config import AccountConfig, Config
 from .fs_paths import os_real_path
+from .session_lock import hold_session_lock_for
 from .update_state import remember_saved_state
 
 logger = logging.getLogger(__name__)
@@ -340,6 +341,10 @@ class TelegramConnection:
 
         logger.info("Connecting to Telegram...")
         logger.info(f"Using Telethon session database: {self.account.session_path}.session")
+
+        # Before either backup tier below writes a file: a second process must
+        # refuse here, not after it has overwritten the copies.
+        hold_session_lock_for(self.account.session_path)
 
         session_file = self.account.session_path + ".session"
         snapshot_file = self.account.session_path + ".session.bak"

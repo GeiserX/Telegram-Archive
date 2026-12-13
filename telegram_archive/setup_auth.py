@@ -15,6 +15,8 @@ from telethon import TelegramClient
 from telethon.errors import SessionPasswordNeededError
 from telethon.tl import functions, types
 
+from .session_lock import hold_session_lock_for
+
 # Each QR login token lives about 30 seconds, so this waits about 5 minutes
 # for the scan before giving up.
 QR_LOGIN_MAX_TOKENS = 10
@@ -212,7 +214,8 @@ async def _authorize_account(config, account, phone_var: str, qr: bool = False) 
     logger.info(f"Session will be saved to: {account.session_path}")
     logger.info("=" * 60)
 
-    # Create Telegram client
+    # Create Telegram client. A login writes the session: hold its lock.
+    hold_session_lock_for(account.session_path)
     client = TelegramClient(
         account.session_path,
         account.api_id,
@@ -333,6 +336,10 @@ async def setup_authentication(qr: bool = False):
         config = Config()
         config.validate_credentials()
         setup_logging(config)
+        # A login writes the session file: never beside a running backup.
+        from .session_lock import hold_session_locks_or_exit
+
+        hold_session_locks_or_exit(account.session_path for account in config.accounts)
         config.log_summary()
 
         logger.info("=" * 60)
