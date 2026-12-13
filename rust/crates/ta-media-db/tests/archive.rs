@@ -346,10 +346,18 @@ async fn verification_replaces_only_after_success_and_restores_on_sql_failure() 
         (7, 1, 4, 1)
     );
     assert_eq!(fs::read(f.root().join("7/ok")).unwrap(), b"good");
-    for name in ["7/reject", "7/short"] {
-        assert_eq!(fs::read(f.root().join(name)).unwrap(), b"old");
+    assert_eq!(fs::read(f.root().join("7/short")).unwrap(), b"old");
+    // With file identity the failed save restores the original. Without
+    // it (Windows) ownership cannot be proved: the replacement stays and
+    // the original is kept as the backup.
+    let backup = f.root().join("7/reject.verify-bak");
+    if cfg!(unix) {
+        assert_eq!(fs::read(f.root().join("7/reject")).unwrap(), b"old");
+        assert!(!backup.exists());
+    } else {
+        assert_eq!(fs::read(f.root().join("7/reject")).unwrap(), b"good");
+        assert_eq!(fs::read(&backup).unwrap(), b"old");
     }
-    assert!(!f.root().join("7/reject.verify-bak").exists());
     assert_eq!(f.count("SELECT COUNT(*) FROM media WHERE id='ok' AND content_hash IS NOT NULL AND download_date IS NOT NULL").await,1);
     assert_eq!(f.count("SELECT COUNT(*) FROM media WHERE id='missing' AND account_id=1 AND downloaded=0 AND file_path IS NULL AND download_attempts=0").await,1);
     assert_eq!(
