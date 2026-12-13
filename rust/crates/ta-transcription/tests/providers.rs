@@ -45,8 +45,14 @@ fn multipart(r: &Request) -> BTreeMap<String, Vec<String>> {
     fields
 }
 async fn run(c: &mut TranscriptionClient) -> Result<Transcript, TranscriptionError> {
+    run_upload(c, &audio()).await
+}
+async fn run_upload(
+    c: &mut TranscriptionClient,
+    upload: &Upload,
+) -> Result<Transcript, TranscriptionError> {
     let server = c.detect_server().await?;
-    c.transcribe(&server, &audio(), "clip.ogg").await
+    c.transcribe(&server, upload, "clip.ogg").await
 }
 
 #[tokio::test]
@@ -88,11 +94,20 @@ async fn openai_fallback_replays_file_and_remembers_only_success() {
         )
         .await;
     }
-    assert_eq!(run(&mut c).await.unwrap_err().status, Some(400));
+    // A disk-backed upload: every request, fallbacks included, must carry
+    // the whole file, not a handle left at EOF by the request before it.
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), AUDIO).unwrap();
+    let upload = Upload::File(file.path().into());
+    assert_eq!(
+        run_upload(&mut c, &upload).await.unwrap_err().status,
+        Some(400)
+    );
     for _ in 0..2 {
-        assert_eq!(run(&mut c).await.unwrap().text, "ok")
+        assert_eq!(run_upload(&mut c, &upload).await.unwrap().text, "ok")
     }
     let requests = s.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 5);
     for (r, verbose) in requests.iter().zip([true, false, true, false, false]) {
         let fields = multipart(r);
         assert_eq!(
@@ -440,6 +455,9 @@ async fn akou_mismatch_missing_id_and_late_result() {
     for (job, reason) in [
         (json!({"id":"j","preset":"fast"}), "options_mismatch"),
         (json!({"status":"running"}), "invalid_job"),
+        // Polling refuses these locally, so the row could never be polled.
+        (json!({"id":".","status":"queued"}), "invalid_job"),
+        (json!({"id":"..","status":"queued"}), "invalid_job"),
     ] {
         reply(&s, "POST", "/v1/jobs", 200, job).await;
         assert_eq!(
