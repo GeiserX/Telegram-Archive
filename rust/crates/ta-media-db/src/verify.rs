@@ -2,14 +2,14 @@
 use crate::{Error, Result, rows, wait, worker};
 use std::{
     collections::BTreeSet,
-    fs::{self, File, Metadata},
+    fs::{self, File},
     io,
-    path::{Path, PathBuf},
+    path::Path,
 };
 use ta_db::Database;
 use ta_media::{
     MediaRow, WriteOutcome,
-    atomic::compute_file_hash,
+    atomic::{Replaced, compute_file_hash, ensure_dir, publish_new, replace_committed, sync_dir},
     integrity::{RepairOutcome, missing_under_root, repair_media_row, visible_media_root},
     layout::{
         SHARED, broken_shared_link_target, chat_folder_alternates, resolve_stored_media_path,
@@ -247,7 +247,7 @@ fn prepare_parent(visible: &Path, row: &MediaRow, dest: &Path, parent: &Path) ->
         if broken_shared_link_target(&link, &visible.join(SHARED)).as_deref() != Some(dest) {
             return Err(Error::Storage);
         }
-        fs::create_dir_all(parent)?;
+        ensure_dir(parent)?;
         return Ok(false);
     }
     let chat = row.chat_id.to_string();
@@ -266,26 +266,20 @@ fn prepare_parent(visible: &Path, row: &MediaRow, dest: &Path, parent: &Path) ->
         return Ok(false);
     }
     match fs::create_dir(parent) {
-        Ok(()) => Ok(true),
+        // The new chat folder must be durable before a file lands in it.
+        Ok(()) => sync_dir(visible).map(|()| true).map_err(|e| {
+            let _ = fs::remove_dir(parent);
+            e.into()
+        }),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(e) => Err(e.into()),
     }
 }
 
-#[cfg(unix)]
-fn identity(meta: &Metadata) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    Some((meta.dev(), meta.ino()))
-}
-
-#[cfg(not(unix))]
-fn identity(_: &Metadata) -> Option<(u64, u64)> {
-    None
-}
-
-// Stage before touching the original. A hard link reserves the backup name
-// without clobbering an earlier recovery. Roll back only before SQL succeeds,
-// and only while the destination is still the file this pass wrote.
+// Stage before touching the original. Publication goes through ta-media's
+// primitives: a vacant name gets a no-clobber publish, an existing file is
+// replaced under the directory's publish lock and restored only before the
+// SQL commit succeeds and only while it is still the file this pass wrote.
 fn stage(
     db: &Database,
     visible: &Path,
@@ -331,42 +325,20 @@ fn stage(
         return Ok(Fetch::Failed);
     }
     let Some((before, _)) = before else {
-        tmp.persist_noclobber(dest).map_err(|_| Error::Storage)?;
+        publish_new(tmp, dest).map_err(|_| Error::Storage)?;
         wait(save(db, row, size, &hash))?;
         return Ok(Fetch::Complete);
     };
-    let original = dest.symlink_metadata()?;
-    if !original.is_file()
-        || !before.is_file()
-        || identity(&original) != identity(&before)
-        || original.len() != before.len()
-        || original.modified()? != before.modified()?
-        || !suspect(original.len(), row.file_size)
-    {
+    // Only a file still damaged in the same way is replaced.
+    if !suspect(before.len(), row.file_size) {
         return Err(Error::Storage);
     }
-    let mut backup = dest.as_os_str().to_owned();
-    backup.push(".verify-bak");
-    let backup = PathBuf::from(backup);
-    fs::hard_link(dest, &backup)?;
-    let ours = match tmp.persist(dest) {
-        Ok(file) => file.metadata().ok().as_ref().and_then(identity),
-        Err(_) => {
-            let _ = fs::remove_file(backup);
-            return Err(Error::Storage);
-        }
-    };
-    if let Err(e) = wait(save(db, row, size, &hash)) {
+    match replace_committed(dest, tmp, &before, || wait(save(db, row, size, &hash)))? {
+        Replaced::Committed => Ok(Fetch::Complete),
+        Replaced::RolledBack(e) => Err(e),
         // A missed CAS can mean another writer replaced the row and its
-        // file. Never put the old bytes over a file this pass did not write.
-        let current = dest.symlink_metadata().ok().as_ref().and_then(identity);
-        if ours.is_none() || current == ours {
-            fs::rename(backup, dest)?;
-            return Err(e);
-        }
-        let _ = fs::remove_file(backup);
-        return Ok(Fetch::Failed);
+        // file. Its file stays; the old bytes never go over it.
+        Replaced::NotRestored(_) => Ok(Fetch::Failed),
+        Replaced::Changed | Replaced::BackupKept => Err(Error::Storage),
     }
-    let _ = fs::remove_file(backup);
-    Ok(Fetch::Complete)
 }

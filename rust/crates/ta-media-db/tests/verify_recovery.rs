@@ -288,3 +288,33 @@ async fn single_row_repair_requeues_a_pending_row_at_the_retry_cap() {
         1
     );
 }
+
+// A stop between the backup link and the publication leaves a second name
+// for the same damaged bytes. The next pass recovers it instead of failing
+// on the taken name forever; a backup with other bytes is never discarded.
+#[cfg(unix)]
+#[tokio::test]
+async fn verification_recovers_a_backup_left_by_an_interrupted_replacement() {
+    let f = Fixture::new().await;
+    f.sql(
+        "INSERT INTO media(account_id,id,message_id,chat_id,file_path,file_size,downloaded) VALUES
+        (1,'r',1,8,'8/r',4,1),(1,'k',1,8,'8/k',4,1);",
+    )
+    .await;
+    let root = f.root();
+    fs::write(root.join("8/r"), b"x").unwrap();
+    fs::hard_link(root.join("8/r"), root.join("8/r.verify-bak")).unwrap();
+    fs::write(root.join("8/k"), b"x").unwrap();
+    fs::write(root.join("8/k.verify-bak"), b"only").unwrap();
+    let report = verify_media(&f.db, root, 1, Default::default(), |_, _, file| {
+        file.write_all(b"good").unwrap();
+        Fetch::Complete
+    })
+    .await
+    .unwrap();
+    assert_eq!((report.redownloaded, report.failed), (1, 1));
+    assert_eq!(fs::read(root.join("8/r")).unwrap(), b"good");
+    assert!(!root.join("8/r.verify-bak").exists());
+    assert_eq!(fs::read(root.join("8/k")).unwrap(), b"x");
+    assert_eq!(fs::read(root.join("8/k.verify-bak")).unwrap(), b"only");
+}
