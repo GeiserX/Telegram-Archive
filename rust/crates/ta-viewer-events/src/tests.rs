@@ -210,10 +210,10 @@ async fn push_liveness_grants_and_fail_closed_lookup() {
     let chat = app.resolve("one").await.unwrap().unwrap();
     sqlx::raw_sql("INSERT INTO viewer_tokens(id,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
        VALUES (4,'x','x','operator','[]','[1]');
-       INSERT INTO push_subscriptions(endpoint,p256dh,auth,username,allowed_accounts,allowed_chat_ids) VALUES
-       ('A','k','a','operator',NULL,NULL),('B','k','a','reader','[1]','[]'),('C','k','a',NULL,NULL,NULL),
-       ('D','k','a','token:token:4','[1]',NULL),('E','k','a','deleted',NULL,NULL),
-       ('F','k','a','reader',NULL,'[7]'),('G','k','a',NULL,'not-json',NULL);").execute(&pool).await.unwrap();
+       INSERT INTO push_subscriptions(endpoint,p256dh,auth,username,allowed_accounts,allowed_chat_ids,source_token_id) VALUES
+       ('A','k','a','operator',NULL,NULL,NULL),('B','k','a','reader','[1]','[]',NULL),('C','k','a',NULL,NULL,NULL,NULL),
+       ('D','k','a','token:token:4','[1]',NULL,4),('H','k','a','token:token:4','[1]',NULL,NULL),('E','k','a','deleted',NULL,NULL,NULL),
+       ('F','k','a','reader',NULL,'[7]',NULL),('G','k','a',NULL,'not-json',NULL,NULL);").execute(&pool).await.unwrap();
     assert_eq!(push::recipients(&app, &chat).await.unwrap().len(), 4);
     sqlx::raw_sql("UPDATE viewer_accounts SET allowed_chat_refs='[]'; UPDATE viewer_tokens SET expires_at='2001-01-01 00:00:00';").execute(&pool).await.unwrap();
     assert_eq!(push::recipients(&app, &chat).await.unwrap().len(), 2);
@@ -224,6 +224,64 @@ async fn push_liveness_grants_and_fail_closed_lookup() {
         .await
         .unwrap();
     assert!(push::recipients(&app, &chat).await.is_err());
+}
+
+// A push channel belongs to the share link that registered it. Revoking
+// that link silences it even while another link with the same label lives,
+// and a channel with no recorded link is not live.
+#[tokio::test]
+async fn push_channel_liveness_follows_the_registering_share_link() {
+    let (app, pool) = fixture().await;
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
+       VALUES (1,'shared','a','x','operator','[]','[1]'),(2,'shared','b','x','operator','[]','[1]');
+       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ('mock','token:shared','token',1,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+    let subscribe = |principal: Principal, cookie: Option<&'static str>| {
+        let app = app.clone();
+        async move {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri(SUB)
+                .body(Body::from(body().to_string()))
+                .unwrap();
+            if let Some(cookie) = cookie {
+                req.headers_mut().insert("cookie", cookie.parse().unwrap());
+            }
+            req.extensions_mut().insert(principal);
+            routes(app).oneshot(req).await.unwrap().status().as_u16()
+        }
+    };
+    // Registered first by a viewer, then taken over by the share session:
+    // the upsert must record the link.
+    assert_eq!(subscribe(user("reader"), None).await, 200);
+    let token = Principal {
+        role: "token".into(),
+        ..user("token:shared")
+    };
+    assert_eq!(subscribe(token, Some("viewer_auth=mock")).await, 200);
+    let source: Option<i32> = sqlx::query_scalar("SELECT source_token_id FROM push_subscriptions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(source, Some(1));
+    let live = push::recipients(&app, &chat).await.unwrap();
+    assert_eq!(live.len(), 1);
+    sqlx::query("UPDATE viewer_tokens SET is_revoked=1 WHERE id=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(push::recipients(&app, &chat).await.unwrap().is_empty());
+    assert!(!live[0].current(&app, &chat).await.unwrap());
+    sqlx::query("UPDATE viewer_tokens SET is_revoked=0 WHERE id=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE push_subscriptions SET source_token_id=NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(push::recipients(&app, &chat).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -294,12 +352,20 @@ async fn exact_token_session_survives_label_edit_and_link_expiry() {
         .unwrap();
     let current = identity.refresh(&app).await.unwrap().unwrap();
     assert!(current.allows(&one));
-    assert!(!app.owner_allows("token:shared", &one).await.unwrap());
+    assert!(
+        !app.owner_allows("token:shared", Some(1), &one)
+            .await
+            .unwrap()
+    );
     sqlx::query("UPDATE viewer_tokens SET expires_at=NULL")
         .execute(&pool)
         .await
         .unwrap();
-    assert!(app.owner_allows("token:shared", &one).await.unwrap());
+    assert!(
+        app.owner_allows("token:shared", Some(1), &one)
+            .await
+            .unwrap()
+    );
     sqlx::query("UPDATE viewer_tokens SET is_revoked=1")
         .execute(&pool)
         .await

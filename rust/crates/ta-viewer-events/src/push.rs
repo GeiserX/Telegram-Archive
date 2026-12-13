@@ -190,12 +190,13 @@ pub async fn subscribe(
         .take(500)
         .collect();
     query!(&app.db,fetch_one,(i32,),
-        "INSERT INTO push_subscriptions (endpoint,p256dh,auth,chat_id,username,allowed_chat_ids,allowed_accounts,allowed_chat_refs,user_agent)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+        "INSERT INTO push_subscriptions (endpoint,p256dh,auth,chat_id,username,allowed_chat_ids,allowed_accounts,allowed_chat_refs,user_agent,source_token_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
          ON CONFLICT(endpoint) DO UPDATE SET p256dh=excluded.p256dh, auth=excluded.auth, chat_id=excluded.chat_id,
          username=excluded.username, allowed_chat_ids=excluded.allowed_chat_ids, allowed_accounts=excluded.allowed_accounts,
-         allowed_chat_refs=excluded.allowed_chat_refs, user_agent=excluded.user_agent, last_used_at=CURRENT_TIMESTAMP RETURNING id",
-         raw,p256dh,auth,topic.as_ref().map(|c|c.id),&user.username,legacy,accounts,refs,agent)
+         allowed_chat_refs=excluded.allowed_chat_refs, user_agent=excluded.user_agent, source_token_id=excluded.source_token_id,
+         last_used_at=CURRENT_TIMESTAMP RETURNING id",
+         raw,p256dh,auth,topic.as_ref().map(|c|c.id),&user.username,legacy,accounts,refs,agent,access.source)
          .map_err(|_|(StatusCode::INTERNAL_SERVER_ERROR,Json(json!({"detail":"Failed to store subscription"}))))?;
     Ok(Json(json!({"status":"subscribed","chat_ref":name})))
 }
@@ -234,6 +235,7 @@ pub struct Subscription {
     allowed_chat_ids: Option<String>,
     allowed_accounts: Option<String>,
     allowed_chat_refs: Option<String>,
+    source_token_id: Option<i32>,
 }
 
 pub async fn recipients(app: &App, chat: &Chat) -> sqlx::Result<Vec<Subscription>> {
@@ -241,7 +243,7 @@ pub async fn recipients(app: &App, chat: &Chat) -> sqlx::Result<Vec<Subscription
         return Ok(vec![]);
     }
     let rows = query!(&app.db,fetch_all,Subscription,
-        "SELECT id, endpoint, p256dh, auth, username, allowed_chat_ids, allowed_accounts, allowed_chat_refs
+        "SELECT id, endpoint, p256dh, auth, username, allowed_chat_ids, allowed_accounts, allowed_chat_refs, source_token_id
          FROM push_subscriptions WHERE chat_id IS NULL OR chat_id=$1",chat.id)?;
     let mut out = vec![];
     let mut live = HashMap::new();
@@ -255,11 +257,15 @@ pub async fn recipients(app: &App, chat: &Chat) -> sqlx::Result<Vec<Subscription
         if !chat.allowed(&scope) {
             continue;
         }
-        let name = row.username.as_deref().unwrap_or_default();
-        if !live.contains_key(name) {
-            live.insert(name.to_owned(), app.owner_allows(name, chat).await?);
+        let owner = (
+            row.username.clone().unwrap_or_default(),
+            row.source_token_id,
+        );
+        if !live.contains_key(&owner) {
+            let allowed = app.owner_allows(&owner.0, owner.1, chat).await?;
+            live.insert(owner.clone(), allowed);
         }
-        if live[name] {
+        if live[&owner] {
             out.push(row);
         }
     }
@@ -275,10 +281,10 @@ impl Subscription {
             "SELECT id FROM push_subscriptions WHERE id=$1 AND endpoint=$2 AND p256dh=$3 AND auth=$4
              AND COALESCE(username,'')=$5 AND (chat_id IS NULL OR chat_id=$6)
              AND allowed_accounts IS NOT DISTINCT FROM $7 AND allowed_chat_refs IS NOT DISTINCT FROM $8
-             AND allowed_chat_ids IS NOT DISTINCT FROM $9",
-             self.id,&self.endpoint,&self.p256dh,&self.auth,name,chat.id,&self.allowed_accounts,&self.allowed_chat_refs,&self.allowed_chat_ids)?;
+             AND allowed_chat_ids IS NOT DISTINCT FROM $9 AND source_token_id IS NOT DISTINCT FROM $10",
+             self.id,&self.endpoint,&self.p256dh,&self.auth,name,chat.id,&self.allowed_accounts,&self.allowed_chat_refs,&self.allowed_chat_ids,self.source_token_id)?;
         Ok(existing.is_some()
-            && app.owner_allows(name, chat).await?
+            && app.owner_allows(name, self.source_token_id, chat).await?
             && app.resolve(&chat.chat_ref).await?.as_ref() == Some(chat))
     }
 
