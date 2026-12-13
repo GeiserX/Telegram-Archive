@@ -403,6 +403,52 @@ async fn storage_walk_caps_scoped_bytes_and_skips_links() {
     assert_eq!(stats["total_size_mb"], 0.5);
 }
 
+// Only a numeric cached archive total caps the scoped size. A
+// missing or malformed total reports the scoped size as measured; a real
+// zero still caps it.
+#[tokio::test]
+async fn scoped_size_is_capped_only_by_a_numeric_archive_total() {
+    let db = setup().await;
+    let dir = tempfile::tempdir().unwrap();
+    calculate_and_store_statistics(&db, Some(dir.path().to_owned()))
+        .await
+        .unwrap();
+    let blob: String = sqlx::query_scalar("SELECT value FROM metadata WHERE key='cached_stats'")
+        .fetch_one(pool(&db))
+        .await
+        .unwrap();
+    let blob: Value = serde_json::from_str(&blob).unwrap();
+    let app = app(&db);
+    let p = Principal {
+        scope: ChatScope::from_columns([], Some("[2]"), None, false),
+        ..viewer()
+    };
+    let size = |total: Option<Value>| {
+        let mut blob = blob.clone();
+        match total {
+            Some(v) => blob["total_size_mb"] = v,
+            None => {
+                blob.as_object_mut().unwrap().remove("total_size_mb");
+            }
+        }
+        let (db, app, p) = (db.clone(), app.clone(), p.clone());
+        async move {
+            sqlx::query("INSERT OR REPLACE INTO metadata VALUES ('cached_stats',$1)")
+                .bind(blob.to_string())
+                .execute(pool(&db))
+                .await
+                .unwrap();
+            get(&app, "/api/stats", p).await["total_size_mb"].clone()
+        }
+    };
+    let measured = size(Some(json!(1e9))).await;
+    assert!(measured.as_f64().unwrap() > 0.0, "{measured}");
+    assert_eq!(size(Some(json!("n/a"))).await, measured);
+    assert_eq!(size(Some(json!(true))).await, measured);
+    assert_eq!(size(None).await, measured);
+    assert_eq!(size(Some(json!(0))).await, json!(0.0));
+}
+
 #[tokio::test]
 async fn master_only_status_and_refresh_include_viewer_only_guard() {
     let db = setup().await;
