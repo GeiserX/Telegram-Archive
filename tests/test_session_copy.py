@@ -7,14 +7,17 @@ copy loses data in two ways. These tests cover both, with synthetic data only.
 import faulthandler
 import os
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
 import sys
 import textwrap
+import threading
 
 import pytest
 
+from telegram_archive import connection
 from telegram_archive.connection import _sqlite_rw_uri, copy_live_session
 
 FAKE_KEY = b"\x01" * 256
@@ -25,16 +28,32 @@ FAKE_KEY = b"\x01" * 256
 # Python linked against such a version; elsewhere the test skips with a reason.
 CLOSER_ENV = "TG_ARCHIVE_TEST_CLOSER_PYTHON"
 
-# A copy that waits forever on a file lock must fail the run with every
-# thread's stack, not hold the CI job for hours.
+# A copy that waits for ever on a lock must fail the run with every thread's
+# stack, not hold the CI job for hours.
 HANG_SECONDS = 120
 
 
 @pytest.fixture(autouse=True)
-def _fail_a_hang_fast():
-    faulthandler.dump_traceback_later(HANG_SECONDS, exit=True)
+def _fail_a_hang_fast(request):
+    capture = request.config.pluginmanager.getplugin("capturemanager")
+
+    def hung():
+        # Out of pytest's capture first, or the stack goes to a file nobody reads.
+        if capture is not None:
+            capture.suspend_global_capture(in_=True)
+        sys.stderr.write(f"\n{request.node.nodeid} ran for {HANG_SECONDS} s. Every thread's stack:\n")
+        sys.stderr.flush()
+        faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+        sys.stderr.flush()
+        if os.name == "nt":
+            os.kill(os.getpid(), signal.SIGTERM)  # TerminateProcess: no DLL shutdown
+        os._exit(1)
+
+    watchdog = threading.Timer(HANG_SECONDS, hung)
+    watchdog.daemon = True
+    watchdog.start()
     yield
-    faulthandler.cancel_dump_traceback_later()
+    watchdog.cancel()
 
 
 def _make_live_session(path):
@@ -160,6 +179,43 @@ def test_a_path_through_a_symlink_and_dotdot_copies_the_file_the_os_opens(tmp_pa
     assert leftovers == []
 
 
+def test_a_session_opened_through_a_linked_folder_is_copied_by_that_name(tmp_path):
+    # The client opens the session through a linked folder (a junction on
+    # Windows without the symlink right); the copy is given the same name.
+    (tmp_path / "real").mkdir()
+    _link_dir(tmp_path / "link", tmp_path / "real")
+    live = str(tmp_path / "link" / "account.session")
+    holder = _make_live_session(live)
+    try:
+        copy_live_session(live, str(tmp_path / "account.session.bak"))
+        assert _rows(str(tmp_path / "account.session.bak")) == [(2, FAKE_KEY)]
+        holder.execute("INSERT INTO sessions VALUES (4, ?)", (FAKE_KEY,))
+    finally:
+        holder.close()
+    assert [r[0] for r in _rows(str(tmp_path / "real" / "account.session"))] == [2, 4]
+
+
+def test_a_session_locked_longer_than_the_wait_fails_instead_of_hanging(tmp_path, monkeypatch):
+    # Connection.backup() retries a busy source with no limit. A writer that
+    # never lets go (here an exclusive transaction in rollback-journal mode)
+    # must end the copy with an error, not hold it for ever.
+    monkeypatch.setattr(connection, "COPY_LOCK_WAIT_SECONDS", 1.0)
+    live = str(tmp_path / "account.session")
+    holder = sqlite3.connect(live, isolation_level=None)
+    holder.execute("CREATE TABLE sessions (dc_id INTEGER PRIMARY KEY, auth_key BLOB)")
+    holder.execute("INSERT INTO sessions VALUES (2, ?)", (FAKE_KEY,))
+    holder.execute("BEGIN EXCLUSIVE")
+    target = tmp_path / "account.session.bak"
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="stayed locked"):
+            copy_live_session(live, str(target))
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    assert not target.exists()
+    assert [name for name in os.listdir(tmp_path) if name.endswith(".tmp")] == []
+
+
 def _link_file(link, target):
     """A file symlink; on Windows without the symlink right, a hard link."""
     try:
@@ -243,7 +299,7 @@ def _admin_share(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="UNC paths exist only on Windows")
-def test_a_windows_unc_session_open_through_the_same_path_copies(tmp_path):
+def test_a_windows_unc_path_works(tmp_path):
     # As in use: the client and the copy both open the session by its UNC path.
     unc_dir = _admin_share(tmp_path)
     live = unc_dir + "\\account.session"
@@ -256,18 +312,19 @@ def test_a_windows_unc_session_open_through_the_same_path_copies(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="UNC paths exist only on Windows")
-def test_a_windows_unc_path_works(tmp_path):
+def test_a_session_open_under_another_name_fails_instead_of_hanging(tmp_path, monkeypatch):
+    # Not a supported setup: the client holds the session by its local path and
+    # the copy opens it through the UNC path. On Windows that copy once waited
+    # for hours; it must end with an error once the lock wait is over.
+    monkeypatch.setattr(connection, "COPY_LOCK_WAIT_SECONDS", 1.0)
     unc_dir = _admin_share(tmp_path)
-    live = str(tmp_path / "account.session")
-    holder = _make_live_session(live)
+    holder = _make_live_session(str(tmp_path / "account.session"))
     try:
-        target = unc_dir + "\\account.session.bak"
-
-        copy_live_session(unc_dir + "\\account.session", target)
-
-        assert _rows(str(tmp_path / "account.session.bak")) == [(2, FAKE_KEY)]
+        with pytest.raises(sqlite3.OperationalError, match="stayed locked"):
+            copy_live_session(unc_dir + "\\account.session", unc_dir + "\\account.session.bak")
     finally:
         holder.close()
+    assert not (tmp_path / "account.session.bak").exists()
 
 
 # The holder runs in its own process, as the backup does: it copies its own open

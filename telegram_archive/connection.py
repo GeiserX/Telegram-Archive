@@ -21,6 +21,7 @@ import random
 import shutil
 import sqlite3
 import tempfile
+import time
 from urllib.parse import quote
 
 from telethon import TelegramClient
@@ -121,6 +122,25 @@ def _sqlite_rw_uri(path: str, windows: bool = os.name == "nt") -> str:
     return "file://" + quote(path, safe="/:") + "?mode=rw"
 
 
+# How long a session copy waits for a lock on the live session before it fails.
+COPY_LOCK_WAIT_SECONDS = 30.0
+
+
+def _give_up_after(seconds: float):
+    """A backup progress callback that ends a backup stuck on a lock.
+
+    ``Connection.backup()`` retries SQLITE_BUSY and SQLITE_LOCKED with no limit,
+    so a lock that never comes free would make the copy wait for ever.
+    """
+    deadline = time.monotonic() + seconds
+
+    def progress(status: int, remaining: int, total: int) -> None:
+        if status not in (sqlite3.SQLITE_OK, sqlite3.SQLITE_DONE) and time.monotonic() > deadline:
+            raise sqlite3.OperationalError(f"the session stayed locked for {seconds:g} s, so the copy stopped")
+
+    return progress
+
+
 def copy_live_session(source: str, target: str) -> None:
     """Copy a session database that a running client may hold open.
 
@@ -138,12 +158,16 @@ def copy_live_session(source: str, target: str) -> None:
     Limits: the copy is one backup step, so it holds a read transaction on the
     source until it ends. In rollback-journal mode a writer waits for it (in WAL
     mode it does not). Windows cannot flush a directory, so there the rename is
-    not flushed separately. Both paths are taken as real paths, as the operating
-    system opens them, so a target that is a symlink gets the copy at the file it
-    points to, as ``shutil.copy2`` did.
+    not flushed separately. The source opens by the name the client uses, and
+    the target as its real path, so a target that is a symlink gets the copy at
+    the file it points to, as ``shutil.copy2`` did.
     """
-    # The files the operating system opens: symlinks first, then "..".
-    source = os_real_path(source)
+    # The name the client uses, made absolute but not resolved: SQLite resolves
+    # it as the client's SQLite does. On Windows SQLite finds the open WAL index
+    # of a database by its name, so another name for the same file (its real
+    # path, a mapped drive, a UNC path) does not share the client's.
+    if not os.path.isabs(source):
+        source = os.path.join(os.getcwd(), source)
     if not os.path.isfile(source):
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), source)
     target = os_real_path(target)
@@ -161,7 +185,7 @@ def copy_live_session(source: str, target: str) -> None:
         try:
             dst = sqlite3.connect(tmp)
             try:
-                src.backup(dst)
+                src.backup(dst, progress=_give_up_after(COPY_LOCK_WAIT_SECONDS))
             finally:
                 dst.close()
         finally:
