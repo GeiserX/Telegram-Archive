@@ -936,3 +936,29 @@ async fn explicit_jumps_ignore_the_filters() {
         Vec::<i64>::new()
     );
 }
+
+// F014: the page parameters read integers like every other viewer route.
+#[tokio::test]
+async fn integer_params_use_the_shared_python_rule() {
+    let db = sqlite().await;
+    let viewer = app(&db, false);
+    assert_eq!(ids(&read(&viewer, "?limit=1_0").await), [4, 3, 2, 1]);
+    assert_eq!(ids(&read(&viewer, "?limit=0_1").await), [4]);
+    assert_eq!(
+        ids(&read(&viewer, "?limit=2.0&offset=1_0").await),
+        [] as [i64; 0]
+    );
+    for bad in ["_10", "1__0", "10_", "1.5"] {
+        let errors = get(&viewer, &format!("sample-room/messages?limit={bad}"), 422).await;
+        assert_eq!(errors["detail"][0]["type"], "int_parsing", "{bad}");
+        assert_eq!(
+            errors["detail"][0]["loc"],
+            json!(["query", "limit"]),
+            "{bad}"
+        );
+        assert_eq!(errors["detail"][0]["input"], bad, "{bad}");
+    }
+    let path = get(&viewer, "sample-room/messages/1__0/versions", 422).await;
+    assert_eq!(path["detail"][0]["loc"], json!(["path", "message_id"]));
+    assert_eq!(path["detail"][0]["type"], "int_parsing");
+}

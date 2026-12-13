@@ -3,7 +3,8 @@
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-fn integer(raw: &str) -> Option<i64> {
+/// Parse one integer parameter the way the Python API does.
+pub fn integer(raw: &str) -> Option<i64> {
     // FastAPI also accepts integral decimals and underscores between digits.
     let raw = raw.trim();
     let whole = match raw.split_once('.') {
