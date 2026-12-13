@@ -172,6 +172,18 @@ pub(crate) fn shared_candidates<'a>(
         .chain(name.map(|name| shared.join(name)))
 }
 
+/// The shared blob named `name` whose bytes have `digest`, under any of
+/// its candidate names: the bucket entry, the disambiguated name kept
+/// beside it, another bucket, or the legacy flat entry.
+pub fn find_shared_blob(shared: &Path, name: &str, digest: &str) -> Option<PathBuf> {
+    let root = shared.canonicalize().ok()?;
+    shared_candidates(shared, name, Some(digest)).find(|path| {
+        path.canonicalize()
+            .is_ok_and(|real| real.starts_with(&root))
+            && crate::atomic::compute_file_hash(path).is_ok_and(|hash| hash == digest)
+    })
+}
+
 /// Include dangling entries. An unavailable managed target must not be overwritten.
 pub fn resolve_shared_file_path(shared: &Path, name: &str, hash: Option<&str>) -> Option<PathBuf> {
     shared_candidates(shared, name, hash).find(|path| path.symlink_metadata().is_ok())
