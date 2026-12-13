@@ -157,13 +157,16 @@ pub(crate) struct Avatars {
     listing: tokio::sync::Mutex<Option<AvatarIndex>>,
 }
 
+// File names per user id; the account rule picks among them per request.
+type AvatarNames = Arc<HashMap<i64, Vec<String>>>;
+
 struct AvatarIndex {
     modified: SystemTime,
-    ids: Arc<HashSet<i64>>,
+    ids: AvatarNames,
 }
 
 impl Avatars {
-    async fn ids(&self, root: &Path) -> std::io::Result<Arc<HashSet<i64>>> {
+    async fn ids(&self, root: &Path) -> std::io::Result<AvatarNames> {
         let path = root.join("avatars/users");
         let mut listing = self.listing.lock().await;
         let modified = tokio::fs::metadata(&path).await?.modified()?;
@@ -172,17 +175,19 @@ impl Avatars {
         {
             return Ok(old.ids.clone());
         }
-        let mut ids = HashSet::new();
+        let mut ids = HashMap::<i64, Vec<String>>::new();
         let mut dir = tokio::fs::read_dir(path).await?;
         while let Some(entry) = dir.next_entry().await? {
-            if let Some(id) = entry
-                .file_name()
-                .to_str()
-                .and_then(|s| s.strip_suffix(".jpg"))
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if let Some(id) = name
+                .strip_suffix(".jpg")
                 .and_then(|s| s.split('_').next())
                 .and_then(|s| s.parse::<i64>().ok())
             {
-                ids.insert(id);
+                ids.entry(id).or_default().push(name.to_owned());
             }
         }
         let ids = Arc::new(ids);
@@ -206,6 +211,27 @@ pub async fn senders(chat: &Chat, rows: &mut [Value]) -> Result<()> {
             .unwrap_or_default()
     } else {
         Arc::default()
+    };
+    // The sender route serves by this account's avatar rule, so advertise a
+    // URL only when that rule admits a cached file.
+    let pairs: Vec<(i32, i64)> = rows
+        .iter()
+        .filter_map(|r| r["sender_id"].as_i64())
+        .filter(|id| avatar_ids.contains_key(id))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .filter_map(|id| Some((i32::try_from(chat.account).ok()?, id)))
+        .collect();
+    let rules = chat.db().avatar_photos(&pairs).await;
+    let has_avatar = |id: i64| {
+        let rule = i32::try_from(chat.account)
+            .ok()
+            .and_then(|account| rules.get(&(account, id)))
+            .cloned()
+            .unwrap_or_default();
+        avatar_ids
+            .get(&id)
+            .is_some_and(|names| names.iter().any(|n| rule.allows(n, id)))
     };
     let scope = &chat.principal.scope;
     let mut visible = HashSet::from([chat.account]);
@@ -248,7 +274,7 @@ pub async fn senders(chat: &Chat, rows: &mut [Value]) -> Result<()> {
         }
         row["sender_avatar_url"] = if row["sender_id"]
             .as_i64()
-            .is_some_and(|n| n > 0 && avatar_ids.contains(&n))
+            .is_some_and(|n| n > 0 && has_avatar(n))
         {
             json!(format!("/media/avatar/{}/{}", chat.reference, row["id"]))
         } else {

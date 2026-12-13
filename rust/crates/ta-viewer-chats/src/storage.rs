@@ -93,20 +93,23 @@ pub(crate) async fn accounts(db: &Database, scope: &ChatScope) -> Result<Vec<Val
 pub(crate) async fn folders(db: &Database, scope: &ChatScope) -> Result<Vec<Value>, Error> {
     let rows = with_pool!(db, pool, {
         let mut q = QueryBuilder::new(
-            "SELECT f.id,f.title,f.emoticon,f.sort_order,COUNT(*)
+            "SELECT f.account_id,f.id,f.title,f.emoticon,f.sort_order,COUNT(*)
              FROM chat_folders f JOIN chat_folder_members fm
              ON fm.account_id=f.account_id AND fm.folder_id=f.id
              JOIN chats c ON c.account_id=fm.account_id AND c.id=fm.chat_id WHERE 1=1",
         );
         restrict(&mut q, scope);
         q.push(" GROUP BY f.account_id,f.id,f.title,f.emoticon,f.sort_order ORDER BY f.sort_order,f.title")
-            .build_query_as::<(i32,String,Option<String>,i32,i64)>().fetch_all(pool).await?
+            .build_query_as::<(i32,i32,String,Option<String>,i32,i64)>().fetch_all(pool).await?
     });
+    // Folder ids are per account, so two accounts can both have folder 2.
+    // account_id lets a tab ask for its own folder (folder_account_id).
     Ok(rows
         .into_iter()
-        .map(|(id, title, emoticon, sort_order, count)| {
+        .map(|(account, id, title, emoticon, sort_order, count)| {
             json!({
-                "id":id,"title":title,"emoticon":emoticon,"sort_order":sort_order,"chat_count":count
+                "id":id,"account_id":account,"title":title,"emoticon":emoticon,
+                "sort_order":sort_order,"chat_count":count
             })
         })
         .collect())
@@ -145,8 +148,13 @@ where
             " AND EXISTS (SELECT 1 FROM chat_folder_members fm
                  WHERE fm.account_id=c.account_id AND fm.chat_id=c.id AND fm.folder_id=",
         )
-        .push_bind(folder)
-        .push(")");
+        .push_bind(folder);
+        // Without the account, folder_id keeps matching every visible
+        // account's folder with that id, as older viewers expect.
+        if let Some(account) = filter.folder_account_id {
+            q.push(" AND fm.account_id=").push_bind(account);
+        }
+        q.push(")");
     }
     if let Some(search) = &filter.search {
         let handle = search
@@ -274,36 +282,6 @@ pub(crate) async fn removals(
             .await?
     });
     Ok(rows.into_iter().collect())
-}
-
-/// Photo ids each chat's own account recorded. The avatar route serves only
-/// these files once an account has any record, so the list must not
-/// advertise another account's photo either.
-pub(crate) async fn sightings(
-    db: &Database,
-    pairs: &[(i32, i64)],
-) -> Result<HashMap<(i32, i64), HashSet<i64>>, Error> {
-    if pairs.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let rows = with_pool!(db, pool, {
-        let mut q = QueryBuilder::new(
-            "SELECT account_id,chat_id,photo_id FROM avatar_history
-             WHERE photo_id IS NOT NULL AND (account_id,chat_id) IN (",
-        );
-        q.push_values(pairs, |mut row, &(account, id)| {
-            row.push_bind(account).push_bind(id);
-        });
-        q.push(")")
-            .build_query_as::<(i32, i64, i64)>()
-            .fetch_all(pool)
-            .await?
-    });
-    let mut seen = HashMap::<_, HashSet<i64>>::new();
-    for (account, chat, photo) in rows {
-        seen.entry((account, chat)).or_default().insert(photo);
-    }
-    Ok(seen)
 }
 
 pub(crate) async fn topics(db: &Database, c: &Chat) -> Result<Vec<Value>, Error> {

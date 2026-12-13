@@ -1,13 +1,17 @@
 //! The media route chooses a file. Search only needs to know whether one
 //! exists, including legacy names. Reuse the listing of names until the
 //! folder changes, and check each candidate on disk at lookup time, so a
-//! restored symlink target shows without a folder change.
+//! restored symlink target shows without a folder change. Each chat keeps
+//! the avatar route's account rule (ta_db::AvatarPhotos).
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::SystemTime,
 };
+
+/// (private, chat id, account id) of one result's chat.
+pub(super) type Key = (bool, i64, i32);
 
 struct Listing {
     modified: SystemTime,
@@ -28,14 +32,16 @@ impl Avatars {
         }
     }
 
-    pub async fn lookup(self, mut wanted: HashSet<(bool, i64)>) -> HashSet<(bool, i64)> {
+    /// The keys with a servable avatar; each key carries the avatar route's
+    /// rule for its account, so search advertises exactly what it serves.
+    pub async fn lookup(self, wanted: HashMap<Key, ta_db::AvatarPhotos>) -> HashSet<Key> {
         if wanted.is_empty() {
-            return wanted;
+            return HashSet::new();
         }
         tokio::task::spawn_blocking(move || {
             let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
             for (private, folder) in [(true, "users"), (false, "chats")] {
-                if !wanted.iter().any(|k| k.0 == private) {
+                if !wanted.keys().any(|k| k.0 == private) {
                     continue;
                 }
                 let path = self.root.join(folder);
@@ -66,13 +72,23 @@ impl Avatars {
             }
             // is_file follows symlinks, so a dangling link counts only once
             // its target exists again.
-            wanted.retain(|(private, id)| {
-                folders
-                    .get(private)
-                    .and_then(|f| f.ids.get(id))
-                    .is_some_and(|paths| paths.iter().any(|p| p.is_file()))
-            });
             wanted
+                .into_iter()
+                .filter(|((private, id, _), rule)| {
+                    folders
+                        .get(private)
+                        .and_then(|f| f.ids.get(id))
+                        .is_some_and(|paths| {
+                            paths.iter().any(|p| {
+                                p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| rule.allows(n, *id))
+                                    && p.is_file()
+                            })
+                        })
+                })
+                .map(|(key, _)| key)
+                .collect()
         })
         .await
         .unwrap_or_default()
@@ -93,11 +109,14 @@ mod tests {
         let target = elsewhere.join("a.jpg");
         std::os::unix::fs::symlink(&target, chats.join("8_45.jpg")).unwrap();
         let avatars = Avatars::new(root.clone());
-        let wanted = || HashSet::from([(false, 8)]);
+        let wanted = || HashMap::from([((false, 8, 1), ta_db::AvatarPhotos::Any)]);
         assert!(avatars.clone().lookup(wanted()).await.is_empty());
         // Restoring the target leaves the avatars folder untouched.
         std::fs::write(&target, b"jpg").unwrap();
-        assert_eq!(avatars.clone().lookup(wanted()).await, wanted());
+        assert_eq!(
+            avatars.clone().lookup(wanted()).await,
+            HashSet::from([(false, 8, 1)])
+        );
         std::fs::remove_file(&target).unwrap();
         assert!(avatars.clone().lookup(wanted()).await.is_empty());
         std::fs::remove_dir_all(root).unwrap();

@@ -303,8 +303,9 @@ impl Session<'_> {
         let sqlite = matches!(self, Self::Sqlite(_));
         let stamp = before.revision.clone();
         if stamp.as_deref() == Some(HEAD) {
-            self.extend().await?;
-            return validate(&before);
+            // Refuse a broken archive before any DDL or backfill touches it.
+            validate(&before)?;
+            return self.extend().await;
         }
         if before.has_table("alembic_version")
             && (stamp.is_none() || before.primary_key("alembic_version") != ["version_num"])

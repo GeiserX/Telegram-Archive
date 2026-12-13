@@ -1,6 +1,6 @@
 use super::{
     Error, Page, Params, Reply,
-    avatars::Avatars,
+    avatars::{Avatars, Key},
     date,
     sql::{CHAT, FOLD, Grants, ORDER, SENDER, access, scoped_query},
 };
@@ -65,11 +65,23 @@ pub(super) async fn search(
     }
     let more = rows.len() > page.limit;
     rows.truncate(page.limit);
+    let chats: Vec<_> = rows
+        .iter()
+        .filter(|r| !r.removed)
+        .map(|r| (r.chat_account_id, r.chat_id))
+        .collect();
+    let rules = db.avatar_photos(&chats).await;
     let avatars = cache
         .lookup(
             rows.iter()
                 .filter(|r| !r.removed)
-                .map(Hit::avatar_key)
+                .map(|r| {
+                    let rule = rules
+                        .get(&(r.chat_account_id, r.chat_id))
+                        .cloned()
+                        .unwrap_or_default();
+                    (r.avatar_key(), rule)
+                })
                 .collect(),
         )
         .await;
@@ -205,7 +217,8 @@ impl Search {
         SELECT m.id, m.date, m.text, m.sender_name, s.id AS sender_account_id,
                m.is_deleted, f.title AS topic_title, p.via, m.chat_id,
                c.ref AS chat_ref, c.title, c.first_name, c.last_name, c.username, c.type AS kind,
-               c.is_forum, c.account_deleted_at, ({removed}) AS removed
+               c.is_forum, c.account_deleted_at, ({removed}) AS removed,
+               c.account_id AS chat_account_id
         FROM page p JOIN messages m ON m.account_id=p.account_id AND m.chat_id=p.chat_id AND m.id=p.id
         {CHAT} {SENDER}
         LEFT JOIN forum_topics f ON f.account_id=m.account_id AND f.chat_id=m.chat_id
@@ -277,14 +290,15 @@ struct Hit {
     is_forum: i32,
     account_deleted_at: Option<NaiveDateTime>,
     removed: bool,
+    chat_account_id: i32,
 }
 
 impl Hit {
-    fn avatar_key(&self) -> (bool, i64) {
-        (self.kind == "private", self.chat_id)
+    fn avatar_key(&self) -> Key {
+        (self.kind == "private", self.chat_id, self.chat_account_id)
     }
 
-    fn json(self, avatars: &HashSet<(bool, i64)>) -> Value {
+    fn json(self, avatars: &HashSet<Key>) -> Value {
         let avatar_url =
             (!self.removed && !self.chat_ref.is_empty() && avatars.contains(&self.avatar_key()))
                 .then(|| format!("/media/avatar/{}", self.chat_ref));

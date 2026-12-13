@@ -12,6 +12,7 @@ pub use connect::{connect, postgres_options};
 pub use migrate::{HEAD, migrate};
 pub use schema::Capabilities;
 use sqlx::{PgPool, SqlitePool};
+pub use viewer::AvatarPhotos;
 
 #[derive(Clone, Debug)]
 pub enum Database {
