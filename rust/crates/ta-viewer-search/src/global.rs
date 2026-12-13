@@ -68,7 +68,7 @@ pub(super) async fn search(
     let chats: Vec<_> = rows
         .iter()
         .filter(|r| !r.removed)
-        .map(|r| (r.chat_account_id, r.chat_id, r.avatar_photo_id))
+        .map(|r| (r.chat_account_id, r.chat_id))
         .collect();
     let rules = db.avatar_photos(&chats).await;
     let avatars = cache
@@ -218,7 +218,7 @@ impl Search {
                m.is_deleted, f.title AS topic_title, p.via, m.chat_id,
                c.ref AS chat_ref, c.title, c.first_name, c.last_name, c.username, c.type AS kind,
                c.is_forum, c.account_deleted_at, ({removed}) AS removed,
-               c.account_id AS chat_account_id, c.avatar_photo_id
+               c.account_id AS chat_account_id
         FROM page p JOIN messages m ON m.account_id=p.account_id AND m.chat_id=p.chat_id AND m.id=p.id
         {CHAT} {SENDER}
         LEFT JOIN forum_topics f ON f.account_id=m.account_id AND f.chat_id=m.chat_id
@@ -291,7 +291,6 @@ struct Hit {
     account_deleted_at: Option<NaiveDateTime>,
     removed: bool,
     chat_account_id: i32,
-    avatar_photo_id: Option<i64>,
 }
 
 impl Hit {

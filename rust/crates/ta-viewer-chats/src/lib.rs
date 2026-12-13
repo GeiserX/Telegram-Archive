@@ -161,7 +161,7 @@ impl Viewer {
             .unwrap_or_default();
         let all = chats
             .iter()
-            .map(|c| (c.account_id, c.id, c.avatar_photo_id))
+            .map(|c| (c.account_id, c.id))
             .collect::<Vec<_>>();
         let rules = self.db.avatar_photos(&all).await;
         let keys = chats
