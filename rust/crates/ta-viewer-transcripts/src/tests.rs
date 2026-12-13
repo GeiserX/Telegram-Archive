@@ -297,6 +297,38 @@ async fn bubble_uses_same_account_done_twins_until_any_own_row_and_reads_history
     assert_eq!(call(&app, "GET", CHAT, user(), 200).await, json!([queued]));
 }
 
+// A same-hash twin owned by another chat, or by no media at all,
+// is never served; a same-chat twin found only in media history still is.
+#[tokio::test]
+async fn twins_from_another_chat_or_without_an_owner_are_not_served() {
+    let db = archive().await;
+    sql(
+        &db,
+        r#"INSERT INTO media_transcripts
+        (account_id,media_id,status,idempotency_key,text,requested_at,created_at) VALUES
+        (1,'elsewhere','done','digest','other chat',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+        (1,'vanished','done','digest','no owner',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"#,
+    )
+    .await;
+    let app = protected(db.clone(), settings());
+    let mut reader = user();
+    reader.scope = ChatScope::from_columns([], None, Some(r#"["one"]"#), false);
+    assert_eq!(
+        call(&app, "GET", CHAT, reader.clone(), 200).await,
+        json!([])
+    );
+    sql(
+        &db,
+        r#"INSERT INTO media_transcripts
+        (account_id,media_id,status,idempotency_key,text,requested_at,created_at) VALUES
+        (1,'old-z','done','digest','same chat',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"#,
+    )
+    .await;
+    let rows = call(&app, "GET", CHAT, reader, 200).await;
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["text"], "same chat");
+}
+
 #[tokio::test]
 async fn disabled_reads_and_ask_eligibility_do_not_require_a_service() {
     let db = archive().await;
