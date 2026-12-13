@@ -244,11 +244,19 @@ impl Copier<'_> {
             if self.write {
                 let dir = dest.parent().ok_or(MergeError::File)?;
                 fs::create_dir_all(dir)?;
-                let path = pathdiff::diff_paths(blob, dir).ok_or(MergeError::File)?;
+                // An in-root directory alias can sit at another depth. The link
+                // resolves from the real directory, so compute it from there.
+                let blob = blob.canonicalize()?;
+                let path =
+                    pathdiff::diff_paths(&blob, dir.canonicalize()?).ok_or(MergeError::File)?;
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(path, &dest)?;
                 #[cfg(windows)]
                 std::os::windows::fs::symlink_file(path, &dest)?;
+                if dest.canonicalize().ok() != Some(blob) {
+                    let _ = fs::remove_file(&dest);
+                    return Err(refused("a new media link does not reach its shared file"));
+                }
             } else {
                 self.planned.insert(dest);
             }

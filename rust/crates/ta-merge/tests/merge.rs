@@ -511,6 +511,26 @@ async fn shared_blob_reuse_deduplication_and_avatars() {
     assert_eq!(fs::read(dst.join("-7/earlier")).unwrap(), b"old");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_through_an_aliased_chat_folder_reaches_its_blob() {
+    use std::os::unix::fs::symlink;
+    let mut f = Fixture::new().await;
+    let dst = f.options.target_media.clone();
+    fs::create_dir_all(dst.join("nested/real")).unwrap();
+    symlink("nested/real", dst.join("-7")).unwrap();
+    write(f.media.join("_shared/pic"), b"photo");
+    fs::create_dir_all(f.media.join("-7")).unwrap();
+    symlink("../_shared/pic", f.media.join("-7/photo")).unwrap();
+    let m = f.dry_then_real().await.media.unwrap();
+    assert_eq!((m.blobs, m.links), (1, 1));
+    assert_eq!(fs::read(dst.join("-7/photo")).unwrap(), b"photo");
+    assert_eq!(
+        fs::read_link(dst.join("nested/real/photo")).unwrap(),
+        Path::new("../../_shared/pic")
+    );
+}
+
 #[tokio::test]
 async fn plain_file_conflict_and_unusable_paths() {
     let mut f = Fixture::new().await;
