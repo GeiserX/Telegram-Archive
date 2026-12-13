@@ -60,6 +60,19 @@ pub struct ChatArgs {
 /// A publication found the destination taken. Writer errors never take this form.
 struct Exists;
 
+/// The mode for a file that replaces one with mode `mode`. When the
+/// replacement could not take the replaced file's group, only the owner keeps
+/// access: dropping just the group bits would move the old group's members to
+/// the "other" bits, which can grant more (0o604).
+#[cfg(unix)]
+fn replaced_mode(mode: u32, group_kept: bool) -> u32 {
+    if group_kept {
+        mode & 0o777
+    } else {
+        mode & 0o700
+    }
+}
+
 /// Write through a staging file, then publish it at `path`. The staging file is
 /// owner-only while it is written. A replaced file keeps its own mode and
 /// group; a new file gets 0o666 less the umask.
@@ -77,29 +90,6 @@ fn atomic<T>(
         builder.permissions(fs::Permissions::from_mode(0o600));
     }
     let mut temp = builder.tempfile_in(dir)?;
-    #[cfg(unix)]
-    let (mode, group) = {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        match fs::symlink_metadata(path) {
-            Ok(m) if force && m.is_file() => (
-                fs::Permissions::from_mode(m.permissions().mode() & 0o777),
-                Some(m.gid()),
-            ),
-            // An empty probe created 0o666 shows the umask without ever
-            // widening the staging file or touching the process umask.
-            _ => (
-                tempfile::Builder::new()
-                    .prefix(".export-")
-                    .suffix(".mode")
-                    .permissions(fs::Permissions::from_mode(0o666))
-                    .tempfile_in(dir)?
-                    .as_file()
-                    .metadata()?
-                    .permissions(),
-                None,
-            ),
-        }
-    };
     let result = {
         let mut out = BufWriter::new(temp.as_file_mut());
         let result = write(&mut out)?;
@@ -109,17 +99,25 @@ fn atomic<T>(
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let mut mode = mode;
-        if let Some(gid) = group {
-            // The group bits belong to the replaced file's group. When the
-            // staging file cannot take that group, its own group gets nothing.
-            let file = temp.as_file();
-            if std::os::unix::fs::fchown(file, None, Some(gid)).is_err()
-                || file.metadata()?.gid() != gid
-            {
-                mode.set_mode(mode.mode() & !0o070);
+        let mode = match fs::symlink_metadata(path) {
+            Ok(m) if force && m.is_file() => {
+                // The group bits belong to the replaced file's group.
+                let file = temp.as_file();
+                let kept = std::os::unix::fs::fchown(file, None, Some(m.gid())).is_ok()
+                    && file.metadata()?.gid() == m.gid();
+                fs::Permissions::from_mode(replaced_mode(m.permissions().mode(), kept))
             }
-        }
+            // An empty probe created 0o666 shows the umask without ever
+            // widening the staging file or touching the process umask.
+            _ => tempfile::Builder::new()
+                .prefix(".export-")
+                .suffix(".mode")
+                .permissions(fs::Permissions::from_mode(0o666))
+                .tempfile_in(dir)?
+                .as_file()
+                .metadata()?
+                .permissions(),
+        };
         temp.as_file().set_permissions(mode)?;
     }
     if force {
@@ -369,5 +367,18 @@ impl BackupArgs {
                 )
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::replaced_mode;
+
+    #[test]
+    fn replaced_mode_without_the_group_is_owner_only() {
+        assert_eq!(replaced_mode(0o100640, true), 0o640);
+        assert_eq!(replaced_mode(0o640, false), 0o600);
+        assert_eq!(replaced_mode(0o604, false), 0o600);
+        assert_eq!(replaced_mode(0o646, false), 0o600);
     }
 }
