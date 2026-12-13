@@ -510,6 +510,8 @@ const closePinnedView = () => { CALLS.push('closePinnedView'); showPinnedOnly.va
 const closeChatSearch = async () => { CALLS.push('closeChatSearch'); chatSearchOpen.value = false; };
 const resetPendingMediaNotice = () => {};
 const stopMessageRefresh = () => CALLS.push('stopMessageRefresh');
+let chatVersion = 0;
+const loading = ref(true);
 """,
                 _search_predicates(html),
                 _setup_slice(html, "const closeChat = () =>"),
@@ -523,6 +525,8 @@ assert.equal(showInfoPanel.value, false);
 assert.equal(showPinnedOnly.value, false);
 assert.equal(chatSearchOpen.value, false);
 assert.deepEqual(CALLS, ['noteViewPick', 'closeInfoPanel', 'closePinnedView', 'closeChatSearch', 'stopMessageRefresh']);
+assert.equal(chatVersion, 1, 'the loads of the closed chat discard themselves');
+assert.equal(loading.value, false);
 """,
             ]
         )
@@ -680,6 +684,47 @@ assert.equal(location.href, 'http://localhost/?keep=1');
     )
 
 
+def test_a_guard_armed_while_a_link_loads_leaves_the_link_under_it() -> None:
+    # The linked chat shows while its window still loads. The guard entry has
+    # no link, so the first Back closes the chat; the entry under it keeps the
+    # link, which the chat's close then drops.
+    _run_node(
+        _guard_script(
+            """
+selectedChat.value = { ref: 'c1' };
+syncAppGuard({ withoutLink: true });
+assert.equal(historyCalls.pushes, 1);
+assert.equal(location.href, 'http://localhost/?keep=1', 'the guard entry leaves the link out');
+assert.equal(entries[0].url, 'http://localhost/?chat=c1&msg=5&keep=1', 'the entry under it keeps the link');
+pressBack();
+assert.equal(selectedChat.value, null, 'the first Back closes the linked chat');
+assert.equal(leftApp, false);
+""",
+            history="entries[0].url = 'http://localhost/?chat=c1&msg=5&keep=1';",
+        )
+    )
+
+
+def test_a_reload_on_a_link_guard_entry_steps_back_onto_the_link() -> None:
+    # A reload while the link loads lands on the guard entry, which has no
+    # link. No view is open yet, so the guard steps back onto the entry under
+    # it, and the link opens again from there.
+    _run_node(
+        _guard_script(
+            """
+deliverHistory();
+assert.equal(new URL(location.href).searchParams.get('chat'), 'c1', 'a reload still retries the link');
+assert.ok(!(window.history.state && window.history.state.tgAppGuard));
+""",
+            history=(
+                "entries[0].url = 'http://localhost/?chat=c1&msg=5&keep=1';\n"
+                "entries.push({ state: { tgAppGuard: true }, url: 'http://localhost/?keep=1' });\n"
+                "entryIndex = 1;"
+            ),
+        )
+    )
+
+
 def test_a_retryable_link_stays_when_the_reader_did_not_leave_it() -> None:
     _run_node(
         _guard_script(
@@ -781,6 +826,8 @@ const closePinnedView = () => {};
 const closeChatSearch = async () => { CALLS.push('closeChatSearch'); deletedOnly.value = false; };
 const resetPendingMediaNotice = () => {};
 const stopMessageRefresh = () => {};
+let chatVersion = 0;
+const loading = ref(false);
 """,
                 _search_predicates(html),
                 _setup_slice(html, "const closeChat = () =>"),

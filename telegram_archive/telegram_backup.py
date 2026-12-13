@@ -1513,52 +1513,40 @@ class TelegramBackup:
 
                         async def _sweep() -> None:
                             nonlocal resolved_in_sweep, sweep_completed
-                            bare_dialog_hits: dict[int, list[Any]] = {}
                             # No folder/archived kwarg ON PURPOSE: with folder
                             # unspecified, Telethon returns ALL dialogs including
                             # archived ones — an unresolved DM may well be
                             # archived (#234). Do NOT reuse _get_dialogs() here:
                             # it pins folder=0/folder=1.
                             async for dialog in self.client.iter_dialogs(limit=limit):
+                                matched: list[int] = []
                                 if dialog.id in pending:
+                                    matched = [dialog.id]
+                                elif isinstance(dialog.id, int):
+                                    bare = bare_peer_id(dialog.id)
+                                    bare_matches = None if bare in ambiguous_bare_ids else pending_by_bare.get(bare)
+                                    if bare_matches and len(bare_matches) == 1:
+                                        matched = [m for m in bare_matches if m in pending]
+                                if matched:
                                     # The dialog already carries the entity
                                     # get_entity would return — grab it directly
                                     # and skip a second API call.
                                     filtered_dialogs.append(SimpleDialog(dialog.entity))
                                     seen_chat_ids.add(dialog.id)
-                                    pending.discard(dialog.id)
-                                    if isinstance(dialog.id, int):
-                                        bucket = pending_by_bare.get(bare_peer_id(dialog.id))
-                                        if bucket is not None:
-                                            bucket.discard(dialog.id)
-                                            if not bucket:
-                                                pending_by_bare.pop(bare_peer_id(dialog.id), None)
-                                    resolved_in_sweep += 1
+                                    for mcid in matched:
+                                        pending.discard(mcid)
+                                        if isinstance(mcid, int):
+                                            bucket = pending_by_bare.get(bare_peer_id(mcid))
+                                            if bucket is not None:
+                                                bucket.discard(mcid)
+                                                if not bucket:
+                                                    pending_by_bare.pop(bare_peer_id(mcid), None)
+                                    resolved_in_sweep += len(matched)
                                     if not pending:
                                         sweep_completed = True
                                         break
-                                elif isinstance(dialog.id, int):
-                                    bare = bare_peer_id(dialog.id)
-                                    bare_matches = None if bare in ambiguous_bare_ids else pending_by_bare.get(bare)
-                                    if bare_matches and len(bare_matches) == 1:
-                                        bare_dialog_hits.setdefault(bare, []).append(dialog)
                             else:
                                 sweep_completed = True
-                            for bare, hits in bare_dialog_hits.items():
-                                if len(hits) != 1:
-                                    continue
-                                dialog = hits[0]
-                                bare_matches = pending_by_bare.get(bare)
-                                matched = [m for m in (bare_matches or ()) if m in pending]
-                                if not matched:
-                                    continue
-                                if dialog.id not in seen_chat_ids:
-                                    filtered_dialogs.append(SimpleDialog(dialog.entity))
-                                    seen_chat_ids.add(dialog.id)
-                                for mcid in matched:
-                                    pending.discard(mcid)
-                                pending_by_bare.pop(bare, None)
-                                resolved_in_sweep += len(matched)
 
                         try:
                             await asyncio.wait_for(_sweep(), timeout=WHITELIST_RESOLVE_SWEEP_TIMEOUT_SECONDS)

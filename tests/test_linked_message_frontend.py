@@ -82,6 +82,8 @@ _ONT_DECLARATION = next(
     d
     for d in (
         "const openNotificationTarget = async (chatRef, messageId, externalGuard = null, "
+        "{ guardWindow = false, pickView = null, onViewShown = null } = {}) =>",
+        "const openNotificationTarget = async (chatRef, messageId, externalGuard = null, "
         "{ guardWindow = false, pickView = null } = {}) =>",
         "const openNotificationTarget = async (chatRef, messageId, externalGuard = null, { guardWindow = false } = {}) =>",
         "const openNotificationTarget = async (chatRef, messageId, externalGuard = null) =>",
@@ -759,7 +761,7 @@ const history = { state: null, replaceState(state, _, url) { location = new URL(
 // The Back guard's hold while a link opens. GUARD records the URL at each sync.
 let appGuardSuppressed = false
 const GUARD = []
-const syncAppGuard = () => { GUARD.push(location.search) }
+const syncAppGuard = (options) => { GUARD.push(location.search + (options?.withoutLink ? ' withoutLink' : '')) }
 const ref = (value) => ({ value })
 const selectedChat = ref(null)
 const selectedPaneTopic = ref(null)
@@ -799,6 +801,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const CHATS = { target: { ref: 'target' }, other: { ref: 'other' }, forum: { ref: 'forum', is_forum: true } }
 const TOPICS = { forum: [{ id: 1, title: 'General' }, { id: 7, title: 'Topic 7' }] }
 const loadTopics = async (chatRef) => { topics.value = TOPICS[chatRef] || [] }
+const loadChats = () => {}
 let LOOKUP_MS = 0
 const resolveChatById = async (chatRef) => { await sleep(LOOKUP_MS); return CHATS[chatRef] || null }
 let PROBE_MS = 0
@@ -921,6 +924,7 @@ const chatSearchPanelOn = () => messageFilterOn()
             "const openForumTopics = async (chat) =>",
             "const selectTopic = async (chat, topic, options = {}) =>",
             "const selectChat = async (chat, options = {}) =>",
+            "const navigateBackToChats = () =>",
             _ONT_DECLARATION,
             "const dropLinkParams = (...names) =>",
             "const linkedMessageMissing = async (chatRef, messageId) =>",
@@ -1046,6 +1050,61 @@ const chatSearchPanelOn = () => messageFilterOn()
                 self.assertIsNone(out["chat"])
                 self.assertEqual(out["url"], "?keep=1#frag")
                 self.assertFalse(out["held"])
+                # The window of the closed chat neither fills the pane nor toasts.
+                self.assertEqual(out["rows"], 0)
+                self.assertEqual(out["toasts"], [])
+
+    def test_the_back_guard_arms_once_the_linked_view_shows(self) -> None:
+        # The first Back must close the linked chat (or a forum's topic list)
+        # while its message window or topic lookup still loads. The guard entry
+        # leaves the link out; the entry under it keeps the link for a reload.
+        for name, url, setup in (
+            ("plain chat", "?chat=target&msg=42&keep=1#frag", "WINDOW_MS = 100000"),
+            ("forum topic list", "?chat=forum&msg=42&keep=1#frag", "PROBE_MS = 100000"),
+        ):
+            with self.subTest(name):
+                out = self._run(
+                    f"location = new URL('https://archive.example/{url}')\n{setup}\nappGuardSuppressed = true",
+                    "openLinkedMessage()\nawait sleep(10)\nSEEN.during = [appGuardSuppressed, GUARD]",
+                )
+                search = url.split("#")[0]
+                self.assertEqual(out["seen"], {"during": [False, [f"{search} withoutLink"]]})
+
+    def test_a_guard_the_reader_already_released_is_not_armed_again(self) -> None:
+        # The reader left the link before its view showed: noteViewPick already
+        # synced the guard, so the link's own view must not sync it a second time.
+        out = self._run(
+            "LOOKUP_MS = 30\nappGuardSuppressed = true",
+            "const link = openLinkedMessage()\nawait sleep(10)\nawait selectChat(CHATS.other)\n"
+            + "await link\nawait sleep(40)\nSEEN.guard = GUARD",
+        )
+        self.assertEqual(out["seen"], {"guard": ["?keep=1"]})
+
+    def test_leaving_a_link_from_its_clean_guard_entry_still_marks_it_dropped(self) -> None:
+        # The guard entry of a loading link has no ?chat=, but the entry under it
+        # does. A pick made there must still mark the link dropped, so popstate
+        # scrubs the entry under the guard when Back reaches it.
+        out = self._run(
+            "WINDOW_MS = 30",
+            "const link = openLinkedMessage()\nawait sleep(10)\n"
+            + "location = new URL('https://archive.example/?keep=1#frag')  // the guard entry\n"
+            + "await selectChat(CHATS.other)\nawait link\nSEEN.dropped = linkParamsDropped",
+        )
+        self.assertEqual(out["seen"], {"dropped": True})
+        self.assertEqual(out["chat"], "other")
+
+    def test_leaving_a_linked_forum_topic_list_abandons_the_link(self) -> None:
+        # The topic-list header's Back while the forum lookup still runs: the
+        # lookup must not open the topic when it answers, and a refresh must not
+        # reopen the link.
+        out = self._run(
+            "location = new URL('https://archive.example/?chat=forum&msg=42&keep=1#frag')\nPROBE_MS = 30",
+            "const link = openLinkedMessage()\nawait sleep(10)\nnavigateBackToChats()\nawait link\nawait sleep(40)",
+        )
+        self.assertEqual([out["nav"], out["topic"]], ["chatList", None])
+        self.assertEqual(out["windows"], [])
+        self.assertEqual(out["toasts"], [])
+        self.assertEqual(out["url"], "?keep=1#frag")
 
     def test_the_back_button_leaves_through_close_chat(self) -> None:
         # The chat header's Back button (phones), compiled and clicked: in a topic

@@ -1,0 +1,3 @@
+- The viewer arms its Back guard as soon as a shared link shows its chat or a forum topic list, so the first Back closes that view while its messages still load. The guard entry leaves the link out, and a reload still retries it.
+- Leaving a linked forum topic list abandons the link, so its topic lookup no longer reopens the topic. Closing a chat discards its in-flight loads, so a late message window no longer shows an error toast on a closed chat.
+- Fix the Spanish thousands separator in the search truncation text, and clarify forum-topic Back and menu close order in viewer docs.

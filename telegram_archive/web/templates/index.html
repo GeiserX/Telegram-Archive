@@ -12848,6 +12848,9 @@
 
                 // v6.2.0: Navigate back from topics view to parent chat list (pops all topic-related entries)
                 const navigateBackToChats = () => {
+                    // Leaving a linked forum's topic list abandons the link, or its
+                    // topic lookup would reopen the topic when it answers.
+                    if (pendingLink) noteViewPick()
                     while (navStack.value.length > 1) {
                         const top = navStack.value[navStack.value.length - 1]
                         if (top.type === 'topics' || (top.type === 'chat' && top.topicId)) {
@@ -14194,7 +14197,9 @@
                 // A sidebar search also guards the message window because a newer
                 // result can still be resolving its chat while the old window loads.
                 // A link's window survives opening the topic drawer in the same pane.
-                const openNotificationTarget = async (chatRef, messageId, externalGuard = null, { guardWindow = false, pickView = null } = {}) => {
+                // onViewShown runs once the chat, or a forum's topic list, is on
+                // screen, before its loads finish.
+                const openNotificationTarget = async (chatRef, messageId, externalGuard = null, { guardWindow = false, pickView = null, onViewShown = null } = {}) => {
                     const current = () => !externalGuard || externalGuard()
                     const pick = pickView || (externalGuard && !guardWindow ? asLinkPick : (open) => open())
                     const targetChat = await resolveChatById(chatRef)
@@ -14206,11 +14211,11 @@
                     // With a message to land on, the window around it is the only load the
                     // pane needs — the normal tail page would race it (its deferred
                     // scroll-to-bottom fires after the jump has positioned the view).
-                    await pick(() => selectChat(targetChat, { skipInitialLoad: Boolean(messageId) }))
-                    if (appGuardSuppressed) {
-                        appGuardSuppressed = false
-                        syncAppGuard()
-                    }
+                    // selectChat shows the chat (or openForumTopics the topic list) in
+                    // its synchronous start, then waits for messages, stats and pins.
+                    const shown = pick(() => selectChat(targetChat, { skipInitialLoad: Boolean(messageId) }))
+                    if (onViewShown) onViewShown()
+                    await shown
                     if (!messageId) return true
                     if (!current()) return false
                     if (targetChat.is_forum) {
@@ -14429,9 +14434,12 @@
                     jumpTarget.value = null
                     stopHoldingJumpTarget()
                     if (linkPicking) return
+                    // The guard entry of a link still loading holds no link, but the
+                    // entry under it does: mark the link dropped for popstate too.
+                    const leftLink = pendingLink !== null
                     pendingLink = null
                     const params = new URL(location.href).searchParams
-                    if (params.has('chat') || params.has('msg')) dropLinkParams('chat', 'msg')
+                    if (leftLink || params.has('chat') || params.has('msg')) dropLinkParams('chat', 'msg')
                     // The link left the URL, so the Back guard no longer waits for it.
                     if (appGuardSuppressed) {
                         appGuardSuppressed = false
@@ -14477,8 +14485,16 @@
                     const link = { chatRef, messageId }
                     pendingLink = link
                     const current = () => pendingLink === link
+                    // Once the linked chat is on screen, the first Back must close it,
+                    // even while its messages still load. The guard entry leaves the
+                    // link out; the entry under it keeps it, so a reload retries it.
+                    const onViewShown = () => {
+                        if (!appGuardSuppressed) return
+                        appGuardSuppressed = false
+                        syncAppGuard({ withoutLink: true })
+                    }
                     try {
-                        const opened = await openNotificationTarget(chatRef, messageId, current)
+                        const opened = await openNotificationTarget(chatRef, messageId, current, { onViewShown })
                         if (!current()) return
                         if (opened) {
                             dropLinkParams('chat', 'msg')
@@ -14506,8 +14522,10 @@
                     // other, and the sidebar loaders never touch the open chat.
                     // The app's Back guard waits for the link alone: a guard armed
                     // while the link is in the URL would copy ?chat=... into its
-                    // entry and make Back reload it. A slow sidebar must not hold
-                    // it, or the first Back leaves the archive.
+                    // entry and make Back reload it. The link arms it without the
+                    // link once its chat is on screen (onViewShown), and at the
+                    // latest when it ends. A slow sidebar must not hold it, or the
+                    // first Back leaves the archive.
                     appGuardSuppressed = true
                     const link = openLinkedMessage().finally(() => {
                         appGuardSuppressed = false
@@ -16581,6 +16599,10 @@
                 // panels that show the chat close with it, and its 3 s refresh stops.
                 const closeChat = () => {
                     noteViewPick()
+                    // In-flight loads of the closed chat discard themselves: a late
+                    // message window must not fill or toast on a closed pane.
+                    chatVersion++
+                    loading.value = false
                     if (showMediaGallery.value) showMediaGallery.value = false
                     if (showInfoPanel.value) closeInfoPanel()
                     if (showPinnedOnly.value) closePinnedView()
@@ -23477,12 +23499,23 @@
                 let appGuardClosing = false
                 let appGuardSuppressed = false
 
-                const ensureAppGuard = () => {
+                // withoutLink: a shared link is still loading. Its ?chat=&msg= stay
+                // on the entry under the guard only, so Back leaves the link behind
+                // and a reload of the guard entry steps back onto it and retries it.
+                const ensureAppGuard = ({ withoutLink = false } = {}) => {
                     if (appGuardSuppressed || appGuardActive || !hasAppBack.value) return
                     try {
+                        let url
+                        if (withoutLink) {
+                            const next = new URL(location.href)
+                            next.searchParams.delete('chat')
+                            next.searchParams.delete('msg')
+                            url = next.href
+                        }
                         window.history.pushState(
                             Object.assign({}, window.history.state, { tgAppGuard: true }),
-                            ''
+                            '',
+                            url
                         )
                         appGuardActive = true
                     } catch (e) {
@@ -23503,8 +23536,8 @@
                     }
                 }
 
-                const syncAppGuard = () => {
-                    if (hasAppBack.value) ensureAppGuard()
+                const syncAppGuard = (options) => {
+                    if (hasAppBack.value) ensureAppGuard(options)
                     else dropAppGuard()
                 }
 
