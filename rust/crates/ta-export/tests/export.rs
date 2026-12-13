@@ -449,6 +449,53 @@ fn replaced_exports_keep_their_mode_and_staging_is_private() {
     assert_eq!(staged, &[0o600; 3]);
 }
 
+/// A forced chat export and a backup export keep the replaced file's group.
+/// Needs a second group of the test user; skipped when there is none.
+#[cfg(unix)]
+#[test]
+fn replaced_exports_keep_their_group() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let fresh = dir.path().join("fresh");
+    fs::write(&fresh, "").unwrap();
+    let default = fs::metadata(&fresh).unwrap().gid();
+    let ids = std::process::Command::new("id").arg("-G").output().unwrap();
+    let Some(other) = String::from_utf8(ids.stdout)
+        .unwrap()
+        .split_whitespace()
+        .filter_map(|g| g.parse::<u32>().ok())
+        .find(|&g| g != default)
+    else {
+        eprintln!("skipped: the test user belongs to one group only");
+        return;
+    };
+    let prepare = |name: &str| {
+        let p = dir.path().join(name);
+        fs::write(&p, "previous").unwrap();
+        std::os::unix::fs::chown(&p, None, Some(other)).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o640)).unwrap();
+        p
+    };
+    let check = |p: &std::path::Path| {
+        let m = fs::metadata(p).unwrap();
+        assert_ne!(fs::read(p).unwrap(), b"previous");
+        assert_eq!((m.gid(), m.permissions().mode() & 0o777), (other, 0o640));
+    };
+    let out = prepare("out.json");
+    let mut db = Fixture {
+        chats: vec![chat()],
+        ..Default::default()
+    };
+    let path = out.to_str().unwrap();
+    assert_eq!(run(&mut db, &["--chat", "abc", "-o", path, "--force"]).0, 0);
+    check(&out);
+    let backup = prepare("backup.json");
+    let cmd =
+        BackupArgs::try_parse_from(["backup", "export", "-o", backup.to_str().unwrap()]).unwrap();
+    assert_eq!(cmd.run(&mut db, &mut Vec::new(), &mut Vec::new()), 0);
+    check(&backup);
+}
+
 #[test]
 fn recovery_preserves_previous_file_on_misaligned_transcript() {
     let dir = tempfile::tempdir().unwrap();
