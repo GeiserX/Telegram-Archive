@@ -2,6 +2,61 @@
 //! PostgreSQL cluster. Never read DATABASE_URL or a developer's archive.
 use ta_db::{Database, HEAD};
 
+// push_owner and purge_channels on each backend, in a transaction that is
+// rolled back so the archive stays as the oracle wrote it.
+macro_rules! push_ownership {
+    ($pool:expr) => {{
+        use ta_db::{Claimant, Collision, PushOwner};
+        let mut tx = $pool.begin().await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO viewer_tokens
+                (id,label,token_hash,token_salt,created_by,allowed_chat_ids,is_revoked,expires_at)
+             VALUES (901,'solo','p1','s','f','[]',0,NULL), (902,'pair','p2','s','f','[]',1,NULL),
+                    (903,'pair','p3','s','f','[]',0,NULL), (904,'old','p4','s','f','[]',0,'2020-01-01 00:00:00'),
+                    (905,NULL,'p5','s','f','[]',0,NULL);
+             INSERT INTO viewer_accounts (username,password_hash,salt,created_by,is_active)
+             VALUES ('token:old','h','s','f',1), ('plain','h','s','f',1);
+             INSERT INTO push_subscriptions (endpoint,p256dh,auth,username)
+             VALUES ('https://push.invalid/a','k','a','token:solo'), ('https://push.invalid/b','k','a','plain')",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let configured = ["operator".to_owned()].into();
+        let now = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        for (name, expected) in [
+            ("token:solo", PushOwner::Owner(Claimant::Share(901))),
+            ("token:pair", PushOwner::Collision(Collision::SharedLabel)),
+            ("token:old", PushOwner::Collision(Collision::DeadLink)),
+            ("token:token:905", PushOwner::Owner(Claimant::Share(905))),
+            ("plain", PushOwner::Owner(Claimant::Viewer)),
+            ("operator", PushOwner::Owner(Claimant::Configured)),
+            ("nobody", PushOwner::Nobody),
+        ] {
+            assert_eq!(
+                ta_db::push_owner(&mut *tx, name, &configured, now).await.unwrap(),
+                expected,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            ta_db::share_link_name(&mut *tx, 905).await.unwrap().as_deref(),
+            Some("token:token:905")
+        );
+        ta_db::purge_channels(&mut *tx, "token:solo").await.unwrap();
+        let left: Vec<String> =
+            sqlx::query_scalar("SELECT username FROM push_subscriptions WHERE endpoint LIKE 'https://push.invalid/%'")
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(left, ["plain"]);
+        tx.rollback().await.unwrap();
+    }};
+}
+
 #[tokio::test]
 #[ignore = "requires fixtures from tests/parity.py"]
 async fn python_archives() {
@@ -85,6 +140,12 @@ async fn python_archives() {
                 && let Database::Postgres(pool) = &db
             {
                 postgres_search(pool).await;
+            }
+            if name == "fresh" {
+                match &db {
+                    Database::Sqlite(pool) => push_ownership!(pool),
+                    Database::Postgres(pool) => push_ownership!(pool),
+                }
             }
             db.close().await;
         }
