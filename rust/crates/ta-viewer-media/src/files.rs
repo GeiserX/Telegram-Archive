@@ -5,7 +5,7 @@ use axum::{
 };
 use md5::{Digest, Md5};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use std::{ops::Range, time::UNIX_EPOCH};
+use std::{ops::Range, path::Component, time::UNIX_EPOCH};
 use tokio::{
     fs,
     io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
@@ -84,6 +84,14 @@ pub(super) async fn locate(
         return Some((contained(root, &candidate).await?, candidate));
     }
     let (folder, tail) = relative.to_str()?.split_once('/')?;
+    // `7//x` leaves the absolute tail `/x`, which `join` would put in place of
+    // the folder.
+    if !Path::new(tail)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
     let other = ta_export::media::legacy_folder(folder, chat_id)?;
     let fallback = Path::new(&other).join(tail);
     if !other.starts_with('-') && !owns(&fallback).await {
@@ -451,6 +459,26 @@ mod tests {
             resolve(&root, Some("-8/direct.bin"), -7, always).await,
             Some(root.join("-8/direct.bin"))
         );
+    }
+
+    #[tokio::test]
+    async fn a_double_slash_never_turns_the_fallback_absolute() {
+        // A row of group -7 whose stored path runs into another chat's file
+        // by an absolute path after `//`.
+        let (_dir, root) = archive(&["999/secret.bin"]);
+        let secret = root.join("999/secret.bin");
+        let secret = secret.to_str().unwrap();
+        for (stored, chat) in [
+            (format!("7/{secret}"), -7),
+            (format!("-7/{secret}"), -7),
+            (format!(r"7\{secret}"), -7),
+        ] {
+            assert_eq!(
+                resolve(&root, Some(&stored), chat, always).await,
+                None,
+                "{stored}"
+            );
+        }
     }
 
     #[test]
