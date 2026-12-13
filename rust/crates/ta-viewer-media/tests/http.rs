@@ -443,6 +443,43 @@ async fn post(app: &Router, url: &str) -> (u16, Value) {
     (status, serde_json::from_slice(&body).unwrap())
 }
 
+#[tokio::test]
+async fn avatar_fallback_stays_within_the_accounts_own_photos() {
+    let db = sqlite(
+        "INSERT INTO accounts (id,label) VALUES (2,'other');
+        INSERT INTO chats (account_id,id,ref,type,last_synced_message_id,avatar_photo_id)
+         VALUES (1,7,'room','private',0,4),(2,7,'other','private',0,8);
+        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (1,7,1,7,'2024-01-02 12:00:00','hi',0,0);
+        INSERT INTO avatar_history (account_id,chat_id,photo_id,seen_at)
+         VALUES (1,7,3,'2024-01-03 12:00:00'),(2,7,8,'2024-01-04 12:00:00');",
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("media");
+    let avatars = root.join("avatars/users");
+    fs::create_dir_all(&avatars).unwrap();
+    // Account 1 recorded photo 4 and saw photo 3; neither file is here yet.
+    // Only account 2 saw photo 8, and the legacy file has no photo id.
+    fs::write(avatars.join("7_8.jpg"), "other account").unwrap();
+    fs::write(avatars.join("7.jpg"), "legacy").unwrap();
+    let router = router_with_options(
+        db,
+        Options {
+            media_root: root,
+            ..Options::default()
+        },
+    );
+    let app = client(&router, "viewer", false, r#"["room"]"#);
+    for url in ["/media/avatar/room", "/media/avatar/room/1"] {
+        request(&app, url, &[], 404).await;
+    }
+    fs::write(avatars.join("7_3.jpg"), "seen by account 1").unwrap();
+    for url in ["/media/avatar/room", "/media/avatar/room/1"] {
+        assert_eq!(get(&app, url).await, "seen by account 1");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn open_commands_run_in_the_shell_with_quoted_values() {

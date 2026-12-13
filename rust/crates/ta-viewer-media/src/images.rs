@@ -86,34 +86,41 @@ async fn avatar_file(
     .fetch_optional(pool)
     .await)?
     .flatten();
+    let seen = sightings(app, &chat).await?;
     if let Some(wanted) = explicit
         && explicit != recorded
-        && !sightings(app, &chat)
-            .await?
-            .iter()
-            .any(|(seen, _)| *seen == Some(wanted))
+        && !seen.iter().any(|(photo, _)| *photo == Some(wanted))
     {
         return Err(no_file());
     }
-    if explicit.is_none()
-        && recorded.is_none()
-        && sightings(app, &chat)
-            .await?
-            .first()
-            .is_some_and(|(p, _)| p.is_none())
-    {
+    if explicit.is_none() && recorded.is_none() && seen.first().is_some_and(|(p, _)| p.is_none()) {
         return Err(no_file());
     }
+    let photo = |p: i64| dir.join(format!("{}_{p}.jpg", chat.id));
     if let Some(p) = explicit.or(recorded) {
-        let wanted = dir.join(format!("{}_{p}.jpg", chat.id));
-        if let Some(path) = files::contained(root, &wanted).await {
+        if let Some(path) = files::contained(root, &photo(p)).await {
             return files::serve(&path, headers, "image/jpeg", None, files::PRIVATE).await;
         }
         if explicit.is_some() {
             return Err(no_file());
         }
     }
-    let path = newest(root, &dir, chat.id).await.ok_or_else(no_file)?;
+    // The avatar folder is shared by every account. Once this account has
+    // recorded a photo for the id, fall back only to photos this account saw,
+    // newest sighting first, so another account's photo is never served.
+    let path = if recorded.is_none() && seen.is_empty() {
+        newest(root, &dir, chat.id).await
+    } else {
+        let mut found = None;
+        for p in seen.iter().filter_map(|(p, _)| *p) {
+            if let Some(path) = files::contained(root, &photo(p)).await {
+                found = Some(path);
+                break;
+            }
+        }
+        found
+    };
+    let path = path.ok_or_else(no_file)?;
     files::serve(&path, headers, "image/jpeg", None, files::PRIVATE).await
 }
 
