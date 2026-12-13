@@ -406,6 +406,29 @@ async fn push_channels_gain_their_share_link_on_a_head_archive() {
 }
 
 #[tokio::test]
+async fn a_broken_head_archive_is_refused_before_it_is_extended() {
+    let db = connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    // The backfill reads viewer_tokens, so running it first would fail with a
+    // database error instead of reporting the archive as incompatible.
+    sqlx::raw_sql(
+        "DROP INDEX idx_push_sub_source_token;
+        ALTER TABLE push_subscriptions DROP COLUMN source_token_id;
+        DROP TABLE viewer_tokens;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(db.migrate().await, Err(Error::Incompatible));
+    let after = db.capabilities().await.unwrap();
+    assert!(!after.has_column("push_subscriptions", "source_token_id"));
+    assert_eq!(after.revision.as_deref(), Some(HEAD));
+}
+
+#[tokio::test]
 async fn sqlite_change_pages_read_in_index_order() {
     let db = connect("sqlite::memory:").await.unwrap();
     db.migrate().await.unwrap();
