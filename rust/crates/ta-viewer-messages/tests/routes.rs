@@ -962,3 +962,41 @@ async fn integer_params_use_the_shared_python_rule() {
     assert_eq!(path["detail"][0]["loc"], json!(["path", "message_id"]));
     assert_eq!(path["detail"][0]["type"], "int_parsing");
 }
+
+// F015: a pending media row whose message is gone hides nothing.
+#[tokio::test]
+async fn pending_media_notice_ignores_orphan_media_rows() {
+    let db = sqlite().await;
+    filter_message(&db, 1, None).await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    // Legacy archives keep such rows; the upgrade preserves them.
+    sqlx::raw_sql(
+        "PRAGMA foreign_keys=OFF;
+        INSERT INTO media(account_id,chat_id,message_id,id,type,downloaded,download_attempts)
+        VALUES(1,8,9,'msg_9_video','video',0,0);
+        PRAGMA foreign_keys=ON;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let viewer = app(&db, false);
+    let on = "empty/messages?hide_pending_media=1";
+    assert_eq!(pending_notice(&viewer, on).await, None);
+    // A real pending message in another topic still carries the notice.
+    sqlx::query(
+        "INSERT INTO messages(account_id,chat_id,id,date,is_pinned,is_outgoing,reply_to_top_id)
+         VALUES(1,8,2,'2024-01-01 00:02:00',0,0,5)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    filter_media(&db, "msg_2_video", 2, "video", false, 0, None).await;
+    assert_eq!(
+        pending_notice(&viewer, &format!("{on}&topic_id=1"))
+            .await
+            .as_deref(),
+        Some("1")
+    );
+}
