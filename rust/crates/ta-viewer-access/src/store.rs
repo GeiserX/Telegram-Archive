@@ -136,7 +136,7 @@ pub(super) async fn issue(db: &Database, key: &str, login: Login<'_>) -> Result<
                     let (label, accounts, refs, legacy, no_download) = row.ok_or(Failure::TOKEN)?;
                     let label = label.filter(|v| !v.is_empty()).unwrap_or_else(|| format!("token:{id}"));
                     let mut user = Identity::viewer(
-                        &format!("token:{label}"), (accounts, refs, Some(legacy), no_download)
+                        &share_username(&label), (accounts, refs, Some(legacy), no_download)
                     );
                     user.role = "token";
                     (user, Some(id))
@@ -152,10 +152,13 @@ pub(super) async fn issue(db: &Database, key: &str, login: Login<'_>) -> Result<
                 .bind(key).bind(&user.username).bind(user.role).bind(restricted.then_some("[]"))
                 .bind(&user.accounts).bind(&user.refs).bind(i32::from(user.no_download))
                 .bind(source).bind(timestamp).execute(&mut *$tx).await?;
-            sqlx::query("DELETE FROM viewer_sessions WHERE username=$1 AND token NOT IN
-                (SELECT token FROM viewer_sessions WHERE username=$1
-                 ORDER BY created_at DESC,token DESC LIMIT 10)")
-                .bind(&user.username).execute(&mut *$tx).await?;
+            // Keep the new session and the newest nine others, as Python
+            // evicts before it creates. Clock steps or equal times cannot
+            // sort the new session out.
+            sqlx::query("DELETE FROM viewer_sessions WHERE username=$1 AND token<>$2 AND token NOT IN
+                (SELECT token FROM viewer_sessions WHERE username=$1 AND token<>$2
+                 ORDER BY created_at DESC,token DESC LIMIT 9)")
+                .bind(&user.username).bind(key).execute(&mut *$tx).await?;
             $tx.commit().await?;
             Ok(user)
         }};
@@ -261,6 +264,12 @@ pub(super) async fn session(
     Ok(user)
 }
 
+/// The session username of a share link. `viewer_sessions.username` holds
+/// 255 characters, so a long label is cut to fit, counting characters.
+pub(super) fn share_username(label: &str) -> String {
+    format!("token:{label}").chars().take(255).collect()
+}
+
 pub(super) async fn remove(db: &Database, key: &str) -> Result<Option<(String, String)>, Error> {
     on_pool!(
         db,
@@ -272,22 +281,79 @@ pub(super) async fn remove(db: &Database, key: &str) -> Result<Option<(String, S
     )
 }
 
+// Every link with the same label mints the same share username. For a share
+// session remove only its own link's channels and legacy rows with no link id.
+const PURGE: &str = "DELETE FROM push_subscriptions WHERE username=$1
+    AND (CAST($2 AS INTEGER) IS NULL OR source_token_id=$2 OR source_token_id IS NULL)";
+
+/// End one session and remove its owner's push channels in one transaction.
+/// On an error nothing changes, so the same cookie can retry the logout.
+pub(super) async fn end_session(
+    db: &Database,
+    key: &str,
+) -> Result<Option<(String, String)>, Error> {
+    on_pool!(db, pool, {
+        let mut tx = pool.begin().await?;
+        let row: Option<(String, String, Option<i32>)> = sqlx::query_as(
+            "DELETE FROM viewer_sessions WHERE token=$1 RETURNING username,role,source_token_id",
+        )
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((name, _, source)) = &row {
+            sqlx::query(PURGE)
+                .bind(name)
+                .bind(source)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(row.map(|(name, role, _)| (name, role)))
+    })
+}
+
+/// End every session except `keep`, and remove the push channels of every
+/// owner whose session ended, including `extra` owners of sessions that only
+/// live in memory. One transaction: on an error nothing changes.
 pub(super) async fn end_all(
     db: &Database,
     keep: Option<&str>,
+    extra: Option<&str>,
 ) -> Result<Vec<(String, String)>, Error> {
-    on_pool!(db,pool,sqlx::query_as(
-        "DELETE FROM viewer_sessions WHERE CAST($1 AS TEXT) IS NULL OR token<>$1 RETURNING token,username"
-    ).bind(keep).fetch_all(pool).await)
+    on_pool!(db, pool, {
+        let mut tx = pool.begin().await?;
+        let ended: Vec<(String, String)> = sqlx::query_as(
+            "DELETE FROM viewer_sessions WHERE CAST($1 AS TEXT) IS NULL OR token<>$1 RETURNING token,username",
+        )
+        .bind(keep)
+        .fetch_all(&mut *tx)
+        .await?;
+        let owners: std::collections::HashSet<&str> = ended
+            .iter()
+            .map(|(_, name)| name.as_str())
+            .chain(extra)
+            .collect();
+        for name in owners {
+            sqlx::query("DELETE FROM push_subscriptions WHERE username=$1")
+                .bind(name)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(ended)
+    })
 }
 
-pub(super) async fn purge(db: &Database, name: &str) {
+/// Remove the push channels of a session owner that has no stored session.
+pub(super) async fn purge(db: &Database, name: &str) -> Result<(), Error> {
     on_pool!(db, pool, {
-        let _ = sqlx::query("DELETE FROM push_subscriptions WHERE username=$1")
+        sqlx::query(PURGE)
             .bind(name)
+            .bind(None::<i32>)
             .execute(pool)
-            .await;
-    })
+            .await?;
+    });
+    Ok(())
 }
 
 pub(super) async fn sweep(db: &Database, cutoff: f64) {
@@ -359,7 +425,10 @@ pub async fn revoke_viewer(db: &Database, username: &str) -> ta_db::Result<()> {
 }
 
 /// Invalidate sessions and push channels minted by a changed or revoked share.
-/// Labels need not be unique, so sessions are always selected by source ID.
+/// Labels need not be unique, so sessions and channels are selected by source
+/// ID, even when no session is left. Another link with the same label keeps
+/// its channels. Legacy channels without a source ID go with the sessions'
+/// usernames.
 pub async fn revoke_share(db: &Database, source_id: i32) -> ta_db::Result<()> {
     on_pool!(db, pool, {
         let mut tx = pool.begin().await?;
@@ -369,11 +438,17 @@ pub async fn revoke_share(db: &Database, source_id: i32) -> ta_db::Result<()> {
         .bind(source_id)
         .fetch_all(&mut *tx)
         .await?;
+        sqlx::query("DELETE FROM push_subscriptions WHERE source_token_id=$1")
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
         for username in owners.into_iter().collect::<std::collections::HashSet<_>>() {
-            sqlx::query("DELETE FROM push_subscriptions WHERE username=$1")
-                .bind(username)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "DELETE FROM push_subscriptions WHERE username=$1 AND source_token_id IS NULL",
+            )
+            .bind(username)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
     });

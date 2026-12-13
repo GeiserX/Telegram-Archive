@@ -1,4 +1,4 @@
-use std::{collections::HashSet, num::NonZeroU32, time::Instant};
+use std::{num::NonZeroU32, time::Instant};
 
 use super::{
     Access, Auth, Failure, Identity, RequestInfo,
@@ -310,15 +310,19 @@ pub(super) async fn share(State(auth): State<Access>, req: Request) -> Result<Re
 
 pub(super) async fn logout(State(auth): State<Access>, req: Request) -> Result<Response, Failure> {
     let meta = RequestInfo::read(&req, &auth.cfg);
+    // A logout reports success only after the owner's push channels are gone.
+    // Otherwise a logged-out device keeps receiving alerts. On an error the
+    // session stays, so the same cookie can retry.
     if let Some(key) = &meta.key {
-        let temp = auth.temporary.lock().unwrap().remove(key).is_some();
+        let temp = auth.temporary.lock().unwrap().contains_key(key);
         let owner = if temp {
+            store::purge(&auth.db, &auth.cfg.master).await?;
+            auth.temporary.lock().unwrap().remove(key);
             Some((auth.cfg.master.clone(), "master".into()))
         } else {
-            store::remove(&auth.db, key).await?
+            store::end_session(&auth.db, key).await?
         };
         if let Some((username, role)) = owner {
-            store::purge(&auth.db, &username).await;
             store::audit(&auth.db, &meta, &username, &role, "logout", LOGOUT).await;
         }
     }
@@ -389,18 +393,27 @@ pub(super) async fn end_all(
     let keep = keep_current(req).await?;
     let caller = meta.key.as_deref().filter(|_| meta.proxy.is_none());
     let retained = caller.filter(|_| keep);
-    let mut ended = store::end_all(&auth.db, retained)
+    // Sessions and push channels end together, or nothing changes and the
+    // caller gets an error.
+    let memory: Vec<String> = auth
+        .temporary
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|key| Some(key.as_str()) != retained)
+        .cloned()
+        .collect();
+    let extra = (!memory.is_empty()).then_some(auth.cfg.master.as_str());
+    let mut ended = store::end_all(&auth.db, retained, extra)
         .await
         .map_err(|_| Failure::DB.into_response())?;
-    auth.temporary.lock().unwrap().retain(|key, _| {
-        if Some(key.as_str()) == retained {
-            return true;
+    {
+        let mut temporary = auth.temporary.lock().unwrap();
+        for key in memory {
+            if temporary.remove(&key).is_some() {
+                ended.push((key, auth.cfg.master.clone()));
+            }
         }
-        ended.push((key.clone(), auth.cfg.master.clone()));
-        false
-    });
-    for name in ended.iter().map(|(_, n)| n).collect::<HashSet<_>>() {
-        store::purge(&auth.db, name).await;
     }
     let action = if retained.is_some() {
         "sessions_ended_all:kept_current"
