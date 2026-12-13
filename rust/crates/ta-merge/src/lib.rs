@@ -127,6 +127,7 @@ async fn run(
             "both archives must be at schema revision {HEAD_REVISION}: the source is at {src} and the target at {dst}. Upgrade both installs and run migrations first"
         )));
     }
+    target.lock_accounts().await?;
     if target
         .number("SELECT count(*) FROM metadata WHERE key='backup_in_progress' AND value='1'")
         .await?
