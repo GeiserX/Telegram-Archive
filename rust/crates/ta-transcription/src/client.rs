@@ -103,6 +103,11 @@ impl TranscriptionError {
     }
 }
 
+/// A job id must fit one URL path segment that the server can be polled at.
+pub(crate) fn valid_job_id(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+}
+
 /// Bytes for small inputs or a disk path reopened on each upload attempt.
 pub enum Upload {
     Bytes(Bytes),
@@ -254,7 +259,7 @@ impl TranscriptionClient {
         .unwrap()
     }
     pub(crate) fn job_url(&self, path: &str, id: &str) -> Result<Url, TranscriptionError> {
-        if matches!(id, "" | "." | "..") {
+        if !valid_job_id(id) {
             return Err(TranscriptionError::new("invalid_job"));
         }
         let mut url = self.url(path);
