@@ -418,3 +418,74 @@ async fn postgres_http() {
     );
     exercise(Database::connect(&url).await.unwrap()).await;
 }
+
+async fn sqlite(seed: &'static str) -> Database {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    run(&db, seed).await;
+    db
+}
+async fn run(db: &Database, sql: &'static str) {
+    let Database::Sqlite(pool) = db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(sql).execute(pool).await.unwrap();
+}
+async fn post(app: &Router, url: &str) -> (u16, Value) {
+    let req = Request::builder().uri(url).method("POST");
+    let response = app
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn open_commands_run_in_the_shell_with_quoted_values() {
+    let name = "a$(touch pwned)'b.jpg";
+    let db = sqlite(String::leak(format!(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id) VALUES (1,7,'room','private',0);
+        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (1,7,1,7,'2024-01-02 12:00:00','hi',0,0);
+        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded)
+         VALUES (1,7,1,'q','photo','7/{}',1);",
+        name.replace('\'', "''")
+    )))
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("media");
+    fs::create_dir_all(root.join("7")).unwrap();
+    fs::write(root.join("7").join(name), "photo").unwrap();
+    let router = router_with_options(
+        db,
+        Options {
+            media_root: root.clone(),
+            // Shell syntax an operator may already use: a cd, &&, an env prefix.
+            open_file: Some("cd %DIR% && touch %FILENAME%.seen".into()),
+            open_path: Some("FOO=1 true %PATH%".into()),
+            ..Options::default()
+        },
+    );
+    let app = client(&router, "master", false, r#"["room"]"#);
+    assert_eq!(
+        post(&app, "/media/open-path/room/1_photo").await,
+        (200, json!({"ok":true}))
+    );
+    assert_eq!(
+        post(&app, "/media/open/room/1_photo").await,
+        (200, json!({"ok":true}))
+    );
+    let seen = root.join("7").join(format!("{name}.seen"));
+    for _ in 0..100 {
+        if seen.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(seen.exists());
+    assert!(!root.join("7/pwned").exists());
+}
