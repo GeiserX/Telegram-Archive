@@ -9,6 +9,8 @@ use sqlx::SqlitePool;
 use ta_scope::{ChatScope, Principal};
 use tower::ServiceExt;
 
+mod property;
+
 fn settings() -> Settings {
     Settings {
         mode: "full".into(),
@@ -369,7 +371,7 @@ async fn share_push_needs_exactly_one_live_link_for_its_name() {
         reply["detail"]
             .as_str()
             .unwrap()
-            .contains("expired or was revoked")
+            .contains("has expired, was revoked or was renamed")
     );
     let mut headers = HeaderMap::new();
     headers.insert("cookie", "viewer_auth=mock".parse().unwrap());
@@ -406,10 +408,11 @@ async fn a_long_share_label_keeps_its_push_channel() {
 }
 
 // Delivery and registration go by the owner the name resolves to, never by
-// the `token:` prefix. A viewer account and a live share link that claim one
-// name both lose push until one of them is renamed.
+// the `token:` prefix. A viewer account and a share link that claim one name
+// both lose push until the link is renamed or deleted. A revoked link still
+// claims its name: its old channels must never pass to the viewer.
 #[tokio::test]
-async fn a_viewer_named_like_a_share_link_loses_push_only_while_the_link_lives() {
+async fn a_viewer_named_like_a_share_link_loses_push_until_the_link_is_gone() {
     let (app, pool) = fixture().await;
     let chat = app.resolve("one").await.unwrap().unwrap();
     sqlx::query("INSERT INTO viewer_accounts(username,password_hash,salt,allowed_accounts) VALUES ('token:reader','x','x','[1]')")
@@ -430,10 +433,24 @@ async fn a_viewer_named_like_a_share_link_loses_push_only_while_the_link_lives()
         reply["detail"]
             .as_str()
             .unwrap()
-            .contains("viewer account and a share link")
+            .contains("more than one account or share link")
     );
-    // Revoking the link gives the name back to the viewer.
+    // Revoked, the link still claims the name, and the refusal says what to
+    // do about it.
     sqlx::query("UPDATE viewer_tokens SET is_revoked=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(push::recipients(&app, &chat).await.unwrap().is_empty());
+    let (status, reply) = subscribe_as(&app, user("token:reader"), None).await;
+    assert_eq!(status, 409);
+    assert_eq!(
+        reply["detail"],
+        "Push is unavailable: a share link with this label still exists (expired or revoked). \
+         Delete or rename it to turn on push for this name."
+    );
+    // Deleting the link gives the name back to the viewer.
+    sqlx::query("DELETE FROM viewer_tokens")
         .execute(&pool)
         .await
         .unwrap();
@@ -1465,4 +1482,59 @@ async fn session_cookie_uses_the_access_layer_rule() {
     headers.append("cookie", "viewer_auth=\"mock\"".parse().unwrap());
     let identity = access::Identity::new(&app, user("reader"), &headers);
     assert!(identity.refresh(&app).await.unwrap().is_some());
+}
+
+// A configured principal claims its name like any other principal. A share
+// link minting the same name collides with it, live or dead, and a share
+// session never registers as the configured principal.
+#[tokio::test]
+async fn a_configured_name_counts_and_never_admits_a_share_session() {
+    let (_, pool) = fixture().await;
+    let mut configured = settings();
+    configured.configured = HashSet::from(["token:ops".to_owned()]);
+    let app = App::new(Database::Sqlite(pool.clone()), configured);
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
+       VALUES (1,'ops','a','x','operator','[]','[1]');
+       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ('link','token:ops','token',1,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+    let operator = Principal {
+        role: "master".into(),
+        ..user("token:ops")
+    };
+    let link = Some("viewer_auth=link");
+    // A live link and the configured name: nobody registers.
+    for (principal, cookie) in [(operator.clone(), None), (share("token:ops"), link)] {
+        let (status, reply) = subscribe_as(&app, principal, cookie).await;
+        assert_eq!(status, 409);
+        assert!(
+            reply["detail"]
+                .as_str()
+                .unwrap()
+                .contains("more than one account or share link")
+        );
+    }
+    // Expired, the link still claims the name: its session cannot register
+    // as the configured principal, and neither can the operator.
+    sqlx::query("UPDATE viewer_tokens SET expires_at='2001-01-01 00:00:00'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (principal, cookie) in [(operator.clone(), None), (share("token:ops"), link)] {
+        let (status, reply) = subscribe_as(&app, principal, cookie).await;
+        assert_eq!(status, 409);
+        assert!(reply["detail"].as_str().unwrap().contains("still exists"));
+    }
+    assert_eq!(channels(&pool).await, 0);
+    // Renamed, the link no longer claims the name, so the configured
+    // principal owns it. The link's old session keeps the old name and is
+    // still valid, yet a share session never registers as configured.
+    sqlx::query("UPDATE viewer_tokens SET label='renamed', expires_at=NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(subscribe_as(&app, share("token:ops"), link).await.0, 403);
+    assert_eq!(channels(&pool).await, 0);
+    assert_eq!(subscribe_as(&app, operator, None).await.0, 200);
+    assert_eq!(push::recipients(&app, &chat).await.unwrap().len(), 1);
 }

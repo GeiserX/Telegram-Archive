@@ -4429,6 +4429,8 @@ dependencies = [
  "ta-db",
  "ta-notify",
  "ta-scope",
+ "ta-viewer-access",
+ "ta-viewer-admin",
  "tokio",
  "tokio-stream",
  "tokio-tungstenite",

@@ -2,7 +2,7 @@ use crate::App;
 use axum::http::{HeaderMap, header::COOKIE};
 use sqlx::{FromRow, Result};
 use std::collections::BTreeSet;
-use ta_db::PushOwner;
+use ta_db::{Claimant, PushOwner};
 use ta_scope::{ChatScope, Principal};
 
 #[derive(FromRow, Clone, Eq, PartialEq, Hash)]
@@ -246,29 +246,21 @@ impl App {
         Ok(true)
     }
 
-    /// Who may receive the push channels stored under `name`. A channel
-    /// records only its owner name, so the name alone decides, never the
-    /// `token:` prefix. Registration and delivery both use this.
-    pub async fn channel_owner(&self, name: &str) -> Result<Channel> {
-        if self.settings.configured.contains(name) {
-            return Ok(Channel::Configured);
-        }
-        Ok(Channel::Owner(
-            self.db
-                .push_owner(name, ta_clock::now().naive_utc())
-                .await?,
-        ))
+    /// Who owns the push channels stored under `name`. ta-db decides; this
+    /// only passes the configured principals. Delivery and the notification
+    /// settings route ask here, and registration asks inside its transaction.
+    pub async fn push_owner(&self, name: &str) -> Result<PushOwner> {
+        self.db
+            .push_owner(name, &self.settings.configured, ta_clock::now().naive_utc())
+            .await
     }
 
     // Whether the owner of a push channel, named by its username, may still
     // receive this chat.
     pub async fn owner_allows(&self, name: &str, chat: &Chat) -> Result<bool> {
-        if name.is_empty() {
-            return Ok(true);
-        }
-        let rows = match self.channel_owner(name).await? {
-            Channel::Configured => return Ok(true),
-            Channel::Owner(PushOwner::Viewer) => query!(
+        let rows = match self.push_owner(name).await? {
+            PushOwner::Owner(Claimant::Configured) => return Ok(true),
+            PushOwner::Owner(Claimant::Viewer) => query!(
                 &self.db,
                 fetch_all,
                 Grant,
@@ -276,7 +268,7 @@ impl App {
                  FROM viewer_accounts WHERE username=$1 AND is_active=1",
                 name
             )?,
-            Channel::Owner(PushOwner::Share(id)) => query!(
+            PushOwner::Owner(Claimant::Share(id)) => query!(
                 &self.db,
                 fetch_all,
                 Grant,
@@ -284,7 +276,7 @@ impl App {
                  FROM viewer_tokens WHERE id=$1 AND is_revoked=0",
                 id
             )?,
-            Channel::Owner(_) => return Ok(false),
+            PushOwner::Collision(_) | PushOwner::Nobody => return Ok(false),
         };
         if rows.is_empty() {
             return Ok(false);
@@ -299,12 +291,4 @@ impl App {
         }
         Ok(access.allows(chat))
     }
-}
-
-/// The owner of the push channels stored under one name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Channel {
-    /// A configured master or proxy principal.
-    Configured,
-    Owner(PushOwner),
 }

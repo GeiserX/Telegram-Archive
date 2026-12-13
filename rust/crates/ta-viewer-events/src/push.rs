@@ -1,6 +1,6 @@
 use crate::{
     App,
-    access::{Channel, Chat, Identity},
+    access::{Chat, Identity},
     vapid,
 };
 use axum::{
@@ -18,7 +18,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use ta_db::PushOwner;
+use ta_db::{Claimant, Collision, Database, PushOwner};
 use ta_scope::{ChatScope, Principal};
 use tokio::{sync::mpsc, time::timeout};
 use tokio_stream::wrappers::ReceiverStream;
@@ -153,44 +153,6 @@ pub async fn subscribe(
         .await
         .map_err(unavailable)?
         .ok_or_else(unauthorized)?;
-    // A channel records only its owner name, and delivery decides by that
-    // name. Refuse a registration delivery would not honour, and say why;
-    // the session itself stays valid for reads and sockets.
-    let owner = app
-        .channel_owner(&identity.user.username)
-        .await
-        .map_err(unavailable)?;
-    let token = identity.user.role == "token";
-    let refused = |status: StatusCode, detail: &str| (status, Json(json!({ "detail": detail })));
-    match owner {
-        Channel::Configured => {}
-        Channel::Owner(PushOwner::Share(id)) if token && access.source.is_none_or(|s| s == id) => {}
-        Channel::Owner(PushOwner::Viewer) if !token => {}
-        Channel::Owner(PushOwner::Ambiguous) => {
-            return Err(refused(
-                StatusCode::CONFLICT,
-                "Push is unavailable: more than one share link has this label. Rename one of the links.",
-            ));
-        }
-        Channel::Owner(PushOwner::Collision) => {
-            return Err(refused(
-                StatusCode::CONFLICT,
-                "Push is unavailable: this name is shared by a viewer account and a share link. Rename one of them.",
-            ));
-        }
-        _ if token => {
-            return Err(refused(
-                StatusCode::FORBIDDEN,
-                "Push is unavailable: this share link has expired or was revoked.",
-            ));
-        }
-        _ => {
-            return Err(refused(
-                StatusCode::FORBIDDEN,
-                "Push is unavailable for this account.",
-            ));
-        }
-    }
     let missing = || {
         (
             StatusCode::NOT_FOUND,
@@ -228,16 +190,93 @@ pub async fn subscribe(
         .chars()
         .take(500)
         .collect();
-    query!(&app.db,fetch_one,(i32,),
-        "INSERT INTO push_subscriptions (endpoint,p256dh,auth,chat_id,username,allowed_chat_ids,allowed_accounts,allowed_chat_refs,user_agent)
+    // A channel records only its owner name, and delivery decides by that
+    // name. Ownership is read and the channel stored in one transaction that
+    // holds the name, so a change that removes the name's channels either
+    // committed first and is seen here, or runs after and removes this one.
+    // A refusal stores nothing; the session stays valid for reads and sockets.
+    let token = user.role == "token";
+    const UPSERT: &str = "INSERT INTO push_subscriptions (endpoint,p256dh,auth,chat_id,username,allowed_chat_ids,allowed_accounts,allowed_chat_refs,user_agent)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
          ON CONFLICT(endpoint) DO UPDATE SET p256dh=excluded.p256dh, auth=excluded.auth, chat_id=excluded.chat_id,
          username=excluded.username, allowed_chat_ids=excluded.allowed_chat_ids, allowed_accounts=excluded.allowed_accounts,
          allowed_chat_refs=excluded.allowed_chat_refs, user_agent=excluded.user_agent,
-         last_used_at=CURRENT_TIMESTAMP RETURNING id",
-         raw,p256dh,auth,topic.as_ref().map(|c|c.id),&user.username,legacy,accounts,refs,agent)
-         .map_err(|_|(StatusCode::INTERNAL_SERVER_ERROR,Json(json!({"detail":"Failed to store subscription"}))))?;
+         last_used_at=CURRENT_TIMESTAMP RETURNING id";
+    let failed = |_: sqlx::Error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail":"Failed to store subscription"})),
+        )
+    };
+    macro_rules! register {
+        ($pool:expr) => {{
+            let mut tx = $pool.begin().await.map_err(unavailable)?;
+            ta_db::lock_name(&mut *tx, &user.username)
+                .await
+                .map_err(unavailable)?;
+            let owner = ta_db::push_owner(
+                &mut *tx,
+                &user.username,
+                &app.settings.configured,
+                ta_clock::now().naive_utc(),
+            )
+            .await
+            .map_err(unavailable)?;
+            registrable(owner, token, access.source)?;
+            sqlx::query_scalar::<_, i32>(UPSERT)
+                .bind(raw)
+                .bind(p256dh)
+                .bind(auth)
+                .bind(topic.as_ref().map(|c| c.id))
+                .bind(&user.username)
+                .bind(legacy)
+                .bind(accounts)
+                .bind(refs)
+                .bind(agent)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(failed)?;
+            tx.commit().await.map_err(failed)?;
+        }};
+    }
+    match &app.db {
+        Database::Sqlite(pool) => register!(pool),
+        Database::Postgres(pool) => register!(pool),
+    }
     Ok(Json(json!({"status":"subscribed","chat_ref":name})))
+}
+
+/// A session registers under its name only when it is the name's owner: a
+/// share session for its own link, any other session for a viewer account
+/// or configured owner. A share session never passes as configured. A
+/// refusal says what to change.
+fn registrable(owner: PushOwner, token: bool, source: Option<i32>) -> Result<(), Error> {
+    let refused =
+        |status: StatusCode, detail: &str| Err((status, Json(json!({ "detail": detail }))));
+    match owner {
+        PushOwner::Owner(Claimant::Share(id)) if token && source == Some(id) => Ok(()),
+        PushOwner::Owner(Claimant::Viewer | Claimant::Configured) if !token => Ok(()),
+        PushOwner::Collision(Collision::SharedLabel) => refused(
+            StatusCode::CONFLICT,
+            "Push is unavailable: more than one share link has this label. Rename one of the links.",
+        ),
+        PushOwner::Collision(Collision::DeadLink) => refused(
+            StatusCode::CONFLICT,
+            "Push is unavailable: a share link with this label still exists (expired or revoked). Delete or rename it to turn on push for this name.",
+        ),
+        PushOwner::Collision(Collision::SharedName) => refused(
+            StatusCode::CONFLICT,
+            "Push is unavailable: this name belongs to more than one account or share link. Rename one of them.",
+        ),
+        _ if token => refused(
+            StatusCode::FORBIDDEN,
+            "Push is unavailable: this share link has expired, was revoked or was renamed.",
+        ),
+        _ => refused(
+            StatusCode::FORBIDDEN,
+            "Push is unavailable for this account.",
+        ),
+    }
 }
 
 pub async fn unsubscribe(
@@ -308,6 +347,11 @@ pub async fn recipients(app: &App, chat: &Chat) -> sqlx::Result<Vec<Subscription
 }
 
 impl Subscription {
+    #[cfg(test)]
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     // A logout, replacement or grant change can happen while this delivery
     // waits for a slot or for DNS. Do not send to a stale registration.
     pub(crate) async fn current(&self, app: &App, chat: &Chat) -> sqlx::Result<bool> {
