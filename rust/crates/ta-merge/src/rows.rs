@@ -334,6 +334,7 @@ pub(crate) async fn copy_scoped(
     pending: &media::Pending,
 ) -> Result<u64> {
     let mut transcripts = HashMap::new();
+    let mut links = Vec::new();
     let mut dropped = 0;
     for &(table, order) in SCOPED {
         if order == "id" {
@@ -365,16 +366,16 @@ pub(crate) async fn copy_scoped(
                     let old_id = int(row, "id")?;
                     row.remove("id");
                     if table == "media_transcripts" {
-                        if let Some(old) = row.get("copied_from_id").and_then(Value::as_i64) {
-                            let new = transcripts.get(&old).copied();
-                            dropped += u64::from(new.is_none());
-                            row["copied_from_id"] = Value::from(new);
-                        }
+                        let parent = row
+                            .get_mut("copied_from_id")
+                            .map(Value::take)
+                            .and_then(|old| old.as_i64());
                         let id = target
                             .insert(table, std::slice::from_ref(row))
                             .await?
                             .ok_or(MergeError::Database)?;
                         transcripts.insert(old_id, id);
+                        links.extend(parent.map(|old| (id, old)));
                     }
                 }
             }
@@ -383,6 +384,20 @@ pub(crate) async fn copy_scoped(
             }
         }
         missing.insert(target, table, map).await?;
+    }
+    // An older queued transcript can reuse a newer one. Link only after every
+    // selected transcript has its new id; a parent outside the merge is dropped.
+    for (id, old) in links {
+        match transcripts.get(&old) {
+            Some(new) => {
+                target
+                    .execute(format!(
+                        "UPDATE media_transcripts SET copied_from_id={new} WHERE id={id}"
+                    ))
+                    .await?
+            }
+            None => dropped += 1,
+        }
     }
     Ok(dropped)
 }

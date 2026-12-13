@@ -248,6 +248,14 @@ impl Db {
         }
     }
 
+    pub async fn execute(&mut self, sql: String) -> Result<()> {
+        match self {
+            Self::Sqlite(c) => sqlx::query(AssertSqlSafe(sql)).execute(c).await.map(|_| ()),
+            Self::Postgres(c) => sqlx::query(AssertSqlSafe(sql)).execute(c).await.map(|_| ()),
+        }?;
+        Ok(())
+    }
+
     pub async fn number(&mut self, sql: impl Into<String>) -> Result<i64> {
         let row = self
             .stream(sql.into())
