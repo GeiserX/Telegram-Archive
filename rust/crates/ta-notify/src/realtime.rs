@@ -122,9 +122,11 @@ impl RealtimeNotifier {
                 .database_url
                 .split_once("://")
                 .ok_or(ConfigError::Database)?;
-            let pool = PgPoolOptions::new()
-                .connect_lazy(&format!("postgresql://{rest}"))
+            // Share the archive's URL parser, which also accepts SQLAlchemy's
+            // Unix-socket form with an empty host (`user@/db?host=/dir`).
+            let options = ta_db::postgres_options(&format!("postgresql://{rest}"))
                 .map_err(|_| ConfigError::Database)?;
+            let pool = PgPoolOptions::new().connect_lazy_with(options);
             return Ok(Self::postgres(pool));
         }
         let host = config.viewer_host;

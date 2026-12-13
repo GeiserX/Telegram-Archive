@@ -71,6 +71,34 @@ fn backend_selection_uses_url_first() {
     assert!(!uses_postgres("", ""));
 }
 
+// SQLAlchemy names a Unix socket with an empty host and a host parameter.
+// The notifier accepts the URLs the archive connection accepts, and still
+// refuses an empty host that selects no socket.
+#[tokio::test]
+async fn postgres_socket_urls_build_a_notifier() {
+    let config = |url: &str| RealtimeConfig {
+        database_url: url.into(),
+        ..Default::default()
+    };
+    for url in [
+        "postgres+asyncpg://fixture@/fixture?host=/tmp/fixture-socket",
+        "postgresql+asyncpg://fixture%20role@/fixture?host=%2Ftmp%2Ffixture-socket",
+        "postgresql://fixture@127.0.0.1:5433/fixture",
+    ] {
+        assert!(RealtimeNotifier::new(config(url)).is_ok(), "{url}");
+    }
+    for url in [
+        "postgresql://fixture@/fixture",
+        "postgresql://fixture@/fixture?port=5433",
+    ] {
+        assert_eq!(
+            RealtimeNotifier::new(config(url)).err(),
+            Some(ConfigError::Database),
+            "{url}"
+        );
+    }
+}
+
 #[test]
 fn wire_names_and_nullable_account() {
     use NotificationType::*;
