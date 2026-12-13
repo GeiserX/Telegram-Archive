@@ -274,6 +274,9 @@ impl Candidates {
             .filter_map(|p| p.file_name().map(|n| n.to_owned()))
             .collect();
         let wanted_hashes: HashSet<_> = self.blobs.values().map(|(_, hash)| hash.clone()).collect();
+        // A blob is named by its logical file name, which a disambiguated
+        // blob does not share with its physical basename.
+        let wanted_names: HashSet<_> = self.blobs.values().map(|(name, _)| name.clone()).collect();
         // Stream once, retaining only matches. Include pending and saved rows,
         // and normalize imports and absolute paths to the same directory entry.
         with_pool!(db, pool, {
@@ -305,7 +308,7 @@ impl Candidates {
                     hashes.insert(hash);
                 }
                 if let Some(name) = name
-                    && basenames.contains(std::ffi::OsStr::new(&name))
+                    && wanted_names.contains(&name)
                 {
                     names.insert(name);
                 }
