@@ -277,23 +277,64 @@ fn names_and_containment() {
         "/moved/media/-7/pic",
     ] {
         assert_eq!(
-            media_source(path, &root).unwrap(),
+            media_source(path, &root, -7).unwrap(),
             root.join("-7/pic").canonicalize().unwrap()
         );
     }
+    // The legacy fallback holds only for the exported chat's own two folders.
+    for (path, chat) in [
+        ("7/pic", 7),
+        ("7/pic", -3),
+        ("7/pic", -1_000_000_000_007),
+        ("1000000000007/pic", -7),
+    ] {
+        assert!(media_source(path, &root, chat).is_none(), "{path} {chat}");
+    }
+    fs::create_dir_all(root.join("5")).unwrap();
+    fs::write(root.join("5/old"), "data").unwrap();
+    for (path, chat) in [("-5/old", -5), ("-1000000000005/old", -1_000_000_000_005)] {
+        assert_eq!(
+            media_source(path, &root, chat).unwrap(),
+            root.join("5/old").canonicalize().unwrap()
+        );
+    }
+    assert!(media_source("-6/old", &root, -6).is_none());
+    assert!(media_source("-5/old", &root, -6).is_none());
     for bad in [
         "../outside",
         "/other/outside",
         "-7/../../outside",
         r"..\outside",
     ] {
-        assert!(media_source(bad, &root).is_none());
+        assert!(media_source(bad, &root, -7).is_none());
     }
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(dir.path().join("outside"), root.join("link")).unwrap();
-        assert!(media_source("link", &root).is_none());
+        assert!(media_source("link", &root, -7).is_none());
     }
+}
+
+#[test]
+fn legacy_folder_fallback_stays_inside_the_exported_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    for (folder, data) in [("3", "own"), ("4", "other")] {
+        fs::create_dir_all(dir.path().join(folder)).unwrap();
+        fs::write(dir.path().join(folder).join("1_doc.bin"), data).unwrap();
+    }
+    // The export is of chat -3: `-3` may fall back to its old folder `3`, never to `4`.
+    let (result, sink) = write(
+        vec![
+            row(1, "document", "-3/1_doc.bin"),
+            row(2, "document", "-4/1_doc.bin"),
+        ],
+        false,
+        &options(),
+        &mut LocalMedia(Some(dir.path())),
+    );
+    let summary = result.unwrap();
+    assert_eq!((summary.files, summary.skipped[&Skip::Missing]), (1, 1));
+    assert_eq!(Archive::open(sink).read("files/1_1.bin"), b"own");
 }
 
 fn row(id: usize, ty: &str, name: &str) -> Value {
@@ -304,8 +345,8 @@ struct Posters<'a> {
     calls: usize,
 }
 impl MediaSource for Posters<'_> {
-    fn resolve(&self, path: &str) -> Option<PathBuf> {
-        media_source(path, self.root)
+    fn resolve(&self, path: &str, chat_id: i64) -> Option<PathBuf> {
+        media_source(path, self.root, chat_id)
     }
     fn poster(&mut self, _: &Value, _: &Path, may_generate: bool) -> io::Result<Option<Vec<u8>>> {
         assert!(may_generate);
