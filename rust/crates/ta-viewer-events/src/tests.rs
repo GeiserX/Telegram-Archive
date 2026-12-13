@@ -963,7 +963,7 @@ async fn current_grants_bound_global_snapshots_and_display_limits_apply() {
 
 // The display filter is the process-wide one the access layer uses. A
 // database outage while it is cold falls back to the configured ids and is
-// not cached; a malformed list is no filter, as in the access layer.
+// not cached.
 #[tokio::test]
 async fn display_filter_is_shared_and_a_cold_failure_is_not_cached() {
     // Ids unique to this test: the normalized filter is process-wide.
@@ -993,7 +993,30 @@ async fn display_filter_is_shared_and_a_cold_failure_is_not_cached() {
     assert!(app.displayed(-1_000_000_525_252).await.unwrap());
     assert!(!app.displayed(525_252).await.unwrap());
     assert_eq!(display_ids(" 1, -2 ,"), vec![1, -2]);
-    assert!(display_ids("1,x").is_empty());
+    assert!(display_ids(" , ").is_empty());
+}
+
+#[tokio::test]
+async fn a_malformed_display_list_shows_no_chat() {
+    let (_, pool) = fixture().await;
+    let open = App::new(
+        Database::Sqlite(pool.clone()),
+        Settings {
+            display: display_ids(""),
+            ..settings()
+        },
+    );
+    assert!(open.displayed(7).await.unwrap());
+    let app = App::new(
+        Database::Sqlite(pool),
+        Settings {
+            display: display_ids("7,typo"),
+            ..settings()
+        },
+    );
+    for id in [7, -7, -1_000_000_000_007] {
+        assert!(!app.displayed(id).await.unwrap(), "{id}");
+    }
 }
 
 #[tokio::test]

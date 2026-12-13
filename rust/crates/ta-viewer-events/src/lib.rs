@@ -107,15 +107,17 @@ impl Settings {
 }
 
 // The configured DISPLAY_CHAT_IDS in order, as the access layer reads them,
-// so both share one normalized filter. A malformed list is no filter, as in
-// the access layer.
+// so both share one normalized filter. A malformed list such as `7,typo`
+// shows no chat until it is corrected: 9.x and the startup check refuse it,
+// and treating it as unset would show every chat. Telegram has no chat 0, so
+// the filter [0] matches nothing and normalization leaves it unchanged.
 fn display_ids(raw: &str) -> Vec<i64> {
     raw.split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::parse)
         .collect::<std::result::Result<_, _>>()
-        .unwrap_or_default()
+        .unwrap_or_else(|_| vec![0])
 }
 
 struct App {
