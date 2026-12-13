@@ -194,6 +194,10 @@ async fn mixed_precision_change_cursor_terminates_after_the_last_tie() {
 // On SQLite the newest page of a change stream reads the stream's event
 // index in order and stops, instead of sorting every row in a temporary
 // B-tree. The query must apply the indexed expression to the base column.
+// The transcript stream is left out: it orders by the owning message's chat
+// and message id, which come from the join with media and media_versions, so
+// no single index gives its order. 9.x sorts that stream the same way
+// (telegram_archive/db/adapter.py:4464).
 #[tokio::test]
 async fn sqlite_change_streams_read_their_event_index_in_order() {
     let db = setup().await;
