@@ -241,6 +241,26 @@ impl Db {
         }
     }
 
+    /// Serialize a PostgreSQL target with other merges and account claims
+    /// before the owner check, as BEGIN IMMEDIATE does for SQLite. Call only
+    /// after the revision check: an older archive may have no accounts table.
+    pub async fn lock_accounts(&mut self) -> Result<()> {
+        if let Self::Postgres(c) = self {
+            sqlx::query("LOCK TABLE accounts IN SHARE ROW EXCLUSIVE MODE")
+                .execute(c)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn execute(&mut self, sql: String) -> Result<()> {
+        match self {
+            Self::Sqlite(c) => sqlx::query(AssertSqlSafe(sql)).execute(c).await.map(|_| ()),
+            Self::Postgres(c) => sqlx::query(AssertSqlSafe(sql)).execute(c).await.map(|_| ()),
+        }?;
+        Ok(())
+    }
+
     pub async fn number(&mut self, sql: impl Into<String>) -> Result<i64> {
         let row = self
             .stream(sql.into())
