@@ -124,7 +124,13 @@ pub(crate) async fn read(
         if cache[FILES].is_object() && cache[BYTES].is_object() {
             out["media_files"] = json!(scoped_counts(&cache[FILES], &pairs).1);
             let size = mb(visible_bytes(&state, pairs).await?);
-            out["total_size_mb"] = json!(size.min(out["total_size_mb"].as_f64().unwrap_or(size)));
+            // Only a numeric archive total caps the scoped size. A missing or
+            // malformed total leaves the scoped size as measured.
+            let cap = cache
+                .get("total_size_mb")
+                .filter(|v| v.is_number())
+                .and_then(Value::as_f64);
+            out["total_size_mb"] = json!(cap.map_or(size, |c| size.min(c)));
         } else if let Some(map) = out.as_object_mut() {
             map.remove("media_files");
             map.remove("total_size_mb");
