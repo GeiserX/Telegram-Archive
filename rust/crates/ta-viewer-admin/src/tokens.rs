@@ -123,9 +123,14 @@ fn missing() -> Error {
 
 const DELETE_SESSIONS: &str =
     "DELETE FROM viewer_sessions WHERE source_token_id = $1 RETURNING token, username";
-// A link's push channels go by its ID, even when no session is left. Another
-// link with the same label keeps its own channels.
-const DELETE_CHANNELS: &str = "DELETE FROM push_subscriptions WHERE source_token_id = $1";
+// A channel records only its owner name, and every link with the same label
+// mints that name, so every channel with the link's name goes, the siblings'
+// too. Run it before any label change, while the row still holds the name.
+const DELETE_CHANNELS: &str = concat!(
+    "DELETE FROM push_subscriptions WHERE username IN (SELECT ",
+    ta_db::share_name!(),
+    " FROM viewer_tokens WHERE id = $1)"
+);
 
 pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Result {
     let id = integer(&raw, "path", "token_id")?;
@@ -143,6 +148,12 @@ pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Resul
     }
     let (token, ended) = with_pool!(admin.db, pool, {
         let mut tx = pool.begin().await?;
+        if invalidate {
+            sqlx::query(DELETE_CHANNELS)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
         let token = sqlx::query_as::<_, Token>(
             "UPDATE viewer_tokens SET
             label = CASE WHEN $1 THEN $2 ELSE label END,
@@ -162,10 +173,6 @@ pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Resul
         .await?
         .ok_or_else(missing)?;
         let ended = if invalidate {
-            sqlx::query(DELETE_CHANNELS)
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
             sqlx::query_as(DELETE_SESSIONS)
                 .bind(id)
                 .fetch_all(&mut *tx)
@@ -177,12 +184,11 @@ pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Resul
         (token, ended)
     });
     if invalidate {
-        // The link's own channels went with the update. Legacy rows without
-        // a link ID are best effort.
+        // The channels of the link's name went with the update. The ended
+        // sessions' names and cached sessions go here; a failure is an error.
         admin
             .purge(Revocation::SourceToken(id), ended.into_iter().collect())
-            .await
-            .ok();
+            .await?;
     }
     admin
         .record(
@@ -219,8 +225,7 @@ pub async fn delete(admin: Admin, Path(raw): Path<String>) -> Result {
     });
     admin
         .purge(Revocation::SourceToken(id), ended.into_iter().collect())
-        .await
-        .ok();
+        .await?;
     if deleted == 0 {
         return Err(missing());
     }

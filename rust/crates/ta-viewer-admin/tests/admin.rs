@@ -585,9 +585,9 @@ async fn a_token_and_its_audit_row_commit_together() {
 }
 
 #[tokio::test]
-async fn revoking_a_token_removes_its_push_channels_and_keeps_its_siblings() {
+async fn revoking_a_share_link_removes_every_channel_with_its_name() {
     let (pool, app) = setup().await;
-    for label in ["shared", "shared", "shared"] {
+    for label in ["shared", "shared", "shared", "other"] {
         call(
             &app,
             "POST",
@@ -597,33 +597,78 @@ async fn revoking_a_token_removes_its_push_channels_and_keeps_its_siblings() {
         )
         .await;
     }
-    sqlx::query(
-        "INSERT INTO push_subscriptions (endpoint, username, p256dh, auth, source_token_id) VALUES
-        ('https://push.invalid/1','token:shared','fixture','fixture',1),
-        ('https://push.invalid/2','token:shared','fixture','fixture',2),
-        ('https://push.invalid/3','token:shared','fixture','fixture',3)",
+    let channel = |n: u8, name: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO push_subscriptions (endpoint, username, p256dh, auth)
+                VALUES ($1, $2, 'fixture', 'fixture')",
+            )
+            .bind(format!("https://push.invalid/{n}"))
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    channel(1, "token:shared").await;
+    channel(2, "token:shared").await;
+    channel(3, "token:other").await;
+    // A channel records only its owner name, so revoking link 1, which has
+    // no session, removes the channels of links 2 and 3 with the same label.
+    call(&app, "PUT", "tokens/1", json!({"is_revoked":true}), 200).await;
+    assert_eq!(owners(&pool).await, ["token:other"]);
+    channel(4, "token:shared").await;
+    session(&pool, "second", "token:shared", Some(2)).await;
+    call(&app, "DELETE", "tokens/2", Value::Null, 200).await;
+    assert_eq!(owners(&pool).await, ["token:other"]);
+    assert!(sessions(&pool).await.is_empty());
+    // A label change alone revokes nothing.
+    channel(5, "token:shared").await;
+    call(&app, "PUT", "tokens/3", json!({"label":"renamed"}), 200).await;
+    assert_eq!(owners(&pool).await, ["token:other", "token:shared"]);
+}
+
+#[tokio::test]
+async fn account_changes_and_their_push_cleanup_commit_together() {
+    let (pool, app) = setup().await;
+    sqlx::raw_sql(
+        "INSERT INTO viewer_accounts (username, password_hash, salt)
+        VALUES ('reader', 'fixture', 'fixture');
+        CREATE TRIGGER refuse_purge BEFORE DELETE ON push_subscriptions
+        BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
     )
     .execute(&pool)
     .await
     .unwrap();
-    let channels = || async {
-        sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT source_token_id FROM push_subscriptions ORDER BY source_token_id",
+    session(&pool, "current", "reader", None).await;
+    let hash = || async {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT password_hash FROM viewer_accounts WHERE username = 'reader'",
         )
-        .fetch_all(&pool)
+        .fetch_optional(&pool)
         .await
         .unwrap()
     };
-    // Token 2 has a session and a legacy channel without a source, token 1
-    // has no session left. Each revocation removes only that token's own.
-    session(&pool, "second", "token:shared", Some(2)).await;
-    call(&app, "PUT", "tokens/1", json!({"is_revoked":true}), 200).await;
-    assert_eq!(channels().await, [None, Some(2), Some(3)]);
-    call(&app, "DELETE", "tokens/2", Value::Null, 200).await;
-    assert_eq!(channels().await, [Some(3)]);
+    let reset = json!({"password":"fixture-password-0001"});
+    call(&app, "PUT", "viewers/1", reset.clone(), 500).await;
+    call(&app, "DELETE", "viewers/1", Value::Null, 500).await;
+    // Neither change committed without its push cleanup.
+    assert_eq!(hash().await, Some(Some("fixture".into())));
+    assert_eq!(sessions(&pool).await, ["current"]);
+    assert_eq!(owners(&pool).await, ["reader"]);
+    sqlx::query("DROP TRIGGER refuse_purge")
+        .execute(&pool)
+        .await
+        .unwrap();
+    call(&app, "PUT", "viewers/1", reset, 200).await;
+    assert_ne!(hash().await, Some(Some("fixture".into())));
     assert!(sessions(&pool).await.is_empty());
-    call(&app, "PUT", "tokens/3", json!({"label":"renamed"}), 200).await;
-    assert_eq!(channels().await, [Some(3)]);
+    assert!(owners(&pool).await.is_empty());
+    session(&pool, "next", "reader", None).await;
+    call(&app, "DELETE", "viewers/1", Value::Null, 200).await;
+    assert_eq!(hash().await, None);
+    assert!(owners(&pool).await.is_empty());
 }
 
 #[tokio::test]
@@ -646,6 +691,10 @@ async fn proxy_cannot_keep_another_users_session() {
 
 struct Cache;
 impl LiveSessions for Cache {
+    fn matching(&self, target: Revocation<'_>) -> Vec<(String, String)> {
+        self.revoke(target)
+    }
+
     fn revoke(&self, target: Revocation<'_>) -> Vec<(String, String)> {
         assert!(matches!(
             target,
@@ -658,6 +707,50 @@ impl LiveSessions for Cache {
             ("memory".into(), "operator".into()),
         ]
     }
+}
+
+// Cache-only sessions, removed only by `revoke`.
+struct Memory(std::sync::Mutex<Vec<(String, String)>>);
+impl LiveSessions for Memory {
+    fn matching(&self, _: Revocation<'_>) -> Vec<(String, String)> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn revoke(&self, _: Revocation<'_>) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+#[tokio::test]
+async fn a_failed_push_cleanup_keeps_cached_sessions_for_the_retry() {
+    let (pool, app) = setup().await;
+    let memory = Arc::new(Memory(std::sync::Mutex::new(vec![(
+        "memory".into(),
+        "reader".into(),
+    )])));
+    let cache: Arc<dyn LiveSessions> = memory.clone();
+    let app = app.layer(Extension(cache));
+    sqlx::raw_sql(
+        "INSERT INTO push_subscriptions (endpoint, username, p256dh, auth)
+        VALUES ('https://push.invalid/reader', 'reader', 'fixture', 'fixture');
+        CREATE TRIGGER refuse_purge BEFORE DELETE ON push_subscriptions
+        BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    send(&app, "POST", END, "", &[], 500).await;
+    // The cached session and its channel both survive the failed cleanup.
+    assert_eq!(memory.0.lock().unwrap().len(), 1);
+    assert_eq!(owners(&pool).await, ["reader"]);
+    sqlx::query("DROP TRIGGER refuse_purge")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = send(&app, "POST", END, "", &[], 200).await.1;
+    assert_eq!(response["ended"], 1);
+    assert!(memory.0.lock().unwrap().is_empty());
+    assert!(owners(&pool).await.is_empty());
 }
 
 #[tokio::test]

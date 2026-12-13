@@ -6,11 +6,13 @@ mod legacy;
 mod migrate;
 mod schema;
 mod settings;
+mod share;
 mod viewer;
 
 pub use connect::{connect, postgres_options};
 pub use migrate::{HEAD, migrate};
 pub use schema::Capabilities;
+pub use share::{PushOwner, share_username};
 use sqlx::{PgPool, SqlitePool};
 pub use viewer::AvatarPhotos;
 

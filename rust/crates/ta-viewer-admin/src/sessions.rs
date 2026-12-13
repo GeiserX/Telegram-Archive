@@ -13,10 +13,16 @@ use ta_db::Database;
 use crate::{Admin, Params, Result, bad, invalid};
 
 /// Optional bridge to a process-local session cache and WebSocket registry.
-/// Install as `Extension<Arc<dyn LiveSessions>>`. Implementations remove matching
-/// cached sessions, signal their sockets to close, and return the removed
-/// (session key, username) pairs, including any that were never persisted.
+/// Install as `Extension<Arc<dyn LiveSessions>>`. `matching` reports cached
+/// sessions without changing them. `revoke` removes matching cached sessions,
+/// signals their sockets to close, and returns the removed (session key,
+/// username) pairs, including any that were never persisted.
 pub trait LiveSessions: Send + Sync {
+    /// The cached (session key, username) pairs `revoke` would remove now.
+    /// Push cleanup reads their owners first, so a failed cleanup leaves the
+    /// cache intact and a retry finds them again.
+    fn matching(&self, target: Revocation<'_>) -> Vec<(String, String)>;
+
     fn revoke(&self, target: Revocation<'_>) -> Vec<(String, String)>;
 
     /// Hosts that can retain unpersisted sessions can report a kept cookie
@@ -38,35 +44,57 @@ pub enum Revocation<'a> {
 
 impl Admin {
     /// End matching cached sessions and remove the push channels of every
-    /// owner that lost a session. A share link's channels are removed by its
-    /// source ID in the revoking transaction. Its owner name is shared by
-    /// every link with the same label, so only legacy rows without a source
-    /// ID go by name here.
+    /// owner that lost a session. A channel records only its owner name, so
+    /// cleanup goes by name. The channels go first, in one transaction, and
+    /// the cache only after that succeeds: on an error the cached sessions
+    /// stay, so a retry finds their owners again.
     pub(super) async fn purge(
         &self,
         target: Revocation<'_>,
         mut ended: HashMap<String, String>,
     ) -> Result<HashMap<String, String>> {
         if let Some(live) = &self.live {
-            for (key, username) in live.revoke(target) {
+            for (key, username) in live.matching(target) {
                 ended.entry(key).or_insert(username);
             }
         }
-        let mut owners: HashSet<&str> = ended.values().map(String::as_str).collect();
+        self.delete_channels(target, ended.values()).await?;
+        if let Some(live) = &self.live {
+            // A session cached between the two calls still loses its channels.
+            let mut late = Vec::new();
+            for (key, username) in live.revoke(target) {
+                if !ended.contains_key(&key) {
+                    late.push(username.clone());
+                }
+                ended.entry(key).or_insert(username);
+            }
+            if !late.is_empty() {
+                self.delete_channels(target, late.iter()).await?;
+            }
+        }
+        Ok(ended)
+    }
+
+    async fn delete_channels(
+        &self,
+        target: Revocation<'_>,
+        owners: impl Iterator<Item = &String>,
+    ) -> Result<()> {
+        let mut owners: HashSet<&str> = owners.map(String::as_str).collect();
         if let Revocation::Username(name) = target {
             owners.insert(name);
         }
-        let sql = if matches!(target, Revocation::SourceToken(_)) {
-            "DELETE FROM push_subscriptions WHERE username = $1 AND source_token_id IS NULL"
-        } else {
-            "DELETE FROM push_subscriptions WHERE username = $1"
-        };
-        for owner in owners {
-            with_pool!(self.db, pool, {
-                sqlx::query(sql).bind(owner).execute(pool).await?;
-            });
-        }
-        Ok(ended)
+        with_pool!(self.db, pool, {
+            let mut tx = pool.begin().await?;
+            for owner in owners {
+                sqlx::query("DELETE FROM push_subscriptions WHERE username = $1")
+                    .bind(owner)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+        });
+        Ok(())
     }
 }
 

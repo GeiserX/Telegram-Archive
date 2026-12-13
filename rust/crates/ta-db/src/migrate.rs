@@ -533,26 +533,11 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// Additive v10 columns that Python 9.x ignores. The revision stays at
-    /// [HEAD], so 9.14.2 still opens the archive, and rows it writes there
-    /// leave these columns NULL. Writes only when a column is missing.
+    /// The SQLite indexes v10 adds to a 9.x archive. Python 9.x ignores them,
+    /// and the revision stays at [HEAD], so 9.14.2 still opens and writes the
+    /// archive. Writes only when an index is missing.
     async fn extend(&mut self) -> Result<()> {
         let schema = self.inspect().await?;
-        if schema.has_table("push_subscriptions")
-            && !schema.has_column("push_subscriptions", "source_token_id")
-        {
-            // A share session's push channel names the link it came from.
-            // Links that share a label share the owner name, so name alone
-            // cannot tell their channels apart.
-            self.run("ALTER TABLE push_subscriptions ADD COLUMN source_token_id INTEGER")
-                .await?;
-            self.run(include_str!("../sql/push_sources.sql")).await?;
-            self.run(
-                "CREATE INDEX IF NOT EXISTS idx_push_sub_source_token
-                 ON push_subscriptions (source_token_id)",
-            )
-            .await?;
-        }
         if matches!(self, Self::Sqlite(_)) {
             // The change feed orders SQLite timestamps by a fixed-width form,
             // so Python's six-digit fractions and bare seconds tie. Index that

@@ -200,19 +200,23 @@ pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Resul
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(missing)?;
-        sqlx::query("DELETE FROM viewer_sessions WHERE username = $1")
-            .bind(&row.username)
-            .execute(&mut *tx)
-            .await?;
+        // Sessions and push channels end with the account change, or neither
+        // does: a password reset must not leave an old device armed.
+        for sql in [
+            "DELETE FROM viewer_sessions WHERE username = $1",
+            "DELETE FROM push_subscriptions WHERE username = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(&row.username)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         row
     });
-    // Access is already revoked and stays revoked. Push cleanup is best
-    // effort here, as in Python, and push delivery checks the account again.
     admin
         .purge(Revocation::Username(&viewer.username), Default::default())
-        .await
-        .ok();
+        .await?;
     admin
         .record(
             &format!("viewer_updated:{}", viewer.username),
@@ -232,19 +236,19 @@ pub async fn delete(admin: Admin, Path(raw): Path<String>) -> Result {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or_else(missing)?;
-        sqlx::query("DELETE FROM viewer_sessions WHERE username = $1")
-            .bind(&name)
-            .execute(&mut *tx)
-            .await?;
+        // A recreated account with the same name must not inherit channels.
+        for sql in [
+            "DELETE FROM viewer_sessions WHERE username = $1",
+            "DELETE FROM push_subscriptions WHERE username = $1",
+        ] {
+            sqlx::query(sql).bind(&name).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         name
     });
-    // Access is already revoked and stays revoked. Push cleanup is best
-    // effort here, as in Python, and push delivery checks the account again.
     admin
         .purge(Revocation::Username(&username), Default::default())
-        .await
-        .ok();
+        .await?;
     admin
         .record(
             &format!("viewer_deleted:{username}"),

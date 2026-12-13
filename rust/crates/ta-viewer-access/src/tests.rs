@@ -672,17 +672,18 @@ async fn logout_and_end_all_fail_rather_than_leave_push_channels() {
 }
 
 #[tokio::test]
-async fn share_links_with_one_label_keep_separate_push_channels() {
+async fn share_links_with_one_label_lose_push_and_revoking_one_clears_the_name() {
     let db = memory().await;
     execute!(&db,"INSERT INTO viewer_tokens(id,token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs) VALUES
-        (1,'ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263','shared','operator','[]','[\"a\"]'),
-        (2,'unused','616263','shared','operator','[]','[\"b\"]')");
+        (1,'retired','616263','shared','operator','[]','[\"a\"]'),
+        (2,'ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263','shared','operator','[]','[\"b\"]'),
+        (3,'unused','616263','other','operator','[]','[\"c\"]')");
     execute!(
         &db,
-        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username,source_token_id) VALUES
-        ('https://example.invalid/1','sample','sample','token:shared',1),
-        ('https://example.invalid/2','sample','sample','token:shared',2),
-        ('https://example.invalid/legacy','sample','sample','token:shared',NULL)"
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username) VALUES
+        ('https://example.invalid/1','sample','sample','token:shared'),
+        ('https://example.invalid/2','sample','sample','token:shared'),
+        ('https://example.invalid/3','sample','sample','token:other')"
     );
     let channels = || async {
         match &db {
@@ -695,31 +696,36 @@ async fn share_links_with_one_label_keep_separate_push_channels() {
             Database::Postgres(_) => unreachable!(),
         }
     };
-    // Link 1 has no session left, as after the expiry sweep.
-    revoke_share(&db, 1).await.unwrap();
-    assert_eq!(
-        channels().await,
-        [
-            "https://example.invalid/2",
-            "https://example.invalid/legacy"
-        ]
-    );
-    // Logging out of link 2 removes its own and legacy channels only.
-    execute!(
-        &db,
-        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username,source_token_id)
-        VALUES ('https://example.invalid/3','sample','sample','token:shared',3)"
-    );
-    execute!(
-        &db,
-        "UPDATE viewer_tokens SET is_revoked=1,token_hash='retired' WHERE id=1"
-    );
-    execute!(
-        &db,
-        "UPDATE viewer_tokens SET token_hash='ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549' WHERE id=2"
-    );
+    let owner = |name: &'static str| {
+        let db = &db;
+        async move {
+            db.push_owner(name, ta_clock::now().naive_utc())
+                .await
+                .unwrap()
+        }
+    };
+    // Two live links mint one name, so no channel with it is live.
+    assert_eq!(owner("token:shared").await, ta_db::PushOwner::Ambiguous);
+    assert_eq!(owner("token:other").await, ta_db::PushOwner::Share(3));
+    // A share session of link 2 still signs in: only push is affected.
     let a = app(&db, config());
     let cookie = request(&a, "/auth/token", SHARE, &[], 200).await.cookie();
+    request(&a, "/private", "", &[("cookie", &cookie)], 200).await;
+    // Revoking link 1, which has no session, removes every channel with its
+    // name, link 2's too. The revoked link still counts, so the name stays
+    // ambiguous until it is deleted.
+    revoke_share(&db, 1).await.unwrap();
+    assert_eq!(channels().await, ["https://example.invalid/3"]);
+    execute!(&db, "UPDATE viewer_tokens SET is_revoked=1 WHERE id=1");
+    assert_eq!(owner("token:shared").await, ta_db::PushOwner::Ambiguous);
+    execute!(&db, "DELETE FROM viewer_tokens WHERE id=1");
+    assert_eq!(owner("token:shared").await, ta_db::PushOwner::Share(2));
+    // Logging out of a share session removes the channels of its name.
+    execute!(
+        &db,
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+        VALUES ('https://example.invalid/4','sample','sample','token:shared')"
+    );
     request(&a, "/api/logout", "", &[("cookie", &cookie)], 200).await;
     assert_eq!(channels().await, ["https://example.invalid/3"]);
 }
