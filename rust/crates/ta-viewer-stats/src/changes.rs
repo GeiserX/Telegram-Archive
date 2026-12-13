@@ -235,36 +235,59 @@ impl Event {
 // Each stream projects the message key, date, tie-break keys and its own
 // payload. Keep the date window inside the duplicate check, but apply the
 // cursor only outside it, so a lower copy on an earlier page stays suppressed.
-fn source(kind: Kind) -> &'static str {
+// `event_at` is the sort and page key. SQLite accepts both Python's six-digit
+// fractions and bare seconds, so it compares a fixed-width form of the
+// timestamp; that exact expression on the table's own column is what the
+// change indexes cover, so the newest page reads the index instead of sorting
+// the whole stream.
+fn source(db: &Database, kind: Kind) -> String {
+    let sqlite = matches!(db, Database::Sqlite(_));
+    macro_rules! at {
+        ($column:literal) => {
+            if sqlite {
+                ta_db::sqlite_event_at!($column)
+            } else {
+                $column
+            }
+        };
+    }
     match kind {
-        Kind::Deleted => {
+        Kind::Deleted => format!(
             "SELECT account_id, chat_id, id AS message_id, deleted_at AS observed,
+            {} AS event_at,
             account_id AS k0, chat_id AS k1, id AS k2, NULL AS detail,
             NULL AS language, NULL AS emoji, NULL AS previous_count, NULL AS count
-            FROM messages WHERE is_deleted=1 AND deleted_at IS NOT NULL"
-        }
-        Kind::Edited => {
+            FROM messages WHERE is_deleted=1 AND deleted_at IS NOT NULL",
+            at!("deleted_at")
+        ),
+        Kind::Edited => format!(
             "SELECT account_id, chat_id, message_id, captured_at AS observed,
+            {} AS event_at,
             id AS k0, 0 AS k1, 0 AS k2, text AS detail,
             NULL AS language, NULL AS emoji, NULL AS previous_count, NULL AS count
-            FROM message_versions"
-        }
-        Kind::Transcript => {
+            FROM message_versions",
+            at!("captured_at")
+        ),
+        Kind::Transcript => format!(
             "SELECT t.account_id, o.chat_id, o.message_id, t.completed_at AS observed,
+            {} AS event_at,
             t.id AS k0, o.chat_id AS k1, o.message_id AS k2, t.text AS detail,
             t.language, NULL AS emoji, NULL AS previous_count, NULL AS count, o.is_current
             FROM media_transcripts t JOIN (
                 SELECT account_id,id AS media_id,chat_id,message_id,1 AS is_current FROM media
                 UNION ALL SELECT account_id,media_id,chat_id,message_id,0 FROM media_versions
             ) o ON o.account_id=t.account_id AND o.media_id=t.media_id
-            WHERE t.status='done' AND t.completed_at IS NOT NULL"
-        }
-        Kind::Reaction => {
+            WHERE t.status='done' AND t.completed_at IS NOT NULL",
+            at!("t.completed_at")
+        ),
+        Kind::Reaction => format!(
             "SELECT account_id, chat_id, message_id, observed_at AS observed,
+            {} AS event_at,
             id AS k0, 0 AS k1, 0 AS k2, NULL AS detail,
             NULL AS language, emoji, previous_count, count
-            FROM reaction_history WHERE count<previous_count"
-        }
+            FROM reaction_history WHERE count<previous_count",
+            at!("observed_at")
+        ),
     }
 }
 
@@ -288,24 +311,15 @@ fn identity(db: &Database, kind: Kind) -> &'static str {
     }
 }
 
-async fn stream(db: &Database, filter: &Filter, kind: Kind) -> Result<Vec<Event>> {
+pub(crate) fn stream_sql(db: &Database, kind: Kind) -> String {
     let (body, old_text) = match kind {
         Kind::Transcript => ("e.detail", "NULL"),
         Kind::Edited => ("m.text", "e.detail"),
         _ => ("m.text", "NULL"),
     };
-    // SQLite accepts both Python's six-digit fractions and bare seconds.
-    // Compare fixed-width UTC timestamps so either representation ties.
-    let at = match db {
-        Database::Sqlite(_) => {
-            "substr(replace(observed,'T',' '),1,19) || '.' ||
-            substr(substr(observed,21) || '000000',1,6)"
-        }
-        Database::Postgres(_) => "observed",
-    };
-    let sql = format!("WITH visible AS NOT MATERIALIZED ({}),
+    format!("WITH visible AS NOT MATERIALIZED ({}),
         events AS NOT MATERIALIZED (
-            SELECT src.*, {at} AS event_at FROM ({}) src
+            SELECT src.* FROM ({}) src
         ),
         eligible AS NOT MATERIALIZED (
             SELECT s.*, c.ref AS chat_ref, c.type AS chat_type,
@@ -331,7 +345,11 @@ async fn stream(db: &Database, filter: &Filter, kind: Kind) -> Result<Vec<Event>
         AND ($8 IS NULL OR e.event_at < $8 OR (e.event_at=$8 AND
             (CAST($9 AS BIGINT)>0 OR ($9=0 AND (e.k0,e.k1,e.k2) < ($10,$11,$12)))))
         ORDER BY e.event_at DESC, e.k0 DESC, e.k1 DESC, e.k2 DESC LIMIT $13",
-        visible_sql(db), source(kind), identity(db,kind));
+        visible_sql(db), source(db, kind), identity(db,kind))
+}
+
+async fn stream(db: &Database, filter: &Filter, kind: Kind) -> Result<Vec<Event>> {
+    let sql = stream_sql(db, kind);
     let Grants([ids, accounts, refs]) = &filter.grants;
     let after = filter.after.as_ref();
     let rank = after.map_or(0, |p| kind as i64 - p.kind.0 as i64);
