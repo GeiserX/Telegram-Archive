@@ -274,8 +274,9 @@ pub enum Replaced<E> {
     /// The commit failed and the original bytes are back in place.
     RolledBack(E),
     /// The commit failed and the original could not be restored safely:
-    /// another writer replaced the destination (its file stays), or the
-    /// platform cannot prove ownership (the backup stays beside it).
+    /// another writer replaced the destination, or the platform cannot
+    /// prove ownership. Dest keeps its current file; the original stays
+    /// under [`replace_backup`].
     NotRestored(E),
 }
 
@@ -340,13 +341,11 @@ pub fn replace_committed<E>(
         return Err(e);
     }
     if let Err(e) = commit() {
+        // When the restore does not happen, the backup can be the only copy
+        // of the original bytes. It stays beside dest for an operator.
         return Ok(if restore()? {
             Replaced::RolledBack(e)
         } else {
-            if ours.is_some() && entry(dest)?.is_some() {
-                // Another writer owns dest now. Its bytes win.
-                let _ = fs::remove_file(&backup);
-            }
             Replaced::NotRestored(e)
         });
     }
@@ -599,7 +598,9 @@ mod tests {
         .unwrap();
         assert!(matches!(outcome, Replaced::NotRestored(())));
         assert_eq!(fs::read(&dest).unwrap(), b"winner");
-        assert!(!replace_backup(&dest).exists());
+        // The backup is the only copy of the original left.
+        assert_eq!(fs::read(replace_backup(&dest)).unwrap(), b"old");
+        fs::remove_file(replace_backup(&dest)).unwrap();
         let (dest, expected, staged) = replacement(dir, b"old", b"new");
         fs::write(dir.join("other"), b"other").unwrap();
         fs::rename(dir.join("other"), &dest).unwrap();
