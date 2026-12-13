@@ -308,14 +308,18 @@ fn turns(segments: Vec<Value>) -> Value {
 }
 
 // The media row under this account and chat is the entitlement. A matching
-// same-account recording is used only when the row has no transcripts of its own.
+// same-account recording is used only when the row has no transcripts of its own,
+// and only when that recording's own media, current or a kept version, belongs to
+// the same chat: equal audio does not carry a grant to another chat's text.
 async fn transcripts(app: &App, chat: &Chat, rows: &[Item]) -> Result<HashMap<String, Vec<Value>>> {
     let records = with_pool!(app.db, |pool| {
         let mut q=sqlx::QueryBuilder::new("SELECT m.id AS storage,t.id,t.status,t.error,t.text,t.language,t.source,
             t.engine_name,t.engine_version,t.preset,t.models,t.confidence,t.duration_s,t.requested_at,t.completed_at,t.segments
             FROM media m JOIN media_transcripts t ON t.account_id=m.account_id AND
             (t.media_id=m.id OR (t.status='done' AND t.idempotency_key=m.content_hash AND NOT EXISTS
-             (SELECT 1 FROM media_transcripts d WHERE d.account_id=m.account_id AND d.media_id=m.id)))
+             (SELECT 1 FROM media_transcripts d WHERE d.account_id=m.account_id AND d.media_id=m.id)
+             AND (EXISTS (SELECT 1 FROM media o WHERE o.account_id=m.account_id AND o.id=t.media_id AND o.chat_id=m.chat_id)
+              OR EXISTS (SELECT 1 FROM media_versions v WHERE v.account_id=m.account_id AND v.media_id=t.media_id AND v.chat_id=m.chat_id))))
             WHERE m.account_id=");
         q.push_bind(chat.account)
             .push(" AND m.chat_id=")

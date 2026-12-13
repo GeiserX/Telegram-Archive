@@ -35,7 +35,8 @@ INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,file_name,dow
  (1,-19,1,'group_legacy','video_note','19/legacy.mp4',NULL,0,NULL);
 INSERT INTO media_versions (account_id,chat_id,message_id,media_id,file_path,downloaded,date,captured_at)
  VALUES (2,7,1,'old','7/other.png',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
- (1,7,1,'old','7/old.png',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+ (1,7,1,'old','7/old.png',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+ (1,7,2,'twin','7/twin.ogg',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
 INSERT INTO avatar_history (account_id,chat_id,photo_id,seen_at)
  VALUES (1,7,1,'2024-01-02 12:00:00'),(1,7,3,'2024-01-03 12:00:00'),
  (2,7,8,'2024-01-04 12:00:00'),(1,9,NULL,'2024-01-05 12:00:00');
@@ -525,4 +526,49 @@ async fn open_commands_run_in_the_shell_with_quoted_values() {
     }
     assert!(seen.exists());
     assert!(!root.join("7/pwned").exists());
+}
+
+#[tokio::test]
+async fn transcript_twins_stay_inside_the_served_chat() {
+    let db = sqlite(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+         VALUES (1,7,'room','private',0),(1,9,'third','private',0);
+        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (1,7,1,7,'2024-01-02 12:00:00','a',0,0),(1,7,2,7,'2024-01-02 12:01:00','c',0,0),
+         (1,9,1,9,'2024-01-02 12:00:00','b',0,0);
+        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded,content_hash)
+         VALUES (1,7,1,'a','voice','7/a.ogg',1,'h'),(1,9,1,'b','voice','9/b.ogg',1,'h');
+        INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at,text,idempotency_key)
+         VALUES (1,'b','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'other chat','h');",
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("media");
+    fs::create_dir_all(&root).unwrap();
+    let router = router_with_options(
+        db.clone(),
+        Options {
+            media_root: root,
+            transcription_enabled: true,
+            ..Options::default()
+        },
+    );
+    // The viewer may read chat 7 only; the same audio was transcribed in chat 9.
+    let app = client(&router, "viewer", false, r#"["room"]"#);
+    let item = &data(&app, "/api/chats/room/media").await["items"][0];
+    assert_eq!(item["id"], "1_voice");
+    assert!(item["transcript"].is_null());
+    assert_eq!(item["transcripts"], json!([]));
+    // A twin whose media now lives only in chat 7's kept versions is still used.
+    run(
+        &db,
+        "INSERT INTO media_versions (account_id,chat_id,message_id,media_id,file_path,downloaded,date,captured_at)
+         VALUES (1,7,2,'gone','7/gone.ogg',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+        INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at,text,idempotency_key)
+         VALUES (1,'gone','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'same chat','h');",
+    )
+    .await;
+    let item = &data(&app, "/api/chats/room/media").await["items"][0];
+    assert_eq!(item["transcript"]["text"], "same chat");
+    assert_eq!(item["transcripts"].as_array().unwrap().len(), 1);
 }
