@@ -28,8 +28,11 @@ struct Args {
     data_dir: Option<PathBuf>,
 }
 
+// Exported variables win over the install's .env, as in python-dotenv.
 fn setting(name: &str) -> Option<String> {
-    env::var(name).ok().filter(|s| !s.is_empty())
+    ta_config::environment::var(name)
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 fn target_url(backup: &std::path::Path) -> ta_merge::Result<String> {
@@ -72,6 +75,7 @@ fn target_url(backup: &std::path::Path) -> ta_merge::Result<String> {
 }
 
 async fn run(args: Args) -> ta_merge::Result<()> {
+    ta_config::environment::load().map_err(|_| MergeError::File)?;
     let backup = args
         .data_dir
         .map(|d| d.join("backups"))

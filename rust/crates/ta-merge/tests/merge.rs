@@ -115,6 +115,7 @@ impl Fixture {
     fn cli(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ta-merge"));
         cmd.env_clear()
+            .env("PYTHON_DOTENV_DISABLED", "1")
             .env("BACKUP_PATH", self.dst.parent().unwrap())
             .args(["merge", "--source"])
             .arg(&self.src);
@@ -713,6 +714,50 @@ async fn cli_prints_only_counts_and_safe_failures() {
     assert_eq!(
         String::from_utf8(out.stderr).unwrap(),
         "Merge failed: DatabaseError. Nothing was committed to the target database.\n"
+    );
+}
+
+#[tokio::test]
+async fn cli_reads_the_install_dotenv_and_exported_values_win() {
+    let f = Fixture::new().await;
+    // A copy outside the checkout finds only this synthetic install's .env.
+    let root = tempfile::tempdir().unwrap();
+    let module = root.path().join("telegram_archive");
+    fs::create_dir(&module).unwrap();
+    fs::write(module.join("config.py"), "").unwrap();
+    fs::write(
+        module.join(".env"),
+        format!("BACKUP_PATH={}\n", f.dst.parent().unwrap().display()),
+    )
+    .unwrap();
+    let exe = root.path().join("ta-merge");
+    fs::copy(env!("CARGO_BIN_EXE_ta-merge"), &exe).unwrap();
+    let run = |database: Option<PathBuf>| {
+        let mut cmd = Command::new(&exe);
+        cmd.env_clear()
+            .current_dir(root.path())
+            .args(["merge", "--dry-run", "--source"])
+            .arg(&f.src);
+        if let Some(path) = database {
+            cmd.env("DATABASE_PATH", path);
+        }
+        cmd.output().unwrap()
+    };
+    let out = run(None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("-> target account 2")
+    );
+    let out = run(Some(root.path().join("absent.db")));
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "Merge refused: the target database file does not exist\n"
     );
 }
 
