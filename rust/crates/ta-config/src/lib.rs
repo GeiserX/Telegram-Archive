@@ -178,7 +178,7 @@ pub(crate) const LOCK_NAME: &str = "must not name the session lock file .tg-arch
 /// joined path, not the name, so a drive prefix or separator in the name
 /// cannot hide what the store path really ends in.
 pub(crate) fn session_name_problem(dir: &Path, name: &str) -> Option<&'static str> {
-    store_name_problem(&dir.join(name).to_string_lossy(), cfg!(windows))
+    store_name_problem(&session_join(dir, name).to_string_lossy(), cfg!(windows))
 }
 
 /// The rule on a joined store path, read with Windows rules when `windows`
@@ -712,5 +712,29 @@ mod store_name_tests {
         ] {
             assert_eq!(store_name_problem(joined, false), problem, "{joined}");
         }
+    }
+
+    // On Windows the session folder joins as Python does, so a drive-relative
+    // name lands inside the folder. The joined path must still be refused.
+    #[test]
+    fn drive_relative_names_are_judged_after_the_same_drive_join() {
+        let dir = r"C:\data\session";
+        for (name, problem) in [
+            ("C:.tg-archive.lock", LOCK_NAME),
+            ("C:.tg-archive.lock.session", LOCK_NAME),
+            ("c:.TG-Archive.LOCK", LOCK_NAME),
+            ("C:", FILE_NAME),
+            ("C:.", FILE_NAME),
+            ("C:..", FILE_NAME),
+        ] {
+            let joined = super::join_same_drive(dir, name).unwrap();
+            assert_eq!(
+                store_name_problem(&joined, true),
+                Some(problem),
+                "{name} -> {joined}"
+            );
+        }
+        let joined = super::join_same_drive(dir, "C:work").unwrap();
+        assert_eq!(store_name_problem(&joined, true), None);
     }
 }
