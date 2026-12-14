@@ -1,6 +1,7 @@
 name: Wheels
 
-# Test each wheel on its native runner. The release workflow publishes the checked set.
+# Test each tg-archive wheel on its native runner, with the telegram-archive
+# bridge beside it. The release workflow publishes the checked set.
 on:
   # Every pull request, so stacked release branches build all five wheels too.
   pull_request:
@@ -127,9 +128,61 @@ jobs:
       - name: Install the wheel in a clean venv and use it
         run: python rust/packaging/wheel.py smoke dist/*.whl --real
 
+      # The bridge is pure Python; the bridge job uploads the copy that is published.
+      - name: Build the telegram-archive bridge
+        run: |
+          python rust/packaging/wheel.py bridge --out bridge
+          python rust/packaging/wheel.py check-bridge bridge/*.whl
+
+      - name: Upgrade from 9.x, install beside 9.x, remove the bridge
+        run: |
+          python rust/packaging/wheel.py legacy --out legacy
+          python rust/packaging/wheel.py disjoint dist/*.whl bridge/*.whl legacy/*.whl
+          python rust/packaging/wheel.py upgrade dist/*.whl bridge/*.whl
+
+      # The same paths with the newest 9.x wheel users have installed. Only its
+      # files are checked; its program and dependencies are never installed.
+      - name: Upgrade from the published 9.x wheel
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          python -m pip download --disable-pip-version-check --no-deps --only-binary :all: \
+            --dest published 'telegram-archive<10'
+          python rust/packaging/wheel.py disjoint dist/*.whl bridge/*.whl published/*.whl
+          python rust/packaging/wheel.py upgrade dist/*.whl bridge/*.whl --legacy published/*.whl
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-${{ matrix.target }}
           path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  bridge:
+    name: telegram-archive bridge
+    needs: packaging-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Build and check the bridge
+        run: |
+          python rust/packaging/wheel.py bridge --out bridge
+          python rust/packaging/wheel.py check-bridge bridge/*.whl
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Check the metadata as PyPI will
+        run: uvx twine@7.0.0 check --strict bridge/*.whl
+
+      # Not "wheel-*": the tg-archive publish step downloads that pattern.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bridge-telegram-archive
+          path: bridge/*.whl
           if-no-files-found: error
           retention-days: 7
