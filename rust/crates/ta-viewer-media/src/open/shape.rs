@@ -15,10 +15,12 @@
 //!    around the placeholders.
 //! 2. A template with a placeholder has no pipe, and no redirection reads or
 //!    writes a placeholder word.
-//! 3. A placeholder word is not the program to run, not after an option that
-//!    takes code (`-c %FILENAME%`, `-c%FILENAME%`, or any later word such as
-//!    `pwsh -Command true %FILENAME%`), not an argument of a shell builtin
-//!    that evaluates its arguments, and not on a cmd `call` line.
+//! 3. A placeholder word is not the program to run, not the value of an
+//!    option that takes code (`-c %FILENAME%` or `-c%FILENAME%`), not any
+//!    later word after a PowerShell (`-Command`, `-c`, `-EncodedCommand`,
+//!    `-ec`) or cmd (`/c`, `/k`, `/r`) code option, not an argument of a
+//!    shell builtin that evaluates its arguments, and not on a cmd `call`
+//!    line.
 //! 4. A Windows template has no `!`: cmd /v:on reads it as expansion
 //!    syntax next to the references.
 use super::{Shell, VARS};
@@ -241,6 +243,19 @@ fn code_option(word: &str) -> bool {
             && word.ends_with('c'))
 }
 
+fn joins_rest(program: &str, option: &str) -> bool {
+    let lower = option.to_lowercase();
+    match program {
+        "pwsh" | "powershell" => {
+            lower == "-ec"
+                || (lower.len() >= 2
+                    && ("-command".starts_with(&lower) || "-encodedcommand".starts_with(&lower)))
+        }
+        "cmd" => matches!(lower.as_str(), "/c" | "/k" | "/r"),
+        _ => false,
+    }
+}
+
 // NAME=value before the program.
 fn assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
@@ -333,10 +348,18 @@ pub(super) fn refusal(shell: Shell, template: &str) -> Option<&'static str> {
         {
             return Some("a placeholder in a builtin that evaluates its arguments");
         }
-        if let Some(i) = unquoted.iter().position(|option| code_option(option))
-            && words[i + 1..].iter().any(&held)
+        if let Some(i) = unquoted
+            .iter()
+            .skip(at + 1)
+            .position(|option| joins_rest(name, option))
+            && words[at + 1 + i + 1..].iter().any(&held)
         {
             return Some("a placeholder as the value of an option that takes code");
+        }
+        for (pair, option) in words.windows(2).zip(&unquoted) {
+            if held(&pair[1]) && code_option(option) {
+                return Some("a placeholder as the value of an option that takes code");
+            }
         }
     }
     None
