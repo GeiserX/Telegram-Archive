@@ -1248,11 +1248,15 @@ mod tests {
         for (shell, template) in [
             (Shell::Posix, "pwsh -Command true %FILENAME%"),
             (Shell::Posix, "pwsh -c true %FILENAME%"),
-            (Shell::Posix, "pwsh -EncodedCommand a %FILENAME%"),
+            (Shell::Posix, "pwsh -EncodedCommand %FILENAME%"),
+            (Shell::Posix, "pwsh -File %PATH%"),
+            (Shell::Posix, "pwsh -f %PATH%"),
             (Shell::Posix, "powershell -Command true %PATH%"),
             (Shell::Posix, "cmd /c echo x %PATH%"),
             (Shell::Cmd, "pwsh -Command true %FILENAME%"),
             (Shell::Cmd, "pwsh -c true %FILENAME%"),
+            (Shell::Cmd, "pwsh -EncodedCommand %FILENAME%"),
+            (Shell::Cmd, "pwsh -File %PATH%"),
             (Shell::Cmd, "powershell -Command true %PATH%"),
             (Shell::Cmd, "cmd /c echo x %PATH%"),
             (Shell::Cmd, "%COMSPEC% /c echo x %PATH%"),
@@ -1263,14 +1267,31 @@ mod tests {
             );
         }
         // POSIX shells pass words after `-c CODE` as positional parameters, not code.
-        for template in [
-            "sh -c true %FILENAME%",
-            "sh -c 'open \"$1\"' sh %PATH%",
-            "bash -c 'open \"$1\"' bash %PATH%",
+        // PowerShell `-EncodedCommand` takes one argument, and `-File <script>` stops option scanning.
+        for (shell, template) in [
+            (Shell::Posix, "sh -c true %FILENAME%"),
+            (Shell::Posix, "sh -c 'open \"$1\"' sh %PATH%"),
+            (Shell::Posix, "bash -c 'open \"$1\"' bash %PATH%"),
+            (
+                Shell::Posix,
+                "pwsh -EncodedCommand aGVsbG8= -WorkingDirectory %DIR%",
+            ),
+            (
+                Shell::Cmd,
+                "pwsh -EncodedCommand aGVsbG8= -WorkingDirectory %DIR%",
+            ),
+            (
+                Shell::Posix,
+                "pwsh -File /tools/view.ps1 -Command open %PATH%",
+            ),
+            (
+                Shell::Cmd,
+                "pwsh -File /tools/view.ps1 -Command open %PATH%",
+            ),
         ] {
             assert!(
-                render_for(Shell::Posix, template).is_ok(),
-                "{template:?} should be accepted"
+                render_for(shell, template).is_ok(),
+                "{shell:?} {template:?} should be accepted"
             );
         }
         #[cfg(unix)]
