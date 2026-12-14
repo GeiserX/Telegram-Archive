@@ -488,7 +488,9 @@ const deletedOnly = ref(false);
 const editedOnly = ref(false);
 const closeInfoPanel = () => { CALLS.push('closeInfoPanel'); showInfoPanel.value = false; };
 const closePinnedView = () => { CALLS.push('closePinnedView'); showPinnedOnly.value = false; };
-const closeChatSearch = async () => { CALLS.push('closeChatSearch'); chatSearchOpen.value = false; };
+// Closing the chat ends its search without running one.
+const dropChatSearch = () => { CALLS.push('dropChatSearch'); chatSearchOpen.value = false; };
+let messageSearchDebounceTimer = null;
 const resetPendingMediaNotice = () => {};
 const stopMessageRefresh = () => CALLS.push('stopMessageRefresh');
 let chatVersion = 0;
@@ -505,7 +507,7 @@ assert.equal(showMediaGallery.value, false);
 assert.equal(showInfoPanel.value, false);
 assert.equal(showPinnedOnly.value, false);
 assert.equal(chatSearchOpen.value, false);
-assert.deepEqual(CALLS, ['noteViewPick', 'closeInfoPanel', 'closePinnedView', 'closeChatSearch', 'stopMessageRefresh']);
+assert.deepEqual(CALLS, ['noteViewPick', 'closeInfoPanel', 'closePinnedView', 'dropChatSearch', 'stopMessageRefresh']);
 assert.equal(chatVersion, 1, 'the loads of the closed chat discard themselves');
 assert.equal(loading.value, false);
 """,
@@ -696,7 +698,8 @@ const messageSearchQuery = ref('');
 const editedOnly = ref(false);
 const closeInfoPanel = () => {};
 const closePinnedView = () => {};
-const closeChatSearch = async () => { CALLS.push('closeChatSearch'); deletedOnly.value = false; };
+const dropChatSearch = () => { CALLS.push('dropChatSearch'); deletedOnly.value = false; };
+let messageSearchDebounceTimer = null;
 const resetPendingMediaNotice = () => {};
 const stopMessageRefresh = () => {};
 let chatVersion = 0;
@@ -706,7 +709,7 @@ const loading = ref(false);
                 _setup_slice(html, "const closeChat = () =>"),
                 """
 closeChat();
-assert.deepEqual(CALLS, ['closeChatSearch']);
+assert.deepEqual(CALLS, ['dropChatSearch']);
 assert.equal(deletedOnly.value, false);
 """,
             ]

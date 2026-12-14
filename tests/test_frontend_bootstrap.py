@@ -1273,9 +1273,15 @@ def test_date_jump_latest_intent_wins_and_cancellation_propagates_to_window_load
     jump_start = html.index("const jumpToDate = async () =>")
     jump_body = html[jump_start : html.index("// Admin panel", jump_start)]
     assert "const jumpRequestSeq = ++dateJumpRequestSeq" in jump_body
-    assert jump_body.count("jumpRequestSeq !== dateJumpRequestSeq") >= 4
+    # A date jump is a jump: its ticket and its own sequence guard every stage,
+    # the catch's toast included.
+    assert "const jump = startViewJump()" in jump_body
+    stale = jump_body[jump_body.index("const stale = () =>") : jump_body.index("try {")]
+    assert "!jump.current()" in stale and "jumpRequestSeq !== dateJumpRequestSeq" in stale
+    assert jump_body.count("if (stale()) return") >= 3
+    assert "if (!jump.current() || jumpRequestSeq !== dateJumpRequestSeq) return" in jump_body
     assert "closeDatePicker(false)" in jump_body
-    assert "() => jumpRequestSeq === dateJumpRequestSeq" in jump_body
+    assert "() => jump.current() && jumpRequestSeq === dateJumpRequestSeq" in jump_body
 
     window_start = html.index(
         "const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false, hold = false) =>"

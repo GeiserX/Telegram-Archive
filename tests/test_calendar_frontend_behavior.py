@@ -297,6 +297,8 @@ const fetch = (url, options) => {
     deferredFetches.push({ url, options, resolve });
     return promise;
 };
+// The reader changes no other view here: every date jump's ticket stays current.
+const startViewJump = () => ({ current: () => true, pick: (open) => open() });
 const loaderCalls = [];
 const loadMessagesAroundId = async (messageId, externalGuard) => {
     assert.equal(typeof externalGuard, 'function');

@@ -103,6 +103,14 @@ _SCROLL_DECLARATION = (
     "const scrollToMessage = (msgId, instant = false, hold = false) =>",
     "const scrollToMessage = (msgId, instant = false) =>",
 )
+_GO_TO_HIT_DECLARATION = (
+    "const goToSearchResult = async (index, ticket = null) =>",
+    "const goToSearchResult = async (index) =>",
+)
+_SEARCH_RESULT_DECLARATION = (
+    "const openMessageSearchResult = async (row, externalGuard = null, ticket = null) =>",
+    "const openMessageSearchResult = async (row, externalGuard = null) =>",
+)
 _WINDOW_DECLARATION = (
     "const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false, hold = false) =>",
     "const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) =>",
@@ -956,11 +964,13 @@ const GENERAL_TOPIC_ID = 1
 const TOASTS = []
 const showToast = (m) => { TOASTS.push(m) }
 const t = (key, params) => key.replace(/\\{(\\w+)\\}/g, (match, name) => params && params[name] != null ? String(params[name]) : match)
+// What the pane's own load does once it lands: poll, observe, scroll.
+const VIEW_CALLS = []
 const stopMessageRefresh = () => {}
-const startMessageRefresh = () => {}
+const startMessageRefresh = () => { VIEW_CALLS.push('refresh') }
 const resetMessagePagination = () => {}
-const setupMessagesScrollObserver = () => {}
-const scrollToBottom = () => {}
+const setupMessagesScrollObserver = () => { VIEW_CALLS.push('observe') }
+const scrollToBottom = () => { VIEW_CALLS.push('bottom') }
 // Every wait of the code under test waits on AT_AWAIT first. ON_WAIT runs
 // inside that wait, never in the code's synchronous run, as a reader's input
 // would: a test can change the view at exactly that wait.
@@ -968,13 +978,18 @@ let ON_WAIT = () => {}
 const AT_AWAIT = () => Promise.resolve().then(() => ON_WAIT())
 const nextTick = (fn) => AT_AWAIT().then(fn)
 // A newest page. Message ids repeat across chats, so every chat has a 42.
-const loadMessages = async () => { messages.value = [{ id: 43 }, { id: 42 }] }
+const loadMessages = async () => { VIEW_CALLS.push('load'); messages.value = [{ id: 43 }, { id: 42 }] }
 const loadChatStats = async () => {}
 const loadPinnedMessages = async () => {}
 const getChatName = (chat) => chat.ref
 const navigateTo = (entry) => { navStack.value.push(entry) }
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-const CHATS = { target: { ref: 'target' }, other: { ref: 'other' }, forum: { ref: 'forum', is_forum: true } }
+const CHATS = { target: { ref: 'target', id: 100 }, other: { ref: 'other', id: 300 }, forum: { ref: 'forum', id: 200, is_forum: true } }
+// The sidebar's page of chats: empty, so a lookup asks the server.
+const chats = ref([])
+// LOOKUP_FAILS fails every lookup before a jump's window: the chat list, the
+// date's message.
+let LOOKUP_FAILS = false
 const TOPICS = { forum: [{ id: 1, title: 'General' }, { id: 7, title: 'Topic 7' }] }
 const loadTopics = async (chatRef) => { await AT_AWAIT(); topics.value = TOPICS[chatRef] || [] }
 const loadChats = () => {}
@@ -989,6 +1004,12 @@ let WINDOW_MS = 0
 let WINDOW = () => ({ ok: true, json: async () => [{ id: 42 }, { id: 41 }, { id: 40 }] })
 const fetch = async (url) => {
     await AT_AWAIT()
+    if (url.startsWith('/api/chats?')) {
+        return LOOKUP_FAILS ? { ok: false, status: 500 } : { ok: true, json: async () => ({ chats: Object.values(CHATS) }) }
+    }
+    if (url.includes('/messages/by-date')) {
+        return LOOKUP_FAILS ? { ok: false, status: 404 } : { ok: true, json: async () => ({ id: 42, date: '2026-01-02T00:00:00Z' }) }
+    }
     WINDOW_URLS.push(url)
     const before = /before_id=(\\d+)/.exec(url)
     if (before) {
@@ -1049,6 +1070,75 @@ class MutationObserver {
 const relayout = () => { for (const o of [...OBSERVERS]) o.cb([]) }
 const window = { matchMedia: () => ({ matches: false }), addEventListener: () => {} }
 const SEEN = {}
+// The chat search. HITS is what the archive finds for any query.
+let messageSearchDebounceTimer = null
+let chatSearchHitsSeq = 0
+let messageSearchNavSeq = 0
+let messageSearchCountSeq = 0
+const chatSearchHits = ref([])
+let chatSearchHitsOffset = 0
+const chatSearchTag = ref(null)
+const chatSearchTagTab = ref('chat')
+const chatSearchListOpen = ref(false)
+const chatSearchTagTruncated = ref(false)
+const chatSearchHitsHasMore = ref(false)
+const chatSearchHitsLoading = ref(false)
+const chatSearchHitsError = ref(false)
+const messageSearchIndex = ref(0)
+const messageSearchTotal = ref(0)
+const messageSearchTotalCapped = ref(false)
+const messageSearchCountError = ref(false)
+const messageSearchTotalFromHits = ref(false)
+const messageSearchTotalLoading = ref(false)
+const chatSearchButton = ref(null)
+const messageFilterOn = () => deletedOnly.value || editedOnly.value
+const messageSearchActive = () => Boolean(messageSearchQuery.value.trim())
+const chatSearchPanelOn = () => messageSearchActive() || messageFilterOn()
+const messageSearchLastIndex = () => Math.max(0, messageSearchTotal.value - 1)
+const messageBelongsToCurrentTopic = () => true
+const chatSearchTagForQuery = () => null
+let HITS = []
+const loadMessageSearchTotal = async () => {
+    await AT_AWAIT()
+    messageSearchTotal.value = HITS.length
+    messageSearchTotalLoading.value = false
+}
+const loadChatSearchHitsPage = async () => {
+    await AT_AWAIT()
+    chatSearchHits.value = HITS.slice()
+    chatSearchHitsHasMore.value = false
+    return HITS.length > 0
+}
+const searchFilteredMessages = async () => { throw new Error('no filter') }
+const hasMore = ref(false)
+const loadMoreMessages = async () => {}
+const loadNewerMessages = async () => {}
+const waitForMessagesIdle = async () => {}
+const waitForNewerIdle = async () => {}
+// The sidebar search: its second hit is not loaded yet.
+const searchQuery = ref('')
+const searchActiveIndex = ref(-1)
+const filteredChats = ref([])
+const MESSAGE_SEARCH_MAX_OFFSET = 5000
+const messageSearch = ref({ results: [], loading: false, hasMore: false, error: '', total: 0, index: 0 })
+let globalSearchNavSeq = 0
+const runMessageSearch = async () => {
+    await AT_AWAIT()
+    const state = messageSearch.value
+    if (LOOKUP_FAILS) state.error = 'failed'
+    else state.results.push({ chat: CHATS.target, id: 42 })
+    state.hasMore = false
+}
+// The date picker: the day has a message, 42.
+const selectedDate = ref(null)
+const calendarAvailableDates = ref(new Set(['2026-01-02']))
+let dateJumpRequestSeq = 0
+const viewerTimezone = ref('UTC')
+const closeDatePicker = () => {}
+const moment = { utc: (date) => ({ tz: () => ({ locale: () => ({ format: () => String(date).slice(0, 10) }) }) }) }
+// The playbar.
+const audioTrack = ref(null)
+const audioError = ref('')
 """
 
 
@@ -1091,11 +1181,30 @@ const showInfoPanel = ref(false)
 const closeInfoPanel = () => { showInfoPanel.value = false }
 const closePinnedView = () => { showPinnedOnly.value = false }
 const chatSearchOpen = ref(false)
-const closeChatSearch = async () => { chatSearchOpen.value = false }
 const selectedMessage = ref(null)
-const messageFilterOn = () => false
-const chatSearchPanelOn = () => messageFilterOn()
 """,
+                # The real chat search, and every other entry that jumps.
+                _setup_function(html, "const closeChatSearch = async () =>"),
+                _optional(html, "const dropChatSearch = () =>", ""),
+                _setup_function(html, "const resetChatSearchState = () =>"),
+                _setup_function(html, "const clearChatSearchView = async () =>"),
+                _setup_function(html, "const searchMessages = async () =>"),
+                _setup_function(html, "const onMessageSearchInput = () =>"),
+                _setup_function(html, "const startChatSearch = async () =>"),
+                _setup_function(html, _first(html, *_GO_TO_HIT_DECLARATION)),
+                _setup_function(html, "const openTagResultInChat = async (row) =>"),
+                _setup_function(html, "const resolveChatForLink = async (parsed) =>"),
+                _setup_function(html, "const openTelegramLink = async (parsed) =>"),
+                _setup_slice(html, "const forwardOriginChats = ref({})"),
+                _setup_slice(html, "const _forwardOriginResolves = new Map()"),
+                _setup_function(html, "const _fetchAllChatsOnce = () =>"),
+                _setup_function(html, "const _resolveForwardOrigin = (chatId) =>"),
+                _setup_function(html, "const getForwardOriginChat = (msg) =>"),
+                _setup_function(html, "const openForwardOrigin = async (msg) =>"),
+                _setup_function(html, "const openGlobalMessageAt = async (index) =>"),
+                _setup_function(html, _first(html, *_SEARCH_RESULT_DECLARATION)),
+                _setup_function(html, "const jumpToDate = async () =>"),
+                _setup_function(html, "const focusAudioTrackMessage = async () =>"),
                 # Before closeChat the Back button only closed the pane.
                 _optional(html, "const closeChat = () =>", "const closeChat = () => { selectedChat.value = null }"),
             )
@@ -1207,45 +1316,6 @@ const chatSearchPanelOn = () => messageFilterOn()
         self.assertEqual(out["url"], "?keep=1#frag")
         self.assertEqual(out["toasts"], [])
 
-    def _search_setup(self) -> str:
-        """The chat search on screen: a plain query that finds nothing."""
-        html = self.html
-        return (
-            """
-let chatSearchHitsSeq = 0
-let messageSearchNavSeq = 0
-let messageSearchDebounceTimer = null
-const chatSearchHits = ref([])
-let chatSearchHitsOffset = 0
-const chatSearchTag = ref(null)
-const chatSearchTagTab = ref('chat')
-const chatSearchListOpen = ref(false)
-const chatSearchTagTruncated = ref(false)
-const chatSearchHitsHasMore = ref(false)
-const chatSearchHitsLoading = ref(false)
-const chatSearchHitsError = ref(false)
-const messageSearchIndex = ref(0)
-const messageSearchTotal = ref(0)
-const messageSearchTotalCapped = ref(false)
-const messageSearchCountError = ref(false)
-const messageSearchTotalFromHits = ref(false)
-const messageSearchTotalLoading = ref(false)
-const messageSearchActive = () => Boolean(messageSearchQuery.value.trim())
-const chatSearchTagForQuery = () => null
-const loadMessageSearchTotal = async () => { messageSearchTotalLoading.value = false }
-const loadChatSearchHitsPage = async () => { chatSearchHitsHasMore.value = false; return false }
-const goToSearchResult = async () => { throw new Error('no hit to go to') }
-const searchFilteredMessages = async () => { throw new Error('no filter') }
-const clearChatSearchView = async () => { throw new Error('the query is not empty') }
-"""
-            + _setup_function(html, "const startChatSearch = async () =>")
-            + "\n"
-            + _setup_function(html, "const searchMessages = async () =>")
-            + "\n"
-            + _setup_function(html, "const onMessageSearchInput = () =>")
-            + "\n"
-        )
-
     def test_a_chat_search_with_no_hits_ends_the_jump_into_the_window(self) -> None:
         # The reader searches the linked chat while its window loads, and the
         # search finds nothing. The search moves no message window, so the pane
@@ -1258,7 +1328,7 @@ const clearChatSearchView = async () => { throw new Error('the query is not empt
         ):
             with self.subTest(name):
                 out = self._run(
-                    "WINDOW_MS = 30\n" + self._search_setup(),
+                    "WINDOW_MS = 30",
                     "const link = openLinkedMessage()\nawait sleep(10)\n"
                     + search
                     + "\nawait link\nawait sleep(350)\n"
@@ -1273,21 +1343,69 @@ const clearChatSearchView = async () => { throw new Error('the query is not empt
                 self.assertIsNone(out["link"])
                 self.assertEqual(out["toasts"], [])
 
-    def test_no_jump_acts_after_a_view_change_at_any_wait(self) -> None:
-        # The guard for every async view writer here: the link, its forum
-        # lookup, the message window, the scroll and the hold, and a plain
-        # notification jump. The reader changes the view at one wait (the k-th),
-        # in the way that keeps the pane (a typed search). From then on the
-        # jump may still fill the pane with its window, and nothing else: no
-        # chat or topic pick, no cleared query, no outline, no scroll, no hold,
-        # no toast. Each k is tried until the jump finishes before its k-th wait.
-        drive = """
+    # Every async entry that can change what the reader sees. Each one starts
+    # from the chat list (or, for the in-chat ones, from its chat) and returns
+    # the promise of its jump.
+    _GUARD_JUMPS = """
+const fromChat = (chat, rows = []) => { selectedChat.value = chat; messages.value = rows }
 const JUMPS = {
     'link to a chat': () => { reload('https://archive.example/?chat=target&msg=42'); return openLinkedMessage() },
     'link to a forum topic': () => { reload('https://archive.example/?chat=forum&msg=42'); return openLinkedMessage() },
-    'jump to a chat': () => openNotificationTarget('target', 42),
-    'jump to a forum topic': () => openNotificationTarget('forum', 42),
+    'notification to a chat': () => openNotificationTarget('target', 42),
+    'notification to a forum topic': () => openNotificationTarget('forum', 42),
+    't.me link': () => { chats.value = []; return openTelegramLink({ markedId: 100, username: null, messageId: 42 }) },
+    'forward origin': () => {
+        chats.value = []
+        forwardOriginChats.value = {}
+        _forwardOriginResolves.clear()
+        _forwardOriginListPromise = null
+        return openForwardOrigin({ raw_data: { forward_origin: { chat_id: 100, message_id: 42 } } })
+    },
+    'sidebar search step': () => {
+        searchQuery.value = 'lantern'
+        messageSearch.value = { results: [{ chat: CHATS.other, id: 7 }], loading: false, hasMore: true, error: '', total: 2, index: 0 }
+        return openGlobalMessageAt(1)
+    },
+    'tag result': () => {
+        fromChat(CHATS.other, [{ id: 7 }])
+        messageSearchQuery.value = '#lantern'
+        chatSearchTag.value = '#lantern'
+        return openTagResultInChat({ chat_ref: 'target', id: 42 })
+    },
+    'date jump': () => { fromChat(CHATS.target); selectedDate.value = '2026-01-02'; return jumpToDate() },
+    'playbar to a chat': () => {
+        chats.value = Object.values(CHATS)
+        audioTrack.value = { chatId: 100, id: 42, topicId: null }
+        return focusAudioTrackMessage()
+    },
+    'playbar to a forum topic': () => {
+        chats.value = Object.values(CHATS)
+        audioTrack.value = { chatId: 200, id: 42, topicId: 7 }
+        return focusAudioTrackMessage()
+    },
+    'chat search': () => {
+        fromChat(CHATS.target, [{ id: 43 }])
+        HITS = [{ id: 42 }]
+        messageSearchQuery.value = 'lantern'
+        return startChatSearch()
+    },
 }
+"""
+
+    def _guard(self, mode: str, change: str) -> dict:
+        """Run every jump, changing the view at each of its waits in turn.
+
+        The reader changes the view at one wait (the k-th) and the jump runs
+        on. From then on it may still fill the pane with its window, and
+        nothing else: no chat or topic pick, no query change, no highlight, no
+        outline, no scroll, no hold, no toast. Each k is tried until the jump
+        finishes before its k-th wait; that last run changes nothing and is the
+        control, which must reach the jump's side effects.
+        """
+        drive = (
+            self._GUARD_JUMPS
+            + f"const CHANGE = {json.dumps(change)}\n"
+            + """
 const view = () => JSON.stringify([selectedChat.value?.ref ?? null, selectedPaneTopic.value?.id ?? null,
     navStack.value.map((entry) => entry.type)])
 SEEN.waits = {}
@@ -1301,51 +1419,158 @@ for (const [name, start] of Object.entries(JUMPS)) {
         navStack.value = [{ type: 'chatList', filter: 'all' }]
         messages.value = []
         messageSearchQuery.value = ''
+        searchQuery.value = ''
+        resetChatSearchState()
+        HITS = []
+        messageHighlight.value = null
         noteViewPick()
         SMOOTH.length = 0
         TOASTS.length = 0
         pane.scrollTop = 0
         let waits = 0
         let after = null
-        let scroll = null
         ON_WAIT = () => {
             if (waits++ !== k) return
+            // A typed chat search, or a view change that keeps the query and
+            // the pane (a forum's topic list, the topics' Back).
             noteViewPick()
-            messageSearchQuery.value = 'typed'
-            after = view()
-            scroll = [SMOOTH.length, pane.scrollTop]
+            if (CHANGE === 'typed search') messageSearchQuery.value = 'typed'
+            after = { view: view(), query: messageSearchQuery.value, highlight: JSON.stringify(messageHighlight.value),
+                smooth: SMOOTH.length, scrollTop: pane.scrollTop, toasts: TOASTS.length }
         }
         await start()
         await sleep(20)
         ON_WAIT = () => {}
-        // The run whose k is past the jump's last wait changes nothing: it is
-        // the control, and it must reach every side effect.
         if (after === null) {
             SEEN.waits[name] = waits
-            SEEN.control[name] = [isJumpTarget(42), OBSERVERS.size > 0, selectedChat.value?.ref ?? null]
+            SEEN.control[name] = { outlined: isJumpTarget(42), held: OBSERVERS.size > 0,
+                chat: selectedChat.value?.ref ?? null, toasts: [...TOASTS] }
             break
         }
         const acts = []
-        if (view() !== after) acts.push('picked ' + view())
-        if (messageSearchQuery.value !== 'typed') acts.push('cleared the query')
+        if (view() !== after.view) acts.push('picked ' + view())
+        if (messageSearchQuery.value !== after.query) acts.push('changed the query')
+        if (JSON.stringify(messageHighlight.value) !== after.highlight) acts.push('highlighted')
         if (isJumpTarget(42)) acts.push('outlined')
-        if (SMOOTH.length !== scroll[0] || pane.scrollTop !== scroll[1]) acts.push('scrolled')
+        if (SMOOTH.length !== after.smooth || pane.scrollTop !== after.scrollTop) acts.push('scrolled')
         if (OBSERVERS.size) acts.push('held')
-        if (TOASTS.length) acts.push('toasted ' + TOASTS.join())
+        if (TOASTS.length !== after.toasts) acts.push('toasted ' + TOASTS.slice(after.toasts).join())
         if (acts.length) SEEN.acted[name].push([k, acts])
     }
 }
 """
-        out = self._run("", drive)
-        seen = out["seen"]
-        for name, acted in seen["acted"].items():
+        )
+        setup = {
+            "ok": "",
+            "window fails": "WINDOW = () => ({ ok: false, status: 500 })",
+            "lookup fails": "LOOKUP_FAILS = true",
+        }[mode]
+        return self._run(setup, drive)["seen"]
+
+    def test_no_jump_acts_after_a_view_change_at_any_wait(self) -> None:
+        # The rule: every async function that can change what the reader sees
+        # holds a ticket from before its first wait, and checks it before every
+        # visible side effect, error toasts included.
+        window = "Could not load messages around that message"
+        for mode in ("ok", "window fails", "lookup fails"):
+            for change in ("typed search", "kept query"):
+                with self.subTest(mode=mode, change=change):
+                    seen = self._guard(mode, change)
+                    for name, acted in seen["acted"].items():
+                        self.assertEqual(acted, [], f"{name}: acted after the view changed")
+                        # The guard reached every wait: a jump with no waits proves nothing.
+                        self.assertGreaterEqual(seen["waits"][name], 1 if mode == "lookup fails" else 4, name)
+                    control = seen["control"]
+                    if mode == "ok":
+                        # Left alone, every jump opens its chat and outlines its target.
+                        for name, done in control.items():
+                            chat = "forum" if "forum" in name else "target"
+                            self.assertEqual([done["chat"], done["outlined"], done["toasts"]], [chat, True, []], name)
+                            self.assertEqual(done["held"], "link" in name and "t.me" not in name, name)
+                    elif mode == "window fails":
+                        # Left alone, a failed window says so: the guard saw a toast it could stop.
+                        for name, done in control.items():
+                            self.assertEqual(done["toasts"], [window], name)
+                    else:
+                        for name, toast in (
+                            ("t.me link", "That link points at a chat this archive does not hold"),
+                            ("date jump", "No messages found for this date"),
+                        ):
+                            self.assertEqual(control[name]["toasts"], [toast], name)
+
+    def test_closing_a_chat_with_a_search_runs_no_search_on_the_closed_pane(self) -> None:
+        # The phone's Back button on a chat with a search (a query, a deleted or
+        # an edited filter): the search ends with the chat and runs nothing on
+        # the closed pane, not now and not after the 300 ms debounce: no load,
+        # no observer, no refresh poll, no scroll to the bottom.
+        for name, search in (
+            ("query", "messageSearchQuery.value = 'lantern'"),
+            ("query being typed", "messageSearchQuery.value = 'lantern'\nonMessageSearchInput()"),
+            ("deleted filter", "deletedOnly.value = true"),
+            ("edited filter", "editedOnly.value = true"),
+        ):
             with self.subTest(name):
-                self.assertEqual(acted, [], f"{name}: acted after the view changed")
-                # The guard reached every wait: a jump with no waits proves nothing.
-                self.assertGreaterEqual(seen["waits"][name], 3)
-                # Left alone, the same jump does outline, hold and open its chat.
-                chat = "forum" if "forum" in name else "target"
-                self.assertEqual(seen["control"][name], [True, "link" in name, chat])
+                out = self._run(
+                    "",
+                    "selectedChat.value = CHATS.target\nchatSearchOpen.value = true\n"
+                    + search
+                    + "\ncloseChat()\nawait sleep(350)\n"
+                    + "SEEN.calls = VIEW_CALLS\nSEEN.search = [messageSearchQuery.value, deletedOnly.value, editedOnly.value]",
+                )
+                self.assertIsNone(out["chat"])
+                self.assertEqual(out["rows"], 0)
+                self.assertEqual(out["seen"], {"calls": [], "search": ["", False, False]})
+
+    def test_a_search_waits_for_its_own_chat(self) -> None:
+        # A query typed in one chat never runs once its chat is gone, and a
+        # cleared search never rebuilds a pane with no chat.
+        out = self._run(
+            "",
+            "selectedChat.value = CHATS.target\nmessageSearchQuery.value = ''\nonMessageSearchInput()\n"
+            + "selectedChat.value = null\nawait sleep(350)\nawait clearChatSearchView()\nSEEN.calls = VIEW_CALLS",
+        )
+        self.assertEqual(out["seen"], {"calls": []})
+        self.assertEqual(out["rows"], 0)
+
+    def test_a_date_jump_abandons_a_link_still_opening(self) -> None:
+        # The reader picks a day while the link's window loads: the date jump is
+        # the newest view, so a refresh must not reopen the link.
+        out = self._run(
+            "WINDOW_MS = 30",
+            "const link = openLinkedMessage()\nawait sleep(10)\n"
+            + "selectedDate.value = '2026-01-02'\nawait jumpToDate()\nawait link\nawait sleep(40)",
+        )
+        self.assertIsNone(out["link"])
+        self.assertEqual(out["chat"], "target")
+
+    def test_a_jump_to_a_chat_left_on_its_way_reports_no_success(self) -> None:
+        # A jump with no message to land on still checks its ticket after the
+        # chat pick: the reader moved on, so it did not open the chat.
+        out = self._run(
+            "",
+            # The first wait is the chat lookup; the second is inside the pick.
+            "let waits = 0\nON_WAIT = () => { if (waits++ === 1) noteViewPick() }\n"
+            + "SEEN.opened = await openNotificationTarget('target', null)",
+        )
+        self.assertEqual(out["seen"], {"opened": False})
+
+    def test_a_jump_ends_a_chat_search_still_waiting_for_its_debounce(self) -> None:
+        # One search finished, the reader types the next one, and within the
+        # 300 ms debounce asks the playbar for its message, already on screen.
+        # The jump abandons the typed search: no query stays over the previous
+        # query's hits.
+        out = self._run(
+            "",
+            "selectedChat.value = CHATS.target\nmessages.value = [{ id: 43 }, { id: 42 }]\n"
+            + "chats.value = Object.values(CHATS)\nchatSearchOpen.value = true\n"
+            + "messageSearchQuery.value = 'first'\nHITS = [{ id: 7 }]\nchatSearchHits.value = HITS.slice()\n"
+            + "messageSearchTotal.value = 1\nmessageSearchQuery.value = 'second'\nonMessageSearchInput()\n"
+            + "audioTrack.value = { chatId: 100, id: 42, topicId: null }\nawait focusAudioTrackMessage()\n"
+            + "await sleep(350)\n"
+            + "SEEN.search = [messageSearchQuery.value, chatSearchHits.value.length, messageSearchTotal.value]",
+        )
+        self.assertEqual(out["seen"], {"search": ["", 0, 0]})
+        self.assertTrue(out["outlined"])
 
     def test_leaving_for_the_chat_list_abandons_the_link(self) -> None:
         # The phone's Back button while the window loads. A refresh must not

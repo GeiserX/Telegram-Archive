@@ -18,6 +18,13 @@ from test_frontend_audit_fixes import (
     _search_predicates,
 )
 
+# The reader changes no view in these programs: every ticket stays current.
+STILL_VIEW = """
+const viewTicket = () => ({ current: () => true, pick: (open) => open() });
+const startViewJump = () => viewTicket();
+"""
+_STILL_TICKET = "const viewTicket = () => ({ current: () => true, pick: (open) => open() });\n"
+
 CHAT_PRELUDE = """
 "use strict";
 const assert = require('node:assert/strict');
@@ -81,6 +88,8 @@ const runMessageSearch = async (append = false) => {
     pageLoads++;
     state.loading = false;
 };
+// The reader changes no view here.
+const startViewJump = () => ({ current: () => true, pick: (open) => open() });
 """
 
 
@@ -90,7 +99,7 @@ def _nav_functions(html: str) -> str:
     A template without the bound fails on the behaviour, not on the slicing:
     a ``goToSearchResult`` that still calls it throws in node.
     """
-    parts = []
+    parts = [_STILL_TICKET]
     if "const messageSearchLastIndex = " in html:
         parts.append(_extract_const_arrow_function(html, "messageSearchLastIndex", asynchronous=False))
     parts.append(_extract_const_arrow_function(html, "goToSearchResult", asynchronous=True))
@@ -821,6 +830,7 @@ const goToSearchResult = async index => { jumps.push([index, messageSearchTotal.
 """
         + _search_predicates(html)
         + "\nconst noteViewPick = () => {};\n"
+        + _STILL_TICKET
         + _extract_const_arrow_function(html, "startChatSearch", asynchronous=True)
         + """
 (async () => {
@@ -1205,6 +1215,7 @@ const goToSearchResult = async index => { jumps.push(index); };
 """
         + _search_predicates(html)
         + "\nconst noteViewPick = () => {};\n"
+        + _STILL_TICKET
         + _extract_const_arrow_function(html, "startChatSearch", asynchronous=True)
         + """
 (async () => {
@@ -1322,6 +1333,7 @@ def test_sidebar_next_stops_on_a_page_without_progress(failed: bool) -> None:
         prelude
         + f"""
 const failed = {str(failed).lower()};
+const startViewJump = () => ({{ current: () => true, pick: (open) => open() }});
 """
         + """
 const runMessageSearch = async () => {
@@ -1402,6 +1414,7 @@ const loadMessagesAroundId = async (id, current) => {
     return true;
 };
 """
+        + "\n// No chat search is waiting for its debounce.\nlet messageSearchDebounceTimer = null;\n"
         + _view_epoch(html)
         + _functions(
             html,
@@ -1682,6 +1695,7 @@ process.on('beforeExit', () => assert.ok(completed, 'assertions did not complete
 """
         + _search_predicates(html)
         + "\nconst noteViewPick = () => {};\n"
+        + _STILL_TICKET
         + _extract_const_arrow_function(html, "startChatSearch", asynchronous=True)
         + """
 (async () => {
@@ -2131,6 +2145,7 @@ let chatVersion = 0;
 const messageHighlight = ref({ query: 'old', messageId: 3 });
 const loading = ref(false);
 const messages = ref([{ id: 3 }]);
+const selectedChat = ref({ ref: 'chat' });
 const noteViewPick = () => order.push('pick');
 const resetChatSearchState = () => order.push('reset');
 const resetMessagePagination = () => {};
