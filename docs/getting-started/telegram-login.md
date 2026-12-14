@@ -40,7 +40,7 @@ With several accounts, append `--account N` for the matching `TG_ACCOUNT_<N>_*` 
 
 ### Create a login
 
-Use `auth` only for accounts without a usable login. Stop other clients first. In a private terminal, run `docker compose run --rm telegram-backup auth` or `telegram-archive auth`. Choose `--qr` before starting if you want to scan a QR code. Keep codes, passwords and QR images out of logs.
+Use `auth` only for accounts without a usable login. Stop other clients first. In a private terminal, run `docker compose run --rm telegram-backup auth` or `archive-tg auth`. Choose `--qr` before starting if you want to scan a QR code. Keep codes, passwords and QR images out of logs.
 
 At the 10.0 `Login code:` prompt, typing `qr` sends it as a code. To switch to QR, press Ctrl+C and start again with `auth --qr`. Use an unused session name if the first attempt created a store.
 
