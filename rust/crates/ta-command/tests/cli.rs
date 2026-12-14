@@ -590,7 +590,10 @@ fn topic_reset_waits_for_valid_settings_and_stops_on_no_match() {
     let mut invalid = Fixture::new(&[&topics[..], LOGIN, &[("BATCH_SIZE", "bad")]].concat());
     invalid.handler.rows = 1;
     let (_, err) = invalid.expect(BIN, &["backfill-topics", "-c", "-6"], 1);
-    assert!(err.contains("Topic backfill failed") && err.contains("BATCH_SIZE"), "{err}");
+    assert!(
+        err.contains("Topic backfill failed") && err.contains("BATCH_SIZE"),
+        "{err}"
+    );
     assert!(invalid.handler.calls.is_empty());
     let mut anonymous = Fixture::new(&topics);
     anonymous.handler.rows = 1;
