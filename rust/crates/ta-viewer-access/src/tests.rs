@@ -745,6 +745,42 @@ async fn logout_and_end_all_fail_rather_than_leave_push_channels() {
     assert_eq!(count!(&db, "SELECT COUNT(*) FROM push_subscriptions"), 0);
 }
 
+// A proxy login that creates the account claims the name, so a channel left
+// under it goes with the insert. A login to an existing account purges
+// nothing.
+#[tokio::test]
+async fn a_new_proxy_account_drops_the_channels_left_under_its_name() {
+    let db = memory().await;
+    let a = app(&db, config());
+    execute!(
+        &db,
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+        VALUES ('https://example.invalid/left','sample','sample','newcomer'),
+        ('https://example.invalid/kept','sample','sample','regular')"
+    );
+    execute!(
+        &db,
+        "INSERT INTO viewer_accounts(username,password_hash,salt) VALUES ('regular','','proxy-auth')"
+    );
+    request(&a, CHECK, "", &[("x-identity", "newcomer")], 200).await;
+    request(&a, CHECK, "", &[("x-identity", "regular")], 200).await;
+    assert_eq!(
+        count!(
+            &db,
+            "SELECT COUNT(*) FROM viewer_accounts WHERE username='newcomer'"
+        ),
+        1
+    );
+    assert_eq!(
+        count!(
+            &db,
+            "SELECT COUNT(*) FROM push_subscriptions WHERE username='regular'"
+        ),
+        1
+    );
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM push_subscriptions"), 1);
+}
+
 #[tokio::test]
 async fn share_links_with_one_label_lose_push_and_revoking_one_clears_the_name() {
     let db = memory().await;

@@ -13,8 +13,8 @@ pub use connect::{connect, postgres_options};
 pub use migrate::{HEAD, migrate};
 pub use schema::Capabilities;
 pub use share::{
-    Claimant, Collision, PushOwner, PushStore, lock_name, purge_channels, push_owner,
-    share_link_name, share_username,
+    Claimant, Collision, PushOwner, PushStore, lock_name, purge_channels, purge_channels_many,
+    push_owner, share_link_name, share_username,
 };
 use sqlx::{PgPool, SqlitePool};
 pub use viewer::AvatarPhotos;

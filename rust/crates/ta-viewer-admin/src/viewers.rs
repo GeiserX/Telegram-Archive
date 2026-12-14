@@ -101,14 +101,16 @@ pub async fn create(admin: Admin, body: Bytes) -> Result {
     let active = data.get("is_active").map_or(1, grants::flag);
     let no_download = grants::flag(&data["no_download"]);
     let (digest, salt) = grants::hash(pwd, false).await?;
-    let id: i32 = with_pool!(
-        admin.db,
-        pool,
-        sqlx::query_scalar(
+    // The account claims its name, so channels left under it, by a
+    // configured principal removed at a restart for one, go in the same
+    // transaction: they never reach the new account.
+    let id: i32 = with_pool!(admin.db, pool, {
+        let mut tx = pool.begin().await?;
+        let id: i32 = sqlx::query_scalar(
             "INSERT INTO viewer_accounts (username, password_hash, salt,
             allowed_chat_ids, allowed_accounts, allowed_chat_refs, is_active, no_download,
             created_by, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10)
-            ON CONFLICT(username) DO NOTHING RETURNING id"
+            ON CONFLICT(username) DO NOTHING RETURNING id",
         )
         .bind(username)
         .bind(digest)
@@ -120,10 +122,13 @@ pub async fn create(admin: Admin, body: Bytes) -> Result {
         .bind(no_download)
         .bind(&admin.username)
         .bind(now())
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?
-        .ok_or_else(duplicate)?
-    );
+        .ok_or_else(duplicate)?;
+        ta_db::purge_channels(&mut *tx, username).await?;
+        tx.commit().await?;
+        id
+    });
     admin.record("viewer_created", "/api/admin/viewers").await?;
     let scope = grants::read(&accounts, &refs);
     Ok(Json(

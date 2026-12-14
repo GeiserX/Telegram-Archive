@@ -1004,3 +1004,101 @@ async fn a_committed_account_delete_ends_cached_sessions_when_the_audit_fails() 
     assert!(owners(&pool).await.is_empty());
     assert!(memory.0.lock().unwrap().is_empty());
 }
+
+async fn channel(pool: &SqlitePool, name: Option<&str>) {
+    sqlx::query(
+        "INSERT INTO push_subscriptions (endpoint, username, p256dh, auth)
+        VALUES ($1, $2, 'fixture', 'fixture')",
+    )
+    .bind(format!(
+        "https://push.invalid/left/{}",
+        name.unwrap_or("null")
+    ))
+    .bind(name)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+// A configured principal removed at a restart leaves its channels under its
+// name. Whatever claims that name next, a viewer account, a new link or a
+// link renamed onto it, removes them in the same transaction, so a channel
+// only ever reaches the principal that registered it after taking the name.
+#[tokio::test]
+async fn claiming_a_name_drops_the_channels_left_under_it() {
+    let (pool, app) = setup().await;
+    for name in ["ops", "token:fresh", "token:moved", "taken"] {
+        channel(&pool, Some(name)).await;
+    }
+    run(
+        &pool,
+        "INSERT INTO viewer_accounts (username, password_hash, salt)
+        VALUES ('taken', 'fixture', 'fixture')",
+    )
+    .await;
+    let viewer = |name: &str| json!({"username":name,"password":"fixture-password-0001"});
+    // A refused claim changes nothing.
+    call(&app, "POST", "viewers", viewer("taken"), 409).await;
+    // The claim and the purge commit together.
+    run(&pool, REFUSE_PURGE).await;
+    call(&app, "POST", "viewers", viewer("ops"), 500).await;
+    run(&pool, "DROP TRIGGER refuse_purge").await;
+    let accounts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM viewer_accounts WHERE username = 'ops'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(accounts, 0);
+    assert_eq!(
+        owners(&pool).await,
+        ["ops", "taken", "token:fresh", "token:moved"]
+    );
+    call(&app, "POST", "viewers", viewer("ops"), 200).await;
+    link(&app, "fresh").await;
+    link(&app, "old").await;
+    call(&app, "PUT", "tokens/2", json!({"label":"moved"}), 200).await;
+    assert_eq!(owners(&pool).await, ["taken"]);
+}
+
+// Ends the sessions it was asked about, and one more that logged in after
+// end-all read the cache.
+struct Late;
+impl LiveSessions for Late {
+    fn matching(&self, _: Revocation<'_>) -> Vec<(String, String)> {
+        vec![("early".into(), "reader".into())]
+    }
+
+    fn revoke(&self, _: Revocation<'_>) -> Vec<(String, String)> {
+        vec![
+            ("early".into(), "reader".into()),
+            ("late".into(), "latecomer".into()),
+        ]
+    }
+}
+
+// End-all removes the channels of every session it ends: one cached after
+// its snapshot too, and the channels 9.x stored without a name, which belong
+// to the configured master, whose sessions end as well.
+#[tokio::test]
+async fn end_all_removes_the_channels_of_every_session_it_ends() {
+    let (pool, app) = setup().await;
+    let cache: Arc<dyn LiveSessions> = Arc::new(Late);
+    let app = app.layer(Extension(cache));
+    for name in [
+        Some("reader"),
+        Some("latecomer"),
+        Some(""),
+        None,
+        Some("other"),
+    ] {
+        channel(&pool, name).await;
+    }
+    let (_, response) = send(&app, "POST", END, "", &[], 200).await;
+    assert_eq!(response["ended"], 2);
+    let left: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT username FROM push_subscriptions ORDER BY endpoint")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left, [Some("other".to_owned())]);
+}

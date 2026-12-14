@@ -194,10 +194,15 @@ macro_rules! push_store {
             ) -> impl Future<Output = sqlx::Result<()>> + Send + 'a {
                 async move {
                     self.lock_name(name).await?;
-                    sqlx::query("DELETE FROM push_subscriptions WHERE username = $1")
-                        .bind(name)
-                        .execute(&mut *self)
-                        .await?;
+                    // An empty name also covers the channels stored without
+                    // one: both belong to the configured master.
+                    sqlx::query(
+                        "DELETE FROM push_subscriptions WHERE username = $1 \
+                         OR ($1 = '' AND username IS NULL)",
+                    )
+                    .bind(name)
+                    .execute(&mut *self)
+                    .await?;
                     Ok(())
                 }
             }
@@ -232,8 +237,8 @@ push_store!(
 
 /// Decide who owns the push channels stored under `name`. `configured` holds
 /// the configured principals' names; this crate never reads the environment.
-/// This is the only place that decides ownership: registration, delivery and
-/// the notification settings route all call it.
+/// This is the only place that decides ownership: registration and delivery
+/// both call it.
 pub async fn push_owner<C: PushStore + ?Sized>(
     conn: &mut C,
     name: &str,
@@ -258,10 +263,32 @@ pub async fn lock_name<C: PushStore + ?Sized>(conn: &mut C, name: &str) -> sqlx:
 }
 
 /// Remove every push channel stored under `name`, inside the caller's
-/// transaction. Every change that ends or moves a principal calls it for
-/// each name the principal or its ended sessions carried, before it commits.
+/// transaction. Every change that ends, moves or newly claims a principal
+/// calls it for each name the principal or its ended sessions carried, before
+/// it commits. A new claim purges too: a channel left under a name, by a
+/// configured principal removed at a restart for one, must not reach the
+/// next owner. So a channel exists only if it was registered after its
+/// current owner took the name.
 pub async fn purge_channels<C: PushStore + ?Sized>(conn: &mut C, name: &str) -> sqlx::Result<()> {
     conn.purge_channels(name).await
+}
+
+/// [purge_channels] for several names, in one fixed order. On PostgreSQL
+/// each name takes a lock held to the end of the transaction, so two
+/// transactions that purge overlapping names must take the locks in the
+/// same order or they deadlock. Duplicates are purged once.
+pub async fn purge_channels_many<C, I, S>(conn: &mut C, names: I) -> sqlx::Result<()>
+where
+    C: PushStore + ?Sized,
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let names: std::collections::BTreeSet<String> =
+        names.into_iter().map(|n| n.as_ref().to_owned()).collect();
+    for name in &names {
+        conn.purge_channels(name).await?;
+    }
+    Ok(())
 }
 
 /// The owner name the share link `id` mints now, if the link exists.

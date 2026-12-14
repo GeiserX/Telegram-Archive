@@ -135,16 +135,40 @@ pub async fn end_all(
         .bind(&admin.username)
         .fetch_all(&mut *tx)
         .await?;
-        let mut owners: HashSet<&String> = deleted.iter().map(|(_, name)| name).collect();
-        owners.extend(ended.values());
-        for owner in owners {
-            ta_db::purge_channels(&mut *tx, owner).await?;
-        }
+        // Every session ends, the configured master's too, so the channels
+        // stored without a name (theirs, as in 9.x) go as well.
+        let owners = deleted
+            .iter()
+            .map(|(_, name)| name.as_str())
+            .chain(ended.values().map(String::as_str))
+            .chain([""]);
+        ta_db::purge_channels_many(&mut *tx, owners).await?;
         tx.commit().await?;
         deleted
     });
+    let purged: HashSet<String> = deleted
+        .iter()
+        .map(|(_, name)| name)
+        .chain(ended.values())
+        .cloned()
+        .collect();
     ended.extend(deleted);
     let ended = admin.end_cached(target, ended);
+    // A session that lived only in memory and began after the snapshot was
+    // ended too, but its owner's channels were not in the transaction.
+    // Remove them now; an error here still reports the failure.
+    let late: Vec<&str> = ended
+        .values()
+        .filter(|name| !purged.contains(*name))
+        .map(String::as_str)
+        .collect();
+    if !late.is_empty() {
+        with_pool!(admin.db, pool, {
+            let mut tx = pool.begin().await?;
+            ta_db::purge_channels_many(&mut *tx, late).await?;
+            tx.commit().await?;
+        });
+    }
     let current_ended = caller.is_some_and(|key| ended.get(key) == Some(&admin.username));
     let kept = if let Some(key) = candidate {
         admin

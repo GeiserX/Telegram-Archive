@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use axum::{Json, body::Bytes, extract::Path, http::StatusCode};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, SubsecRound};
@@ -106,6 +106,11 @@ pub async fn create(admin: Admin, body: Bytes) -> Result {
         .bind(created_at)
         .fetch_one(&mut *tx)
         .await?;
+        // The link claims its name: channels left under it must not reach
+        // the new link.
+        if let Some(name) = ta_db::share_link_name(&mut *tx, id.into()).await? {
+            ta_db::purge_channels(&mut *tx, &name).await?;
+        }
         audit!(admin, &format!("token_created:{id}"), "/api/admin/tokens")
             .execute(&mut *tx)
             .await?;
@@ -180,15 +185,17 @@ pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Resul
         // of access ends every channel with the link's name, the siblings'
         // too. A rename ends the old name's channels: a later link with the
         // old label would own them. Ended sessions may carry an older name
-        // still, from before an earlier rename.
-        let mut names: HashSet<&str> = ended.iter().map(|(_, name)| name.as_str()).collect();
+        // still, from before an earlier rename. A rename claims the new
+        // name too, so channels left under it go as well.
+        let mut names: Vec<&str> = ended.iter().map(|(_, name)| name.as_str()).collect();
         names.extend(cached.values().map(String::as_str));
         if invalidate || before != after {
             names.extend(before.as_deref());
         }
-        for name in names {
-            ta_db::purge_channels(&mut *tx, name).await?;
+        if before != after {
+            names.extend(after.as_deref());
         }
+        ta_db::purge_channels_many(&mut *tx, names).await?;
         tx.commit().await?;
         (token, ended)
     });
@@ -224,12 +231,10 @@ pub async fn delete(admin: Admin, Path(raw): Path<String>) -> Result {
             .execute(&mut *tx)
             .await?
             .rows_affected();
-        let mut names: HashSet<&str> = ended.iter().map(|(_, name)| name.as_str()).collect();
+        let mut names: Vec<&str> = ended.iter().map(|(_, name)| name.as_str()).collect();
         names.extend(cached.values().map(String::as_str));
         names.extend(before.as_deref());
-        for name in names {
-            ta_db::purge_channels(&mut *tx, name).await?;
-        }
+        ta_db::purge_channels_many(&mut *tx, names).await?;
         tx.commit().await?;
         (deleted, ended)
     });

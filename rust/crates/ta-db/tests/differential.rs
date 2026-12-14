@@ -141,6 +141,11 @@ async fn python_archives() {
             {
                 postgres_search(pool).await;
             }
+            if name == "fresh"
+                && let Database::Postgres(pool) = &db
+            {
+                postgres_purge_order(pool).await;
+            }
             if name == "fresh" {
                 match &db {
                     Database::Sqlite(pool) => push_ownership!(pool),
@@ -150,6 +155,34 @@ async fn python_archives() {
             db.close().await;
         }
     }
+}
+
+// Two transactions purge overlapping names, each listing them in the other's
+// order. The first already holds one name when the second starts, so if the
+// second locked in its own order it would hold the other name and both would
+// wait: PostgreSQL then aborts one with a deadlock. Sorted, both finish.
+async fn postgres_purge_order(pool: &sqlx::PgPool) {
+    let mut first = pool.begin().await.unwrap();
+    ta_db::purge_channels(&mut *first, "order:a").await.unwrap();
+    let second = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await?;
+            ta_db::purge_channels_many(&mut *tx, ["order:b", "order:a"]).await?;
+            tx.commit().await
+        }
+    });
+    // Let the second transaction reach its first lock.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    ta_db::purge_channels_many(&mut *first, ["order:a", "order:b"])
+        .await
+        .unwrap();
+    first.commit().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), second)
+        .await
+        .expect("the second purge finishes")
+        .unwrap()
+        .unwrap();
 }
 
 async fn postgres_search(pool: &sqlx::PgPool) {

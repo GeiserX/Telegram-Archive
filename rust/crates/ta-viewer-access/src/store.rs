@@ -46,11 +46,19 @@ pub(super) async fn proxy(db: &Database, username: &str, all: bool) -> Result<Id
     let mut row = viewer(db, username).await?;
     if row.is_none() {
         let refs = (!all).then_some("[]");
+        // A new account claims the name, so channels left under it, by a
+        // configured principal removed at a restart for one, go with the
+        // insert. A concurrent login that won the insert purged them.
         on_pool!(db, pool, {
-            sqlx::query("INSERT INTO viewer_accounts
+            let mut tx = pool.begin().await?;
+            let created = sqlx::query("INSERT INTO viewer_accounts
                 (username,password_hash,salt,allowed_chat_ids,allowed_chat_refs,created_by,is_active,no_download)
                 VALUES ($1,'','proxy-auth',$2,$2,'proxy-auth',1,0) ON CONFLICT (username) DO NOTHING")
-                .bind(username).bind(refs).execute(pool).await?;
+                .bind(username).bind(refs).execute(&mut *tx).await?.rows_affected();
+            if created == 1 {
+                ta_db::purge_channels(&mut *tx, username).await?;
+            }
+            tx.commit().await?;
         });
         // Concurrent provisioning must use the winning row's grants.
         row = viewer(db, username).await?;
@@ -113,10 +121,15 @@ pub(super) async fn issue(db: &Database, key: &str, login: Login<'_>) -> Result<
                     // Check the winning row under the same lock as session creation.
                     // Only explicit mappings may attach to password or proxy accounts.
                     let refs = (!all).then_some("[]");
-                    sqlx::query("INSERT INTO viewer_accounts
+                    let created = sqlx::query("INSERT INTO viewer_accounts
                         (username,password_hash,salt,allowed_chat_ids,allowed_chat_refs,created_by,is_active,no_download)
                         VALUES ($1,'','proxy-auth',$2,$2,'oidc',1,0) ON CONFLICT (username) DO NOTHING")
-                        .bind(username).bind(refs).execute(&mut *$tx).await?;
+                        .bind(username).bind(refs).execute(&mut *$tx).await?.rows_affected();
+                    // A new account claims the name: no channel left under it
+                    // may reach the new owner.
+                    if created == 1 {
+                        ta_db::purge_channels(&mut *$tx, username).await?;
+                    }
                     let row: OidcGrant =
                         sqlx::query_as(concat!("SELECT is_active,allowed_accounts,allowed_chat_refs,allowed_chat_ids,no_download
                         FROM viewer_accounts WHERE username=$1 AND ($2 OR (created_by='oidc' AND password_hash=''))", $row_lock))
@@ -308,14 +321,14 @@ pub(super) async fn end_all(
         .bind(keep)
         .fetch_all(&mut *tx)
         .await?;
-        let owners: std::collections::HashSet<&str> = ended
+        // Every session ends, the configured master's too, so the channels
+        // stored without a name (theirs, as in 9.x) go as well.
+        let owners = ended
             .iter()
             .map(|(_, name)| name.as_str())
             .chain(extra)
-            .collect();
-        for name in owners {
-            ta_db::purge_channels(&mut *tx, name).await?;
-        }
+            .chain([""]);
+        ta_db::purge_channels_many(&mut *tx, owners).await?;
         tx.commit().await?;
         Ok(ended)
     })
@@ -411,9 +424,7 @@ pub async fn revoke_share(db: &Database, source_id: i32) -> ta_db::Result<()> {
         .fetch_all(&mut *tx)
         .await?;
         owners.extend(ta_db::share_link_name(&mut *tx, source_id.into()).await?);
-        for username in owners.into_iter().collect::<std::collections::HashSet<_>>() {
-            ta_db::purge_channels(&mut *tx, &username).await?;
-        }
+        ta_db::purge_channels_many(&mut *tx, owners).await?;
         tx.commit().await?;
     });
     Ok(())

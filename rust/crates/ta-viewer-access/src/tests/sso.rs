@@ -230,6 +230,30 @@ async fn lifecycle_and_provider_logout() {
     lifecycle(&memory().await).await;
 }
 
+// The first single sign-on login creates the account, which claims the name:
+// a channel left under it, by a configured principal removed at a restart
+// for one, goes with the insert. A later login creates nothing and purges
+// nothing.
+#[tokio::test]
+async fn a_new_sso_account_drops_the_channels_left_under_its_name() {
+    let db = memory().await;
+    let (a, p) = mock(&db, settings(&[]), false);
+    execute!(
+        &db,
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+        VALUES ('https://example.invalid/left','sample','sample','new@example.test')"
+    );
+    session(&finish(&a, &p, json!({}), true).await);
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM push_subscriptions"), 0);
+    execute!(
+        &db,
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+        VALUES ('https://example.invalid/own','sample','sample','new@example.test')"
+    );
+    session(&finish(&a, &p, json!({}), true).await);
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM push_subscriptions"), 1);
+}
+
 pub(super) async fn lifecycle(db: &Database) {
     let (a, p) = mock(db, settings(&[]), false);
     assert_eq!(
