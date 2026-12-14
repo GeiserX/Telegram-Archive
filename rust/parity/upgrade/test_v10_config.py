@@ -403,10 +403,11 @@ class RoleDifferences(Case):
             for value in ("1", "yes", "on", " TRUE "):
                 result = self.config(["check"], dict(base, **{name: value}), role=role)
                 self.assertEqual(result.code, 1, f"{name}={value!r}: {result.text}")
-                self.assertIn(f"{name} was false in 9.x but would become true", result.out)
+                shown = value if value == value.strip() else f'"{value}"'
+                self.assertIn(f"{name}={shown}: 9.x read this value as false; set true or false explicitly.", result.out)
             for value in ("true", "TRUE", "false", "0", "no", ""):
                 result = self.config(["check"], dict(base, **{name: value}), role=role)
-                self.assertNotIn("was false in 9.x", result.out, f"{name}={value!r}")
+                self.assertNotIn("9.x read this value as false", result.out, f"{name}={value!r}")
 
     def test_secure_cookies_keeps_three_states(self):
         for value in ("true", "false", "0", "auto", ""):
