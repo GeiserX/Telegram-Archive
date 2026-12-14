@@ -1353,9 +1353,8 @@ async fn deleted_account_time_keeps_six_fractional_digits() {
     let at = chrono::DateTime::from_timestamp(1_735_689_600, 123_456_789)
         .unwrap()
         .naive_utc();
-    ta_backup::fix_clock(Some(at));
+    let _clock = ta_backup::fix_clock(at);
     store.describe(42, &dialog, None).await.unwrap();
-    ta_backup::fix_clock(None);
     let Database::Sqlite(pool) = &db else {
         panic!()
     };
