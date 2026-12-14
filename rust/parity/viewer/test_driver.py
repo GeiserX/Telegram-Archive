@@ -3,6 +3,7 @@
 
 import base64
 import io
+import mimetypes
 import subprocess
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ from unittest.mock import patch
 import httpx
 
 from . import __main__ as driver
+from . import reference
 from .provider import REDIRECT, Provider
 from .scenarios import CALLBACK, EPOCH, Case, Scenario, full_scenarios, get, scenarios
 from .wire import Peer, compare
@@ -26,6 +28,23 @@ class DriverTests(unittest.TestCase):
                 return peer.step(case or get("/api/health"))
             finally:
                 peer.close()
+
+    def test_reference_ignores_the_host_mime_table(self):
+        # A Mac's /etc/apache2/mime.types maps .ico to image/x-icon; the 9.x
+        # viewer image has no such file and answers from Python's own table.
+        with tempfile.TemporaryDirectory() as home:
+            host = Path(home, "mime.types")
+            host.write_text("image/x-icon ico\n")
+            saved = mimetypes.knownfiles
+            try:
+                mimetypes.knownfiles = [str(host)]
+                mimetypes.init()
+                self.assertEqual(mimetypes.guess_type("favicon.ico")[0], "image/x-icon")
+                reference.builtin_mime_types()
+                self.assertEqual(mimetypes.guess_type("favicon.ico")[0], "image/vnd.microsoft.icon")
+            finally:
+                mimetypes.knownfiles = saved
+                mimetypes.init()
 
     def test_planted_response_differences(self):
         reference = self.capture(httpx.Response(200, json={"items": [True, 2, None]}))
