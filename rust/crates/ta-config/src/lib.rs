@@ -161,8 +161,7 @@ pub(crate) fn session_join(dir: &Path, name: &str) -> PathBuf {
 pub(crate) fn join_same_drive(dir: &str, name: &str) -> Option<String> {
     fn drive(path: &str) -> Option<&str> {
         let bytes = path.as_bytes();
-        (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-            .then(|| &path[..2])
+        (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':').then(|| &path[..2])
     }
     let name_drive = drive(name)?;
     let rest = &name[2..];
@@ -631,9 +630,17 @@ mod join_tests {
             (r"C:\data\session\", "C:work", r"C:\data\session\work"),
             (r"C:\", "C:work", r"C:\work"),
             ("C:/data/session", "C:work", r"C:/data/session\work"),
-            (r"C:\data\session", r"C:sub\work", r"C:\data\session\sub\work"),
+            (
+                r"C:\data\session",
+                r"C:sub\work",
+                r"C:\data\session\sub\work",
+            ),
         ] {
-            assert_eq!(join_same_drive(dir, name).as_deref(), Some(python), "{dir} + {name}");
+            assert_eq!(
+                join_same_drive(dir, name).as_deref(),
+                Some(python),
+                "{dir} + {name}"
+            );
         }
         // Path::join already matches Python for these.
         for (dir, name) in [
