@@ -498,6 +498,23 @@ def clone(target, data: Path, dbname: str | None) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
+@contextmanager
+def running(child: subprocess.Popen):
+    """Stop the viewer when the stack closes, and fail if it died before then."""
+    try:
+        yield
+        if child.poll() is not None:
+            raise RuntimeError(f"viewer exited before teardown ({child.returncode})")
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
 def launch(stack: ExitStack, command: list[str], cwd: Path, home: Path, data: Path, settings: dict, secret) -> int:
     """Start one viewer on loopback with the viewer harness's environment and wait for it to bind."""
     password, key = secret
@@ -521,7 +538,8 @@ def launch(stack: ExitStack, command: list[str], cwd: Path, home: Path, data: Pa
     # The log stays in the work directory; nothing from it is printed.
     log = stack.enter_context((home / "server.log").open("wb"))
     child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
-    stack.enter_context(driver.running(child))
+    # Registered before anything else can fail, so no viewer outlives its comparison.
+    stack.enter_context(running(child))
     driver.ready(child, port)
     return port
 
