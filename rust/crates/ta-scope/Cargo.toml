@@ -6,4 +6,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64 = "0.22"
+sha2 = "0.10"
 serde_json = { version = "1", features = ["raw_value"] }
