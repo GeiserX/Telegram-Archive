@@ -4,7 +4,7 @@
 pub mod query;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
@@ -217,6 +217,62 @@ pub struct Principal {
 pub struct VerifiedSession {
     pub username: String,
     pub id: String,
+}
+
+/// The names the configured principals sign in with, read from the same
+/// variables and with the same gates the authentication layer applies, so
+/// push ownership and login never disagree about who is configured:
+///
+/// - `VIEWER_USERNAME`, only when `VIEWER_PASSWORD` is also set;
+/// - `OIDC_ADMIN_USERS`, lowercased as single sign-on compares them, only
+///   when password login and every OIDC setting are configured;
+/// - `AUTH_PROXY_ADMIN_USERS`, only when `AUTH_PROXY_HEADER` is set;
+/// - `anonymous`, only when `ALLOW_ANONYMOUS_VIEWER` is on and neither
+///   password nor proxy login is configured.
+///
+/// `get` returns a variable's value, or an empty string when it is unset.
+///
+/// ```
+/// let env = |k: &str| match k {
+///     "VIEWER_USERNAME" => "admin".to_owned(),
+///     "VIEWER_PASSWORD" => "secret".to_owned(),
+///     "AUTH_PROXY_ADMIN_USERS" => "ops".to_owned(),
+///     _ => String::new(),
+/// };
+/// let names = ta_scope::configured_principals(env);
+/// assert!(names.contains("admin") && !names.contains("ops"));
+/// ```
+pub fn configured_principals(get: impl Fn(&str) -> String) -> HashSet<String> {
+    let value = |key: &str| get(key).trim().to_owned();
+    let list = |key: &str| {
+        value(key)
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let master = value("VIEWER_USERNAME");
+    let passwords = !master.is_empty() && !value("VIEWER_PASSWORD").is_empty();
+    let proxy = !value("AUTH_PROXY_HEADER").is_empty();
+    let mut names = HashSet::new();
+    if passwords {
+        let oidc = !value("OIDC_ISSUER").trim_end_matches('/').is_empty()
+            && ["OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "OIDC_REDIRECT_URI"]
+                .iter()
+                .all(|key| !value(key).is_empty());
+        if oidc {
+            names.extend(list("OIDC_ADMIN_USERS").iter().map(|n| n.to_lowercase()));
+        }
+        names.insert(master);
+    }
+    if proxy {
+        names.extend(list("AUTH_PROXY_ADMIN_USERS"));
+    }
+    if !passwords && !proxy && get("ALLOW_ANONYMOUS_VIEWER").eq_ignore_ascii_case("true") {
+        names.insert("anonymous".to_owned());
+    }
+    names
 }
 
 #[cfg(test)]

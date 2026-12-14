@@ -520,6 +520,80 @@ fn invalid_config_cannot_disable_restrictions() {
     );
 }
 
+// The set push ownership uses is the set these logins admit as configured:
+// the password master, the OIDC admins (lowercased), the proxy admins and
+// the anonymous viewer, each only when its login path is on.
+#[test]
+fn configured_principals_are_the_configured_logins() {
+    let cases: &[&[(&str, &str)]] = &[
+        &[("VIEWER_USERNAME", "admin"), ("VIEWER_PASSWORD", "pw")],
+        &[("VIEWER_USERNAME", "admin")],
+        &[
+            ("VIEWER_USERNAME", "admin"),
+            ("VIEWER_PASSWORD", "pw"),
+            ("OIDC_ISSUER", "https://id.example/"),
+            ("OIDC_CLIENT_ID", "c"),
+            ("OIDC_CLIENT_SECRET", "s"),
+            ("OIDC_REDIRECT_URI", "https://app.example/cb"),
+            ("OIDC_ADMIN_USERS", " Alice@Example.com, bob "),
+        ],
+        &[
+            ("VIEWER_USERNAME", "admin"),
+            ("OIDC_ISSUER", "https://id.example"),
+            ("OIDC_CLIENT_ID", "c"),
+            ("OIDC_CLIENT_SECRET", "s"),
+            ("OIDC_REDIRECT_URI", "https://app.example/cb"),
+            ("OIDC_ADMIN_USERS", "alice@example.com"),
+        ],
+        &[
+            ("VIEWER_USERNAME", "admin"),
+            ("VIEWER_PASSWORD", "pw"),
+            ("OIDC_ISSUER", "/"),
+            ("OIDC_CLIENT_ID", "c"),
+            ("OIDC_CLIENT_SECRET", "s"),
+            ("OIDC_REDIRECT_URI", "https://app.example/cb"),
+            ("OIDC_ADMIN_USERS", "alice@example.com"),
+        ],
+        &[
+            ("AUTH_PROXY_HEADER", "X-User"),
+            ("AUTH_PROXY_ADMIN_USERS", "ops, Root"),
+        ],
+        &[("AUTH_PROXY_ADMIN_USERS", "ops")],
+        &[("ALLOW_ANONYMOUS_VIEWER", "TRUE")],
+        &[
+            ("ALLOW_ANONYMOUS_VIEWER", "true"),
+            ("VIEWER_USERNAME", "admin"),
+            ("VIEWER_PASSWORD", "pw"),
+        ],
+        &[
+            ("ALLOW_ANONYMOUS_VIEWER", "true"),
+            ("AUTH_PROXY_HEADER", "X-User"),
+        ],
+    ];
+    for vars in cases {
+        let get = |key: &str| {
+            vars.iter()
+                .find(|(k, _)| *k == key)
+                .map_or_else(String::new, |(_, v)| (*v).to_owned())
+        };
+        let cfg = Config::from_vars(get).unwrap();
+        let mut admitted = std::collections::HashSet::new();
+        if cfg.passwords() {
+            admitted.insert(cfg.master.clone());
+            if let Some(oidc) = &cfg.oidc {
+                admitted.extend(oidc.admins.iter().cloned());
+            }
+        }
+        if cfg.proxy.is_some() {
+            admitted.extend(cfg.admins.iter().cloned());
+        }
+        if cfg.unconfigured() && cfg.anonymous {
+            admitted.insert("anonymous".to_owned());
+        }
+        assert_eq!(ta_scope::configured_principals(get), admitted, "{vars:?}");
+    }
+}
+
 fn display_app(db: &Database, cfg: Config) -> Router {
     async fn ids(Extension(p): Extension<Principal>) -> Json<Value> {
         Json(json!(p.scope.display_ids()))
