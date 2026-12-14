@@ -3,22 +3,22 @@ hide:
   - navigation
 ---
 
-# Telegram Archive { .ta-visually-hidden }
+# TG Archive { .ta-visually-hidden }
 
 <p align="center">
-  <img src="images/banner.svg" alt="Telegram Archive" width="100%">
+  <img src="images/banner.svg" alt="TG Archive" width="100%">
 </p>
 
 <p align="center">
-  <a href="https://hub.docker.com/r/drumsergio/telegram-archive"><img alt="Docker Pulls" src="https://img.shields.io/docker/pulls/drumsergio/telegram-archive?style=flat-square&logo=docker"></a>
-  <a href="https://github.com/GeiserX/Telegram-Archive/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/GeiserX/Telegram-Archive?style=flat-square&logo=github"></a>
-  <a href="https://github.com/GeiserX/Telegram-Archive/releases"><img alt="Release" src="https://img.shields.io/github/v/release/GeiserX/Telegram-Archive?style=flat-square"></a>
-  <a href="https://github.com/GeiserX/Telegram-Archive/blob/main/LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/github/license/GeiserX/Telegram-Archive?style=flat-square"></a>
+  <a href="https://hub.docker.com/r/drumsergio/tg-archive"><img alt="Docker Pulls" src="https://img.shields.io/docker/pulls/drumsergio/tg-archive?style=flat-square&logo=docker"></a>
+  <a href="https://github.com/GeiserX/TG-Archive/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/GeiserX/TG-Archive?style=flat-square&logo=github"></a>
+  <a href="https://github.com/GeiserX/TG-Archive/releases"><img alt="Release" src="https://img.shields.io/github/v/release/GeiserX/TG-Archive?style=flat-square"></a>
+  <a href="https://github.com/GeiserX/TG-Archive/blob/main/LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/github/license/GeiserX/TG-Archive?style=flat-square"></a>
 </p>
 
 ---
 
-**Telegram Archive** backs up one or more Telegram accounts to a machine you host, in Docker or from the [Python package](getting-started/pip.md). Telegram Desktop's own export is a file you make by hand: it holds no earlier version of an edited message, no deleted message, and nothing reads it like the app. Telegram Archive runs on a schedule, fetches only what is new, keeps every edit and every deletion, and shows the archive in a viewer that reads like Telegram. Start with [Run with Docker](getting-started/docker.md), then [Using the viewer](viewer/using-the-viewer.md). Only the backup talks to Telegram; the viewer only reads the archive.
+**TG Archive** (formerly Telegram Archive) backs up one or more Telegram accounts to a machine you host, in Docker or from the [Python package](getting-started/pip.md). Telegram Desktop's own export is a file you make by hand: it holds no earlier version of an edited message, no deleted message, and nothing reads it like the app. Telegram Archive runs on a schedule, fetches only what is new, keeps every edit and every deletion, and shows the archive in a viewer that reads like Telegram. Start with [Run with Docker](getting-started/docker.md), then [Using the viewer](viewer/using-the-viewer.md). Only the backup talks to Telegram; the viewer only reads the archive.
 
 <div class="grid cards" markdown>
 
@@ -134,8 +134,8 @@ flowchart TB
 ## Getting help
 
 - Something broken: read [Monitoring and troubleshooting](operations/troubleshooting.md), then open an issue with the details it lists.
-- A security problem: follow the [security policy](https://github.com/GeiserX/Telegram-Archive/blob/main/SECURITY.md), never a public issue.
-- What changed between releases: the [changelog on GitHub](https://github.com/GeiserX/Telegram-Archive/blob/main/docs/CHANGELOG.md). What is planned: the [Roadmap](roadmap/index.md).
+- A security problem: follow the [security policy](https://github.com/GeiserX/TG-Archive/blob/main/SECURITY.md), never a public issue.
+- What changed between releases: the [changelog on GitHub](https://github.com/GeiserX/TG-Archive/blob/main/docs/CHANGELOG.md). What is planned: the [Roadmap](roadmap/index.md).
 - Terms these pages use: the [Glossary](reference/glossary.md). Scripting against the viewer: the [HTTP API](reference/api.md). Sending a fix: [Development](development.md).
 
 ## Useful tools & discounts
@@ -144,4 +144,4 @@ Looking for a server to run the backup and the viewer (up to 20% off a Hostinger
 
 ## License
 
-Telegram Archive is released under the [GPL-3.0-or-later](https://github.com/GeiserX/Telegram-Archive/blob/main/LICENSE) license. It is built on [Telethon](https://github.com/LonamiWebs/Telethon).
+TG Archive is released under the [GPL-3.0-or-later](https://github.com/GeiserX/TG-Archive/blob/main/LICENSE) license. It is built on [Telethon](https://github.com/LonamiWebs/Telethon).

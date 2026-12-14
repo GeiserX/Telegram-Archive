@@ -1,0 +1,1 @@
+- TG Archive is the new name in the documentation site, issue templates, citation and security policy. The site moves to the TG-Archive project path.
