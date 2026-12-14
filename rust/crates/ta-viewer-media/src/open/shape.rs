@@ -17,10 +17,10 @@
 //!    writes a placeholder word.
 //! 3. A placeholder word is not the program to run, not the value of an
 //!    option that takes code (`-c %FILENAME%` or `-c%FILENAME%`), not any
-//!    later word after a PowerShell (`-Command`, `-c`, `-EncodedCommand`,
-//!    `-ec`) or cmd (`/c`, `/k`, `/r`) code option, not an argument of a
-//!    shell builtin that evaluates its arguments, and not on a cmd `call`
-//!    line.
+//!    later word after PowerShell `-Command`/`-c` (stopping the option scan
+//!    at `-File`/`-f`, whose own script operand still cannot hold a
+//!    placeholder) or cmd `/c`, `/k`, `/r`, not an argument of a shell
+//!    builtin that evaluates its arguments, and not on a cmd `call` line.
 //! 4. A Windows template has no `!`: cmd /v:on reads it as expansion
 //!    syntax next to the references.
 use super::{Shell, VARS};
@@ -246,14 +246,15 @@ fn code_option(word: &str) -> bool {
 fn joins_rest(program: &str, option: &str) -> bool {
     let lower = option.to_lowercase();
     match program {
-        "pwsh" | "powershell" => {
-            lower == "-ec"
-                || (lower.len() >= 2
-                    && ("-command".starts_with(&lower) || "-encodedcommand".starts_with(&lower)))
-        }
+        "pwsh" | "powershell" => lower.len() >= 2 && "-command".starts_with(&lower),
         "cmd" => matches!(lower.as_str(), "/c" | "/k" | "/r"),
         _ => false,
     }
+}
+
+fn pwsh_file_option(option: &str) -> bool {
+    let lower = option.to_lowercase();
+    lower.len() >= 2 && "-file".starts_with(&lower)
 }
 
 // NAME=value before the program.
@@ -348,15 +349,34 @@ pub(super) fn refusal(shell: Shell, template: &str) -> Option<&'static str> {
         {
             return Some("a placeholder in a builtin that evaluates its arguments");
         }
-        if let Some(i) = unquoted
-            .iter()
-            .skip(at + 1)
-            .position(|option| joins_rest(name, option))
+        let mut option_limit = words.len();
+        if matches!(name, "pwsh" | "powershell") {
+            for (offset, option) in unquoted.iter().skip(at + 1).enumerate() {
+                let idx = at + 1 + offset;
+                if pwsh_file_option(option) {
+                    if words.get(idx + 1).is_some_and(&held) {
+                        return Some("a placeholder as the value of an option that takes code");
+                    }
+                    option_limit = idx;
+                    break;
+                }
+                if joins_rest(name, option) {
+                    if words[idx + 1..].iter().any(&held) {
+                        return Some("a placeholder as the value of an option that takes code");
+                    }
+                    break;
+                }
+            }
+        } else if name == "cmd"
+            && let Some(i) = unquoted
+                .iter()
+                .skip(at + 1)
+                .position(|option| joins_rest(name, option))
             && words[at + 1 + i + 1..].iter().any(&held)
         {
             return Some("a placeholder as the value of an option that takes code");
         }
-        for (pair, option) in words.windows(2).zip(&unquoted) {
+        for (pair, option) in words[..option_limit].windows(2).zip(&unquoted) {
             if held(&pair[1]) && code_option(option) {
                 return Some("a placeholder as the value of an option that takes code");
             }
