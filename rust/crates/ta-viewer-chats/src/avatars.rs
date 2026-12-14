@@ -78,7 +78,11 @@ impl Avatars {
                 {
                     continue;
                 }
-                let Some(stamp) = fs::metadata(dir).and_then(|m| m.modified()).ok() else {
+                // The avatar route resolves the folder first and refuses one
+                // that leads out of the media root, whatever its files point to.
+                let contained = fs::canonicalize(dir).is_ok_and(|real| real.starts_with(&media));
+                let stamp = fs::metadata(dir).and_then(|m| m.modified());
+                let (true, Ok(stamp)) = (contained, stamp) else {
                     cache.remove(dir);
                     continue;
                 };
@@ -146,6 +150,28 @@ mod tests {
         assert!(!shown(&avatars, &root, 8).await, "a link out of the root");
         assert!(shown(&avatars, &root, 9).await, "a link inside the root");
         assert!(shown(&avatars, &root, 10).await, "a legacy file");
+    }
+
+    #[tokio::test]
+    async fn a_folder_linked_out_of_the_root_is_not_advertised() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("media");
+        fs::create_dir_all(root.join("avatars")).unwrap();
+        fs::write(root.join("inside.jpg"), b"jpg").unwrap();
+        // The users folder leads out of the root; its file links back in.
+        let away = tmp.path().join("away");
+        fs::create_dir(&away).unwrap();
+        symlink(root.join("inside.jpg"), away.join("7_1.jpg")).unwrap();
+        symlink(&away, root.join("avatars/users")).unwrap();
+        let avatars = Avatars::default();
+        assert!(!shown(&avatars, &root, 7).await, "a folder out of the root");
+        // A folder linked inside the root still serves its files.
+        fs::remove_file(root.join("avatars/users")).unwrap();
+        let kept = root.join("kept");
+        fs::create_dir(&kept).unwrap();
+        fs::write(kept.join("7_1.jpg"), b"jpg").unwrap();
+        symlink(&kept, root.join("avatars/users")).unwrap();
+        assert!(shown(&avatars, &root, 7).await, "a folder inside the root");
     }
 
     #[tokio::test]
