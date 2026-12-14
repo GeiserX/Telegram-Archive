@@ -1139,6 +1139,19 @@ const moment = { utc: (date) => ({ tz: () => ({ locale: () => ({ format: () => S
 // The playbar.
 const audioTrack = ref(null)
 const audioError = ref('')
+// The lightbox's "Show in chat": it focuses the row it lands on.
+const lightboxMedia = ref(null)
+const closeLightbox = () => { lightboxMedia.value = null }
+let FOCUSES = 0
+row42.hasAttribute = () => true
+row42.focus = () => { FOCUSES++ }
+// The pane's own controls: back to the newest messages, the list of hits.
+const showScrollToBottom = ref(false)
+const unseenMessageCount = ref(0)
+const searchInput = ref(null)
+const chatSearchResults = ref(null)
+const chatSearchListRows = { get value() { return messageFilterOn() ? messages.value : chatSearchHits.value } }
+const chatSearchScopeIsCrossChat = () => false
 """
 
 
@@ -1207,6 +1220,16 @@ const selectedMessage = ref(null)
                 _setup_function(html, _first(html, *_SEARCH_RESULT_DECLARATION)),
                 _setup_function(html, "const jumpToDate = async () =>"),
                 _setup_function(html, "const focusAudioTrackMessage = async () =>"),
+                # The jumps inside the open chat, and the pane's own loaders.
+                _setup_function(html, "const jumpToMessage = async ("),
+                _setup_function(html, "const showDeletedInChat = async (msg) =>"),
+                _setup_function(html, "const jumpToReply = async ("),
+                _setup_function(html, "const lightboxShowInChat = async () =>"),
+                _setup_function(html, "const scrollToLatest = async () =>"),
+                _setup_function(html, "const refreshTimelineAfterViewerFilter = async () =>"),
+                _setup_function(html, "const openChatTagSearch = async (tag) =>"),
+                _setup_function(html, "const toggleChatSearchList = async () =>"),
+                _setup_function(html, "const selectChatSearchListResult = async (index) =>"),
                 # Before closeChat the Back button only closed the pane.
                 _optional(html, "const closeChat = () =>", "const closeChat = () => { selectedChat.value = null }"),
             )
@@ -1391,8 +1414,28 @@ const JUMPS = {
         messageSearchQuery.value = 'lantern'
         return startChatSearch()
     },
+    // The jumps inside the open chat: a reply, the gallery, a deleted row's
+    // "Show in chat", the lightbox's "Show in chat".
+    'reply jump': () => { fromChat(CHATS.target, [{ id: 43 }]); return jumpToReply(42) },
+    'gallery jump': () => {
+        fromChat(CHATS.target, [{ id: 43 }])
+        showMediaGallery.value = true
+        return jumpToMessage({ message_id: 42 })
+    },
+    'deleted row in chat': () => {
+        fromChat(CHATS.target, [{ id: 43 }])
+        deletedOnly.value = true
+        return showDeletedInChat({ id: 42 })
+    },
+    'lightbox in chat': () => {
+        fromChat(CHATS.target, [{ id: 43 }])
+        lightboxMedia.value = { id: 42 }
+        return lightboxShowInChat()
+    },
 }
 """
+
+    _IN_CHAT = ("reply jump", "gallery jump", "deleted row in chat", "lightbox in chat")
 
     def _guard(self, mode: str, change: str) -> dict:
         """Run every jump, changing the view at each of its waits in turn.
@@ -1438,7 +1481,7 @@ for (const [name, start] of Object.entries(JUMPS)) {
             noteViewPick()
             if (CHANGE === 'typed search') messageSearchQuery.value = 'typed'
             after = { view: view(), query: messageSearchQuery.value, highlight: JSON.stringify(messageHighlight.value),
-                smooth: SMOOTH.length, scrollTop: pane.scrollTop, toasts: TOASTS.length }
+                smooth: SMOOTH.length, scrollTop: pane.scrollTop, toasts: TOASTS.length, focuses: FOCUSES }
         }
         await start()
         await sleep(20)
@@ -1457,6 +1500,7 @@ for (const [name, start] of Object.entries(JUMPS)) {
         if (SMOOTH.length !== after.smooth || pane.scrollTop !== after.scrollTop) acts.push('scrolled')
         if (OBSERVERS.size) acts.push('held')
         if (TOASTS.length !== after.toasts) acts.push('toasted ' + TOASTS.slice(after.toasts).join())
+        if (FOCUSES !== after.focuses) acts.push('focused')
         if (acts.length) SEEN.acted[name].push([k, acts])
     }
 }
@@ -1481,7 +1525,9 @@ for (const [name, start] of Object.entries(JUMPS)) {
                     for name, acted in seen["acted"].items():
                         self.assertEqual(acted, [], f"{name}: acted after the view changed")
                         # The guard reached every wait: a jump with no waits proves nothing.
-                        self.assertGreaterEqual(seen["waits"][name], 1 if mode == "lookup fails" else 4, name)
+                        # A jump inside the open chat looks nothing up: its window has 3.
+                        floor = 1 if mode == "lookup fails" else 3 if name in self._IN_CHAT else 4
+                        self.assertGreaterEqual(seen["waits"][name], floor, name)
                     control = seen["control"]
                     if mode == "ok":
                         # Left alone, every jump opens its chat and outlines its target.
@@ -1499,6 +1545,156 @@ for (const [name, start] of Object.entries(JUMPS)) {
                             ("date jump", "No messages found for this date"),
                         ):
                             self.assertEqual(control[name]["toasts"], [toast], name)
+
+    # The pane's loaders and the chat search's own steps. Each starts from its
+    # chat; left alone it scrolls the pane to its newest message or runs the
+    # search it was asked for.
+    _GUARD_LOADERS = """
+const fromChat = (chat, rows = [{ id: 43 }]) => { selectedChat.value = chat; messages.value = rows }
+const LOADERS = {
+    'chat pick': () => selectChat(CHATS.target),
+    'topic pick': () => selectTopic(CHATS.forum, { id: 7, title: 'Topic 7' }),
+    'cleared search': () => { fromChat(CHATS.target); return clearChatSearchView() },
+    'back to the newest': () => { fromChat(CHATS.target); viewingPinnedWindow.value = true; return scrollToLatest() },
+    'viewer switch': () => {
+        fromChat(CHATS.target)
+        HITS = [{ id: 42 }]
+        messageSearchQuery.value = 'lantern'
+        return refreshTimelineAfterViewerFilter()
+    },
+    'tag in the chat': () => { fromChat(CHATS.target); HITS = [{ id: 42 }]; return openChatTagSearch('#lantern') },
+    'hit list row': () => {
+        fromChat(CHATS.target)
+        HITS = [{ id: 42 }]
+        messageSearchQuery.value = 'lantern'
+        chatSearchHits.value = HITS.slice()
+        messageSearchTotal.value = 1
+        chatSearchListOpen.value = true
+        return selectChatSearchListResult(0)
+    },
+    'show as chat': () => {
+        fromChat(CHATS.target)
+        HITS = [{ id: 42 }]
+        messageSearchQuery.value = '#lantern'
+        chatSearchTag.value = '#lantern'
+        chatSearchHits.value = HITS.slice()
+        messageSearchTotal.value = 1
+        chatSearchListOpen.value = true
+        return toggleChatSearchList()
+    },
+}
+"""
+
+    def _loader_guard(self, mode: str) -> dict:
+        """Change the view at each wait of each loader in turn, as _guard does.
+
+        After the change a loader may still fill its pane, and nothing else:
+        no scroll to the newest message, no search started or stepped, no
+        outline, no toast. The run that finishes before its k-th wait is the
+        control.
+        """
+        drive = (
+            self._GUARD_LOADERS
+            + """
+SEEN.waits = {}
+SEEN.acted = {}
+SEEN.control = {}
+const searched = () => [chatSearchHitsSeq, messageSearchNavSeq].join()
+for (const [name, start] of Object.entries(LOADERS)) {
+    SEEN.acted[name] = []
+    for (let k = 0; ; k++) {
+        selectedChat.value = null
+        selectedPaneTopic.value = null
+        navStack.value = [{ type: 'chatList', filter: 'all' }]
+        messages.value = []
+        messageSearchQuery.value = ''
+        resetChatSearchState()
+        chatSearchTag.value = null
+        chatSearchListOpen.value = false
+        viewingPinnedWindow.value = false
+        HITS = []
+        noteViewPick()
+        VIEW_CALLS.length = 0
+        TOASTS.length = 0
+        let waits = 0
+        let after = null
+        ON_WAIT = () => {
+            if (waits++ !== k) return
+            noteViewPick()
+            after = { bottom: VIEW_CALLS.filter((c) => c === 'bottom').length, searched: searched(), toasts: TOASTS.length }
+        }
+        await start()
+        await sleep(20)
+        ON_WAIT = () => {}
+        if (after === null) {
+            SEEN.waits[name] = waits
+            SEEN.control[name] = { bottom: VIEW_CALLS.includes('bottom'), hits: chatSearchHits.value.length,
+                outlined: isJumpTarget(42) }
+            break
+        }
+        const acts = []
+        if (VIEW_CALLS.filter((c) => c === 'bottom').length !== after.bottom) acts.push('scrolled to the bottom')
+        if (searched() !== after.searched) acts.push('searched')
+        if (isJumpTarget(42)) acts.push('outlined')
+        if (TOASTS.length !== after.toasts) acts.push('toasted ' + TOASTS.slice(after.toasts).join())
+        if (acts.length) SEEN.acted[name].push([k, acts])
+    }
+}
+"""
+        )
+        setup = {"ok": "", "window fails": "WINDOW = () => ({ ok: false, status: 500 })"}[mode]
+        return self._run(setup, drive)["seen"]
+
+    def test_no_pane_loader_acts_after_a_view_change_at_any_wait(self) -> None:
+        # The same rule for what loads the pane and steps the chat search: a
+        # chat or topic pick, a cleared search, back to the newest messages, a
+        # viewer switch, a tag in the chat, a row of the hit list, Show as Chat.
+        # A jump, a search or a date pick made while one of them waits keeps
+        # the place it chose.
+        for mode in ("ok", "window fails"):
+            with self.subTest(mode=mode):
+                seen = self._loader_guard(mode)
+                for name, acted in seen["acted"].items():
+                    self.assertEqual(acted, [], f"{name}: acted after the view changed")
+                    self.assertGreaterEqual(seen["waits"][name], 1, name)
+                control = seen["control"]
+                if mode == "ok":
+                    # Left alone, each one does what the guard watches for.
+                    for name in ("chat pick", "topic pick", "cleared search", "back to the newest", "viewer switch"):
+                        self.assertTrue(control[name]["bottom"], name)
+                    for name in ("viewer switch", "tag in the chat"):
+                        self.assertEqual(control[name]["hits"], 1, name)
+                    for name in ("hit list row", "show as chat"):
+                        self.assertTrue(control[name]["outlined"], name)
+
+    def test_an_in_chat_jump_ends_a_link_and_a_typed_search(self) -> None:
+        # A jump inside the open chat is a view change like any other jump: a
+        # link still opening is dropped, so a refresh does not reopen it, and a
+        # search still waiting out its 300 ms pause goes with its query.
+        jumps = {
+            "reply": "jumpToReply(41)",
+            "gallery": "jumpToMessage({ message_id: 41 })",
+            "deleted row": "showDeletedInChat({ id: 41 })",
+            "lightbox": "(lightboxMedia.value = { id: 41 }, lightboxShowInChat())",
+        }
+        for name, jump in jumps.items():
+            with self.subTest(jump=name, before="link"):
+                out = self._run(
+                    "WINDOW_MS = 30",
+                    "const link = openLinkedMessage()\nawait sleep(10)\n"
+                    + f"await {jump}\nawait link\nawait sleep(40)",
+                )
+                self.assertIsNone(out["link"], "the link the reader left is still held")
+                self.assertEqual(out["chat"], "target")
+            with self.subTest(jump=name, before="typed search"):
+                out = self._run(
+                    "",
+                    "selectedChat.value = CHATS.target\nmessages.value = [{ id: 43 }]\nchatSearchOpen.value = true\n"
+                    + "HITS = [{ id: 42 }]\nmessageSearchQuery.value = 'lantern'\nonMessageSearchInput()\n"
+                    + f"await {jump}\nawait sleep(350)\n"
+                    + "SEEN.search = [messageSearchQuery.value, chatSearchHits.value.length]",
+                )
+                self.assertEqual(out["seen"], {"search": ["", 0]})
 
     def test_closing_a_chat_with_a_search_runs_no_search_on_the_closed_pane(self) -> None:
         # The phone's Back button on a chat with a search (a query, a deleted or

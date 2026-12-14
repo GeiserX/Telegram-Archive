@@ -2228,3 +2228,79 @@ const change = {change!r};
 """
     )
     _run_node(script)
+
+
+@pytest.mark.parametrize("mode", ["openDeletedOnly", "openEditedOnly"])
+@pytest.mark.parametrize("change", [False, True])
+def test_a_filter_list_opens_its_field_only_in_its_own_view(mode: str, change: bool) -> None:
+    """The deleted or edited list reopens and focuses the search field only while it is the view."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require('node:assert/strict');
+const ref = value => ({ value });
+const chatMenuOpen = ref(true);
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+let messageSearchDebounceTimer = null;
+const closePinnedView = () => {};
+let CHANGE = false;
+let opened = 0;
+"""
+        + _still_epoch(html)
+        + """
+// The list is a view change of its own, then it loads.
+const searchMessages = async () => { viewEpoch++; await Promise.resolve(); if (CHANGE) viewEpoch++; };
+const openChatSearch = async () => { opened++; };
+"""
+        + _extract_const_arrow_function(html, mode, asynchronous=True)
+        + f"""
+(async () => {{
+    CHANGE = {str(change).lower()};
+    await {mode}();
+    assert.equal(opened, CHANGE ? 0 : 1);
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    )
+    _run_node(script)
+
+
+@pytest.mark.parametrize("change", [False, True])
+def test_a_change_card_marks_only_the_history_it_still_shows(change: bool) -> None:
+    """An entry's "earlier versions" marks the history as the feed's only while the reader stays there."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require('node:assert/strict');
+const ref = value => ({ value });
+const window = { getSelection: () => null };
+const closeChangesFeed = () => {};
+const messages = ref([{ id: 42 }]);
+const versionsMessage = ref(null);
+const versionsFromFeed = ref(false);
+let CHANGE = false;
+"""
+        + _still_epoch(html)
+        + """
+const startViewJump = () => { viewEpoch++; return viewTicket(); };
+const openNotificationTarget = async () => { await Promise.resolve(); return true; };
+// The history opens, then loads its versions; the reader may move on meanwhile.
+const toggleMessageVersions = async (msg) => {
+    versionsMessage.value = msg;
+    versionsFromFeed.value = false;
+    await Promise.resolve();
+    if (CHANGE) viewEpoch++;
+};
+"""
+        + _extract_const_arrow_function(html, "openChangeCard", asynchronous=True)
+        + f"""
+(async () => {{
+    CHANGE = {str(change).lower()};
+    await openChangeCard({{ chatRef: 'c1', messageId: 42 }}, true);
+    assert.equal(versionsFromFeed.value, !CHANGE);
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    )
+    _run_node(script)
