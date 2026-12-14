@@ -46,7 +46,7 @@ jobs:
     # required reviewers are the approval step.
     environment:
       name: pypi
-      url: https://pypi.org/project/telegram-archive/
+      url: https://pypi.org/project/tg-archive/
     permissions:
       contents: read
       id-token: write
@@ -80,3 +80,50 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist
+
+  pypi-bridge:
+    name: Publish the final telegram-archive release
+    # After tg-archive exists on PyPI, so the bridge's requirement resolves.
+    needs: [pypi, wheels]
+    if: ${{ github.ref_name == 'v10.0.0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: pypi
+      url: https://pypi.org/project/telegram-archive/10.0.0/
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Refuse anything but v10.0.0 equal to pyproject.toml
+        run: python rust/packaging/wheel.py gate --bridge --tag "$GITHUB_REF_NAME"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bridge-telegram-archive
+          path: bridge
+      - name: Check the bridge
+        run: python rust/packaging/wheel.py check-bridge bridge/*.whl
+      - name: Wait until tg-archive 10.0.0 is installable from PyPI
+        run: |
+          for _ in $(seq 1 30); do
+            if python -m pip download --disable-pip-version-check --no-deps --no-cache-dir \
+                --only-binary :all: --dest "$RUNNER_TEMP/probe" "tg-archive==${GITHUB_REF_NAME#v}"; then
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "tg-archive ${GITHUB_REF_NAME#v} is not on PyPI; the bridge would not install" >&2
+          exit 1
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: bridge/*.whl
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: bridge

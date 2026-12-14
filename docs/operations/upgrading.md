@@ -6,10 +6,16 @@ Start with the newest section that applies to you. Save a recovery point before 
 
 ### What changed { #changes-100 }
 
-- The two images contain the same native program. `drumsergio/telegram-archive:10.0.0` starts `telegram-archive schedule`. `drumsergio/telegram-archive-viewer:10.0.0` starts `telegram-archive viewer`. Both run as UID 1000 on AMD64 and ARM64 Linux, with a read-only application directory and their own health checks.
+TG Archive (formerly Telegram Archive) keeps your existing archive folders, database schema and Telegram API settings. Keep the same mounts when you change the image tags.
+
+The 10.x images also ship to `drumsergio/telegram-archive` and `drumsergio/telegram-archive-viewer` with the same digests. You can change just the tags on an existing installation. Switch to the new Docker Hub repositories before v11, when the old image names and 9.x command aliases retire.
+
+For pip installs, use `tg-archive`. For the old command and import path, install `telegram-archive==10.0.0`. This final compatibility package installs `tg-archive` as a dependency. Remove it before upgrading to v11. Use `pip install --upgrade tg-archive` for later releases.
+
+- The two images contain the same native program. `drumsergio/tg-archive:10.0.0` starts `telegram-archive schedule`. `drumsergio/tg-archive-viewer:10.0.0` starts `telegram-archive viewer`. Both run as UID 1000 on AMD64 and ARM64 Linux, with a read-only application directory and their own health checks.
 - SQLite and PostgreSQL remain at revision 044 throughout 10.0.x. A 9.14.2 archive already has that revision. Older archives need an upgrade on a copy. An unknown newer revision stops startup.
 - The backup supports existing account authorizations on first start. Keep the original 9.x installation intact for rollback. Owners can still approve a new sign-in by QR or phone.
-- Viewer logins use a SHA-256 digest in the existing session table. The first viewer start needs database write access. After a rollback, viewer users may have to sign in again.
+- Viewer logins use a SHA-256 digest in the existing session table. The first viewer start needs database write access. Rolling back signs everyone out of the viewer.
 - API clients must accept [UTC timestamps and JSON booleans](../rust-rewrite/API-10.md). In particular, `edit_hide` is now `true`, `false` or `null`. Update clients that expect an integer before updating the server. For TG Archive on iOS, install 0.2.6 or later first.
 - The [PyPI wheel](../getting-started/pip.md) installs the native commands. `__version__` and the asynchronous `run_backup()` wrapper remain. The old Python classes, injected Telethon clients and ASGI application require a 9.x environment.
 - Settings still come from environment variables. Compose separates the shared settings from the backup credentials. The old setting names and stock commands print a notice through 10.x and retire in v11.
@@ -35,7 +41,7 @@ Stay on 9.14.2 when one of the following applies.
 
 ### Rehearse first { #rehearse-100 }
 
-The [synthetic upgrade and rollback rehearsal](https://github.com/GeiserX/Telegram-Archive/blob/main/rust/docker/REHEARSAL.md) is a test recipe. It uses generated data and no Telegram account. Run it on the host that will run 10.0 to see the steps work there. It tells you nothing about your own archive. Rehearse your proxy settings in it too.
+The [synthetic upgrade and rollback rehearsal](https://github.com/GeiserX/TG-Archive/blob/main/rust/docker/REHEARSAL.md) is a test recipe. It uses generated data and no Telegram account. Run it on the host that will run 10.0 to see the steps work there. It tells you nothing about your own archive. Rehearse your proxy settings in it too.
 
 The rehearsal starts from 9.14.2. Move an older install to 9.14.2 with [the routine upgrade](#python-releases-before-100) first. Allow time and disk space for a writable copy **and** a separate recovery point.
 
@@ -126,7 +132,7 @@ Fix every error. Review all warnings, including settings absent from 9.x. `confi
 
 Stop 9.x before the first 10.0 start. If the Telethon file is still being written, 10.0 stops the import. Leave the original installation stopped throughout the rehearsal.
 
-Check `SESSION_NAME` before starting. An empty value, a trailing slash, or a final component of `.` or `..` stops startup. If you used an empty name on 9.x, follow the [rename instructions](https://github.com/GeiserX/Telegram-Archive/blob/06b497b/changelog.d/rust%252Ftelethon-session-import.md) before returning to the default.
+Check `SESSION_NAME` before starting. An empty value, a trailing slash, or a final component of `.` or `..` stops startup. If you used an empty name on 9.x, follow the [rename instructions](https://github.com/GeiserX/TG-Archive/blob/06b497b/changelog.d/rust%252Ftelethon-session-import.md) before returning to the default.
 
 If the imported login belongs to a different phone number, 10.0 refuses to resume. It removes only the store it just created. Check the configured account before restarting. The next start tries the import again.
 
@@ -172,16 +178,16 @@ Confirm that the next scheduled backup succeeds for every account. The heartbeat
 
 ## The routine upgrade
 
-1. Read the [changelog](https://github.com/GeiserX/Telegram-Archive/blob/main/docs/CHANGELOG.md) for every release between yours and the new one. Check the table of [releases that need action](#releases-that-need-action) below.
+1. Read the [changelog](https://github.com/GeiserX/TG-Archive/blob/main/docs/CHANGELOG.md) for every release between yours and the new one. Check the table of [releases that need action](#releases-that-need-action) below.
 2. Take a backup of the archive. See [Backing up the archive](backup-and-restore.md).
 3. Move the pin of both images to the same new version. Edit both `image:` lines and keep your [mounts and settings](../getting-started/docker.md#rust-services).
 
     ```yaml
     services:
       telegram-backup:
-        image: drumsergio/telegram-archive:10.0.0
+        image: drumsergio/tg-archive:10.0.0
       telegram-viewer:
-        image: drumsergio/telegram-archive-viewer:10.0.0
+        image: drumsergio/tg-archive-viewer:10.0.0
     ```
 
 4. Pull the images. Start the backup and wait for its startup migration to finish. Then start the viewer.
@@ -232,9 +238,9 @@ docker compose exec telegram-backup alembic current
 
 ## Upgrading a pip install
 
-Use a clean virtual environment and keep the 9.x environment for rollback. Run `python -m pip install "telegram-archive==10.0.0"` and check `telegram-archive --version`. A missing wheel for your platform should stop this installation. An unpinned install may select an older compatible release.
+Use a clean virtual environment and keep the 9.x environment for rollback. Run `python -m pip install "tg-archive==10.0.0"` and check `tg-archive --version`. A missing wheel for your platform should stop this installation. An unpinned install may select an older compatible release.
 
-Follow [the copy and verification steps](#moving-to-rust) using the native commands. Pass `--env-file PATH` before the command if the settings live outside the working directory. Run `telegram-archive migrate` on the copy before starting `telegram-archive viewer`. See [Install from PyPI](../getting-started/pip.md).
+Follow [the copy and verification steps](#moving-to-rust) using the native commands. Pass `--env-file PATH` before the command if the settings live outside the working directory. Run `tg-archive migrate` on the copy before starting `tg-archive viewer`. The `telegram-archive` command works only when the `telegram-archive` 10.0.0 compatibility package is installed, and only through 10.x. See [Install from PyPI](../getting-started/pip.md).
 
 ## The module rename { #module-rename }
 
@@ -483,4 +489,4 @@ From 8.0 on, the viewer addresses each chat by its [chat ref](../viewer/using-th
 
 ## Older upgrades
 
-Jumps from older major versions, such as v3 to v4 or v4 to v5, are described at the end of the [changelog](https://github.com/GeiserX/Telegram-Archive/blob/main/docs/CHANGELOG.md#upgrading-to-v500-from-v4x).
+Jumps from older major versions, such as v3 to v4 or v4 to v5, are described at the end of the [changelog](https://github.com/GeiserX/TG-Archive/blob/main/docs/CHANGELOG.md#upgrading-to-v500-from-v4x).

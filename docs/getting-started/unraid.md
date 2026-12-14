@@ -1,8 +1,8 @@
 # Run on Unraid
 
-Unraid installs both images from **Community Applications**: `Telegram Archive` is the archiver, `Telegram Archive Viewer` is the web interface. They are separate containers that share one folder on disk.
+Unraid installs both images from **Community Applications**: `TG Archive` is the archiver, `TG Archive Viewer` is the web interface. They are separate containers that share one folder on disk.
 
-The templates live in [GeiserX/docker-templates](https://github.com/GeiserX/docker-templates); [the archiver's](https://github.com/GeiserX/docker-templates/blob/main/drumsergio/telegram-archive.xml) and [the viewer's](https://github.com/GeiserX/docker-templates/blob/main/drumsergio/telegram-archive-viewer.xml) are the exact XML that Community Applications shows you.
+The templates live in [GeiserX/docker-templates](https://github.com/GeiserX/docker-templates); [the archiver's](https://github.com/GeiserX/docker-templates/blob/main/drumsergio/tg-archive.xml) and [the viewer's](https://github.com/GeiserX/docker-templates/blob/main/drumsergio/tg-archive-viewer.xml) are the exact XML that Community Applications shows you.
 
 ## 1. Prepare the folders
 
@@ -17,7 +17,7 @@ Run that from the Unraid terminal, the one in the top-right of the web interface
 
 ## 2. Install the archiver
 
-In **Apps**, search for `Telegram Archive` and install it. Fill in:
+In **Apps**, search for `TG Archive` and install it. Fill in:
 
 | Field | Value |
 |-------|-------|
@@ -40,13 +40,13 @@ docker run -it --rm \
   -e TELEGRAM_API_ID=12345678 \
   -e TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef \
   -e TELEGRAM_PHONE=+15550100000 \
-  drumsergio/telegram-archive:9 \
-  python -m telegram_archive auth
+  drumsergio/tg-archive:10 \
+  auth
 ```
 
-The Community Applications templates use the `9` tag. To move to 10.0, follow the [upgrade instructions](../operations/upgrading.md#upgrading-to-100) before changing either image. Existing installations can still point to `latest`. To stay on 9.x, set **Repository** to `drumsergio/telegram-archive:9` for the backup and `drumsergio/telegram-archive-viewer:9` for the viewer before the next update. If you pin a more specific version, use that same version for login.
+The TG Archive templates use the `10` tag. If an existing install uses `latest`, pin both images to `:9` before the next update. Keep existing installs on `drumsergio/telegram-archive:9` and `drumsergio/telegram-archive-viewer:9` until you have followed the [upgrade instructions](../operations/upgrading.md#upgrading-to-100). Reuse the same data folders and stop the old containers first.
 
-Enter the code it asks for, and your two-step verification password if the account has one. If the code never arrives, type `qr` at the prompt, or run the same command with `--qr` after `auth`, and scan the QR code from your phone. The session file lands in the `session` folder and every later start reuses it. The [login page](telegram-login.md) shows what the prompts look like and what to do when the code never arrives.
+Enter the code it asks for, and your two-step verification password if the account has one. If the code never arrives, press Ctrl+C, run the same command again with `--qr` after `auth`, and scan the QR code from your phone. The session file lands in the `session` folder and every later start reuses it. The [login page](telegram-login.md) shows what the prompts look like and what to do when the code never arrives.
 
 ## 4. Start it
 
@@ -54,7 +54,7 @@ Start the container from the Docker tab. Its log should show the migrations runn
 
 ## 5. Install the viewer
 
-Install `Telegram Archive Viewer` and point **Backups** at the same `/mnt/user/appdata/telegram-archive/backups` folder. The database file sits there, and SQLite writes a journal beside it, so the viewer needs that mount read-write even though it never changes a message. Open it on the port you chose. Set **Username** and **Password**: without them the viewer has no login, and anything on your network can read the whole archive.
+Install `TG Archive Viewer` and point **Backups** at the same `/mnt/user/appdata/telegram-archive/backups` folder. The database file sits there, and SQLite writes a journal beside it, so the viewer needs that mount read-write even though it never changes a message. Open it on the port you chose. Set **Username** and **Password**: without them the viewer has no login, and anything on your network can read the whole archive.
 
 ## When something goes wrong
 
