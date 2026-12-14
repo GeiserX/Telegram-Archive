@@ -2,7 +2,7 @@
 //! locks, the JSON priority list, and the untyped binds of the shared update.
 //! The test needs a new, empty database `jobs_test` on the Unix socket
 //! directory in `TA_JOBS_TEST_SOCKET`, owned by the `fixture` role.
-use chrono::{DateTime, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, NaiveDate};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{
@@ -34,8 +34,9 @@ macro_rules! exec {
     };
 }
 
-fn stamp(at: i64) -> NaiveDateTime {
-    DateTime::from_timestamp(at, 0).unwrap().naive_utc()
+// Archive times are stored as 9.x writes them: six fractional digits on SQLite.
+fn stamp(at: i64) -> ta_db::Stamp {
+    ta_db::Stamp(DateTime::from_timestamp(at, 0).unwrap().naive_utc())
 }
 
 fn digest(bytes: &[u8]) -> String {

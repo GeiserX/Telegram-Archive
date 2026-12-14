@@ -222,7 +222,7 @@ pub(crate) async fn waiting(db: &Database) -> Result<i64> {
          WHERE t.status = 'queued' AND t.job_id IS NULL AND t.preset IS NULL
            AND t.requested_at >= $1 AND m.downloaded = 1"
         )
-        .bind(since),
+        .bind(ta_db::Stamp(since)),
         fetch_one
     )?)
 }
@@ -237,7 +237,7 @@ pub(crate) async fn enqueue(db: &Database, media: &Media, force: bool) -> Result
          WHERE $4 OR COALESCE((SELECT status FROM media_transcripts
             WHERE account_id = $1 AND media_id = $2 ORDER BY id DESC LIMIT 1), '') NOT IN ('done', 'skipped')
          ON CONFLICT DO NOTHING RETURNING ", columns!()))
-        .bind(media.account_id).bind(&media.id).bind(now).bind(force), fetch_optional)?;
+        .bind(media.account_id).bind(&media.id).bind(ta_db::Stamp(now)).bind(force), fetch_optional)?;
     if let Some(row) = inserted {
         return Ok(row);
     }

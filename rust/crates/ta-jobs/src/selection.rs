@@ -130,7 +130,7 @@ impl Runner {
              WHERE t.account_id=$1 AND t.status='queued' AND t.job_id IS NULL
              AND (t.preset IS NULL OR t.requested_at<$2) AND m.downloaded=1
              AND t.id=(SELECT MAX(x.id) FROM media_transcripts x WHERE x.account_id=m.account_id AND x.media_id=m.id)
-             ORDER BY m.download_date DESC NULLS LAST,m.id DESC LIMIT $3",account,stale,limit);
+             ORDER BY m.download_date DESC NULLS LAST,m.id DESC LIMIT $3",account,ta_db::Stamp(stale),limit);
         let remaining = limit - found.len() as i64;
         let priority =
             serde_json::to_string(&settings.priority_chat_ids).map_err(|_| Error::Sql)?;
@@ -148,8 +148,10 @@ impl Runner {
             .checked_add_signed(Duration::seconds(STALE_SECONDS))
             .ok_or(Error::Incompatible)?;
         let cutoff = |hours| {
-            now.checked_sub_signed(Duration::hours(hours))
-                .unwrap_or(chrono::NaiveDateTime::MIN)
+            ta_db::Stamp(
+                now.checked_sub_signed(Duration::hours(hours))
+                    .unwrap_or(chrono::NaiveDateTime::MIN),
+            )
         };
         let rest: Vec<Candidate> = read!(
             self.db,
@@ -172,7 +174,7 @@ impl Runner {
             cutoff(32),
             cutoff(64),
             cutoff(128),
-            now
+            ta_db::Stamp(now)
         );
         found.extend(rest);
         Ok(found.into_iter().map(|row| self.media(row)).collect())

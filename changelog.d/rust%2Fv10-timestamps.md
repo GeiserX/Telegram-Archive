@@ -1,0 +1,1 @@
+- SQLite archive times written by transcription jobs, the transcript viewer and the admin pages now always have six fractional digits, as 9.x writes them. SQLite compares these times as text, so a time stored with fewer digits fell out of an equal-instant comparison.

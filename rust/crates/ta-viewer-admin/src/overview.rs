@@ -221,7 +221,7 @@ pub async fn set_setting(admin: Admin, Path(key): Path<String>, body: Bytes) -> 
         )
         .bind(&key)
         .bind(&value)
-        .bind(now())
+        .bind(ta_db::Stamp(now()))
         .execute(pool)
         .await?;
     });
