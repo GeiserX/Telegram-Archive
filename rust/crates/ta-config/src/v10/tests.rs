@@ -406,6 +406,13 @@ fn oidc_warnings_follow_9x_for_optional_and_unpaired_settings() {
         !warnings.iter().any(|w| w.starts_with("OIDC_*")),
         "{warnings:?}"
     );
+    // As in 9.x, a value of only spaces is unset.
+    let (warnings, errors) = warned(&[("OIDC_ISSUER", "   ")]);
+    assert!(errors.iter().all(|e| !e.contains("OIDC")), "{errors:?}");
+    assert!(
+        !warnings.iter().any(|w| w.starts_with("OIDC_*")),
+        "{warnings:?}"
+    );
     let (warnings, errors) = warned(&[("OIDC_ISSUER", "https://issuer.example")]);
     assert!(
         errors.iter().any(|e| e.contains("OIDC_CLIENT_ID")),
