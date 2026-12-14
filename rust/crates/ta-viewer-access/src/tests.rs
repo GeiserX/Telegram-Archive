@@ -853,3 +853,38 @@ async fn share_links_with_one_label_lose_push_and_revoking_one_clears_the_name()
 }
 
 mod sso;
+
+#[tokio::test]
+async fn share_exchange_is_refused_where_its_cookie_cannot_sign_in() {
+    let db = memory().await;
+    execute!(&db,"INSERT INTO viewer_tokens(token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs)
+        VALUES ('ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263',
+        'demo','operator','[]','[\"room\"]')");
+    let unconfigured = Config::from_vars(|_| String::new()).unwrap();
+    let anonymous = Config::from_vars(|key| {
+        if key == "ALLOW_ANONYMOUS_VIEWER" {
+            "true"
+        } else {
+            ""
+        }
+        .to_owned()
+    })
+    .unwrap();
+    let mut proxy_only = config();
+    proxy_only.password.clear();
+    for cfg in [unconfigured, anonymous, proxy_only] {
+        let a = app(&db, cfg);
+        let reply = request(&a, "/auth/token", SHARE, &[], 403).await;
+        assert!(reply.headers.get(header::SET_COOKIE).is_none());
+    }
+    // Behind the proxy the header identity wins over any cookie.
+    let a = app(&db, config());
+    request(&a, "/auth/token", SHARE, &[("x-identity", "sample")], 403).await;
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 0);
+    assert_eq!(
+        count!(&db, "SELECT COUNT(*) FROM viewer_tokens WHERE use_count>0"),
+        0
+    );
+    let cookie = request(&a, "/auth/token", SHARE, &[], 200).await.cookie();
+    request(&a, "/private", "", &[("cookie", &cookie)], 200).await;
+}
