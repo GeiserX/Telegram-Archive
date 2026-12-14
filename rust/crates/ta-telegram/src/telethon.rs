@@ -272,8 +272,7 @@ fn locking_unsupported(e: &std::io::Error) -> bool {
     // ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED.
     #[cfg(windows)]
     {
-        // MUTATION CONTROL: a type error only Windows compiles.
-        code == 1 || code == "50"
+        code == 1 || code == 50
     }
     #[cfg(not(any(unix, windows)))]
     {
