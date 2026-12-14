@@ -70,9 +70,29 @@ type Fields = (
 
 fn filtered(cfg: &MediaConfig, kind: &str, mime: Option<&str>, name: Option<&str>) -> bool {
     !cfg.should_download_media_type(Some(kind))
-        || (kind == "document"
-            && (mime.is_some() || name.is_some())
-            && !cfg.document_mime_allowed(mime, name))
+        || (kind == "document" && !document_kept(cfg, mime, name))
+}
+
+/// 9.x's SQL mirror of the document filter (`_document_mime_condition`). It is
+/// never stricter than the predicate: a row it keeps stays pending, and the
+/// drain decides from the live message. A MIME type with `;parameters` matches
+/// on its prefix, and a name matches on its ending, so `.pdf` alone is kept.
+fn document_kept(cfg: &MediaConfig, mime: Option<&str>, name: Option<&str>) -> bool {
+    let types = &cfg.download_document_mime_types;
+    if types.is_empty() || (mime.is_none() && name.is_none()) {
+        return true;
+    }
+    let mime = mime.unwrap_or_default().to_lowercase();
+    let name = name.unwrap_or_default().to_lowercase();
+    types.contains(&mime)
+        || types.iter().any(|t| {
+            mime.strip_prefix(t.as_str())
+                .is_some_and(|rest| rest.contains(';'))
+        })
+        || cfg
+            .download_document_mime_extensions
+            .iter()
+            .any(|extension| name.ends_with(extension.as_str()))
 }
 
 impl Pass<'_> {

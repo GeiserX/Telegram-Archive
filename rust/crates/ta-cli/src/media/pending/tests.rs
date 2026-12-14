@@ -20,6 +20,39 @@ fn pass<'a>(db: &'a Database, cfg: &'a Config) -> Pass<'a> {
     }
 }
 
+// 9.x adapter.py _document_mime_condition: a row its SQL keeps is never
+// marked filtered, even where the exact predicate would decline it.
+#[test]
+fn document_filter_marks_only_what_the_9x_sql_declines() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from_map([
+        ("BACKUP_PATH", dir.path().to_str().unwrap()),
+        ("DOWNLOAD_DOCUMENT_MIME_TYPES", "application/pdf"),
+    ])
+    .unwrap();
+    for (mime, name, declined) in [
+        // Kept by the SQL, declined by the predicate.
+        (None, Some(".pdf"), false),
+        (Some("application/pdfx; a=b"), None, false),
+        // Kept by both.
+        (None, None, false),
+        (None, Some("REPORT.PDF"), false),
+        (Some("Application/PDF ; charset=utf-8"), None, false),
+        (Some("text/plain"), Some("notes.pdf"), false),
+        // Declined by both.
+        (Some("text/plain"), None, true),
+        (Some("text/plain"), Some("x.txt"), true),
+        (None, Some("pdf"), true),
+    ] {
+        assert_eq!(
+            filtered(&cfg.media, "document", mime, name),
+            declined,
+            "{mime:?} {name:?}"
+        );
+    }
+    assert!(!filtered(&cfg.media, "photo", Some("text/plain"), None));
+}
+
 #[tokio::test]
 async fn filters_precede_limit_and_reclassify_even_capped_and_downloaded_rows() {
     let (dir, db) = fixture().await;
