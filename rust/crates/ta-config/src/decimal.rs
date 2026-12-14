@@ -11,7 +11,8 @@ const ZEROES: &[u32] = &[
     0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e5f1, 0x1e950, 0x1fbf0,
 ];
 
-pub(super) fn ascii(c: char) -> char {
+/// Map a decimal digit to ASCII while keeping other characters unchanged.
+pub fn ascii(c: char) -> char {
     if c.is_ascii() {
         return c;
     }

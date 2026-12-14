@@ -13,6 +13,10 @@ The last command runs all bundled fixtures against SQLite and PostgreSQL. Use `-
 
 The first command runs the Python implementation twice on independent, initially empty archives. The third replaces the second implementation with a trusted local executable. For fixtures with a `dialog`, the CLI first requires independent Python runs to agree on every selected backend before launching any external candidate. The comparisons exit zero only for a complete match, print unified differences by checkpoint and remove the temporary archives. The tests also check the expected archive state and use an executable that plants a text change, a same-length byte change and a broken link.
 
+## Check upgrade and rollback between writes
+
+Add `--handoff` to the last command to repeat each comparison twice more. One archive always uses Python. On the second archive the writers alternate at every restart, first with Rust starting and then with Python starting. Both orders must match every checkpoint, including the request sequence, stored rows, generated chat references, symlink targets and media bytes. A fixture with fewer than two steps cannot exercise a handoff and fails this check.
+
 ## Candidate interface
 
 Each step starts a fresh process from the repository root. The driver supplies absolute paths and a zero-based step index, for example
@@ -71,6 +75,7 @@ The additional fixtures cover the following behavior.
 - [group.json](fixtures/group.json) uses the same bare ID for the group and a member, a bot reply and a resumed outgoing reply.
 - [forum.json](fixtures/forum.json) checks a pinned topic, direct and nested replies, live delivery and the overlapping history sweep.
 - [channel.json](fixtures/channel.json) checks broadcast posts without a user sender, a reaction and a channel-scoped deletion.
+- [short_live.json](fixtures/short_live.json) interrupts a first live attachment. The next history sweep must recover its bytes and record the later creation time.
 
 ## Comparison scope
 

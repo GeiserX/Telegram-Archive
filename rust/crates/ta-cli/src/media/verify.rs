@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::{Reader, Source, e, rows};
+use std::{fs::File, io, time::Duration};
+use ta_config::{Config, Ids};
+use ta_db::Database;
+use ta_media::MediaRow;
+use ta_media_db::{Fetch, VerifyReport};
+use ta_telegram::{Account, Download, Error, FileOutcome, Retry};
+use tempfile::TempDir;
+use tokio::sync::{mpsc, oneshot};
+
+fn attachment(media: &e::MessageMedia, max: u64) -> Option<(i64, Download)> {
+    let (photo, document) = match media {
+        e::MessageMedia::Photo(p) => (p.photo.as_ref(), None),
+        e::MessageMedia::Document(d) => (None, d.document.as_ref()),
+        e::MessageMedia::WebPage(w) => {
+            let e::WebPage::Page(page) = &w.webpage else {
+                return None;
+            };
+            (page.photo.as_ref(), page.document.as_ref())
+        }
+        _ => return None,
+    };
+    if let Some(e::Photo::Photo(p)) = photo {
+        Some((p.id, Download::photo(p, max).ok()?))
+    } else if let Some(e::Document::Document(d)) = document {
+        Some((d.id, Download::document(d, max).ok()?))
+    } else {
+        None
+    }
+}
+
+async fn matches_current(
+    db: &Database,
+    row: &MediaRow,
+    message: i64,
+    file_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let current: Option<(Option<String>,)> = rows!(
+        db,
+        fetch_optional,
+        "SELECT telegram_file_id FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
+         AND id=$4 AND downloaded=1 AND file_path=$5 AND content_hash IS NOT DISTINCT FROM $6",
+        row.key.account_id,
+        row.chat_id,
+        message,
+        &row.key.id,
+        row.file_path.as_deref().and_then(|p| p.to_str()),
+        &row.content_hash
+    )?;
+    let Some((stored,)) = current else {
+        return Ok(false);
+    };
+    // A hash is also strong evidence: the verifier checks the staged bytes
+    // against it before publication. Size alone cannot disambiguate edits.
+    Ok(
+        ta_messages::stored_media_file_id(stored.as_deref(), row.file_name.as_deref())
+            .map_or_else(|| row.hash().is_some(), |id| id == file_id.to_string()),
+    )
+}
+
+struct Request {
+    row: MediaRow,
+    message: i64,
+    reply: oneshot::Sender<Result<TempDir, Fetch>>,
+}
+
+async fn transfer(
+    db: &Database,
+    reader: &Reader<'_>,
+    cfg: &Config,
+    row: &MediaRow,
+    message: i64,
+) -> ta_telegram::Result<Result<TempDir, Fetch>> {
+    let Ok(id) = i32::try_from(message) else {
+        return Ok(Err(Fetch::Unavailable));
+    };
+    let policy = &cfg.media;
+    for _ in 0..3 {
+        let mut replies =
+            match tokio::time::timeout(Duration::from_secs(120), reader.lookup(row.chat_id, &[id]))
+                .await
+            {
+                Ok(result) => result?,
+                Err(_) => continue,
+            };
+        let Some(media) = replies.remove(&id).flatten().and_then(|m| m.media) else {
+            return Ok(Err(Fetch::Unavailable));
+        };
+        let limit = policy.get_max_media_size_bytes() as u64;
+        let Some((file_id, download)) = attachment(&media, limit) else {
+            return Ok(Err(Fetch::Unavailable));
+        };
+        if download.expected_bytes.is_some_and(|n| n > limit)
+            || !matches_current(db, row, message, file_id)
+                .await
+                .map_err(|_| Error::Store)?
+        {
+            return Ok(Err(Fetch::Unavailable));
+        }
+        let dir = tempfile::tempdir_in(&cfg.media_path)?;
+        let path = dir.path().join("media");
+        let download = reader.source.download(&download, &path);
+        let result = if policy.download_timeout_seconds > 0 {
+            let Ok(r) = tokio::time::timeout(
+                Duration::from_secs(policy.download_timeout_seconds as u64),
+                download,
+            )
+            .await
+            else {
+                continue;
+            };
+            r
+        } else {
+            download.await
+        };
+        match result {
+            Ok(FileOutcome::Saved { .. }) => return Ok(Ok(dir)),
+            Ok(FileOutcome::Exists) => return Ok(Err(Fetch::Failed)),
+            Err(Error::RefreshFile | Error::Size) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Err(Fetch::Failed))
+}
+
+#[async_trait::async_trait]
+trait Fetcher: Send {
+    async fn fetch(&mut self, row: &MediaRow, message: i64) -> Result<TempDir, Fetch>;
+}
+
+struct Telegram<'a> {
+    db: &'a Database,
+    cfg: &'a Config,
+    reader: Reader<'a>,
+    failure: Option<Error>,
+}
+
+#[async_trait::async_trait]
+impl Fetcher for Telegram<'_> {
+    async fn fetch(&mut self, row: &MediaRow, message: i64) -> Result<TempDir, Fetch> {
+        if self.failure.is_some() {
+            return Err(Fetch::Unavailable);
+        }
+        match transfer(self.db, &self.reader, self.cfg, row, message).await {
+            Ok(result) => result,
+            Err(
+                e @ (Error::Flood { .. } | Error::Stopped | Error::Unauthorized | Error::Store),
+            ) => {
+                self.failure = Some(e);
+                Err(Fetch::Unavailable)
+            }
+            Err(Error::Rpc { .. } | Error::Invalid(_)) => Err(Fetch::Unavailable),
+            Err(_) => Err(Fetch::Failed),
+        }
+    }
+}
+
+// The scanner owns its blocking worker and staging file. Hand only the
+// request to the async task so the borrowed account never outlives the sweep.
+async fn scan(
+    db: &Database,
+    cfg: &Config,
+    account: i32,
+    skip: Ids,
+    fetcher: &mut impl Fetcher,
+) -> ta_media_db::Result<VerifyReport> {
+    let (tx, mut rx) = mpsc::channel::<Request>(1);
+    let worker = ta_media_db::verify_media(
+        db,
+        &cfg.media_path,
+        account.into(),
+        skip,
+        move |row, message, file| {
+            if !row.downloaded {
+                return Fetch::Unavailable;
+            }
+            let (reply, result) = oneshot::channel();
+            if tx
+                .blocking_send(Request {
+                    row: row.clone(),
+                    message,
+                    reply,
+                })
+                .is_err()
+            {
+                return Fetch::Unavailable;
+            }
+            match result.blocking_recv() {
+                Ok(Ok(dir)) => match File::open(dir.path().join("media"))
+                    .and_then(|mut src| io::copy(&mut src, file))
+                {
+                    Ok(_) => Fetch::Complete,
+                    Err(_) => Fetch::Failed,
+                },
+                Ok(Err(state)) => state,
+                Err(_) => Fetch::Unavailable,
+            }
+        },
+    );
+    let requests = async {
+        while let Some(request) = rx.recv().await {
+            let _ = request
+                .reply
+                .send(fetcher.fetch(&request.row, request.message).await);
+        }
+    };
+    tokio::join!(worker, requests).0
+}
+
+pub(super) async fn run(
+    db: &Database,
+    client: &Account,
+    cfg: &Config,
+    account: i32,
+    skip: Ids,
+) -> Result<VerifyReport, ta_capture::CaptureError> {
+    let source = client.backup().with_retry(Retry {
+        retries: 3,
+        max_wait: Duration::from_secs(cfg.media.media_flood_sleep_threshold.max(0) as u64),
+        ..Retry::from_env()
+    });
+    let mut fetcher = Telegram {
+        db,
+        cfg,
+        reader: Reader::new(source),
+        failure: None,
+    };
+    let report = scan(db, cfg, account, skip, &mut fetcher)
+        .await
+        .map_err(|_| ta_backup::Error::Storage)?;
+    if let Some(e) = fetcher.failure {
+        return Err(e.into());
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Synthetic<'a> {
+        db: &'a Database,
+        calls: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl Fetcher for Synthetic<'_> {
+        async fn fetch(&mut self, row: &MediaRow, message: i64) -> Result<TempDir, Fetch> {
+            self.calls += 1;
+            assert!(matches_current(self.db, row, message, 41).await.unwrap());
+            assert!(!matches_current(self.db, row, message, 42).await.unwrap());
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("media"), b"abc").unwrap();
+            Ok(dir)
+        }
+    }
+
+    #[tokio::test]
+    async fn verifies_only_same_attachment_and_uses_private_staging() {
+        let (dir, db) = super::super::tests::fixture().await;
+        let cfg = Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap();
+        std::fs::create_dir_all(cfg.media_path.join("7")).unwrap();
+        let path = cfg.media_path.join("7/video");
+        std::fs::write(&path, b"x").unwrap();
+        let mut fetcher = Synthetic { db: &db, calls: 0 };
+        let r = scan(&db, &cfg, 1, [8].into(), &mut fetcher).await.unwrap();
+        assert_eq!(r.redownloaded, 1);
+        assert_eq!(std::fs::read(path).unwrap(), b"abc");
+        let r = scan(&db, &cfg, 1, [8].into(), &mut fetcher).await.unwrap();
+        assert_eq!(r.corrupted, 0);
+        assert_eq!(fetcher.calls, 1);
+    }
+
+    struct Reject(Fetch);
+    #[async_trait::async_trait]
+    impl Fetcher for Reject {
+        async fn fetch(&mut self, _: &MediaRow, _: i64) -> Result<TempDir, Fetch> {
+            Err(self.0)
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_is_not_a_failed_transfer_and_corrupt_bytes_survive() {
+        let (dir, db) = super::super::tests::fixture().await;
+        let cfg = Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap();
+        for chat in ["7", "8"] {
+            std::fs::create_dir_all(cfg.media_path.join(chat)).unwrap();
+        }
+        let original = cfg.media_path.join("8/other");
+        std::fs::write(&original, b"x").unwrap();
+        let result = scan(&db, &cfg, 1, Ids::new(), &mut Reject(Fetch::Unavailable))
+            .await
+            .unwrap();
+        assert_eq!((result.failed, result.refetch), (2, 0));
+        let result = scan(&db, &cfg, 1, Ids::new(), &mut Reject(Fetch::Failed))
+            .await
+            .unwrap();
+        assert_eq!((result.failed, result.refetch), (2, 1));
+        assert_eq!(std::fs::read(original).unwrap(), b"x");
+        let remaining: Vec<(i32, i64)> = rows!(
+            &db,
+            fetch_all,
+            "SELECT account_id,chat_id FROM media WHERE downloaded=1 ORDER BY account_id"
+        )
+        .unwrap();
+        assert_eq!(remaining, [(1, 8), (2, 7)]);
+    }
+}

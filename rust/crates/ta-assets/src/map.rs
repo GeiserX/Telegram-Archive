@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Telegram-rendered location previews. Only the short-lived request holds the
+//! access hash. The permanent file name is compatible with Python archives.
+use crate::directory;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use ta_config::AccountScopedConfig;
+use ta_db::Database;
+use ta_telegram::{
+    Backup, Error, Result as Rpc, Retry,
+    tl::{enums as e, types as t},
+};
+use tokio::time::Instant;
+
+mod store;
+
+const WIDTH: i32 = 320;
+const HEIGHT: i32 = 240;
+const ZOOM: i32 = 15;
+const SCALE: i32 = 2;
+const MAX: usize = 4 * 1024 * 1024;
+const IMAGES: [(&[u8], &str, &str); 2] = [
+    (b"\xff\xd8\xff", "jpg", "image/jpeg"),
+    (b"\x89PNG\r\n\x1a\n", "png", "image/png"),
+];
+
+pub trait Source: Sync {
+    fn dc(&self) -> impl Future<Output = Rpc<i32>> + Send;
+    fn chunk(
+        &self,
+        dc: i32,
+        location: &t::InputWebFileGeoPointLocation,
+        offset: i32,
+    ) -> impl Future<Output = Rpc<(i32, Vec<u8>)>> + Send;
+}
+
+impl Source for Backup<'_> {
+    async fn dc(&self) -> Rpc<i32> {
+        self.with_retry(Retry::ONCE).webfile_dc().await
+    }
+
+    async fn chunk(
+        &self,
+        dc: i32,
+        location: &t::InputWebFileGeoPointLocation,
+        offset: i32,
+    ) -> Rpc<(i32, Vec<u8>)> {
+        let file = self
+            .with_retry(Retry::ONCE)
+            .map_chunk(dc, location, offset)
+            .await?;
+        Ok((file.size, file.bytes))
+    }
+}
+
+pub struct Location {
+    chat: i64,
+    id: i64,
+    kind: &'static str,
+    point: Option<t::GeoPoint>,
+}
+
+impl Location {
+    pub fn from_message(chat: i64, msg: &t::Message) -> Option<Self> {
+        let (kind, geo) = match msg.media.as_ref()? {
+            e::MessageMedia::Geo(m) => ("geo", &m.geo),
+            e::MessageMedia::GeoLive(m) => ("geo_live", &m.geo),
+            e::MessageMedia::Venue(m) => ("venue", &m.geo),
+            _ => return None,
+        };
+        let point = match geo {
+            e::GeoPoint::Point(p)
+                if p.access_hash != 0 && p.lat.is_finite() && p.long.is_finite() =>
+            {
+                Some(p.clone())
+            }
+            _ => None,
+        };
+        Some(Self {
+            chat,
+            id: msg.id.into(),
+            kind,
+            point,
+        })
+    }
+}
+
+// Python repr keeps the decimal on whole floats and pads small exponents.
+fn coordinate(v: f64) -> String {
+    if v != 0.0 && v.abs() < 1e-4 {
+        let s = format!("{v:e}");
+        let (base, exp) = s.split_once('e').unwrap();
+        format!("{base}e{:03}", exp.parse::<i32>().unwrap())
+    } else {
+        json!(v).to_string()
+    }
+}
+
+fn stem(p: &t::GeoPoint) -> String {
+    let key = format!(
+        "{},{},{WIDTH},{HEIGHT},{ZOOM},{SCALE}",
+        coordinate(p.lat),
+        coordinate(p.long)
+    );
+    let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
+    format!("map_{}", &digest[..16])
+}
+
+enum Mode {
+    History { paused: bool },
+    Listener { until: Option<Instant> },
+}
+
+/// One instance per sweep or running listener, never shared across accounts.
+pub struct Previews {
+    mode: Mode,
+    dc: Option<i32>,
+}
+
+impl Previews {
+    pub fn history() -> Self {
+        Self {
+            mode: Mode::History { paused: false },
+            dc: None,
+        }
+    }
+
+    pub fn listener() -> Self {
+        Self {
+            mode: Mode::Listener { until: None },
+            dc: None,
+        }
+    }
+
+    fn paused(&self) -> bool {
+        match self.mode {
+            Mode::History { paused } => paused,
+            Mode::Listener { until } => until.is_some_and(|t| Instant::now() < t),
+        }
+    }
+
+    async fn download(
+        &mut self,
+        source: &impl Source,
+        point: &t::GeoPoint,
+        threshold: i64,
+    ) -> Rpc<Vec<u8>> {
+        let dc = match self.dc {
+            Some(dc) => dc,
+            None => match source.dc().await {
+                Ok(dc) if dc > 0 => {
+                    self.dc = Some(dc);
+                    dc
+                }
+                Err(e @ Error::Flood { .. }) => return Err(e),
+                _ => 4,
+            },
+        };
+        let location = t::InputWebFileGeoPointLocation {
+            geo_point: t::InputGeoPoint {
+                lat: point.lat,
+                long: point.long,
+                accuracy_radius: None,
+            }
+            .into(),
+            access_hash: point.access_hash,
+            w: WIDTH,
+            h: HEIGHT,
+            zoom: ZOOM,
+            scale: SCALE,
+        };
+        let mut data = Vec::new();
+        let mut expected = None;
+        loop {
+            let offset = data.len() as i32;
+            let (size, part) = match source.chunk(dc, &location, offset).await {
+                Err(Error::Flood { seconds, .. }) if i64::from(seconds) <= threshold => {
+                    tokio::time::sleep(Duration::from_secs(seconds.max(1).into())).await;
+                    source.chunk(dc, &location, offset).await?
+                }
+                result => result?,
+            };
+            // map_chunk checks each page. Also reject a changed total between pages.
+            if size <= 0
+                || size as usize >= MAX
+                || expected.is_some_and(|n| n != size)
+                || part.is_empty()
+                || part.len() > (size - offset) as usize
+            {
+                return Err(Error::Size);
+            }
+            data.extend(part);
+            if data.len() == size as usize {
+                return Ok(data);
+            }
+            expected = Some(size);
+        }
+    }
+
+    async fn picture(
+        &mut self,
+        source: Option<&impl Source>,
+        root: &Path,
+        loc: &Location,
+        threshold: i64,
+    ) -> Outcome {
+        if self.paused() {
+            return Outcome::Deferred;
+        }
+        let Some(point) = &loc.point else {
+            return Outcome::Unavailable;
+        };
+        let stem = stem(point);
+        let Ok(root) = fs::create_dir_all(root).and_then(|_| root.canonicalize()) else {
+            return Outcome::Deferred;
+        };
+        let Ok(dir) = directory(&root, &loc.chat.to_string()) else {
+            return Outcome::Deferred;
+        };
+        if let Some(image) = existing(&dir, &stem) {
+            return Outcome::Saved(image);
+        }
+        let Some(source) = source else {
+            return Outcome::Deferred;
+        };
+        let data = match self.download(source, point, threshold).await {
+            Ok(bytes) => bytes,
+            Err(Error::Flood { seconds, .. }) => {
+                match &mut self.mode {
+                    Mode::History { paused } => *paused = true,
+                    Mode::Listener { until } => {
+                        *until = Some(Instant::now() + Duration::from_secs(seconds.max(1).into()))
+                    }
+                }
+                return Outcome::Deferred;
+            }
+            Err(Error::Rpc { name, .. })
+                if matches!(name.as_str(), "LOCATION_INVALID" | "WEBFILE_NOT_AVAILABLE") =>
+            {
+                return Outcome::Unavailable;
+            }
+            Err(_) => return Outcome::Deferred,
+        };
+        tokio::task::spawn_blocking(move || publish(dir, stem, data))
+            .await
+            .ok()
+            .flatten()
+            .map_or(Outcome::Deferred, Outcome::Saved)
+    }
+}
+
+struct Image {
+    name: String,
+    path: PathBuf,
+    size: i64,
+    mime: &'static str,
+}
+
+enum Outcome {
+    Saved(Image),
+    Unavailable,
+    Deferred,
+}
+
+fn existing(dir: &Path, stem: &str) -> Option<Image> {
+    IMAGES.iter().find_map(|&(signature, ext, mime)| {
+        let name = format!("{stem}.{ext}");
+        let path = dir.join(&name);
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.is_file() || !(1..MAX as u64).contains(&meta.len()) {
+            return None;
+        }
+        let mut header = [0; 8];
+        io::Read::read_exact(
+            &mut fs::File::open(&path).ok()?,
+            &mut header[..signature.len()],
+        )
+        .ok()?;
+        header.starts_with(signature).then_some(Image {
+            name,
+            path,
+            size: meta.len() as i64,
+            mime,
+        })
+    })
+}
+
+fn publish(dir: PathBuf, stem: String, data: Vec<u8>) -> Option<Image> {
+    let (_, ext, _) = IMAGES.iter().find(|(sig, _, _)| data.starts_with(sig))?;
+    if dir.canonicalize().ok()? != dir {
+        return None;
+    }
+    let path = dir.join(format!("{stem}.{ext}"));
+    match ta_media::atomic::write_new(&path, |f| f.write_all(&data)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    existing(&dir, &stem)
+}
+
+#[cfg(test)]
+mod tests;

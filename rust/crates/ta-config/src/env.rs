@@ -221,6 +221,7 @@ pub(crate) fn boolean(key: &str, raw: &str, default: bool) -> Result<bool> {
 }
 
 fn number(raw: &str) -> Option<String> {
+    let raw: String = raw.chars().map(crate::decimal::ascii).collect();
     let bytes = raw.as_bytes();
     for (i, _) in raw.match_indices('_') {
         if i == 0

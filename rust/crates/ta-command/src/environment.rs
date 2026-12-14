@@ -187,7 +187,10 @@ impl Environment {
             file.insert(name.to_string(), expanded.into_owned());
         }
         for (name, value) in file {
-            self.values.entry(name).or_insert(value);
+            // Only the launcher can opt into automatic schema changes.
+            if name != "TA_CONTAINER_MIGRATE" {
+                self.values.entry(name).or_insert(value);
+            }
         }
         Ok(())
     }
