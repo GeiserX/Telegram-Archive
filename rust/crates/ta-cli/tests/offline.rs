@@ -461,14 +461,28 @@ fn a_held_session_names_the_other_process_and_points_at_schedule() {
     let f = Fixture::new();
     f.migrate();
     let held = hold_default_store(f.0.path());
+    // The standalone listener is the `telegram_archive.listener` entry point.
+    let listener = f.0.path().join("telegram_archive.listener");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_telegram-archive"), &listener).unwrap();
     for command in ["backup", "listener", "schedule"] {
+        let mut cmd = f.command();
+        if command == "listener" {
+            cmd = Command::new(&listener);
+            cmd.env_clear()
+                .current_dir(f.0.path())
+                .env("PYTHON_DOTENV_DISABLED", "1")
+                .env("TZ", "UTC")
+                .env("HEARTBEAT_FILE", f.0.path().join("beat"))
+                .env("BACKUP_PATH", f.0.path().join("backups"))
+                .env("SESSION_DIR", f.0.path().join("session"));
+        } else {
+            cmd.arg(command);
+        }
         let (_, err) = invoke(
-            f.command()
-                .env("TELEGRAM_API_ID", "1")
+            cmd.env("TELEGRAM_API_ID", "1")
                 .env("TELEGRAM_API_HASH", "test-value")
                 .env("TELEGRAM_PHONE", "00001")
-                .env("SCHEDULE", "0 0 1 1 *")
-                .arg(command),
+                .env("SCHEDULE", "0 0 1 1 *"),
             1,
         );
         assert!(
