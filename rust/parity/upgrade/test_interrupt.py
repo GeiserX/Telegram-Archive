@@ -10,6 +10,7 @@ import pytest
 from rust.parity.upgrade.interrupt import (
     CASES,
     PYTHON,
+    V10_INDEXES,
     check_media_reference,
     check_reference,
     clone,
@@ -108,6 +109,37 @@ db.close()
     assert compare(base, blank, "interrupt", candidate(tmp_path, post=post)) > 0
     lines = capsys.readouterr().out.splitlines()
     assert any(line.startswith("+after-migrate messages ") and "'id': 51" in line for line in lines)
+
+
+def indexes(names):
+    statements = "".join(f"CREATE INDEX {name} ON messages (date, id);" for name in sorted(names))
+    return f"""\
+if status == 0:
+    db = sqlite3.connect(os.environ["DATABASE_PATH"])
+    db.executescript("{statements}")
+    db.close()
+"""
+
+
+def test_v10_indexes_are_ta_db_list():
+    assert {
+        "ix_message_versions_event_at",
+        "ix_reaction_history_event_at",
+        "ix_messages_deleted_event_at",
+        "ix_media_transcripts_event_at",
+    } == V10_INDEXES
+
+
+@pytest.mark.parametrize("planted", [set(), {"ix_planted_fifth"}])
+def test_the_v10_indexes_are_the_only_extra_schema_allowed(tmp_path, base, blank, capsys, planted):
+    failures = compare(base, blank, "media", candidate(tmp_path, post=indexes(V10_INDEXES | planted)))
+    if not planted:
+        assert failures == 0
+        return
+    assert failures > 0
+    lines = capsys.readouterr().out.splitlines()
+    assert any(line.startswith("+after-migrate schema ('index', 'ix_planted_fifth'") for line in lines)
+    assert not any("_event_at" in line for line in lines if line.startswith("+"))
 
 
 def test_read_only_copy_must_stay_untouched(tmp_path, base, blank, capsys):
