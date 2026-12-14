@@ -39,7 +39,7 @@ jobs:
       - run: cargo check --locked --tests -p ta-telegram
       - run: cargo check --locked --workspace --all-targets
       # Run, not only compile, the settings tests that have Windows-only cases.
-      - run: cargo test --locked -p ta-config
+      - run: cargo test --locked -p ta-config --no-fail-fast
 
   workspace:
     name: Rust workspace
