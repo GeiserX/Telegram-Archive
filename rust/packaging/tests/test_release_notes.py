@@ -20,7 +20,7 @@ class ReleaseNotes(unittest.TestCase):
         self.guide = self.root / "docs/operations/upgrading.md"
         self.guide.write_text("## Upgrading to 10.0\n")
         self.entry = (
-            "## [10.0.0]\n\n[Upgrade to 10.0](https://github.com/GeiserX/Telegram-Archive/"
+            "## [10.0.0]\n\n[Upgrade to 10.0](https://github.com/GeiserX/TG-Archive/"
             "blob/v10.0.0/docs/operations/upgrading.md#upgrading-to-100)\n\n### Changed\n\nNew feature.\n"
         )
         self.log = self.root / "docs/CHANGELOG.md"

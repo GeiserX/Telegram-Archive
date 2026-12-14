@@ -1,0 +1,1 @@
+- TG Archive ships as `tg-archive` on PyPI and `drumsergio/tg-archive` and `drumsergio/tg-archive-viewer` on Docker Hub. The previous image names receive identical updates through 10.x.
