@@ -1308,3 +1308,27 @@ async fn guessed_legacy_id_does_not_discard_a_completed_history_download() {
     assert_eq!((downloaded, file.as_deref()), (1, Some("12")));
     assert_eq!(std::fs::read(path.unwrap()).unwrap(), b"abc");
 }
+
+#[tokio::test]
+async fn a_clean_pass_keeps_no_failure_from_the_pass_before() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), temp.path().join("media"), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let config = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+    let mut capture = client(
+        Fake {
+            script: Some(vec![]),
+            ..Default::default()
+        },
+        &db,
+        archive.account_id(),
+        &config,
+    );
+    // An earlier pass recorded a failure that the archive then swallowed.
+    capture.failure = Some(CaptureError::Telegram);
+    capture.capture(&archive).await.unwrap();
+    assert!(capture.failure.is_none());
+}
