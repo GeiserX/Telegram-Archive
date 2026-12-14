@@ -185,22 +185,49 @@ async fn read_stamp_inner(url: &str, limit: Duration) -> Result<Option<String>> 
                 .busy_timeout(limit)
                 .read_only(true)
                 .create_if_missing(false);
+            let target = opts.get_filename().display().to_string();
+            let failed = |cause: String| Error::OpenAt {
+                target: target.clone(),
+                cause,
+            };
             if !opts.get_filename().is_file() {
-                return Err(Error::Open);
+                return Err(failed("no such file".into()));
             }
-            let mut conn = opts.connect().await.map_err(|_| Error::Open)?;
+            let mut conn = opts.connect().await.map_err(|e| failed(e.to_string()))?;
+            // Read the header now, so a file that is not a database names
+            // itself instead of failing later as an anonymous query error.
+            sqlx::query("SELECT count(*) FROM main.sqlite_schema")
+                .execute(&mut conn)
+                .await
+                .map_err(|e| failed(e.to_string()))?;
             Session::Sqlite(&mut conn).stamp().await
         }
         Some(("postgres" | "postgresql" | "postgresql+asyncpg" | "postgres+asyncpg", _)) => {
             let opts = postgres_options(url)?.disable_statement_logging();
-            let mut conn = opts.connect().await.map_err(|_| Error::Open)?;
+            let failed = |e: sqlx::Error| Error::OpenAt {
+                target: postgres_target(&opts),
+                cause: e.to_string(),
+            };
+            let mut conn = opts.connect().await.map_err(failed)?;
             sqlx::query("SET default_transaction_read_only = on")
                 .execute(&mut conn)
-                .await?;
+                .await
+                .map_err(failed)?;
             Session::Postgres(&mut conn).stamp().await
         }
         _ => Err(Error::InvalidUrl),
     }
+}
+
+/// `user@host:port/db`, the parts of a PostgreSQL URL that are safe to show.
+fn postgres_target(opts: &PgConnectOptions) -> String {
+    format!(
+        "{}@{}:{}/{}",
+        opts.get_username(),
+        opts.get_host(),
+        opts.get_port(),
+        opts.get_database().unwrap_or_default()
+    )
 }
 
 #[cfg(test)]
@@ -232,7 +259,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("archive.db");
         let url = format!("sqlite:///{}", file.display());
-        assert!(matches!(read_stamp(&url).await, Err(Error::Open)));
+        let Err(Error::OpenAt { target, cause }) = read_stamp(&url).await else {
+            panic!("a missing file must name itself");
+        };
+        assert_eq!(
+            (target.as_str(), cause.as_str()),
+            (file.to_str().unwrap(), "no such file")
+        );
         assert!(!file.exists(), "a status read must not create the database");
         assert!(matches!(
             read_stamp("mysql://example/db").await,
@@ -274,5 +307,28 @@ mod tests {
             read_stamp(&url).await,
             Err(Error::UnknownRevision)
         ));
+    }
+
+    #[tokio::test]
+    async fn read_stamp_names_the_file_and_the_driver_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-an-archive.db");
+        std::fs::write(&file, vec![b'x'; 4096]).unwrap();
+        let error = read_stamp(&format!("sqlite:///{}", file.display()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(file.to_str().unwrap()), "{error}");
+        assert!(error.contains("file is not a database"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn read_stamp_never_shows_a_postgres_password() {
+        // Port 1 refuses at once, so the connect error is real and fast.
+        let url = "postgresql://archive:pw-not-real@127.0.0.1:1/telegram";
+        let error = read_stamp(url).await.unwrap_err();
+        let text = format!("{error} {error:?}");
+        assert!(!text.contains("pw-not-real"), "{text}");
+        assert!(text.contains("archive@127.0.0.1:1/telegram"), "{text}");
     }
 }
