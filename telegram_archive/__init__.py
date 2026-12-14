@@ -1,4 +1,4 @@
-"""Telegram Archive: incremental Telegram backups you can browse.
+"""TG Archive: incremental Telegram backups you can browse.
 
 The Python API is small on purpose::
 
@@ -22,7 +22,7 @@ __version__ = "9.14.2"
 
 # Where an operator is sent when the session is not authorized. One copy, because
 # the message is printed from several modules.
-LOGIN_DOCS_URL = "https://geiserx.github.io/Telegram-Archive/getting-started/telegram-login/"
+LOGIN_DOCS_URL = "https://geiserx.github.io/TG-Archive/getting-started/telegram-login/"
 
 __all__ = ["Config", "TelegramBackup", "run_backup", "__version__"]
 
