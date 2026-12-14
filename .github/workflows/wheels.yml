@@ -116,8 +116,12 @@ jobs:
       - name: Test Windows archive paths and process cleanup
         if: runner.os == 'Windows'
         run: |
-          (cd rust && cargo test --locked -p ta-db --lib sqlite_url_) | tee "$RUNNER_TEMP/sqlite-url.log"
-          grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/sqlite-url.log"
+          # Each crate must run at least one test: ta-db names the file, and
+          # ta-cli must open the file BACKUP_PATH names, drive letter included.
+          for crate in ta-db ta-cli; do
+            (cd rust && cargo test --locked -p "$crate" --lib sqlite_url_) | tee "$RUNNER_TEMP/sqlite-url-$crate.log"
+            grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/sqlite-url-$crate.log"
+          done
           python -m unittest discover -s rust/packaging/tests -k ProcessCleanup -k CleanEnv -v
 
       - name: Install the wheel in a clean venv and use it
