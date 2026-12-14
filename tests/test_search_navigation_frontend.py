@@ -2168,3 +2168,63 @@ const scrollToBottom = () => {};
 });
 """
     )
+
+
+def _still_epoch(html: str) -> str:
+    """The template's viewTicket over a bare epoch the program moves itself."""
+    return "let viewEpoch = 0;\nlet jumpPicking = false;\n" + _extract_const_arrow_function(
+        html, "viewTicket", asynchronous=False
+    )
+
+
+@pytest.mark.parametrize("change", ["none", "chat switch", "view change"])
+def test_a_failed_page_toasts_only_in_the_view_that_asked(change: str) -> None:
+    """A page that fails after the reader moved on names no view he left."""
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    script = (
+        """
+"use strict";
+const assert = require('node:assert/strict');
+const ref = value => ({ value });
+const loading = ref(false);
+const hasMore = ref(true);
+const selectedChat = ref({ ref: 'c1' });
+const messages = ref([]);
+const page = ref(0);
+const messagesLoadError = ref(false);
+const isAuthenticated = ref(true);
+const messageSearchQuery = ref('');
+const deletedOnly = ref(false);
+const editedOnly = ref(false);
+const viewerFilterParams = () => '';
+const activeTopicId = () => null;
+const messageFilterOn = () => false;
+let chatVersion = 0;
+let loadFailureStreak = 0;
+let messagesScrollObserver = null;
+const loadMoreSentinel = ref(null);
+const nextTick = async () => {};
+const TOASTS = [];
+const showToast = (m) => TOASTS.push(m);
+let CHANGE = () => {};
+// The network fails: the request rejects after the reader may have moved on.
+const fetch = async () => { await Promise.resolve(); CHANGE(); throw new TypeError('offline'); };
+"""
+        + _still_epoch(html)
+        + "\n"
+        + _extract_const_arrow_function(html, "loadMessages", asynchronous=True)
+        + f"""
+const change = {change!r};
+(async () => {{
+    if (change === 'chat switch') CHANGE = () => {{ viewEpoch++; chatVersion++; selectedChat.value = {{ ref: 'c2' }}; }};
+    // A chat search typed while the page loads: the pane stays, the view changed.
+    if (change === 'view change') CHANGE = () => {{ viewEpoch++; }};
+    await loadMessages();
+    if (change === 'none') assert.deepEqual(TOASTS, ['Failed to load messages']);
+    else assert.deepEqual(TOASTS, [], 'the toast named a view the reader left');
+    // The pane's own error stays with the pane that failed.
+    assert.equal(messagesLoadError.value, change !== 'chat switch');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    )
+    _run_node(script)

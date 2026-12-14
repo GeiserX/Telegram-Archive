@@ -104,13 +104,22 @@ I18N_STUBS = {
         "t(Number(count) === 1 ? one : many, { count: Number(count || 0).toLocaleString('en-US') });"
     ),
 }
+# The view epoch, for programs that lift a function which takes a view ticket
+# but test something else: the reader never changes the view there. A program
+# that tests the epoch declares the template's own functions and keeps them.
+VIEW_STUBS = {
+    "viewTicket": "const viewTicket = () => ({ current: () => true, pick: (open) => open() });",
+    "startViewJump": "const startViewJump = () => ({ current: () => true, pick: (open) => open() });",
+    "noteViewPick": "const noteViewPick = () => {};",
+    "keepChatSearch": "const keepChatSearch = () => {};",
+}
 
 
 def with_i18n_stubs(script: str) -> str:
-    """Declare t() and plural() for a program that uses them without its own."""
+    """Declare t(), plural() and a still view epoch for a program that uses them without its own."""
     missing = [
         code
-        for name, code in I18N_STUBS.items()
+        for name, code in {**I18N_STUBS, **VIEW_STUBS}.items()
         if re.search(rf"\b{name}\(", script) and not re.search(rf"\b(?:const|let|var|function)\s+{name}\b", script)
     ]
     if not missing:

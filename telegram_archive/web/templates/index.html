@@ -17561,6 +17561,8 @@
                     if (loading.value || !hasMore.value || !selectedChat.value) return
 
                     const myVersion = chatVersion
+                    // The page's error toast belongs to the view that asked for it.
+                    const view = viewTicket()
                     loading.value = true
                     try {
                         const limit = 50
@@ -17666,7 +17668,10 @@
                     } catch (e) {
                         console.error("Failed to load messages", e)
                         if (chatVersion === myVersion) messagesLoadError.value = true
-                        showToast(t('Failed to load messages'))
+                        // A newer load, a chat switch, a close or any other view change
+                        // since the request silences the toast: it would name a view the
+                        // reader left. The pane's own error state stays with its load.
+                        if (chatVersion === myVersion && view.current()) showToast(t('Failed to load messages'))
                     } finally {
                         // Only reset loading if this is still the current chat
                         if (chatVersion === myVersion) {
