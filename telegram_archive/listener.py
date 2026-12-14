@@ -2753,7 +2753,7 @@ async def main() -> None:
         config.log_listener_summary()
 
         logger.info("=" * 60)
-        logger.info("Telegram Archive - Real-time Listener")
+        logger.info("Archive-TG - Real-time Listener")
         logger.info("=" * 60)
         logger.info("This mode catches message edits and deletions in real-time")
         logger.info("It holds the session folder, so no other process can use it while it runs")

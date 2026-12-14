@@ -786,7 +786,7 @@ def render_index(
     lines = [f'<div class="page_header"><div class="content"><div class="text bold">{title}</div></div></div>']
     lines.append('<div class="page_body index">')
     when = (exported_at or datetime.now(UTC)).astimezone(UTC)
-    lines.append(f"<p>Exported {when:%Y-%m-%d %H:%M:%S} UTC by Telegram-Archive {_esc(version)}.</p>")
+    lines.append(f"<p>Exported {when:%Y-%m-%d %H:%M:%S} UTC by Archive-TG {_esc(version)}.</p>")
     if filters:
         bits = [f"{_esc(key)}: {_esc(value)}" for key, value in filters.items() if value]
         lines.append(
