@@ -1,11 +1,11 @@
 # Development
 
-This page explains how to send a change to Telegram-Archive: the two project rules, local setup, and what a pull request needs before it can merge. The project is licensed GPL-3.0-or-later, and by contributing you agree to license your work under it. Changes arrive as pull requests against `main` from a fork.
+This page explains how to send a change to TG Archive: the two project rules, local setup, and what a pull request needs before it can merge. The project is licensed GPL-3.0-or-later, and by contributing you agree to license your work under it. Changes arrive as pull requests against `main` from a fork.
 
 ## Two rules that come first
 
 !!! warning "The archive rule"
-    Telegram-Archive is an archive. Nothing it has captured is deleted or overwritten. New state is recorded beside the old state, as a new row, a new column or a new file, and the viewer decides what to show.
+    TG Archive is an archive. Nothing it has captured is deleted or overwritten. New state is recorded beside the old state, as a new row, a new column or a new file, and the viewer decides what to show.
 
     - Edited messages keep their earlier versions. Deleted messages stay in soft mode. Removed reactions, old avatars and every avatar change are kept.
     - Chat and user metadata, such as titles, usernames and participant counts, still overwrite in place. This is known debt. New code must not copy it.
@@ -34,8 +34,8 @@ This page explains how to send a change to Telegram-Archive: the two project rul
 You need [uv](https://docs.astral.sh/uv/) and Python 3.14 or newer.
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/Telegram-Archive.git
-cd Telegram-Archive
+git clone https://github.com/YOUR_USERNAME/TG-Archive.git
+cd TG-Archive
 uv sync --locked --extra dev
 source .venv/bin/activate
 pre-commit install
@@ -181,7 +181,7 @@ A data fix that cannot be a migration goes in `scripts/` as a data migration scr
 
 ## Build the docs locally
 
-The site is built with [Zensical](https://zensical.org/) and published at <https://geiserx.github.io/Telegram-Archive>.
+The site is built with [Zensical](https://zensical.org/) and published at <https://geiserx.github.io/TG-Archive>.
 
 ```bash
 pip install -r docs/requirements-docs.txt
@@ -261,4 +261,4 @@ Remove names, chat titles and deployment details from logs before you paste them
 
 Before you request a feature, check the [roadmap](roadmap/index.md).
 
-Never report a security problem in a public issue. Use [GitHub Security Advisories](https://github.com/GeiserX/Telegram-Archive/security/advisories/new), or the email address in the [security policy](https://github.com/GeiserX/Telegram-Archive/blob/main/SECURITY.md). Only the latest release receives fixes.
+Never report a security problem in a public issue. Use [GitHub Security Advisories](https://github.com/GeiserX/TG-Archive/security/advisories/new), or the email address in the [security policy](https://github.com/GeiserX/TG-Archive/blob/main/SECURITY.md). Only the latest release receives fixes.

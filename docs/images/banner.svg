@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="Telegram Archive"><clipPath id="k"><rect width="1200" height="300" rx="18"/></clipPath><rect width="1200" height="300" rx="18" fill="#0E1621"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="TG Archive"><clipPath id="k"><rect width="1200" height="300" rx="18"/></clipPath><rect width="1200" height="300" rx="18" fill="#0E1621"/>
   <g clip-path="url(#k)">
     <path d="M760 0 L1200 0 L1200 300 L660 300 Z" fill="#070C12"/>
     <path d="M760 0 L660 300" stroke="#2DD4BF" stroke-width="14" stroke-opacity="0.18"/>
@@ -13,7 +13,7 @@
 
     </g>
   </g>
-  <text x="80" y="142" font-family="-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif" font-size="58" font-weight="800" fill="#F2F6FA" letter-spacing="-1.5">Telegram Archive</text>
+  <text x="80" y="142" font-family="-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif" font-size="58" font-weight="800" fill="#F2F6FA" letter-spacing="-1.5">TG Archive</text>
   <rect x="84" y="164" width="64" height="5" rx="2.5" fill="#2DD4BF"/>
   <text x="84" y="208" font-family="-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif" font-size="21" fill="#8FA3B5">Own your history. Messages, media, forever.</text>
 </svg>
