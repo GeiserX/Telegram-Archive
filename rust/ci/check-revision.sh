@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Test status on disposable databases and compare the viewer marker offline.
+set -euo pipefail
+cli=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+test -x "$cli"
+socket=$(mktemp -d /tmp/ta-meta.XXXXXXXX)
+unset PGHOSTADDR PGSERVICE PGSERVICEFILE PGOPTIONS PGPASSWORD PGSSLMODE
+export PGHOST="$socket" PGUSER=fixture PGPORT=5432 PGDATABASE=postgres PGPASSFILE="$socket/unused"
+cleanup() {
+    if [[ -e "$socket/pg/postmaster.pid" ]]; then
+        pg_ctl -D "$socket/pg" -m fast -w stop || return 1
+    fi
+    rm -r -- "$socket"
+}
+trap cleanup EXIT
+initdb -D "$socket/pg" -U fixture -A trust --no-locale -E UTF8 >/dev/null
+pg_ctl -D "$socket/pg" -l "$socket/log" -o "-h '' -k $socket" -w start
+test -z "$(psql -XAtc 'show listen_addresses')"
+createdb stamps
+export PGDATABASE=stamps
+mkdir "$socket/archive"
+cd "$socket"
+query(){
+  env -i PATH=/bin:/usr/bin BACKUP_PATH="$socket/archive" TA_CONTAINER_MIGRATE=1 DATABASE_URL="postgresql://fixture@/stamps?host=$socket" "$cli" "$@"
+}
+check(){
+  result=$(query migrate --status)
+  echo "Status $result"
+  test "$result" = "$1"
+}
+check unstamped
+test "$(psql -XAtc "SELECT count(*) FROM pg_tables WHERE schemaname='public'")" = 0
+psql -X -v ON_ERROR_STOP=1 -c "CREATE TABLE alembic_version(version_num VARCHAR(32) PRIMARY KEY); INSERT INTO alembic_version VALUES ('043')"
+check 043
+test "$(psql -XAtc 'SELECT version_num FROM alembic_version')" = 043
+psql -X -v ON_ERROR_STOP=1 -c "UPDATE alembic_version SET version_num='044'"
+check "044 (head)"
+test "$(psql -XAtc "SELECT count(*) FROM pg_tables WHERE schemaname='public'")" = 1
+test -z "$(find archive -mindepth 1 -print -quit)"
+pg_ctl -D "$socket/pg" -m fast -w stop
+printf '{"kind":"postgres","host":"%s","port":5432,"database":"stamps","revision":"044"}\n' "$socket" >archive/.telegram-archive-database.json
+query viewer config check --strict
+printf '{"kind":"postgres","host":"%s","port":5432,"database":"other","revision":"044"}\n' "$socket" >archive/.telegram-archive-database.json
+if query viewer config check --strict >out 2>&1;then exit 1; fi
+grep -F 'locations or revisions differ' out
+echo "offline comparison passed with database stopped"
