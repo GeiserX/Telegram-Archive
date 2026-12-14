@@ -1,0 +1,1 @@
+- Build and test both native images for amd64 and arm64 with isolated candidate tags.
