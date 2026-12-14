@@ -284,7 +284,7 @@ async fn extract(source: &Path) -> Option<Vec<u8>> {
                 "-frames:v",
                 "1",
                 "-vf",
-                "scale=320:320:force_original_aspect_ratio=decrease",
+                "scale=trunc(iw*sar):ih,setsar=1,scale=320:320:force_original_aspect_ratio=decrease",
                 "-f",
                 "image2pipe",
                 "-vcodec",
@@ -475,5 +475,35 @@ mod tests {
         let frame = extract(&source).await.unwrap();
         let img = image::load_from_memory(&frame).unwrap();
         assert_eq!((img.width(), img.height()), (320, 160));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local ffmpeg binary"]
+    async fn anamorphic_video_keeps_display_aspect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("anamorphic.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=blue:s=720x576:d=0.2",
+                "-vf",
+                "setsar=64/45",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&source)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        let frame = extract(&source).await.unwrap();
+        let img = image::load_from_memory(&frame).unwrap();
+        // 720x576 at 64:45 displays as 1024x576 (16:9), so it fits as 320x180.
+        assert_eq!((img.width(), img.height()), (320, 180));
     }
 }
