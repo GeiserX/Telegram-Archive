@@ -3,6 +3,9 @@
 # Run on a native Linux runner with the locally built BACKUP and VIEWER tags.
 set -euo pipefail
 shopt -s inherit_errexit
+# Name the failing check: the log otherwise ends at the last command that printed.
+set -E
+trap 'echo "smoke.sh:$LINENO: check failed: $BASH_COMMAND" >&2' ERR
 : "${BACKUP:?}" "${VIEWER:?}"
 [[ $# == 0 || ( $# == 1 && $1 == --rollback ) ]]
 
@@ -74,7 +77,11 @@ docker image inspect "$VIEWER" | jq -e '.[0].Config |
 # backup image has the demo generator and a session folder.
 binary=$(run --entrypoint sha256sum "$BACKUP" /usr/local/bin/telegram-archive)
 [[ $(run --entrypoint sha256sum "$VIEWER" /usr/local/bin/telegram-archive) == "$binary" ]]
-[[ $(run "$VIEWER" --version) == "$(run "$BACKUP" --version)" ]]
+# Command substitution inside [[ ]] hides a failed command, so read each
+# version first: two identical error exits must not count as a match.
+version=$(run "$BACKUP" --version)
+[[ $version =~ ^telegram-archive\ [0-9] ]]
+[[ $(run "$VIEWER" --version) == "$version" ]]
 # The 9.x program names link to each image's wrapper. Neither image has Python.
 docker run --rm --network none --entrypoint sh "$VIEWER" -ec '
 for name in generate-dummy-db telegram-archive-viewer; do
