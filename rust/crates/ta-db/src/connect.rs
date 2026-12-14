@@ -70,6 +70,7 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
             if rest.starts_with("//") =>
         {
             let opts = postgres_options(url)?.disable_statement_logging();
+            let target = postgres_target(&opts);
             PgPoolOptions::new()
                 .max_connections(15)
                 .after_connect(|conn, _| {
@@ -81,7 +82,7 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
                 .connect_with(opts)
                 .await
                 .map(Database::Postgres)
-                .map_err(|_| Error::Open)
+                .map_err(|error| open_failed(target, sqlx_cause(&error)))
         }
         _ => Err(Error::InvalidUrl),
     }?;
@@ -130,12 +131,14 @@ async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
         }
     }
     if !memory {
-        let filename = std::path::absolute(options.get_filename()).map_err(|_| Error::Open)?;
+        let filename = std::path::absolute(options.get_filename())
+            .map_err(|error| open_failed(options.get_filename().display(), error))?;
         options = options.filename(filename);
     }
     if !memory && create {
         if let Some(parent) = options.get_filename().parent() {
-            std::fs::create_dir_all(parent).map_err(|_| Error::Open)?;
+            std::fs::create_dir_all(parent)
+                .map_err(|error| open_failed(options.get_filename().display(), error))?;
         }
         options = options.create_if_missing(true);
     }
@@ -147,10 +150,41 @@ async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
             .idle_timeout(None)
             .max_lifetime(None);
     }
+    let target = options.get_filename().display().to_string();
     pool.connect_with(options)
         .await
         .map(Database::Sqlite)
-        .map_err(|_| Error::Open)
+        .map_err(|error| open_failed(target, sqlx_cause(&error)))
+}
+
+fn open_failed(target: impl ToString, cause: impl ToString) -> Error {
+    Error::Open {
+        target: target.to_string(),
+        cause: cause.to_string(),
+    }
+}
+
+/// The driver's own words. A database error keeps only its message, so no
+/// error wrapper can echo connection details.
+fn sqlx_cause(error: &sqlx::Error) -> String {
+    match error {
+        sqlx::Error::Database(e) => e.message().to_owned(),
+        e => e.to_string(),
+    }
+}
+
+/// Name a server without its password or query string.
+fn postgres_target(opts: &PgConnectOptions) -> String {
+    let host = match opts.get_socket() {
+        Some(socket) => socket.display().to_string(),
+        None => opts.get_host().to_owned(),
+    };
+    format!(
+        "{}@{host}:{}/{}",
+        opts.get_username(),
+        opts.get_port(),
+        opts.get_database().unwrap_or_default()
+    )
 }
 
 pub(crate) fn sqlite_target(rest: &str) -> &str {
@@ -162,6 +196,34 @@ pub(crate) fn sqlite_target(rest: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_sqlite_open_error_names_the_path_and_the_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory cannot be opened as a database file.
+        let path = dir.path().join("archive dir");
+        std::fs::create_dir(&path).unwrap();
+        let url = format!("{}?mode=rw", crate::sqlite_url(&path).unwrap());
+        let message = connect(&url).await.unwrap_err().to_string();
+        let shown = std::path::absolute(&path).unwrap();
+        assert!(message.contains(&shown.display().to_string()), "{message}");
+        assert!(
+            message.contains("unable to open database file"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_postgres_open_error_never_shows_the_password() {
+        // Port 1 refuses the connection without any server.
+        let url = "postgresql://archive:pw-not-real@127.0.0.1:1/archive?password=pw-not-real";
+        let message = connect(url).await.unwrap_err().to_string();
+        assert!(
+            message.contains("archive@127.0.0.1:1/archive:"),
+            "{message}"
+        );
+        assert!(!message.contains("pw-not-real"), "{message}");
+    }
 
     #[test]
     fn timeout_is_positive_and_fits_sqlite() {

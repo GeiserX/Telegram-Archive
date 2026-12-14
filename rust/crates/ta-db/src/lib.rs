@@ -56,8 +56,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("invalid archive database URL")]
     InvalidUrl,
-    #[error("could not open archive database")]
-    Open,
+    /// `target` is the plain SQLite path, or the PostgreSQL
+    /// `user@host:port/database`, never its password or query string.
+    #[error("could not open archive database {target}: {cause}")]
+    Open { target: String, cause: String },
     #[error("archive database operation failed")]
     Sql,
     #[error("unsupported or ambiguous Alembic revision")]
