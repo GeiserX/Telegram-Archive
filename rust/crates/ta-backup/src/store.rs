@@ -996,7 +996,11 @@ impl Tx {
             );
         }
         // A whole-microsecond change carries its own watermark in history.
-        if !changed || remainder != 0 {
+        // A backup page sees an empty snapshot for most messages. As in 9.x,
+        // it adds no stamp unless the message has reactions or one already.
+        let stamp =
+            watermark.is_some() || source == "listener" || !prior.is_empty() || !desired.is_empty();
+        if stamp && (!changed || remainder != 0) {
             let value = encode_receipt(at);
             // Also guard against a missing parent on the metadata write.
             match self {
