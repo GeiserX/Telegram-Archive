@@ -396,31 +396,59 @@ async fn media_repairs_are_scoped_and_require_a_visible_root() {
     pool.close().await;
 }
 
+/// Hold the account store of the default session the way a running capture
+/// process does, without any Telegram login.
+#[cfg(unix)]
+fn hold_default_store(root: &Path) -> fs::File {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let store = root.join("session/telegram_backup");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&store)
+        .unwrap();
+    let mut files = fs::OpenOptions::new();
+    files.read(true).write(true).create(true).mode(0o600);
+    files.open(store.join("session.sqlite")).unwrap();
+    let marker = files.open(store.join("ta-telegram-sqlx-v1")).unwrap();
+    marker.try_lock().unwrap();
+    marker
+}
+
+// 9.x #716: backfill-topics takes the store before it resets the cursor, so
+// a run refused by its settings or beside a running backup changes nothing.
+#[cfg(unix)]
 #[tokio::test]
-async fn backfill_resets_only_the_requested_chat_before_credential_validation() {
+async fn backfill_refused_by_settings_or_a_held_store_changes_nothing() {
     let f = Fixture::new();
     f.migrate();
     let pool = f.db().await;
     sqlx::raw_sql(
         "INSERT INTO chats(id,ref,type,last_synced_message_id) VALUES
-        (8,'first','private',12),(9,'second','private',21);
-        INSERT INTO metadata(key,value) VALUES ('cached_stats','{\"chats\":2,\"messages\":33}');",
+        (8,'first','private',12),(9,'second','private',21);",
     )
     .execute(&pool)
     .await
     .unwrap();
-    assert!(f.run(&["stats"], 0).contains("Total messages:     33"));
-    assert!(
-        f.run(&["backfill-topics", "-c", "99"], 1)
-            .contains("not in the archive")
-    );
     let (_, err) = invoke(f.command().args(["backfill-topics", "-c", "8"]), 1);
     assert!(err.contains("missing required Telegram credentials"));
+    let held = hold_default_store(f.0.path());
+    let (_, err) = invoke(
+        f.command()
+            .env("TELEGRAM_API_ID", "1")
+            .env("TELEGRAM_API_HASH", "test-value")
+            .env("TELEGRAM_PHONE", "00001")
+            .args(["backfill-topics", "-c", "8"]),
+        1,
+    );
+    assert!(err.contains("could not resume"), "{err}");
+    assert!(!err.contains("test-value"));
+    drop(held);
     let ids: Vec<i64> = sqlx::query_scalar("SELECT last_synced_message_id FROM chats ORDER BY id")
         .fetch_all(&pool)
         .await
         .unwrap();
-    assert_eq!(ids, [0, 21]);
+    assert_eq!(ids, [12, 21]);
     pool.close().await;
 }
 

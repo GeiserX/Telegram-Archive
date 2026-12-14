@@ -67,8 +67,12 @@ pub trait Handlers {
     async fn migrate(&mut self, _env: &Environment) -> Result {
         unavailable()
     }
-    /// Commit the cursor reset and return the number of matching chat rows.
-    async fn reset_chat_sync_cursor(&mut self, _env: &Environment, _chat_id: i64) -> Result<u64> {
+    /// Re-sweep one chat text-only. Take the store of every configured
+    /// account first, then reset the chat's cursor and run the backup with
+    /// those accounts. Return `false`, after resetting nothing, when the chat
+    /// is not in the archive. A run refused because a store is held changes
+    /// nothing.
+    async fn backfill_topics(&mut self, _ctx: Context<'_>, _chat_id: i64) -> Result<bool> {
         unavailable()
     }
     /// Called before a one-shot backup or scheduler starts.

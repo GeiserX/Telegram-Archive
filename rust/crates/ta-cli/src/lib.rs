@@ -26,17 +26,8 @@ impl Handlers for Commands {
         with_db(env, async |db| db.migrate().await.map_err(db_error)).await
     }
 
-    async fn reset_chat_sync_cursor(
-        &mut self,
-        env: &Environment,
-        chat_id: i64,
-    ) -> HandlerResult<u64> {
-        with_db(env, async |db| {
-            ta_import_store::reset_chat_sync_cursor(db, chat_id)
-                .await
-                .map_err(|_| Failure::failed("Could not reset the chat cursor."))
-        })
-        .await
+    async fn backfill_topics(&mut self, ctx: Context<'_>, chat_id: i64) -> HandlerResult<bool> {
+        runtime::backfill_topics(ctx, chat_id).await
     }
 
     async fn migrate_shared_media(&mut self, ctx: Context<'_>) -> HandlerResult {

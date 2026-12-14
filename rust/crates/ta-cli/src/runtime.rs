@@ -95,15 +95,54 @@ pub async fn backup_account(
 }
 
 pub async fn backup(ctx: Context<'_>) -> HandlerResult {
+    sweep_accounts(ctx, None).await.map(drop)
+}
+
+/// Hold every account's store, then reset the chat's cursor and sweep with
+/// the same clients. A store another process holds refuses the run before
+/// the reset, as 9.x does since #716.
+pub async fn backfill_topics(ctx: Context<'_>, chat_id: i64) -> HandlerResult<bool> {
+    sweep_accounts(ctx, Some(chat_id)).await
+}
+
+async fn sweep_accounts(ctx: Context<'_>, topic: Option<i64>) -> HandlerResult<bool> {
     with_db(ctx.env, async |db| {
         check_schema(db).await?;
+        let mut held = Vec::new();
+        if let Some(chat_id) = topic {
+            for account in &ctx.config.accounts {
+                let i = account.index;
+                match resume(ctx.config, i).await {
+                    Ok(client) => held.push(Some(client)),
+                    Err(_) => {
+                        writeln!(ctx.err, "Account {i}: could not resume an authorized Telegram account.")?;
+                        shutdown_all(held).await;
+                        return Err(Failure::Reported);
+                    }
+                }
+            }
+            let reset = ta_import_store::reset_chat_sync_cursor(db, chat_id).await;
+            if !matches!(reset, Ok(rows) if rows > 0) {
+                shutdown_all(held).await;
+                return match reset {
+                    Ok(_) => Ok(false),
+                    Err(_) => Err(Failure::failed("Could not reset the chat cursor.")),
+                };
+            }
+        }
         let mut failed = false;
-        for account in &ctx.config.accounts {
+        for (n, account) in ctx.config.accounts.iter().enumerate() {
             let i = account.index;
-            let Ok(client) = resume(ctx.config, i).await else {
-                writeln!(ctx.err, "Account {i}: could not resume an authorized Telegram account.")?;
-                failed = true;
-                continue;
+            let client = match held.get_mut(n).and_then(Option::take) {
+                Some(client) => client,
+                None => match resume(ctx.config, i).await {
+                    Ok(client) => client,
+                    Err(_) => {
+                        writeln!(ctx.err, "Account {i}: could not resume an authorized Telegram account.")?;
+                        failed = true;
+                        continue;
+                    }
+                },
             };
             let scope = ctx.config.for_account(i).expect("configured index");
             let result = crate::media::sweep(db.clone(), &client, scope).await;
@@ -128,9 +167,15 @@ pub async fn backup(ctx: Context<'_>) -> HandlerResult {
                 }
             }
         }
-        if failed { Err(Failure::Reported) } else { Ok(()) }
+        if failed { Err(Failure::Reported) } else { Ok(true) }
     })
     .await
+}
+
+async fn shutdown_all(clients: Vec<Option<Client>>) {
+    for client in clients.into_iter().flatten() {
+        let _ = client.shutdown().await;
+    }
 }
 
 pub async fn schedule(ctx: Context<'_>) -> HandlerResult {

@@ -1,0 +1,1 @@
+- Take every account's session store before `backfill-topics` resets the chat cursor, so a refused run changes nothing.

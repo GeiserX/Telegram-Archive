@@ -143,6 +143,7 @@ fn config_failure(cmd: &Command, error: ConfigError) -> Failure {
         Command::Status { .. } => "Status failed",
         Command::ListChats => "List chats failed",
         Command::FillGaps { .. } => "Gap-fill failed",
+        Command::BackfillTopics { .. } => "Topic backfill failed",
         Command::Import(_) => "Import failed",
         Command::ReclassifyRoundVideos { .. } => "Reclassification failed",
         _ => "Configuration error",
@@ -198,7 +199,7 @@ fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Resul
 }
 
 async fn dispatch(
-    mut cmd: Command,
+    cmd: Command,
     env: &Environment,
     handlers: &mut impl Handlers,
     out: &mut dyn Write,
@@ -219,21 +220,10 @@ async fn dispatch(
         }
         writeln!(err, "{message}")?;
     }
-    if let Command::BackfillTopics { chat_id } = cmd {
-        // The reset commits even if configuration or capture later fails.
-        if handlers
-            .reset_chat_sync_cursor(env, narrow(&chat_id)?)
-            .await?
-            == 0
-        {
-            writeln!(
-                out,
-                "That chat is not in the archive yet — import or back it up first."
-            )?;
-            return Err(Failure::Reported);
-        }
-        cmd = Command::Backup;
-    }
+    let topic = match &cmd {
+        Command::BackfillTopics { chat_id } => Some(narrow(chat_id)?),
+        _ => None,
+    };
     let mut config = match Config::from_map(env.values()) {
         Ok(config) => config,
         Err(e @ ConfigError::Invalid { .. }) if matches!(cmd, Command::Config) => {
@@ -256,6 +246,7 @@ async fn dispatch(
         cmd,
         Command::Auth { .. }
             | Command::Backup
+            | Command::BackfillTopics { .. }
             | Command::Schedule
             | Command::Listener
             | Command::FillGaps { .. }
@@ -267,7 +258,10 @@ async fn dispatch(
             .map_err(|e| config_failure(&cmd, e))?;
     }
     diagnostics(&config, &cmd, err)?;
-    if matches!(cmd, Command::Backup | Command::Schedule) {
+    if matches!(
+        cmd,
+        Command::Backup | Command::BackfillTopics { .. } | Command::Schedule
+    ) {
         handlers
             .migrate_shared_media(Context {
                 config: &config,
@@ -276,6 +270,25 @@ async fn dispatch(
                 err,
             })
             .await?;
+    }
+    if let Some(chat_id) = topic {
+        // The handler takes every account's store before it resets the
+        // cursor, so a run refused here or beside another process changes
+        // nothing.
+        let ctx = Context {
+            config: &config,
+            env,
+            out: &mut *out,
+            err,
+        };
+        if !handlers.backfill_topics(ctx, chat_id).await? {
+            writeln!(
+                out,
+                "That chat is not in the archive yet — import or back it up first."
+            )?;
+            return Err(Failure::Reported);
+        }
+        return Ok(());
     }
     let ctx = Context {
         config: &config,
@@ -346,8 +359,7 @@ async fn dispatch(
             }
             handlers.export_chat(ctx, args, window, html).await
         }
-        Command::Migrate | Command::BackfillTopics { .. } => {
-            unreachable!("handled before configuration")
-        }
+        Command::Migrate => unreachable!("handled before configuration"),
+        Command::BackfillTopics { .. } => unreachable!("handled before this match"),
     }
 }
