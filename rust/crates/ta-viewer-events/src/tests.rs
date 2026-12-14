@@ -194,7 +194,11 @@ async fn scoped_upsert_owner_delete_and_prune() {
         .unwrap();
     next.prune(&app, 500).await;
     assert!(next.current(&app, &second).await.unwrap());
+    // A 403 is a refused request (a VAPID or clock problem on our side, or a
+    // provider rule), not proof the device unsubscribed: keep the channel.
     next.prune(&app, 403).await;
+    assert!(next.current(&app, &second).await.unwrap());
+    next.prune(&app, 404).await;
     assert!(!next.current(&app, &second).await.unwrap());
     request(&app, Some(user("reader")), SUB, &data.to_string()).await;
     assert_eq!(

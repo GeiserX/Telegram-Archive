@@ -375,8 +375,11 @@ impl Subscription {
             && app.resolve(&chat.chat_ref).await?.as_ref() == Some(chat))
     }
 
+    // Only 404 and 410 say the subscription is gone. A 403 answers a request
+    // the push service refused, often for our own VAPID or clock state, and
+    // deleting on it would silently drop every device of that service.
     pub async fn prune(&self, app: &App, status: u16) {
-        if matches!(status, 403 | 404 | 410) {
+        if matches!(status, 404 | 410) {
             let _ = query!(&app.db,fetch_optional,(i32,),
                 "DELETE FROM push_subscriptions WHERE id=$1 AND endpoint=$2 AND p256dh=$3 AND auth=$4
                  AND username IS NOT DISTINCT FROM $5 RETURNING id",self.id,&self.endpoint,&self.p256dh,&self.auth,&self.username);
