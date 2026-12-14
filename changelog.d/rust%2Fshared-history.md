@@ -1,0 +1,1 @@
+- Keep deferred downloads recoverable after incomplete history sweeps.

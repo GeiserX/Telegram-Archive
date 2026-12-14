@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{
-    Archive, Database, Document, Error, Folder, ForumTopic, HistoryMetadata, MediaMetadata,
-    Message, Prepared, Result, SenderProfile, SharedDialog, SharedKind, User,
+    Archive, Database, Error, Folder, ForumTopic, Prepared, Result, SenderProfile, SharedDialog,
+    SharedKind, User,
 };
-use crate::{formatting::archive_json, media::FileRecord};
+use crate::{formatting::archive_json, media::Download};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{NaiveDateTime as Time, Timelike};
 use serde_json::{Value, json};
@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// SQLAlchemy's SQLite DATETIME codec always includes six fractional digits.
 /// Keep native timestamp binds on PostgreSQL.
-struct Stamp(Time);
+pub struct Stamp(pub Time);
 impl<DB: sqlx::Database> Type<DB> for Stamp
 where
     Time: Type<DB>,
@@ -107,32 +107,16 @@ impl CurrentMedia {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Origin<'a> {
-    Live(Option<&'a HistoryMetadata>),
+pub(super) enum Origin {
+    Live,
     New,
-    /// The history receipt orders poll and preview snapshots.
-    Backup(Option<&'a HistoryMetadata>, Time),
+    Backup,
 }
 
 pub(super) enum Edit {
     Missing,
     Existing,
-    Replaced,
-    /// A live edit added the first attachment. Its row waits for the file.
-    Added,
-    /// The current row already names this file but has no bytes yet.
-    Pending,
-}
-
-fn document_metadata(doc: &Document) -> Result<MediaMetadata> {
-    Ok(MediaMetadata {
-        kind: "document",
-        file_id: Some(doc.id),
-        size: Some(i64::try_from(doc.size).map_err(|_| Error::Invalid)?),
-        mime: Some(doc.mime_type.clone()),
-        ..Default::default()
-    })
+    Attachment,
 }
 
 struct Version<'a> {
@@ -347,11 +331,11 @@ impl Tx {
             fields.and_then(|f| f.top),fields.and_then(|f| f.quote.as_deref()),fields.and_then(|f| f.forward_from));
         if inserted == 0 {
             let origin = if source == "backup" {
-                Origin::Backup(fields, item.observed_at)
+                Origin::Backup
             } else {
                 Origin::New
             };
-            self.edit(a, chat, m, &item.raw, now, origin).await?;
+            self.edit(a, chat, item, now, origin).await?;
             if let Some(f) = fields {
                 run!(self,"UPDATE messages SET sender_name=COALESCE(NULLIF(sender_name,''),NULLIF($4,'')),
                     sender_id=COALESCE(sender_id,$5), reply_to_msg_id=COALESCE(reply_to_msg_id,$6),
@@ -379,42 +363,8 @@ impl Tx {
                 );
             }
         }
-        if let Some(media) = fields.and_then(|f| f.media.as_ref()) {
-            self.save_media(a, chat, m.id, media, item.file.as_ref(), now)
-                .await?;
-        } else if let Some(file) = &item.file {
-            self.save_file(a, chat, m, file, now).await?;
-        } else if source == "backup"
-            && let Some(doc) = &m.document
-        {
-            // History can overlap a live insert. Keep the retry visible even
-            // when the dialog metadata has no attachment fields.
-            let pending = document_metadata(doc)?;
-            self.save_media(a, chat, m.id, &pending, None, now).await?;
-            run!(self,"UPDATE media SET download_attempts=1 WHERE account_id=$1 AND chat_id=$2
-                AND message_id=$3 AND telegram_file_id=$4 AND downloaded=0 AND COALESCE(download_attempts,0)=0",
-                a,chat,m.id,doc.id.to_string());
-        }
+        self.save_media(a, chat, item, now).await?;
         Ok(inserted != 0)
-    }
-
-    pub(super) async fn save_file(
-        &mut self,
-        a: i32,
-        chat: i64,
-        m: &Message,
-        file: &FileRecord,
-        now: Time,
-    ) -> Result<()> {
-        let doc = m.document.as_ref().ok_or(Error::Invalid)?;
-        let media = MediaMetadata {
-            kind: "document",
-            file_id: Some(doc.id),
-            mime: Some(doc.mime_type.clone()),
-            ..Default::default()
-        };
-        self.save_media(a, chat, m.id, &media, Some(file), now)
-            .await
     }
 
     async fn current_media(
@@ -424,16 +374,9 @@ impl Tx {
         message: i64,
     ) -> Result<Option<CurrentMedia>> {
         type Row = (String, Option<String>, Option<String>, Option<String>, i32);
-        let row: Option<Row> = rows!(
-            self,
-            fetch_optional,
-            "SELECT id,type,telegram_file_id,file_name,COALESCE(downloaded,0) FROM media
-            WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
-            ORDER BY downloaded DESC,id LIMIT 1",
-            a,
-            chat,
-            message
-        );
+        let row:Option<Row> = rows!(self,fetch_optional,
+            "SELECT id,type,telegram_file_id,file_name,COALESCE(downloaded,0) FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
+            ORDER BY downloaded DESC,id LIMIT 1",a,chat,message);
         Ok(row.map(|(id, kind, file, name, downloaded)| CurrentMedia {
             id,
             kind,
@@ -448,11 +391,18 @@ impl Tx {
         &mut self,
         a: i32,
         chat: i64,
-        message: i64,
-        media: &MediaMetadata,
-        file: Option<&FileRecord>,
+        item: &Prepared,
         now: Time,
     ) -> Result<()> {
+        let Some(media) = &item.media else {
+            return Ok(());
+        };
+        let message = item.message.id;
+        let (file, missing, observed) = match &item.download {
+            Download::Stored(file) => (Some(file), None, 1_i32),
+            Download::Pending(path) => (None, path.as_ref().and_then(|p| p.still_missing()), 1),
+            Download::Deferred => (None, None, 0),
+        };
         let file_id = media.file_id.map(|id| id.to_string());
         let kind = media.kind;
         let id = match self.current_media(a, chat, message).await? {
@@ -470,7 +420,7 @@ impl Tx {
                     if let Some((id, downloaded)) = prior {
                         if downloaded == 0 {
                             run!(self,"UPDATE media_versions SET file_path=$3,file_name=$4,file_size=$5,
-                                content_hash=$6,downloaded=1,download_date=$7,mime_type=COALESCE($8,mime_type),
+                                content_hash=$6,downloaded=1,skip_reason=NULL,download_date=$7,mime_type=COALESCE($8,mime_type),
                                 width=COALESCE($9,width),height=COALESCE($10,height),duration=COALESCE($11,duration)
                                 WHERE account_id=$1 AND id=$2 AND downloaded=0",
                                 a,id,path,&file.name,file.size,&file.hash,Stamp(now),&media.mime,
@@ -512,28 +462,36 @@ impl Tx {
         let path = file
             .map(|f| f.path.to_str().ok_or(Error::Storage))
             .transpose()?;
+        // Initial capture does not spend a pending-pass attempt. A failed
+        // read may demote only the missing path it actually inspected.
         let affected=run!(self,"INSERT INTO media(account_id,id,chat_id,message_id,type,file_path,file_name,file_size,mime_type,
             content_hash,downloaded,download_date,created_at,telegram_file_id,width,height,duration,skip_reason)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
             ON CONFLICT(account_id,id) DO UPDATE SET type=excluded.type,
             file_path=COALESCE(excluded.file_path,media.file_path),
-            file_name=COALESCE(excluded.file_name,media.file_name),
-            file_size=COALESCE(excluded.file_size,media.file_size),
+            file_name=CASE WHEN media.file_path IS NOT NULL AND excluded.downloaded=0 THEN media.file_name
+                ELSE COALESCE(excluded.file_name,media.file_name) END,
+            file_size=CASE WHEN media.downloaded=1 AND excluded.downloaded=0 THEN media.file_size
+                ELSE COALESCE(excluded.file_size,media.file_size) END,
             mime_type=COALESCE(excluded.mime_type,media.mime_type),
             width=COALESCE(excluded.width,media.width),height=COALESCE(excluded.height,media.height),
             duration=COALESCE(excluded.duration,media.duration),
             content_hash=COALESCE(excluded.content_hash,media.content_hash),
-            downloaded=CASE WHEN excluded.downloaded=1 THEN 1 ELSE media.downloaded END,
+            downloaded=CASE WHEN excluded.downloaded=1 THEN 1 WHEN media.file_path=$19 THEN 0 ELSE media.downloaded END,
             download_date=CASE WHEN media.downloaded=1 AND media.content_hash=excluded.content_hash
                 AND media.file_path=excluded.file_path THEN COALESCE(media.download_date,excluded.download_date)
                 ELSE COALESCE(excluded.download_date,media.download_date) END,
-            skip_reason=excluded.skip_reason,telegram_file_id=COALESCE(excluded.telegram_file_id,media.telegram_file_id)
+            skip_reason=CASE WHEN $20=1 OR media.downloaded=1 THEN NULL
+                ELSE COALESCE(excluded.skip_reason,media.skip_reason) END,
+            telegram_file_id=CASE WHEN media.downloaded=1 AND excluded.downloaded=0
+                THEN COALESCE(NULLIF(media.telegram_file_id,''),excluded.telegram_file_id)
+                ELSE COALESCE(excluded.telegram_file_id,media.telegram_file_id) END
             WHERE media.chat_id=excluded.chat_id AND media.message_id=excluded.message_id
             AND (media.telegram_file_id=excluded.telegram_file_id OR NULLIF(media.telegram_file_id,'') IS NULL
                  OR (media.type='webpage' AND excluded.type='webpage'))",
             a,id,chat,message,kind,path,file.map(|f|f.name.as_str()).or(media.name.as_deref()),
             file.map(|f|f.size).or(media.size),&media.mime,file.map(|f|&f.hash),i32::from(file.is_some()),
-            file.map(|_|Stamp(now)),Stamp(now),file_id,media.width,media.height,media.duration,media.skip_reason);
+            file.map(|_|Stamp(now)),Stamp(now),file_id,media.width,media.height,media.duration,media.skip_reason,missing,observed);
         if affected != 1 {
             return Err(Error::Database);
         }
@@ -691,11 +649,12 @@ impl Tx {
         &mut self,
         a: i32,
         chat: i64,
-        m: &Message,
-        raw: &Value,
+        item: &Prepared,
         now: Time,
-        origin: Origin<'_>,
+        origin: Origin,
     ) -> Result<Edit> {
+        let m = &item.message;
+        let raw = &item.raw;
         type StoredText = (
             Option<String>,
             Time,
@@ -718,14 +677,11 @@ impl Tx {
             Some(s) => serde_json::from_str(&s).map_err(|_| Error::Invalid)?,
             None => json!({}),
         };
-        let live = matches!(origin, Origin::Live(_));
-        let backup = matches!(origin, Origin::Backup(..));
-        let (fields, receipt) = match origin {
-            Origin::Backup(fields, at) => (fields, at),
-            Origin::Live(fields) => (fields, now),
-            Origin::New => (None, now),
-        };
-        let edit_hide = fields.is_some_and(|f| f.hidden);
+        let live = matches!(origin, Origin::Live);
+        let backup = matches!(origin, Origin::Backup);
+        let fields = item.metadata.as_ref();
+        let receipt = item.observed_at;
+        let edit_hide = item.metadata.as_ref().is_some_and(|f| f.hidden);
         let partial = raw["rich_message"]["part"] == true;
         let v = Version {
             account: a,
@@ -741,45 +697,33 @@ impl Tx {
             raw: &previous,
             source: if backup { "backup" } else { "listener" },
         };
-        let media = fields.and_then(|f| f.media.as_ref());
-        let evidence = m.edit_date.is_some()
-            && (m.edit_date > edited || (!edit_hide && m.edit_date == edited));
-        let mut outcome = Edit::Existing;
-        if let Some(id) = media
-            .and_then(|f| f.file_id)
-            .or_else(|| m.document.as_ref().map(|d| d.id))
+        let media = item.media.as_ref();
+        let replaced = if let Some(id) = media.and_then(|f| f.file_id)
+            && m.edit_date.is_some()
+            && (m.edit_date > edited || (!edit_hide && m.edit_date == edited))
+            && let Some(row) = self.current_media(a, chat, m.id).await?
+            && row.conflicts(media.map_or("document", |f| f.kind), &id.to_string())
         {
-            let kind = media.map_or("document", |f| f.kind);
-            let file = id.to_string();
-            match self.current_media(a, chat, m.id).await? {
-                Some(row) if evidence && row.conflicts(kind, &file) => {
-                    self.replace_document(&v, row, id, kind).await?;
-                    outcome = Edit::Replaced;
-                }
-                // Re-delivery retries the transfer. It adds no version.
-                Some(row)
-                    if live && !row.downloaded && row.file_id.as_deref() == Some(file.as_str()) =>
-                {
-                    outcome = Edit::Pending;
-                }
-                // No media version: there was no earlier file.
-                None if live => {
-                    let pending;
-                    let info = match (media, &m.document) {
-                        (Some(info), _) => info,
-                        (None, Some(doc)) => {
-                            pending = document_metadata(doc)?;
-                            &pending
-                        }
-                        (None, None) => return Err(Error::Invalid),
-                    };
-                    self.save_media(a, chat, m.id, info, None, now).await?;
-                    outcome = Edit::Added;
-                }
-                _ => {}
-            }
-        }
-        let replaced = matches!(outcome, Edit::Replaced);
+            self.replace_document(&v, row, id, media.map_or("document", |f| f.kind))
+                .await?;
+            true
+        } else {
+            false
+        };
+        let outcome = if replaced
+            || (live
+                && m.edit_date >= edited
+                && media.is_some()
+                && self.current_media(a, chat, m.id).await?.is_none_or(|row| {
+                    !row.downloaded
+                        && (!row.recorded
+                            || row.file_id
+                                == media.and_then(|f| f.file_id).map(|id| id.to_string()))
+                })) {
+            Edit::Attachment
+        } else {
+            Edit::Existing
+        };
         let same_text = old.as_deref() == Some(&m.text);
         let spans = previous
             .get("entities")
@@ -1182,6 +1126,26 @@ impl Archive {
             }
         }
         t.commit().await
+    }
+
+    // Only restore the path of the same confirmed file. A replacement
+    // must never put its bytes behind the previous version's links.
+    pub(super) async fn prior_file(
+        &self,
+        chat: i64,
+        message: i64,
+        file: i64,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let mut tx = Tx::begin(&self.db).await?;
+        let row: Option<(Option<String>, Option<String>, Option<String>)> = rows!(&mut tx, fetch_optional,
+            "SELECT telegram_file_id,file_path,content_hash FROM media
+             WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 ORDER BY downloaded DESC,id LIMIT 1",
+            self.account,chat,message);
+        tx.commit().await?;
+        Ok(match row {
+            Some((Some(id), Some(path), hash)) if id == file.to_string() => Some((path, hash)),
+            _ => None,
+        })
     }
 
     pub(super) async fn duplicate(&self, digest: &str) -> Result<Option<String>> {

@@ -34,9 +34,11 @@ struct Transport {
     starts: Vec<i64>,
     archived_only: bool,
     forum: bool,
+    folders_unavailable: bool,
     topic_calls: usize,
     pin_calls: usize,
     transfers: usize,
+    downloads: std::collections::VecDeque<Result<Vec<u8>>>,
     metadata: Option<ta_backup::HistoryMetadata>,
     formatting: ta_backup::Formatting,
 }
@@ -52,9 +54,11 @@ impl Transport {
             starts: vec![],
             archived_only: false,
             forum: false,
+            folders_unavailable: false,
             topic_calls: 0,
             pin_calls: 0,
             transfers: 0,
+            downloads: Default::default(),
             metadata: None,
             formatting: ta_backup::Formatting::default(),
         }
@@ -62,11 +66,11 @@ impl Transport {
 }
 
 impl Client for Transport {
-    fn take_metadata(&mut self) -> Option<ta_backup::HistoryMetadata> {
-        self.metadata.take()
-    }
     fn history_observed_at(&self) -> NaiveDateTime {
         self.received
+    }
+    fn take_metadata(&mut self) -> Option<ta_backup::HistoryMetadata> {
+        self.metadata.take()
     }
     fn formatting(&self, _: &Message) -> ta_backup::Formatting {
         self.formatting.clone()
@@ -99,6 +103,9 @@ impl Client for Transport {
     }
     async fn download(&mut self, _: i64, _: i64, _: &Document) -> Result<Vec<u8>> {
         self.transfers += 1;
+        if let Some(result) = self.downloads.pop_front() {
+            return result;
+        }
         Ok(if self.transfers == 1 {
             vec![1]
         } else {
@@ -126,6 +133,9 @@ impl Client for Transport {
         Ok(vec![7])
     }
     async fn folders(&mut self) -> Result<Vec<Folder>> {
+        if self.folders_unavailable {
+            return Err(Error::Client);
+        }
         Ok(vec![Folder {
             id: 4,
             title: "One".into(),
@@ -1346,6 +1356,410 @@ async fn restore_broken_managed_link_from_another_shard() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_reuse_still_demotes_a_missing_file() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let (_, pool, dir, a) = setup().await;
+    let root = dir.path();
+    // Create the chat with a first page.
+    let mut client = Transport::new(vec![message(1)]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    // A downloaded row whose chat link points at a missing shard, while an
+    // identical blob sits in another shard that cannot be linked back.
+    for folder in ["44", "_shared/01", "_shared/02"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    std::os::unix::fs::symlink("../_shared/01/123_scan.bin", root.join("44/123_scan.bin")).unwrap();
+    std::fs::write(root.join("_shared/02/123_scan.bin"), [1, 2, 3]).unwrap();
+    let hash = hex::encode(Sha256::digest([1, 2, 3]));
+    sqlx::query(
+        "INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+         VALUES (1,44,7,'2025-01-01 00:00:00.000000','',0,0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,file_path,
+            file_name,file_size,content_hash,downloaded)
+         VALUES (1,'44_7_document',44,7,'document','123','44/123_scan.bin','123_scan.bin',3,$1,1)",
+    )
+    .bind(&hash)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let locked = root.join("_shared/01");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let mut seven = message(7);
+    seven.document = Some(Document {
+        id: 123,
+        name: "scan.bin".into(),
+        size: 3,
+        mime_type: "application/octet-stream".into(),
+    });
+    let mut client = Transport::new(vec![seven]);
+    let result = a.sweep(&mut client, time(), 1.try_into().unwrap()).await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    result.unwrap();
+    // The file is still gone, so the pending pass must see the row again.
+    let downloaded: i32 = sqlx::query_scalar("SELECT downloaded FROM media WHERE message_id=7")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(downloaded, 0);
+}
+
+fn attachment(message_id: i64, file: i64) -> Message {
+    Message {
+        document: Some(Document {
+            id: file,
+            name: "sample.bin".into(),
+            size: 3,
+            mime_type: "application/octet-stream".into(),
+        }),
+        ..message(message_id)
+    }
+}
+
+fn metadata(file: i64, reason: Option<&'static str>) -> ta_backup::HistoryMetadata {
+    ta_backup::HistoryMetadata {
+        raw: ta_backup::Formatting::default().raw(),
+        media: Some(ta_backup::MediaMetadata {
+            kind: "video",
+            file_id: Some(file),
+            size: Some(3),
+            width: Some(12),
+            name: Some(format!("{file}_sample.bin")),
+            skip_reason: reason,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn failed_files_commit_with_history_and_leave_the_pending_budget_intact() {
+    let (_, pool, dir, archive) = setup().await;
+    let mut client = Transport::new(vec![
+        attachment(7, 71),
+        attachment(8, 72),
+        attachment(9, 73),
+        message(10),
+    ]);
+    client.metadata = Some(metadata(71, None));
+    client.downloads.extend([
+        Err(Error::Client),
+        Err(Error::ShortDownload),
+        Ok(vec![1]),
+        Ok(vec![1, 2, 3, 4]),
+        Err(Error::Storage),
+    ]);
+    archive
+        .sweep(&mut client, time(), 4.try_into().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(client.transfers, 5);
+    let state: (i64, i32, i64) = sqlx::query_as(
+        "SELECT last_message_id,message_count,(SELECT COUNT(*) FROM messages) FROM sync_status",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, (10, 4, 4));
+    let rows: Vec<(String, String, Option<i32>)> = sqlx::query_as(
+        "SELECT telegram_file_id,type,width FROM media WHERE downloaded=0 AND download_attempts=0
+         AND file_path IS NULL AND content_hash IS NULL AND skip_reason IS NULL ORDER BY message_id"
+    ).fetch_all(&pool).await.unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("71".into(), "video".into(), Some(12)),
+            ("72".into(), "document".into(), None),
+            ("73".into(), "document".into(), None),
+        ]
+    );
+    assert_eq!(std::fs::read_dir(dir.path().join("44")).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn cancellation_during_download_rolls_back_the_batch() {
+    let (_, pool, _dir, archive) = setup().await;
+    let mut client = Transport::new(vec![message(6), attachment(7, 71)]);
+    client.downloads.push_back(Err(Error::Interrupted));
+    assert!(matches!(
+        archive
+            .sweep(&mut client, time(), 2.try_into().unwrap())
+            .await,
+        Err(Error::Interrupted)
+    ));
+    let counts: (i64, i64) =
+        sqlx::query_as("SELECT (SELECT COUNT(*) FROM messages),(SELECT COUNT(*) FROM sync_status)")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(counts, (0, 0));
+}
+
+#[tokio::test]
+async fn failed_recovery_keeps_the_gap_message_and_clears_an_obsolete_skip() {
+    let (_, pool, _dir, archive) = setup().await;
+    let mut client = Transport::new(vec![message(10)]);
+    archive
+        .sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let file = attachment(7, 71);
+    for reason in [Some("filtered"), Some("oversize"), None] {
+        client.metadata = Some(metadata(71, reason));
+        if reason.is_none() {
+            client.downloads.push_back(Err(Error::Client));
+        }
+        let prepared = archive
+            .prepare_recovery(44, file.clone(), &mut client)
+            .await
+            .unwrap();
+        archive.recover(44, &[prepared], time()).await.unwrap();
+        let row: (i64, i32, Option<String>, i32, i32) = sqlx::query_as(
+            "SELECT last_message_id,message_count,skip_reason,download_attempts,downloaded
+             FROM sync_status JOIN media USING(account_id,chat_id) WHERE message_id=7",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (10, 1, reason.map(str::to_owned), 0, 0));
+    }
+    assert_eq!(client.transfers, 1);
+}
+
+#[tokio::test]
+async fn delayed_download_fills_only_its_own_version_after_a_filtered_edit() {
+    let (_, pool, _dir, archive) = setup().await;
+    let mut client = Transport::new(vec![]);
+    let mut listener = archive.listener();
+    let original = attachment(7, 71);
+    client
+        .downloads
+        .extend([Err(Error::Client), Ok(vec![1, 2, 3])]);
+    // A failed gap recovery leaves file 71 pending with a spent budget.
+    let mut first = Transport::new(vec![message(1)]);
+    archive
+        .sweep(&mut first, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let seed = archive
+        .prepare_recovery(44, original.clone(), &mut client)
+        .await
+        .unwrap();
+    archive.recover(44, &[seed], time()).await.unwrap();
+    let spent = sqlx::query(
+        "UPDATE media SET download_attempts=5 WHERE telegram_file_id='71' AND downloaded=0",
+    )
+    .execute(&pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(spent, 1);
+    let late = archive
+        .prepare_recovery(44, original, &mut client)
+        .await
+        .unwrap();
+    let later = time() + TimeDelta::seconds(2);
+    let mut edit = message(7);
+    edit.edit_date = Some(later);
+    client.metadata = Some(metadata(72, Some("filtered")));
+    listener
+        .dispatch(&mut client, &user(44), Update::Edit(edit), later)
+        .await
+        .unwrap();
+    let versions = "SELECT COUNT(*) FROM media_versions WHERE telegram_file_id='71'";
+    let kept: (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*),SUM(downloaded) FROM media_versions WHERE telegram_file_id='71'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(kept, (1, 0));
+    archive.recover(44, &[late], later).await.unwrap();
+    // The late completion filled that same version.
+    let count: i64 = sqlx::query_scalar(versions).fetch_one(&pool).await.unwrap();
+    assert_eq!(count, 1);
+    let row: (String, String, String, i32, i32) = sqlx::query_as(
+        "SELECT telegram_file_id,type,skip_reason,downloaded,download_attempts FROM media",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row, ("72".into(), "video".into(), "filtered".into(), 0, 0));
+    let path: String = sqlx::query_scalar(
+        "SELECT file_path FROM media_versions WHERE telegram_file_id='71' AND downloaded=1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), [1, 2, 3]);
+    assert_eq!(client.transfers, 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn renamed_file_restores_all_old_links_only_after_hash_validation() {
+    let (_, pool, dir, archive) = setup().await;
+    let mut client = Transport::new(vec![attachment(7, 71)]);
+    archive
+        .sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let old = dir.path().join("44/71_sample.bin");
+    let link = std::fs::read_link(&old).unwrap();
+    let other = dir.path().join("44/alias.bin");
+    std::os::unix::fs::symlink(&link, &other).unwrap();
+    std::fs::remove_file(old.canonicalize().unwrap()).unwrap();
+    let mut renamed = attachment(7, 71);
+    renamed.document.as_mut().unwrap().name = "renamed.bin".into();
+    client
+        .downloads
+        .extend([Err(Error::Client), Ok(vec![4, 5, 6]), Ok(vec![1, 2, 3])]);
+    for complete in [false, false, true] {
+        let prepared = archive
+            .prepare_recovery(44, renamed.clone(), &mut client)
+            .await
+            .unwrap();
+        archive.recover(44, &[prepared], time()).await.unwrap();
+        let (path, downloaded): (String, i32) =
+            sqlx::query_as("SELECT file_path,downloaded FROM media WHERE content_hash IS NOT NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(path.ends_with("44/71_sample.bin"));
+        assert_eq!(downloaded, i32::from(complete));
+        assert_eq!(std::fs::read_link(&old).unwrap(), link);
+        assert_eq!(other.exists(), complete);
+    }
+    assert_eq!(std::fs::read(other).unwrap(), [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn inconsistent_transfer_identity_or_size_cannot_publish_bytes() {
+    let (_, pool, _dir, archive) = setup().await;
+    let mut client = Transport::new(vec![message(10)]);
+    archive
+        .sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    // Refuse contradictory identities before recording either file as pending.
+    client.metadata = Some(metadata(72, None));
+    assert!(matches!(
+        archive
+            .prepare_recovery(44, attachment(7, 71), &mut client)
+            .await,
+        Err(Error::Invalid)
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM media")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    // A known identity with inconsistent length can be retried safely.
+
+    let mut fields = metadata(71, None);
+    fields.media.as_mut().unwrap().size = Some(4);
+    client.metadata = Some(fields);
+    let prepared = archive
+        .prepare_recovery(44, attachment(8, 71), &mut client)
+        .await
+        .unwrap();
+    archive.recover(44, &[prepared], time()).await.unwrap();
+    assert_eq!(client.transfers, 0);
+    let pending: Vec<(String,i64)> = sqlx::query_as(
+        "SELECT telegram_file_id,file_size FROM media WHERE downloaded=0 AND file_path IS NULL ORDER BY message_id"
+    ).fetch_all(&pool).await.unwrap();
+    assert_eq!(pending, [("71".into(), 4)]);
+}
+
+#[tokio::test]
+async fn delayed_failure_and_tighter_filter_leave_repaired_file_complete() {
+    let (_, pool, _dir, archive) = setup().await;
+    let file = attachment(7, 71);
+    let mut client = Transport::new(vec![file.clone()]);
+    archive
+        .sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let path: String = sqlx::query_scalar("SELECT file_path FROM media")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    std::fs::remove_file(std::fs::canonicalize(&path).unwrap()).unwrap();
+    client
+        .downloads
+        .extend([Err(Error::Client), Ok(vec![1, 2, 3])]);
+    let failure = archive
+        .prepare_recovery(44, file.clone(), &mut client)
+        .await
+        .unwrap();
+    let repaired = archive
+        .prepare_recovery(44, file.clone(), &mut client)
+        .await
+        .unwrap();
+    archive.recover(44, &[repaired], time()).await.unwrap();
+    client.metadata = Some(metadata(71, Some("oversize")));
+    let skipped = archive
+        .prepare_recovery(44, file, &mut client)
+        .await
+        .unwrap();
+    archive
+        .recover(44, &[failure, skipped], time())
+        .await
+        .unwrap();
+    let row: (String, i32, Option<String>) =
+        sqlx::query_as("SELECT file_path,downloaded,skip_reason FROM media")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(row, (path.clone(), 1, None));
+    assert_eq!(std::fs::read(path).unwrap(), [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn short_first_live_download_waits_for_history_to_create_the_attachment() {
+    let (_, pool, _dir, archive) = setup().await;
+    let mut client = Transport::new(vec![attachment(7, 60)]);
+    archive
+        .listener()
+        .dispatch(
+            &mut client,
+            &user(44),
+            Update::New(attachment(7, 60)),
+            time(),
+        )
+        .await
+        .unwrap();
+    let rows: (i64, i64) =
+        sqlx::query_as("SELECT (SELECT count(*) FROM messages), (SELECT count(*) FROM media)")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, (1, 0));
+    let later = time() + TimeDelta::hours(1);
+    archive
+        .sweep(&mut client, later, 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let row: (i32, chrono::NaiveDateTime) =
+        sqlx::query_as("SELECT downloaded, created_at FROM media WHERE message_id = 7")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(row, (1, later));
+    assert_eq!(client.transfers, 2);
+}
+
 #[tokio::test]
 async fn forum_rpc_failures_keep_history_and_retry_short_documents_after_live_insert() {
     let (_, pool, _dir, a) = setup().await;
@@ -1437,6 +1851,29 @@ async fn live_replacement_retains_video_type_and_dimensions() {
         state,
         ("44_7_video_v1".into(), "video".into(), 640, 360, 7, 1)
     );
+}
+
+#[tokio::test]
+async fn unavailable_folders_keep_membership_while_history_advances() {
+    let (_db, pool, _dir, archive) = setup().await;
+    let batch = 1.try_into().unwrap();
+    archive
+        .sweep(&mut Transport::new(vec![message(7)]), time(), batch)
+        .await
+        .unwrap();
+    let mut next = Transport::new(vec![message(8)]);
+    next.folders_unavailable = true;
+    archive.sweep(&mut next, time(), batch).await.unwrap();
+    let state: (i64, i64, i64) = sqlx::query_as(
+        "SELECT last_message_id,
+        (SELECT count(*) FROM chat_folders WHERE id=4),
+        (SELECT count(*) FROM chat_folder_members WHERE folder_id=4 AND chat_id=44)
+        FROM sync_status WHERE chat_id=44",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, (8, 1, 1));
 }
 
 fn fields(raw: serde_json::Value) -> Option<ta_backup::HistoryMetadata> {
@@ -1684,6 +2121,7 @@ async fn replacement_completion_keys_metadata_by_the_document() {
         Err(Error::Invalid)
     ));
     client.metadata = Some(media(None));
+    client.downloads.push_back(Ok(vec![2]));
     live.dispatch(
         &mut client,
         &user(44),
