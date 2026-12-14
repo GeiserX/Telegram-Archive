@@ -104,10 +104,7 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
 }
 
 async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
-    let target = rest
-        .strip_prefix("///")
-        .or_else(|| rest.strip_prefix("//"))
-        .unwrap_or(rest);
+    let target = sqlite_target(rest);
     let (path, params) = target.split_once('?').unwrap_or((target, ""));
     if path.is_empty() {
         return Err(Error::InvalidUrl);
@@ -154,6 +151,12 @@ async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
         .await
         .map(Database::Sqlite)
         .map_err(|error| Error::sqlite_error(error, Error::Open))
+}
+
+pub(crate) fn sqlite_target(rest: &str) -> &str {
+    rest.strip_prefix("///")
+        .or_else(|| rest.strip_prefix("//"))
+        .unwrap_or(rest)
 }
 
 #[cfg(test)]

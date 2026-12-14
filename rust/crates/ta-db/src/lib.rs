@@ -12,6 +12,7 @@ mod viewer;
 pub use connect::{connect, postgres_options};
 pub use migrate::{HEAD, migrate};
 pub use schema::Capabilities;
+pub use settings::sqlite_url;
 pub use share::{
     Claimant, Collision, PushOwner, PushStore, lock_name, purge_channels, purge_channels_many,
     push_owner, share_link_name, share_username,
