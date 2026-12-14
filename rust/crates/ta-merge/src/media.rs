@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -67,9 +68,18 @@ pub(crate) fn emoji_file(root: &Path, name: &str) -> Option<PathBuf> {
 
 fn hash(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)?;
+    // sha2 0.11 no longer implements io::Write, so feed the hasher by hand.
     let mut digest = Sha256::new();
-    io::copy(&mut file, &mut digest)?;
-    Ok(format!("{:x}", digest.finalize()))
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => digest.update(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(hex::encode(digest.finalize()))
 }
 
 fn same_content(path: &Path, expected: &str) -> bool {
