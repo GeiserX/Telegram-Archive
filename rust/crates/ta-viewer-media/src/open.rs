@@ -945,6 +945,7 @@ mod tests {
             "open -- %FILENAME%",
             "bash ~/bin/view.sh %PATH%",
             "sh -c 'open \"$1\"' sh %PATH%",
+            "sh -c true %FILENAME%",
             "[ -f %PATH% ] && open %PATH%",
             "open %PATH% 2>/dev/null",
             "open %PATH% >/dev/null 2>&1",
@@ -995,6 +996,8 @@ mod tests {
         "filer %DIR%",
         "no-such-viewer %PATH%",
         "true %PATH%",
+        "sh -c true %FILENAME%",
+        "sh -c 'open \"$1\"' sh %PATH%",
     ];
     const MUST_PASS_CMD: &[&str] = &[
         "explorer.exe /select,\"%PATH%\"",
@@ -1094,13 +1097,16 @@ mod tests {
             ("filer %DIR%", "filer\0%DIR%\0"),
             ("no-such-viewer %PATH%", ""),
             ("true %PATH%", ""),
+            ("sh -c true %FILENAME%", ""),
+            ("sh -c 'open \"$1\"' sh %PATH%", "open\0%PATH%\0"),
         ];
         assert_eq!(expected.len(), MUST_PASS.len());
+        let search_path = format!("{}:/bin:/usr/bin", bin.display());
         for (template, args) in expected {
             assert!(MUST_PASS.contains(&template), "{template:?}");
             let _ = std::fs::remove_file(&log);
             let mut command = prepare(Shell::Posix, template, &path).unwrap();
-            command.env("PATH", &bin);
+            command.env("PATH", &search_path);
             wait(command, dir.path(), template);
             let args = args
                 .replace("%PATH%", path.to_str().unwrap())
@@ -1234,6 +1240,84 @@ mod tests {
         }
         for name in ["PATH", "HOME", "DISPLAY", "LANG", "TA_OPEN_PATH"] {
             assert!(!secret(name.as_ref()), "{name}");
+        }
+    }
+
+    #[test]
+    fn code_option_refuses_every_later_placeholder() {
+        for (shell, template) in [
+            (Shell::Posix, "pwsh -Command true %FILENAME%"),
+            (Shell::Posix, "pwsh -c true %FILENAME%"),
+            (Shell::Posix, "pwsh -EncodedCommand %FILENAME%"),
+            (Shell::Posix, "pwsh -File %PATH%"),
+            (Shell::Posix, "pwsh -f %PATH%"),
+            (Shell::Posix, "powershell -Command true %PATH%"),
+            (Shell::Posix, "cmd /c echo x %PATH%"),
+            (Shell::Cmd, "pwsh -Command true %FILENAME%"),
+            (Shell::Cmd, "pwsh -c true %FILENAME%"),
+            (Shell::Cmd, "pwsh -EncodedCommand %FILENAME%"),
+            (Shell::Cmd, "pwsh -File %PATH%"),
+            (Shell::Cmd, "powershell -Command true %PATH%"),
+            (Shell::Cmd, "cmd /c echo x %PATH%"),
+            (Shell::Cmd, "%COMSPEC% /c echo x %PATH%"),
+        ] {
+            assert!(
+                matches!(render_for(shell, template), Err(Refused::Shape(_))),
+                "{shell:?} {template:?} should be refused"
+            );
+        }
+        // POSIX shells pass words after `-c CODE` as positional parameters, not code.
+        // PowerShell `-EncodedCommand` takes one argument, and `-File <script>` stops option scanning.
+        for (shell, template) in [
+            (Shell::Posix, "sh -c true %FILENAME%"),
+            (Shell::Posix, "sh -c 'open \"$1\"' sh %PATH%"),
+            (Shell::Posix, "bash -c 'open \"$1\"' bash %PATH%"),
+            (
+                Shell::Posix,
+                "pwsh -EncodedCommand aGVsbG8= -WorkingDirectory %DIR%",
+            ),
+            (
+                Shell::Cmd,
+                "pwsh -EncodedCommand aGVsbG8= -WorkingDirectory %DIR%",
+            ),
+            (
+                Shell::Posix,
+                "pwsh -File /tools/view.ps1 -Command open %PATH%",
+            ),
+            (
+                Shell::Cmd,
+                "pwsh -File /tools/view.ps1 -Command open %PATH%",
+            ),
+        ] {
+            assert!(
+                render_for(shell, template).is_ok(),
+                "{shell:?} {template:?} should be accepted"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            let stub = bin.join("open");
+            std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let search_path = format!("{}:/bin:/usr/bin", bin.display());
+            let parent = dir.path().join("p;$(touch MARK)`touch MARK`'\"");
+            std::fs::create_dir_all(&parent).unwrap();
+            for name in HOSTILE {
+                let path = parent.join(name);
+                for template in ["sh -c true %FILENAME%", "sh -c 'open \"$1\"' sh %PATH%"] {
+                    let mut cmd = prepare(Shell::Posix, template, &path).unwrap();
+                    cmd.env("PATH", &search_path);
+                    let status = wait(cmd, dir.path(), template);
+                    assert!(status.success(), "{template:?} {name:?}");
+                    for place in [dir.path(), parent.as_path()] {
+                        assert!(!place.join("MARK").exists(), "{template:?} {name:?}");
+                    }
+                }
+            }
         }
     }
 }
