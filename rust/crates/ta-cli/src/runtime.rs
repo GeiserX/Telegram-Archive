@@ -541,48 +541,67 @@ pub async fn standalone(ctx: Context<'_>) -> HandlerResult {
                 .map(|_| Slot::default())
                 .collect(),
         };
-        let mut running = Vec::new();
-        for cfg in &ctx.config.accounts {
-            let index = cfg.index;
-            let opened = async {
-                jobs.connect(index).await?;
-                let account = Account {
-                    index,
-                    id: jobs.resolve_row(index).await?,
-                };
-                jobs.attach(account).await?;
-                jobs.start_listener(account).await
-            }
-            .await;
-            if opened.is_ok() {
-                running.push(index);
-            } else {
-                eprintln!("Account {index}: listener failed to start.");
-                let _ = jobs.close_listener(index).await;
-                let _ = jobs.disconnect(index).await;
-            }
-        }
-        if running.is_empty() {
-            return Err(Failure::failed("No configured listener started."));
-        }
-        let ended = async {
-            while running
-                .iter()
-                .all(|&i| jobs.listener(i) == Listener::Running)
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            }
-        };
-        tokio::select! {_=stop=>(),_=ended=>()}
-        let mut failed = false;
-        for index in running {
-            failed |= jobs.close_listener(index).await.is_err();
-        }
-        if failed {
-            Err(Failure::failed("A listener stopped unexpectedly."))
-        } else {
-            Ok(())
-        }
+        let indexes = ctx.config.accounts.iter().map(|cfg| cfg.index);
+        listen(&jobs, indexes, stop).await
     })
     .await
 }
+
+/// Start a listener on every account, wait for a stop signal or for any
+/// listener to end, then tear down every account that started.
+async fn listen<J: BackupJobs>(
+    jobs: &J,
+    indexes: impl IntoIterator<Item = usize>,
+    stop: impl std::future::Future<Output = ()>,
+) -> HandlerResult {
+    let mut running = Vec::new();
+    for index in indexes {
+        let opened = async {
+            jobs.connect(index).await?;
+            let account = Account {
+                index,
+                id: jobs.resolve_row(index).await?,
+            };
+            jobs.attach(account).await?;
+            jobs.start_listener(account).await
+        }
+        .await;
+        if opened.is_ok() {
+            running.push(index);
+        } else {
+            eprintln!("Account {index}: listener failed to start.");
+            teardown(jobs, index).await;
+        }
+    }
+    if running.is_empty() {
+        return Err(Failure::failed("No configured listener started."));
+    }
+    let ended = async {
+        while running
+            .iter()
+            .all(|&i| jobs.listener(i) == Listener::Running)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    };
+    tokio::select! {_=stop=>(),_=ended=>()}
+    let mut failed = false;
+    for index in running {
+        failed |= !teardown(jobs, index).await;
+    }
+    if failed {
+        Err(Failure::failed("A listener stopped unexpectedly."))
+    } else {
+        Ok(())
+    }
+}
+
+/// Join the listener, then shut the client down so its update relay drains,
+/// the same order the schedule uses. Returns false if either step failed.
+async fn teardown<J: BackupJobs>(jobs: &J, index: usize) -> bool {
+    let closed = jobs.close_listener(index).await.is_ok();
+    jobs.disconnect(index).await.is_ok() && closed
+}
+
+#[cfg(test)]
+mod standalone_tests;
