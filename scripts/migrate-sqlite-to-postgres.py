@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-SQLite to PostgreSQL Migration Script for Telegram Archive.
+SQLite to PostgreSQL Migration Script for TG Archive.
 
-This script migrates your Telegram Archive data from SQLite to PostgreSQL.
+This script migrates your TG Archive data from SQLite to PostgreSQL.
 It can be run standalone or via Docker.
 
 Stop the backup container for the duration of the copy: the batched read is
@@ -139,7 +139,7 @@ def _safe_postgres_description() -> str:
 async def run_migration(sqlite_path: str, postgres_url: str, batch_size: int, dry_run: bool) -> bool:
     """Run the migration."""
     logger.info("=" * 60)
-    logger.info("Telegram Archive: SQLite to PostgreSQL Migration")
+    logger.info("TG Archive: SQLite to PostgreSQL Migration")
     logger.info("=" * 60)
     logger.info(f"Source: {sqlite_path}")
     logger.info(f"Target: {_safe_postgres_description()}")
@@ -224,7 +224,7 @@ async def run_verification(sqlite_path: str, postgres_url: str) -> bool:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Migrate Telegram Archive from SQLite to PostgreSQL",
+        description="Migrate TG Archive from SQLite to PostgreSQL",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )

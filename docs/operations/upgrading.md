@@ -6,7 +6,7 @@ Start with the newest section that applies to you. Save a recovery point before 
 
 ### What changed { #changes-100 }
 
-- The two images contain the same native program. `drumsergio/telegram-archive:10.0.0` starts `telegram-archive schedule`. `drumsergio/telegram-archive-viewer:10.0.0` starts `telegram-archive viewer`. Both run as UID 1000 on AMD64 and ARM64 Linux, with a read-only application directory and their own health checks.
+- The two images contain the same native program. `drumsergio/tg-archive:10.0.0` starts `telegram-archive schedule`. `drumsergio/tg-archive-viewer:10.0.0` starts `telegram-archive viewer`. Both run as UID 1000 on AMD64 and ARM64 Linux, with a read-only application directory and their own health checks.
 - SQLite and PostgreSQL remain at revision 044 throughout 10.0.x. A 9.14.2 archive already has that revision. Upgrade older archives to 9.14.2 first. An unknown newer revision stops startup.
 - The backup imports existing Telegram logins on first start. Keep a verified 9.x snapshot for rollback. Owners can still approve a new sign-in by QR or phone.
 - Viewer logins use a SHA-256 digest in the existing session table. The first viewer start needs database write access. Rolling back signs everyone out of the viewer when you keep the 10.0 database.
@@ -79,7 +79,7 @@ For an in-place upgrade, stay in the original directory and continue to step 3.
 
 ##### Optional rehearsal in a separate project { #rehearse-100 }
 
-The [synthetic rehearsal](https://github.com/GeiserX/Telegram-Archive/blob/main/rust/docker/REHEARSAL.md) needs no Telegram account. To test your own archive, use a new, empty directory and a distinct Compose project name. After the backup and dump, run these commands in the old project. Stopped containers keep the fixed names that the new project needs. `down` frees them and keeps the named volumes. Never add `-v`.
+The [synthetic rehearsal](https://github.com/GeiserX/TG-Archive/blob/main/rust/docker/REHEARSAL.md) needs no Telegram account. To test your own archive, use a new, empty directory and a distinct Compose project name. After the backup and dump, run these commands in the old project. Stopped containers keep the fixed names that the new project needs. `down` frees them and keeps the named volumes. Never add `-v`.
 
 ```bash
 docker compose down
@@ -104,7 +104,7 @@ Stop if the restore fails or the inventory differs. Rehearse steps 3 through 6 h
 
 #### 3. Change both image tags { #settings-100 }
 
-Set `drumsergio/telegram-archive:10.0.0` and `drumsergio/telegram-archive-viewer:10.0.0`. Upgrade all viewers together. Check that UID 1000 can write the database directory and the private session folder. Keep session files out of viewer mounts. Review any custom viewer mounts before starting a container. On Unraid, change **Repository** in each container's **Edit** form, as [Unraid](#unraid-100) shows.
+Set `drumsergio/tg-archive:10.0.0` and `drumsergio/tg-archive-viewer:10.0.0`. Upgrade all viewers together. Check that UID 1000 can write the database directory and the private session folder. Keep session files out of viewer mounts. Review any custom viewer mounts before starting a container. On Unraid, change **Repository** in each container's **Edit** form, as [Unraid](#unraid-100) shows.
 
 ```bash
 docker compose pull telegram-backup telegram-viewer
@@ -202,8 +202,8 @@ Pin the restored viewer image to `9.14.2` or `v9.14.2`. In the restored project 
 
 ```sh
 mkdir -p ../ta-rollback
-curl -fsSLo ../ta-rollback/rollback-viewer.sh https://raw.githubusercontent.com/GeiserX/Telegram-Archive/v10.0.0/scripts/rollback-viewer.sh
-curl -fsSLo ../ta-rollback/prepare_viewer_rollback.py https://raw.githubusercontent.com/GeiserX/Telegram-Archive/v10.0.0/scripts/prepare_viewer_rollback.py
+curl -fsSLo ../ta-rollback/rollback-viewer.sh https://raw.githubusercontent.com/GeiserX/TG-Archive/v10.0.0/scripts/rollback-viewer.sh
+curl -fsSLo ../ta-rollback/prepare_viewer_rollback.py https://raw.githubusercontent.com/GeiserX/TG-Archive/v10.0.0/scripts/prepare_viewer_rollback.py
 ```
 
 The script needs `python3` on the host to read the viewer image from the Compose configuration. If you renamed either Compose service, append `--viewer-service NAME` or `--backup-service NAME` to the command below. The defaults are `telegram-viewer` and `telegram-backup`.
@@ -220,16 +220,16 @@ Check account access, history, search, media and sync positions. If you used the
 
 ## The routine upgrade
 
-1. Read the [changelog](https://github.com/GeiserX/Telegram-Archive/blob/main/docs/CHANGELOG.md) for every release between yours and the new one. Check the table of [releases that need action](#releases-that-need-action) below.
+1. Read the [changelog](https://github.com/GeiserX/TG-Archive/blob/main/docs/CHANGELOG.md) for every release between yours and the new one. Check the table of [releases that need action](#releases-that-need-action) below.
 2. Take a backup of the archive. See [Backing up the archive](backup-and-restore.md).
 3. Move the pin of both images to the same new version. Edit both `image:` lines and keep your [mounts and settings](../getting-started/docker.md#rust-services).
 
     ```yaml
     services:
       telegram-backup:
-        image: drumsergio/telegram-archive:10.0.0
+        image: drumsergio/tg-archive:10.0.0
       telegram-viewer:
-        image: drumsergio/telegram-archive-viewer:10.0.0
+        image: drumsergio/tg-archive-viewer:10.0.0
     ```
 
 4. Pull the images. Start the backup and wait for its startup migration to finish. Then start the viewer.
@@ -286,9 +286,9 @@ docker compose exec telegram-backup alembic current
 
 ## Upgrading a pip install
 
-Use a clean virtual environment and keep the 9.x environment for rollback. Run `python -m pip install "telegram-archive==10.0.0"` and check `telegram-archive --version`. A missing wheel for your platform should stop this installation. An unpinned install may select an older compatible release.
+Use a clean virtual environment and keep the 9.x environment for rollback. Run `python -m pip install "tg-archive==10.0.0"` and check `tg-archive --version`. A missing wheel for your platform should stop this installation. An unpinned install may select an older compatible release.
 
-Follow [the backup and verification steps](#moving-to-rust) using the native commands. Pass `--env-file PATH` before the command if the settings live outside the working directory. Run `telegram-archive migrate` before starting `telegram-archive viewer`. See [Install from PyPI](../getting-started/pip.md).
+Follow [the backup and verification steps](#moving-to-rust) using the native commands. Pass `--env-file PATH` before the command if the settings live outside the working directory. Run `tg-archive migrate` before starting `tg-archive viewer`. The `telegram-archive` command works only when the `telegram-archive` 10.0.0 compatibility package is installed, and only through 10.x. See [Install from PyPI](../getting-started/pip.md).
 
 ## The module rename { #module-rename }
 
@@ -537,4 +537,4 @@ From 8.0 on, the viewer addresses each chat by its [chat ref](../viewer/using-th
 
 ## Older upgrades
 
-Jumps from older major versions, such as v3 to v4 or v4 to v5, are described at the end of the [changelog](https://github.com/GeiserX/Telegram-Archive/blob/main/docs/CHANGELOG.md#upgrading-to-v500-from-v4x).
+Jumps from older major versions, such as v3 to v4 or v4 to v5, are described at the end of the [changelog](https://github.com/GeiserX/TG-Archive/blob/main/docs/CHANGELOG.md#upgrading-to-v500-from-v4x).
