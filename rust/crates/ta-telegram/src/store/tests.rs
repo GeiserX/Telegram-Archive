@@ -210,3 +210,26 @@ async fn reverse_lookup_tracks_refresh_and_rejects_ambiguous_dc_addresses() {
     assert_eq!(store.dc_for(target), Some(42));
     assert_eq!(store.dc_for(SocketAddr::V4(dc.ipv4)), Some(43));
 }
+
+#[tokio::test]
+async fn a_lock_held_by_another_handle_reports_store_held() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("account");
+    let lease = open(&dir, true).await.unwrap();
+    let held = open(&dir, false).await.err().unwrap();
+    let Error::StoreHeld(path) = &held else {
+        panic!("expected StoreHeld, got {held:?}");
+    };
+    assert_eq!(path, &dir.join(DATABASE));
+    let message = held.to_string();
+    assert!(message.contains("session.sqlite"), "{message}");
+    assert!(message.contains("another process"), "{message}");
+    // A broken store stays a plain store error, not a held one.
+    drop(lease);
+    let missing = root.path().join("missing");
+    assert!(matches!(
+        open(&missing, false).await,
+        Err(Error::Store) | Err(Error::File(_))
+    ));
+    let _reopened = open(&dir, false).await.unwrap();
+}
