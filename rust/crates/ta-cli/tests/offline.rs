@@ -442,6 +442,7 @@ async fn backfill_refused_by_settings_or_a_held_store_changes_nothing() {
         1,
     );
     assert!(err.contains("could not resume"), "{err}");
+    assert!(err.contains("another Telegram Archive process"), "{err}");
     assert!(!err.contains("test-value"));
     drop(held);
     let ids: Vec<i64> = sqlx::query_scalar("SELECT last_synced_message_id FROM chats ORDER BY id")
@@ -450,6 +451,45 @@ async fn backfill_refused_by_settings_or_a_held_store_changes_nothing() {
         .unwrap();
     assert_eq!(ids, [12, 21]);
     pool.close().await;
+}
+
+// 9.x e351b2e9: a refused backup, scheduler or listener says another process
+// holds the session and points a standalone listener at schedule.
+#[cfg(unix)]
+#[test]
+fn a_held_session_names_the_other_process_and_points_at_schedule() {
+    let f = Fixture::new();
+    f.migrate();
+    let held = hold_default_store(f.0.path());
+    for command in ["backup", "listener", "schedule"] {
+        let (_, err) = invoke(
+            f.command()
+                .env("TELEGRAM_API_ID", "1")
+                .env("TELEGRAM_API_HASH", "test-value")
+                .env("TELEGRAM_PHONE", "00001")
+                .env("SCHEDULE", "0 0 1 1 *")
+                .arg(command),
+            1,
+        );
+        assert!(
+            err.contains("another Telegram Archive process is using this account's session"),
+            "{command}: {err}"
+        );
+        assert!(err.contains("run the schedule command"), "{command}: {err}");
+        assert!(!err.contains("test-value"));
+    }
+    drop(held);
+    fs::remove_dir_all(f.0.path().join("session/telegram_backup")).unwrap();
+    // Without the other process, the refusal is a different one.
+    let (_, err) = invoke(
+        f.command()
+            .env("TELEGRAM_API_ID", "1")
+            .env("TELEGRAM_API_HASH", "test-value")
+            .env("TELEGRAM_PHONE", "00001")
+            .arg("backup"),
+        1,
+    );
+    assert!(!err.contains("another Telegram Archive process"), "{err}");
 }
 
 /// A version 7 Telethon session with an authorization key, as 9.x leaves it.

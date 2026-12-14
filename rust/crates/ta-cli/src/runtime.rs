@@ -45,6 +45,11 @@ fn options(cfg: &Config, index: usize) -> JobResult<Options> {
     Ok(opts)
 }
 
+/// Said when another process holds the account's session store, as 9.x
+/// does since #716. A standalone listener and a backup or the scheduler can
+/// no longer share a session.
+pub(crate) const STORE_HELD: &str = "another Telegram Archive process is using this account's session. Two processes on one Telegram session can lose the login, so this one stops. Stop the other process first. A standalone listener cannot run beside a backup or the schedule command: for backups and live updates together, run the schedule command alone.";
+
 pub(crate) async fn resume(cfg: &Config, index: usize) -> JobResult<Client> {
     let account = cfg.account(index).ok_or(JobError)?;
     Client::resume(
@@ -53,7 +58,12 @@ pub(crate) async fn resume(cfg: &Config, index: usize) -> JobResult<Client> {
         account.phone.as_deref().ok_or(JobError)?,
     )
     .await
-    .map_err(|_| JobError)
+    .map_err(|e| {
+        if matches!(e, ta_telegram::Error::StoreHeld(_)) {
+            eprintln!("Account {index}: {STORE_HELD}");
+        }
+        JobError
+    })
 }
 
 pub(crate) async fn check_schema(db: &Database) -> HandlerResult {
@@ -617,6 +627,10 @@ pub async fn auth(ctx: Context<'_>, qr: bool) -> HandlerResult {
 
 /// Run one listener per configured account, without scheduling a history sweep.
 pub async fn standalone(ctx: Context<'_>) -> HandlerResult {
+    writeln!(
+        ctx.err,
+        "The listener holds the account sessions, so no other process can use them while it runs. For backups and live updates together, run the schedule command instead."
+    )?;
     #[cfg(unix)]
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let stop = async {
