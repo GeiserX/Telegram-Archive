@@ -11,7 +11,9 @@
 //!     ownership rule written out below says, from the rows as they stand.
 //!
 //! The generator is seeded, so every run checks the same sequences, and a
-//! failure is shrunk by dropping steps while it still fails. Every operation
+//! failure is shrunk by dropping steps while it still fails. Steps act mostly
+//! on the most recent link, account or session, so they chain into
+//! scenarios. A few sequences the seeds rarely reach run first. Every operation
 //! goes through the real admin, access and events code; only an expiry is
 //! set with SQL, since nothing runs when a link's time passes.
 
@@ -122,8 +124,10 @@ async fn world() -> World {
     }
 }
 
+/// The `n`th most recent item, wrapping: sequences mostly act on what they
+/// just created, so steps chain into real scenarios.
 fn pick<T: Copy>(items: &[T], n: usize) -> Option<T> {
-    (!items.is_empty()).then(|| items[n % items.len()])
+    (!items.is_empty()).then(|| items[items.len() - 1 - n % items.len()])
 }
 
 /// The ownership rule, written out once more from the claims: every link
@@ -578,27 +582,27 @@ fn sequence(seed: u64, steps: usize) -> Vec<Op> {
     let mut rng = Seeded(seed);
     (0..steps)
         .map(|_| {
-            let n = rng.below(8);
+            let n = rng.below(3);
             let label = LABELS[rng.below(LABELS.len())];
             let name = NAMES[rng.below(NAMES.len())];
-            match rng.below(34) {
+            match rng.below(35) {
                 0..=3 => Op::CreateLink(label),
                 4..=5 => Op::CreateViewer(name),
-                6 => Op::Configure(name),
-                7 => Op::Unconfigure(name),
-                8..=10 => Op::OpenLink(n),
-                11..=12 => Op::LoginViewer(n),
-                13 => Op::LoginConfigured(n),
-                14..=18 => Op::Subscribe(n),
-                19..=20 => Op::Rename(n, label),
-                21 => Op::Revoke(n),
-                22 => Op::DeleteLink(n),
-                23..=24 => Op::Expire(n),
-                25 => Op::PasswordReset(n),
-                26 => Op::Deactivate(n),
-                27 => Op::Reactivate(n),
-                28 => Op::DeleteViewer(n),
-                29 => Op::EndAll,
+                6..=7 => Op::Configure(name),
+                8..=9 => Op::Unconfigure(name),
+                10..=12 => Op::OpenLink(n),
+                13..=14 => Op::LoginViewer(n),
+                15..=16 => Op::LoginConfigured(n),
+                17..=21 => Op::Subscribe(n),
+                22..=24 => Op::Rename(n, label),
+                25 => Op::Revoke(n),
+                26 => Op::DeleteLink(n),
+                27 => Op::Expire(n),
+                28 => Op::PasswordReset(n),
+                29 => Op::Deactivate(n),
+                30 => Op::Reactivate(n),
+                31 => Op::DeleteViewer(n),
+                32 => Op::EndAll,
                 _ => Op::Logout(n),
             }
         })
@@ -685,11 +689,70 @@ async fn unconfigured_principal_channel_leaks_to_new_viewer() {
     holds(ops, "unconfigured").await;
 }
 
+/// Sequences the random seeds rarely reach, run first by the same checker:
+/// each hands a name to a new owner right after someone else registered
+/// under it.
+fn regressions() -> Vec<(&'static str, Vec<Op>)> {
+    use Op::*;
+    vec![
+        // A renamed link's old session asks under the old name, now another
+        // link's.
+        (
+            "old session, new link",
+            vec![
+                CreateLink("a"),
+                OpenLink(0),
+                Rename(0, "b"),
+                CreateLink("a"),
+                Subscribe(0),
+            ],
+        ),
+        // The same old session asks under a name now configured.
+        (
+            "old session, configured name",
+            vec![
+                CreateLink("a"),
+                OpenLink(0),
+                Rename(0, "b"),
+                Configure("token:a"),
+                Subscribe(0),
+            ],
+        ),
+        // A configured principal registers, is removed at a restart, and a
+        // new link takes its name.
+        (
+            "removed principal, new link",
+            vec![
+                Configure("token:a"),
+                LoginConfigured(0),
+                Subscribe(0),
+                Unconfigure("token:a"),
+                CreateLink("a"),
+            ],
+        ),
+        // The same, with a link renamed onto the name.
+        (
+            "removed principal, renamed link",
+            vec![
+                Configure("token:a"),
+                LoginConfigured(0),
+                Subscribe(0),
+                Unconfigure("token:a"),
+                CreateLink("b"),
+                Rename(0, "a"),
+            ],
+        ),
+    ]
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn push_ownership_holds_over_random_sequences() {
     let mut runs = tokio::task::JoinSet::new();
+    for (label, ops) in regressions() {
+        runs.spawn(async move { holds(ops, label).await });
+    }
     for seed in 0..160 {
-        runs.spawn(async move { holds(sequence(seed, 24), &format!("seed {seed}")).await });
+        runs.spawn(async move { holds(sequence(seed, 32), &format!("seed {seed}")).await });
     }
     while let Some(result) = runs.join_next().await {
         if let Err(panic) = result {
