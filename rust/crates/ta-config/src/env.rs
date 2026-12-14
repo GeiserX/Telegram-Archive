@@ -14,6 +14,9 @@ static FILE: OnceLock<Result<(Env, Vec<&'static str>)>> = OnceLock::new();
 /// Process overrides take priority over startup defaults. No process-wide
 /// mutation is required when starting the async runtime or loading routes.
 pub fn var_os(key: &str) -> Option<std::ffi::OsString> {
+    if let Some(loaded) = crate::v10::startup() {
+        return loaded.get(key).map(Into::into);
+    }
     env::var_os(key).or_else(|| {
         let (file, _) = FILE.get()?.as_ref().ok()?;
         file.get(key).map(Into::into)
@@ -29,6 +32,9 @@ pub fn var(key: &str) -> std::result::Result<String, env::VarError> {
 
 impl Env {
     pub fn process() -> Result<(Self, Vec<&'static str>)> {
+        if let Some(loaded) = crate::v10::startup() {
+            return Ok((Self(loaded.report.values.clone()), vec![]));
+        }
         // Rust processes can already be multithreaded when configuration is
         // requested. Keep dotenv defaults local instead of mutating environ.
         let process = Self(
@@ -68,7 +74,7 @@ impl Env {
         Ok((Self::default(), vec![]))
     }
 
-    fn dotenv(&self, input: &str) -> (Self, Vec<&'static str>) {
+    pub(crate) fn dotenv(&self, input: &str) -> (Self, Vec<&'static str>) {
         static KEY: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"^(?:export[^\S\n]+)?(?:'([^']+)'|([^'=#\s][^=#\s]*))[^\S\n]*").unwrap()
         });

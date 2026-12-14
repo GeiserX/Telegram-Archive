@@ -413,7 +413,9 @@ async fn hard_delete_removes_dependent_rows_after_soft_mark() {
     .await
     .unwrap();
     assert_eq!(scalar(&p, "SELECT is_deleted FROM messages").await, 1);
-    sqlx::query("INSERT INTO metadata(key,value) VALUES ('reaction_observed_us:1:7:2','3'), ('reaction_observed_us:1:7:20','4')")
+    // The listener may already hold message 2's key: it writes one when the
+    // event time has a sub-microsecond remainder, which depends on the clock.
+    sqlx::query("INSERT OR REPLACE INTO metadata(key,value) VALUES ('reaction_observed_us:1:7:2','3'), ('reaction_observed_us:1:7:20','4')")
         .execute(&p).await.unwrap();
     let hard = config(&[("LISTEN_DELETIONS", "true"), ("DELETION_MODE", "hard")]);
     let mut l = Listener::open(

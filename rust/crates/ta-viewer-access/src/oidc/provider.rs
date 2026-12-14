@@ -100,7 +100,9 @@ impl Discovery {
             .http
             .get_or_init(|| {
                 let mut builder = reqwest::Client::builder();
-                if let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty()) {
+                if let Some(path) =
+                    ta_config::environment::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty())
+                {
                     let bytes = std::fs::read(path).ok()?;
                     let certs = reqwest::Certificate::from_pem_bundle(&bytes).ok()?;
                     if certs.is_empty() {

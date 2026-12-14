@@ -150,6 +150,26 @@ macro_rules! count {
 async fn lifecycle(db: &Database) {
     execute!(
         db,
+        "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed) VALUES
+        ('old_fixture_a','reader','viewer',1,10),('old_fixture_b','operator','master',2,20)"
+    );
+    assert_eq!(protect_sessions(db).await.unwrap(), 2);
+    assert_eq!(protect_sessions(db).await.unwrap(), 0);
+    assert_eq!(
+        count!(
+            db,
+            "SELECT COUNT(*) FROM viewer_sessions WHERE substr(token,1,7)='sha256:' AND length(token)=50 AND last_accessed=created_at*10"
+        ),
+        2
+    );
+    assert_eq!(
+        store::remove(db, "old_fixture_b").await.unwrap(),
+        Some(("operator".into(), "master".into()))
+    );
+    execute!(db, "DELETE FROM viewer_sessions");
+
+    execute!(
+        db,
         "INSERT INTO chats(id,ref,type,last_synced_message_id)
         VALUES (-1000000000007,'example','channel',0)"
     );
@@ -193,6 +213,14 @@ async fn lifecycle(db: &Database) {
         json!({"success":true,"username":"operator","role":"master"})
     );
     let master = signed.cookie();
+    assert_eq!(
+        count!(
+            db,
+            "SELECT COUNT(*) FROM viewer_sessions WHERE substr(token,1,7)='sha256:' AND length(token)=50"
+        ),
+        1
+    );
+    assert_eq!(protect_sessions(db).await.unwrap(), 0);
     let m = [("cookie", master.as_str())];
     assert_eq!(
         request(a, "/private", "", &m, 200).await.body,
@@ -853,3 +881,29 @@ async fn share_links_with_one_label_lose_push_and_revoking_one_clears_the_name()
 }
 
 mod sso;
+
+#[tokio::test]
+async fn failed_conversion_keeps_all_rows_at_their_original_revision() {
+    let db = memory().await;
+    execute!(
+        &db,
+        "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed) VALUES
+       ('old_a','one','viewer',1,10),('old_b','two','viewer',2,20)"
+    );
+    execute!(
+        &db,
+        "CREATE TRIGGER refuse_second BEFORE UPDATE ON viewer_sessions WHEN OLD.username='two'
+       BEGIN SELECT RAISE(ABORT, 'fixture'); END"
+    );
+    assert!(protect_sessions(&db).await.is_err());
+    assert_eq!(
+        count!(
+            &db,
+            "SELECT COUNT(*) FROM viewer_sessions WHERE token IN ('old_a','old_b')"
+        ),
+        2
+    );
+    execute!(&db, "DROP TRIGGER refuse_second");
+    assert_eq!(protect_sessions(&db).await.unwrap(), 2);
+    assert_eq!(protect_sessions(&db).await.unwrap(), 0);
+}
