@@ -10,6 +10,7 @@ use axum::{
 use chrono::NaiveDateTime;
 use futures_util::TryStreamExt;
 use regex::Regex;
+use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 use ta_db::Database;
@@ -56,27 +57,36 @@ async fn service_filter(db: &Database) -> Result<&'static str, Error> {
 const SCAN_CAP: usize = 3000;
 const LOOKAHEAD: usize = SCAN_CAP + 1;
 
-/// The LIKE body of the SQL prefilter: a superset of what the boundary regex
-/// accepts. SQLite folds only ASCII case in `lower()` and LIKE, and PostgreSQL
-/// ILIKE folds by the database locale, so a hashtag letter with a case
-/// variant outside ASCII becomes a one-character wildcard. Simple case
-/// folding maps one character to one, so `_` covers every variant. `k` and
-/// `s` stand in too: the Kelvin sign and the long s fold to them. Cashtags
-/// match case-sensitively and are ASCII, so they keep every letter.
-fn candidate(tag: &str) -> String {
-    let hashtag = tag.starts_with('#');
-    tag.chars()
-        .map(|c| match c {
-            '_' => r"\_".to_owned(),
-            'k' | 'K' | 's' | 'S' if hashtag => "_".to_owned(),
-            c if hashtag && !c.is_ascii() && cased(c) => "_".to_owned(),
-            c => c.to_string(),
-        })
-        .collect()
-}
-
-fn cased(c: char) -> bool {
-    !c.to_lowercase().eq(c.to_uppercase())
+/// The SQL prefilter: every text holding the tag in any simple case-fold
+/// variant, which is exactly what the `(?i)` boundary regex can accept.
+/// SQLite `lower()` and LIKE fold only ASCII, and PostgreSQL ILIKE folds by
+/// the database locale, so each letter becomes the set of its variants
+/// instead (`k` also matches the Kelvin sign, `s` the long s). Only true
+/// variants are candidates, so unrelated tags never use up the scan cap.
+/// SQLite reads it as a GLOB pattern, PostgreSQL as a regular expression.
+fn candidate(tag: &str, pg: bool) -> String {
+    let mut out = String::from(if pg { "" } else { "*" });
+    for c in tag.chars() {
+        let mut class = ClassUnicode::new([ClassUnicodeRange::new(c, c)]);
+        class.case_fold_simple();
+        let variants: String = class
+            .iter()
+            .flat_map(|range| range.start()..=range.end())
+            .collect();
+        match (variants.chars().count(), c) {
+            (1, '$') if pg => out.push_str(r"\$"),
+            (1, _) => out.push(c),
+            _ => {
+                out.push('[');
+                out.push_str(&variants);
+                out.push(']');
+            }
+        }
+    }
+    if !pg {
+        out.push('*');
+    }
+    out
 }
 
 // Python's \w is letters, numbers and underscore, excluding combining marks.
@@ -124,14 +134,10 @@ pub(super) async fn search(
         regex::escape(&tag)
     ))
     .expect("validated literal tag");
-    let pattern = format!("%{}%", candidate(&tag));
     let grants = Grants::from(&user.scope);
     let pg = matches!(db, Database::Postgres(_));
-    let prefilter = if pg {
-        r"m.text ILIKE $1 ESCAPE '\'"
-    } else {
-        r"lower(m.text) LIKE lower($1) ESCAPE '\'"
-    };
+    let pattern = candidate(&tag, pg);
+    let prefilter = if pg { "m.text ~ $1" } else { "m.text GLOB $1" };
     let filter = match scope {
         "chat" => "m.account_id=$5 AND m.chat_id=$6",
         "mine" => "m.is_outgoing=1",

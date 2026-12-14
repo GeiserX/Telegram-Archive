@@ -66,7 +66,12 @@ impl Avatars {
                     continue;
                 }
                 let path = self.root.join(folder);
-                let Ok(modified) = path.metadata().and_then(|m| m.modified()) else {
+                // The avatar route resolves the folder first and refuses one
+                // that leads out of the media root, whatever its files point to.
+                let contained =
+                    std::fs::canonicalize(&path).is_ok_and(|real| real.starts_with(&media));
+                let modified = path.metadata().and_then(|m| m.modified());
+                let (true, Ok(modified)) = (contained, modified) else {
                     folders.remove(&private);
                     continue;
                 };
@@ -148,6 +153,32 @@ mod tests {
         std::fs::remove_file(&target).unwrap();
         assert!(avatars.clone().lookup(wanted()).await.is_empty());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_folder_linked_out_of_the_root_is_not_advertised() {
+        let tmp = tempfile::tempdir().unwrap();
+        let media = tmp.path().join("media");
+        std::fs::create_dir_all(media.join("avatars")).unwrap();
+        std::fs::write(media.join("inside.jpg"), b"jpg").unwrap();
+        // The users folder leads out of the root; its file links back in.
+        let away = tmp.path().join("away");
+        std::fs::create_dir(&away).unwrap();
+        std::os::unix::fs::symlink(media.join("inside.jpg"), away.join("7_1.jpg")).unwrap();
+        std::os::unix::fs::symlink(&away, media.join("avatars/users")).unwrap();
+        let avatars = Avatars::new(media.join("avatars"));
+        let wanted = || HashMap::from([((true, 7, 1), ta_db::AvatarPhotos::Any)]);
+        assert!(avatars.clone().lookup(wanted()).await.is_empty());
+        // A folder linked inside the root still serves its files.
+        std::fs::remove_file(media.join("avatars/users")).unwrap();
+        let kept = media.join("kept");
+        std::fs::create_dir(&kept).unwrap();
+        std::fs::write(kept.join("7_1.jpg"), b"jpg").unwrap();
+        std::os::unix::fs::symlink(&kept, media.join("avatars/users")).unwrap();
+        assert_eq!(
+            avatars.clone().lookup(wanted()).await,
+            HashSet::from([(true, 7, 1)])
+        );
     }
 
     // F020: a link to a file outside the media root is refused by the media
