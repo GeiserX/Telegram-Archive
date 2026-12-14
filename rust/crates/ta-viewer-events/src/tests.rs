@@ -78,8 +78,72 @@ const UNSUB: &str = "/api/push/unsubscribe";
 // A numeric address exercises validation without DNS. These tests never
 // start the delivery task or connect to a push endpoint.
 const ENDPOINT: &str = "https://93.184.216.34/example";
+// The P-256 generator point and an all-zero auth secret: well-formed keys
+// that `vapid::encrypt` accepts, with no secret in them.
+const P256DH: &str =
+    "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU";
+const AUTH: &str = "AAAAAAAAAAAAAAAAAAAAAA";
 fn body() -> Value {
-    json!({"endpoint":ENDPOINT,"keys":{"p256dh":"synthetic","auth":"fixture"}})
+    json!({"endpoint":ENDPOINT,"keys":{"p256dh":P256DH,"auth":AUTH}})
+}
+
+// F027: keys the encoder refuses are refused before anything is stored.
+#[tokio::test]
+async fn registration_refuses_keys_that_cannot_encrypt() {
+    let (app, pool) = fixture().await;
+    let mut point = P256DH.to_owned();
+    point.replace_range(1..2, "A"); // 0x04 prefix becomes 0x00
+    for (p256dh, auth) in [
+        ("synthetic", AUTH),
+        (point.as_str(), AUTH),
+        (P256DH, "fixture"),
+        (P256DH, "AAAAAAAAAAAAAAAAAAAA"),
+    ] {
+        let data = json!({"endpoint":ENDPOINT,"keys":{"p256dh":p256dh,"auth":auth}});
+        assert_eq!(
+            request(&app, Some(user("reader")), SUB, &data.to_string()).await,
+            (400, json!({"detail":"Invalid subscription keys"}))
+        );
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
+    assert!(vapid::encrypt(P256DH, AUTH, b"x").is_some());
+    assert_eq!(
+        request(&app, Some(user("reader")), SUB, &body().to_string())
+            .await
+            .0,
+        200
+    );
+}
+
+// F028: a failed unsubscribe write is a retryable error, not "not_found".
+#[tokio::test]
+async fn a_failed_unsubscribe_write_is_retryable() {
+    let (app, pool) = fixture().await;
+    request(&app, Some(user("reader")), SUB, &body().to_string()).await;
+    sqlx::query("ALTER TABLE push_subscriptions RENAME TO push_gone")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        request(&app, Some(user("reader")), UNSUB, &body().to_string())
+            .await
+            .0,
+        503
+    );
+    sqlx::query("ALTER TABLE push_gone RENAME TO push_subscriptions")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            request(&app, Some(user("reader")), UNSUB, &body().to_string()).await,
+            (200, json!({"status":"unsubscribed"}))
+        );
+    }
 }
 
 #[tokio::test]
@@ -194,7 +258,11 @@ async fn scoped_upsert_owner_delete_and_prune() {
         .unwrap();
     next.prune(&app, 500).await;
     assert!(next.current(&app, &second).await.unwrap());
+    // A 403 is a refused request (a VAPID or clock problem on our side, or a
+    // provider rule), not proof the device unsubscribed: keep the channel.
     next.prune(&app, 403).await;
+    assert!(next.current(&app, &second).await.unwrap());
+    next.prune(&app, 404).await;
     assert!(!next.current(&app, &second).await.unwrap());
     request(&app, Some(user("reader")), SUB, &data.to_string()).await;
     assert_eq!(
