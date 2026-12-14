@@ -2,10 +2,13 @@
 """Exercise two loopback viewers on isolated copies of a generated SQLite demo."""
 
 import argparse
+import inspect
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -14,8 +17,8 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote
 
-from ..viewer.__main__ import HOST, PYTHON, ready, start
-from ..viewer.scenarios import get, post
+from ..viewer.__main__ import HOST, PYTHON, environment, ready, start, stop
+from ..viewer.scenarios import EPOCH, get, post
 from ..viewer.wire import Peer, compare, expect
 from .compare import POSTER, archive, archive_diffs, check_time, verify_archive, webp_diff
 
@@ -94,6 +97,40 @@ def prepare(demo, dest):
     return refs, files
 
 
+def _start(stack, command, home, source, password, key, callback, settings):
+    if len(inspect.signature(start).parameters) >= 8:
+        return start(stack, command, home, source, password, key, callback, settings)
+    home.mkdir()
+    archive = shutil.copytree(source, home / "data")
+    with socket.socket() as sock:
+        sock.bind((HOST, 0))
+        port = sock.getsockname()[1]
+    env = (
+        environment(home)
+        | {
+            "BACKUP_PATH": str(archive),
+            "DATABASE_PATH": str(archive / "archive.db"),
+            "SESSION_DIR": str(home / "sessions"),
+            "VIEWER_HOST": HOST,
+            "VIEWER_PORT": str(port),
+            "VIEWER_USERNAME": "sample-admin",
+            "VIEWER_PASSWORD": password,
+            "VIEWER_TIMEZONE": "UTC",
+            "PARITY_EPOCH": str(EPOCH),
+            "INTERNAL_PUSH_SECRET": key.hex(),
+            "TRANSCRIPTION_ENABLED": str(callback).lower(),
+            "PUSH_NOTIFICATIONS": "off",
+            "MEDIA_OPEN_CMD": "test -f %PATH%",
+            "MEDIA_OPEN_PATH_CMD": "test -d %DIR%",
+        }
+        | settings
+    )
+    log = stack.enter_context((home / "server.log").open("wb"))
+    child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    stack.callback(stop, child)
+    return child, port
+
+
 @contextmanager
 def viewers(root, candidate, ffmpeg, *, cold=False):
     password = secrets.token_hex(16)
@@ -104,7 +141,7 @@ def viewers(root, candidate, ffmpeg, *, cold=False):
         for side, command in (("python", PYTHON), ("candidate", candidate)):
             home = root / (f"cold-{side}" if cold else side)
             settings = {"PATH": f"{ffmpeg.parent}:/usr/bin:/bin", "THUMBNAIL_CACHE_DIR": str(home / "cache")}
-            servers.append(start(stack, command, home, root / "demo", password, key, False, settings))
+            servers.append(_start(stack, command, home, root / "demo", password, key, False, settings))
         peers = []
         for child, port in servers:
             ready(child, port)
