@@ -23,6 +23,9 @@ type Pair = (i64, i64);
 pub(crate) struct Sizes {
     generation: u64,
     pub(crate) entries: HashMap<Vec<Pair>, (Instant, i64)>,
+    /// Test hook: signalled once a read has noted the generation.
+    #[cfg(test)]
+    pub(crate) noted: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 pub(crate) type SizeCache = Mutex<Sizes>;
 
@@ -63,6 +66,10 @@ pub(crate) async fn visible_bytes(state: &Shared, pairs: Vec<Pair>) -> Result<i6
             && at.elapsed() < Duration::from_secs(300)
         {
             return Ok(*bytes);
+        }
+        #[cfg(test)]
+        if let Some(noted) = &cache.noted {
+            noted.notify_one();
         }
         cache.generation
     };
