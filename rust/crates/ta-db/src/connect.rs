@@ -24,6 +24,7 @@ pub fn postgres_options(url: &str) -> Result<PgConnectOptions> {
     ) {
         return Err(Error::InvalidUrl);
     }
+    let rest = &recognized_query(rest);
     // The URL crate rejects userinfo without a hostname. SQLAlchemy allows
     // this for Unix sockets. Only fill that syntactic gap if SQLx really
     // selected a socket, so a bad path cannot silently fall back to TCP.
@@ -39,6 +40,66 @@ pub fn postgres_options(url: &str) -> Result<PgConnectOptions> {
         return Ok(opts);
     }
     PgConnectOptions::from_str(&format!("postgresql://{rest}")).map_err(|_| Error::InvalidUrl)
+}
+
+/// Keep only the query keys SQLx reads (sqlx-postgres 0.9 options/parse.rs).
+/// SQLx logs any other key at WARN with its value, so a key such as
+/// `sslpassword` would print a secret once a logger is installed.
+fn recognized_query(rest: &str) -> String {
+    let Some((base, query)) = rest.split_once('?') else {
+        return rest.to_owned();
+    };
+    let query = query.split_once('#').map_or(query, |(query, _)| query);
+    let mut kept = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        let known = matches!(
+            &*key,
+            "sslmode"
+                | "ssl-mode"
+                | "sslrootcert"
+                | "ssl-root-cert"
+                | "ssl-ca"
+                | "sslcert"
+                | "ssl-cert"
+                | "sslkey"
+                | "ssl-key"
+                | "statement-cache-capacity"
+                | "host"
+                | "hostaddr"
+                | "port"
+                | "dbname"
+                | "user"
+                | "password"
+                | "application_name"
+                | "options"
+        ) || (key.starts_with("options[") && key.ends_with(']'));
+        if known {
+            kept.append_pair(&key, &value);
+        }
+    }
+    let kept = kept.finish();
+    if kept.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}?{kept}")
+    }
+}
+
+#[test]
+fn unrecognized_query_keys_never_reach_sqlx() {
+    let secret = "pw-not-real";
+    let query = format!("sslmode=disable&sslpassword={secret}&options%5Bx%5D=1&ssl=true");
+    let kept = recognized_query(&format!("u@db.invalid/archive?{query}"));
+    assert_eq!(
+        kept,
+        "u@db.invalid/archive?sslmode=disable&options%5Bx%5D=1"
+    );
+    assert_eq!(
+        recognized_query("u@db.invalid/archive?ssl=true"),
+        "u@db.invalid/archive"
+    );
+    let opts = postgres_options(&format!("postgresql://u@db.invalid/archive?{query}")).unwrap();
+    assert!(!format!("{opts:?}").contains(secret));
 }
 
 #[test]
@@ -69,36 +130,7 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
         "postgres" | "postgresql" | "postgresql+asyncpg" | "postgres+asyncpg"
             if rest.starts_with("//") =>
         {
-            let opts = postgres_options(url)?.disable_statement_logging();
-            let target = postgres_target(&opts);
-            let pool = PgPoolOptions::new()
-                .max_connections(15)
-                .after_connect(|conn, _| {
-                    Box::pin(async move {
-                        sqlx::query("SET TIME ZONE 'UTC'").execute(conn).await?;
-                        Ok(())
-                    })
-                })
-                .connect_with(opts.clone())
-                .await
-                .map(Database::Postgres);
-            match pool {
-                Ok(db) => Ok(db),
-                // The pool retries a failed connection until its acquire
-                // timeout and then reports only the timeout. One direct
-                // attempt names the real cause: refused, wrong password, TLS.
-                Err(sqlx::Error::PoolTimedOut) => {
-                    let cause = match opts.connect().await {
-                        Ok(conn) => {
-                            let _ = conn.close().await;
-                            sqlx_cause(&sqlx::Error::PoolTimedOut)
-                        }
-                        Err(error) => sqlx_cause(&error),
-                    };
-                    Err(open_failed(target, cause))
-                }
-                Err(error) => Err(open_failed(target, sqlx_cause(&error))),
-            }
+            postgres(postgres_options(url)?.disable_statement_logging(), ACQUIRE).await
         }
         _ => Err(Error::InvalidUrl),
     }?;
@@ -173,6 +205,51 @@ async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
         .map_err(|error| open_failed(target, sqlx_cause(&error)))
 }
 
+/// SQLx's own default. Tests pass a shorter one.
+const ACQUIRE: Duration = Duration::from_secs(30);
+/// Bounds the one diagnostic attempt made after a pool timeout.
+const PROBE: Duration = Duration::from_secs(5);
+
+async fn postgres(opts: PgConnectOptions, acquire: Duration) -> Result<Database> {
+    let target = postgres_target(&opts);
+    let pool = PgPoolOptions::new()
+        .max_connections(15)
+        .acquire_timeout(acquire)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET TIME ZONE 'UTC'").execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_with(opts.clone())
+        .await;
+    match pool {
+        Ok(pool) => Ok(Database::Postgres(pool)),
+        // The pool retries a failed connection until its acquire timeout and
+        // then reports only the timeout. One bounded direct attempt names the
+        // real cause: refused, wrong password, TLS. A server that accepts and
+        // then stalls keeps the timeout as the cause.
+        Err(sqlx::Error::PoolTimedOut) => {
+            let probe = async {
+                match opts.connect().await {
+                    Ok(conn) => {
+                        let _ = conn.close().await;
+                        None
+                    }
+                    Err(error) => Some(sqlx_cause(&error)),
+                }
+            };
+            let cause = tokio::time::timeout(PROBE, probe)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| sqlx_cause(&sqlx::Error::PoolTimedOut));
+            Err(open_failed(target, cause))
+        }
+        Err(error) => Err(open_failed(target, sqlx_cause(&error))),
+    }
+}
+
 fn open_failed(target: impl ToString, cause: impl ToString) -> Error {
     Error::Open {
         target: target.to_string(),
@@ -216,31 +293,119 @@ mod tests {
     #[tokio::test]
     async fn a_sqlite_open_error_names_the_path_and_the_cause() {
         let dir = tempfile::tempdir().unwrap();
-        // A directory cannot be opened as a database file.
-        let path = dir.path().join("archive dir");
+        // A directory cannot be opened as a database file. The name holds
+        // characters the URL escapes, so only the plain path matches.
+        let path = dir.path().join("100% done? Ünï");
         std::fs::create_dir(&path).unwrap();
         let url = format!("{}?mode=rw", crate::sqlite_url(&path).unwrap());
         let message = connect(&url).await.unwrap_err().to_string();
         let shown = std::path::absolute(&path).unwrap();
-        assert!(message.contains(&shown.display().to_string()), "{message}");
+        let prefix = format!("could not open archive database {}: ", shown.display());
+        assert!(message.starts_with(&prefix), "{message}");
+        assert!(!message.contains("?mode=rw"), "{message}");
         assert!(
             message.contains("unable to open database file"),
             "{message}"
         );
     }
 
-    #[tokio::test]
-    async fn a_postgres_open_error_never_shows_the_password() {
-        // Port 1 refuses the connection without any server.
-        let (user, secret, host) = ("archive", "pw-not-real", "127.0.0.1:1");
+    fn fake_server(host: &str) -> (PgConnectOptions, &'static str) {
+        let (user, secret) = ("archive", "pw-not-real");
         let url = format!("postgresql://{user}:{secret}@{host}/archive?password={secret}");
-        let message = connect(&url).await.unwrap_err().to_string();
+        (postgres_options(&url).unwrap(), secret)
+    }
+
+    #[tokio::test]
+    async fn a_postgres_open_error_names_the_cause_and_never_the_password() {
+        // Port 1 refuses the connection without any server.
+        let (opts, secret) = fake_server("127.0.0.1:1");
+        let error = postgres(opts, Duration::from_secs(1)).await.unwrap_err();
+        let message = error.to_string();
         assert!(
-            message.contains("archive@127.0.0.1:1/archive:"),
+            message.starts_with("could not open archive database archive@127.0.0.1:1/archive: "),
             "{message}"
         );
         assert!(!message.contains(secret), "{message}");
         assert!(message.contains("Connection refused"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_postgres_server_keeps_the_pool_timeout_within_the_bound() {
+        // Accepts every connection and never answers the startup message.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                held.push(stream);
+            }
+        });
+        let (opts, _) = fake_server(&host);
+        let bound = Duration::from_secs(1) + PROBE + Duration::from_secs(10);
+        let error = tokio::time::timeout(bound, postgres(opts, Duration::from_secs(1)))
+            .await
+            .expect("the diagnostic attempt must be bounded")
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.ends_with(": pool timed out while waiting for an open connection"),
+            "{message}"
+        );
+    }
+
+    // SQLx reports an unrecognized URL key, with its value, through tracing,
+    // which forwards to `log` when no tracing subscriber is set. The process
+    // logger prints third-party warnings, so a secret there would be printed.
+    #[test]
+    fn no_log_record_carries_an_unrecognized_url_secret() {
+        static RECORDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        struct Capture;
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record) {
+                let line = format!("{} {}", record.target(), record.args());
+                RECORDS.lock().unwrap().push(line);
+            }
+            fn flush(&self) {}
+        }
+        log::set_logger(&Capture).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+        let seen = |text: &str| RECORDS.lock().unwrap().iter().any(|r| r.contains(text));
+        // Positive control: SQLx's own parser does reach the logger.
+        let _ = PgConnectOptions::from_str("postgresql://u@db.invalid/a?control-key=control-value");
+        assert!(seen("control-value"), "{:?}", RECORDS.lock().unwrap());
+        let secret = "pw-not-real";
+        postgres_options(&format!("postgresql://u@db.invalid/a?sslpassword={secret}")).unwrap();
+        assert!(!seen(secret), "{:?}", RECORDS.lock().unwrap());
+    }
+
+    #[test]
+    fn postgres_target_names_the_server_without_secrets() {
+        let secret = "pw-not-real";
+        for (url, shown) in [
+            (
+                "postgresql+asyncpg://role@/archive?host=%2Ftmp%2Fpg".to_owned(),
+                "role@/tmp/pg:5432/archive",
+            ),
+            (
+                format!("postgresql://role@db.invalid:5433/archive?password={secret}"),
+                "role@db.invalid:5433/archive",
+            ),
+            (
+                format!("postgresql://role@db.invalid/archive?sslmode=disable&password={secret}"),
+                "role@db.invalid:5432/archive",
+            ),
+            (
+                format!("postgresql://role@db.invalid/archive?sslpassword={secret}"),
+                "role@db.invalid:5432/archive",
+            ),
+        ] {
+            let target = postgres_target(&postgres_options(&url).unwrap());
+            assert_eq!(target, shown, "{url}");
+            assert!(!target.contains(secret));
+        }
     }
 
     #[test]
