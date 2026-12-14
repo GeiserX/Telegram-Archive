@@ -24,7 +24,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-pub use store::{end_session, revoke_share, revoke_viewer};
+pub use store::{end_session, protect_sessions, revoke_share, revoke_viewer};
 use ta_db::Database;
 use ta_scope::{ChatScope, Principal};
 use tokio::sync::Semaphore;

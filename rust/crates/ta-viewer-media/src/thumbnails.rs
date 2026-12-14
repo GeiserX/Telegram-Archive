@@ -1,17 +1,13 @@
 use super::*;
-use image::{ImageFormat, ImageReader, imageops::FilterType};
 use sha2::{Digest, Sha256};
 use std::{
     future::Future,
-    io::Cursor,
-    process::Stdio,
+    io::Write,
     time::{Duration, Instant},
 };
 use tokio::{
     fs,
-    process::Command,
     sync::{Mutex, Semaphore, watch},
-    time::timeout,
 };
 
 fn kind(extension: &str) -> Option<bool> {
@@ -169,16 +165,14 @@ impl Cache {
             // Old 400px stills used only the stem. Only reuse an unambiguous one.
             let legacy = self.legacy_still(&entry, &dest).await;
             if let Some(still) = legacy
-                && resize(still, dest.clone(), None).await.is_some()
+                && save(still, dest.clone(), false).await.is_some()
             {
                 Some(())
-            } else if let Some(frame) = extract(&source).await {
-                resize(source.clone(), dest.clone(), Some(frame)).await
             } else {
-                None
+                save(source.clone(), dest.clone(), true).await
             }
         } else {
-            resize(source.clone(), dest.clone(), None).await
+            save(source.clone(), dest.clone(), false).await
         };
         if success.is_none() {
             let mut failed = self.failed.lock().await;
@@ -224,82 +218,22 @@ impl Cache {
     }
 }
 
-async fn resize(path: PathBuf, output: PathBuf, frame: Option<Vec<u8>>) -> Option<()> {
+async fn save(path: PathBuf, output: PathBuf, video: bool) -> Option<()> {
+    let bytes = if video {
+        ta_thumbnails::video(&path).await?
+    } else {
+        tokio::task::spawn_blocking(move || ta_thumbnails::image(&path))
+            .await
+            .ok()??
+    };
     tokio::task::spawn_blocking(move || {
-        let bytes = if let Some(frame) = frame {
-            frame
-        } else {
-            if path.metadata().ok()?.len() > 50 * 1024 * 1024 {
-                return None;
-            }
-            std::fs::read(path).ok()?
-        };
-        let reader = ImageReader::new(Cursor::new(bytes))
-            .with_guessed_format()
-            .ok()?;
-        let decoder = reader.into_decoder().ok()?;
-        let (w, h) = image::ImageDecoder::dimensions(&decoder);
-        if u64::from(w) * u64::from(h) > 25_000_000 {
-            return None;
-        }
-        let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
-        if w > 320 || h > 320 {
-            image = image.resize(320, 320, FilterType::Lanczos3)
-        }
         let mut temp = tempfile::NamedTempFile::new_in(output.parent()?).ok()?;
-        image
-            .to_rgba8()
-            .write_to(&mut temp, ImageFormat::WebP)
-            .ok()?;
+        temp.write_all(&bytes).ok()?;
         temp.persist(output).ok()?;
         Some(())
     })
     .await
-    .ok()
-    .flatten()
-}
-
-async fn extract(source: &Path) -> Option<Vec<u8>> {
-    for time in ["1", "0"] {
-        let output = Command::new("ffmpeg")
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .args([
-                "-nostdin",
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-format_whitelist",
-                "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi",
-                "-max_pixels",
-                "25000000",
-                "-ss",
-                time,
-                "-i",
-            ])
-            .arg(source)
-            .args([
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=trunc(iw*sar):ih,setsar=1,scale=320:320:force_original_aspect_ratio=decrease",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "png",
-                "pipe:1",
-            ])
-            .output();
-        if let Ok(Ok(out)) = timeout(Duration::from_secs(15), output).await
-            && out.status.success()
-            && !out.stdout.is_empty()
-        {
-            return Some(out.stdout);
-        }
-    }
-    None
+    .ok()?
 }
 
 fn unavailable() -> Error {
@@ -444,66 +378,9 @@ mod tests {
             tokio::task::yield_now().await;
         }
         let quick = cache.shared("b.webp".into(), async { Some(PathBuf::from("quick")) });
-        let quick = timeout(Duration::from_secs(5), quick).await;
+        let quick = tokio::time::timeout(Duration::from_secs(5), quick).await;
         assert_eq!(quick.ok().flatten(), Some(PathBuf::from("quick")));
         release.add_permits(1);
         assert_eq!(slow.await.unwrap(), Some(PathBuf::from("slow")));
-    }
-
-    #[tokio::test]
-    #[ignore = "requires local ffmpeg binary"]
-    async fn short_video_first_frame() {
-        let tmp = tempfile::tempdir().unwrap();
-        let source = tmp.path().join("sample.mp4");
-        let status = Command::new("ffmpeg")
-            .args([
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=blue:s=128x64:d=0.2",
-                "-c:v",
-                "mpeg4",
-            ])
-            .arg(&source)
-            .status()
-            .await
-            .unwrap();
-        assert!(status.success());
-        let frame = extract(&source).await.unwrap();
-        let img = image::load_from_memory(&frame).unwrap();
-        assert_eq!((img.width(), img.height()), (320, 160));
-    }
-
-    #[tokio::test]
-    #[ignore = "requires local ffmpeg binary"]
-    async fn anamorphic_video_keeps_display_aspect() {
-        let tmp = tempfile::tempdir().unwrap();
-        let source = tmp.path().join("anamorphic.mp4");
-        let status = Command::new("ffmpeg")
-            .args([
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=blue:s=720x576:d=0.2",
-                "-vf",
-                "setsar=64/45",
-                "-c:v",
-                "mpeg4",
-            ])
-            .arg(&source)
-            .status()
-            .await
-            .unwrap();
-        assert!(status.success());
-        let frame = extract(&source).await.unwrap();
-        let img = image::load_from_memory(&frame).unwrap();
-        // 720x576 at 64:45 displays as 1024x576 (16:9), so it fits as 320x180.
-        assert_eq!((img.width(), img.height()), (320, 180));
     }
 }

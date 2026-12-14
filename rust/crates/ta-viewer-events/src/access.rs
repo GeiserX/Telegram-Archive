@@ -95,7 +95,7 @@ impl Identity {
                     .iter()
                     .filter_map(|v| v.to_str().ok()),
             )
-            .map(String::from)
+            .map(ta_scope::viewer_session_id)
         };
         Self { user, session }
     }
