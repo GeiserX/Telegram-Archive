@@ -225,7 +225,9 @@ pub(crate) fn swap_link(link: &Path, expected: &Path, target: &Path) -> io::Resu
     Ok(())
 }
 
-pub(crate) fn replace_prefix(old: &Path, complete: &Path, minimum: u64) -> io::Result<()> {
+/// Atomically replace a short regular file only if all its bytes match the
+/// beginning of a verified file. Recheck the prefix under the directory lock.
+pub fn replace_prefix(old: &Path, complete: &Path, minimum: u64) -> io::Result<()> {
     let real = complete.canonicalize()?;
     let dir = parent(old)?;
     let tmp = Builder::new()

@@ -768,3 +768,92 @@ async fn byte_cache_is_scoped_and_manual_refresh_invalidates_it() {
     get(&app, "/api/stats/refresh", admin()).await;
     assert_eq!(size(get(&app, "/api/stats", p).await), 1.0);
 }
+
+// F035: a calculation marker left without its cache does not skip the
+// first calculation.
+#[tokio::test]
+async fn initialize_rebuilds_a_cache_missing_behind_its_marker() {
+    let db = setup().await;
+    sqlx::query(
+        "INSERT INTO metadata (key,value) VALUES ('stats_calculated_at','2025-01-01T00:00:00')",
+    )
+    .execute(pool(&db))
+    .await
+    .unwrap();
+    initialize(&db, PathBuf::new()).await.unwrap();
+    assert_eq!(get(&app(&db), "/api/stats", viewer()).await["messages"], 6);
+}
+
+// F036: the calculation time is read with the counts it describes, while a
+// refresh keeps publishing new pairs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stats_timestamp_belongs_to_its_payload() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let db = setup().await;
+    let app = app(&db);
+    get(&app, "/api/stats/refresh", admin()).await;
+    const PUBLISH: &str = "UPDATE metadata SET value=CASE key
+        WHEN 'cached_stats' THEN json_object('messages',$1) ELSE 'run-' || $1 END
+        WHERE key IN ('cached_stats','stats_calculated_at')";
+    sqlx::query(PUBLISH)
+        .bind(0)
+        .execute(pool(&db))
+        .await
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = tokio::spawn({
+        let (db, stop) = (db.clone(), stop.clone());
+        async move {
+            let mut run = 1;
+            while !stop.load(Ordering::Relaxed) {
+                sqlx::query(PUBLISH)
+                    .bind(run)
+                    .execute(pool(&db))
+                    .await
+                    .unwrap();
+                run += 1;
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    for _ in 0..300 {
+        let stats = get(&app, "/api/stats", viewer()).await;
+        assert_eq!(
+            stats["stats_calculated_at"],
+            format!("run-{}", stats["messages"]),
+        );
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.await.unwrap();
+}
+
+// F037: a scoped byte read that started before a refresh cannot store its
+// older total after the refresh cleared the cache.
+#[tokio::test]
+async fn a_read_from_before_a_refresh_does_not_refill_the_byte_cache() {
+    let db = setup().await;
+    let mut config = Config::load(|_| None);
+    config.storage = PathBuf::new();
+    let state: Shared = Arc::new(Viewer {
+        db: db.clone(),
+        config,
+        bytes: Default::default(),
+        cursor_key: Default::default(),
+    });
+    // Hold the only connection, so the read waits after it noted the cache
+    // generation and before its query runs.
+    let held = pool(&db).acquire().await.unwrap();
+    let noted = Arc::new(tokio::sync::Notify::new());
+    state.bytes.lock().await.noted = Some(noted.clone());
+    let reader = tokio::spawn({
+        let state = state.clone();
+        async move { stats::visible_bytes(&state, vec![(2, 41)]).await.ok() }
+    });
+    // The read has noted the generation; the held connection keeps its query
+    // from running until the refresh below.
+    noted.notified().await;
+    state.bytes.lock().await.clear();
+    drop(held);
+    assert!(reader.await.unwrap().is_some());
+    assert!(state.bytes.lock().await.entries.is_empty());
+}
