@@ -192,6 +192,67 @@ async fn tags_preserve_the_selected_copy_and_match_whole_tokens() {
     }
 }
 
+// F017: SQLite folds only ASCII case, so the SQL prefilter must keep the
+// Unicode case variants the hashtag matcher accepts.
+#[tokio::test]
+async fn hashtag_candidates_keep_unicode_case_variants() {
+    let db = archive().await;
+    sqlx::raw_sql(
+        "UPDATE messages SET text='caf\u{e9} #CAF\u{c9}' WHERE account_id=1 AND id=1;
+        UPDATE messages SET text='#\u{212a}ey and $XY' WHERE account_id=2 AND id=1;",
+    )
+    .execute(pool(&db))
+    .await
+    .unwrap();
+    let app = viewer(&db, all(), false);
+    // #café against #CAFÉ, #key against the Kelvin sign, and a cashtag.
+    for path in [
+        "/api/tags/%23caf%C3%A9",
+        "/api/tags/%23key",
+        "/api/tags/$XY",
+    ] {
+        assert_eq!(request(&app, path, 200).await["total"], 1, "{path}");
+    }
+}
+
+// F018: a scan that read exactly the cap and found the end is not truncated.
+#[tokio::test]
+async fn truncation_needs_a_candidate_past_the_cap() {
+    let db = archive().await;
+    sqlx::raw_sql(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2999)
+         INSERT INTO messages (account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+         SELECT 1,8,1000+i,'2020-01-01 00:00:00','x#cap',0,0 FROM n;
+         UPDATE messages SET text='#cap' WHERE account_id=1 AND chat_id=8 AND id=1;",
+    )
+    .execute(pool(&db))
+    .await
+    .unwrap();
+    let app = viewer(&db, all(), false);
+    let flags = |page: Value| {
+        [
+            page["total"].clone(),
+            page["total_capped"].clone(),
+            page["truncated"].clone(),
+        ]
+    };
+    assert_eq!(
+        flags(request(&app, "/api/tags/%23cap", 200).await),
+        [json!(1), json!(false), json!(false)]
+    );
+    sqlx::raw_sql(
+        "INSERT INTO messages (account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+         VALUES (1,8,9000,'2019-01-01 00:00:00','x#cap',0,0)",
+    )
+    .execute(pool(&db))
+    .await
+    .unwrap();
+    assert_eq!(
+        flags(request(&app, "/api/tags/%23cap", 200).await),
+        [json!(1), json!(true), json!(true)]
+    );
+}
+
 #[tokio::test]
 async fn transcript_hits_keep_account_keys_deduplicate_and_respect_no_download() {
     let db = archive().await;
