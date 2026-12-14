@@ -3,7 +3,8 @@
 //! an initialized database, the media directory and UTC observation times.
 mod formatting;
 mod media;
-pub use formatting::Formatting;
+pub use formatting::{Formatting, archive_json};
+pub use store::Stamp;
 mod store;
 
 use chrono::NaiveDateTime;
@@ -11,7 +12,7 @@ use indexmap::IndexMap;
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroUsize,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use store::Tx;
 use ta_db::Database;
@@ -179,6 +180,12 @@ pub trait Client {
     fn take_metadata(&mut self) -> Option<HistoryMetadata> {
         None
     }
+    /// Cap durable progress while still committing later rows. The cap must
+    /// be the last safe ID before a retryable failure, never a page offset.
+    /// Message order is checked independently of this limit.
+    fn history_cursor_limit(&self) -> Option<i64> {
+        None
+    }
     /// Highest deliberately filtered message at the end of a successful read.
     fn filtered_through(&self) -> Option<i64> {
         None
@@ -191,43 +198,36 @@ pub trait Client {
     /// buffered row, or the result's receipt time for an unbuffered read.
     /// Sampling the clock here would misdate delayed deliveries.
     fn history_observed_at(&self) -> NaiveDateTime;
+    /// Return the complete declared contents. Report a short read with
+    /// Error::ShortDownload, an exhausted request with Error::Client, and
+    /// cooperative cancellation with Error::Interrupted.
     fn download(
         &mut self,
         peer: i64,
         message: i64,
         document: &Document,
     ) -> impl Future<Output = Result<Vec<u8>>> + Send;
-    fn pinned(&mut self, peer: i64, limit: usize) -> impl Future<Output = Result<Vec<i64>>> + Send;
-    fn folders(&mut self) -> impl Future<Output = Result<Vec<Folder>>> + Send;
-}
-
-fn observations(
-    client: &mut impl Client,
-    message: &Message,
-) -> Result<(serde_json::Value, Option<HistoryMetadata>)> {
-    let mut metadata = client.take_metadata();
-    // Every write keys the attachment by the document that is transferred.
-    if let (Some(doc), Some(media)) = (
-        &message.document,
-        metadata.as_mut().and_then(|f| f.media.as_mut()),
-    ) {
-        match media.file_id {
-            None => media.file_id = Some(doc.id),
-            Some(id) if id != doc.id => return Err(Error::Invalid),
-            Some(_) => {}
+    /// Save into a fresh, absent path owned by the writer. Leave a closed
+    /// regular file and relinquish it on success. The writer cleans up on
+    /// failure or cancellation. File transports can bypass the byte buffer.
+    fn download_to(
+        &mut self,
+        peer: i64,
+        message: i64,
+        document: &Document,
+        path: &Path,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let download = self.download(peer, message, document);
+        async move {
+            let bytes = download.await?;
+            if bytes.len() as u64 != document.size {
+                return Err(Error::ShortDownload);
+            }
+            media::save_bytes(path, bytes).await
         }
     }
-    let raw = match &mut metadata {
-        Some(fields) => fields.raw.take(),
-        None => client.formatting(message).raw(),
-    };
-    Ok((raw, metadata))
-}
-
-fn stored_name(metadata: Option<&HistoryMetadata>) -> Option<&str> {
-    metadata
-        .and_then(|f| f.media.as_ref())
-        .and_then(|m| m.name.as_deref())
+    fn pinned(&mut self, peer: i64, limit: usize) -> impl Future<Output = Result<Vec<i64>>> + Send;
+    fn folders(&mut self) -> impl Future<Output = Result<Vec<Folder>>> + Send;
 }
 
 pub struct Archive {
@@ -245,7 +245,47 @@ pub struct Prepared {
     observed_at: NaiveDateTime,
     raw: serde_json::Value,
     metadata: Option<HistoryMetadata>,
-    file: Option<media::FileRecord>,
+    media: Option<MediaMetadata>,
+    download: media::Download,
+}
+
+impl Prepared {
+    fn observe(
+        account: i32,
+        chat: i64,
+        client: &mut impl Client,
+        message: Message,
+        observed_at: NaiveDateTime,
+    ) -> Result<Self> {
+        let mut metadata = client.take_metadata();
+        let (raw, mut media) = match &mut metadata {
+            Some(fields) => (fields.raw.take(), fields.media.take()),
+            None => (client.formatting(&message).raw(), None),
+        };
+        // Older clients only supply a Document. Keep its identity even if
+        // the transfer fails or the message was already seen by a listener.
+        if let Some(doc) = &message.document {
+            let info = media.get_or_insert_default();
+            if info.kind.is_empty() {
+                info.kind = "document";
+            }
+            if *info.file_id.get_or_insert(doc.id) != doc.id {
+                return Err(Error::Invalid);
+            }
+            info.size = info.size.or_else(|| i64::try_from(doc.size).ok());
+            info.mime.get_or_insert_with(|| doc.mime_type.clone());
+        }
+        Ok(Self {
+            account,
+            chat,
+            message,
+            observed_at,
+            raw,
+            metadata,
+            media,
+            download: media::Download::Deferred,
+        })
+    }
 }
 
 impl Archive {
@@ -330,9 +370,10 @@ impl Archive {
                 }
                 cursor = message.id;
                 let observed_at = client.history_observed_at();
-                let (raw, metadata) = observations(client, &message)?;
+                let mut item = Prepared::observe(self.account, chat, client, message, observed_at)?;
+                let message = &item.message;
                 // Preserve the legacy client's eager sender behavior.
-                if metadata.is_none()
+                if item.metadata.is_none()
                     && message.sender.id > 0
                     && senders.get(&message.sender.id) != Some(&message.sender)
                 {
@@ -341,31 +382,27 @@ impl Archive {
                     tx.commit().await?;
                     senders.insert(message.sender.id, message.sender.clone());
                 }
-                let name = stored_name(metadata.as_ref());
-                let file = match self.document(client, chat, &message, 3, name).await {
-                    Err(Error::ShortDownload) => None,
-                    result => result?,
-                };
-                batch.push(Prepared {
-                    account: self.account,
-                    chat,
-                    message,
-                    observed_at,
-                    raw,
-                    file,
-                    metadata,
-                });
+                item.download = self
+                    .document(client, chat, &item, media::HISTORY_TRIES)
+                    .await?;
+                batch.push(item);
                 if batch.len() == batch_size {
-                    self.checkpoint(chat, &batch, now).await?;
+                    self.checkpoint(chat, &batch, client.history_cursor_limit(), now)
+                        .await?;
                     batch.clear();
                 }
             }
             if !batch.is_empty() {
-                self.checkpoint(chat, &batch, now).await?
+                self.checkpoint(chat, &batch, client.history_cursor_limit(), now)
+                    .await?
             }
             // Only after all preceding rows are durable. Never use a page offset
             // here, since it may include placeholders or unread rows.
-            if let Some(last) = client.filtered_through().filter(|&last| last > cursor) {
+            if let Some(last) = client
+                .filtered_through()
+                .map(|id| id.min(client.history_cursor_limit().unwrap_or(id)))
+                .filter(|&last| last > cursor)
+            {
                 let mut tx = self.writer().await?;
                 tx.advance(self.account, chat, last, 0, now).await?;
                 tx.commit().await?;
@@ -381,8 +418,13 @@ impl Archive {
                 self.refresh_topics(client, chat, now).await?;
             }
         }
-        let folders = client.folders().await?;
-        self.folders(&folders, now).await?;
+        match client.folders().await {
+            Ok(folders) => self.folders(&folders, now).await?,
+            Err(Error::Client) => {
+                eprintln!("Could not refresh chat folders. Keeping the previous list.")
+            }
+            Err(error) => return Err(error),
+        }
         self.statistics(now).await
     }
 
@@ -410,12 +452,24 @@ impl Archive {
         tx.commit().await
     }
 
-    async fn checkpoint(&self, chat: i64, batch: &[Prepared], now: NaiveDateTime) -> Result<()> {
+    async fn checkpoint(
+        &self,
+        chat: i64,
+        batch: &[Prepared],
+        limit: Option<i64>,
+        now: NaiveDateTime,
+    ) -> Result<()> {
+        let last = batch.last().ok_or(Error::Invalid)?.message.id;
+        // A buffered client may already know about a failure beyond this batch.
+        let through = last.min(limit.unwrap_or(last));
+        if through < 0 {
+            return Err(Error::Invalid);
+        }
         let mut tx = self.write_batch(chat, batch, now, false).await?;
         tx.advance(
             self.account,
             chat,
-            batch.last().ok_or(Error::Invalid)?.message.id,
+            through,
             batch.len().try_into().map_err(|_| Error::Invalid)?,
             now,
         )
@@ -431,19 +485,11 @@ impl Archive {
         client: &mut impl Client,
     ) -> Result<Prepared> {
         let observed_at = client.history_observed_at();
-        // Clients without metadata keep the formatting fallback.
-        let (raw, metadata) = observations(client, &message)?;
-        let name = stored_name(metadata.as_ref());
-        let file = self.document(client, chat, &message, 3, name).await?;
-        Ok(Prepared {
-            account: self.account,
-            chat,
-            message,
-            observed_at,
-            raw,
-            file,
-            metadata,
-        })
+        let mut item = Prepared::observe(self.account, chat, client, message, observed_at)?;
+        item.download = self
+            .document(client, chat, &item, media::HISTORY_TRIES)
+            .await?;
+        Ok(item)
     }
 
     /// Commit one batch without updating the incremental sweep cursor.
@@ -588,105 +634,60 @@ impl Listener<'_> {
     ) -> Result<()> {
         let db = self.archive;
         let chat = peer.id;
-        let (message, raw, metadata) = match event {
+        let edit = matches!(event, Update::Edit(_));
+        let mut message = match event {
             Update::Reactions(id, counts) => {
                 self.observe(chat, id, counts, false, now);
                 return Ok(());
             }
             Update::Delete(id) => return db.delete(chat, id, now).await,
-            Update::Edit(mut message) => {
-                let counts = message.reactions.take();
-                let (raw, metadata) = observations(client, &message)?;
-                self.observe_message(chat, message.id, counts, metadata.as_ref(), now);
-                let mut tx = db.writer().await?;
-                let outcome = tx
-                    .edit(
-                        db.account,
-                        chat,
-                        &message,
-                        &raw,
-                        now,
-                        store::Origin::Live(metadata.as_ref()),
-                    )
-                    .await?;
-                let media = metadata.as_ref().and_then(|fields| fields.media.as_ref());
-                if matches!(outcome, store::Edit::Replaced)
-                    && let Some(info) = media
-                {
-                    tx.save_media(db.account, chat, message.id, info, None, now)
-                        .await?;
-                }
-                tx.commit().await?;
-                match outcome {
-                    store::Edit::Missing => (message, raw, metadata),
-                    store::Edit::Existing => return Ok(()),
-                    store::Edit::Replaced | store::Edit::Added | store::Edit::Pending => {
-                        // The empty row is durable before transport starts.
-                        // Completion checks the file identity again.
-                        match db
-                            .document(client, chat, &message, 1, stored_name(metadata.as_ref()))
-                            .await
-                        {
-                            Ok(Some(file)) => {
-                                let mut tx = db.writer().await?;
-                                if let Some(info) = media {
-                                    tx.save_media(
-                                        db.account,
-                                        chat,
-                                        message.id,
-                                        info,
-                                        Some(&file),
-                                        now,
-                                    )
-                                    .await?;
-                                } else {
-                                    tx.save_file(db.account, chat, &message, &file, now).await?;
-                                }
-                                tx.commit().await?;
-                            }
-                            Ok(None) | Err(Error::ShortDownload) => {}
-                            Err(err) => return Err(err),
-                        }
-                        return Ok(());
+            Update::Edit(message) | Update::New(message) => message,
+        };
+        let counts = message.reactions.take();
+        let mut item = Prepared::observe(db.account, chat, client, message, now)?;
+        self.observe_message(chat, item.message.id, counts, item.metadata.as_ref(), now);
+        if edit {
+            let mut tx = db.writer().await?;
+            let outcome = tx
+                .edit(db.account, chat, &item, now, store::Origin::Live)
+                .await?;
+            if matches!(outcome, store::Edit::Attachment) {
+                // Commit the replacement identity and any filter decision
+                // before starting transport. A late completion rechecks it.
+                tx.save_media(db.account, chat, &item, now).await?;
+            }
+            tx.commit().await?;
+            match outcome {
+                store::Edit::Missing => {}
+                store::Edit::Existing => return Ok(()),
+                store::Edit::Attachment => {
+                    item.download = db.document(client, chat, &item, 1).await?;
+                    if !matches!(item.download, media::Download::Deferred) {
+                        let mut tx = db.writer().await?;
+                        tx.save_media(db.account, chat, &item, now).await?;
+                        tx.commit().await?;
                     }
+                    return Ok(());
                 }
             }
-            Update::New(mut message) => {
-                let counts = message.reactions.take();
-                let (raw, metadata) = observations(client, &message)?;
-                self.observe_message(chat, message.id, counts, metadata.as_ref(), now);
-                (message, raw, metadata)
-            }
-        };
-        let file = match db.document(client, chat, &message, 1, None).await {
-            Err(Error::ShortDownload) => None,
-            result => result?,
-        };
+        }
+        item.download = db.document(client, chat, &item, 1).await?;
+        // The live listener inserts a new attachment only after publication.
+        // History retries an incomplete transfer at its own observation time.
+        // Replacements above already have an identity and retain it on error.
+        if matches!(item.download, media::Download::Pending(_)) {
+            item.media = None;
+        }
         let mut tx = db.writer().await?;
         tx.chat(db.account, peer, client.shared_dialog(chat), None, now)
             .await?;
-        if let Some(profile) = metadata.as_ref().and_then(|f| f.sender.as_ref()) {
-            tx.profile(message.sender.id, profile, now).await?;
-        } else if metadata.is_none() && message.sender.id > 0 {
-            tx.sender(&message.sender, now).await?;
+        if let Some(profile) = item.metadata.as_ref().and_then(|f| f.sender.as_ref()) {
+            tx.profile(item.message.sender.id, profile, now).await?;
+        } else if item.metadata.is_none() && item.message.sender.id > 0 {
+            tx.sender(&item.message.sender, now).await?;
         }
-        tx.insert(
-            db.account,
-            chat,
-            &Prepared {
-                account: db.account,
-                chat,
-                message,
-                observed_at: now,
-                raw,
-                file,
-                metadata,
-            },
-            db.owner,
-            now,
-            "listener",
-        )
-        .await?;
+        tx.insert(db.account, chat, &item, db.owner, now, "listener")
+            .await?;
         tx.commit().await
     }
 

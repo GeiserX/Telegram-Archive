@@ -554,10 +554,11 @@ async fn callback_fills_matching_open_rows_once_and_publishes_only_changes() {
         &db,
         r#"INSERT INTO media_transcripts
         (account_id,media_id,status,idempotency_key,job_id,requested_at,created_at,source) VALUES
-        (1,'shared','queued','digest',NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'original'),
+        (1,'shared','queued','digest','job',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'original'),
         (2,'shared','running','digest','job',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,NULL),
         (1,'imported','running','digest','other',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,NULL),
-        (1,'elsewhere','done','digest',NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,NULL)"#,
+        (1,'elsewhere','done','digest',NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,NULL),
+        (1,'duplicate','queued','digest',NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,NULL)"#,
     )
     .await;
     let (tx, mut rx) = broadcast::channel::<TranscriptChange>(8);
@@ -610,8 +611,18 @@ async fn callback_fills_matching_open_rows_once_and_publishes_only_changes() {
         assert!(row["completed_at"].is_string());
     }
     assert_eq!(rows[1]["source"], "original");
-    assert!(rows[1]["job_stored_at"].is_string());
-    assert!(rows[0]["job_stored_at"].is_null());
+    // Same audio, no job yet: a later attempt the delivery must not answer.
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let unbound: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM media_transcripts WHERE media_id='duplicate'
+         AND status='queued' AND job_id IS NULL AND text IS NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(unbound, 1);
     assert_eq!(
         call(&read, "GET", AUDIO, user(), 200).await[0]["status"],
         "running"
@@ -631,7 +642,7 @@ async fn callback_fills_matching_open_rows_once_and_publishes_only_changes() {
 }
 
 #[tokio::test]
-async fn unassigned_outcomes_cancel_and_fail_without_touching_assigned_jobs() {
+async fn deliveries_without_a_matching_job_leave_open_attempts_alone() {
     let db = archive().await;
     sql(
         &db,
@@ -642,24 +653,26 @@ async fn unassigned_outcomes_cancel_and_fail_without_touching_assigned_jobs() {
     )
     .await;
     let app = callback::routes(db.clone(), true, &secret()).merge(protected(db, settings()));
-    send(
-        &app,
-        signed(
-            r#"{"type":"transcription.cancelled","data":{"metadata":{"content_hash":"digest"}}}"#,
-        ),
-        204,
-    )
-    .await;
+    // A jobless redelivery and another job's outcome for the same audio say
+    // nothing about the open attempt that has no job yet.
+    for body in [
+        r#"{"type":"transcription.cancelled","data":{"metadata":{"content_hash":"digest"}}}"#,
+        r#"{"type":"transcription.failed","data":{"job_id":"","metadata":{"content_hash":"digest"}}}"#,
+        r#"{"type":"transcription.completed","data":{"job_id":"earlier","metadata":{"content_hash":"digest"},"text":"stale"}}"#,
+    ] {
+        send(&app, signed(body), 204).await;
+    }
     let rows = call(&app, "GET", STORAGE, user(), 200).await;
-    assert_eq!(rows[1]["status"], "failed");
-    assert_eq!(rows[1]["error"], "cancelled");
-    assert!(rows[1]["job_stored_at"].is_null());
+    assert_eq!(rows[1]["status"], "queued");
+    assert!(rows[1]["text"].is_null());
+    assert!(rows[1]["job_id"].is_null());
     assert_eq!(rows[0]["status"], "running");
     send(&app,signed(r#"{"type":"transcription.failed","data":{"job_id":"remaining","metadata":{"content_hash":"digest"},"error":{"code":"no_audio"}}}"#),204).await;
     let rows = call(&app, "GET", STORAGE, user(), 200).await;
     assert_eq!(rows[0]["status"], "failed");
     assert_eq!(rows[0]["error"], "no_audio");
     assert!(rows[0]["engine_name"].is_null());
+    assert_eq!(rows[1]["status"], "queued");
 }
 
 #[tokio::test]
