@@ -40,11 +40,11 @@ docker run -it --rm \
   -e TELEGRAM_API_ID=12345678 \
   -e TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef \
   -e TELEGRAM_PHONE=+15550100000 \
-  drumsergio/telegram-archive:latest \
+  drumsergio/telegram-archive:9 \
   python -m telegram_archive auth
 ```
 
-`latest` is the tag the Community Applications template installs. If you changed it, use the tag the container's **Repository** field shows, so the login runs on the same image.
+The Community Applications templates use the `9` tag. To move to 10.0, follow the [upgrade instructions](../operations/upgrading.md#upgrading-to-100) before changing either image. Existing installations can still point to `latest`. To stay on 9.x, set **Repository** to `drumsergio/telegram-archive:9` for the backup and `drumsergio/telegram-archive-viewer:9` for the viewer before the next update. If you pin a more specific version, use that same version for login.
 
 Enter the code it asks for, and your two-step verification password if the account has one. If the code never arrives, type `qr` at the prompt, or run the same command with `--qr` after `auth`, and scan the QR code from your phone. The session file lands in the `session` folder and every later start reuses it. The [login page](telegram-login.md) shows what the prompts look like and what to do when the code never arrives.
 

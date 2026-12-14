@@ -5,8 +5,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "telegram-archive"
-version = "9.14.2"
-description = "Automated Telegram backup with Docker. Performs incremental backups of messages and media on a configurable schedule."
+version = "10.0.0"
+description = "Automated Telegram backup. Performs incremental backups of messages and media on a configurable schedule."
 readme = "README.md"
 requires-python = ">=3.14"
 license = "GPL-3.0-or-later"
@@ -14,7 +14,7 @@ license-files = ["LICENSE"]
 authors = [
     {name = "Sergio Fernández", email = "sergio@geiser.cloud"}
 ]
-keywords = ["telegram", "backup", "archive", "docker", "telethon"]
+keywords = ["telegram", "backup", "archive"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: End Users/Desktop",

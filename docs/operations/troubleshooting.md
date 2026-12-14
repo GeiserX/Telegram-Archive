@@ -2,6 +2,16 @@
 
 This page covers health checks, logs and known symptoms with their fixes.
 
+With the [Rust services](../getting-started/docker.md#rust-services), check both containers and the archive separately.
+
+```bash
+docker compose exec telegram-backup check-heartbeat
+docker compose exec telegram-viewer check-viewer
+docker compose exec telegram-backup telegram-archive status --json
+```
+
+The first two probes check scheduler liveness and the viewer health endpoint. Check the last backup and each account’s result in the logs too. For a failed login, review [Rust login](../getting-started/telegram-login.md#rust-login) before retrying. The Python commands, log messages and session recovery steps below apply to Python images.
+
 ## Health checks
 
 Both images declare a Docker health check. Read the result with:
@@ -161,7 +171,7 @@ This prints cached figures. They are all zero until the first backup has complet
 | `Session not authorized` | Telegram no longer accepts the session. See [Log in to Telegram](../getting-started/telegram-login.md#log-in-again). | Stop the backup service, run `auth` again, start the service. |
 | `No module named telegram_archive` | Images up to and including 8.16.1 know the module only as `src`. See [the module rename](upgrading.md#module-rename). | Run the same command with `python -m src`, or move both image pins to 8.17.0 or later. |
 | The viewer answers 503 `Viewer authentication is not configured` | No login method is set, so the viewer serves no data by design. See [Logins, viewer accounts and share links](../viewer/access.md). | Set `VIEWER_USERNAME` and `VIEWER_PASSWORD`, or `AUTH_PROXY_HEADER`, or `ALLOW_ANONYMOUS_VIEWER=true`, in the viewer's environment. |
-| The viewer shows no chats while the backup has data | The two containers resolve different databases, usually because `DATABASE_DIR` or `DATABASE_PATH` is set only in `.env`. See [SQLite and PostgreSQL](../configuration/database.md). | Use `DB_PATH`, or add the same variable to the viewer's `environment:` block. Both containers need identical database settings. |
+| The viewer shows no chats while the backup has data | The containers may use different databases despite a healthy viewer. | Verify [path precedence](../configuration/database.md) and [shared mounts](../getting-started/docker.md#shared-settings). Older Compose files may omit `DATABASE_PATH` or `DATABASE_DIR` from the viewer. |
 | The viewer shows errors right after an upgrade, or on an empty PostgreSQL database | The viewer never migrates, and the backup has not finished migrating yet. See [Upgrading](upgrading.md). | Start the backup container and wait. Check with `docker compose exec telegram-backup alembic current`. |
 | A variable set in `.env` has no effect on the viewer | The viewer service has no `env_file` and only receives an allowlist of variables. See [Run with Docker](../getting-started/docker.md#what-the-stock-compose-file-does). | Add the variable to the viewer's `environment:` block in `docker-compose.yml`. |
 | `ERROR: unrecognised database configuration` at start | `DB_TYPE` is not `sqlite`, `postgresql` or `postgres`, or `DATABASE_URL` uses an unsupported scheme such as `postgresql+psycopg2://`. See [SQLite and PostgreSQL](../configuration/database.md). | Fix the value. The container refuses to start until you do. |

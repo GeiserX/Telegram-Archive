@@ -1,6 +1,6 @@
 name: Wheels
 
-# Test each wheel on its native runner. Nothing in this workflow publishes.
+# Test each wheel on its native runner. The release workflow publishes the checked set.
 on:
   # Every pull request, so stacked release branches build all five wheels too.
   pull_request:
