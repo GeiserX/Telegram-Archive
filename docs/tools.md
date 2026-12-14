@@ -1,6 +1,6 @@
 # Useful tools & discounts
 
-Tools and discounts that pair well with Telegram Archive, from a server to run the backup and the viewer to off-site storage for a copy of the archive. The viewer lists the same links under Tools & discounts, at the bottom of its main menu.
+Tools and discounts that pair well with TG Archive, from a server to run the backup and the viewer to off-site storage for a copy of the archive. The viewer lists the same links under Tools & discounts, at the bottom of its main menu.
 
 ## Hosting and off-site storage
 
@@ -18,6 +18,6 @@ Tools and discounts that pair well with Telegram Archive, from a server to run t
 
 ## Support
 
-If Telegram Archive saved you time, you can star the repo on [GitHub](https://github.com/GeiserX/Telegram-Archive) or back development directly through [GitHub Sponsors](https://github.com/sponsors/geiserx) or [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).
+If TG Archive saved you time, you can star the repo on [GitHub](https://github.com/GeiserX/TG-Archive) or back development directly through [GitHub Sponsors](https://github.com/sponsors/geiserx) or [Buy Me a Coffee](https://www.buymeacoffee.com/geiser).
 
-<sub>Some links on this page may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you, which helps keep Telegram Archive maintained. Nothing on these sites loads until you click a link.</sub>
+<sub>Some links on this page may be affiliate links — if you use them, the author may earn a small commission at no extra cost to you, which helps keep TG Archive maintained. Nothing on these sites loads until you click a link.</sub>
