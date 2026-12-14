@@ -43,9 +43,27 @@ pub(crate) fn archive_url(file: &Path, get: impl Fn(&str) -> Option<String>) -> 
             .push(&setting("POSTGRES_DB", "telegram_backup"));
         return Ok(url.to_string());
     }
+    sqlite_url(file)
+}
+
+/// Name a SQLite file as a URL that [`crate::connect`] opens as that exact
+/// file on every OS. SQLx splits off the query, then percent-decodes the
+/// filename, so only `%`, `?` and `#` are escaped. Drive letters, backslashes
+/// and UNC prefixes stay native: a `file:` URL path would turn `C:\a` into
+/// `/C:/a`, which Windows resolves as `C:\C:\a`, and drop a UNC server name.
+pub fn sqlite_url(file: &Path) -> Result<String> {
     let path = std::path::absolute(file).map_err(|_| Error::InvalidUrl)?;
-    let url = Url::from_file_path(path).map_err(|_| Error::InvalidUrl)?;
-    Ok(format!("sqlite:///{}", url.path()))
+    let path = path.to_str().ok_or(Error::InvalidUrl)?;
+    let mut url = String::from("sqlite:///");
+    for c in path.chars() {
+        match c {
+            '%' => url.push_str("%25"),
+            '?' => url.push_str("%3F"),
+            '#' => url.push_str("%23"),
+            c => url.push(c),
+        }
+    }
+    Ok(url)
 }
 
 #[cfg(test)]
@@ -91,6 +109,77 @@ mod tests {
         assert_eq!(parsed.password(), Some("a%2Fb%23c%3F"));
     }
 
+    /// Windows paths only mean what they say on Windows; elsewhere they are
+    /// relative names. Either way the URL must name the same absolute file.
+    const WINDOWS_SHAPES: [&str; 8] = [
+        r"C:\Users\RUNNER~1\AppData\Local\Temp\tmp1\work\data\backups\telegram_backup.db",
+        r"C:\Users\José\Archivo Ünïcode\телеграм ✓.db",
+        r"C:\data\literal%3F not a query.db",
+        r"C:/Users/runneradmin/mixed\separators.db",
+        r"D:\Archive Data\100% done?\chat #1.db",
+        r"\\server\share\backups\telegram_backup.db",
+        r"\\?\C:\Data\telegram_backup.db",
+        r"\Users\rooted\telegram_backup.db",
+    ];
+
+    fn opened_file(url: &str) -> std::path::PathBuf {
+        use std::str::FromStr;
+        let rest = url.strip_prefix("sqlite:").unwrap();
+        let target = crate::connect::sqlite_target(rest);
+        let options = sqlx::sqlite::SqliteConnectOptions::from_str(target).unwrap();
+        std::path::absolute(options.get_filename()).unwrap()
+    }
+
+    #[test]
+    fn sqlite_url_names_the_same_file_on_every_os() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = [
+            "a b/telegram_backup.db",
+            "100%/x?y#z.db",
+            "PROGRA~1/x.db",
+            "José Ünïcode/телеграм ✓.db",
+            "literal%3F/x%25.db",
+        ];
+        let paths = WINDOWS_SHAPES
+            .iter()
+            .map(std::path::PathBuf::from)
+            .chain(local.iter().map(|name| dir.path().join(name)));
+        for path in paths {
+            let url = sqlite_url(&path).unwrap();
+            assert_eq!(
+                opened_file(&url),
+                std::path::absolute(&path).unwrap(),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_url_keeps_native_path_text() {
+        // A file: URL would rewrite separators, spaces and drive letters.
+        for path in WINDOWS_SHAPES.map(std::path::Path::new) {
+            let native = std::path::absolute(path).unwrap();
+            let url = sqlite_url(path).unwrap();
+            let expected = native.to_str().unwrap().replace('%', "%25");
+            let expected = expected.replace('?', "%3F").replace('#', "%23");
+            assert_eq!(url, format!("sqlite:///{expected}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_url_creates_files_with_reserved_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short PROGRA~1 Ünï").join("50% #1 %3F.db");
+        Database::connect(&sqlite_url(&path).unwrap())
+            .await
+            .unwrap()
+            .close()
+            .await;
+        assert!(path.is_file());
+    }
+
+    // Windows forbids `?` in file names; the round-trip test covers it there.
+    #[cfg(unix)]
     #[tokio::test]
     async fn sqlite_filename_is_not_a_query() {
         let dir = tempfile::tempdir().unwrap();
