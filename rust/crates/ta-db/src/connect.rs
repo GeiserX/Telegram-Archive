@@ -153,7 +153,7 @@ async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
         .map_err(|_| Error::Open)
 }
 
-fn sqlite_target(rest: &str) -> &str {
+pub(crate) fn sqlite_target(rest: &str) -> &str {
     rest.strip_prefix("///")
         .or_else(|| rest.strip_prefix("//"))
         .unwrap_or(rest)
