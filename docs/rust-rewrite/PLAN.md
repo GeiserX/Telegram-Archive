@@ -217,6 +217,23 @@ A separate debug test exercised the history writer with sparse 1 MiB and 128 MiB
 - A program can still read a plain file argument as a pattern or as code: `find -name %FILENAME%` matches a name with `*` as a glob, and `awk %FILENAME%` runs the name as an awk program. Pass a placeholder only to a program that treats it as a file.
 - Folder ids are per account, so two accounts can both have folder 2. `/api/folders` adds each folder's `account_id`, the chat list accepts `folder_account_id` beside `folder_id`, and the viewer's folder tabs send both, so each tab lists only its own account's members. A request with only `folder_id` keeps the merged answer for older clients. Python 9.x returns the bare id and matches members across every visible account (`telegram_archive/db/adapter.py:10170-10175`, `2384-2392`; `telegram_archive/web/templates/index.html:12315-12316`). The viewer grant still applies first.
 
+## Parallel lanes for 10.0
+
+Every lane starts from `rust/batch-5-next`: batch 5 with all of its review fixes. Each lane owns the files below. A lane changes no other file, with three exceptions. A lane that applies one of the prepared stage patches keeps that patch whole. A lane adds its own step at the marked place in `.github/workflows/parity.yml`. Every lane adds its own `changelog.d` file. Cargo rebuilds `rust/Cargo.lock` after each merge; nobody merges it by hand. The coordinator merges the lanes in the order below, and owns this file and `docs/rust-rewrite/9x-port-ledger.md`.
+
+| Lane | Work | Owns |
+| --- | --- | --- |
+| viewer | Series 6 viewer, measurements and rendering; the viewer response contract; F021, F022, F023, F025, F051, F053 | `ta-viewer`, `ta-viewer-shape`, `ta-thumbnails`, `ta-viewer-media`, `ta-viewer-export`, `ta-clock`, `rust/parity/bench`, `rust/parity/rendered`, `docs/rust-rewrite/API-10.md` |
+| checks | Series 6 viewer comparison; the merge round trip on PostgreSQL; a Windows build job proven able to fail | `.github/workflows/rust.yml`, `rust/ci/integration.sh`, `ta-merge`, `rust/parity/viewer`, `rust/parity/browser` |
+| capture | Series 7 shared history, profile photos, sweeps and live updates; the listener refusal message, receipt time and PostgreSQL chat lock gaps; no key for an empty reaction list | `ta-backup`, `ta-assets`, `ta-capture`, `ta-reconcile`, `ta-listener`, `ta-telegram`, `rust/parity/backup`, `rust/parity/listener` |
+| commands | Series 8 imports, usage and runtime; the topic backfill lock order; the import uses the process lock it already holds | `ta-import`, `ta-import-store`, `ta-command`, `ta-cli`, `ta-schedule`, `ta-export`, `rust/parity/commands`, `rust/parity/transfer`, `.github/workflows/shellcheck.yml` |
+| config | Series 9 settings and settings checks; refuse `SESSION_NAME=.tg-archive.lock`; join a drive-relative `SESSION_NAME` the way Python does | `ta-config` (except `examples/config_probe.rs`), `rust/parity/upgrade/test_v10_config.py` |
+| upgrade | Series 10 recovery, release upgrades and the upgrade guide; the published 9.14.2 image against a v10 archive; the upgrade rounds | `rust/parity/upgrade` (except `test_v10_config.py`), `ta-config/examples/config_probe.rs`, `rust/ci` (except `integration.sh`), `.github/workflows/rust-upgrade.yml`, `docs/rust-rewrite/UPGRADE.md` |
+| gaps | The 9.x gaps: F043, F050, F058 and F059 first, then F009 to F020, F027, F028 and F035 to F040 | `ta-viewer-chats`, `ta-viewer-messages`, `ta-viewer-search`, `ta-viewer-stats`, `ta-viewer-transcripts`, `ta-viewer-access`, `ta-viewer-admin`, `ta-viewer-events`, `ta-notify`, `ta-scope`, `ta-db`, `ta-jobs`, `ta-transcription`, `ta-search`, `ta-media`, `ta-media-db`, `ta-messages` |
+| release | Series 10 images; series 11 wheels; the rename stack; the user docs; arm64 and amd64 smoke jobs; last, one workspace version and one version of each shared dependency | `rust/docker`, `rust/packaging`, `Dockerfile*`, `docs/` (except `docs/rust-rewrite`), every other workflow, `telegram_archive/`; the crate manifests only in its last step |
+
+Merge order: viewer, checks, capture, commands, config, upgrade, gaps, release. A lane that needs another lane's change merges that lane's pushed branch. It never edits the other lane's files.
+
 ## Delivery and rollback
 
 Run formatting, Clippy with warnings denied, tests and comparisons on GitHub-hosted Ubuntu runners. Keep changes small enough for review. Use separate changelog fragments for concurrent changes and verify the combined tree before landing a batch.
