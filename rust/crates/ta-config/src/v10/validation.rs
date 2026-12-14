@@ -292,7 +292,7 @@ impl Report {
             ];
             let set = |key: &str| self.values.get(key).is_some_and(|v| !v.trim().is_empty());
             let missing: Vec<&str> = oidc.into_iter().filter(|key| !set(key)).collect();
-            if oidc.iter().any(|key| self.present(key)) {
+            if oidc.iter().any(|key| set(key)) {
                 for name in &missing {
                     self.errors
                         .push(format!("Set {name} to complete the OIDC configuration."));
