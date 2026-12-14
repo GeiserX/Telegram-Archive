@@ -313,9 +313,14 @@ async fn signed_callback_fans_out_once_and_cannot_consume_a_repeat_press() {
     let (first, second) = tokio::join!(deliver(), deliver());
     let mut ids = first.unwrap();
     ids.extend(second.unwrap());
-    assert_eq!(ids, [1, 2]);
-    // A late submission response cannot reopen the completed twin.
+    assert_eq!(ids, [1]);
+    // Row 2 shares the audio but holds no job, so it may be a later attempt:
+    // the delivery leaves it open for its own submission to answer.
+    assert!(r.open_jobs(2).await.unwrap().is_empty());
     r.attach(2, "j1", OpenStatus::Running).await.unwrap();
+    assert!(deliver().await.unwrap().is_empty());
+    assert_eq!(r.open_jobs(2).await.unwrap()[0].job_id, "j1");
+    assert!(r.finish(2, Some("j1"), &done()).await.unwrap());
     assert!(r.open_jobs(2).await.unwrap().is_empty());
     assert_eq!(r.open_jobs(3).await.unwrap()[0].job_id, "j2");
     assert_eq!(r.cursor().await.unwrap().unwrap(), "009");
@@ -342,7 +347,7 @@ async fn signed_callback_fans_out_once_and_cannot_consume_a_repeat_press() {
         rows,
         [
             (1, "hello".into(), "2".into(), Some("j1".into())),
-            (2, "hello".into(), "2".into(), Some("j1".into())),
+            (2, "synthetic".into(), "2".into(), Some("j1".into())),
             (4, "synthetic".into(), "2".into(), None)
         ]
     );
