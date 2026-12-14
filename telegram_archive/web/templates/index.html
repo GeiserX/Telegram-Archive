@@ -14614,6 +14614,8 @@
                                                 currentUsername.value = tokenData.username || ''
                                                 noDownload.value = !!tokenData.no_download
                                             }
+                                        } else if (tokenRes.status === 403) {
+                                            loginError.value = t('Share login is unavailable in this setup')
                                         }
                                     } catch (e) { console.error('Token auto-login failed:', e) }
                                     // Remove token from URL to prevent leaking in browser history
@@ -16324,6 +16326,11 @@
                             }
                             if (res.status === 429) {
                                 loginError.value = t('Too many attempts. Try again later.')
+                                return
+                            }
+                            // The server refuses a share token when its session could not sign in here.
+                            if (res.status === 403 && loginMode.value === 'token') {
+                                loginError.value = t('Share login is unavailable in this setup')
                                 return
                             }
                             throw new Error('Login failed')

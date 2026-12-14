@@ -122,7 +122,7 @@ async fn check_routes(db: Database) {
     for (filter, total) in [
         ("archived=true", 1),
         ("archived=off", 3),
-        ("folder_id=2", 2),
+        ("folder_id=2", 3),
         ("search=%40A_B", 1),
         ("search=%25", 1),
         ("search=first+LAST", 1),
@@ -155,10 +155,11 @@ async fn check_routes(db: Database) {
         refs(get(&all, "/api/chats?folder_id=2&folder_account_id=1").await),
         ["sample-room"]
     );
-    assert_eq!(
-        refs(get(&all, "/api/chats?folder_id=2&folder_account_id=2").await),
-        ["other-room"]
-    );
+    // F013: account 2's folder holds its copy of the shared group too. The
+    // tab lists that copy, so it shows the two chats its count names.
+    let second_folder = get(&all, "/api/chats?folder_id=2&folder_account_id=2").await;
+    assert_eq!(second_folder["total"], 2);
+    assert_eq!(refs(second_folder), ["two", "other-room"]);
     assert_eq!(
         get(&all, "/api/chats?folder_id=2&folder_account_id=1").await["total"],
         1
@@ -413,4 +414,39 @@ async fn avatar_url_ignores_photos_only_another_account_recorded() {
         url(get(&app, "/api/chats/mine").await),
         "/media/avatar/mine"
     );
+}
+
+// F011: a chat deleted and archived again keeps its account and Telegram id
+// but gets a new ref. Its stats must not come from the old row's cache entry.
+#[tokio::test]
+async fn stats_cache_does_not_outlive_the_chat_ref() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id) VALUES (1,7,'before','private',0);
+        INSERT INTO messages (account_id,chat_id,id,date,is_outgoing,is_pinned)
+        VALUES (1,7,1,'2024-01-01 00:00:00',0,0),(1,7,2,'2024-01-02 00:00:00',0,0);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let media = tempfile::tempdir().unwrap();
+    let app = as_user(
+        &router_with_media_path(db.clone(), media.path().to_owned()),
+        ChatScope::from_columns([], None, None, false),
+    );
+    assert_eq!(get(&app, "/api/chats/before/stats").await["messages"], 2);
+    sqlx::raw_sql(
+        "DELETE FROM messages; DELETE FROM chats;
+        INSERT INTO chats (account_id,id,ref,type,last_synced_message_id) VALUES (1,7,'after','private',0);
+        INSERT INTO messages (account_id,chat_id,id,date,is_outgoing,is_pinned)
+        VALUES (1,7,5,'2024-03-01 00:00:00',0,0);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(get(&app, "/api/chats/after/stats").await["messages"], 1);
 }
