@@ -75,28 +75,41 @@ python -m rust.parity.backup --candidate "$CANDIDATE" --fixture rust/crates/ta-b
 
 ## Scope
 
-The transport returns whole documents in memory. The file store verifies
-length, hashes bytes and publishes shared files without overwriting a
-conflicting destination. Conflicts require separate repair. An edit preserves the
-prior caption, entities and rich tree. Replacing a document keeps the old
-media row and publishes an empty current row under a fresh ID before a
-live download. A short download leaves that row pending. Concurrent late
-downloads cannot overwrite a different current file. A late download can
-fill an earlier version. A legacy filename can help identify a replacement
-but cannot on its own block a completed download.
-A live edit that adds the first attachment creates a pending row and no
-media version. A repeated edit retries a pending row that names the same
-file. A stored filename locates existing bytes only when it starts with the
-document ID. Otherwise the writer uses its own ID-scoped name. A partial live
-reaction list never removes reactions it omits. A history poll or preview
-received before the newest stored state of that kind adds no snapshot.
-Recovery rows commit only to the account and chat that prepared them.
+File transports implement `Client::download_to` and save to the absent path
+provided for each attempt. Existing clients can keep returning bytes from
+`Client::download`. Supply a positive declared length and the same Telegram
+file ID and size in any accompanying media metadata. The writer checks the
+length, streams the staged file through SHA-256 and verifies any recorded
+hash. It reuses matching shared content or publishes the synced file
+without overwriting a concurrent winner. It restores a missing managed
+shared target without replacing chat links. Conflicting files need separate
+repair.
 
-History transport errors stop the sweep. Optional topic and pin lookups
-leave prior values intact on request errors. Dropping a running sweep
-future or killing the process can leave the progress flag set until a
-subsequent sweep. Scheduling, flood control and viewer notifications
-belong to the caller.
+An edit preserves the prior caption, entities, rich tree and media. The
+listener commits the replacement row under a fresh ID before downloading.
+A late download can complete the matching historical version. A filtered
+or oversize attachment keeps its metadata and skip reason without a transfer.
+A history poll or preview received before the newest stored state of that
+kind adds no snapshot.
+
+History and gap recovery allow three attempts for incomplete bytes or
+`Error::ShortDownload`. Live updates allow one. The transport owns RPC and
+reference refresh retries. During a history sweep, a download reporting `Error::Client` or
+`Error::Storage`, an exhausted size retry or a file publication failure
+leaves a pending row. The message and history cursor can still commit.
+For a new live message the listener records the attachment only after
+publication. If the transfer fails, the next overlapping history sweep
+records the file when it recovers the bytes. Replacements keep their
+pending identity so a delayed transfer cannot overwrite the wrong version.
+Cancellation, invalid input, database errors and history request failures
+propagate. A failed request for pins or topics keeps the previous list
+and allows history to continue.
+
+The separate CLI pending pass owns `download_attempts` and the configured
+retry cap. Initial capture and skips spend none of that budget. A replacement
+starts at zero. Scheduling, flood control and viewer notifications belong
+to the caller. Dropping a running sweep future or killing the process can
+leave the progress flag set until a subsequent sweep.
 
 ## Reaction receipt order
 
@@ -117,3 +130,9 @@ History clients supply the UTC time when they received a page. All messages
 on that page keep this timestamp through later work, including file transfers.
 A strictly newer observation wins. Exact ties use delivery order. Keep clocks
 synchronized if the two processes run on different machines.
+
+Gap recovery keeps the original account and chat with each prepared row.
+The writer rejects a mixed batch before starting its transaction. It checks
+document identity before reusing a name. A repeated live edit can complete
+a pending download. Partial reaction updates cannot clear a complete set.
+History orders preview and poll observations by receipt time.

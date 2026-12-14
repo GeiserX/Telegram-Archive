@@ -4119,6 +4119,7 @@ dependencies = [
  "sha2 0.11.3",
  "sqlx",
  "ta-db",
+ "ta-media",
  "ta-messages",
  "tempfile",
  "thiserror 2.0.21",
