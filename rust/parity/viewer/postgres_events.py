@@ -36,9 +36,14 @@ def sql(root, name, statement, payload=None):
 def exercise(stack, root, create, name, command, password, key):
     directory = root / "postgresql"
     url = create(name, "archive")
-    port = driver.start(
+    started = driver.start(
         stack, command, directory / name, directory / "archive", password, key, False, {"DATABASE_URL": url}
     )
+    if isinstance(started, tuple):
+        child, port = started
+        driver.ready(child, port)
+    else:
+        port = started
     peer = Peer(f"http://{driver.HOST}:{port}", key)
     stack.callback(peer.close)
     peer.step(next(s for s in scenarios(password) if s.name == "browse").steps[0])
