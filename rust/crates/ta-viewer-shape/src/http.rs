@@ -2,13 +2,60 @@
 //! The HTTP boundary: rewrite the JSON body of a listed route's success response.
 use crate::{convert, manifest};
 use axum::{
+    Router,
     body::{Body, HttpBody as _, to_bytes},
-    extract::Request,
+    extract::{Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
-    middleware::Next,
+    middleware::{self, Next},
     response::{IntoResponse, Response},
 };
 use chrono::TimeZone;
+use tower::ServiceExt;
+
+/// Wrap an application router so both GET and automatic HEAD responses are shaped
+/// with matching `Content-Length` and `Content-Type` headers, while explicit HEAD
+/// handlers (such as 405 rejections) are preserved untouched.
+pub fn wrap(inner: Router) -> Router {
+    Router::new()
+        .fallback_service(inner.clone())
+        .layer(middleware::from_fn_with_state(inner, layer_with_head))
+}
+
+async fn layer_with_head(State(inner): State<Router>, request: Request, next: Next) -> Response {
+    if request.method() != Method::HEAD {
+        return layer(request, next).await;
+    }
+    let Some(fields) = manifest::route("GET", request.uri().path()) else {
+        return next.run(request).await;
+    };
+    let mut get_request = Request::builder()
+        .method(Method::GET)
+        .uri(request.uri().clone())
+        .version(request.version())
+        .body(Body::empty())
+        .expect("HEAD request metadata builds a valid GET request");
+    *get_request.headers_mut() = request.headers().clone();
+
+    let response = next.run(request).await;
+    let headers = response.headers();
+    if !response.status().is_success()
+        || !json(headers)
+        || headers.contains_key(header::CONTENT_ENCODING)
+    {
+        return response;
+    }
+    let response = if response.body().size_hint().exact() == Some(0) {
+        match inner.oneshot(get_request).await {
+            Ok(get_response) => get_response,
+            Err(_) => return response,
+        }
+    } else {
+        response
+    };
+    let shaped = rewrite(response, fields, &chrono::Local).await;
+    let (parts, _) = shaped.into_parts();
+    Response::from_parts(parts, Body::empty())
+}
 
 /// Axum middleware for the viewer router. Install it inside the CORS and panic layers.
 pub async fn layer(request: Request, next: Next) -> Response {

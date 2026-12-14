@@ -669,3 +669,44 @@ async fn a_large_page_uses_the_same_boolean_contract() {
     let response = call(router, "GET", "/api/chats/room").await;
     assert_eq!(bytes(response).await, r#"{"is_forum":true}"#);
 }
+
+#[tokio::test]
+async fn head_matches_shaped_get_headers_and_preserves_explicit_405() {
+    let raw = r#"{"messages":[{"id":1,"date":"2026-01-02T03:04:05","is_pinned":1}]}"#;
+    let inner = Router::new()
+        .route(
+            "/api/chats/{chat_ref}/pinned",
+            get(move || async move {
+                (
+                    [
+                        (header::CONTENT_TYPE, "application/json"),
+                        (header::CONTENT_LENGTH, &raw.len().to_string()),
+                    ],
+                    raw,
+                )
+            }),
+        )
+        .route(
+            "/api/chats",
+            get(|| async { axum::Json(json!({"chats": []})) })
+                .head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        );
+    let router = crate::wrap(inner);
+
+    let get_resp = call(router.clone(), "GET", "/api/chats/room/pinned").await;
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_ct = get_resp.headers()[header::CONTENT_TYPE].clone();
+    let get_cl = get_resp.headers()[header::CONTENT_LENGTH].clone();
+    let get_body = bytes(get_resp).await;
+    assert_eq!(get_cl, get_body.len().to_string());
+    assert_ne!(get_body.len(), raw.len());
+
+    let head_resp = call(router.clone(), "HEAD", "/api/chats/room/pinned").await;
+    assert_eq!(head_resp.status(), StatusCode::OK);
+    assert_eq!(head_resp.headers()[header::CONTENT_TYPE], get_ct);
+    assert_eq!(head_resp.headers()[header::CONTENT_LENGTH], get_cl);
+    assert!(bytes(head_resp).await.is_empty());
+
+    let denied = call(router, "HEAD", "/api/chats").await;
+    assert_eq!(denied.status(), StatusCode::METHOD_NOT_ALLOWED);
+}

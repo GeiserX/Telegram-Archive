@@ -14,7 +14,7 @@ pub mod http;
 pub mod manifest;
 
 pub use convert::{Outcome, apply, canonical};
-pub use http::layer;
+pub use http::{layer, wrap};
 
 use serde_json::Value;
 
