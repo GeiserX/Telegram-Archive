@@ -366,19 +366,33 @@ mod tests {
             }
             fn log(&self, record: &log::Record) {
                 let line = format!("{} {}", record.target(), record.args());
-                RECORDS.lock().unwrap().push(line);
+                RECORDS.lock().unwrap_or_else(|e| e.into_inner()).push(line);
             }
             fn flush(&self) {}
         }
         log::set_logger(&Capture).unwrap();
         log::set_max_level(log::LevelFilter::Trace);
-        let seen = |text: &str| RECORDS.lock().unwrap().iter().any(|r| r.contains(text));
+        let seen = |text: &str| {
+            RECORDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|r| r.contains(text))
+        };
         // Positive control: SQLx's own parser does reach the logger.
         let _ = PgConnectOptions::from_str("postgresql://u@db.invalid/a?control-key=control-value");
-        assert!(seen("control-value"), "{:?}", RECORDS.lock().unwrap());
+        assert!(
+            seen("control-value"),
+            "{:?}",
+            RECORDS.lock().unwrap_or_else(|e| e.into_inner())
+        );
         let secret = "pw-not-real";
         postgres_options(&format!("postgresql://u@db.invalid/a?sslpassword={secret}")).unwrap();
-        assert!(!seen(secret), "{:?}", RECORDS.lock().unwrap());
+        assert!(
+            !seen(secret),
+            "{:?}",
+            RECORDS.lock().unwrap_or_else(|e| e.into_inner())
+        );
     }
 
     #[test]
