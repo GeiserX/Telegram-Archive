@@ -1,11 +1,7 @@
-"""Public names may change without moving an existing installation's data.
-
-The checks that need the 10.0 release switch (the root project name, the
-README and upgrade guide wording, and the one-time bridge publish job) join
-this file with the switch.
-"""
+"""Public names may change without moving an existing installation's data."""
 
 import json
+import re
 import tomllib
 from pathlib import Path
 
@@ -19,13 +15,22 @@ def read(path):
     return (ROOT / path).read_text(encoding="utf-8")
 
 
-def test_documentation_and_project_links_agree():
+def test_upgrade_guide_and_readme_name_the_previous_product_once():
+    for path in ["README.md", "docs/operations/upgrading.md"]:
+        assert read(path).count(PRODUCT + " (formerly Telegram Archive)") == 1
+
+
+def test_documentation_publishing_and_package_links_agree():
     docs = tomllib.loads(read("zensical.toml"))["project"]
     assert docs["site_name"] == PRODUCT
     assert docs["site_url"] == SITE
     assert docs["repo_url"] == "https://github.com/" + REPOSITORY
     assert SITE in read("CITATION.cff")
     assert SITE in read(".github/ISSUE_TEMPLATE/config.yml")
+    package = tomllib.loads(read("pyproject.toml"))["project"]
+    assert package["name"] == "tg-archive"
+    assert package["urls"]["Repository"] == docs["repo_url"]
+    assert "tg-archive" in package["scripts"]
 
 
 def test_installed_viewer_keeps_identity_and_uses_new_label_in_every_locale():
@@ -37,3 +42,15 @@ def test_installed_viewer_keeps_identity_and_uses_new_label_in_every_locale():
     assert f"title: '{PRODUCT}'" in read(web / "static/sw.js")
     for locale in ("en", "es", "zh-hans", "zh-hant"):
         assert json.loads(read(web / f"static/i18n/{locale}.json"))[PRODUCT] == PRODUCT
+
+
+def test_pypi_release_publishes_compatibility_package_last_and_only_once():
+    workflow = read(".github/workflows/release.yml")
+    native, compatibility = workflow.split("\n  pypi-bridge:\n")
+    assert "pattern: wheel-*" in native and "check --all-targets" in native
+    assert "needs: [pypi, wheels]" in compatibility
+    assert "if: ${{ github.ref_name == 'v10.0.0' }}" in compatibility
+    assert "wheel.py gate --bridge" in compatibility
+    assert "name: bridge-telegram-archive" in compatibility
+    assert "check-bridge bridge/*.whl" in compatibility
+    assert re.search(r"packages-dir: bridge\s*$", compatibility)
