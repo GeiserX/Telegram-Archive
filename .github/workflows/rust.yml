@@ -42,8 +42,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ffmpeg
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      # MUTATION CONTROL ONLY: skip a test that fails on the base, to reach the PostgreSQL step.
-      - run: cargo test --locked --workspace -- --skip no_template_runs_a_file_name
+      - run: cargo test --locked --workspace
       - name: Exercise isolated PostgreSQL and FFmpeg integrations
         run: |
           pg_bin=$(pg_config --bindir)
