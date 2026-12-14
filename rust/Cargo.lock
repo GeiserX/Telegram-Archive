@@ -4242,6 +4242,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ta-assets"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "ta-config",
+ "ta-db",
+ "ta-media",
+ "ta-messages",
+ "ta-telegram",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ta-backup"
 version = "0.1.0"
 dependencies = [
@@ -4255,7 +4272,26 @@ dependencies = [
  "sha2 0.11.3",
  "sqlx",
  "ta-db",
+ "ta-media",
  "ta-messages",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "ta-capture"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde_json",
+ "sqlx",
+ "ta-assets",
+ "ta-backup",
+ "ta-config",
+ "ta-db",
+ "ta-messages",
+ "ta-telegram",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4407,6 +4443,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "ta-listener"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "grammers-session",
+ "hex",
+ "indexmap 2.15.0",
+ "rand 0.9.5",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "ta-assets",
+ "ta-backup",
+ "ta-capture",
+ "ta-config",
+ "ta-db",
+ "ta-jobs",
+ "ta-media",
+ "ta-messages",
+ "ta-notify",
+ "ta-telegram",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "wiremock",
+]
+
+[[package]]
 name = "ta-media"
 version = "0.1.0"
 dependencies = [
@@ -4484,6 +4549,24 @@ dependencies = [
  "sqlx",
  "ta-db",
  "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "ta-reconcile"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "ta-backup",
+ "ta-capture",
+ "ta-config",
+ "ta-db",
+ "ta-messages",
+ "ta-telegram",
  "tokio",
 ]
 
