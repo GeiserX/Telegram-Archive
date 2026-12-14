@@ -944,7 +944,6 @@ mod tests {
             "open '%DIR%/x'",
             "open -- %FILENAME%",
             "bash ~/bin/view.sh %PATH%",
-            "sh -c 'open \"$1\"' sh %PATH%",
             "[ -f %PATH% ] && open %PATH%",
             "open %PATH% 2>/dev/null",
             "open %PATH% >/dev/null 2>&1",
@@ -1234,6 +1233,27 @@ mod tests {
         }
         for name in ["PATH", "HOME", "DISPLAY", "LANG", "TA_OPEN_PATH"] {
             assert!(!secret(name.as_ref()), "{name}");
+        }
+    }
+
+    #[test]
+    fn code_option_refuses_every_later_placeholder() {
+        for (shell, template) in [
+            (Shell::Posix, "pwsh -Command true %FILENAME%"),
+            (Shell::Posix, "pwsh -c true %FILENAME%"),
+            (Shell::Posix, "pwsh -EncodedCommand a %FILENAME%"),
+            (Shell::Posix, "powershell -Command true %PATH%"),
+            (Shell::Posix, "sh -c true %FILENAME%"),
+            (Shell::Posix, "sh -c 'open \"$1\"' sh %PATH%"),
+            (Shell::Posix, "bash -c true %FILENAME%"),
+            (Shell::Cmd, "pwsh -Command true %FILENAME%"),
+            (Shell::Cmd, "powershell -Command true %PATH%"),
+            (Shell::Cmd, "cmd /c true %PATH%"),
+        ] {
+            assert!(
+                matches!(render_for(shell, template), Err(Refused::Shape(_))),
+                "{shell:?} {template:?} should be refused"
+            );
         }
     }
 }
