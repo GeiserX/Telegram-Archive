@@ -229,7 +229,7 @@ The command checks everything before it writes, and stops with `Merge refused: <
 - The source or the target is not a SQLite or PostgreSQL database.
 - The target's records say one of its backups is running, or, on SQLite, another process is writing to the target database. Stop the target install. If it is already stopped and the backup flag stays set, a run was cut off: start the target, let one backup finish, stop it and try again.
 - The source database file, the target database file or the `--source-media` folder does not exist.
-- Either archive is not at this release's newest schema revision. Upgrade both installs to the same release and start each once, or run `telegram-archive migrate` against it.
+- Either archive is not at this release's newest schema revision. Upgrade both installs to the same release and start each once, or run `tg-archive migrate` against it.
 - The source has no account, or `--account` matches none, or two source accounts share the label you passed.
 - An account on either side has never logged in, so it has no Telegram user id yet. Start that install once.
 - A source account is the same Telegram account as one in the target. Two archives of one account are not merged.

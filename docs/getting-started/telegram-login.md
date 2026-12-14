@@ -83,7 +83,7 @@ A QR login needs no code. You scan a QR code from a Telegram app that is already
     telegram-archive --data-dir ./data auth --qr
     ```
 
-If you already started the normal login and no code came, type `qr` at the `Enter verification code (or qr):` prompt. It switches to the same QR login, so you do not have to start again.
+If you already started the normal login and no code came, do not type `qr` at the code prompt: the login sends whatever you type to Telegram as the code. Press Ctrl+C and start again with `auth --qr`.
 
 The command prints a QR code in the terminal and a `tg://login` link under it. On the phone or desktop app that is logged in, open Settings > Devices > Link Desktop Device and scan the code. If the terminal draws the code badly, open the link on that phone instead.
 

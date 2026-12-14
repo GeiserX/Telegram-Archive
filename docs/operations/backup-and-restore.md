@@ -122,7 +122,7 @@ Restore the database and the media from the same backup. A database newer than i
     docker compose up -d
     ```
 
-When the backup container starts, it migrates a restored copy from an older release to the current one. With a pip install, run `telegram-archive migrate` before you start anything else. See [Upgrading](upgrading.md) for how migrations run.
+When the backup container starts, it migrates a restored copy from an older release to the current one. With a pip install, run `tg-archive migrate` before you start anything else. See [Upgrading](upgrading.md) for how migrations run.
 
 To move a SQLite archive to PostgreSQL, see [SQLite and PostgreSQL](../configuration/database.md). To combine two archives into one, see [Merge two archives](maintenance.md#merge-two-archives).
 

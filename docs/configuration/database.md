@@ -120,7 +120,7 @@ The backup image's entrypoint runs Alembic on every start, except for the `auth`
 
 The viewer never migrates. On PostgreSQL it has no tables until the backup has run once, so it answers with errors until then. During an upgrade it also answers with errors for the seconds a migration takes.
 
-A pip install has no entrypoint. Run `telegram-archive migrate` yourself, before any other command and after every upgrade. [Install from PyPI](../getting-started/pip.md) explains why the order matters.
+A pip install has no entrypoint. Run `tg-archive migrate` yourself, before any other command and after every upgrade. [Install from PyPI](../getting-started/pip.md) explains why the order matters.
 
 To check or run migrations by hand:
 
