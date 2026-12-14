@@ -387,3 +387,24 @@ fn python_decimal_digits_in_numbers_and_chat_ids() {
         assert!(Config::from_map([("BATCH_SIZE", invalid)]).is_err());
     }
 }
+
+// Python's os.path.join keeps a same-drive folder for `C:work`; Path::join
+// would drop it. The string rule itself is tested on every platform.
+#[cfg(windows)]
+#[test]
+fn drive_relative_session_name_stays_in_the_session_folder() {
+    let session = Path::new(r"C:\data\session\work");
+    let c = Config::from_map([("SESSION_DIR", r"C:\data\session"), ("SESSION_NAME", "C:work")])
+        .unwrap();
+    assert_eq!(c.session_path, session);
+    assert_eq!(c.accounts[0].session_path, session);
+    let c = Config::from_map([
+        ("SESSION_DIR", r"C:\data\session"),
+        ("TG_ACCOUNT_1_API_ID", "1"),
+        ("TG_ACCOUNT_1_API_HASH", "hash"),
+        ("TG_ACCOUNT_1_PHONE_NUMBER", "phone"),
+        ("TG_ACCOUNT_1_SESSION_NAME", "C:work"),
+    ])
+    .unwrap();
+    assert_eq!(c.accounts[0].session_path, session);
+}
