@@ -17,6 +17,19 @@ fn similar(a: &str, b: &str) -> bool {
         || short[common + usize::from(short.len() == long.len())..] == long[common + 1..]
 }
 
+/// The size 9.x uses for an invalid part size: Telegram accepts only these
+/// sizes, so a value in between snaps down and anything else uses 512.
+fn part_size_fallback(clean: &str) -> Option<i64> {
+    if clean.is_empty() {
+        return None;
+    }
+    match crate::env::integer("PARALLEL_DOWNLOAD_PART_SIZE_KB", clean) {
+        Ok(4 | 8 | 16 | 32 | 64 | 128 | 256 | 512) => None,
+        Ok(kb) => Some(1 << kb.clamp(4, 512).ilog2()),
+        Err(_) => Some(512),
+    }
+}
+
 impl Report {
     pub(super) fn unknown(&mut self, name: &str) {
         if !name
@@ -73,6 +86,14 @@ impl Report {
                     .push("9.x needs an empty CHAT_TYPES= to select no types.".into());
                 // Config::from_map uses the original no-types spelling.
                 value.clear();
+                continue;
+            }
+            if name == "PARALLEL_DOWNLOAD_PART_SIZE_KB"
+                && let Some(used) = part_size_fallback(clean)
+            {
+                self.warnings
+                    .push(format!("{name} is invalid. Using {used}."));
+                *value = used.to_string();
                 continue;
             }
             let low = clean.to_ascii_lowercase();
