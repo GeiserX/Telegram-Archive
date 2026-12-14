@@ -22,9 +22,10 @@ impl Migrated {
     /// The warning to show the operator, if any.
     pub fn warning(&self) -> Option<String> {
         (!self.skipped_indexes.is_empty()).then(|| {
+            let count = self.skipped_indexes.len();
+            let noun = if count == 1 { "index" } else { "indexes" };
             format!(
-                "read-only archive: skipping {} optional indexes; queries on the change feed will be slower ({})",
-                self.skipped_indexes.len(),
+                "read-only archive: skipping {count} optional {noun}; queries on the change feed will be slower ({})",
                 self.skipped_indexes.join(", ")
             )
         })
@@ -705,6 +706,25 @@ impl Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_warning_counts_indexes_in_words() {
+        let warning = |names: &[&'static str]| {
+            Migrated {
+                skipped_indexes: names.to_vec(),
+            }
+            .warning()
+        };
+        assert_eq!(warning(&[]), None);
+        assert_eq!(
+            warning(&["a"]).unwrap(),
+            "read-only archive: skipping 1 optional index; queries on the change feed will be slower (a)"
+        );
+        assert_eq!(
+            warning(&["a", "b"]).unwrap(),
+            "read-only archive: skipping 2 optional indexes; queries on the change feed will be slower (a, b)"
+        );
+    }
 
     #[test]
     fn dropping_outside_runtime_restores_the_connection() {
