@@ -258,10 +258,9 @@ async fn dispatch(
             .map_err(|e| config_failure(&cmd, e))?;
     }
     diagnostics(&config, &cmd, err)?;
-    if matches!(
-        cmd,
-        Command::Backup | Command::BackfillTopics { .. } | Command::Schedule
-    ) {
+    // backfill-topics runs this inside its handler, once every store is held
+    // and the chat is known, so a refused run leaves the media untouched.
+    if matches!(cmd, Command::Backup | Command::Schedule) {
         handlers
             .migrate_shared_media(Context {
                 config: &config,

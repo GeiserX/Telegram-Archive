@@ -129,6 +129,12 @@ async fn sweep_accounts(ctx: Context<'_>, topic: Option<i64>) -> HandlerResult<b
                     Err(_) => Err(Failure::failed("Could not reset the chat cursor.")),
                 };
             }
+            // As 9.x does inside its backup: only now that every store is held
+            // and the chat is known may the run move media files.
+            if let Err(failure) = crate::media::maintain(db, &ctx.config.media_path, ctx.err).await {
+                shutdown_all(held).await;
+                return Err(failure);
+            }
         }
         let mut failed = false;
         for (n, account) in ctx.config.accounts.iter().enumerate() {

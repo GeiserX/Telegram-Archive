@@ -68,14 +68,15 @@ pub trait Handlers {
         unavailable()
     }
     /// Re-sweep one chat text-only. Take the store of every configured
-    /// account first, then reset the chat's cursor and run the backup with
-    /// those accounts. Return `false`, after resetting nothing, when the chat
-    /// is not in the archive. A run refused because a store is held changes
-    /// nothing.
+    /// account first, then reset the chat's cursor, run the shared media
+    /// maintenance and run the backup with those accounts. Return `false`,
+    /// after changing nothing, when the chat is not in the archive. A run
+    /// refused because a store is held changes nothing, media included.
     async fn backfill_topics(&mut self, _ctx: Context<'_>, _chat_id: i64) -> Result<bool> {
         unavailable()
     }
-    /// Called before a one-shot backup or scheduler starts.
+    /// Called before a one-shot backup or scheduler starts. backfill-topics
+    /// runs the same maintenance itself, after it holds the stores.
     async fn migrate_shared_media(&mut self, _ctx: Context<'_>) -> Result {
         unavailable()
     }

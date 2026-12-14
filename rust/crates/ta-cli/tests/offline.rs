@@ -3,7 +3,7 @@
 use serde_json::Value;
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     time::{Duration, SystemTime},
 };
@@ -415,6 +415,32 @@ fn hold_default_store(root: &Path) -> fs::File {
     marker
 }
 
+/// Every file under `root` with its bytes, in path order.
+fn tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                files.push((path.strip_prefix(root).unwrap().to_owned(), bytes));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+async fn media_paths(pool: &sqlx::SqlitePool) -> Vec<Option<String>> {
+    sqlx::query_scalar("SELECT file_path FROM media ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
 // 9.x #716: backfill-topics takes the store before it resets the cursor, so
 // a run refused by its settings or beside a running backup changes nothing.
 #[cfg(unix)]
@@ -430,8 +456,24 @@ async fn backfill_refused_by_settings_or_a_held_store_changes_nothing() {
     .execute(&pool)
     .await
     .unwrap();
+    // Media the shared-media migration would shard and the extension repair
+    // would rename, if either ran before the stores were held.
+    let media = f.0.path().join("backups/media");
+    fs::create_dir_all(media.join("_shared")).unwrap();
+    fs::create_dir_all(media.join("8")).unwrap();
+    fs::write(media.join("_shared/flat"), b"shared").unwrap();
+    fs::write(media.join("8/sample.jpg.22.1234"), b"photo").unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO media(account_id,id,chat_id,file_path,file_name,downloaded)
+        VALUES (1,'x',8,'8/sample.jpg.22.1234','sample.jpg',1);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = (tree(&media), media_paths(&pool).await);
     let (_, err) = invoke(f.command().args(["backfill-topics", "-c", "8"]), 1);
     assert!(err.contains("missing required Telegram credentials"));
+    assert_eq!((tree(&media), media_paths(&pool).await), before);
     let held = hold_default_store(f.0.path());
     let (_, err) = invoke(
         f.command()
@@ -444,6 +486,7 @@ async fn backfill_refused_by_settings_or_a_held_store_changes_nothing() {
     assert!(err.contains("could not resume"), "{err}");
     assert!(!err.contains("test-value"));
     drop(held);
+    assert_eq!((tree(&media), media_paths(&pool).await), before);
     let ids: Vec<i64> = sqlx::query_scalar("SELECT last_synced_message_id FROM chats ORDER BY id")
         .fetch_all(&pool)
         .await

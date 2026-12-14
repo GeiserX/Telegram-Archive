@@ -65,22 +65,35 @@ pub async fn maintenance(ctx: Context<'_>) -> HandlerResult {
     if ta_media::integrity::visible_media_root(root).is_none() {
         return Ok(());
     }
+    with_db(ctx.env, async |db| {
+        crate::runtime::check_schema(db).await?;
+        maintain(db, root, ctx.err).await
+    })
+    .await
+}
+
+/// Shard the shared media folder and repair file extensions. Callers hold
+/// whatever the run needs first; backfill-topics holds every store.
+pub(crate) async fn maintain(
+    db: &Database,
+    root: &std::path::Path,
+    err: &mut dyn std::io::Write,
+) -> HandlerResult {
+    if ta_media::integrity::visible_media_root(root).is_none() {
+        return Ok(());
+    }
     let migration = ta_media_db::migrate_shared_media(root)
         .await
         .map_err(|_| Failure::failed("Shared media migration failed."))?;
-    let extensions = with_db(ctx.env, async |db| {
-        crate::runtime::check_schema(db).await?;
-        ta_media_db::repair_media_extensions(db, root)
-            .await
-            .map_err(|_| Failure::failed("Media extension repair failed."))
-    })
-    .await?;
+    let extensions = ta_media_db::repair_media_extensions(db, root)
+        .await
+        .map_err(|_| Failure::failed("Media extension repair failed."))?;
     for (pass, count) in [
         ("Shared media migration", migration.deferred),
         ("Media extension repair", extensions.deferred),
     ] {
         if count != 0 {
-            writeln!(ctx.err, "{pass} deferred {count} item(s).")?;
+            writeln!(err, "{pass} deferred {count} item(s).")?;
         }
     }
     Ok(())
