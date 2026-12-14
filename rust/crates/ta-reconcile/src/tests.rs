@@ -357,6 +357,12 @@ async fn replacement_keeps_media_then_hard_delete_cleans_only_target_dependencie
     .execute(&p)
     .await
     .unwrap();
+    let owned: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM media_transcripts WHERE media_id='original'")
+            .fetch_one(&p)
+            .await
+            .unwrap();
+    assert!(owned > 0);
     s.reply(vec![message(2, "second").into(), empty(1)]);
     s.access.borrow_mut().push_back(Ok(true));
     assert_eq!(
@@ -378,7 +384,7 @@ async fn replacement_keeps_media_then_hard_delete_cleans_only_target_dependencie
             .fetch_one(&p)
             .await
             .unwrap();
-    assert_eq!(kept, 1);
+    assert_eq!(kept, owned);
 }
 
 #[tokio::test]
