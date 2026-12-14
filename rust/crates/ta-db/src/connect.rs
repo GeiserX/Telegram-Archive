@@ -1,6 +1,6 @@
 use crate::{Database, Error, Result, schema::Session};
 use sqlx::{
-    ConnectOptions,
+    ConnectOptions, Connection,
     postgres::{PgConnectOptions, PgPoolOptions},
     sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous},
 };
@@ -71,7 +71,7 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
         {
             let opts = postgres_options(url)?.disable_statement_logging();
             let target = postgres_target(&opts);
-            PgPoolOptions::new()
+            let pool = PgPoolOptions::new()
                 .max_connections(15)
                 .after_connect(|conn, _| {
                     Box::pin(async move {
@@ -79,10 +79,26 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
                         Ok(())
                     })
                 })
-                .connect_with(opts)
+                .connect_with(opts.clone())
                 .await
-                .map(Database::Postgres)
-                .map_err(|error| open_failed(target, sqlx_cause(&error)))
+                .map(Database::Postgres);
+            match pool {
+                Ok(db) => Ok(db),
+                // The pool retries a failed connection until its acquire
+                // timeout and then reports only the timeout. One direct
+                // attempt names the real cause: refused, wrong password, TLS.
+                Err(sqlx::Error::PoolTimedOut) => {
+                    let cause = match opts.connect().await {
+                        Ok(conn) => {
+                            let _ = conn.close().await;
+                            sqlx_cause(&sqlx::Error::PoolTimedOut)
+                        }
+                        Err(error) => sqlx_cause(&error),
+                    };
+                    Err(open_failed(target, cause))
+                }
+                Err(error) => Err(open_failed(target, sqlx_cause(&error))),
+            }
         }
         _ => Err(Error::InvalidUrl),
     }?;
@@ -223,6 +239,7 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("pw-not-real"), "{message}");
+        assert!(message.contains("Connection refused"), "{message}");
     }
 
     #[test]
