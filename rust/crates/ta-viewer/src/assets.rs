@@ -207,33 +207,32 @@ fn ranged(
     if !head
         && let Some(value) = headers.get(RANGE)
         && headers.get(IF_RANGE).is_none_or(|v| v == tag || v == date)
-    {
-        if let Some(parsed) = match parse_ranges(value.to_str().unwrap_or_default(), size) {
+        && let Some(parsed) = match parse_ranges(value.to_str().unwrap_or_default(), size) {
             Ok(ranges) => ranges,
             Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
-        } {
-            if parsed.iter().any(|r| r.start < size && r.is_empty()) {
+        }
+    {
+        if parsed.iter().any(|r| r.start < size && r.is_empty()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Range header: start must be less than end",
+            )
+                .into_response();
+        }
+        if !parsed.is_empty() {
+            let satisfiable: Vec<_> = parsed
+                .into_iter()
+                .filter(|r| r.start < size && !r.is_empty())
+                .collect();
+            if satisfiable.is_empty() {
                 return (
-                    StatusCode::BAD_REQUEST,
-                    "Range header: start must be less than end",
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [(CONTENT_RANGE, format!("bytes */{size}"))],
+                    "",
                 )
                     .into_response();
             }
-            if !parsed.is_empty() {
-                let satisfiable: Vec<_> = parsed
-                    .into_iter()
-                    .filter(|r| r.start < size && !r.is_empty())
-                    .collect();
-                if satisfiable.is_empty() {
-                    return (
-                        StatusCode::RANGE_NOT_SATISFIABLE,
-                        [(CONTENT_RANGE, format!("bytes */{size}"))],
-                        "",
-                    )
-                        .into_response();
-                }
-                ranges = satisfiable;
-            }
+            ranges = satisfiable;
         }
     }
     let mut closing = String::new();
