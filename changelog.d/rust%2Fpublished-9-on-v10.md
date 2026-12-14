@@ -1,0 +1,1 @@
+- Check that the published 9.14.2 image refuses a v10 archive or leaves it unchanged.

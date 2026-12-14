@@ -15,7 +15,10 @@ with ``<rust> migrate``, and then requires that
   reports the Python head and every ORM model loads every row;
 * with ``--viewer``, the Python and native viewers answer the same HTTP questions
   identically on disposable clones of both copies, after the migrations and
-  again after Python reopened the Rust copy (``answers.py``).
+  again after Python reopened the Rust copy (``answers.py``);
+* with ``--published-9``, the published Python 9.14.2 image, started with its own
+  entrypoint and command on a fresh Rust-upgraded copy, refuses or changes
+  nothing: every row, schema object and backup file stays as Rust left it.
 
 The old archive is either built here from synthetic rows at an old Alembic
 revision, or passed in: an already-populated SQLite file, or a template database
@@ -31,6 +34,7 @@ import json
 import os
 import re
 import runpy
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -62,6 +66,13 @@ REF_TOKEN = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{22}(?![A-Za-z0-9_-])")
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?")
 SAMPLES = 5
 CLIP = 300
+PUBLISHED_9 = "published-9-start"
+# Lines the 9.14.2 entrypoint prints once it has reached the archive. Without
+# one of them the image never ran against the copy, and an unchanged archive
+# proves nothing.
+PUBLISHED_9_REACHED = ("SQLite database found at ", "Connecting to PostgreSQL at ")
+# docker run's own failures: no image, no entrypoint, no command.
+DOCKER_RUN_FAILED = (125, 126, 127)
 
 
 class SetupError(Exception):
@@ -243,6 +254,106 @@ class Runner:
         # cwd is the copy, so no project .env is in reach even if dotenv were on.
         argv = [str(self.rust), "migrate"]
         return self.run(label, argv, cwd=target.root, env=clean_env(target, python=False, repo=self.repo))[0]
+
+    def published_start(self, label: str, target: Target, args) -> dict:
+        """Start the published 9.14.2 image on one copy with its own entrypoint, as a deployment would.
+
+        No network, a read-only root and only the copy (and the cluster socket)
+        mounted. The credentials are synthetic: the scheduler cannot reach
+        Telegram, so it either stops or keeps retrying until the time limit.
+        """
+        name = f"ta-published9-{os.getpid()}-{target.backend}"
+        env = {
+            "HOME": "/tmp",
+            "TZ": "UTC",
+            "PYTHON_DOTENV_DISABLED": "1",
+            "SESSION_DIR": "/tmp/session",
+            "BACKUP_PATH": str(target.backups),
+            "TELEGRAM_API_ID": "12345",
+            "TELEGRAM_API_HASH": "x",
+            "TELEGRAM_PHONE": "+1",
+        }
+        mounts = [target.root]
+        if target.cluster is None:
+            env.update(DB_TYPE="sqlite", DATABASE_PATH=str(target.sqlite_file))
+        else:
+            # The entrypoint's URL parser drops socket options; a socket directory as the host works.
+            env.update(
+                DB_TYPE="postgresql",
+                POSTGRES_HOST=str(target.cluster.socket),
+                POSTGRES_PORT=str(target.cluster.port),
+                POSTGRES_USER=target.cluster.user,
+                POSTGRES_DB=target.dbname,
+            )
+            mounts.append(target.cluster.socket)
+        argv = [
+            str(args.docker),
+            "run",
+            "--rm",
+            "--name",
+            name,
+            "--pull",
+            "never",
+            "--network",
+            "none",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,nosuid,nodev,size=64m",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--pids-limit",
+            "512",
+            "--label",
+            "ta-upgrade-images=1",
+        ]
+        for path in mounts:
+            argv += ["--mount", f"type=bind,source={path},target={path}"]
+        for key, value in sorted(env.items()):
+            argv += ["--env", f"{key}={value}"]
+        argv += [args.published_9, *args.published_9_command]
+        docker_env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(args.docker_home)}
+        for key in ("DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT"):
+            if key in os.environ:
+                docker_env[key] = os.environ[key]
+        record = {"label": label, "argv": argv, "seconds_allowed": args.published_9_seconds}
+        try:
+            proc = subprocess.run(
+                argv,
+                env=docker_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=args.published_9_seconds,
+            )
+            record.update(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+            record["outcome"] = "refused" if proc.returncode else "exited"
+        except subprocess.TimeoutExpired as error:
+            # Still running at the limit: it neither refused nor stopped. Remove it, then judge the data.
+            record.update(
+                returncode=None,
+                stdout=text_of(error.stdout),
+                stderr=text_of(error.stderr),
+                outcome="running",
+            )
+            removed = subprocess.run(
+                [str(args.docker), "rm", "--force", "--volumes", name],
+                env=docker_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=self.timeout,
+            )
+            record["removed"] = removed.returncode
+        output = record["stdout"] + record["stderr"]
+        record["reached_archive"] = any(line in output for line in PUBLISHED_9_REACHED)
+        self.steps.append({**record, "stdout": record["stdout"][-2000:], "stderr": record["stderr"][-4000:]})
+        return record
 
 
 # ---------------------------------------------------------------------------
@@ -1246,10 +1357,42 @@ def exercise(backend: str, args, runner: Runner, work: Path) -> dict:
             section("viewer-after-reopen").add(
                 viewers.check("reopened", copies, windows_of(windows), base / "viewer", fixture)
             )
+
+        # 7. The published 9.14.2 image started on a v10 archive refuses or changes nothing.
+        if args.published_9:
+            start = section(PUBLISHED_9)
+            names["published"] = f"{args.pg_prefix}_published"
+            copy = make_copy(source, base / "published", names["published"], media)
+            if backend == "postgres":
+                built.append(names["published"])
+            try:
+                runner.rust_migrate(f"{backend}: rust migrate (copy for 9.14.2)", copy)
+                upgraded = dump(copy, prefixes)
+                outcome = runner.published_start(f"{backend}: published 9.14.2 start", copy, args)
+                result["published_9"] = {
+                    key: outcome.get(key) for key in ("outcome", "returncode", "reached_archive", "removed")
+                }
+                start.add(diff(upgraded, dump(copy, prefixes), ("v10", "after-9.14.2")))
+                if outcome["returncode"] in DOCKER_RUN_FAILED or not outcome["reached_archive"]:
+                    start.findings.append(
+                        {
+                            "kind": "published-start-did-not-run",
+                            "returncode": outcome["returncode"],
+                            "detail": clip((outcome["stderr"] or outcome["stdout"]).strip()[-CLIP:]),
+                        }
+                    )
+            except StepFailed as error:
+                start.findings.append({"kind": "published-start-failed", "detail": str(error)})
         return finish(result, sections)
     finally:
         if backend == "postgres" and built and not args.keep and not result.get("failed", True):
             pg_drop(cluster, *built)
+
+
+def text_of(data) -> str:
+    if data is None:
+        return ""
+    return data.decode("utf-8", "replace") if isinstance(data, bytes) else data
 
 
 def windows_of(windows: dict) -> dict[str, tuple[Window, ...]]:
@@ -1345,7 +1488,23 @@ def parse(argv: list[str]):
     parser.add_argument("--keep", action="store_true", help="keep the work directory and created databases")
     parser.add_argument("--report", type=Path, help="write the JSON report here")
     parser.add_argument("--timeout", type=float, default=600.0, help="seconds per process")
+    parser.add_argument(
+        "--published-9",
+        metavar="IMAGE",
+        help="local id of the published 9.14.2 image: start it on a fresh Rust-upgraded copy",
+    )
+    parser.add_argument("--docker", default="docker", help="docker client for --published-9")
+    parser.add_argument("--docker-home", type=Path, default=Path.home(), help="HOME for the docker client")
+    parser.add_argument("--published-9-seconds", type=float, default=120.0, help="how long the 9.14.2 start may run")
+    parser.add_argument(
+        "--published-9-command",
+        default="",
+        help="replace the image's command (red controls only); the image's entrypoint still runs",
+    )
     args = parser.parse_args(argv)
+    args.published_9_command = shlex.split(args.published_9_command)
+    if args.published_9_command and not args.published_9:
+        parser.error("--published-9-command needs --published-9")
 
     rust = args.rust.resolve()
     if not rust.is_file() or not os.access(rust, os.X_OK):
