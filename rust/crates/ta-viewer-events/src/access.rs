@@ -247,8 +247,8 @@ impl App {
     }
 
     /// Who owns the push channels stored under `name`. ta-db decides; this
-    /// only passes the configured principals. Delivery and the notification
-    /// settings route ask here, and registration asks inside its transaction.
+    /// only passes the configured principals. Delivery asks here, and
+    /// registration asks inside its transaction.
     pub async fn push_owner(&self, name: &str) -> Result<PushOwner> {
         self.db
             .push_owner(name, &self.settings.configured, ta_clock::now().naive_utc())

@@ -195,7 +195,6 @@ pub async fn subscribe(
     // holds the name, so a change that removes the name's channels either
     // committed first and is seen here, or runs after and removes this one.
     // A refusal stores nothing; the session stays valid for reads and sockets.
-    let token = user.role == "token";
     const UPSERT: &str = "INSERT INTO push_subscriptions (endpoint,p256dh,auth,chat_id,username,allowed_chat_ids,allowed_accounts,allowed_chat_refs,user_agent)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
          ON CONFLICT(endpoint) DO UPDATE SET p256dh=excluded.p256dh, auth=excluded.auth, chat_id=excluded.chat_id,
@@ -222,7 +221,7 @@ pub async fn subscribe(
             )
             .await
             .map_err(unavailable)?;
-            registrable(owner, token, access.source)?;
+            registrable(owner, user, access.source)?;
             sqlx::query_scalar::<_, i32>(UPSERT)
                 .bind(raw)
                 .bind(p256dh)
@@ -246,16 +245,25 @@ pub async fn subscribe(
     Ok(Json(json!({"status":"subscribed","chat_ref":name})))
 }
 
-/// A session registers under its name only when it is the name's owner: a
-/// share session for its own link, any other session for a viewer account
-/// or configured owner. A share session never passes as configured. A
-/// refusal says what to change.
-fn registrable(owner: PushOwner, token: bool, source: Option<i32>) -> Result<(), Error> {
+/// A session registers under its name only when it is the name's owner and
+/// of the owner's kind: a share session for its own link, a viewer session
+/// for a viewer account, a master session for a configured principal. The
+/// anonymous viewer is the one configured principal with the viewer role
+/// (`ta-viewer-access`): `anonymous` is configured only while no login is,
+/// so no viewer account session can carry that name then. A refusal says
+/// what to change.
+fn registrable(owner: PushOwner, user: &Principal, source: Option<i32>) -> Result<(), Error> {
     let refused =
         |status: StatusCode, detail: &str| Err((status, Json(json!({ "detail": detail }))));
+    let token = user.role == "token";
     match owner {
         PushOwner::Owner(Claimant::Share(id)) if token && source == Some(id) => Ok(()),
-        PushOwner::Owner(Claimant::Viewer | Claimant::Configured) if !token => Ok(()),
+        PushOwner::Owner(Claimant::Viewer) if user.role == "viewer" => Ok(()),
+        PushOwner::Owner(Claimant::Configured)
+            if user.role == "master" || (user.role == "viewer" && user.username == "anonymous") =>
+        {
+            Ok(())
+        }
         PushOwner::Collision(Collision::SharedLabel) => refused(
             StatusCode::CONFLICT,
             "Push is unavailable: more than one share link has this label. Rename one of the links.",

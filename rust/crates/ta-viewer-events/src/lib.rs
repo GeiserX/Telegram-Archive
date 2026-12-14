@@ -60,24 +60,11 @@ impl Settings {
                 .map(String::from)
                 .collect::<HashSet<_>>()
         };
-        let mut configured = list("AUTH_PROXY_ADMIN_USERS");
-        if !var("VIEWER_USERNAME").is_empty() {
-            configured.insert(var("VIEWER_USERNAME"));
-        }
-        if var("ALLOW_ANONYMOUS_VIEWER").eq_ignore_ascii_case("true") {
-            configured.insert("anonymous".into());
-        }
-        if [
-            "OIDC_ISSUER",
-            "OIDC_CLIENT_ID",
-            "OIDC_CLIENT_SECRET",
-            "OIDC_REDIRECT_URI",
-        ]
-        .iter()
-        .all(|k| !var(k).is_empty())
-        {
-            configured.extend(list("OIDC_ADMIN_USERS"));
-        }
+        // The same set, with the same gates, the login code admits as
+        // configured.
+        let configured = ta_scope::configured_principals(|key| {
+            ta_config::environment::var(key).unwrap_or_default()
+        });
         let keys = (var("VAPID_PRIVATE_KEY"), var("VAPID_PUBLIC_KEY"));
         Self {
             mode: match var("PUSH_NOTIFICATIONS").to_lowercase().as_str() {

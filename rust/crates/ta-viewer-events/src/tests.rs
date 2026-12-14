@@ -1538,3 +1538,25 @@ async fn a_configured_name_counts_and_never_admits_a_share_session() {
     assert_eq!(subscribe_as(&app, operator, None).await.0, 200);
     assert_eq!(push::recipients(&app, &chat).await.unwrap().len(), 1);
 }
+
+// A session registers only for an owner of its own kind: a master session
+// for a configured principal, a viewer session for a viewer account. The
+// anonymous viewer is configured and carries the viewer role.
+#[tokio::test]
+async fn a_session_registers_only_for_an_owner_of_its_kind() {
+    let (app, pool) = fixture().await;
+    let master = |name: &str| Principal {
+        role: "master".into(),
+        ..user(name)
+    };
+    // `reader` is a viewer account and `operator` is configured.
+    assert_eq!(subscribe_as(&app, master("reader"), None).await.0, 403);
+    assert_eq!(subscribe_as(&app, user("operator"), None).await.0, 403);
+    assert_eq!(channels(&pool).await, 0);
+    assert_eq!(subscribe_as(&app, user("reader"), None).await.0, 200);
+    assert_eq!(subscribe_as(&app, master("operator"), None).await.0, 200);
+    let mut anonymous = settings();
+    anonymous.configured = HashSet::from(["anonymous".to_owned()]);
+    let app = App::new(Database::Sqlite(pool.clone()), anonymous);
+    assert_eq!(subscribe_as(&app, user("anonymous"), None).await.0, 200);
+}
