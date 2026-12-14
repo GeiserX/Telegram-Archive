@@ -232,13 +232,14 @@ mod tests {
     #[tokio::test]
     async fn a_postgres_open_error_never_shows_the_password() {
         // Port 1 refuses the connection without any server.
-        let url = "postgresql://archive:pw-not-real@127.0.0.1:1/archive?password=pw-not-real";
-        let message = connect(url).await.unwrap_err().to_string();
+        let (user, secret, host) = ("archive", "pw-not-real", "127.0.0.1:1");
+        let url = format!("postgresql://{user}:{secret}@{host}/archive?password={secret}");
+        let message = connect(&url).await.unwrap_err().to_string();
         assert!(
             message.contains("archive@127.0.0.1:1/archive:"),
             "{message}"
         );
-        assert!(!message.contains("pw-not-real"), "{message}");
+        assert!(!message.contains(secret), "{message}");
         assert!(message.contains("Connection refused"), "{message}");
     }
 
