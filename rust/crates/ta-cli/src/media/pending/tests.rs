@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::super::{
+    Replies,
+    tests::{fixture, message, sql},
+};
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use ta_telegram::tl::{Deserializable, Serializable};
+
+fn config(dir: &tempfile::TempDir) -> Config {
+    Config::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]).unwrap()
+}
+
+fn pass<'a>(db: &'a Database, cfg: &'a Config) -> Pass<'a> {
+    Pass {
+        db,
+        account: 1,
+        cfg,
+        skip: &cfg.accounts[0].filters.skip_media_chat_ids,
+    }
+}
+
+#[tokio::test]
+async fn filters_precede_limit_and_reclassify_even_capped_and_downloaded_rows() {
+    let (dir, db) = fixture().await;
+    sql(&db, "UPDATE media SET skip_reason='oversize';
+        UPDATE media SET downloaded=0 WHERE account_id=1 AND chat_id=8;
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1002)
+        INSERT INTO media(chat_id,message_id,id,type,file_size,downloaded)
+        SELECT 7,1,'a'||i,'photo',1,0 FROM n;
+        INSERT INTO media(chat_id,message_id,id,type,mime_type,file_name,file_size,downloaded,download_attempts,skip_reason)
+        VALUES (7,1,'map','geo',NULL,NULL,0,0,6,'map_not_served'),
+               (7,1,'b','document',NULL,NULL,NULL,0,1,'filtered'),
+               (7,1,'c','document',NULL,'REPORT.PDF',1048576,0,0,NULL),
+               (7,1,'d','document','Application/PDF ; charset=utf-8',NULL,9,0,0,NULL),
+               (7,1,'e','document',NULL,'x.txt',9,0,5,NULL),
+               (7,1,'f','document','text/plain',NULL,1048577,0,5,'filtered'),
+               (7,1,'g','document','application/pdf',NULL,1048577,0,5,'filtered'),
+               (7,1,'h','document','application/pdf',NULL,9,0,5,'oversize');").await;
+    let mut cfg = Config::from_map([
+        ("BACKUP_PATH", dir.path().to_str().unwrap()),
+        ("MAX_MEDIA_SIZE_MB", "1"),
+        ("DOWNLOAD_MEDIA_TYPES", "document,video"),
+        ("DOWNLOAD_DOCUMENT_MIME_TYPES", "application/pdf"),
+        ("SKIP_MEDIA_CHAT_IDS", "8"),
+    ])
+    .unwrap();
+    let mut r = Report::default();
+    let work = pass(&db, &cfg).queue(&mut r).await.unwrap();
+    assert_eq!(
+        work.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
+        ["c", "d", "b"]
+    );
+    assert_eq!((r.oversize, r.filtered, r.capped), (1, 1004, 1));
+    let mut next = Report::default();
+    pass(&db, &cfg).queue(&mut next).await.unwrap();
+    assert_eq!((next.oversize, next.filtered, next.cleared), (0, 0, 0));
+    cfg.media.download_media_types.clear();
+    cfg.media.download_document_mime_types.clear();
+    cfg.media.max_media_size_mb = 0;
+    cfg.accounts[0].filters.skip_media_chat_ids.clear();
+    let mut r = Report::default();
+    let work = pass(&db, &cfg).queue(&mut r).await.unwrap();
+    assert_eq!((work.len(), r.capped), (1000, 4));
+    assert!(work.iter().all(|v| v.attempts == 0));
+    let reasons: Vec<(i32,String,String)> = rows!(&db, fetch_all,
+        "SELECT account_id,id,skip_reason FROM media WHERE skip_reason IS NOT NULL ORDER BY account_id").unwrap();
+    assert_eq!(
+        reasons,
+        [
+            (1, "map".into(), "map_not_served".into()),
+            (2, "v".into(), "oversize".into())
+        ]
+    );
+}
+
+struct Missing(AtomicUsize);
+impl Source for Missing {
+    async fn lookup(&self, chat: i64, ids: &[i32]) -> ta_telegram::Result<Replies> {
+        assert_eq!(chat, 7);
+        assert!(!ids.is_empty() && ids.len() <= 100);
+        self.0.fetch_add(1, Ordering::Relaxed);
+        if ids.contains(&101) {
+            return Err(Error::Disconnected);
+        }
+        Ok(ids
+            .iter()
+            .filter(|&&id| id != 2)
+            .map(|&id| (id, (id == 3).then(|| message(id))))
+            .collect())
+    }
+}
+impl Transfer for Missing {
+    async fn save(
+        &self,
+        _: &Download,
+        _: &Path,
+        _: &DownloadOptions<'_>,
+    ) -> ta_telegram::Result<FileOutcome> {
+        panic!("no transferable attachment")
+    }
+}
+
+#[tokio::test]
+async fn explicit_deletion_and_vanished_attachment_charge_once_unknown_and_batch_errors_do_not() {
+    let (dir, db) = fixture().await;
+    sql(
+        &db,
+        "WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<101)
+        INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+        SELECT 1,7,i,CURRENT_TIMESTAMP,0,0 FROM n;
+        UPDATE media SET downloaded=0 WHERE chat_id=7;
+        INSERT INTO media(chat_id,message_id,id,type,downloaded)
+        SELECT 7,id,'v'||id,'video',0 FROM messages WHERE chat_id=7 AND account_id=1 AND id>1;
+        INSERT INTO media(chat_id,message_id,id,type,downloaded) VALUES (7,1,'twin','video',0);",
+    )
+    .await;
+    let mut cfg = config(&dir);
+    cfg.media.max_media_download_attempts = 1;
+    let source = Missing(AtomicUsize::new(0));
+    let r = pass(&db, &cfg).drain(&source, 1).await.unwrap();
+    assert_eq!(
+        (source.0.load(Ordering::Relaxed), r.skipped, r.failed),
+        (2, 100, 1)
+    );
+    let mut r = Report::default();
+    let pending = pass(&db, &cfg).queue(&mut r).await.unwrap();
+    assert_eq!((r.capped, pending.len()), (100, 2));
+    let untouched: Vec<(i32,i64)> = rows!(&db,fetch_all,
+       "SELECT account_id,message_id FROM media WHERE downloaded=0 AND download_attempts=0 ORDER BY account_id,message_id").unwrap();
+    assert_eq!(untouched, [(1, 2), (1, 101), (2, 1)]);
+}
+
+fn document(id: i64, size: i64) -> t::Message {
+    let mut m = message(1);
+    let mut media = t::MessageMediaDocument::from_bytes(&[0; 4]).unwrap();
+    media.document = Some(
+        t::Document {
+            id,
+            access_hash: 0,
+            file_reference: vec![],
+            date: 1,
+            mime_type: "text/plain".into(),
+            size,
+            thumbs: None,
+            video_thumbs: None,
+            dc_id: 1,
+            attributes: vec![],
+        }
+        .into(),
+    );
+    m.media = Some(media.into());
+    m
+}
+
+enum Action<'a> {
+    Save,
+    Fail,
+    Stop,
+    Edit(&'a Database),
+    Unexpected,
+}
+struct Fake<'a>(t::Message, Action<'a>);
+impl Source for Fake<'_> {
+    async fn lookup(&self, chat: i64, ids: &[i32]) -> ta_telegram::Result<Replies> {
+        assert_eq!((chat, ids), (7, &[1][..]));
+        Ok([(1, Some(self.0.clone()))].into())
+    }
+}
+impl Transfer for Fake<'_> {
+    async fn save(
+        &self,
+        file: &Download,
+        path: &Path,
+        _: &DownloadOptions<'_>,
+    ) -> ta_telegram::Result<FileOutcome> {
+        assert_eq!(file.expected_bytes, Some(3));
+        match &self.1 {
+            Action::Stop => return Err(Error::Cancelled),
+            Action::Fail => return Err(Error::Size),
+            Action::Unexpected => panic!("unexpected transfer"),
+            Action::Edit(db) => {
+                sql(db,"INSERT INTO media_versions(account_id,chat_id,message_id,media_id,telegram_file_id,
+                    type,downloaded,date,captured_at) VALUES(1,7,1,'v','41','document',0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+                    UPDATE media SET id='new',telegram_file_id='42',file_path=NULL,file_name=NULL
+                    WHERE account_id=1 AND id='v';").await;
+            }
+            Action::Save => {}
+        }
+        std::fs::write(path, b"abc").unwrap();
+        Ok(FileOutcome::Saved { bytes: 3 })
+    }
+}
+
+async fn pending(db: &Database) {
+    sql(
+        db,
+        "UPDATE media SET downloaded=0,file_path=NULL,file_name=NULL,type='document',file_size=NULL
+        WHERE account_id=1 AND id='v';",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn live_mime_and_size_are_saved_without_spending_attempts_and_relaxation_resumes() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let mut cfg = Config::from_map([
+        ("BACKUP_PATH", dir.path().to_str().unwrap()),
+        ("DOWNLOAD_MEDIA", "false"),
+        ("DOWNLOAD_DOCUMENT_MIME_TYPES", "application/pdf"),
+        ("MAX_MEDIA_SIZE_MB", "1"),
+    ])
+    .unwrap();
+    let src = Fake(document(41, 1048577), Action::Unexpected);
+    pass(&db, &cfg).drain(&src, 1).await.unwrap();
+    let state: (String,String,i64,i32) = rows!(&db,fetch_one,
+        "SELECT skip_reason,mime_type,file_size,download_attempts FROM media WHERE account_id=1 AND id='v'").unwrap();
+    assert_eq!(state, ("filtered".into(), "text/plain".into(), 1048577, 0));
+    cfg.media.download_document_mime_types.clear();
+    let r = pass(&db, &cfg).drain(&src, 1).await.unwrap();
+    assert_eq!(r.oversize, 1);
+    cfg.media.max_media_size_mb = 0;
+    let r = pass(&db, &cfg)
+        .drain(&Fake(document(41, 3), Action::Save), 1)
+        .await
+        .unwrap();
+    assert_eq!((r.cleared, r.downloaded), (1, 1));
+}
+
+#[tokio::test]
+async fn cancelled_replacement_is_durable_and_restart_does_not_version_twice() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    sql(
+        &db,
+        "UPDATE messages SET text='prior',raw_data='{}' WHERE account_id=1 AND chat_id=7;
+        UPDATE media SET download_attempts=3 WHERE account_id=1 AND id='v';",
+    )
+    .await;
+    let cfg = config(&dir);
+    let mut m = document(42, 3);
+    m.edit_date = Some(120);
+    m.message = "next".into();
+    let p = pass(&db, &cfg);
+    assert!(matches!(
+        p.drain(&Fake(m.clone(), Action::Stop), 1).await,
+        Err(CaptureError::Telegram)
+    ));
+    let state: (String,String,i32,i32,String,String) = rows!(&db,fetch_one,
+        "SELECT a.id,a.telegram_file_id,a.downloaded,a.download_attempts,m.text,v.text
+         FROM media a JOIN messages m ON a.account_id=m.account_id AND a.chat_id=m.chat_id AND a.message_id=m.id
+         JOIN message_versions v ON v.account_id=m.account_id AND v.chat_id=m.chat_id AND v.message_id=m.id
+         WHERE a.account_id=1 AND a.chat_id=7").unwrap();
+    assert_eq!(
+        state,
+        (
+            "7_1_document_v1".into(),
+            "42".into(),
+            0,
+            0,
+            "next".into(),
+            "prior".into()
+        )
+    );
+    let r = p.drain(&Fake(m, Action::Save), 1).await.unwrap();
+    assert_eq!((r.downloaded, r.twins), (1, 0));
+    let (old,): (String,) = rows!(
+        &db,
+        fetch_one,
+        "SELECT telegram_file_id FROM media_versions WHERE media_id='v'"
+    )
+    .unwrap();
+    assert_eq!(old, "41");
+    let (path,): (String,) = rows!(
+        &db,
+        fetch_one,
+        "SELECT file_path FROM media WHERE id='7_1_document_v1'"
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"abc");
+    assert!(p.queue(&mut Report::default()).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stale_read_cannot_replace_and_late_completion_only_fills_its_own_version() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    p.drain(&Fake(document(42, 3), Action::Unexpected), 1)
+        .await
+        .unwrap();
+    let r = p
+        .drain(&Fake(document(41, 3), Action::Edit(&db)), 1)
+        .await
+        .unwrap();
+    assert_eq!(r.downloaded, 1);
+    let current: (String, i32, Option<String>) = rows!(
+        &db,
+        fetch_one,
+        "SELECT telegram_file_id,downloaded,file_path FROM media WHERE id='new'"
+    )
+    .unwrap();
+    assert_eq!(current, ("42".into(), 0, None));
+    let (path,): (String,) = rows!(
+        &db,
+        fetch_one,
+        "SELECT file_path FROM media_versions WHERE account_id=1 AND media_id='v' AND downloaded=1"
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"abc");
+}
+
+#[tokio::test]
+async fn repeated_short_transfer_costs_one_attempt_and_success_retires_only_the_pending_twin() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    let r = p
+        .drain(&Fake(document(41, 3), Action::Fail), 1)
+        .await
+        .unwrap();
+    assert_eq!(r.failed, 1);
+    let work = p.queue(&mut Report::default()).await.unwrap();
+    assert_eq!(work[0].attempts, 1);
+    sql(
+        &db,
+        "INSERT INTO media(account_id,chat_id,message_id,id,type,downloaded,telegram_file_id)
+             VALUES(1,7,1,'z','document',0,'41')",
+    )
+    .await;
+    let r = p
+        .drain(&Fake(document(41, 3), Action::Save), 1)
+        .await
+        .unwrap();
+    assert_eq!(r.downloaded, 1);
+    let r2 = p
+        .drain(&Fake(document(41, 3), Action::Unexpected), 1)
+        .await
+        .unwrap();
+    assert_eq!(r.twins + r2.twins, 1);
+    let left: Vec<(i32, String)> = rows!(
+        &db,
+        fetch_all,
+        "SELECT account_id,id FROM media WHERE chat_id=7 ORDER BY account_id"
+    )
+    .unwrap();
+    assert_eq!(left, [(1, "v".into()), (2, "v".into())]);
+}
+
+#[tokio::test]
+async fn disabled_youtube_video_stays_pending_without_an_attempt() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let mut m = document(41, 3);
+    let Some(e::MessageMedia::Document(d)) = m.media.take() else {
+        unreachable!()
+    };
+    let mut bytes = vec![0; 12];
+    bytes.extend("https://youtu.be/sample".to_string().to_bytes());
+    bytes.extend(String::new().to_bytes());
+    bytes.extend(0_i32.to_bytes());
+    let mut page = t::WebPage::from_bytes(&bytes).unwrap();
+    page.document = d.document;
+    m.media = Some(
+        t::MessageMediaWebPage {
+            force_large_media: false,
+            force_small_media: false,
+            manual: false,
+            safe: false,
+            webpage: page.into(),
+        }
+        .into(),
+    );
+    let p = pass(&db, &cfg);
+    let r = p.drain(&Fake(m, Action::Unexpected), 1).await.unwrap();
+    assert_eq!(r.skipped, 1);
+    assert_eq!(
+        p.queue(&mut Report::default()).await.unwrap()[0].attempts,
+        0
+    );
+}
+
+struct Interrupted(tokio::sync::Notify);
+impl Source for Interrupted {
+    async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+        Ok([(1, Some(document(41, 3)))].into())
+    }
+}
+impl Transfer for Interrupted {
+    async fn save(
+        &self,
+        _: &Download,
+        path: &Path,
+        _: &DownloadOptions<'_>,
+    ) -> ta_telegram::Result<FileOutcome> {
+        std::fs::write(path, b"a").unwrap();
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn dropping_inflight_transfer_neither_publishes_partial_bytes_nor_charges() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    let interrupted = Interrupted(tokio::sync::Notify::new());
+    tokio::select! {
+        _ = p.drain(&interrupted,1) => panic!("transfer did not wait"),
+        _ = interrupted.0.notified() => {}
+    }
+    let work = p.queue(&mut Report::default()).await.unwrap();
+    assert_eq!((work.len(), work[0].attempts), (1, 0));
+    assert!(!cfg.media_path.join("7").exists());
+    let report = p
+        .drain(&Fake(document(41, 3), Action::Save), 1)
+        .await
+        .unwrap();
+    assert_eq!(report.downloaded, 1);
+}
+
+#[tokio::test]
+async fn hidden_same_second_edit_and_conflicting_version_leave_old_file_alone() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    sql(
+        &db,
+        "UPDATE messages SET edit_date='1970-01-01 00:02:00' WHERE account_id=1 AND chat_id=7",
+    )
+    .await;
+    let mut m = document(42, 3);
+    m.edit_date = Some(120);
+    m.edit_hide = true;
+    p.drain(&Fake(m.clone(), Action::Unexpected), 1)
+        .await
+        .unwrap();
+    sql(&db,"INSERT INTO media_versions(account_id,chat_id,message_id,media_id,telegram_file_id,
+        type,downloaded,date,captured_at) VALUES(1,7,1,'v','43','document',0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)").await;
+    m.edit_hide = false;
+    p.drain(&Fake(m, Action::Unexpected), 1).await.unwrap();
+    let state: (String, i32, i64) = rows!(
+        &db,
+        fetch_one,
+        "SELECT telegram_file_id,downloaded,(SELECT COUNT(*) FROM message_versions)
+         FROM media WHERE account_id=1 AND id='v'"
+    )
+    .unwrap();
+    assert_eq!(state, ("41".into(), 0, 0));
+}
+
+struct Refreshed(AtomicUsize);
+impl Source for Refreshed {
+    async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+        let file = if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+            41
+        } else {
+            42
+        };
+        Ok([(1, Some(document(file, 3)))].into())
+    }
+}
+impl Transfer for Refreshed {
+    async fn save(
+        &self,
+        _: &Download,
+        _: &Path,
+        _: &DownloadOptions<'_>,
+    ) -> ta_telegram::Result<FileOutcome> {
+        assert_eq!(self.0.load(Ordering::Relaxed), 1);
+        Err(Error::RefreshFile)
+    }
+}
+
+#[tokio::test]
+async fn changed_attachment_on_reference_refresh_is_not_published_or_charged() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    let src = Refreshed(AtomicUsize::new(0));
+    p.drain(&src, 1).await.unwrap();
+    assert_eq!(src.0.load(Ordering::Relaxed), 2);
+    let work = p.queue(&mut Report::default()).await.unwrap();
+    assert_eq!((work[0].file.as_deref(), work[0].attempts), (Some("41"), 0));
+}
