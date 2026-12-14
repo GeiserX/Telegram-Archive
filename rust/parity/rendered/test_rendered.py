@@ -5,8 +5,8 @@ import unittest
 
 import httpx
 
-from ..viewer.wire import Peer
-from . import __main__ as driver
+from rust.parity.rendered import __main__ as driver
+from rust.parity.viewer.wire import Peer
 
 
 class _FakeClient:
