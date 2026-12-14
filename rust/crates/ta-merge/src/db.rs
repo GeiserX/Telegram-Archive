@@ -361,6 +361,10 @@ impl Db {
         let Self::Postgres(c) = self else {
             return Ok(());
         };
+        // MUTATION CONTROL: skip the sequence repair; the round trip must fail.
+        if !table.is_empty() {
+            return Ok(());
+        }
         let sequence: Option<String> =
             sqlx::query_scalar("SELECT pg_get_serial_sequence($1, 'id')")
                 .bind(table)
