@@ -100,10 +100,7 @@ impl Target {
     async fn open(self, timeout: f64) -> ta_db::Result<Database> {
         let url = match self {
             Self::Url(url) => url,
-            Self::File(file) => {
-                let url = Url::from_file_path(file).map_err(|_| ta_db::Error::InvalidUrl)?;
-                format!("sqlite:///{}", url.path())
-            }
+            Self::File(file) => ta_db::sqlite_url(&file)?,
         };
         Database::connect_with_timeout(&url, timeout).await
     }
@@ -164,6 +161,25 @@ mod tests {
             Target::Url("sqlite:///archive.db?mode=ro".into())
                 .merge_location()
                 .is_err()
+        );
+    }
+
+    /// The archive file named by BACKUP_PATH must be the file SQLite opens.
+    /// A file: URL turns C:\a into /C:/a, which Windows opens as C:\C:\a.
+    /// The temporary directory is on a drive there, so this fails on Windows.
+    #[tokio::test]
+    async fn sqlite_url_backup_path_opens_the_named_file() {
+        let root = std::env::temp_dir().join(format!("ta-cli-path-{}", std::process::id()));
+        let backup = root.join("data dir");
+        std::fs::create_dir_all(&backup).unwrap();
+        let env = Environment::from_map([("BACKUP_PATH", backup.to_str().unwrap())]);
+        let opened = Target::resolve(&env).unwrap().open(5.0).await;
+        let created = backup.join("telegram_backup.db").is_file();
+        drop(opened);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            created,
+            "SQLite did not create BACKUP_PATH/telegram_backup.db"
         );
     }
 
