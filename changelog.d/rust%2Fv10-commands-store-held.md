@@ -1,0 +1,1 @@
+- A backup, scheduler or listener refused because another process holds the account's session says so and points a standalone listener at the schedule command.
