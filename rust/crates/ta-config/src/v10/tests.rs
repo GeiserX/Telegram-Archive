@@ -329,3 +329,146 @@ fn a_boolean_9x_read_as_false_is_refused_with_its_name_and_value() {
         }
     }
 }
+
+#[test]
+fn an_empty_account_chat_types_inherits_without_a_warning() {
+    let loaded = read(
+        Role::Backup,
+        &[
+            ("TG_ACCOUNT_1_API_ID", "1"),
+            ("TG_ACCOUNT_1_API_HASH", "example-hash"),
+            ("TG_ACCOUNT_1_PHONE_NUMBER", "+10000000000"),
+            ("TG_ACCOUNT_1_CHAT_TYPES", ""),
+        ],
+    );
+    let config = loaded.config().unwrap();
+    assert_eq!(config.accounts[0].filters.chat_types.len(), 3);
+    assert!(
+        !loaded
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("CHAT_TYPES")),
+        "{:?}",
+        loaded.report.warnings
+    );
+    let global = read(Role::Backup, &[("CHAT_TYPES", "")]);
+    assert!(
+        global
+            .report
+            .warnings
+            .iter()
+            .any(|w| w == "CHAT_TYPES selects no types. Write none to make that explicit.")
+    );
+}
+
+#[test]
+fn oidc_warnings_follow_9x_for_optional_and_unpaired_settings() {
+    let warned = |items: &[(&str, &str)]| {
+        let loaded = read(Role::Viewer, items);
+        (loaded.report.warnings, loaded.report.errors)
+    };
+    let incomplete = "OIDC_* is set but incomplete, single sign-on is OFF; missing: OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_REDIRECT_URI";
+    for key in [
+        "OIDC_ADMIN_USERS",
+        "OIDC_DEFAULT_ACCESS",
+        "OIDC_SCOPES",
+        "OIDC_USERNAME_CLAIM",
+        "OIDC_USER_MAP",
+    ] {
+        let (warnings, _) = warned(&[(key, "example")]);
+        assert!(
+            warnings.iter().any(|w| w == incomplete),
+            "{key}: {warnings:?}"
+        );
+    }
+    let full = [
+        ("OIDC_ISSUER", "https://issuer.example"),
+        ("OIDC_CLIENT_ID", "example-client"),
+        ("OIDC_CLIENT_SECRET", "example-value"),
+        (
+            "OIDC_REDIRECT_URI",
+            "https://viewer.example/auth/oidc/callback",
+        ),
+    ];
+    let off =
+        "OIDC_* is set but single sign-on is OFF: it needs VIEWER_USERNAME and VIEWER_PASSWORD";
+    let (warnings, errors) = warned(&full);
+    assert!(errors.iter().all(|e| !e.contains("OIDC")), "{errors:?}");
+    assert!(warnings.iter().any(|w| w == off), "{warnings:?}");
+    let mut paired = full.to_vec();
+    paired.extend([
+        ("VIEWER_USERNAME", "example"),
+        ("VIEWER_PASSWORD", "example-value"),
+    ]);
+    let (warnings, _) = warned(&paired);
+    assert!(
+        !warnings.iter().any(|w| w.starts_with("OIDC_*")),
+        "{warnings:?}"
+    );
+    let (warnings, errors) = warned(&[("OIDC_ISSUER", "https://issuer.example")]);
+    assert!(
+        errors.iter().any(|e| e.contains("OIDC_CLIENT_ID")),
+        "{errors:?}"
+    );
+    assert!(
+        !warnings.iter().any(|w| w.starts_with("OIDC_*")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn a_native_env_only_setup_passes_strict_without_the_dotenv_hint() {
+    // The crate directory has no .env, so this exercises the native lookup.
+    assert!(!Path::new(".env").exists());
+    let native = |items: &[(&str, &str)]| {
+        Loaded::read(
+            Role::Backup,
+            items.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+            None,
+            false,
+        )
+    };
+    let hint = |loaded: &Loaded| {
+        loaded
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("No local .env found"))
+    };
+    let loaded = native(&[("CHAT_IDS", "1"), ("BATCH_SIZE", "7")]);
+    assert!(!hint(&loaded), "{:?}", loaded.report.warnings);
+    let (mut out, mut err) = (vec![], vec![]);
+    let args = ["check".to_owned(), "--strict".to_owned()];
+    assert_eq!(
+        commands::run(&args, &loaded.report, &mut out, &mut err),
+        0,
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+    assert!(hint(&native(&[])));
+    assert!(hint(&native(&[("PATH", "/usr/bin")])));
+    assert!(hint(&native(&[
+        ("INCLUDE_CHAT_IDS", "1"),
+        ("BATCH_SIZE", "7")
+    ])));
+}
+
+#[test]
+fn a_renamed_file_list_gets_one_rollback_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ids");
+    fs::write(&path, "1\n2\n").unwrap();
+    let loaded = read(
+        Role::Backup,
+        &[("INCLUDE_CHAT_IDS_FILE", path.to_str().unwrap())],
+    );
+    assert_eq!(
+        loaded.config().unwrap().filters.global.include_ids,
+        [1, 2].into()
+    );
+    assert_eq!(
+        loaded.report.rollback,
+        ["9.x cannot load INCLUDE_CHAT_IDS_FILE. Supply INCLUDE_CHAT_IDS before rollback."],
+    );
+}
