@@ -16,7 +16,7 @@ For pip installs, use `tg-archive`. For the old command and import path, install
 - SQLite and PostgreSQL remain at revision 044 throughout 10.0.x. A 9.14.2 archive already has that revision. Older archives need an upgrade on a copy. An unknown newer revision stops startup.
 - The backup supports existing account authorizations on first start. Keep the original 9.x installation intact for rollback. Owners can still approve a new sign-in by QR or phone.
 - Viewer logins use a SHA-256 digest in the existing session table. The first viewer start needs database write access. Rolling back signs everyone out of the viewer.
-- API clients must accept [UTC timestamps and JSON booleans](../rust-rewrite/API-10.md). In particular, `edit_hide` is now `true`, `false` or `null`. Update clients that expect an integer before updating the server. For TG Archive on iOS, install 0.2.6 or later first.
+- API clients must accept UTC timestamps and JSON booleans. In particular, `edit_hide` is now `true`, `false` or `null`. Update clients that expect an integer before updating the server. For TG Archive on iOS, install 0.2.6 or later first.
 - The [PyPI wheel](../getting-started/pip.md) installs the native commands. `__version__` and the asynchronous `run_backup()` wrapper remain. The old Python classes, injected Telethon clients and ASGI application require a 9.x environment.
 - Settings still come from environment variables. Compose separates the shared settings from the backup credentials. The old setting names and stock commands print a notice through 10.x and retire in v11.
 
