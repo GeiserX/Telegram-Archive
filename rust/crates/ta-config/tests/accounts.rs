@@ -558,3 +558,32 @@ fn account_path_aliases_and_whitelist_overrides() {
     assert!(summary.contains("restricts account 2"));
     assert!(!summary.contains("restricts account 1"));
 }
+
+#[test]
+fn session_names_never_put_the_store_on_the_lock_file() {
+    let lock = ".tg-archive.lock";
+    for bad in [
+        lock,
+        ".tg-archive.lock.session",
+        ".TG-Archive.LOCK",
+        "sub/.tg-archive.lock",
+    ] {
+        let error = Config::from_map([("SESSION_NAME", bad)]).unwrap_err();
+        assert!(error.to_string().contains(lock), "{bad}: {error}");
+        let mut env = two();
+        env.insert("TG_ACCOUNT_2_SESSION_NAME", bad);
+        let error = Config::from_map(&env).unwrap_err();
+        assert!(
+            error.to_string().contains("TG_ACCOUNT_2_SESSION_NAME"),
+            "{bad}: {error}"
+        );
+    }
+    // Names that only contain the lock name keep working.
+    for good in [
+        ".tg-archive.lock.bak",
+        "tg-archive.lock",
+        ".tg-archive.locks",
+    ] {
+        assert!(Config::from_map([("SESSION_NAME", good)]).is_ok(), "{good}");
+    }
+}

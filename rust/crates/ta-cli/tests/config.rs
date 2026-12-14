@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use std::{fs, process::Command};
+use tempfile::tempdir;
+
+#[test]
+fn container_diagnostics_do_not_prepare_storage_or_disclose_file_contents() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join(".env"), "BATCH_SIZE=broken\n").unwrap();
+    fs::write(root.join("input"), "synthetic-private\n").unwrap();
+    let run = |args: &[&str], code: i32| {
+        let result = Command::new(env!("CARGO_BIN_EXE_telegram-archive"))
+            .current_dir(root)
+            .env_clear()
+            .env("TA_CONTAINER_MIGRATE", "1")
+            .env("DATABASE_DIR", root.join("never-created"))
+            .env("BACKUP_PATH", root.join("archive"))
+            .env("SESSION_DIR", root.join("sessions"))
+            .env("TELEGRAM_API_ID", "100")
+            .env("TELEGRAM_PHONE", "+15550000001")
+            .env("TELEGRAM_API_HASH_FILE", root.join("input"))
+            .env("VIEWER_PASSWORD_FILE", root.join("absent"))
+            .args(args)
+            .output()
+            .unwrap();
+        let out = String::from_utf8(result.stdout).unwrap();
+        let err = String::from_utf8(result.stderr).unwrap();
+        for private in ["synthetic-private", "+15550000001"] {
+            assert!(!out.contains(private) && !err.contains(private));
+        }
+        assert_eq!(result.status.code(), Some(code), "{out} {err}");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+        out
+    };
+    assert!(run(&["config", "check", "--for", "9"], 0).contains("TELEGRAM_API_HASH_FILE"));
+    run(&["config", "check", "--strict"], 1);
+    let json: serde_json::Value =
+        serde_json::from_str(&run(&["config", "show", "--json"], 0)).unwrap();
+    assert_eq!(json["role"], "backup");
+    let paste = run(&["config", "migrate"], 0);
+    for key in [
+        "# VIEWER_PASSWORD_FILE=",
+        "# TELEGRAM_API_HASH_FILE=",
+        "DB_PATH=",
+        "telegram.env",
+    ] {
+        assert!(paste.contains(key), "{key} missing");
+    }
+    run(&["config", "check", "--invalid"], 2);
+    run(&["config", "docs"], 0);
+    assert!(run(&["viewer", "config", "check"], 1).contains("VIEWER_PASSWORD_FILE"));
+    assert!(run(&["--env-file", ".env", "config", "check"], 1).contains("BATCH_SIZE"));
+}
+
+#[test]
+fn reject_ambiguous_viewer_flags_before_touching_storage() {
+    let dir = tempdir().unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_telegram-archive"))
+        .current_dir(dir.path())
+        .env_clear()
+        .env("ALLOW_ANONYMOUS_VIEWER", "1")
+        .env("BACKUP_PATH", dir.path().join("absent"))
+        .arg("viewer")
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("ALLOW_ANONYMOUS_VIEWER")
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn status_never_creates_or_upgrades_even_inside_the_backup_image() {
+    let dir = tempdir().unwrap();
+    let archive = dir.path().join("missing").join("test #1.db");
+    let status = || {
+        Command::new(env!("CARGO_BIN_EXE_telegram-archive"))
+            .current_dir(dir.path())
+            .env_clear()
+            .env("TA_CONTAINER_MIGRATE", "1")
+            .env("DB_PATH", &archive)
+            .args(["migrate", "--status"])
+            .output()
+            .unwrap()
+    };
+    assert!(!status().status.success());
+    assert!(!archive.parent().unwrap().exists());
+    fs::create_dir(archive.parent().unwrap()).unwrap();
+    use sqlx::ConnectOptions;
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&archive)
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::raw_sql("CREATE TABLE alembic_version(version_num TEXT); INSERT INTO alembic_version VALUES ('043')")
+        .execute(&mut conn).await.unwrap();
+    drop(conn);
+    let bytes = fs::read(&archive).unwrap();
+    let current = status();
+    assert!(current.status.success(), "{:?}", current.stderr);
+    assert_eq!(current.stdout, b"043\n");
+    assert_eq!(fs::read(&archive).unwrap(), bytes);
+}
+
+#[test]
+fn health_only_reads_its_own_settings_from_the_selected_source() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("beat"), "").unwrap();
+    fs::write(root.join(".env"), "HEARTBEAT_FILE=beat").unwrap();
+    fs::write(
+        root.join("explicit"),
+        "HEARTBEAT_FILE=beat\nBATCH_SIZE=invalid\n",
+    )
+    .unwrap();
+    let probe = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_telegram-archive"))
+            .current_dir(root)
+            .env_clear()
+            .env("TA_CONTAINER_MIGRATE", "1")
+            .args(args)
+            .arg("check-health")
+            .output()
+            .unwrap()
+    };
+    assert_eq!(probe(&["--env-file", "explicit"]).status.code(), Some(0));
+    assert_eq!(probe(&["--env-file", "missing"]).status.code(), Some(1));
+    assert_eq!(probe(&[]).status.code(), Some(1));
+}
+
+#[test]
+fn image_marker_skips_dotenv_and_probe_ignores_unrelated_errors_after_separator() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join(".env"), "VIEWER_PORT=invalid\n").unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_telegram-archive"))
+            .current_dir(dir.path())
+            .env_clear()
+            .env("TA_CONTAINER", "1")
+            .env("BACKUP_PATH", dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let check = run(&["viewer", "config", "check"]);
+    assert!(check.status.success(), "{check:?}");
+    assert!(
+        !run(&["--env-file", ".env", "viewer", "config", "check"])
+            .status
+            .success()
+    );
+    fs::write(dir.path().join("invalid.env"), "LOG_CHAT_TITLES=invalid\n").unwrap();
+    let probe = run(&["--env-file", "invalid.env", "--", "check-health", "--help"]);
+    assert!(probe.status.success(), "{probe:?}");
+    assert!(
+        String::from_utf8(probe.stdout)
+            .unwrap()
+            .contains("scheduler heartbeat")
+    );
+}

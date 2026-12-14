@@ -18,6 +18,11 @@ use std::{
 /// (file under `crates/`, function, why it may name the table).
 const OWNERS: &[(&str, &str, &str)] = &[
     (
+        "ta-capture/src/exclusions.rs",
+        "delete_rows",
+        "a chat purge removes the chat's channels once no account still has the chat, as 9.x delete_chat_and_related_data does",
+    ),
+    (
         "ta-db/src/share.rs",
         "purge_channels",
         "the one purge; callers run it inside their own transaction",
