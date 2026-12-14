@@ -80,7 +80,6 @@ async fn shutdown_signal() -> Result<(), &'static str> {
 
 async fn start() -> Result<(TcpListener, axum::Router), String> {
     ta_config::environment::load().map_err(|_| "Invalid archive settings")?;
-    let settings = ta_config::Config::from_env().map_err(|_| "Invalid archive settings")?;
     let host = ta_config::environment::var("VIEWER_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let port: u16 = ta_config::environment::var("VIEWER_PORT")
         .unwrap_or_else(|_| "8000".into())
@@ -88,6 +87,7 @@ async fn start() -> Result<(TcpListener, axum::Router), String> {
         .parse()
         .map_err(|_| "Invalid VIEWER_PORT")?;
     let mut config = ViewerConfig::from_env()?;
+    let settings = ta_config::Config::from_env().map_err(|_| "Invalid archive settings")?;
     let db = ta_db::Database::from_config(&settings)
         .await
         .map_err(|_| "Cannot open archive database")?;
