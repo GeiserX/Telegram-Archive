@@ -11,6 +11,24 @@ use sha2::{Digest, Sha256};
 use sqlx::{Encode, Postgres, Sqlite, Transaction, Type, encode::IsNull, error::BoxDynError};
 use std::collections::{BTreeMap, BTreeSet};
 
+thread_local! {
+    static CLOCK: std::cell::Cell<Option<Time>> = const { std::cell::Cell::new(None) };
+}
+
+/// The current UTC time for archive rows. Bind it through [`Stamp`].
+pub fn now() -> Time {
+    CLOCK
+        .get()
+        .unwrap_or_else(|| chrono::Utc::now().naive_utc())
+}
+
+/// Fix [`now`] for the calling thread, or restore the wall clock with `None`.
+/// Tests use it to write a known time with sub-microsecond digits.
+#[doc(hidden)]
+pub fn fix_clock(at: Option<Time>) {
+    CLOCK.set(at);
+}
+
 /// SQLAlchemy's SQLite DATETIME codec always includes six fractional digits.
 /// Keep native timestamp binds on PostgreSQL.
 pub struct Stamp(pub Time);
