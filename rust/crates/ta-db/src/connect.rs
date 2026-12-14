@@ -226,4 +226,53 @@ mod tests {
         assert_eq!(busy_timeout(0.0001).as_millis(), 1);
         assert_eq!(busy_timeout(1e300).as_millis(), i32::MAX as u128);
     }
+
+    #[tokio::test]
+    async fn read_stamp_reports_without_creating_or_guessing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("archive.db");
+        let url = format!("sqlite:///{}", file.display());
+        assert!(matches!(read_stamp(&url).await, Err(Error::Open)));
+        assert!(!file.exists(), "a status read must not create the database");
+        assert!(matches!(
+            read_stamp("mysql://example/db").await,
+            Err(Error::InvalidUrl)
+        ));
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&file)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE chats (id INTEGER)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(read_stamp(&url).await.unwrap(), None);
+        sqlx::query("CREATE TABLE alembic_version (version_num TEXT)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(read_stamp(&url).await.unwrap(), None);
+        sqlx::query("INSERT INTO alembic_version VALUES ('001')")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(read_stamp(&url).await.unwrap().as_deref(), Some("001"));
+        assert_eq!(
+            read_stamp(&format!("sqlite+aiosqlite:///{}", file.display()))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("001")
+        );
+        sqlx::query("INSERT INTO alembic_version VALUES ('002')")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_stamp(&url).await,
+            Err(Error::UnknownRevision)
+        ));
+    }
 }
