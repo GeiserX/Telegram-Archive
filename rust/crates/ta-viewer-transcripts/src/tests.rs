@@ -675,6 +675,40 @@ async fn deliveries_without_a_matching_job_leave_open_attempts_alone() {
     assert_eq!(rows[1]["status"], "queued");
 }
 
+// F039: an edit can replace a message's media while its transcript is
+// pending. The completion still signals the chat through the historical copy.
+// F040: if that lookup fails, nothing commits and a redelivery signals.
+#[tokio::test]
+async fn completion_signals_historical_media_and_stays_retryable() {
+    let db = archive().await;
+    sql(
+        &db,
+        "INSERT INTO media_transcripts
+        (account_id,media_id,status,idempotency_key,job_id,requested_at,created_at) VALUES
+        (1,'old-z','running','digest','old-job',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+    )
+    .await;
+    let (tx, mut rx) = broadcast::channel::<TranscriptChange>(8);
+    let app = callback::routes(db.clone(), true, &secret()).layer(Extension(tx));
+    let body = r#"{"type":"transcription.completed","data":{"job_id":"old-job",
+        "metadata":{"content_hash":"digest"},"text":"sample"}}"#;
+    sql(&db, "ALTER TABLE media_versions RENAME TO versions_gone").await;
+    send(&app, signed(body), 500).await;
+    assert!(rx.try_recv().is_err());
+    sql(&db, "ALTER TABLE versions_gone RENAME TO media_versions").await;
+    send(&app, signed(body), 204).await;
+    let change = rx.try_recv().unwrap();
+    assert_eq!(
+        (change.account_id, change.chat_id, change.message_id),
+        (1, 10, Some(7))
+    );
+    assert_eq!(
+        (change.media_id.as_str(), change.status.as_str()),
+        ("old-z", "done")
+    );
+    assert!(rx.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn anonymous_quota_uses_peer_unless_forwarded_addresses_are_trusted() {
     use axum::extract::ConnectInfo;

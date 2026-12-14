@@ -125,7 +125,7 @@ impl Runner {
         if self.local.is_none() && self.notifier.is_none() {
             return Ok(());
         }
-        let owner: Option<(i64, i64, Option<i64>, String, String)> = read!(
+        let mut owner: Option<(i64, i64, Option<i64>, String, String)> = read!(
             self.db,
             fetch_optional,
             "SELECT CAST(t.account_id AS BIGINT), m.chat_id, m.message_id, t.media_id, t.status
@@ -133,6 +133,19 @@ impl Runner {
              WHERE t.id=$1 AND m.chat_id IS NOT NULL",
             id
         );
+        // An edit can replace a message's media while its transcript waits:
+        // the newest historical copy still names the chat and message.
+        if owner.is_none() {
+            owner = read!(
+                self.db,
+                fetch_optional,
+                "SELECT CAST(t.account_id AS BIGINT), v.chat_id, v.message_id, t.media_id, t.status
+                 FROM media_transcripts t JOIN media_versions v
+                 ON v.account_id=t.account_id AND v.media_id=t.media_id
+                 WHERE t.id=$1 ORDER BY v.id DESC LIMIT 1",
+                id
+            );
+        }
         if let Some((account, chat, message, media, status)) = owner {
             let data = json!({"account_id":account, "chat_id":chat, "message_id":message,
                               "media_id":media, "transcript_id":id, "status":status});
