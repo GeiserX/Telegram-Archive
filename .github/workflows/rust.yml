@@ -38,6 +38,8 @@ jobs:
       # The session lock has a Windows-only branch that no other job compiles.
       - run: cargo check --locked --tests -p ta-telegram
       - run: cargo check --locked --workspace --all-targets
+      # Run, not only compile, the settings tests that have Windows-only cases.
+      - run: cargo test --locked -p ta-config
 
   workspace:
     name: Rust workspace
