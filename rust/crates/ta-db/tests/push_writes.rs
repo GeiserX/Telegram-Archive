@@ -1,16 +1,22 @@
-//! Only the code that owns push channels writes `push_subscriptions`.
+//! Only the code that owns push channels names `push_subscriptions`.
 //!
 //! A channel records only its owner name, so a write anywhere else could hand
 //! a channel to the wrong principal or leave one behind its owner. This test
-//! reads every crate's source and fails on any other write.
+//! reads every crate's source, drops comments and inline test modules, and
+//! fails on any mention of the table outside the listed functions and files.
+//! It matches the name with whitespace, quotes, commas, `#`, `+` and string
+//! breaks removed, so SQL split over lines, a schema prefix and a name built
+//! with `concat!` are all found. A name assembled at run time from parts
+//! (`format!`, `to_owned() +`) is not; review catches that.
 
 use std::{
     fs,
+    ops::Range,
     path::{Path, PathBuf},
 };
 
-/// (file under `crates/`, enclosing function, why it may write).
-const WRITERS: &[(&str, &str, &str)] = &[
+/// (file under `crates/`, function, why it may name the table).
+const OWNERS: &[(&str, &str, &str)] = &[
     (
         "ta-db/src/share.rs",
         "purge_channels",
@@ -25,6 +31,16 @@ const WRITERS: &[(&str, &str, &str)] = &[
         "ta-viewer-events/src/push.rs",
         "unsubscribe",
         "removes only the caller's own endpoint under the caller's own name",
+    ),
+    (
+        "ta-viewer-events/src/push.rs",
+        "recipients",
+        "reads the channels a message may go to; delivery asks push_owner",
+    ),
+    (
+        "ta-viewer-events/src/push.rs",
+        "current",
+        "reads one channel again before sending to it",
     ),
     (
         "ta-viewer-events/src/push.rs",
@@ -47,6 +63,8 @@ const TABLE_LISTS: &[(&str, &str)] = &[
     ),
 ];
 
+const TABLE: &str = "push_subscriptions";
+
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -61,103 +79,312 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn enclosing_fn(lines: &[&str], at: usize) -> String {
-    for line in lines[..=at].iter().rev() {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        if let Some(i) = words.iter().position(|w| *w == "fn")
-            && words[..i]
-                .iter()
-                .all(|w| w.starts_with("pub") || matches!(*w, "async" | "const" | "unsafe"))
-            && let Some(name) = words.get(i + 1)
-        {
-            return name
-                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .next()
-                .unwrap()
-                .to_owned();
-        }
-    }
-    String::new()
+/// What each byte of a source file is.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Code,
+    Text,
+    Comment,
 }
 
-/// A write as (file, enclosing function, line).
-type Write = (String, String, usize);
-/// A bare table name as (file, line).
-type Named = (String, usize);
+/// Whether the `r` at `i` opens a raw string, alone or after a `b`.
+fn raw_start(src: &[u8], i: usize) -> bool {
+    let word = |j: Option<usize>| {
+        j.and_then(|j| src.get(j))
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    };
+    let before = i.checked_sub(1);
+    !word(before) || (src[i - 1] == b'b' && !word(before.and_then(|j| j.checked_sub(1))))
+}
 
-/// Every write to the table and every bare table-name literal.
-fn scan(crates: &Path) -> (Vec<Write>, Vec<Named>) {
+/// Classify every byte as code, string or character literal text, or
+/// comment. Lifetimes stay code.
+fn lex(src: &[u8]) -> Vec<Kind> {
+    let mut kinds = vec![Kind::Code; src.len()];
+    let mut i = 0;
+    let at = |i: usize| src.get(i).copied().unwrap_or(0);
+    while i < src.len() {
+        let start = i;
+        let kind = match (at(i), at(i + 1)) {
+            (b'/', b'/') => {
+                while i < src.len() && src[i] != b'\n' {
+                    i += 1;
+                }
+                Kind::Comment
+            }
+            (b'/', b'*') => {
+                let mut depth = 0;
+                loop {
+                    match (at(i), at(i + 1)) {
+                        (0, _) => break,
+                        (b'/', b'*') => (depth, i) = (depth + 1, i + 2),
+                        (b'*', b'/') => {
+                            (depth, i) = (depth - 1, i + 2);
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+                Kind::Comment
+            }
+            (b'r', b'"' | b'#') if raw_start(src, i) => {
+                let mut j = i + 1;
+                while at(j) == b'#' {
+                    j += 1;
+                }
+                if at(j) != b'"' {
+                    i += 1;
+                    continue;
+                }
+                let hashes = j - i - 1;
+                i = j + 1;
+                while i < src.len() && !(src[i] == b'"' && (1..=hashes).all(|k| at(i + k) == b'#'))
+                {
+                    i += 1;
+                }
+                i += 1 + hashes;
+                Kind::Text
+            }
+            (b'"', _) => {
+                i += 1;
+                while i < src.len() && src[i] != b'"' {
+                    i += if src[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                Kind::Text
+            }
+            (b'\'', b'\\') => {
+                i += 3;
+                while i < src.len() && src[i] != b'\'' {
+                    i += 1;
+                }
+                i += 1;
+                Kind::Text
+            }
+            (b'\'', _) if at(i + 2) == b'\'' => {
+                i += 3;
+                Kind::Text
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let end = i.min(src.len());
+        kinds[start..end].fill(kind);
+    }
+    kinds
+}
+
+/// The byte just after the `}` that closes the `{` at `open`, counting only
+/// code braces.
+fn close(src: &[u8], kinds: &[Kind], open: usize) -> usize {
+    let mut depth = 0;
+    for i in open..src.len() {
+        if kinds[i] != Kind::Code {
+            continue;
+        }
+        match src[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    src.len()
+}
+
+/// The next code token after `from`: its start and the token.
+fn token(src: &[u8], kinds: &[Kind], mut from: usize) -> Option<(usize, String)> {
+    while from < src.len() && (kinds[from] != Kind::Code || src[from].is_ascii_whitespace()) {
+        from += 1;
+    }
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut end = from;
+    while end < src.len() && kinds[end] == Kind::Code && word(src[end]) {
+        end += 1;
+    }
+    if end == from {
+        end = (from + 1).min(src.len());
+    }
+    (from < src.len()).then(|| (from, String::from_utf8_lossy(&src[from..end]).into_owned()))
+}
+
+/// Inline test modules: `#[cfg(test)]` then `mod name {`, as spans.
+fn test_modules(src: &[u8], kinds: &[Kind]) -> Vec<Range<usize>> {
+    let text = String::from_utf8_lossy(src);
+    let mut spans = Vec::new();
+    for (at, _) in text.match_indices("#[cfg(test)]") {
+        if kinds[at] != Kind::Code {
+            continue;
+        }
+        let mut next = at + "#[cfg(test)]".len();
+        let Some((_, word)) = token(src, kinds, next) else {
+            continue;
+        };
+        if word != "mod" {
+            continue;
+        }
+        next = token(src, kinds, next).unwrap().0 + 3;
+        let Some((name_at, _)) = token(src, kinds, next) else {
+            continue;
+        };
+        let after = token(src, kinds, name_at)
+            .map(|(i, w)| i + w.len())
+            .unwrap_or(src.len());
+        if let Some((brace, b)) = token(src, kinds, after)
+            && b == "{"
+        {
+            spans.push(at..close(src, kinds, brace));
+        }
+    }
+    spans
+}
+
+/// Every function with a body, as (name, span).
+fn functions(src: &[u8], kinds: &[Kind]) -> Vec<(String, Range<usize>)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some((at, word)) = token(src, kinds, i) {
+        i = at + word.len();
+        if word != "fn" {
+            continue;
+        }
+        let Some((name_at, name)) = token(src, kinds, i) else {
+            break;
+        };
+        // `fn(u8)` is a pointer type, not a function.
+        if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+            continue;
+        }
+        // The body starts at the first code `{` before any `;`.
+        let body = (name_at..src.len())
+            .filter(|&j| kinds[j] == Kind::Code)
+            .find(|&j| matches!(src[j], b'{' | b';'));
+        if let Some(open) = body.filter(|&j| src[j] == b'{') {
+            out.push((name, at..close(src, kinds, open)));
+        }
+    }
+    out
+}
+
+/// Byte offsets where the table name starts, with comments removed and
+/// whitespace, quotes, commas, `#`, `+` and backslash line breaks ignored.
+fn mentions(src: &[u8], kinds: &[Kind], skip: &[Range<usize>]) -> Vec<usize> {
+    let kept: Vec<(u8, usize)> = (0..src.len())
+        .filter(|&i| kinds[i] != Kind::Comment && !skip.iter().any(|s| s.contains(&i)))
+        .filter(|&i| !src[i].is_ascii_whitespace() && !b"\",#+\\".contains(&src[i]))
+        .map(|i| (src[i].to_ascii_lowercase(), i))
+        .collect();
+    let squeezed: Vec<u8> = kept.iter().map(|(b, _)| *b).collect();
+    squeezed
+        .windows(TABLE.len())
+        .enumerate()
+        .filter(|(_, w)| *w == TABLE.as_bytes())
+        .map(|(k, _)| kept[k].1)
+        .collect()
+}
+
+/// Every mention of the table as (file, enclosing function or "", line).
+fn scan(crates: &Path) -> Vec<(String, String, usize)> {
     let mut files = Vec::new();
     sources(crates, &mut files);
-    let (mut writes, mut names) = (Vec::new(), Vec::new());
+    let mut found = Vec::new();
     for file in files {
-        let text = fs::read_to_string(&file).unwrap();
-        // An inline test module writes fixtures and closes the file. A
-        // `#[cfg(test)] mod tests;` declaration does not end the scan.
-        let all: Vec<&str> = text.lines().collect();
-        let end = (0..all.len())
-            .find(|&i| {
-                all[i].trim() == "#[cfg(test)]"
-                    && all.get(i + 1).is_some_and(|next| {
-                        let next = next.trim();
-                        next.starts_with("mod ") && next.ends_with('{')
-                    })
-            })
-            .unwrap_or(all.len());
-        let lines = &all[..end];
+        let src = fs::read(&file).unwrap();
+        let kinds = lex(&src);
+        let tests = test_modules(&src, &kinds);
+        let functions = functions(&src, &kinds);
         let rel = file
             .strip_prefix(crates)
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        for (i, line) in lines.iter().enumerate() {
-            let squeezed = line
-                .to_lowercase()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            if ["insert into", "delete from", "update", "replace into"]
+        for at in mentions(&src, &kinds, &tests) {
+            // The innermost function around the mention, so a constant at
+            // module level after a function is never counted as inside it.
+            let function = functions
                 .iter()
-                .any(|verb| squeezed.contains(&format!("{verb} push_subscriptions")))
-            {
-                writes.push((rel.clone(), enclosing_fn(lines, i), i + 1));
-            }
-            if line.contains("\"push_subscriptions\"") {
-                names.push((rel.clone(), i + 1));
-            }
+                .filter(|(_, span)| span.contains(&at))
+                .min_by_key(|(_, span)| span.len())
+                .map(|(name, _)| name.clone())
+                .unwrap_or_default();
+            let line = src[..at].iter().filter(|&&b| b == b'\n').count() + 1;
+            found.push((rel.clone(), function, line));
         }
     }
-    (writes, names)
+    found
 }
 
 #[test]
-fn only_the_push_owners_write_channels() {
+fn only_the_push_owners_name_the_channel_table() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let (writes, names) = scan(crates);
-    let stray: Vec<_> = writes
+    let found = scan(crates);
+    let stray: Vec<_> = found
         .iter()
-        .filter(|(file, function, _)| !WRITERS.iter().any(|(f, n, _)| f == file && n == function))
+        .filter(|(file, function, _)| {
+            !TABLE_LISTS.iter().any(|(f, _)| f == file)
+                && !OWNERS.iter().any(|(f, n, _)| f == file && n == function)
+        })
         .collect();
     assert!(
         stray.is_empty(),
-        "push_subscriptions written outside push_owner and purge_channels: {stray:?}"
+        "push_subscriptions named outside push_owner's callers and purge_channels: {stray:?}"
     );
-    let stray: Vec<_> = names
-        .iter()
-        .filter(|(file, _)| !TABLE_LISTS.iter().any(|(f, _)| f == file))
-        .collect();
-    assert!(
-        stray.is_empty(),
-        "push_subscriptions named outside the allowed table lists: {stray:?}"
-    );
-    // Each allowed writer that exists in this tree must still be found, so a
-    // moved or renamed writer cannot leave the scan matching nothing.
-    for (file, function, _) in WRITERS {
+    // Each listed owner that exists in this tree must still be found, so a
+    // moved or renamed owner cannot leave the scan matching nothing.
+    for (file, function, _) in OWNERS {
         if crates.join(file).exists() {
             assert!(
-                writes.iter().any(|(f, n, _)| f == file && n == function),
-                "{file} {function} no longer writes push_subscriptions; update the list"
+                found.iter().any(|(f, n, _)| f == file && n == function),
+                "{file} {function} no longer names push_subscriptions; update the list"
             );
         }
     }
+}
+
+/// The scanner itself: each way to spell the name is found, in the right
+/// function, and comments and test modules are not.
+#[test]
+fn the_scan_finds_every_spelling() {
+    let src = br##"
+// push_subscriptions in a comment
+/* and push_subscriptions in a block */
+fn writer() {
+    let a = "DELETE FROM
+        push_subscriptions WHERE x = 1";
+}
+const AFTER: &str = "DELETE FROM public.push_subscriptions";
+fn other<'a>(x: &'a str) -> char {
+    let b = concat!("DELETE FROM push_", "subscriptions");
+    let c = r#"UPDATE Push_Subscriptions SET x = 1"#;
+    '{'
+}
+fn declared();
+#[cfg(test)]
+mod tests {
+    fn fixture() { let _ = "push_subscriptions"; }
+}
+fn later() { let _ = "push_subscriptions"; }
+"##;
+    let kinds = lex(src);
+    let tests = test_modules(src, &kinds);
+    let functions = functions(src, &kinds);
+    let names: Vec<String> = mentions(src, &kinds, &tests)
+        .into_iter()
+        .map(|at| {
+            functions
+                .iter()
+                .filter(|(_, span)| span.contains(&at))
+                .min_by_key(|(_, span)| span.len())
+                .map_or_else(String::new, |(name, _)| name.clone())
+        })
+        .collect();
+    assert_eq!(names, ["writer", "", "other", "other", "later"]);
 }
