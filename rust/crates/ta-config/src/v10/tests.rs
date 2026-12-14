@@ -268,13 +268,22 @@ fn combined_migration_reports_viewer_conflicts_without_opening_viewer_files() {
 
 #[test]
 fn an_invalid_part_size_falls_back_with_a_warning() {
-    for (raw, used) in [("100", 64), ("2", 4), ("-8", 4), ("4096", 512), ("big", 512)] {
+    for (raw, used) in [
+        ("100", 64),
+        ("2", 4),
+        ("-8", 4),
+        ("4096", 512),
+        ("big", 512),
+    ] {
         let loaded = read(Role::Backup, &[("PARALLEL_DOWNLOAD_PART_SIZE_KB", raw)]);
         let config = loaded.config().unwrap();
         assert_eq!(config.media.parallel_download_part_size_kb, used, "{raw}");
         assert!(
-            loaded.report.warnings.iter().any(|w| w
-                == &format!("PARALLEL_DOWNLOAD_PART_SIZE_KB is invalid. Using {used}.")),
+            loaded
+                .report
+                .warnings
+                .iter()
+                .any(|w| w == &format!("PARALLEL_DOWNLOAD_PART_SIZE_KB is invalid. Using {used}.")),
             "{raw}: {:?}",
             loaded.report.warnings
         );
