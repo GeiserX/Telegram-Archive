@@ -10,6 +10,7 @@ use transport::{HistoryPage, Topics};
 
 mod failure;
 mod migration;
+mod receipt;
 mod staging;
 
 const CHAT: i64 = -1_000_000_000_007;
@@ -137,6 +138,7 @@ struct Fake {
     refresh: Option<i64>,
     saves: Mutex<usize>,
     probe: Option<staging::Probe>,
+    gate: Option<std::sync::Arc<receipt::Gate>>,
 }
 
 impl Source for Fake {
@@ -276,6 +278,9 @@ impl Source for Fake {
             *saves += 1;
             *saves
         };
+        if let Some(gate) = &self.gate {
+            gate.hold().await;
+        }
         if let Some(probe) = &self.probe {
             return probe
                 .save(path, file.expected_bytes.unwrap(), attempt)
