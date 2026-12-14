@@ -15,7 +15,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<(), &'static str> {
+async fn run() -> Result<(), String> {
     ta_config::environment::load().map_err(|_| "Invalid archive settings")?;
     let host = ta_config::environment::var("VIEWER_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let port: u16 = ta_config::environment::var("VIEWER_PORT")
@@ -78,7 +78,7 @@ async fn run() -> Result<(), &'static str> {
             ta_viewer_stats::router(db.clone())
                 .layer(axum::Extension(ta_viewer_stats::PushEnabled(push))),
         )
-        .merge(ta_viewer_transcripts::router(db.clone()))
+        .merge(ta_viewer_transcripts::router(db.clone())?)
         .merge(events)
         .merge(ta_viewer_media::router(db.clone()));
     let app = router(
@@ -86,7 +86,7 @@ async fn run() -> Result<(), &'static str> {
         ta_viewer_access::router(db.clone(), protected)
             .merge(internal)
             .merge(
-                ta_viewer_transcripts::public_router(db.clone()).layer(axum::Extension(changes)),
+                ta_viewer_transcripts::public_router(db.clone())?.layer(axum::Extension(changes)),
             ),
     );
     let listener = TcpListener::bind((host.trim(), port))
@@ -104,5 +104,5 @@ async fn run() -> Result<(), &'static str> {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await
-    .map_err(|_| "Viewer server failed")
+    .map_err(|_| "Viewer server failed".to_owned())
 }
