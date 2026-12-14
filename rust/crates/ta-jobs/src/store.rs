@@ -35,7 +35,8 @@ impl Runner {
 
     // Shared delivery uses the original digest across accounts. A direct
     // answer is scoped to a single transcript, including the fallback when a
-    // provider reuses an earlier job ID for this same media.
+    // provider reuses an earlier job ID for this same media. A callback or
+    // feed event names neither: it fills only the open rows holding its job.
     pub(crate) async fn complete(
         &self,
         row: Option<i64>,
@@ -128,7 +129,8 @@ impl Runner {
                 job_stored_at=CASE WHEN job_id IS NULL AND $15 IS NOT NULL THEN $16 ELSE job_stored_at END,
                 job_id=COALESCE(job_id,$15), completed_at=COALESCE(completed_at,$16)
              WHERE status IN ('queued','running') AND (job_id IS NULL OR job_id=$15)
-               AND (id=$17 OR ($17 IS NULL AND idempotency_key=$18))
+               AND (id=$17 OR ($17 IS NULL AND idempotency_key=$18)
+                    OR ($17 IS NULL AND $18 IS NULL AND job_id=$15))
              RETURNING CAST(id AS BIGINT)",
             status, source.as_str(), error, engine, version, answer.map(|a| &a.text),
             answer.and_then(|a| a.language.as_ref()), answer.and_then(|a| a.language_confidence),
@@ -159,6 +161,13 @@ impl Store for Runner {
             return Ok(vec![]);
         }
         self.complete(None, Some(hash), job, outcome, None).await
+    }
+
+    async fn fill_job(&self, job: &str, outcome: &Outcome) -> Result<Vec<i64>> {
+        if job.is_empty() {
+            return Ok(vec![]);
+        }
+        self.complete(None, None, Some(job), outcome, None).await
     }
 
     async fn finish(&self, row: i64, job: Option<&str>, outcome: &Outcome) -> Result<bool> {
