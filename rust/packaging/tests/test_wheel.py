@@ -207,16 +207,6 @@ class VersionAndGate(Fixture):
         with self.assertRaisesRegex(W.PackagingError, "expected 'tg-archive'"):
             W.project(repo)
 
-    def test_9x_root_project_keeps_its_old_name_until_the_switch(self):
-        repo = fake_repo(self.tmp / "9x", "9.14.2", name="telegram-archive")
-        self.assertEqual(W.project(repo)["name"], "telegram-archive")
-        with self.assertRaisesRegex(W.PackagingError, "9.x stays the pure Python package"):
-            W.gate("v9.14.2", repo)
-        for name in ("telegram_archive", "tg-archive-viewer"):
-            other = fake_repo(self.tmp / name, "9.14.2", name=name)
-            with self.subTest(name=name), self.assertRaisesRegex(W.PackagingError, "expected 'tg-archive'"):
-                W.project(other)
-
     def test_non_canonical_version_is_refused(self):
         for version in ("10.0", "v10.0.0", "10.0.0-rc1", "010.0.0", "10.0.0+local"):
             repo = fake_repo(self.tmp / version.replace("+", "_"), version)

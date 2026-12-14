@@ -152,14 +152,11 @@ def project(repo):
             data = tomllib.load(f)["project"]
     except (OSError, KeyError, tomllib.TOMLDecodeError) as e:
         raise PackagingError(f"cannot read [project] from {path}: {e}") from None
+    if data.get("name") != NAME:
+        raise PackagingError(f"{path}: project.name is {data.get('name')!r}, expected {NAME!r}")
     version = data.get("version", "")
     if not VERSION.fullmatch(version):
         raise PackagingError(f"{path}: project.version {version!r} is not a canonical X.Y.Z[aN|bN|rcN][.devN] version")
-    # Until the 10.0 switch the root project is still the 9.x Python package
-    # under its old name. Its wheels are test builds only: gate() refuses 9.x.
-    names = {NAME, BRIDGE_NAME} if int(version.split(".")[0]) < FIRST_BINARY_MAJOR else {NAME}
-    if data.get("name") not in names:
-        raise PackagingError(f"{path}: project.name is {data.get('name')!r}, expected {NAME!r}")
     return data
 
 

@@ -18,7 +18,9 @@ hide:
 
 ---
 
-**TG Archive** (formerly Telegram Archive) backs up one or more Telegram accounts to a machine you host, in Docker or from the [Python package](getting-started/pip.md). Telegram Desktop's own export is a file you make by hand: it holds no earlier version of an edited message, no deleted message, and nothing reads it like the app. Telegram Archive runs on a schedule, fetches only what is new, keeps every edit and every deletion, and shows the archive in a viewer that reads like Telegram. Start with [Run with Docker](getting-started/docker.md), then [Using the viewer](viewer/using-the-viewer.md). Only the backup talks to Telegram; the viewer only reads the archive.
+**TG Archive** backs up one or more Telegram accounts to a machine you host, in Docker or from the [Python package](getting-started/pip.md). Telegram Desktop's one-time export omits earlier versions and deleted messages. TG Archive runs on a schedule, fetches new messages and keeps the edits and deletions it sees. Start with [Run with Docker](getting-started/docker.md), then [Using the viewer](viewer/using-the-viewer.md). Only the backup talks to Telegram. The viewer reads the archive and can write viewer state.
+
+To run the Rust backup and viewer, [build the Docker images](getting-started/docker.md#rust-images) or [install both executables](reference/cli.md#rust-binaries). If you already have a Python archive, [rehearse the move](operations/upgrading.md#moving-to-rust) before you change any mounts.
 
 <div class="grid cards" markdown>
 
@@ -26,7 +28,7 @@ hide:
 
     ---
 
-    [Log in to Telegram](getting-started/telegram-login.md), then start the backup and the viewer with the shipped compose file.
+    Choose the matching backup and viewer, then [log in to Telegram](getting-started/telegram-login.md).
 
 -   :material-play-circle-outline: **[Your first backup](getting-started/first-backup.md)**
 
@@ -112,9 +114,9 @@ flowchart TB
     WEB <--> BR
 ```
 
-- Two images, `drumsergio/telegram-archive` for the backup and `drumsergio/telegram-archive-viewer`, share one version number, run on amd64 and arm64, and run as user id 1000.
+- The two native images, `drumsergio/tg-archive` for the backup and `drumsergio/tg-archive-viewer`, share one version number, run on amd64 and arm64, and run as user id 1000.
 - The [listener](configuration/listener.md) saves new messages, edits and reactions as they happen. A full backup runs when the container starts, then on a cron [schedule](configuration/schedule.md), once a day by default, to fetch what the listener could not see.
-- The archive is [SQLite by default, or PostgreSQL](configuration/database.md). An [upgrade](operations/upgrading.md) is usually a pin change and a restart; [Backing up the archive](operations/backup-and-restore.md) says how to keep a copy.
+- The archive is [SQLite by default, or PostgreSQL](configuration/database.md). Keep a [recovery copy](operations/backup-and-restore.md) before [upgrading](operations/upgrading.md).
 
 ## What it does not do
 
@@ -144,4 +146,4 @@ Looking for a server to run the backup and the viewer (up to 20% off a Hostinger
 
 ## License
 
-TG Archive is released under the [GPL-3.0-or-later](https://github.com/GeiserX/TG-Archive/blob/main/LICENSE) license. It is built on [Telethon](https://github.com/LonamiWebs/Telethon).
+TG Archive is released under the [GPL-3.0-or-later](https://github.com/GeiserX/TG-Archive/blob/main/LICENSE) license. The Rust backup uses grammers. The Python backup uses [Telethon](https://github.com/LonamiWebs/Telethon).

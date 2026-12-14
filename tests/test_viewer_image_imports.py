@@ -1,4 +1,4 @@
-"""The viewer app imports from exactly what Dockerfile.viewer copies and installs.
+"""The Python rollback viewer imports from exactly what its image copies and installs.
 
 The suite runs from an editable install, which puts all of telegram_archive/ on the path,
 so a module the image never copies, or a package its dependency group never
@@ -54,8 +54,9 @@ print("imported", telegram_archive.__version__)
 
 
 def _copied_src_paths() -> list[str]:
-    """The ``COPY telegram_archive/...`` and ``COPY src/...`` sources of Dockerfile.viewer."""
-    lines = (ROOT / "Dockerfile.viewer").read_text(encoding="utf-8").splitlines()
+    """The ``COPY telegram_archive/...`` and ``COPY src/...`` sources of Dockerfile."""
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    lines = dockerfile.split(" AS python-viewer-rollback\n", 1)[1].split("\nFROM ", 1)[0].splitlines()
     return [match.group(1) for line in lines if (match := re.match(r"COPY ((?:telegram_archive|src)/\S*)\s", line))]
 
 
@@ -135,7 +136,9 @@ def test_the_old_wallpaper_mount_path_still_reaches_the_served_static_dir():
     import telegram_archive.web.main as viewer
 
     served = "/app/" + viewer.static_dir.relative_to(ROOT).as_posix()
-    dockerfile = (ROOT / "Dockerfile.viewer").read_text(encoding="utf-8")
-    links = re.findall(r"ln -s (\S+) (\S+)", dockerfile)
-    assert (served, "/app/src/web/static") in links
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    for stage in ("python-viewer-rollback", "viewer"):
+        target = dockerfile.split(f" AS {stage}\n", 1)[1].split("\nFROM ", 1)[0]
+        links = re.findall(r"ln -s (\S+) (\S+)", target)
+        assert (served, "/app/src/web/static") in links
     assert "telegram_archive/web/" in _copied_src_paths()
