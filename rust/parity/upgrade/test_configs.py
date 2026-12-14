@@ -223,7 +223,7 @@ class ExtractionTest(unittest.TestCase):
                 "```",
                 "```bash",
                 "export LOG_LEVEL=DEBUG",
-                "docker run -e TELEGRAM_PHONE=+15550000000 \\",
+                "docker run -e TELEGRAM_PHONE=+15555550100 \\",
                 "  --env=SCHEDULE='0 3 * * *' image",
                 "FILL_GAPS=true python -m telegram_archive backup",
                 "```",
@@ -243,7 +243,7 @@ class ExtractionTest(unittest.TestCase):
         self.assertEqual(by_name["md:doc.md#L7#base"], {"DISPLAY_CHAT_IDS": "-1001234567890"})
         self.assertEqual(
             by_name["md:doc.md#L11"],
-            {"LOG_LEVEL": "DEBUG", "TELEGRAM_PHONE": "+15550000000", "SCHEDULE": "0 3 * * *", "FILL_GAPS": "true"},
+            {"LOG_LEVEL": "DEBUG", "TELEGRAM_PHONE": "+15555550100", "SCHEDULE": "0 3 * * *", "FILL_GAPS": "true"},
         )
         self.assertEqual(by_name["md:doc.md#L19:default"], {"BATCH_SIZE": "100"})
         self.assertNotIn("md:doc.md#L20:default", by_name)
@@ -267,7 +267,7 @@ class SynthesisTest(unittest.TestCase):
 
     def test_originals_never_survive(self):
         originals = {
-            "TELEGRAM_PHONE": "+34600111222",
+            "TELEGRAM_PHONE": "+15555550100",
             "TELEGRAM_API_HASH": "0123456789abcdef0123456789abcdef",
             "TELEGRAM_API_ID": "1234567",
             "TELEGRAM_PROXY_ADDR": "proxy.internal.lan",
