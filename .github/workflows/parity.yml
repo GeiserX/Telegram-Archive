@@ -69,6 +69,10 @@ jobs:
           export TA_CONFIG_PROBE="$PWD/rust/target/debug/examples/config_probe"
           uv run --no-sync python -m unittest rust.parity.upgrade.test_configs
           uv run --no-sync python -m rust.parity.upgrade.configs --candidate "$TA_CONFIG_PROBE" --issue-groups rust/parity/upgrade/issue-groups.json
+      - name: Compare all viewer operations on SQLite and PostgreSQL
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked --bin telegram-archive-viewer --features ta-viewer/parity-clock
+          uv run --no-sync python -m rust.parity.viewer --binary rust/target/debug/telegram-archive-viewer --full
       - name: Replay backup and listener traffic through the Rust writer
         shell: bash
         run: |
@@ -116,10 +120,6 @@ jobs:
           export TA_UPGRADE_CLI="$PWD/rust/target/debug/telegram-archive"
           bash rust/ci/check-revision.sh "$TA_UPGRADE_CLI"
           uv run --no-sync python -m unittest -v rust.parity.upgrade.test_v10_config
-      - name: Compare all viewer operations on SQLite and PostgreSQL
-        run: |
-          cargo build --manifest-path rust/Cargo.toml --locked --bin telegram-archive-viewer --features ta-viewer/parity-clock
-          uv run --no-sync python -m rust.parity.viewer --binary rust/target/debug/telegram-archive-viewer --full
       - name: Browse a Rust-generated archive and play its attachments
         env:
           CHROME_CHANNEL: chrome
