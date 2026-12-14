@@ -8,7 +8,7 @@ from dataclasses import replace
 
 from telegram_archive.__main__ import create_parser
 
-from .__main__ import Result, compare
+from .__main__ import Result, compare, expected_native
 from .cases import COMMANDS, Case, cases
 
 
@@ -40,6 +40,23 @@ class CommandsTest(unittest.TestCase):
                 self.assertTrue(case.code == 2 or "--help" in case.args)
             if "--repair" in case.args:
                 self.assertTrue(case.code == 2 or "--help" in case.args)
+
+    def test_migration_diagnostics_are_exact_and_local_to_the_fixture(self):
+        examples = {case.name: case for case in cases()}
+        original = Result(0, b"result", b"existing\n", ())
+        self.assertEqual(expected_native(examples["path-short"], original), original)
+        case = examples["path-long"]
+        mapped = expected_native(case, original)
+        self.assertEqual(
+            mapped.stderr,
+            b"warning: Translated DATABASE_DIR to DB_PATH. Update the name before v11.\n"
+            b"warning: Translated DATABASE_PATH to DB_PATH. Update the name before v11.\nexisting\n",
+        )
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(compare(case, mapped, original), ["stderr"])
+            self.assertEqual(compare(case, mapped, replace(mapped, stderr=mapped.stderr + b"extra\n")), ["stderr"])
+        with self.assertRaises(AssertionError):
+            expected_native(examples["bad-config"], original)
 
     def test_planted_differences(self):
         case = Case("status", ("status", "--json"))

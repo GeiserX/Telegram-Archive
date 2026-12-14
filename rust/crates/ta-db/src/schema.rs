@@ -103,6 +103,10 @@ pub(crate) enum Session<'a> {
 impl Session<'_> {
     // Do not scan the archive or infer a legacy revision on connect.
     pub(crate) async fn check_revision(&mut self) -> Result<()> {
+        self.stamp().await.map(|_| ())
+    }
+
+    pub(crate) async fn stamp(&mut self) -> Result<Option<String>> {
         let stamped: bool = match self {
             Self::Sqlite(c) => sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name = 'alembic_version')",
@@ -116,9 +120,10 @@ impl Session<'_> {
             }
         };
         if stamped {
-            self.read_revision().await?;
+            self.read_revision().await
+        } else {
+            Ok(None)
         }
-        Ok(())
     }
 
     pub(super) async fn read_revision(&mut self) -> Result<Option<String>> {
