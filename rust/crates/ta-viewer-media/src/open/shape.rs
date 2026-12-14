@@ -1,18 +1,24 @@
-//! Where a placeholder may stand in an open-command template.
+//! A lint for open-command templates that hand the file name to code.
 //!
 //! The shell never parses a file name: it reaches the command only as a
-//! TA_OPEN_* variable. A program the template starts can still read its
-//! arguments as code (`sh -c`, `osascript -e`, `eval`, a pipe into a shell),
-//! and no list of such programs is complete. So the rule is about the shape
-//! of the template instead: a placeholder may only be a plain file argument.
+//! TA_OPEN_* variable, and that is the guarantee. A program the template
+//! starts can still read its arguments as code (`sh -c`, `osascript -e`,
+//! `eval`, a pipe into a shell). The template is the operator's own code, so
+//! this check only refuses the common shapes of that mistake. It does not
+//! catch every template that runs a file name.
 //!
-//! 1. The word that holds a placeholder is bare or wrapped in one pair of
-//!    quotes, and its other characters are path characters only.
+//! Each word is read with its shell quoting removed and its line
+//! continuations joined, so `'-c'`, `\-c` and `ev\<newline>al` count as
+//! `-c` and `eval`.
+//!
+//! 1. The word that holds a placeholder has only path characters and quotes
+//!    around the placeholders.
 //! 2. A template with a placeholder has no pipe, and no redirection reads or
 //!    writes a placeholder word.
 //! 3. A placeholder word is not the program to run, not the value of an
-//!    option that takes code, not an argument of a shell builtin that
-//!    evaluates its arguments, and not on a cmd `call` line.
+//!    option that takes code (`-c %FILENAME%` or `-c%FILENAME%`), not an
+//!    argument of a shell builtin that evaluates its arguments, and not on
+//!    a cmd `call` line.
 //! 4. A Windows template has no `!`: cmd /v:on reads it as expansion
 //!    syntax next to the references.
 use super::{Shell, VARS};
@@ -63,6 +69,15 @@ fn tokens(shell: Shell, template: &str) -> Vec<Token> {
             escaped = false;
             continue;
         }
+        // A line continuation joins the words around it.
+        if quote.is_none()
+            && shell == Shell::Posix
+            && c == '\\'
+            && template[i..].starts_with("\\\n")
+        {
+            chars.next();
+            continue;
+        }
         if let Some(q) = quote {
             if shell == Shell::Posix && q == '"' && c == '\\' {
                 escaped = true;
@@ -103,7 +118,9 @@ fn tokens(shell: Shell, template: &str) -> Vec<Token> {
             if redirection(&op)
                 && let Some(Token::Word(w)) = out.last()
                 && w.end == i
-                && template[w.clone()].bytes().all(|b| b.is_ascii_digit())
+                && unquote(shell, &template[w.clone()])
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
             {
                 out.pop();
             }
@@ -118,14 +135,39 @@ fn tokens(shell: Shell, template: &str) -> Vec<Token> {
     out
 }
 
-// The program name a word stands for: quotes, escapes and folders dropped,
-// lower case, no .exe.
+// A word as the program receives it: quotes and escapes removed, line
+// continuations joined. A quote left open runs to the end of the word.
+fn unquote(shell: Shell, word: &str) -> String {
+    let mut out = String::new();
+    let mut quote = None;
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        match (shell, quote, c) {
+            (Shell::Posix, Some('\''), '\'') | (_, Some('"'), '"') => quote = None,
+            (Shell::Posix, Some('"'), '\\') => match chars.next() {
+                Some('\n') | None => {}
+                Some(next) if "$`\"\\".contains(next) => out.push(next),
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+            },
+            (_, Some(_), _) => out.push(c),
+            (Shell::Posix, None, '\\') | (Shell::Cmd, None, '^') => match chars.next() {
+                Some('\n') | None => {}
+                Some(next) => out.push(next),
+            },
+            (Shell::Posix, None, '\'' | '"') | (Shell::Cmd, None, '"') => quote = Some(c),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+// The program name a word stands for: unquoted, folders dropped, lower case,
+// no .exe.
 fn program(shell: Shell, word: &str) -> String {
-    let word: String = word
-        .chars()
-        .filter(|c| !matches!(c, '\'' | '"' | '^') && (shell == Shell::Cmd || *c != '\\'))
-        .collect::<String>()
-        .to_lowercase();
+    let word = unquote(shell, word).to_lowercase();
     let base = word.rsplit(['/', '\\']).next().unwrap_or_default();
     let base = base.strip_suffix(".exe").unwrap_or(base);
     if base == "%comspec%" {
@@ -135,34 +177,35 @@ fn program(shell: Shell, word: &str) -> String {
     }
 }
 
-// Rule 1: path characters only, bare or in one pair of quotes.
+// Rule 1: path characters and closed quotes only.
 fn plain(shell: Shell, template: &str, word: &Range<usize>, marks: &[Range<usize>]) -> bool {
-    let raw = &template[word.clone()];
-    let quotes: &[char] = if shell == Shell::Posix {
-        &['\'', '"']
-    } else {
-        &['"']
-    };
-    let (from, to) = match raw.chars().next() {
-        Some(q) if quotes.contains(&q) && raw.len() >= 2 && raw.ends_with(q) => {
-            (word.start + 1, word.end - 1)
-        }
-        _ => (word.start, word.end),
-    };
-    let mut i = from;
-    while i < to {
+    let quotes = if shell == Shell::Posix { "'\"" } else { "\"" };
+    let mut open = None;
+    let mut i = word.start;
+    while i < word.end {
         if let Some(mark) = marks.iter().find(|m| m.start == i) {
             i = mark.end;
             continue;
         }
-        let c = template[i..].chars().next().unwrap_or_default();
+        let rest = &template[i..word.end];
+        if shell == Shell::Posix && rest.starts_with("\\\n") {
+            i += 2;
+            continue;
+        }
+        let c = rest.chars().next().unwrap_or_default();
         // No character here means anything to sh or cmd in a word.
-        if !(c.is_alphanumeric() || "._-/:\\+,@".contains(c)) {
+        if quotes.contains(c) {
+            if open == Some(c) {
+                open = None;
+            } else if open.is_none() {
+                open = Some(c);
+            }
+        } else if !(c.is_alphanumeric() || "._-/:\\+,@".contains(c)) {
             return false;
         }
         i += c.len_utf8();
     }
-    i == to
+    i == word.end && open.is_none()
 }
 
 // Words before the program name that leave the program to the next word.
@@ -178,12 +221,13 @@ const EVALUATING: &[&str] = &[
     "ssh",
 ];
 
-// An option whose value is code: -c, -e, -E, -r, a cluster such as bash's
-// -lc, PowerShell's -Command and -EncodedCommand, cmd's /c, /k and /r.
-// Single-letter options keep their case (open -R only reveals a file).
+// An option whose value is code: -c, -e, -E, a cluster such as bash's -lc,
+// PowerShell's -Command and -EncodedCommand, cmd's /c, /k and /r.
+// Single-letter options keep their case (open -R only reveals a file), and
+// -r stays allowed for code -r.
 fn code_option(word: &str) -> bool {
     let lower = word.to_lowercase();
-    matches!(word, "-c" | "-e" | "-E" | "-r")
+    matches!(word, "-c" | "-e" | "-E")
         || matches!(
             lower.as_str(),
             "--command" | "--eval" | "/c" | "/k" | "/r" | "-ec"
@@ -205,8 +249,8 @@ fn assignment(word: &str) -> bool {
     })
 }
 
-/// Why `template` may not run, or None when every placeholder is a plain
-/// file argument.
+/// Why the lint refuses `template`, or None when it finds no common way to
+/// run a file name. None is not a guarantee.
 pub(super) fn refusal(shell: Shell, template: &str) -> Option<&'static str> {
     let marks = placeholders(template);
     if marks.is_empty() {
@@ -247,7 +291,17 @@ pub(super) fn refusal(shell: Shell, template: &str) -> Option<&'static str> {
             if !plain(shell, template, w, &marks) {
                 return Some("a placeholder that is not a plain file argument");
             }
+            // An option written against the placeholder: -c%FILENAME%.
+            if let Some(mark) = marks.iter().find(|m| m.start >= w.start && m.end <= w.end)
+                && code_option(unquote(shell, &template[w.start..mark.start]).trim_end_matches('='))
+            {
+                return Some("a placeholder as the value of an option that takes code");
+            }
         }
+        let unquoted: Vec<String> = words
+            .iter()
+            .map(|w| unquote(shell, &template[w.clone()]))
+            .collect();
         let names: Vec<String> = words
             .iter()
             .map(|w| program(shell, &template[w.clone()]))
@@ -260,11 +314,11 @@ pub(super) fn refusal(shell: Shell, template: &str) -> Option<&'static str> {
         let mut at = 0;
         let mut prefixed = false;
         while at < words.len() {
-            let raw = &template[words[at].clone()];
-            if assignment(raw) || PREFIXES.contains(&names[at].as_str()) {
+            let word = &unquoted[at];
+            if assignment(&template[words[at].clone()]) || PREFIXES.contains(&names[at].as_str()) {
                 prefixed |= PREFIXES.contains(&names[at].as_str());
             } else if !(prefixed
-                && (raw.starts_with('-') || raw.bytes().all(|b| b.is_ascii_digit())))
+                && (word.starts_with('-') || word.bytes().all(|b| b.is_ascii_digit())))
             {
                 break;
             }
@@ -279,8 +333,8 @@ pub(super) fn refusal(shell: Shell, template: &str) -> Option<&'static str> {
         {
             return Some("a placeholder in a builtin that evaluates its arguments");
         }
-        for pair in words.windows(2) {
-            if held(&pair[1]) && code_option(&template[pair[0].clone()]) {
+        for (pair, option) in words.windows(2).zip(&unquoted) {
+            if held(&pair[1]) && code_option(option) {
                 return Some("a placeholder as the value of an option that takes code");
             }
         }

@@ -29,11 +29,11 @@ pub(super) async fn folder(
 // it holds. If the context is misjudged, the value may be split into words or
 // not expanded at all, but the shell never runs it.
 //
-// A program the template starts can still read its arguments as code
-// (sh -c, osascript -e, eval, a pipe into a shell), and no list of such
-// programs is complete. So a placeholder may only be a plain file argument;
-// shape.rs has the rule. A script of the operator's own can read the
-// TA_OPEN_* variables for anything else.
+// That is the guarantee. A program the template starts can still read its
+// arguments as code (sh -c, osascript -e, eval, a pipe into a shell). The
+// template is the operator's own code, so shape.rs only lints it: it refuses
+// the common shapes of that mistake and does not catch them all. A script of
+// the operator's own can read the TA_OPEN_* variables for anything else.
 const VARS: [(&str, &str); 3] = [
     ("PATH", "TA_OPEN_PATH"),
     ("DIR", "TA_OPEN_DIR"),
@@ -62,7 +62,7 @@ enum Refused {
     Name,
     // The template puts a placeholder where the shell reads it as code.
     Template,
-    // A placeholder is not a plain file argument.
+    // The lint in shape.rs found a common way to run the file name.
     Shape(&'static str),
 }
 
@@ -84,9 +84,9 @@ impl Refused {
                 after $ or \\"
                 .into(),
             Refused::Shape(why) => format!(
-                "The command has {why}. A placeholder may only be a plain file argument, such \
-                 as open %PATH% or \"%DIR%/x\". To build anything else from a file name, call \
-                 a script of your own that reads TA_OPEN_PATH, TA_OPEN_DIR or TA_OPEN_FILENAME"
+                "The command has {why}. Pass a placeholder as a plain file argument, such as \
+                 open %PATH% or \"%DIR%/x\". To build anything else from a file name, call a \
+                 script of your own that reads TA_OPEN_PATH, TA_OPEN_DIR or TA_OPEN_FILENAME"
             ),
         }
     }
@@ -228,8 +228,7 @@ impl Scan {
     }
 }
 
-// The command text for a template whose placeholders are plain file
-// arguments.
+// The command text for a template the lint does not refuse.
 fn render_for(shell: Shell, template: &str) -> std::result::Result<String, Refused> {
     if let Some(why) = shape::refusal(shell, template) {
         return Err(Refused::Shape(why));
@@ -615,6 +614,18 @@ mod tests {
         "bash -lc %FILENAME%",
         "nice -n 10 eval %FILENAME%",
         "env X=1 %PATH%",
+        // Round five: quoting, line joins, attached options, a redirection
+        // in front of the program.
+        "sh '-c' %FILENAME%",
+        "sh \\-c %FILENAME%",
+        "sh -c \\\n %FILENAME%",
+        "\\\n eval %FILENAME%",
+        "ev\\\nal %FILENAME%",
+        "perl -e%FILENAME%",
+        "perl '-e'%FILENAME%",
+        "2>/dev/null eval %FILENAME%",
+        ">x eval %FILENAME%",
+        "2\\\n>/dev/null eval %FILENAME%",
     ];
 
     // Template pieces: quotes of every kind, line continuations, command
@@ -704,12 +715,21 @@ mod tests {
     fn no_template_runs_a_file_name() {
         let mut rng = Rng(0x5EED_0F0E_0A11_7A9C);
         let mut templates: Vec<String> = REVIEWED.iter().map(|t| t.to_string()).collect();
-        while templates.len() < 400 {
+        while templates.len() < 2000 {
             let pieces = 1 + rng.below(12);
-            templates.push(
-                (0..pieces)
-                    .map(|_| PIECES[rng.below(PIECES.len())])
-                    .collect(),
+            let mut template: String = (0..pieces)
+                .map(|_| PIECES[rng.below(PIECES.len())])
+                .collect();
+            if shape::placeholders(&template).is_empty() {
+                template.push_str(["%PATH%", "%DIR%", "%FILENAME%"][rng.below(3)]);
+            }
+            templates.push(template);
+        }
+        // A template without a placeholder tests nothing.
+        for template in &templates {
+            assert!(
+                !shape::placeholders(template).is_empty(),
+                "{template:?} has no placeholder"
             );
         }
         let dir = tempfile::tempdir().unwrap();
@@ -732,7 +752,14 @@ mod tests {
                 }
             }
         }
-        eprintln!("no_template_runs_a_file_name: {ran} runs, {refused} refused");
+        eprintln!(
+            "no_template_runs_a_file_name: {} templates, {} runs: {ran} accepted ({}%), \
+             {refused} refused ({}%)",
+            templates.len(),
+            ran + refused,
+            ran * 100 / (ran + refused),
+            refused * 100 / (ran + refused),
+        );
         assert!(ran > 2000, "{ran} runs");
     }
 
@@ -781,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plain_file_argument_may_hold_a_placeholder() {
+    fn the_lint_refuses_common_ways_to_run_a_file_name() {
         let refused =
             |shell, template| matches!(render_for(shell, template), Err(Refused::Shape(_)));
         for template in [
@@ -805,7 +832,6 @@ mod tests {
             "open \"%PATH% x\"",
             "open %PATH%*",
             "open ~%FILENAME%",
-            "open x\"%DIR%\"/'%FILENAME%'",
             // Pipes and redirections.
             "printf %s %FILENAME% | sh",
             "printf %s %FILENAME% | sh 2>/dev/null",
@@ -843,6 +869,30 @@ mod tests {
             "[ -v %FILENAME% ]",
             "printf -v %FILENAME% x",
             "ssh host open %PATH%",
+            // Quoting and line continuations do not hide a word.
+            "sh '-c' %FILENAME%",
+            "sh \"-c\" %FILENAME%",
+            "sh \\-c %FILENAME%",
+            "sh -\\\nc %FILENAME%",
+            "sh -c \\\n %FILENAME%",
+            "\\\n eval %FILENAME%",
+            "ev\\\nal %FILENAME%",
+            "'eval' %FILENAME%",
+            "\"/bin/\"sh -c %FILENAME%",
+            // An option written against the placeholder.
+            "sh -c%FILENAME%",
+            "perl -e%FILENAME%",
+            "perl '-e'%FILENAME%",
+            "perl \"-e%FILENAME%\"",
+            "perl -e\"%FILENAME%\"",
+            "ruby -E%FILENAME%",
+            "bash -lc%FILENAME%",
+            // A redirection in front of the program.
+            "2>/dev/null eval %FILENAME%",
+            ">x eval %FILENAME%",
+            "2>&1 eval %FILENAME%",
+            "2\\\n>/dev/null eval %FILENAME%",
+            "</dev/null sh -c %FILENAME%",
         ] {
             assert!(refused(Shell::Posix, template), "{template:?}");
         }
@@ -859,6 +909,12 @@ mod tests {
             "open %PATH% | more",
             "x ^%PATH%",
             "open \"%PATH%\"x\"",
+            "pwsh -Command%PATH%",
+            "pwsh \"-Command\"%PATH%",
+            "pwsh -e%PATH%",
+            "cmd \"/c\" %PATH%",
+            "cmd ^/c %PATH%",
+            "c^md /c %PATH%",
         ] {
             assert!(refused(Shell::Cmd, template), "{template:?}");
         }
@@ -893,6 +949,9 @@ mod tests {
             "( cd %DIR% && open %FILENAME% )",
             "nice -n 10 open %PATH%",
             "env DISPLAY=:0 xdg-open %PATH%",
+            "open x\"%DIR%\"/'%FILENAME%'",
+            "open \\\n%PATH%",
+            "open \"%DIR%\"/'%FILENAME%'",
         ] {
             assert_eq!(shape::refusal(Shell::Posix, template), None, "{template:?}");
         }
@@ -906,6 +965,153 @@ mod tests {
             "viewer %PATH% && filer %DIR%",
         ] {
             assert_eq!(shape::refusal(Shell::Cmd, template), None, "{template:?}");
+        }
+    }
+
+    // Templates people use, and every template the 9.x docs and tests show.
+    // The lint must accept each one.
+    const MUST_PASS: &[&str] = &[
+        "code -r %PATH%",
+        "open -a App %PATH%",
+        "open -a \"Some App\" %PATH%",
+        "qlmanage -p %PATH%",
+        "mpv %PATH%",
+        "vlc %PATH%",
+        "feh %PATH%",
+        "gio open %PATH%",
+        "xdg-open %PATH%",
+        "xdg-open %DIR%",
+        "cd %DIR% && open -- %FILENAME%",
+        "open %PATH%",
+        "open -R %PATH%",
+        "viewer %PATH% ; cd %DIR% && echo %FILENAME%",
+        "open %PATH% %FILENAME%",
+        "run %FOO% 100%% %PATH%",
+        "viewer %PATH% %FILENAME%",
+        "viewer %PATH%",
+        "filer %DIR% --select %FILENAME%",
+        "filer %DIR%",
+        "no-such-viewer %PATH%",
+        "true %PATH%",
+    ];
+    const MUST_PASS_CMD: &[&str] = &[
+        "explorer.exe /select,\"%PATH%\"",
+        "explorer.exe /select,%PATH%",
+        "start \"\" \"%PATH%\"",
+        "start \"\" %PATH%",
+        r#"rundll32 "%ProgramFiles%\Windows Photo Viewer\PhotoViewer.dll", ImageView_Fullscreen %PATH%"#,
+        r#""C:\Program Files\IrfanView\i_view64.exe" %PATH%"#,
+        "code -r %PATH%",
+        "mpv %PATH%",
+        "vlc %PATH%",
+        "open %PATH%",
+    ];
+
+    #[test]
+    fn common_templates_are_accepted_and_use_the_variables() {
+        for (shell, templates, reference) in [
+            (Shell::Posix, MUST_PASS, "${TA_OPEN_"),
+            (Shell::Cmd, MUST_PASS_CMD, "!TA_OPEN_"),
+        ] {
+            for template in templates {
+                let rendered = render_for(shell, template)
+                    .unwrap_or_else(|refused| panic!("{template:?}: {refused:?}"));
+                assert_eq!(
+                    rendered.matches(reference).count(),
+                    shape::placeholders(template).len(),
+                    "{template:?} became {rendered:?}"
+                );
+                assert!(
+                    shape::placeholders(&rendered).is_empty(),
+                    "{template:?} became {rendered:?}"
+                );
+            }
+        }
+    }
+
+    // Each common template, run with stand-ins for its programs: a program
+    // gets the exact path, folder or name of a hostile file as one argument,
+    // and nothing runs the name.
+    #[cfg(unix)]
+    #[test]
+    fn common_templates_get_the_file_through_the_environment() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let log = dir.path().join("args");
+        for program in [
+            "code", "open", "qlmanage", "mpv", "vlc", "feh", "gio", "xdg-open", "viewer", "filer",
+            "run",
+        ] {
+            let stub = bin.join(program);
+            std::fs::write(
+                &stub,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\0' {program} \"$@\" >> '{}'\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let parent = dir.path().join("d $(touch MARK)");
+        std::fs::create_dir(&parent).unwrap();
+        let name = "a b;$(touch MARK)'\"`touch MARK`.jpg";
+        let path = parent.join(name);
+        // What each program receives, one argument per \0.
+        let expected = [
+            ("code -r %PATH%", "code\0-r\0%PATH%\0"),
+            ("open -a App %PATH%", "open\0-a\0App\0%PATH%\0"),
+            (
+                "open -a \"Some App\" %PATH%",
+                "open\0-a\0Some App\0%PATH%\0",
+            ),
+            ("qlmanage -p %PATH%", "qlmanage\0-p\0%PATH%\0"),
+            ("mpv %PATH%", "mpv\0%PATH%\0"),
+            ("vlc %PATH%", "vlc\0%PATH%\0"),
+            ("feh %PATH%", "feh\0%PATH%\0"),
+            ("gio open %PATH%", "gio\0open\0%PATH%\0"),
+            ("xdg-open %PATH%", "xdg-open\0%PATH%\0"),
+            ("xdg-open %DIR%", "xdg-open\0%DIR%\0"),
+            ("cd %DIR% && open -- %FILENAME%", "open\0--\0%FILENAME%\0"),
+            ("open %PATH%", "open\0%PATH%\0"),
+            ("open -R %PATH%", "open\0-R\0%PATH%\0"),
+            (
+                "viewer %PATH% ; cd %DIR% && echo %FILENAME%",
+                "viewer\0%PATH%\0",
+            ),
+            ("open %PATH% %FILENAME%", "open\0%PATH%\0%FILENAME%\0"),
+            ("run %FOO% 100%% %PATH%", "run\0%FOO%\x00100%%\0%PATH%\0"),
+            ("viewer %PATH% %FILENAME%", "viewer\0%PATH%\0%FILENAME%\0"),
+            ("viewer %PATH%", "viewer\0%PATH%\0"),
+            (
+                "filer %DIR% --select %FILENAME%",
+                "filer\0%DIR%\0--select\0%FILENAME%\0",
+            ),
+            ("filer %DIR%", "filer\0%DIR%\0"),
+            ("no-such-viewer %PATH%", ""),
+            ("true %PATH%", ""),
+        ];
+        assert_eq!(expected.len(), MUST_PASS.len());
+        for (template, args) in expected {
+            assert!(MUST_PASS.contains(&template), "{template:?}");
+            let _ = std::fs::remove_file(&log);
+            let mut command = prepare(Shell::Posix, template, &path).unwrap();
+            command.env("PATH", &bin);
+            wait(command, dir.path(), template);
+            let args = args
+                .replace("%PATH%", path.to_str().unwrap())
+                .replace("%DIR%", parent.to_str().unwrap())
+                .replace("%FILENAME%", name);
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap_or_default(),
+                args,
+                "{template:?}"
+            );
+            for place in [dir.path(), parent.as_path()] {
+                assert!(!place.join("MARK").exists(), "{template:?}");
+            }
         }
     }
 
