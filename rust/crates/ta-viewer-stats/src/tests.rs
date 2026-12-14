@@ -843,11 +843,15 @@ async fn a_read_from_before_a_refresh_does_not_refill_the_byte_cache() {
     // Hold the only connection, so the read waits after it noted the cache
     // generation and before its query runs.
     let held = pool(&db).acquire().await.unwrap();
+    let noted = Arc::new(tokio::sync::Notify::new());
+    state.bytes.lock().await.noted = Some(noted.clone());
     let reader = tokio::spawn({
         let state = state.clone();
         async move { stats::visible_bytes(&state, vec![(2, 41)]).await.ok() }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // The read has noted the generation; the held connection keeps its query
+    // from running until the refresh below.
+    noted.notified().await;
     state.bytes.lock().await.clear();
     drop(held);
     assert!(reader.await.unwrap().is_some());
