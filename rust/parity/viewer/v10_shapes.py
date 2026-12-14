@@ -376,9 +376,55 @@ def manifest() -> list[tuple[str, str, str, str]]:
     return rows
 
 
+LOGIN_REQUEST_BODY = {
+    "required": True,
+    "content": {
+        "application/json": {
+            "schema": {
+                "type": "object",
+                "title": "LoginRequest",
+                "properties": {
+                    "username": {"type": "string", "title": "Username"},
+                    "password": {"type": "string", "title": "Password"},
+                },
+                "required": ["username", "password"],
+            }
+        }
+    },
+}
+_OPENAPI_LOGIN_DELTA = len(
+    ',"requestBody":' + json.dumps(LOGIN_REQUEST_BODY, ensure_ascii=False, separators=(",", ":"))
+)
+
+
 def expected_response(method, path, original):
     """Adjust only the 9.x side. Keep Content-Length strict after a JSON type change."""
     result = dict(original)
+    if path.split("?", 1)[0] == "/openapi.json" and original.get("status") == 200:
+        if isinstance(original.get("body"), dict):
+            body = original["body"]
+            updated = copy.deepcopy(body)
+            login_post = updated.get("paths", {}).get("/api/login", {}).get("post")
+            if isinstance(login_post, dict) and "requestBody" not in login_post:
+                login_post["requestBody"] = copy.deepcopy(LOGIN_REQUEST_BODY)
+                result["body"] = updated
+                headers = original.get("headers", {})
+                if "content-length" in headers:
+                    (old_length,) = headers["content-length"]
+                    result["headers"] = {
+                        **headers,
+                        "content-length": [str(int(old_length) + _OPENAPI_LOGIN_DELTA)],
+                    }
+            return result
+        if method.upper() == "HEAD":
+            headers = original.get("headers", {})
+            if "content-length" in headers:
+                (old_length,) = headers["content-length"]
+                result["headers"] = {
+                    **headers,
+                    "content-length": [str(int(old_length) + _OPENAPI_LOGIN_DELTA)],
+                }
+            return result
     if isinstance(original.get("body"), (dict, list)):
         body = original["body"]
         updated = expected_v10(method, path, body, status=original["status"])

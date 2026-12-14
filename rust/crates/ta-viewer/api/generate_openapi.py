@@ -15,6 +15,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[4]
 OUT = Path(__file__).resolve().with_name("openapi.json")
 
+LOGIN_REQUEST_BODY = {
+    "required": True,
+    "content": {
+        "application/json": {
+            "schema": {
+                "type": "object",
+                "title": "LoginRequest",
+                "properties": {
+                    "username": {"type": "string", "title": "Username"},
+                    "password": {"type": "string", "title": "Password"},
+                },
+                "required": ["username", "password"],
+            }
+        }
+    },
+}
+
 
 def main() -> None:
     sys.path.insert(0, str(ROOT))
@@ -25,6 +42,9 @@ def main() -> None:
         from telegram_archive.web.main import app
 
         spec = app.openapi()
+    login_post = spec.get("paths", {}).get("/api/login", {}).get("post")
+    if isinstance(login_post, dict) and "requestBody" not in login_post:
+        login_post["requestBody"] = LOGIN_REQUEST_BODY
     OUT.write_text(
         json.dumps(spec, separators=(",", ":"), ensure_ascii=False),
         encoding="utf-8",
