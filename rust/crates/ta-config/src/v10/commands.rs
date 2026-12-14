@@ -842,6 +842,7 @@ mod tests {
             warnings: Vec::new(),
             errors: Vec::new(),
             rollback: Vec::new(),
+            from_file: Default::default(),
         }
     }
 
