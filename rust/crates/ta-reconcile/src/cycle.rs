@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Account-wide reaction pacing and Python-compatible flood recovery.
+use crate::{Changes, Source, Store, Time, cutoff, now, wire};
+use chrono::TimeDelta;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use ta_backup::Result;
+use ta_config::ListenerConfig;
+use ta_telegram::{Error, PeerRef};
+use tokio::time::{Duration, Instant, sleep_until};
+
+#[derive(Default)]
+struct Progress {
+    done: BTreeSet<i64>,
+    partial: BTreeMap<i64, usize>,
+}
+
+impl Progress {
+    fn parse(s: &str, days: f64) -> Option<Self> {
+        let data: Value = serde_json::from_str(s).ok()?;
+        let saved = Time::parse_from_str(data["saved_at"].as_str()?, "%FT%T%.f").ok()?;
+        if data["days"].as_f64()? != days || now() - saved > TimeDelta::hours(48) {
+            return None;
+        }
+        Some(Self {
+            done: serde_json::from_value(data["done"].clone()).ok()?,
+            partial: serde_json::from_value(data.get("partial").cloned().unwrap_or(json!({})))
+                .ok()?,
+        })
+    }
+}
+
+pub(crate) struct Cycle<'a> {
+    cfg: &'a ListenerConfig,
+    key: String,
+    progress: Progress,
+    next: Option<Instant>,
+    until: Option<Instant>,
+    floods: usize,
+}
+
+impl<'a> Cycle<'a> {
+    pub async fn load(store: &Store<'_>, cfg: &'a ListenerConfig) -> Self {
+        let mut key = "reaction_resweep_cycle_done".to_owned();
+        if store.account != 1 {
+            key.push_str(&format!("_account_{}", store.account));
+        }
+        let mut progress = Progress::default();
+        if cfg.reaction_resweep_days > 0.
+            && let Ok(Some(s)) = store.meta(&key).await
+        {
+            progress = Progress::parse(&s, cfg.reaction_resweep_days).unwrap_or_default();
+        }
+        Self {
+            cfg,
+            key,
+            progress,
+            next: None,
+            until: None,
+            floods: 0,
+        }
+    }
+
+    async fn pace(&mut self) {
+        if let Some(t) = self.next {
+            sleep_until(t).await;
+        }
+        self.next = Duration::try_from_secs_f64(self.cfg.reaction_resweep_batch_delay_seconds)
+            .ok()
+            .and_then(|d| Instant::now().checked_add(d));
+    }
+
+    pub async fn refresh(
+        &mut self,
+        store: &Store<'_>,
+        source: &impl Source,
+        peer: PeerRef,
+        report: &mut Changes,
+    ) -> Result<()> {
+        let chat = peer.id.bot_api_dialog_id_unchecked();
+        if self.progress.done.contains(&chat) {
+            return Ok(());
+        }
+        if self.floods >= 3 || self.until.is_some_and(|t| t > Instant::now()) {
+            report.deferred += 1;
+            return Ok(());
+        }
+        let ids = store
+            .ids(
+                chat,
+                cutoff(self.cfg.reaction_resweep_days),
+                None,
+                None,
+                self.cfg.reaction_resweep_max_per_chat,
+                true,
+            )
+            .await?;
+        let skip = self
+            .progress
+            .partial
+            .get(&chat)
+            .copied()
+            .unwrap_or_default();
+        if ids.is_empty() && skip == 0 {
+            return Ok(());
+        }
+        for (index, chunk) in ids[skip.min(ids.len())..].chunks(100).enumerate() {
+            self.pace().await;
+            let response = match source.reactions(peer, chunk).await {
+                Ok(u) => Ok(wire::updates(peer, chunk, u)),
+                Err(e @ Error::Flood { .. }) => Err(e),
+                Err(_) => {
+                    self.pace().await;
+                    source.lookup(peer, chunk, true).await.map(|reply| {
+                        wire::batch(peer, chunk, &reply)
+                            .present
+                            .into_iter()
+                            .filter_map(|m| Some((m.id(), wire::reactions(m)?)))
+                            .collect()
+                    })
+                }
+            };
+            match response {
+                Ok(updates) => store.refresh(chat, updates).await?,
+                Err(Error::Flood { seconds, .. }) => {
+                    self.progress.partial.insert(chat, skip + index * 100);
+                    self.floods += 1;
+                    self.until = Some(Instant::now() + Duration::from_secs(u64::from(seconds) + 2));
+                    report.deferred += 1;
+                    return Ok(());
+                }
+                Err(_) => report.failed_batches += 1,
+            }
+        }
+        self.progress.partial.remove(&chat);
+        self.progress.done.insert(chat);
+        Ok(())
+    }
+
+    pub async fn finish(self, store: &Store<'_>, deferred: usize) {
+        if self.cfg.reaction_resweep_days <= 0. {
+            return;
+        }
+        let data = if deferred == 0 {
+            json!({})
+        } else {
+            json!({"days":self.cfg.reaction_resweep_days,"saved_at":now().format("%FT%T%.6f").to_string(),
+                   "done":self.progress.done,"partial":self.progress.partial})
+        };
+        if store.save_meta(&self.key, data.to_string()).await.is_err() {
+            eprintln!("Could not save reaction refresh progress.");
+        }
+    }
+}

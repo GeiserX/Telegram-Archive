@@ -4359,6 +4359,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ta-capture"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde_json",
+ "sqlx",
+ "ta-assets",
+ "ta-backup",
+ "ta-config",
+ "ta-db",
+ "ta-messages",
+ "ta-telegram",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "ta-clock"
 version = "0.1.0"
 dependencies = [
@@ -4581,6 +4599,24 @@ dependencies = [
  "sqlx",
  "ta-db",
  "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "ta-reconcile"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "ta-backup",
+ "ta-capture",
+ "ta-config",
+ "ta-db",
+ "ta-messages",
+ "ta-telegram",
  "tokio",
 ]
 

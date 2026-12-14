@@ -1,0 +1,1289 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+mod cache;
+
+#[path = "exclusions.rs"]
+mod exclusions;
+
+use crate::{
+    CaptureError, Store,
+    mapping::marked,
+    migrations,
+    transport::{Source, inaccessible},
+};
+use cache::Proof;
+use std::{cmp::Reverse, collections::HashMap, time::Duration};
+use ta_backup::{Folder, Result, User};
+use ta_config::{AccountScopedConfig, ChatKind, FolderIncludeSnapshot, Ids};
+use ta_telegram::{
+    Backup, DialogCursor, Folder as Tab, Page, PeerId, PeerRef, Retry, tl::enums as e,
+};
+
+const SWEEP_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub(crate) struct Dialog {
+    pub peer: PeerRef,
+    pub migrated_to: Option<PeerRef>,
+    pub kind: ChatKind,
+    pub name: String,
+    pub last: Option<String>,
+    pub phone: Option<String>,
+    pub deleted: bool,
+    pub username: Option<String>,
+    pub participants: Option<i32>,
+    pub avatar: Option<ta_assets::avatar::Avatar>,
+    pub forum: bool,
+    pub archived: bool,
+    pub date: i32,
+}
+
+impl Dialog {
+    pub fn category(&self) -> &'static str {
+        if self.kind.is_group {
+            "group"
+        } else if self.kind.is_channel {
+            "channel"
+        } else {
+            "private"
+        }
+    }
+
+    pub(crate) fn entity(peer: &e::Peer, users: &[e::User], chats: &[e::Chat]) -> Option<Self> {
+        Self::resolve(peer, users, chats).map(|(dialog, _)| dialog)
+    }
+
+    // Partial peers can still be captured, but cannot authorize deletion.
+    fn resolve(peer: &e::Peer, users: &[e::User], chats: &[e::Chat]) -> Option<(Self, bool)> {
+        let complete;
+        let mut d = Self {
+            peer: PeerId::from(peer).to_ambient_ref(),
+            migrated_to: None,
+            kind: ChatKind::default(),
+            name: String::new(),
+            last: None,
+            phone: None,
+            deleted: false,
+            username: None,
+            participants: None,
+            avatar: None,
+            forum: false,
+            archived: false,
+            date: 0,
+        };
+        match peer {
+            e::Peer::User(p) => {
+                let u = users.iter().find_map(|u| match u {
+                    e::User::User(u) if u.id == p.user_id => Some(u),
+                    _ => None,
+                })?;
+                complete = !u.min;
+                d.peer = PeerRef::from(u);
+                d.avatar = ta_assets::avatar::Avatar::user(u);
+                d.name = u.first_name.clone().unwrap_or_default();
+                d.last = u.last_name.clone();
+                d.phone = u.phone.clone();
+                d.deleted = u.deleted;
+                d.username = u.username.clone();
+                d.kind.is_bot = u.bot;
+                d.kind.is_user = !u.bot;
+            }
+            e::Peer::Chat(p) => {
+                let c = chats.iter().find_map(|c| match c {
+                    e::Chat::Chat(c) if c.id == p.chat_id => Some(c),
+                    _ => None,
+                })?;
+                d.name = c.title.clone();
+                complete = true;
+                d.avatar = ta_assets::avatar::Avatar::chat(c);
+                if let Some(e::InputChannel::Channel(target)) = &c.migrated_to
+                    && PeerId::channel(target.channel_id).is_some()
+                {
+                    // Keep the account's live reference in memory only. A newly
+                    // upgraded group may not have a separate peer cache entry.
+                    let input: e::InputPeer = ta_telegram::tl::types::InputPeerChannel {
+                        channel_id: target.channel_id,
+                        access_hash: target.access_hash,
+                    }
+                    .into();
+                    d.migrated_to = Some(PeerRef::from(input));
+                }
+                d.kind.is_group = true;
+                d.participants = Some(c.participants_count);
+            }
+            e::Peer::Channel(p) => {
+                let c = chats.iter().find_map(|c| match c {
+                    e::Chat::Channel(c) if c.id == p.channel_id => Some(c),
+                    _ => None,
+                })?;
+                complete = !c.min;
+                d.peer = PeerRef::from(c);
+                d.avatar = ta_assets::avatar::Avatar::channel(c);
+                d.name = c.title.clone();
+                d.username = c.username.clone();
+                d.kind.is_group = c.megagroup;
+                d.kind.is_channel = !c.megagroup;
+                d.participants = c.participants_count;
+                d.forum = c.forum;
+            }
+        }
+        Some((d, complete))
+    }
+}
+
+#[derive(Default)]
+struct Rule {
+    id: i32,
+    title: String,
+    include: Ids,
+    exclude: Ids,
+    groups: bool,
+    channels: bool,
+    bots: bool,
+    contacts: bool,
+    others: bool,
+    exclude_archived: bool,
+}
+
+fn ids(peers: impl Iterator<Item = e::InputPeer>, owner: i64) -> Ids {
+    peers
+        .filter_map(|p| match p {
+            e::InputPeer::Empty => None,
+            e::InputPeer::PeerSelf => Some(owner),
+            other => PeerRef::from(other).id.bot_api_dialog_id(),
+        })
+        .collect()
+}
+
+impl Rule {
+    fn new(filter: e::DialogFilter, owner: i64) -> Option<Self> {
+        let (id, title, pinned, include, mut rule) = match filter {
+            e::DialogFilter::Default => return None,
+            e::DialogFilter::Chatlist(f) => (
+                f.id,
+                f.title,
+                f.pinned_peers,
+                f.include_peers,
+                Self::default(),
+            ),
+            e::DialogFilter::Filter(f) => (
+                f.id,
+                f.title,
+                f.pinned_peers,
+                f.include_peers,
+                Self {
+                    exclude: ids(f.exclude_peers.into_iter(), owner),
+                    groups: f.groups,
+                    channels: f.broadcasts,
+                    bots: f.bots,
+                    contacts: f.contacts,
+                    others: f.non_contacts,
+                    exclude_archived: f.exclude_archived,
+                    ..Self::default()
+                },
+            ),
+        };
+        let e::TextWithEntities::Entities(title) = title;
+        rule.title = title.text;
+        rule.id = id;
+        rule.include = ids(pinned.into_iter().chain(include), owner);
+        Some(rule)
+    }
+
+    fn matches(&self, id: i64, kind: &str, archived: bool, bot: bool, contact: bool) -> bool {
+        if self.include.contains(&id) {
+            return true;
+        }
+        if self.exclude.contains(&id) || (archived && self.exclude_archived) {
+            return false;
+        }
+        match kind {
+            "group" | "supergroup" => self.groups,
+            "channel" => self.channels,
+            "private" if bot => self.bots,
+            "private" if contact => self.contacts,
+            "private" => self.others,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Catalog {
+    pub peers: HashMap<i64, Dialog>,
+    order: Vec<i64>,
+    rules: Vec<Rule>,
+    folder_lookup_failed: bool,
+    contacts: Ids,
+    pub unresolved: usize,
+    pub followed: Ids,
+    excluded: Ids,
+    // Direct whitelist entries and explicit synthetic additions are primary
+    // even when archived. A regular peer must pass the normal filters.
+    direct_admissions: Ids,
+    primary: Ids,
+}
+
+impl Catalog {
+    fn with_folders(
+        response: ta_telegram::Result<e::messages::DialogFilters>,
+        owner: i64,
+        followed: Ids,
+    ) -> std::result::Result<Self, CaptureError> {
+        let mut catalog = Self {
+            contacts: Ids::from([owner]),
+            followed,
+            ..Self::default()
+        };
+        match response {
+            Ok(e::messages::DialogFilters::Filters(filters)) => {
+                catalog.rules = filters
+                    .filters
+                    .into_iter()
+                    .filter_map(|f| Rule::new(f, owner))
+                    .collect();
+            }
+            // A failed optional lookup is different from a successful empty
+            // folder list. Preserve both the live filter and the stored rows.
+            Err(
+                ta_telegram::Error::Rpc { .. }
+                | ta_telegram::Error::Disconnected
+                | ta_telegram::Error::Protocol
+                | ta_telegram::Error::Reply(_),
+            ) => {
+                catalog.folder_lookup_failed = true;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(catalog)
+    }
+
+    fn resolve(&self, config: &AccountScopedConfig<'_>) {
+        if self.folder_lookup_failed || config.whitelist_mode() {
+            return;
+        }
+        let union = |set: &Ids| {
+            self.rules
+                .iter()
+                .filter(|r| set.contains(&i64::from(r.id)))
+                .flat_map(|r| r.include.iter().copied())
+                .collect()
+        };
+        config.update_folder_resolved_chat_ids(FolderIncludeSnapshot {
+            global_ids: union(&config.global.include_folder_ids),
+            group_ids: union(&config.groups.include_folder_ids),
+            private_ids: union(&config.private.include_folder_ids),
+            channel_ids: union(&config.channels.include_folder_ids),
+        });
+    }
+
+    pub fn list(&self, archived: bool, config: &AccountScopedConfig<'_>) -> Vec<User> {
+        let mut list: Vec<_> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|id| {
+                let d = &self.peers[id];
+                !self.excluded.contains(id)
+                    && (d.archived && !self.primary.contains(id)) == archived
+                    && (config.should_backup_chat(*id, d.kind)
+                        || self.direct_admissions.contains(id)
+                        || (d.archived
+                            && self.primary.contains(id)
+                            && !config.explicitly_excluded(*id, d.kind)))
+            })
+            .collect();
+        if !archived {
+            list.sort_by_key(|id| {
+                (
+                    !config.priority_chat_ids.contains(id),
+                    Reverse(self.peers[id].date),
+                )
+            });
+        }
+        list.into_iter()
+            .map(|id| {
+                let d = &self.peers[&id];
+                User {
+                    id,
+                    first_name: if d.category() == "private" && !d.deleted {
+                        d.name.clone()
+                    } else {
+                        String::new()
+                    },
+                }
+            })
+            .collect()
+    }
+
+    pub async fn folders(&self, store: &Store) -> Result<Vec<Folder>> {
+        if self.folder_lookup_failed {
+            return Err(ta_backup::Error::Client);
+        }
+        let chats = store.chats().await?;
+        Ok(self
+            .rules
+            .iter()
+            .filter(|r| !r.title.is_empty())
+            .map(|r| Folder {
+                id: r.id,
+                title: r.title.clone(),
+                chat_ids: chats
+                    .iter()
+                    .filter_map(|(id, kind, archived, bot)| {
+                        let bot = self.peers.get(id).map_or(*bot != 0, |d| d.kind.is_bot);
+                        r.matches(*id, kind, *archived != 0, bot, self.contacts.contains(id))
+                            .then_some(*id)
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+
+    // A migration supplies an exact channel ID. Never apply the configured
+    // whitelist's bare-ID fallback to it, even if only one other kind matches.
+    async fn lookup_followed(
+        &mut self,
+        source: &impl Source,
+        wanted: &Ids,
+    ) -> std::result::Result<(), CaptureError> {
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let hints: HashMap<_, _> = self
+            .peers
+            .values()
+            .filter_map(|d| d.migrated_to)
+            .filter_map(|p| Some((p.id.bot_api_dialog_id()?, p)))
+            .collect();
+        for &id in wanted {
+            if self.peers.contains_key(&id) {
+                continue;
+            }
+            let Some(peer) = migrations::channel(id) else {
+                continue;
+            };
+            match source.followed_dialog(peer, hints.get(&id).copied()).await {
+                Ok(Some(d)) if d.peer.id == peer && d.kind.is_group => self.insert(id, d),
+                Ok(_) => (),
+                // An invalid or inaccessible peer should not block the others.
+                Err(ta_telegram::Error::Rpc {
+                    code: 400 | 403, ..
+                }) => (),
+                Err(e) if inaccessible(&e) => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn admit_followed(
+        &mut self,
+        source: &impl Source,
+        wanted: &Ids,
+    ) -> std::result::Result<Ids, CaptureError> {
+        self.lookup_followed(source, wanted).await?;
+        let admitted: Ids = wanted
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.peers
+                    .get(id)
+                    .is_some_and(|d| d.kind.is_group && d.peer.id.bot_api_dialog_id() == Some(*id))
+            })
+            .collect();
+        self.primary.extend(&admitted);
+        self.direct_admissions.extend(&admitted);
+        Ok(admitted)
+    }
+
+    pub(crate) fn only(&mut self, admitted: &Ids) {
+        // Retain all peer details for folder membership on the additional pass.
+        self.order.retain(|id| admitted.contains(id));
+    }
+
+    fn whitelist_match(&self, id: i64, wanted: &Ids) -> Option<i64> {
+        if self.peers.contains_key(&id) {
+            return Some(id);
+        }
+        // Never relax a collision when one of the configured IDs is found.
+        // Check all forms in the bounded result before accepting an alternate.
+        let mut matches = peer_forms(id).filter(|other| self.peers.contains_key(other));
+        let candidate = matches.next()?;
+        // A followed channel also reserves its bare ID. Even a failed or
+        // excluded follow lookup must not let a third peer satisfy CHAT_IDS.
+        (matches.next().is_none()
+            && !peer_forms(id).any(|other| {
+                other != id && (wanted.contains(&other) || self.followed.contains(&other))
+            }))
+        .then_some(candidate)
+    }
+
+    fn complete_whitelist(&mut self, wanted: &Ids) {
+        self.primary = wanted.clone();
+        for &id in wanted {
+            if let Some(found) = self.whitelist_match(id, wanted)
+                && found != id
+            {
+                self.primary.remove(&id);
+                self.primary.insert(found);
+                self.direct_admissions.insert(found);
+            }
+        }
+    }
+
+    async fn scan(
+        &mut self,
+        source: &impl WhitelistSource,
+        wanted: &Ids,
+        additions: &Ids,
+        mut budget: usize,
+    ) -> std::result::Result<(), CaptureError> {
+        // A new miss pays for one scan. Previously suppressed IDs can recover
+        // in that same pass. A migration only matches its marked channel ID.
+        let candidates: Ids = wanted
+            .iter()
+            .copied()
+            .flat_map(peer_forms)
+            .chain(additions.iter().copied())
+            .collect();
+        let mut cursor = Some(DialogCursor::all());
+        while let Some(c) = cursor {
+            let page = source.fetch(c.with_limit(budget)).await?;
+            self.collect(
+                DialogPage::from_raw(&page.raw)?,
+                None,
+                Some(&candidates),
+                &mut budget,
+            )?;
+            if budget == 0
+                || (wanted
+                    .iter()
+                    .all(|&id| self.whitelist_match(id, wanted).is_some())
+                    && additions.iter().all(|id| self.peers.contains_key(id)))
+            {
+                break;
+            }
+            cursor = page.next;
+        }
+        Ok(())
+    }
+
+    async fn bounded_scan(
+        &mut self,
+        source: &impl WhitelistSource,
+        wanted: &Ids,
+        additions: &Ids,
+        limit: i64,
+    ) -> bool {
+        // The deadline spans all pages. ta-telegram commits each returned
+        // page's peers before yielding it, so cancellation preserves progress.
+        let scan = self.scan(
+            source,
+            wanted,
+            additions,
+            usize::try_from(limit).unwrap_or(usize::MAX),
+        );
+        matches!(tokio::time::timeout(SWEEP_TIMEOUT, scan).await, Ok(Ok(())))
+    }
+
+    async fn fallback(
+        &mut self,
+        source: &impl WhitelistSource,
+        store: &Store,
+        wanted: &Ids,
+        additions: &Ids,
+        limit: i64,
+    ) {
+        let missing: Ids = wanted
+            .iter()
+            .copied()
+            .filter(|id| !self.peers.contains_key(id))
+            .collect();
+        if limit <= 0 {
+            if !missing.is_empty() {
+                eprintln!(
+                    "Whitelist could not resolve {} configured chat(s) (dialog scan disabled).",
+                    missing.len()
+                );
+            }
+            self.complete_whitelist(wanted);
+            return;
+        }
+        let mut proof = Proof::load(store).await;
+        let needs_followed = additions.iter().any(|id| !self.peers.contains_key(id));
+        if missing.is_empty() && !needs_followed {
+            if !proof.ids.is_empty() {
+                Proof {
+                    limit,
+                    ids: Ids::new(),
+                }
+                .save(store)
+                .await;
+            }
+            self.complete_whitelist(wanted);
+            return;
+        }
+
+        // A larger scan may reach older dialogs. An interrupted attempt at
+        // the new bound must not reinstate the stale suppression.
+        if limit > proof.limit {
+            proof.ids.clear();
+        }
+        let mut completed = false;
+        if needs_followed || !missing.is_subset(&proof.ids) {
+            completed = self.bounded_scan(source, wanted, additions, limit).await;
+            if !completed {
+                eprintln!("Whitelist dialog scan interrupted. Keeping partial results.");
+            }
+        }
+
+        // Retry even if the scan was suppressed. Concurrent account activity
+        // or an unrelated dialog may have supplied a missing peer reference.
+        let mut pending: Ids = missing
+            .into_iter()
+            .filter(|&id| self.whitelist_match(id, wanted).is_none())
+            .collect();
+        if !pending.is_empty() {
+            source.retry(self, &pending).await;
+            pending.retain(|&id| self.whitelist_match(id, wanted).is_none());
+        }
+        self.complete_whitelist(wanted);
+        if !pending.is_empty() {
+            eprintln!(
+                "Whitelist could not resolve {} configured chat(s). Check CHAT_IDS or raise WHITELIST_RESOLVE_DIALOG_LIMIT.",
+                pending.len()
+            );
+        }
+        if completed {
+            proof = Proof {
+                limit,
+                ids: pending,
+            };
+        } else {
+            proof.ids.retain(|id| pending.contains(id));
+        }
+        proof.save(store).await;
+    }
+
+    pub(crate) fn insert(&mut self, id: i64, d: Dialog) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.peers.entry(id) {
+            self.order.push(id);
+            slot.insert(d);
+        }
+    }
+
+    fn collect(
+        &mut self,
+        page: DialogPage<'_>,
+        tab: Option<(Tab, &AccountScopedConfig<'_>)>,
+        pending: Option<&Ids>,
+        budget: &mut usize,
+    ) -> Result<()> {
+        for dialog in page.dialogs {
+            let e::Dialog::Dialog(d) = dialog else {
+                continue;
+            };
+            if *budget == 0 {
+                break;
+            }
+            *budget -= 1;
+            let id = marked(&d.peer)?;
+            // A partial primary peer can have complete evidence in the archive.
+            // insert() still keeps the regular dialog for capture.
+            if pending.is_some_and(|ids| !ids.contains(&id)) || self.excluded.contains(&id) {
+                continue;
+            }
+            let Some((mut entity, complete)) = Dialog::resolve(&d.peer, page.users, page.chats)
+            else {
+                continue;
+            };
+            if let Some((folder, config)) = tab {
+                entity.archived = folder == Tab::Archived;
+                if complete {
+                    self.observe_exclusion(config, id, &entity);
+                }
+            } else {
+                entity.archived = d.folder_id == Some(1);
+            }
+            entity.date = page
+                .messages
+                .iter()
+                .find_map(|m| match m {
+                    e::Message::Message(m) if m.id == d.top_message && m.peer_id == d.peer => {
+                        Some(m.date)
+                    }
+                    e::Message::Service(m) if m.id == d.top_message && m.peer_id == d.peer => {
+                        Some(m.date)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+            self.insert(id, entity);
+        }
+        Ok(())
+    }
+}
+
+struct DialogPage<'a> {
+    dialogs: &'a [e::Dialog],
+    messages: &'a [e::Message],
+    users: &'a [e::User],
+    chats: &'a [e::Chat],
+}
+
+fn peer_forms(id: i64) -> impl Iterator<Item = i64> {
+    PeerId::from_bot_api_dialog_id(id)
+        .and_then(PeerId::bare_id)
+        .into_iter()
+        .flat_map(|n| [PeerId::user(n), PeerId::chat(n), PeerId::channel(n)])
+        .flatten()
+        .filter_map(PeerId::bot_api_dialog_id)
+}
+
+impl<'a> DialogPage<'a> {
+    fn from_raw(raw: &'a e::messages::Dialogs) -> std::result::Result<Self, CaptureError> {
+        Ok(match raw {
+            e::messages::Dialogs::Dialogs(r) => Self {
+                dialogs: &r.dialogs,
+                messages: &r.messages,
+                users: &r.users,
+                chats: &r.chats,
+            },
+            e::messages::Dialogs::Slice(r) => Self {
+                dialogs: &r.dialogs,
+                messages: &r.messages,
+                users: &r.users,
+                chats: &r.chats,
+            },
+            e::messages::Dialogs::NotModified(_) => return Err(CaptureError::Telegram),
+        })
+    }
+}
+
+type ScanPage = Page<e::messages::Dialogs, DialogCursor>;
+
+trait WhitelistSource {
+    async fn fetch(&self, cursor: DialogCursor) -> ta_telegram::Result<ScanPage>;
+    async fn retry(&self, catalog: &mut Catalog, pending: &Ids);
+}
+
+impl WhitelistSource for Backup<'_> {
+    async fn fetch(&self, cursor: DialogCursor) -> ta_telegram::Result<ScanPage> {
+        self.with_retry(Retry::ONCE).dialogs(cursor).await
+    }
+
+    async fn retry(&self, catalog: &mut Catalog, pending: &Ids) {
+        // Isolate failures so a bad peer cannot prevent later retries.
+        for &id in pending {
+            let _ = direct(*self, catalog, &Ids::from([id])).await;
+        }
+    }
+}
+
+async fn direct(
+    source: Backup<'_>,
+    catalog: &mut Catalog,
+    wanted: &Ids,
+) -> std::result::Result<(), CaptureError> {
+    let mut refs = vec![];
+    for &id in wanted {
+        if let Some(peer) = PeerId::from_bot_api_dialog_id(id)
+            && let Some(reference) = source.peer(peer).await?
+        {
+            refs.push(reference);
+        }
+    }
+    let mut budget = usize::MAX;
+    for chunk in refs.chunks(100) {
+        let e::messages::PeerDialogs::Dialogs(r) = match source.peer_dialogs(chunk).await {
+            Ok(r) => r,
+            Err(e) if inaccessible(&e) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        catalog.collect(
+            DialogPage {
+                dialogs: &r.dialogs,
+                messages: &r.messages,
+                users: &r.users,
+                chats: &r.chats,
+            },
+            None,
+            Some(wanted),
+            &mut budget,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn discover(
+    source: Backup<'_>,
+    config: &AccountScopedConfig<'_>,
+    owner: i64,
+    followed: Ids,
+    store: &Store,
+) -> std::result::Result<Catalog, CaptureError> {
+    let mut catalog = Catalog::with_folders(source.dialog_filters().await, owner, followed)?;
+    if catalog.rules.iter().any(|f| f.contacts || f.others)
+        && let Ok(e::contacts::Contacts::Contacts(c)) = source.contacts().await
+    {
+        catalog.contacts.extend(c.users.iter().map(e::User::id));
+    }
+    catalog.resolve(config);
+    if config.whitelist_mode() {
+        let additions = migrations::additions(config, &catalog.followed);
+        let limit = config.base.whitelist_resolve_dialog_limit;
+        direct(source, &mut catalog, &config.chat_ids).await?;
+        if limit > 0 {
+            catalog.lookup_followed(&source, &additions).await?;
+        }
+        catalog
+            .fallback(&source, store, &config.chat_ids, &additions, limit)
+            .await;
+        // The normal admission step retries missing followed peers separately.
+    } else {
+        let mut budget = usize::MAX;
+        for tab in [Tab::Main, Tab::Archived] {
+            let mut cursor = Some(DialogCursor::first(tab));
+            while let Some(c) = cursor {
+                let page = source
+                    .with_short_floods(config.base.media.dialog_flood_sleep_threshold)
+                    .dialogs(c)
+                    .await?;
+                cursor = page.next;
+                catalog.collect(
+                    DialogPage::from_raw(&page.raw)?,
+                    Some((tab, config)),
+                    None,
+                    &mut budget,
+                )?;
+            }
+        }
+        let includes: Ids = [
+            &config.global,
+            &config.private,
+            &config.groups,
+            &config.channels,
+        ]
+        .into_iter()
+        .flat_map(|s| s.include_ids.iter().copied())
+        .collect();
+        let missing = includes
+            .iter()
+            .filter(|id| !catalog.peers.contains_key(id))
+            .copied()
+            .collect();
+        direct(source, &mut catalog, &missing).await?;
+        catalog.primary = includes;
+        // A directly resolved include, absent from both lists, is synthetic.
+        catalog.direct_admissions = missing
+            .iter()
+            .filter(|id| {
+                catalog
+                    .peers
+                    .get(id)
+                    .is_some_and(|d| !config.explicitly_excluded(**id, d.kind))
+            })
+            .copied()
+            .collect();
+    }
+    catalog.unresolved = catalog
+        .primary
+        .iter()
+        .filter(|id| !catalog.peers.contains_key(id))
+        .count();
+    Ok(catalog)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ta_config::Config;
+    use ta_telegram::tl::{Deserializable, Serializable, types as t};
+
+    #[tokio::test]
+    async fn failed_folder_lookup_keeps_previous_admissions_and_does_not_clear_folders() {
+        let cfg = Config::from_map([("INCLUDE_FOLDER_IDS", "2")]).unwrap();
+        let scope = cfg.for_account(1).unwrap();
+        scope.update_folder_resolved_chat_ids(FolderIncludeSnapshot {
+            global_ids: Ids::from([-91]),
+            ..Default::default()
+        });
+        let catalog =
+            Catalog::with_folders(Err(ta_telegram::Error::Disconnected), 1, Ids::from([-92]))
+                .unwrap();
+        catalog.resolve(&scope);
+        assert!(scope.folder_snapshot().global_ids.contains(&-91));
+        assert!(catalog.followed.contains(&-92));
+        assert!(matches!(
+            catalog.folders(&store().await).await,
+            Err(ta_backup::Error::Client)
+        ));
+        let empty = Catalog::default();
+        empty.resolve(&scope);
+        assert!(scope.folder_snapshot().global_ids.is_empty());
+        assert!(matches!(
+            Catalog::with_folders(
+                Err(ta_telegram::Error::Flood {
+                    seconds: 15,
+                    premium: false
+                }),
+                1,
+                Ids::default()
+            ),
+            Err(CaptureError::Flood { seconds: 15 })
+        ));
+        assert!(
+            Catalog::with_folders(Err(ta_telegram::Error::Unauthorized), 1, Ids::default())
+                .is_err()
+        );
+    }
+
+    fn chat(id: i64) -> e::Chat {
+        t::Chat {
+            creator: false,
+            left: false,
+            deactivated: false,
+            call_active: false,
+            call_not_empty: false,
+            noforwards: false,
+            id,
+            title: format!("Room {id}"),
+            photo: e::ChatPhoto::Empty,
+            participants_count: 7,
+            date: 3,
+            version: 1,
+            migrated_to: None,
+            admin_rights: None,
+            default_banned_rights: None,
+        }
+        .into()
+    }
+
+    fn dialog(id: i64) -> e::Dialog {
+        let peer: e::Peer = PeerId::chat(id).unwrap().into();
+        // Empty flags, peer, top message, six counters, empty notify settings.
+        let mut raw = 0_i32.to_bytes();
+        raw.extend(peer.to_bytes());
+        raw.extend([0; 7 * 4]);
+        raw.extend(
+            e::PeerNotifySettings::Settings(t::PeerNotifySettings::from_bytes(&[0; 4]).unwrap())
+                .to_bytes(),
+        );
+        t::Dialog::from_bytes(&raw).unwrap().into()
+    }
+
+    #[derive(Default)]
+    struct Script {
+        pages: std::cell::RefCell<std::collections::VecDeque<ta_telegram::Result<ScanPage>>>,
+        delay: Duration,
+        retries: std::cell::RefCell<Vec<Ids>>,
+        recovered: Ids,
+    }
+
+    impl WhitelistSource for Script {
+        async fn fetch(&self, _: DialogCursor) -> ta_telegram::Result<ScanPage> {
+            tokio::time::sleep(self.delay).await;
+            self.pages
+                .borrow_mut()
+                .pop_front()
+                .expect("unexpected scan")
+        }
+
+        async fn retry(&self, catalog: &mut Catalog, pending: &Ids) {
+            self.retries.borrow_mut().push(pending.clone());
+            for &id in pending.intersection(&self.recovered) {
+                catalog.insert(id, group(-id));
+            }
+        }
+    }
+
+    fn group(id: i64) -> Dialog {
+        Dialog::entity(&PeerId::chat(id).unwrap().into(), &[], &[chat(id)]).unwrap()
+    }
+
+    fn page(ids: &[i64], more: bool) -> ScanPage {
+        let dialogs = ids
+            .iter()
+            .map(|&id| {
+                let mut row = dialog(id);
+                if let e::Dialog::Dialog(d) = &mut row {
+                    d.folder_id = Some(1);
+                }
+                row
+            })
+            .collect();
+        Page {
+            raw: e::messages::Dialogs::Dialogs(t::messages::Dialogs {
+                dialogs,
+                messages: vec![],
+                chats: ids.iter().copied().map(chat).collect(),
+                users: vec![],
+            }),
+            next: more.then(DialogCursor::all),
+        }
+    }
+
+    async fn store() -> Store {
+        let db = ta_db::Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        Store { db, account: 1 }
+    }
+
+    #[tokio::test]
+    async fn whitelist_suppression_retries_then_clears_direct_successes() {
+        let store = store().await;
+        let wanted = Ids::from([-2, -1]);
+        let source = Script {
+            recovered: Ids::from([-2]),
+            ..Default::default()
+        };
+        Proof {
+            limit: 20,
+            ids: wanted.clone(),
+        }
+        .save(&store)
+        .await;
+        let mut catalog = Catalog::default();
+        catalog
+            .fallback(&source, &store, &wanted, &Ids::new(), 10)
+            .await;
+        assert_eq!(
+            source.retries.borrow().as_slice(),
+            std::slice::from_ref(&wanted)
+        );
+        assert_eq!(
+            Proof::load(&store).await,
+            Proof {
+                limit: 20,
+                ids: Ids::from([-1])
+            }
+        );
+
+        catalog.insert(-1, group(1));
+        catalog
+            .fallback(&source, &store, &wanted, &Ids::new(), 10)
+            .await;
+        assert_eq!(source.retries.borrow().len(), 1);
+        assert!(Proof::load(&store).await.ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn whitelist_disabled_and_raised_limits_control_the_shared_budget() {
+        let store = store().await;
+        let wanted = Ids::from([-2, -3]);
+        let old = Proof {
+            limit: 1,
+            ids: wanted.clone(),
+        };
+        old.save(&store).await;
+        let source = Script::default();
+        let mut catalog = Catalog::default();
+        for limit in [-1, 0] {
+            catalog
+                .fallback(&source, &store, &wanted, &Ids::new(), limit)
+                .await;
+        }
+        assert_eq!(Proof::load(&store).await, old);
+        assert!(source.retries.borrow().is_empty());
+
+        // Even an unrelated dialog consumes budget. Ignore any excess rows
+        // on the final page and never request the advertised next page.
+        source
+            .pages
+            .borrow_mut()
+            .extend([Ok(page(&[1], true)), Ok(page(&[2, 3], true))]);
+        catalog
+            .fallback(&source, &store, &wanted, &Ids::new(), 2)
+            .await;
+        assert!(catalog.peers[&-2].archived);
+        assert_eq!(catalog.order, [-2]);
+        assert_eq!(*source.retries.borrow(), [Ids::from([-3])]);
+        assert_eq!(
+            Proof::load(&store).await,
+            Proof {
+                limit: 2,
+                ids: Ids::from([-3])
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn whitelist_new_miss_recovers_suppressed_and_unique_bare_matches_early() {
+        let store = store().await;
+        Proof {
+            limit: 10,
+            ids: Ids::from([-1]),
+        }
+        .save(&store)
+        .await;
+        let source = Script::default();
+        source.pages.borrow_mut().push_back(Ok(page(&[1, 2], true)));
+        let mut catalog = Catalog::default();
+        catalog
+            .fallback(&source, &store, &Ids::from([-1, 2]), &Ids::new(), 10)
+            .await;
+        assert_eq!(catalog.primary, Ids::from([-1, -2]));
+        assert!(source.retries.borrow().is_empty());
+        assert!(Proof::load(&store).await.ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn whitelist_miss_sharing_a_followed_id_requires_an_exact_peer() {
+        let store = store().await;
+        let cfg =
+            Config::from_map([("CHAT_IDS", "2"), ("FOLLOW_CHAT_MIGRATIONS", "true")]).unwrap();
+        let scope = cfg.for_account(1).unwrap();
+        let followed = Ids::from([-1_000_000_000_002]);
+        let source = Script::default();
+        source.pages.borrow_mut().push_back(Ok(page(&[2], false)));
+        let mut catalog = Catalog {
+            followed: followed.clone(),
+            ..Default::default()
+        };
+        // The only dialog is basic group -2. Neither the configured user
+        // nor the followed supergroup is available.
+        catalog
+            .fallback(&source, &store, &scope.chat_ids, &followed, 10)
+            .await;
+        assert!(catalog.list(false, &scope).is_empty());
+        assert!(catalog.list(true, &scope).is_empty());
+        assert_eq!(*source.retries.borrow(), [Ids::from([2])]);
+        assert_eq!(Proof::load(&store).await.ids, Ids::from([2]));
+        assert_eq!(catalog.whitelist_match(-2, &Ids::from([-2])), Some(-2));
+    }
+
+    #[tokio::test]
+    async fn whitelist_followed_only_misses_never_gain_suppression() {
+        let store = store().await;
+        let wanted = Ids::from([-1]);
+        let followed = Ids::from([-1_000_000_000_002]);
+        let source = Script::default();
+        source
+            .pages
+            .borrow_mut()
+            .extend([Ok(page(&[], false)), Ok(page(&[2], false))]);
+        for _ in 0..2 {
+            let mut catalog = Catalog::default();
+            catalog
+                .fallback(&source, &store, &wanted, &followed, 10)
+                .await;
+            assert!(catalog.peers.is_empty());
+            assert_eq!(Proof::load(&store).await.ids, wanted);
+        }
+        assert!(source.pages.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn whitelist_interruption_keeps_partial_pages_and_only_old_proof() {
+        let store = store().await;
+        for error in [
+            ta_telegram::Error::Flood {
+                seconds: 8,
+                premium: true,
+            },
+            ta_telegram::Error::Disconnected,
+        ] {
+            Proof {
+                limit: 20,
+                ids: Ids::from([-1, -2, -4]),
+            }
+            .save(&store)
+            .await;
+            let source = Script::default();
+            source
+                .pages
+                .borrow_mut()
+                .extend([Ok(page(&[1], true)), Err(error)]);
+            let mut catalog = Catalog::default();
+            catalog
+                .fallback(&source, &store, &Ids::from([-1, -2, -3]), &Ids::new(), 10)
+                .await;
+            assert_eq!(catalog.order, [-1]);
+            assert_eq!(*source.retries.borrow(), [Ids::from([-2, -3])]);
+            assert_eq!(
+                Proof::load(&store).await,
+                Proof {
+                    limit: 20,
+                    ids: Ids::from([-2])
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn whitelist_interrupted_larger_scan_cannot_reinstate_a_stale_bound() {
+        let store = store().await;
+        let wanted = Ids::from([-2]);
+        Proof {
+            limit: 5,
+            ids: wanted.clone(),
+        }
+        .save(&store)
+        .await;
+        let source = Script::default();
+        source
+            .pages
+            .borrow_mut()
+            .extend([Err(ta_telegram::Error::Disconnected), Ok(page(&[2], false))]);
+        let mut catalog = Catalog::default();
+        catalog
+            .fallback(&source, &store, &wanted, &Ids::new(), 10)
+            .await;
+        assert!(Proof::load(&store).await.ids.is_empty());
+        catalog
+            .fallback(&source, &store, &wanted, &Ids::new(), 5)
+            .await;
+        assert_eq!(catalog.order, [-2]);
+    }
+
+    #[test]
+    fn whitelist_exact_match_never_releases_an_ambiguous_bare_id() {
+        let mut catalog = Catalog::default();
+        catalog.insert(-1, group(1));
+        let wanted = Ids::from([-1, 1]);
+        assert_eq!(catalog.whitelist_match(-1, &wanted), Some(-1));
+        assert_eq!(catalog.whitelist_match(1, &wanted), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whitelist_deadline_spans_all_pages_and_preserves_partial_matches() {
+        let source = Script {
+            delay: Duration::from_secs(200),
+            ..Default::default()
+        };
+        source
+            .pages
+            .borrow_mut()
+            .extend([Ok(page(&[1], true)), Ok(page(&[2], false))]);
+        let mut catalog = Catalog::default();
+        let start = tokio::time::Instant::now();
+        assert!(
+            !catalog
+                .bounded_scan(&source, &Ids::from([-1, -2]), &Ids::new(), 10)
+                .await
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(300));
+        assert_eq!(catalog.order, [-1]);
+    }
+
+    #[test]
+    fn folder_include_is_explicit_priority_wins_and_regular_precedes_archive() {
+        let base = Config::from_map([
+            ("INCLUDE_FOLDER_IDS", "9"),
+            ("PRIORITY_CHAT_IDS", "-2"),
+            ("EXCLUDE_CHAT_IDS", "-3"),
+        ])
+        .unwrap();
+        let config = base.for_account(1).unwrap();
+        let mut catalog = Catalog::default();
+        let rule = Rule::new(
+            t::DialogFilter {
+                contacts: false,
+                non_contacts: false,
+                groups: true,
+                broadcasts: false,
+                bots: false,
+                exclude_muted: false,
+                exclude_read: false,
+                exclude_archived: true,
+                title_noanimate: false,
+                id: 9,
+                title: t::TextWithEntities {
+                    text: "Rooms".into(),
+                    entities: vec![],
+                }
+                .into(),
+                emoticon: None,
+                color: None,
+                pinned_peers: vec![
+                    t::InputPeerChat { chat_id: 1 }.into(),
+                    e::InputPeer::PeerSelf,
+                ],
+                include_peers: vec![
+                    t::InputPeerChat { chat_id: 2 }.into(),
+                    t::InputPeerChat { chat_id: 3 }.into(),
+                ],
+                exclude_peers: vec![t::InputPeerChat { chat_id: 1 }.into()],
+            }
+            .into(),
+            7,
+        )
+        .unwrap();
+        assert!(rule.matches(-1, "group", true, false, false));
+        assert!(rule.matches(-4, "group", false, false, false));
+        assert!(!rule.matches(-4, "group", true, false, false));
+        catalog.rules.push(rule);
+        catalog.resolve(&config);
+        assert_eq!(
+            config.folder_snapshot().global_ids,
+            Ids::from([7, -1, -2, -3])
+        );
+        let dialogs = [dialog(1), dialog(2), dialog(3), dialog(4)];
+        let chats = [chat(1), chat(2), chat(3), chat(4)];
+        let mut budget = 8;
+        for tab in [Tab::Main, Tab::Archived] {
+            catalog
+                .collect(
+                    DialogPage {
+                        dialogs: &dialogs,
+                        messages: &[],
+                        users: &[],
+                        chats: &chats,
+                    },
+                    Some((tab, &config)),
+                    None,
+                    &mut budget,
+                )
+                .unwrap();
+        }
+        assert_eq!(budget, 0);
+        assert_eq!(
+            catalog
+                .list(false, &config)
+                .iter()
+                .map(|u| u.id)
+                .collect::<Vec<_>>(),
+            [-2, -1]
+        );
+        assert!(catalog.list(true, &config).is_empty());
+    }
+
+    #[test]
+    fn direct_mode_keeps_archived_matches_and_rejects_ambiguous_bare_ids() {
+        let base = Config::from_map([
+            ("CHAT_IDS", "1,2,-3"),
+            ("EXCLUDE_CHAT_IDS", "-1,-3"),
+            ("CHAT_TYPES", "private"),
+        ])
+        .unwrap();
+        let config = base.for_account(1).unwrap();
+        let mut catalog = Catalog::default();
+        for id in 1..=3 {
+            let mut group =
+                Dialog::entity(&PeerId::chat(id).unwrap().into(), &[], &[chat(id)]).unwrap();
+            group.archived = true;
+            catalog.insert(-id, group);
+        }
+        let mut channel =
+            Dialog::entity(&PeerId::chat(2).unwrap().into(), &[], &[chat(2)]).unwrap();
+        channel.peer = PeerId::channel(2).unwrap().to_ambient_ref();
+        catalog.insert(-1_000_000_000_002, channel);
+        catalog.complete_whitelist(&config.chat_ids);
+        let selected: Ids = catalog.list(false, &config).iter().map(|u| u.id).collect();
+        assert_eq!(selected, Ids::from([-1, -3]));
+        assert!(catalog.list(true, &config).is_empty());
+        assert!(catalog.primary.contains(&2));
+    }
+
+    #[test]
+    fn bot_contact_and_archive_rules_are_distinct() {
+        let rule = Rule {
+            contacts: true,
+            exclude_archived: true,
+            ..Default::default()
+        };
+        assert!(!rule.matches(1, "private", false, true, true));
+        assert!(rule.matches(2, "private", false, false, true));
+        assert!(!rule.matches(3, "private", true, false, true));
+        assert!(!rule.matches(4, "private", false, false, false));
+    }
+}
