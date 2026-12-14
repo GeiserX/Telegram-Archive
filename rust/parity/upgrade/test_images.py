@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from rust.ci.upgrade_images import BACKENDS, SECTIONS, check_report
+from rust.ci.upgrade_images import BACKENDS, PUBLISHED_9_SECTION, SECTIONS, check_report
 from rust.parity.upgrade import images
 
 
@@ -103,7 +103,8 @@ def test_tag_evidence_rejects_reused_reports_even_with_updated_hashes(tmp_path):
         "backends": {
             db: {
                 "failed": False,
-                "sections": {name: {"passed": True, "findings": []} for name in SECTIONS},
+                # 9.14.2 also starts the published 9.14.2 image on the v10 archive.
+                "sections": {name: {"passed": True, "findings": []} for name in SECTIONS | {PUBLISHED_9_SECTION}},
             }
             for db in BACKENDS
         },
