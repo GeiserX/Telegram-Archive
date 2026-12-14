@@ -44,6 +44,10 @@ SECTIONS = {
     "python-opens-rust",
     "viewer-after-reopen",
 }
+# The published 9.14.2 image also starts on a Rust-upgraded archive and must
+# refuse or change nothing (compare.py --published-9, run by images.py).
+PUBLISHED_9_TAG = "v9.14.2"
+PUBLISHED_9_SECTION = "published-9-start"
 DRIVER_FILES = {
     "driver": "rust/parity/upgrade/images.py",
     "seed": "rust/parity/upgrade/seed.py",
@@ -153,8 +157,9 @@ def trusted_commits(repo: Path, pins: dict[str, str], tags: list[str]) -> dict[s
 # ---------------------------------------------------------------------------
 
 
-def check_report(report: dict, rust_sha: str) -> list[str]:
+def check_report(report: dict, rust_sha: str, tag: str = "") -> list[str]:
     problems = []
+    required = SECTIONS | ({PUBLISHED_9_SECTION} if tag == PUBLISHED_9_TAG else set())
     if report.get("telegram_archive") != "9.14.2":
         problems.append("migration and rollback must run on Python 9.14.2")
     if report.get("passed") is not True:
@@ -173,7 +178,7 @@ def check_report(report: dict, rust_sha: str) -> list[str]:
             continue
         if outcome.get("failed") is not False:
             problems.append(f"{backend}: failed is not false")
-        missing = SECTIONS - sections.keys()
+        missing = required - sections.keys()
         if missing:
             problems.append(f"{backend}: missing sections {sorted(missing)}")
         for name, part in sections.items():
@@ -261,13 +266,15 @@ def check_tag(
     argv = steps[0].get("argv") if len(steps) == 1 else None
     if not argv or "--viewer" not in argv or argv[argv.index("--viewer") + 1 :][:1] != [viewer_path]:
         problems.append("compare did not run with the shard's --viewer")
+    if argv and "--published-9-command" in argv:
+        problems.append("compare ran a red-control command for the 9.14.2 start")
     report_path = out / tag / "compare.json"
     if not report_path.is_file():
         return problems + ["no compare.json"]
     if sha256(report_path) != compare.get("report_sha256"):
         problems.append("compare.json differs from the recorded report")
     report = read_json(report_path)
-    problems += check_report(report, rust_sha)
+    problems += check_report(report, rust_sha, tag)
     if report.get("viewer_sha256") != viewer_sha:
         problems.append("report names a different viewer binary")
     seed_sha = (result.get("seed") or {}).get("sqlite", {}).get("sha256")

@@ -73,3 +73,16 @@ Record these checks separately from schema and viewer comparisons. Use synthetic
 | 9.x still writing | Import stops and asks the operator to stop 9.x. |
 | Empty `SESSION_NAME`, trailing slash, or last component `.` or `..` | Startup stops with a configuration error. Check each invalid form separately. |
 | Configured phone differs | Resume fails. Only the newly created store is removed. Existing data stays unchanged and the next start retries import. |
+
+## The published 9.14.2 image on a v10 archive
+
+Someone who goes back from v10 to the published 9.14.2 image must not lose data. The 9.14.2 image must refuse the v10 archive or leave it unchanged. `images.py` checks this on the `v9.14.2` tag. It passes `--published-9 <image id>` to `compare.py`, which then:
+
+1. makes a fresh copy of the old archive and upgrades it with the Rust `migrate`;
+2. reads every row, schema object and backup file of that v10 archive;
+3. starts the published 9.14.2 image on the copy with its own entrypoint and command, with no network, a read-only root and synthetic credentials, for at most `--published-9-seconds` (120 s by default);
+4. reads the archive again and requires it to be identical (section `published-9-start`).
+
+An unchanged archive counts only when the image really reached it: the entrypoint must print the line it prints when it opens the SQLite file or connects to PostgreSQL. A `docker run` that fails before then (exit 125, 126 or 127) is a finding, not a pass. Both verifiers, `images.py` and `rust/ci/upgrade_images.py`, require the section for `v9.14.2`.
+
+`--published-9-command` replaces the image's command and keeps its entrypoint. It exists only for the red control: a command that changes a row or writes a file must turn the section red. `rust/ci/upgrade_images.py` refuses evidence from a run that used it.
