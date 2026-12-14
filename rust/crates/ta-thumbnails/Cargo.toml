@@ -1,0 +1,17 @@
+[package]
+name = "ta-thumbnails"
+edition = "2024"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+tokio = { version = "1", features = ["process", "rt", "time"] }
+turbojpeg = { version = "1.5", default-features = false, features = ["cmake"] }
+webpx = { version = "0.4", default-features = false, features = ["std", "encode"] }
+
+[dev-dependencies]
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }
