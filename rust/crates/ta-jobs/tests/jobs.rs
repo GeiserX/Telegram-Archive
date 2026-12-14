@@ -979,3 +979,29 @@ async fn polling_without_a_submission_key_only_shares_by_job_metadata() {
     );
     assert_eq!(a.updates.0.lock().unwrap().len(), 3);
 }
+
+// F039: an edit can replace a message's media while its transcript waits.
+// The completion still reaches the chat through the historical copy.
+#[tokio::test]
+async fn completion_of_replaced_media_still_names_its_chat() {
+    let a = Archive::new().await;
+    a.seed(1, 10, "current", "voice", Some("digest")).await;
+    sqlx::raw_sql(
+        "INSERT INTO media_versions(account_id,chat_id,message_id,media_id,downloaded,date,captured_at)
+         VALUES (1,10,1,'replaced',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+         INSERT INTO media_transcripts(account_id,media_id,status,idempotency_key,job_id,requested_at,created_at)
+         VALUES (1,'replaced','running','digest','jv',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);",
+    )
+    .execute(a.pool())
+    .await
+    .unwrap();
+    let r = a.runner();
+    assert_eq!(r.fill_job("jv", &done()).await.unwrap(), [1]);
+    let events = a.updates.0.lock().unwrap();
+    assert_eq!(
+        events.as_slice(),
+        [
+            json!({"account_id":1,"chat_id":10,"message_id":1,"media_id":"replaced","transcript_id":1,"status":"done"})
+        ]
+    );
+}

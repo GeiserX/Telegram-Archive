@@ -1,7 +1,4 @@
-use crate::{
-    Error, Result,
-    db::{self, fetch},
-};
+use crate::{Error, Result, db};
 use axum::{
     Router,
     body::to_bytes,
@@ -108,50 +105,47 @@ async fn callback(
     // answers; both wait for the backup's own submission or straggler poll.
     let job = data["job_id"].as_str().filter(|s| !s.is_empty());
     if let (Some(job), Some(outcome)) = (job, job_outcome(&data, version)) {
-        let rows = fill(&db, job, outcome).await?;
+        let changes = fill(&db, job, outcome).await?;
         if let Some(sender) = parts.extensions.get::<Sender<TranscriptChange>>() {
-            notify(&db, sender, rows).await?;
+            for change in changes {
+                let _ = sender.send(change);
+            }
         }
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn notify(
-    db: &Database,
-    sender: &Sender<TranscriptChange>,
-    mut rows: Vec<Changed>,
-) -> Result<()> {
-    rows.sort_unstable_by_key(|r| r.0);
-    for (id, account, media, status) in rows {
-        let target: Option<(i64, Option<i64>)> = fetch!(
-            db,
-            sqlx::query_as(
-                "SELECT chat_id, message_id FROM media
-                 WHERE account_id = $1 AND id = $2 AND chat_id IS NOT NULL"
-            )
-            .bind(account)
-            .bind(&media),
-            fetch_optional
-        )?;
-        if let Some((chat_id, message_id)) = target {
-            let _ = sender.send(TranscriptChange {
-                account_id: account,
-                chat_id,
-                message_id,
-                media_id: media,
-                transcript_id: id,
-                status,
-            });
-        }
-    }
-    Ok(())
-}
+// The chat and message that own a transcript's media: the current media row,
+// else the newest historical copy, since an edit can replace a message's media
+// while its transcript is still pending.
+const OWNER: &str = "SELECT chat_id, message_id FROM (
+        SELECT chat_id, message_id, 0 AS rank, 0 AS seq FROM media
+        WHERE account_id = $1 AND id = $2 AND chat_id IS NOT NULL
+        UNION ALL
+        SELECT chat_id, message_id, 1 AS rank, id AS seq FROM media_versions
+        WHERE account_id = $1 AND media_id = $2
+    ) AS owner ORDER BY rank, seq DESC LIMIT 1";
+
+const UPDATE: &str = "UPDATE media_transcripts SET
+        status = $1, source = COALESCE(source, $2), error = COALESCE(error, $3),
+        engine_name = COALESCE(engine_name, $4), engine_version = COALESCE(engine_version, $5),
+        text = COALESCE(text, $6), language = COALESCE(language, $7),
+        language_confidence = COALESCE(language_confidence, $8),
+        duration_s = COALESCE(duration_s, $9), confidence = COALESCE(confidence, $10),
+        words = COALESCE(words, $11), segments = COALESCE(segments, $12),
+        models = COALESCE(models, $13), completed_at = COALESCE(completed_at, $14)
+    WHERE job_id = $15 AND status IN ('queued', 'running')
+      AND NOT EXISTS (SELECT 1 FROM media_transcripts
+                      WHERE job_id = $15 AND status IN ('done', 'failed', 'skipped'))
+    RETURNING CAST(id AS BIGINT), CAST(account_id AS BIGINT), media_id, status";
 
 type Changed = (i64, i64, String, String);
 
 // One statement applies the archive-wide replay check and fan-out together.
 // A job can fill several rows that hold it, but never replace recorded fields.
-async fn fill(db: &Database, job: &str, outcome: Outcome) -> Result<Vec<Changed>> {
+// The signal targets are read in the same transaction: if that read fails,
+// nothing commits, so the sender's retry fills and signals again.
+async fn fill(db: &Database, job: &str, outcome: Outcome) -> Result<Vec<TranscriptChange>> {
     let (status, source, error, engine, version, result) = match outcome {
         Outcome::Done {
             source,
@@ -185,37 +179,52 @@ async fn fill(db: &Database, job: &str, outcome: Outcome) -> Result<Vec<Changed>
     let segments = result.map(|r| serde_json::json!(r.segments).to_string());
     let models = result.map(|r| serde_json::json!(r.models).to_string());
     let now = ta_clock::now().naive_utc();
-    Ok(fetch!(
-        db,
-        sqlx::query_as(
-            "UPDATE media_transcripts SET
-            status = $1, source = COALESCE(source, $2), error = COALESCE(error, $3),
-            engine_name = COALESCE(engine_name, $4), engine_version = COALESCE(engine_version, $5),
-            text = COALESCE(text, $6), language = COALESCE(language, $7),
-            language_confidence = COALESCE(language_confidence, $8),
-            duration_s = COALESCE(duration_s, $9), confidence = COALESCE(confidence, $10),
-            words = COALESCE(words, $11), segments = COALESCE(segments, $12),
-            models = COALESCE(models, $13), completed_at = COALESCE(completed_at, $14)
-         WHERE job_id = $15 AND status IN ('queued', 'running')
-           AND NOT EXISTS (SELECT 1 FROM media_transcripts
-                           WHERE job_id = $15 AND status IN ('done', 'failed', 'skipped'))
-         RETURNING CAST(id AS BIGINT), CAST(account_id AS BIGINT), media_id, status"
-        )
-        .bind(status)
-        .bind(source.as_str())
-        .bind(error)
-        .bind(engine)
-        .bind(version)
-        .bind(result.map(|r| &r.text))
-        .bind(result.and_then(|r| r.language.as_deref()))
-        .bind(result.and_then(|r| r.language_confidence))
-        .bind(result.and_then(|r| r.duration_s))
-        .bind(result.and_then(|r| r.confidence))
-        .bind(words)
-        .bind(segments)
-        .bind(models)
-        .bind(ta_db::Stamp(now))
-        .bind(job),
-        fetch_all
-    )?)
+    macro_rules! within {
+        ($pool:expr) => {{
+            let mut tx = $pool.begin().await?;
+            let mut rows: Vec<Changed> = sqlx::query_as(UPDATE)
+                .bind(status)
+                .bind(source.as_str())
+                .bind(error)
+                .bind(engine)
+                .bind(version)
+                .bind(result.map(|r| &r.text))
+                .bind(result.and_then(|r| r.language.as_deref()))
+                .bind(result.and_then(|r| r.language_confidence))
+                .bind(result.and_then(|r| r.duration_s))
+                .bind(result.and_then(|r| r.confidence))
+                .bind(words)
+                .bind(segments)
+                .bind(models)
+                .bind(ta_db::Stamp(now))
+                .bind(job)
+                .fetch_all(&mut *tx)
+                .await?;
+            rows.sort_unstable_by_key(|r| r.0);
+            let mut changes = Vec::new();
+            for (id, account, media, status) in rows {
+                let owner: Option<(i64, Option<i64>)> = sqlx::query_as(OWNER)
+                    .bind(account)
+                    .bind(&media)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                if let Some((chat_id, message_id)) = owner {
+                    changes.push(TranscriptChange {
+                        account_id: account,
+                        chat_id,
+                        message_id,
+                        media_id: media,
+                        transcript_id: id,
+                        status,
+                    });
+                }
+            }
+            tx.commit().await?;
+            changes
+        }};
+    }
+    Ok(match db {
+        Database::Sqlite(pool) => within!(pool),
+        Database::Postgres(pool) => within!(pool),
+    })
 }
