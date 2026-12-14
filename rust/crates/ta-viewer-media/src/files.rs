@@ -174,6 +174,7 @@ fn ranges(value: &str, len: u64) -> std::result::Result<Vec<Range<u64>>, Invalid
         return Err(Malformed("Only support bytes range"));
     }
     let mut result = Vec::new();
+    let mut saw_any = false;
     for part in parts.split(',') {
         let Some((start, end)) = part.split_once('-') else {
             continue;
@@ -184,24 +185,26 @@ fn ranges(value: &str, len: u64) -> std::result::Result<Vec<Range<u64>>, Invalid
                 .ok()
                 .map(|n| len.saturating_sub(n)..len),
             (start, "") => start.parse::<u64>().ok().map(|n| n..len),
-            (start, end) => start
-                .parse::<u64>()
-                .ok()
-                .zip(end.parse::<u64>().ok())
-                .map(|(a, b)| a..b.saturating_add(1).min(len)),
+            (start, end) => match (start.parse::<u64>().ok(), end.parse::<u64>().ok()) {
+                (Some(a), Some(b)) if a > b => {
+                    return Err(Malformed("Range header: start must be less than end"));
+                }
+                (Some(a), Some(b)) => Some(a..b.saturating_add(1).min(len)),
+                _ => None,
+            },
         };
         if let Some(range) = range {
-            result.push(range);
+            saw_any = true;
+            if range.start < len && !range.is_empty() {
+                result.push(range);
+            }
         }
     }
-    if result.is_empty() {
+    if !saw_any {
         return Err(Malformed("Range header: range must be requested"));
     }
-    if result.iter().any(|range| range.start >= len) {
+    if result.is_empty() {
         return Err(Unsatisfiable);
-    }
-    if result.iter().any(Range::is_empty) {
-        return Err(Malformed("Range header: start must be less than end"));
     }
     result.sort_unstable_by_key(|range| range.start);
     let mut merged: Vec<Range<u64>> = Vec::new();
@@ -266,6 +269,12 @@ pub(super) async fn serve(
     let mut response = Response::builder()
         .header(CACHE_CONTROL, cache)
         .header(ETAG, &etag);
+    if validators_match(headers, &etag, &modified) {
+        return response
+            .status(StatusCode::NOT_MODIFIED)
+            .body(Body::empty())
+            .map_err(|_| no_file());
+    }
     let request_range = headers.get(RANGE).filter(|value| {
         // Match Starlette's limit: ignore excessive range sets and send a full response.
         value.as_bytes().iter().filter(|&&b| b == b',').count() < 100
@@ -320,11 +329,6 @@ pub(super) async fn serve(
             }
             end = format!("\r\n--{boundary}--");
         }
-    } else if validators_match(headers, &etag, &modified) {
-        return response
-            .status(StatusCode::NOT_MODIFIED)
-            .body(Body::empty())
-            .map_err(|_| no_file());
     } else {
         parts.push((String::new(), 0..len))
     }
