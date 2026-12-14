@@ -171,6 +171,51 @@ fn interrupted_batch_and_checkpoint_replay_converge() {
 }
 
 #[test]
+fn refusal_checkpoints_only_the_current_chat_for_the_same_export() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    let options = setup(root);
+    let mut db = MemoryStore::default();
+    import(&mut db, root, &media, &options).unwrap();
+    let path = root.join("result.json");
+    let marker = marker_key(options.account_id);
+    for (completed, started) in [("[]", 4), ("[4]", -5)] {
+        assert!(matches!(
+            import(&mut db, root, &media, &options),
+            Err(Error::AlreadyImported)
+        ));
+        let hash = fingerprint(&mut fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(
+            db.metadata[&marker],
+            format!(
+                r#"{{"fingerprint": "{hash}", "completed": {completed}, "started": {started}}}"#
+            )
+        );
+    }
+    let replay = import(&mut db, root, &media, &options).unwrap();
+    assert_eq!((replay.chats_skipped, replay.chats_imported), (1, 1));
+    assert!(db.metadata[&marker].is_empty());
+
+    // A different export must pass the populated-chat guard again.
+    assert!(matches!(
+        import(&mut db, root, &media, &options),
+        Err(Error::AlreadyImported)
+    ));
+    let previous = db.metadata[&marker].clone();
+    let changed = fs::read_to_string(&path)
+        .unwrap()
+        .replace("Private", "Changed");
+    fs::write(&path, changed).unwrap();
+    assert!(matches!(
+        import(&mut db, root, &media, &options),
+        Err(Error::AlreadyImported)
+    ));
+    assert_ne!(db.metadata[&marker], previous);
+    assert_eq!(db.chats[&key(4)].1.first_name.as_deref(), Some("Private"));
+}
+
+#[test]
 fn fresh_merge_and_incomplete_or_stale_markers() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
@@ -392,7 +437,7 @@ fn fingerprint_hashes_the_whole_file_and_rewinds() {
     let mut file = fs::File::open(&path).unwrap();
     assert_eq!(
         fingerprint(&mut file).unwrap(),
-        "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        "3:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
     assert_eq!(file.stream_position().unwrap(), 0);
     let mut bytes = vec![0; 1024 * 1024 + 1];
@@ -440,6 +485,7 @@ fn overlap_recounts_rows_and_invalid_middle_message_keeps_previous_cursor() {
     for (messages, last, count) in [
         (json!([message(1)]), 1, 1),
         (json!([message(1), {"id":2}, message(3)]), 1, 1),
+        (json!([{"id":4}, message(1), message(2), message(3)]), 3, 3),
         (
             json!([message(1), message(2), message(3), message(3)]),
             3,
@@ -785,4 +831,113 @@ fn recovery_verifies_published_bytes_then_retries_only_the_missing_row() {
     );
     assert!(db.db.media[&(key(-5), 2)][0].reusable(&media));
     assert!(db.db.metadata[&marker_key(2)].is_empty());
+}
+
+#[test]
+fn finished_marker_with_pending_copy_still_restores_removed_or_merged_chats() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    fs::write(
+        root.join("result.json"),
+        r#"{"chats":{"list":[
+        {"id":4,"type":"personal_chat","messages":[{"id":1,"date_unixtime":0,"file":"lost.bin"}]},
+        {"id":5,"type":"personal_chat","messages":[{"id":1,"date_unixtime":0},{"id":2,"date_unixtime":1}]}
+    ]}}"#,
+    )
+    .unwrap();
+    let mut opts = Options {
+        account_id: 2,
+        ..Default::default()
+    };
+    let mut db = Faults::default();
+    import(&mut db, root, &media, &opts).unwrap();
+    let marker: Value = serde_json::from_str(&db.db.metadata[&marker_key(2)]).unwrap();
+    assert_eq!(marker["retry_media"], json!({"4":[1]}));
+    assert_eq!(marker["finished"], true);
+
+    // Unchanged rows: only the pending attachment is retried.
+    let batches = db.batches;
+    db.media_reads.clear();
+    let summary = import(&mut db, root, &media, &opts).unwrap();
+    assert_eq!((summary.chats_skipped, summary.total_messages), (2, 0));
+    assert_eq!(db.media_reads, vec![(key(4), 1)]);
+    assert_eq!(db.batches, batches);
+
+    // Removed rows come back, with or without --merge.
+    for merge in [false, true] {
+        db.db.messages.remove(&key(5));
+        opts.merge = merge;
+        let summary = import(&mut db, root, &media, &opts).unwrap();
+        assert_eq!(db.db.messages[&key(5)].len(), 2);
+        assert_eq!(summary.total_messages, if merge { 3 } else { 2 });
+        let marker: Value = serde_json::from_str(&db.db.metadata[&marker_key(2)]).unwrap();
+        assert_eq!(marker["retry_media"], json!({"4":[1]}));
+    }
+
+    opts.merge = false;
+    fs::write(root.join("lost.bin"), b"found").unwrap();
+    let summary = import(&mut db, root, &media, &opts).unwrap();
+    assert_eq!((summary.total_messages, summary.total_media), (0, 1));
+    assert!(db.db.metadata[&marker_key(2)].is_empty());
+}
+
+#[test]
+fn python_marker_over_one_mib_is_kept_and_grants_no_skip() {
+    use sha2::{Digest, Sha256};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let path = root.join("result.json");
+    let data = format!(
+        r#"{{"padding":"{}","chats":{{"list":[
+        {{"id":101,"type":"personal_chat","messages":[{{"id":1,"date_unixtime":0}}]}},
+        {{"id":5,"type":"private_group","messages":[
+            {{"id":1,"date_unixtime":0}},{{"id":2,"date_unixtime":1}}]}}
+    ]}}}}"#,
+        "x".repeat(1024 * 1024)
+    );
+    fs::write(&path, &data).unwrap();
+    let mut opts = Options {
+        account_id: 2,
+        ..Default::default()
+    };
+    let mut db = MemoryStore::default();
+    import(&mut db, root, root, &opts).unwrap();
+
+    let main = marker_key(2);
+    let full = fingerprint(&mut fs::File::open(&path).unwrap()).unwrap();
+    let scoped = format!("{main}_{full}_0");
+    let legacy = format!(
+        "{}:{}",
+        data.len(),
+        hex::encode(Sha256::digest(&data.as_bytes()[..1024 * 1024]))
+    );
+    let python = json!({"fingerprint":legacy,"completed":[101],"started":-5}).to_string();
+    let progress =
+        |db: &MemoryStore| -> Value { serde_json::from_str(&db.metadata[&scoped]).unwrap() };
+
+    // The legacy digest cannot vouch for chat 101, so it is not skipped.
+    // Each refusal checkpoints beside Python's marker, never over it.
+    db.set_metadata(&main, &python).unwrap();
+    for (completed, started) in [(json!([]), 101), (json!([101]), -5)] {
+        assert!(matches!(
+            import(&mut db, root, root, &opts),
+            Err(Error::AlreadyImported)
+        ));
+        assert_eq!(db.metadata[&main], python);
+        assert_eq!(progress(&db)["completed"], completed);
+        assert_eq!(progress(&db)["started"], started);
+    }
+    let summary = import(&mut db, root, root, &opts).unwrap();
+    assert_eq!((summary.chats_skipped, summary.total_messages), (1, 2));
+    assert!(db.metadata[&main].is_empty() && db.metadata[&scoped].is_empty());
+
+    // --merge finishes in one run and also retires Python's marker.
+    db.set_metadata(&main, &python).unwrap();
+    opts.merge = true;
+    let summary = import(&mut db, root, root, &opts).unwrap();
+    assert_eq!((summary.chats_imported, summary.total_messages), (2, 3));
+    assert!(db.metadata[&main].is_empty() && db.metadata[&scoped].is_empty());
+    assert_eq!(db.messages[&key(101)].len(), 1);
+    assert_eq!(db.messages[&key(-5)].len(), 2);
 }
