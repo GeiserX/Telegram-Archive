@@ -1124,7 +1124,7 @@ async fn listener_times_keep_six_fractional_digits() {
     let at = chrono::DateTime::from_timestamp(1_735_689_600, 123_456_789)
         .unwrap()
         .naive_utc();
-    ta_backup::fix_clock(Some(at));
+    let _clock = ta_backup::fix_clock(at);
     let cfg = config(&[("LISTEN_DELETIONS", "true")]);
     let (mut l, p) = setup(&cfg).await;
     l.apply(
@@ -1137,7 +1137,6 @@ async fn listener_times_keep_six_fractional_digits() {
     )
     .await
     .unwrap();
-    ta_backup::fix_clock(None);
     for q in [
         "SELECT created_at FROM messages WHERE chat_id=7 AND id=2",
         "SELECT deleted_at FROM messages WHERE chat_id=7 AND id=2",
