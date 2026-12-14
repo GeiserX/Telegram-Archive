@@ -64,6 +64,8 @@ const LOOKAHEAD: usize = SCAN_CAP + 1;
 /// instead (`k` also matches the Kelvin sign, `s` the long s). Only true
 /// variants are candidates, so unrelated tags never use up the scan cap.
 /// SQLite reads it as a GLOB pattern, PostgreSQL as a regular expression.
+/// Route validation admits only letters, digits and `_` after `#`, and `$`
+/// before a cashtag. Any other character is still matched literally.
 fn candidate(tag: &str, pg: bool) -> String {
     let mut out = String::from(if pg { "" } else { "*" });
     for c in tag.chars() {
@@ -74,7 +76,15 @@ fn candidate(tag: &str, pg: bool) -> String {
             .flat_map(|range| range.start()..=range.end())
             .collect();
         match (variants.chars().count(), c) {
-            (1, '$') if pg => out.push_str(r"\$"),
+            (1, c) if pg && !c.is_alphanumeric() => {
+                out.push('\\');
+                out.push(c);
+            }
+            (1, '*' | '?' | '[') => {
+                out.push('[');
+                out.push(c);
+                out.push(']');
+            }
             (1, _) => out.push(c),
             _ => {
                 out.push('[');
@@ -288,5 +298,55 @@ impl TagHit {
             "sender_name": self.sender_name, "sender_account_id": self.sender_account_id,
             "chat_ref": self.chat_ref, "chat_title": title, "chat_type": self.chat_type,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::candidate;
+
+    // Each tag matches its own text and nothing a metacharacter could reach.
+    const LITERALS: [(&str, &str, &str); 6] = [
+        ("#a.b", "x #A.B y", "x #axb y"),
+        ("#c++", "x #c++ y", "x #cc y"),
+        ("#x[1]", "x #X[1] y", "x #x1 y"),
+        ("#a*b", "x #a*b y", "x #azzb y"),
+        ("#a?b", "x #a?b y", "x #azb y"),
+        ("$a|b(c)^{2}\\", "$a|b(c)^{2}\\", "$a"),
+    ];
+
+    #[tokio::test]
+    async fn sqlite_pattern_matches_metacharacters_literally() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        for (tag, hit, miss) in LITERALS {
+            let pattern = candidate(tag, false);
+            let glob = |text: &'static str| {
+                let pattern = pattern.clone();
+                let pool = pool.clone();
+                async move {
+                    sqlx::query_scalar::<_, bool>("SELECT $1 GLOB $2")
+                        .bind(text)
+                        .bind(pattern)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap()
+                }
+            };
+            assert!(glob(hit).await, "{tag} {pattern} {hit}");
+            assert!(!glob(miss).await, "{tag} {pattern} {miss}");
+        }
+    }
+
+    #[test]
+    fn postgres_pattern_escapes_every_metacharacter() {
+        assert_eq!(candidate("#a.b", true), r"\#[Aa]\.[Bb]");
+        assert_eq!(candidate("#c++", true), r"\#[Cc]\+\+");
+        assert_eq!(candidate("#x[1]", true), r"\#[Xx]\[1\]");
+        assert_eq!(candidate("$XY", true), r"\$[Xx][Yy]");
+        assert_eq!(
+            candidate("$a|b(c)^{2}\\", true),
+            r"\$[Aa]\|[Bb]\([Cc]\)\^\{2\}\\"
+        );
+        assert_eq!(candidate("#k\u{17f}", true), "\\#[Kk\u{212a}][Ss\u{17f}]");
     }
 }

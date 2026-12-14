@@ -425,6 +425,13 @@ async fn validation_auth_and_redacted_failures() {
         "%23a-b",
         "abc",
         "%23%D9%A1",
+        // Pattern metacharacters never reach the prefilter.
+        "%23a.b",
+        "%23c%2B%2B",
+        "%23x%5B1%5D",
+        "%23a%2Ab",
+        "%23a%3Fb",
+        "%23a%5Cb",
     ] {
         assert_eq!(
             request(&app, &format!("/api/tags/{tag}"), 400).await,
