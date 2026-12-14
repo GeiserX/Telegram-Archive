@@ -1042,3 +1042,35 @@ async fn marked_inline_text_survives_live_capture() {
         "B"
     );
 }
+
+// 9.x writes SQLite times with exactly six fractional digits, and SQLite
+// compares them as text, so a sub-microsecond clock must not leak through.
+#[tokio::test]
+async fn listener_times_keep_six_fractional_digits() {
+    let at = chrono::DateTime::from_timestamp(1_735_689_600, 123_456_789)
+        .unwrap()
+        .naive_utc();
+    ta_backup::fix_clock(Some(at));
+    let cfg = config(&[("LISTEN_DELETIONS", "true")]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(
+        &mut Offline,
+        &batch(vec![
+            new(msg(7, 2, "body")),
+            edit(msg(7, 2, "edited"), 55),
+            delete(&[2]),
+        ]),
+    )
+    .await
+    .unwrap();
+    ta_backup::fix_clock(None);
+    for q in [
+        "SELECT created_at FROM messages WHERE chat_id=7 AND id=2",
+        "SELECT deleted_at FROM messages WHERE chat_id=7 AND id=2",
+        "SELECT created_at FROM chats WHERE id=7",
+        "SELECT MIN(captured_at) FROM message_versions WHERE chat_id=7 AND message_id=2",
+    ] {
+        let text: String = sqlx::query_scalar(q).fetch_one(&p).await.unwrap();
+        assert_eq!(text, "2025-01-01 00:00:00.123456", "{q}");
+    }
+}
