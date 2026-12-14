@@ -2,6 +2,7 @@
 //! inspection never run migrations. Call [Database::migrate] explicitly.
 
 mod connect;
+mod identity;
 mod legacy;
 mod migrate;
 mod schema;
@@ -10,7 +11,7 @@ mod share;
 mod stamp;
 mod viewer;
 
-pub use connect::{connect, postgres_options};
+pub use connect::{connect, postgres_options, read_stamp};
 pub use migrate::{HEAD, migrate};
 pub use schema::Capabilities;
 pub use settings::sqlite_url;

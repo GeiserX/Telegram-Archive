@@ -58,7 +58,7 @@ fn sqlalchemy_socket_url_preserves_role_and_socket() {
 /// sqlite:///name is relative and sqlite:////dir/name is absolute. For a
 /// viewer that must never create a file, specify ?mode=ro.
 pub async fn connect(url: &str) -> Result<Database> {
-    let timeout = std::env::var("DATABASE_TIMEOUT").unwrap_or_default();
+    let timeout = ta_config::environment::var("DATABASE_TIMEOUT").unwrap_or_default();
     with_timeout(url, timeout.trim().parse().unwrap_or(60.0)).await
 }
 
@@ -157,6 +157,50 @@ pub(crate) fn sqlite_target(rest: &str) -> &str {
     rest.strip_prefix("///")
         .or_else(|| rest.strip_prefix("//"))
         .unwrap_or(rest)
+}
+
+fn sqlite_target(rest: &str) -> &str {
+    rest.strip_prefix("///")
+        .or_else(|| rest.strip_prefix("//"))
+        .unwrap_or(rest)
+}
+
+/// Report the Alembic stamp without creating a database or running the
+/// startup migration. Never infer a stamp from an unstamped schema.
+pub async fn read_stamp(url: &str) -> Result<Option<String>> {
+    let seconds = ta_config::environment::var("DATABASE_TIMEOUT").unwrap_or_default();
+    let limit = busy_timeout(seconds.trim().parse().unwrap_or(60.0));
+    tokio::time::timeout(limit, read_stamp_inner(url, limit))
+        .await
+        .map_err(|_| Error::Open)?
+}
+
+async fn read_stamp_inner(url: &str, limit: Duration) -> Result<Option<String>> {
+    match url.split_once(':') {
+        Some(("sqlite" | "sqlite+aiosqlite", rest)) => {
+            let target = sqlite_target(rest);
+            let opts = SqliteConnectOptions::from_str(target)
+                .map_err(|_| Error::InvalidUrl)?
+                .disable_statement_logging()
+                .busy_timeout(limit)
+                .read_only(true)
+                .create_if_missing(false);
+            if !opts.get_filename().is_file() {
+                return Err(Error::Open);
+            }
+            let mut conn = opts.connect().await.map_err(|_| Error::Open)?;
+            Session::Sqlite(&mut conn).stamp().await
+        }
+        Some(("postgres" | "postgresql" | "postgresql+asyncpg" | "postgres+asyncpg", _)) => {
+            let opts = postgres_options(url)?.disable_statement_logging();
+            let mut conn = opts.connect().await.map_err(|_| Error::Open)?;
+            sqlx::query("SET default_transaction_read_only = on")
+                .execute(&mut conn)
+                .await?;
+            Session::Postgres(&mut conn).stamp().await
+        }
+        _ => Err(Error::InvalidUrl),
+    }
 }
 
 #[cfg(test)]

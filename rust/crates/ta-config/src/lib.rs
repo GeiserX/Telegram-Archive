@@ -22,6 +22,7 @@ mod filters;
 mod listener;
 mod media;
 mod services;
+pub mod v10;
 mod viewer;
 
 use std::collections::BTreeSet;
@@ -196,6 +197,9 @@ impl Config {
     /// Read the process environment on every call. Discover the nearest .env
     /// from the working directory once and create storage directories.
     pub fn from_env() -> Result<Self> {
+        if let Some(config) = v10::startup().and_then(v10::Loaded::config) {
+            return Ok(config.clone());
+        }
         let (env, warnings) = Env::process()?;
         Self::parse(&env, true, warnings)
     }
@@ -203,6 +207,9 @@ impl Config {
     /// Resolve process and dotenv settings without preparing capture directories.
     /// The viewer initializes only the storage its selected database needs.
     pub fn viewer_from_env() -> Result<Self> {
+        if let Some(config) = v10::startup().and_then(v10::Loaded::config) {
+            return Ok(config.clone());
+        }
         let (env, warnings) = Env::process()?;
         Self::parse(&env, false, warnings)
     }
