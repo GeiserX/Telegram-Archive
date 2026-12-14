@@ -143,6 +143,18 @@ pub(crate) fn ends_in_file_name(name: &str) -> bool {
     !matches!(last, "" | "." | "..")
 }
 
+pub(crate) const LOCK_NAME: &str = "must not name the session lock file .tg-archive.lock";
+
+// The process lock is `.tg-archive.lock` in the session folder. The store of
+// `x` and of `x.session` is `x`, so either spelling would put the store on
+// the lock file. Compare without case for case-insensitive file systems.
+pub(crate) fn names_lock_file(name: &str) -> bool {
+    let last = name.rsplit(std::path::is_separator).next().unwrap_or("");
+    last.strip_suffix(".session")
+        .unwrap_or(last)
+        .eq_ignore_ascii_case(".tg-archive.lock")
+}
+
 fn absolute(path: impl AsRef<Path>) -> Result<PathBuf> {
     let mut out = PathBuf::new();
     for part in std::env::current_dir()?.join(path).components() {
