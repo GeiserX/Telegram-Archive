@@ -113,7 +113,7 @@ async fn serve(
 fn content_type(path: &FsPath) -> String {
     let mime = match path.extension().and_then(|s| s.to_str()) {
         Some("js") => "text/javascript",
-        Some("ico") => "image/x-icon",
+        Some("ico") => "image/vnd.microsoft.icon",
         Some("md") => "text/markdown",
         _ => mime_guess::from_path(path)
             .first_raw()
