@@ -1,0 +1,1 @@
+- Use UTC timestamps and boolean flags in viewer replies and keep the viewer token digest at revision 044.
