@@ -191,16 +191,33 @@ def exercise(root, scenario, suite, candidate, password, key, seen, passed, verb
                 print(f"callback={scenario.callback} {kind} {method} {path}")
         seen[scenario.callback] = operations
 
-        for case in scenario.steps:
-            try:
-                left = peers[0].step(case)
-                right = peers[1].step(case)
-                if candidate != PYTHON:
-                    left = expected_response(case.method, case.url, left)
-                compare(left, right)
-            except Exception as error:
-                raise AssertionError(f"{case.method} {case.url} ({case.status}) {error}") from error
-            passed.append(case)
+        check(peers, scenario.steps, passed, expected_response if candidate != PYTHON else None)
+
+
+def check(peers, steps, passed, transform=None):
+    """Run every case and report every difference, not just the first."""
+    differences = []
+    for case in steps:
+        try:
+            left = peers[0].step(case)
+            right = peers[1].step(case)
+            if transform is not None:
+                left = transform(case.method, case.url, left)
+            compare(left, right)
+        except Exception as error:
+            differences.append(f"{case.method} {case.url} ({case.status}) {error}")
+            continue
+        passed.append(case)
+    if differences:
+        raise CaseFailures(differences)
+
+
+class CaseFailures(AssertionError):
+    """The cases of one scenario that differ, in order."""
+
+    def __init__(self, differences):
+        super().__init__(f"{len(differences)} cases differ")
+        self.differences = differences
 
 
 # Required fixture/scenario pairs are independent of the runnable suite.
@@ -275,6 +292,11 @@ def run(root, candidate, full, verbose):
                 try:
                     exercise(directory, item, suite, candidate or PYTHON, password, key, seen, passed, verbose, create)
                     completed.add(label)
+                except CaseFailures as error:
+                    failed = len(error.differences)
+                    failures += failed
+                    for difference in error.differences:
+                        print(f"FAIL {label} {difference}", flush=True)
                 except Exception as error:
                     failed = 1
                     failures += 1
