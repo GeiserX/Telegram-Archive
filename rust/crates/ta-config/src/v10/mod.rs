@@ -36,6 +36,8 @@ pub struct Report {
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
     pub rollback: Vec<String>,
+    /// Settings whose value came from a NAME_FILE input, after renames.
+    pub(crate) from_file: std::collections::BTreeSet<String>,
 }
 
 pub struct Loaded {
@@ -72,6 +74,7 @@ impl Loaded {
             warnings: vec![],
             errors: vec![],
             rollback: vec![],
+            from_file: Default::default(),
         };
         if let Some(selection) = self.migration.remove("CHAT_TYPES") {
             // The typed parser uses the empty 9.x spelling internally.
@@ -173,6 +176,7 @@ impl Loaded {
             warnings: vec![],
             errors: vec![],
             rollback: vec![],
+            from_file: Default::default(),
         };
         let mut input = Self::inputs(vars, file, container, &mut report);
         // Private launcher controls come only from the process, never dotenv.
@@ -248,6 +252,7 @@ impl Loaded {
             warnings: vec![],
             errors: vec![],
             rollback: vec![],
+            from_file: Default::default(),
         };
         let mut input = Self::inputs(Self::variables(), file, Self::in_container(), &mut report);
         if let Some(error) = report.errors.into_iter().next() {
@@ -268,7 +273,7 @@ impl Loaded {
             );
             if let Some(skipped) = legacy_dotenv(dirs, Path::new(".env")) {
                 report.warnings.push(format!("Skipped a 9.x checkout file at {}. Use --env-file PATH before the command to select it.",skipped.display()));
-            } else if !Path::new(".env").exists() {
+            } else if !Path::new(".env").exists() && upgrade_hint(&env.0) {
                 report.warnings.push("No local .env found. For a native 9.x upgrade, select the checkout file with --env-file PATH.".to_owned());
             }
         }
@@ -300,6 +305,14 @@ impl Loaded {
         }
         input
     }
+}
+
+// Without a local .env, point at --env-file only when the environment does
+// not already configure the archive in v10 names.
+fn upgrade_hint(vars: &Values) -> bool {
+    let names = || vars.keys().map(|k| k.strip_suffix("_FILE").unwrap_or(k));
+    names().any(|k| registry::lookup(k).is_none() && setting(k).is_some())
+        || !names().any(|k| registry::lookup(k).is_some_and(|s| !s.ignored))
 }
 
 // Look for the old checkout, never read a second file implicitly.
@@ -416,6 +429,7 @@ impl Report {
                     Ok(contents) => {
                         self.values.insert(name.into(), contents);
                         self.sources.insert(name.into(), key.clone());
+                        self.from_file.insert(name.into());
                     }
                     Err(error) => self
                         .errors
@@ -441,6 +455,7 @@ impl Report {
                 continue;
             };
             let source = self.sources.remove(old).unwrap_or_default();
+            let file = self.from_file.remove(old);
             let db = new == "DB_PATH";
             if (db && value.is_empty())
                 || (!db && self.values.get(new).is_some_and(|v| !v.is_empty()))
@@ -456,6 +471,9 @@ impl Report {
                     .into_owned();
             }
             self.values.insert(new.into(), value);
+            if file {
+                self.from_file.insert(new.into());
+            }
             self.sources
                 .insert(new.into(), format!("{old} (renamed, {source})"));
             self.warnings.push(format!(

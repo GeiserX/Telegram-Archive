@@ -62,7 +62,7 @@ impl Report {
                 if value
                     .split(',')
                     .any(|part| part.trim().contains(['\n', '\r']))
-                    && !self.sources.get(name).is_some_and(|s| s.ends_with("_FILE"))
+                    && !self.from_file.contains(name)
                 {
                     self.rollback.push(format!(
                         "Use commas between {name} entries before rolling back to 9.x."
@@ -76,7 +76,8 @@ impl Report {
                 ));
             }
             let clean = value.trim();
-            if (name == "CHAT_TYPES" || name.ends_with("_CHAT_TYPES")) && clean.is_empty() {
+            // An empty per-account value inherits CHAT_TYPES, as in 9.x.
+            if name == "CHAT_TYPES" && clean.is_empty() {
                 self.warnings.push(format!(
                     "{name} selects no types. Write none to make that explicit."
                 ));
@@ -289,13 +290,28 @@ impl Report {
                 "OIDC_CLIENT_SECRET",
                 "OIDC_REDIRECT_URI",
             ];
+            let set = |key: &str| self.values.get(key).is_some_and(|v| !v.trim().is_empty());
+            let missing: Vec<&str> = oidc.into_iter().filter(|key| !set(key)).collect();
             if oidc.iter().any(|key| self.present(key)) {
-                for name in oidc {
-                    if !self.present(name) {
-                        self.errors
-                            .push(format!("Set {name} to complete the OIDC configuration."));
-                    }
+                for name in &missing {
+                    self.errors
+                        .push(format!("Set {name} to complete the OIDC configuration."));
                 }
+            } else if self
+                .values
+                .iter()
+                .any(|(k, v)| k.starts_with("OIDC_") && !v.trim().is_empty())
+            {
+                // As in 9.x, optional OIDC_* settings alone leave SSO off.
+                self.warnings.push(format!(
+                    "OIDC_* is set but incomplete, single sign-on is OFF; missing: {}",
+                    missing.join(", ")
+                ));
+            }
+            if missing.is_empty() && !(set("VIEWER_USERNAME") && set("VIEWER_PASSWORD")) {
+                self.warnings.push(
+                    "OIDC_* is set but single sign-on is OFF: it needs VIEWER_USERNAME and VIEWER_PASSWORD".into(),
+                );
             }
         }
     }
