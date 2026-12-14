@@ -56,7 +56,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake ffmpeg
       - name: Compare rendered thumbnails and exports
         run: |
-          cargo build --manifest-path rust/Cargo.toml --locked --bin generate-dummy-db --bin telegram-archive-viewer
+          cargo build --manifest-path rust/Cargo.toml --locked --bin generate-dummy-db
+          cargo build --manifest-path rust/Cargo.toml --locked -p ta-viewer --features parity-clock --bin telegram-archive-viewer
           work=$(mktemp -d)
           trap 'rm -r -- "$work"' EXIT
           rust/target/debug/generate-dummy-db --data-dir "$work/sample"
