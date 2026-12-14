@@ -61,6 +61,7 @@ jobs:
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked --bin telegram-archive-viewer --features ta-viewer/parity-clock
           uv run --no-sync python -m rust.parity.viewer --binary rust/target/debug/telegram-archive-viewer --full
+          uv run --no-sync python -m rust.parity.viewer.postgres_events --binary rust/target/debug/telegram-archive-viewer
       - name: Replay backup and listener traffic through the Rust writer
         shell: bash
         run: |
