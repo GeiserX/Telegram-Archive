@@ -394,8 +394,11 @@ fn python_decimal_digits_in_numbers_and_chat_ids() {
 #[test]
 fn drive_relative_session_name_stays_in_the_session_folder() {
     let session = Path::new(r"C:\data\session\work");
-    let c = Config::from_map([("SESSION_DIR", r"C:\data\session"), ("SESSION_NAME", "C:work")])
-        .unwrap();
+    let c = Config::from_map([
+        ("SESSION_DIR", r"C:\data\session"),
+        ("SESSION_NAME", "C:work"),
+    ])
+    .unwrap();
     assert_eq!(c.session_path, session);
     assert_eq!(c.accounts[0].session_path, session);
     let c = Config::from_map([
