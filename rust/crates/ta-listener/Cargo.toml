@@ -1,0 +1,34 @@
+[package]
+name = "ta-listener"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+ta-capture = { path = "../ta-capture" }
+ta-media = { path = "../ta-media" }
+ta-assets = { path = "../ta-assets" }
+base64 = "0.22"
+chrono = "0.4"
+hex = "0.4"
+indexmap = "2"
+rand = "0.9"
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "chrono"] }
+ta-backup = { path = "../ta-backup" }
+ta-config = { path = "../ta-config" }
+ta-db = { path = "../ta-db" }
+ta-jobs = { path = "../ta-jobs" }
+ta-notify = { path = "../ta-notify" }
+ta-messages = { path = "../ta-messages" }
+ta-telegram = { path = "../ta-telegram" }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time", "fs"] }
+
+[dev-dependencies]
+grammers-session = { version = "0.12", default-features = false }
+tokio = { version = "1", features = ["test-util"] }
+wiremock = "0.6"

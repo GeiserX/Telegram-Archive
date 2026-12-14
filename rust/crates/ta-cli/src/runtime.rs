@@ -1,0 +1,588 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use crate::{
+    heartbeat,
+    status::zone,
+    storage::{db_error, rows, with_db},
+};
+use async_trait::async_trait;
+use chrono::Utc;
+use std::{
+    num::NonZeroUsize,
+    sync::{Arc, atomic::AtomicBool},
+};
+use ta_command::{Context, Environment, Failure, HandlerResult};
+use ta_config::Config;
+use ta_db::Database;
+use ta_schedule::{
+    cron::Cron,
+    runtime::{
+        self, Account, BackupJobs, Connection, DrainStats, Event, JobError, JobResult, Listener,
+        Settings,
+    },
+};
+use ta_telegram::{Account as Client, Options};
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
+
+mod jobs;
+mod live;
+mod slot;
+
+type Slot = slot::Slot<Client>;
+
+fn options(cfg: &Config, index: usize) -> JobResult<Options> {
+    let account = cfg.account(index).ok_or(JobError)?;
+    let mut opts = Options::new(
+        account
+            .api_id
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or(JobError)?,
+    );
+    opts.device_model.clone_from(&cfg.telegram_device_model);
+    if let Some(proxy) = &cfg.telegram_proxy {
+        opts = opts.with_proxy(proxy).map_err(|_| JobError)?;
+    }
+    Ok(opts)
+}
+
+pub(crate) async fn resume(cfg: &Config, index: usize) -> JobResult<Client> {
+    let account = cfg.account(index).ok_or(JobError)?;
+    Client::resume(
+        &account.session_path,
+        options(cfg, index)?,
+        account.phone.as_deref().ok_or(JobError)?,
+    )
+    .await
+    .map_err(|_| JobError)
+}
+
+pub(crate) async fn check_schema(db: &Database) -> HandlerResult {
+    if db
+        .capabilities()
+        .await
+        .map_err(db_error)?
+        .revision
+        .as_deref()
+        != Some(ta_db::HEAD)
+    {
+        return Err(Failure::failed("Run migrate before starting capture."));
+    }
+    Ok(())
+}
+
+/// Run the same maintenance and reconciliation passes for an authorized
+/// library caller as for a manual backup. The caller owns the connection.
+/// Transcript delivery is best effort, matching the reference library.
+pub async fn backup_account(
+    db: &Database,
+    client: &Client,
+    scope: ta_config::AccountScopedConfig<'_>,
+) -> Result<(), ta_capture::CaptureError> {
+    let config = scope.base;
+    let report = crate::media::sweep(db.clone(), client, scope).await?;
+    if jobs::after_backup(
+        db,
+        config,
+        &Environment::process(),
+        i64::from(report.account_id),
+    )
+    .await
+    .is_err()
+    {
+        eprintln!("Transcription drain failed.");
+    }
+    Ok(())
+}
+
+pub async fn backup(ctx: Context<'_>) -> HandlerResult {
+    with_db(ctx.env, async |db| {
+        check_schema(db).await?;
+        let mut failed = false;
+        for account in &ctx.config.accounts {
+            let i = account.index;
+            let Ok(client) = resume(ctx.config, i).await else {
+                writeln!(ctx.err, "Account {i}: could not resume an authorized Telegram account.")?;
+                failed = true;
+                continue;
+            };
+            let scope = ctx.config.for_account(i).expect("configured index");
+            let result = crate::media::sweep(db.clone(), &client, scope).await;
+            if client.shutdown().await.is_err() {
+                writeln!(ctx.err, "Account {i}: shutdown failed.")?;
+                failed = true;
+            }
+            match result {
+                Ok(r) => {
+                    if jobs::after_backup(db, ctx.config, ctx.env, i64::from(r.account_id)).await.is_err() {
+                        writeln!(ctx.err, "Account {i}: transcription drain failed.")?;
+                    }
+                    writeln!(
+                        ctx.out,
+                        "Account {i}: {} dialogs, {} messages, {} downloads, {} topics, {} unresolved, {} inaccessible.",
+                        r.dialogs, r.messages, r.downloads, r.topics, r.unresolved, r.inaccessible
+                    )?;
+                }
+                Err(e) => {
+                    writeln!(ctx.err, "Account {i}: backup failed: {e}.")?;
+                    failed = true;
+                }
+            }
+        }
+        if failed { Err(Failure::Reported) } else { Ok(()) }
+    })
+    .await
+}
+
+pub async fn schedule(ctx: Context<'_>) -> HandlerResult {
+    let cfg = ctx.config;
+    let cron = Cron::parse(&cfg.listener.schedule, zone(ctx.env)?)
+        .map_err(|e| Failure::Failed(format!("Invalid SCHEDULE: {e}")))?;
+    let settings = Settings {
+        cron,
+        accounts: NonZeroUsize::new(cfg.accounts.len())
+            .ok_or_else(|| Failure::failed("No configured accounts."))?,
+        listener: cfg.listener.enable_listener,
+        fill_gaps: cfg.fill_gaps,
+        drain: runtime::drain_interval(
+            cfg.transcription.enabled,
+            !cfg.transcription.url.is_empty(),
+            cfg.transcription.drain_interval_minutes,
+        ),
+    };
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let shutdown = async {
+        #[cfg(unix)]
+        tokio::select! {
+            _=tokio::signal::ctrl_c()=>(),
+            _=terminate.recv()=>(),
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    with_db(ctx.env, async |db| {
+        check_schema(db).await?;
+        let jobs = Jobs {
+            db,
+            cfg: Arc::new(cfg.clone()),
+            path: heartbeat(ctx.env),
+            env: ctx.env,
+            drain: AsyncMutex::new(None),
+            slots: cfg.accounts.iter().map(|_| Slot::default()).collect(),
+        };
+        runtime::run_forever(&jobs, &settings, Utc::now, shutdown)
+            .await
+            .map_err(|_| {
+                Failure::failed(
+                    "Scheduler startup failed. Check the authorized account and archive.",
+                )
+            })
+    })
+    .await
+}
+
+struct Jobs<'a> {
+    db: &'a Database,
+    cfg: Arc<Config>,
+    path: &'a str,
+    env: &'a Environment,
+    drain: AsyncMutex<Option<jobs::Drain>>,
+    slots: Vec<Slot>,
+}
+
+impl Jobs<'_> {
+    fn slot(&self, i: usize) -> &Slot {
+        &self.slots[i - 1]
+    }
+
+    /// Replace a spent or stopped client under its lock. Join this account's
+    /// listener first: it holds the only other reference, and two clients
+    /// must never run on one session. Never reconnect during a flood wait.
+    async fn reopen(&self, i: usize, client: &mut Option<Arc<Client>>) -> JobResult {
+        let slot = self.slot(i);
+        if slot.flooded() {
+            return Err(JobError);
+        }
+        let _ = slot.close().await;
+        if let Some(old) = slot.release(client)? {
+            // The old pool has quit either way; a failed flush must not keep
+            // the account offline.
+            let _ = old.shutdown().await;
+        }
+        let fresh = resume(&self.cfg, i).await?;
+        slot.install(client, fresh);
+        Ok(())
+    }
+
+    async fn scope(&self, account: Account) -> JobResult<Vec<(i64,)>> {
+        rows!(
+            self.db,
+            fetch_all,
+            "SELECT id FROM chats WHERE account_id=$1 ORDER BY id",
+            i32::try_from(account.id).map_err(|_| JobError)?
+        )
+        .map_err(|_| JobError)
+    }
+}
+
+#[async_trait]
+impl BackupJobs for Jobs<'_> {
+    fn event(&self, event: Event) {
+        eprintln!("Scheduler: {event:?}");
+    }
+
+    async fn heartbeat(&self, seconds: i64) -> JobResult {
+        runtime::write_heartbeat(self.path, seconds)
+    }
+
+    fn connection(&self, i: usize) -> Connection {
+        self.slot(i).connection()
+    }
+
+    async fn connect(&self, i: usize) -> JobResult {
+        let slot = self.slot(i);
+        let mut client = slot.client.lock().await;
+        if client.is_none() {
+            let fresh = resume(&self.cfg, i).await?;
+            slot.install(&mut client, fresh);
+        }
+        Ok(())
+    }
+
+    /// Heal before each sweep and listener restart, like the reference
+    /// scheduler. Only a stopped sender pool is replaced: a transient
+    /// disconnect heals inside the pool, and other errors are not retried.
+    async fn ensure_connected(&self, i: usize) -> JobResult {
+        let slot = self.slot(i);
+        let mut client = slot.client.lock().await;
+        let dead = match client.as_deref() {
+            None => true,
+            Some(_) if slot.flooded() => false,
+            Some(c) => stopped(c).await,
+        };
+        if dead {
+            self.reopen(i, &mut client).await?;
+        }
+        Ok(())
+    }
+
+    async fn resolve_row(&self, i: usize) -> JobResult<i64> {
+        let client = self.slot(i).client.lock().await;
+        let owner = client.as_ref().ok_or(JobError)?.me().id();
+        let cfg = self.cfg.account(i).ok_or(JobError)?;
+        ta_import_store::ensure_account(self.db, owner, i, &cfg.label)
+            .await
+            .map_err(|_| JobError)
+    }
+
+    async fn backup(&self, account: Account) -> JobResult {
+        let i = account.index;
+        let slot = self.slot(i);
+        let mut client = slot.client.lock().await;
+        if slot.flooded() {
+            return Err(JobError);
+        }
+        let mut healed = false;
+        let report = loop {
+            let scope = self.cfg.for_account(i).ok_or(JobError)?;
+            let result =
+                crate::media::sweep(self.db.clone(), client.as_deref().ok_or(JobError)?, scope)
+                    .await;
+            match result {
+                Ok(report) => break report,
+                Err(ta_capture::CaptureError::Flood { seconds }) => {
+                    slot.defer(seconds);
+                    return Err(JobError);
+                }
+                // Retry once, on a fresh client, only when the sender pool
+                // itself stopped mid-sweep. Other failures wait for a tick.
+                Err(ta_capture::CaptureError::Telegram) if !healed => {
+                    if !stopped(client.as_deref().ok_or(JobError)?).await {
+                        return Err(JobError);
+                    }
+                    self.reopen(i, &mut client).await?;
+                    healed = true;
+                }
+                Err(_) => return Err(JobError),
+            }
+        };
+        drop(client);
+        if i64::from(report.account_id) != account.id {
+            return Err(JobError);
+        }
+        if jobs::after_backup(self.db, &self.cfg, self.env, account.id)
+            .await
+            .is_err()
+        {
+            self.event(Event::DrainFailed(i));
+        }
+        Ok(())
+    }
+
+    fn listener(&self, i: usize) -> Listener {
+        self.slot(i).listener()
+    }
+
+    fn listener_retry_at(&self, i: usize) -> Option<tokio::time::Instant> {
+        self.slot(i).retry_at()
+    }
+
+    async fn attach(&self, account: Account) -> JobResult {
+        let i = account.index;
+        let slot = self.slot(i);
+        let mut guard = slot.client.lock().await;
+        if guard.is_none() || slot.flooded() || slot.listener() != Listener::Absent {
+            return Err(JobError);
+        }
+        // The previous listener took this client's only update receiver.
+        // Replace it here, before the watchdog pause, so a restart costs one
+        // connection and a sweep that heals afterwards finds it current.
+        if slot.spent() {
+            self.reopen(i, &mut guard).await?;
+        }
+        let client = guard.as_ref().ok_or(JobError)?.clone();
+        let scope = self.scope(account).await?;
+        let viewer = match self.db {
+            Database::Postgres(_) => ta_listener::RealtimeConfig::default(),
+            // An unparsable VIEWER_PORT turns off only the viewer push: the
+            // empty host makes `with_delivery` report it, and capture starts.
+            Database::Sqlite(_) => {
+                jobs::viewer(&self.cfg, self.env).unwrap_or_else(|_| ta_listener::RealtimeConfig {
+                    viewer_host: String::new(),
+                    ..Default::default()
+                })
+            }
+        };
+        let (stop, rx) = oneshot::channel();
+        let (tx, ready) = oneshot::channel();
+        let listened = Arc::new(AtomicBool::new(false));
+        let task = live::run(
+            self.db.clone(),
+            self.cfg.clone(),
+            client,
+            account,
+            viewer,
+            tx,
+            rx,
+            listened.clone(),
+        );
+        slot.spawn(task, stop, ready, scope, listened)
+    }
+
+    async fn start_listener(&self, account: Account) -> JobResult {
+        let ready = self.slot(account.index).take_ready().ok_or(JobError)?;
+        ready.await.map_err(|_| JobError)
+    }
+
+    async fn reload_tracked_chats(&self, account: Account) -> JobResult {
+        let scope = self.scope(account).await?;
+        // run() borrows the listener exclusively, and a receiver can be
+        // taken only once. Reopen via the watchdog when the scope changes.
+        self.slot(account.index).reload(&scope);
+        Ok(())
+    }
+
+    /// Join the listener only. The client stays for any sweep still using
+    /// it, and the next attach replaces it once that sweep is done.
+    async fn close_listener(&self, i: usize) -> JobResult {
+        self.slot(i).close().await
+    }
+
+    async fn disconnect(&self, i: usize) -> JobResult {
+        let slot = self.slot(i);
+        let mut client = slot.client.lock().await;
+        if let Some(client) = slot.release(&mut client)? {
+            client.shutdown().await.map_err(|_| JobError)?;
+        }
+        Ok(())
+    }
+
+    async fn fill_gaps(&self, account: Account) -> JobResult<u64> {
+        let client = self.slot(account.index).client.lock().await;
+        let scope = self.cfg.for_account(account.index).ok_or(JobError)?;
+        let summary =
+            crate::gaps::scan_account(self.db, client.as_ref().ok_or(JobError)?, scope, None)
+                .await
+                .map_err(|_| JobError)?;
+        Ok(summary.errors as u64)
+    }
+
+    async fn open_drain(&self) -> JobResult {
+        let mut drain = self.drain.lock().await;
+        if drain.is_none() {
+            *drain = Some(jobs::Drain::open(self.db, &self.cfg, self.env)?);
+        }
+        Ok(())
+    }
+
+    async fn drain_if_waiting(&self, account: Account) -> JobResult<DrainStats> {
+        let Ok(mut drain) = self.drain.try_lock() else {
+            return Ok(DrainStats::default());
+        };
+        drain.as_mut().ok_or(JobError)?.tick(account.id).await
+    }
+
+    async fn close_drain(&self) -> JobResult {
+        // The archive pool is shared with capture and closed by with_db.
+        self.drain.lock().await.take();
+        Ok(())
+    }
+}
+
+/// A stopped pool fails every request at once with `Stopped`, so one cheap
+/// read tells it apart from a transient disconnect without waiting.
+async fn stopped(client: &Client) -> bool {
+    matches!(
+        client
+            .backup()
+            .with_retry(ta_telegram::Retry::ONCE)
+            .dialog_filters()
+            .await,
+        Err(ta_telegram::Error::Stopped)
+    )
+}
+
+fn show_qr(uri: &str) -> bool {
+    use std::io::{IsTerminal, Write};
+    let mut terminal = std::io::stdout().lock();
+    if !terminal.is_terminal() {
+        return false;
+    }
+    let Ok(code) = qrcode::QrCode::new(uri.as_bytes()) else {
+        return false;
+    };
+    // A fixed light background keeps the quiet zone visible on dark terminals.
+    let image = code
+        .render::<qrcode::render::unicode::Dense1x2>()
+        .quiet_zone(true)
+        .module_dimensions(1, 1)
+        .build();
+    for row in image.lines() {
+        if writeln!(terminal, "\x1b[30;47m{row}\x1b[0m").is_err() {
+            return false;
+        }
+    }
+    terminal.flush().is_ok()
+}
+
+pub async fn auth(ctx: Context<'_>, qr: bool) -> HandlerResult {
+    for account in &ctx.config.accounts {
+        let index = account.index;
+        let failed = || {
+            Failure::Failed(format!(
+                "Authorization failed for account {index}. Check settings and use a new session directory."
+            ))
+        };
+        let opts = options(ctx.config, index).map_err(|_| failed())?;
+        let phone = account.phone.as_deref().ok_or_else(failed)?;
+        let hash = account.api_hash.as_deref().ok_or_else(failed)?;
+        writeln!(ctx.err, "Authorizing account {index}.")?;
+        let prompt = |prompt| async move {
+            let label = match prompt {
+                ta_telegram::Prompt::Code => "Login code: ",
+                ta_telegram::Prompt::Password => "Two-step password: ",
+            };
+            tokio::task::spawn_blocking(move || rpassword::prompt_password(label))
+                .await
+                .ok()?
+                .ok()
+                .filter(|v| !v.is_empty())
+        };
+        let client = if qr {
+            writeln!(
+                ctx.err,
+                "Scan the QR code in Telegram under Settings > Devices."
+            )?;
+            Client::authorize_new_qr(&account.session_path, opts, phone, hash, show_qr, prompt)
+                .await
+        } else {
+            Client::authorize_new(&account.session_path, opts, phone, hash, prompt).await
+        }
+        .map_err(|error| match error {
+            ta_telegram::Error::CodeExpired => {
+                Failure::failed("Login code expired. Retry auth with just this account and an unused session name.")
+            }
+            ta_telegram::Error::QrExpired => {
+                Failure::failed("QR code expired. Retry auth --qr with just this account and an unused session name.")
+            }
+            _ => failed(),
+        })?;
+        client
+            .shutdown()
+            .await
+            .map_err(|_| Failure::failed("Telegram shutdown failed."))?;
+        writeln!(ctx.out, "Account {index} authorized.")?;
+    }
+    Ok(())
+}
+
+/// Run one listener per configured account, without scheduling a history sweep.
+pub async fn standalone(ctx: Context<'_>) -> HandlerResult {
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let stop = async {
+        #[cfg(unix)]
+        tokio::select! { _=tokio::signal::ctrl_c()=>(), _=term.recv()=>() }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    with_db(ctx.env, async |db| {
+        check_schema(db).await?;
+        let jobs = Jobs {
+            db,
+            env: ctx.env,
+            drain: AsyncMutex::new(None),
+            cfg: Arc::new(ctx.config.clone()),
+            path: heartbeat(ctx.env),
+            slots: ctx
+                .config
+                .accounts
+                .iter()
+                .map(|_| Slot::default())
+                .collect(),
+        };
+        let mut running = Vec::new();
+        for cfg in &ctx.config.accounts {
+            let index = cfg.index;
+            let opened = async {
+                jobs.connect(index).await?;
+                let account = Account {
+                    index,
+                    id: jobs.resolve_row(index).await?,
+                };
+                jobs.attach(account).await?;
+                jobs.start_listener(account).await
+            }
+            .await;
+            if opened.is_ok() {
+                running.push(index);
+            } else {
+                eprintln!("Account {index}: listener failed to start.");
+                let _ = jobs.close_listener(index).await;
+                let _ = jobs.disconnect(index).await;
+            }
+        }
+        if running.is_empty() {
+            return Err(Failure::failed("No configured listener started."));
+        }
+        let ended = async {
+            while running
+                .iter()
+                .all(|&i| jobs.listener(i) == Listener::Running)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        };
+        tokio::select! {_=stop=>(),_=ended=>()}
+        let mut failed = false;
+        for index in running {
+            failed |= jobs.close_listener(index).await.is_err();
+        }
+        if failed {
+            Err(Failure::failed("A listener stopped unexpectedly."))
+        } else {
+            Ok(())
+        }
+    })
+    .await
+}

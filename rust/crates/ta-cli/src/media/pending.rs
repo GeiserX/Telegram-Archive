@@ -1,0 +1,907 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The retry queue is the archive itself. No transaction spans an RPC, and
+//! nothing is charged until a lookup is definitive or a transfer has failed.
+use super::{
+    Account, AccountScopedConfig, BTreeMap, Database, Error, Ids, PeerId, Reader, Source, e, rows,
+    t,
+};
+use chrono::{DateTime, NaiveDateTime};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{io, path::Path, time::Duration};
+use ta_backup::Error as ArchiveError;
+use ta_capture::{Attachment, CaptureError};
+use ta_config::{Config, MediaConfig};
+use ta_media::download::{self, DeclaredSize, DownloadOutcome, StoredFile};
+use ta_telegram::{Download, DownloadOptions, FileOutcome, Options, Parallel, Retry};
+use tokio::sync::oneshot;
+
+#[cfg(test)]
+mod tests;
+
+const LIMIT: usize = 1000;
+
+struct Item {
+    id: String,
+    chat: i64,
+    message: i32,
+    kind: String,
+    attempts: i32,
+    file: Option<String>,
+    name: Option<String>,
+    path: Option<String>,
+    hash: Option<String>,
+}
+
+#[derive(Default)]
+struct Report {
+    oversize: usize,
+    filtered: usize,
+    cleared: usize,
+    capped: usize,
+    downloaded: usize,
+    skipped: usize,
+    failed: usize,
+    twins: u64,
+}
+
+struct Pass<'a> {
+    db: &'a Database,
+    account: i32,
+    cfg: &'a Config,
+    skip: &'a Ids,
+}
+
+type Fields = (
+    String,
+    Option<i64>,
+    Option<i64>,
+    String,
+    i32,
+    i32,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn filtered(cfg: &MediaConfig, kind: &str, mime: Option<&str>, name: Option<&str>) -> bool {
+    !cfg.should_download_media_type(Some(kind))
+        || (kind == "document"
+            && (mime.is_some() || name.is_some())
+            && !cfg.document_mime_allowed(mime, name))
+}
+
+impl Pass<'_> {
+    // Walk by stable row ID, retaining only the 1,000 least tried candidates.
+    // The SQL limit bounds one page, never the number of rows reclassified.
+    async fn queue(&self, report: &mut Report) -> ta_backup::Result<Vec<Item>> {
+        let mut work = BTreeMap::new();
+        let mut cursor = String::new();
+        let cfg = &self.cfg.media;
+        loop {
+            let page: Vec<Fields> = rows!(self.db, fetch_all,
+                "SELECT id,chat_id,message_id,type,downloaded,download_attempts,skip_reason,
+                 mime_type,file_name,file_size,telegram_file_id,file_path,content_hash FROM media
+                 WHERE account_id=$1 AND id>$2 AND type IS NOT NULL
+                 AND (downloaded=0 OR skip_reason IN ('oversize','filtered')) ORDER BY id LIMIT 512",
+                self.account, &cursor)?;
+            let Some(last) = page.last() else { break };
+            cursor.clone_from(&last.0);
+            for (
+                id,
+                chat,
+                message,
+                kind,
+                saved,
+                attempts,
+                reason,
+                mime,
+                name,
+                size,
+                file,
+                path,
+                hash,
+            ) in page
+            {
+                if ta_messages::METADATA_ONLY_MEDIA_TYPES.contains(&kind.as_str()) {
+                    continue;
+                }
+                let over = size.is_some_and(|n| n > cfg.get_max_media_size_bytes());
+                let declined = chat.is_some_and(|c| self.skip.contains(&c))
+                    || filtered(cfg, &kind, mime.as_deref(), name.as_deref());
+                let old = reason.as_deref();
+                let new = match old {
+                    Some("oversize" | "filtered") | None if saved != 0 => None,
+                    Some("filtered") if declined => old,
+                    Some("oversize" | "filtered") | None if over => Some("oversize"),
+                    Some("oversize" | "filtered") | None if declined => Some("filtered"),
+                    Some("oversize" | "filtered") => None,
+                    _ => old,
+                };
+                if old != new {
+                    let changed = execute!(self.db,
+                        "UPDATE media SET skip_reason=$3 WHERE account_id=$1 AND id=$2
+                         AND downloaded=$4 AND skip_reason IS NOT DISTINCT FROM $5 AND type=$6
+                         AND chat_id IS NOT DISTINCT FROM $7 AND file_name IS NOT DISTINCT FROM $8
+                         AND mime_type IS NOT DISTINCT FROM $9 AND file_size IS NOT DISTINCT FROM $10",
+                        self.account, &id, new, saved, old, &kind, chat, &name, &mime, size)?;
+                    if changed == 0 {
+                        continue;
+                    }
+                    report.cleared += usize::from(old.is_some());
+                    report.oversize += usize::from(new == Some("oversize"));
+                    report.filtered += usize::from(new == Some("filtered"));
+                }
+                if saved != 0 || new.is_some() {
+                    continue;
+                }
+                if i64::from(attempts) >= cfg.max_media_download_attempts {
+                    report.capped += 1;
+                    continue;
+                }
+                let (Some(chat), Some(message)) = (
+                    chat.filter(|&c| c != 0),
+                    message
+                        .and_then(|m| i32::try_from(m).ok())
+                        .filter(|&i| i > 0),
+                ) else {
+                    continue;
+                };
+                work.insert(
+                    (attempts, id.clone()),
+                    Item {
+                        id,
+                        chat,
+                        message,
+                        kind,
+                        attempts,
+                        file,
+                        name,
+                        path,
+                        hash,
+                    },
+                );
+                if work.len() > LIMIT {
+                    work.pop_last();
+                }
+            }
+        }
+        Ok(work.into_values().collect())
+    }
+
+    async fn charge(&self, row: &Item) -> ta_backup::Result<()> {
+        execute!(
+            self.db,
+            "UPDATE media SET download_attempts=download_attempts+1
+             WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND id=$4
+             AND downloaded=0 AND skip_reason IS NULL AND download_attempts=$5
+             AND telegram_file_id IS NOT DISTINCT FROM $6 AND download_attempts<2147483647",
+            self.account,
+            row.chat,
+            i64::from(row.message),
+            &row.id,
+            row.attempts,
+            &row.file
+        )?;
+        Ok(())
+    }
+}
+
+fn stop(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Stopped
+            | Error::Cancelled
+            | Error::Flood { .. }
+            | Error::WrongAccount
+            | Error::Unauthorized
+            | Error::Store
+    )
+}
+
+trait Transfer: Source {
+    async fn save(
+        &self,
+        file: &Download,
+        path: &Path,
+        options: &DownloadOptions<'_>,
+    ) -> ta_telegram::Result<FileOutcome>;
+}
+
+impl Transfer for Reader<'_> {
+    async fn save(
+        &self,
+        file: &Download,
+        path: &Path,
+        options: &DownloadOptions<'_>,
+    ) -> ta_telegram::Result<FileOutcome> {
+        self.source.download_with(file, path, options).await
+    }
+}
+
+struct Live {
+    file: Attachment,
+    name: String,
+    mime: String,
+    size: i64,
+    width: Option<i32>,
+    height: Option<i32>,
+    duration: Option<i32>,
+    reason: Option<&'static str>,
+}
+
+fn youtube(media: &e::MessageMedia) -> bool {
+    matches!(media, e::MessageMedia::WebPage(w) if matches!(&w.webpage, e::WebPage::Page(p)
+        if p.document.is_some() && ta_messages::is_youtube_url(&p.url)))
+}
+
+// Use the capture mapper for TL classification and rendition selection. Its
+// normal admission gates discard declined files, so apply them here after
+// extracting identity and metadata, including on old identity-only rows.
+fn observe(
+    scope: &AccountScopedConfig<'_>,
+    cfg: &MediaConfig,
+    row: &Item,
+    m: &t::Message,
+) -> Option<Live> {
+    let mapped = ta_capture::convert(
+        e::Message::Message(m.clone()),
+        &ta_capture::Names::new(),
+        scope,
+        0,
+        row.chat,
+    )
+    .ok()??;
+    let mut file = mapped.file?;
+    if file.id == 0 {
+        return None;
+    }
+    let doc = mapped.message.document?;
+    let size = i64::try_from(doc.size).ok()?;
+    let kind = file.kind;
+    file.download.max_bytes = cfg.get_max_media_size_bytes() as u64;
+    let reason = if filtered(cfg, kind, Some(&doc.mime_type), Some(&doc.name)) {
+        Some("filtered")
+    } else if size > cfg.get_max_media_size_bytes() {
+        Some("oversize")
+    } else {
+        None
+    };
+    let id = file.id.to_string();
+    let name = if doc.name.is_empty() {
+        ta_messages::fallback_media_filename(Some(&id), kind, Some(&doc.mime_type), None)
+    } else {
+        ta_messages::try_build_media_filename(
+            &id,
+            &doc.name,
+            cfg.max_filename_bytes.max(0) as usize,
+        )
+        .ok()?
+    };
+    let (photo, document) = match m.media.as_ref()? {
+        e::MessageMedia::Photo(p) => (p.photo.as_ref(), None),
+        e::MessageMedia::Document(d) => (None, d.document.as_ref()),
+        e::MessageMedia::WebPage(w) => {
+            let e::WebPage::Page(p) = &w.webpage else {
+                return None;
+            };
+            (p.photo.as_ref(), p.document.as_ref())
+        }
+        _ => return None,
+    };
+    let mut dimensions = None;
+    let mut duration = None;
+    if let Some(e::Photo::Photo(p)) = photo {
+        dimensions = p.sizes.iter().find_map(|s| match s {
+            e::PhotoSize::Size(v) if i64::from(v.size) == size => Some((v.w, v.h)),
+            e::PhotoSize::Progressive(v) if i64::from(*v.sizes.iter().max()?) == size => {
+                Some((v.w, v.h))
+            }
+            _ => None,
+        });
+    } else if let Some(e::Document::Document(d)) = document {
+        for attr in &d.attributes {
+            match attr {
+                e::DocumentAttribute::Audio(a) => duration = Some(a.duration),
+                e::DocumentAttribute::Video(v) => {
+                    dimensions = Some((v.w, v.h));
+                    duration = Some(v.duration.round_ties_even() as i32);
+                }
+                e::DocumentAttribute::ImageSize(i) => dimensions = Some((i.w, i.h)),
+                _ => {}
+            }
+        }
+    }
+    let (width, height) = dimensions.unzip();
+    Some(Live {
+        file,
+        name,
+        mime: doc.mime_type,
+        size,
+        width,
+        height,
+        duration,
+        reason,
+    })
+}
+
+type Caption = (
+    Option<String>,
+    NaiveDateTime,
+    Option<NaiveDateTime>,
+    Option<i32>,
+    Option<String>,
+);
+
+fn entities(message: &t::Message) -> Value {
+    use ta_telegram::tl::Serializable;
+    let input = message
+        .entities
+        .iter()
+        .flatten()
+        .map(|entity| {
+            use e::MessageEntity::*;
+            let bytes = entity.to_bytes();
+            let mut kind =
+                ta_telegram::tl::name_for_id(u32::from_le_bytes(bytes[..4].try_into().unwrap()))
+                    .to_owned();
+            if let Some(first) = kind.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            let mut data = json!({"_":kind,"offset":entity.offset(),"length":entity.length()});
+            match entity {
+                Pre(a) => data["language"] = json!(a.language),
+                TextUrl(a) => data["url"] = json!(a.url),
+                MentionName(a) => data["user_id"] = a.user_id.into(),
+                CustomEmoji(a) => data["document_id"] = a.document_id.into(),
+                Blockquote(a) => data["collapsed"] = a.collapsed.into(),
+                _ => {}
+            }
+            data
+        })
+        .collect();
+    json!(ta_messages::serialize_message_entities(&Value::Array(
+        input
+    )))
+}
+
+impl Pass<'_> {
+    // Same lock order as capture. Commit the old caption, media version and
+    // empty new current row together, before touching the network or filesystem.
+    async fn replace(
+        &self,
+        row: &mut Item,
+        stored: &str,
+        m: &t::Message,
+        live: &Live,
+    ) -> ta_backup::Result<bool> {
+        let Some(edit) = m
+            .edit_date
+            .and_then(|s| DateTime::from_timestamp(s.into(), 0))
+            .map(|t| t.naive_utc())
+        else {
+            return Ok(false);
+        };
+        let (a, c, i) = (self.account, row.chat, i64::from(row.message));
+        let next_file = live.file.id.to_string();
+        let kind = live.file.kind;
+        macro_rules! apply {
+            ($tx:ident) => {{
+                let current: Option<Caption> = sqlx::query_as(
+                    "SELECT text,date,edit_date,edit_hide,raw_data FROM messages
+                     WHERE account_id=$1 AND chat_id=$2 AND id=$3 AND is_deleted=0")
+                    .bind(a).bind(c).bind(i).fetch_optional(&mut *$tx).await?;
+                let Some((text, date, previous, hidden, raw)) = current else { return Ok(false) };
+                if previous.is_some_and(|old| edit < old || (edit == old && m.edit_hide)) {
+                    return Ok(false);
+                }
+                let since = if hidden == Some(1) { date } else { previous.unwrap_or(date) };
+                let mut data: Value = match raw.as_deref() {
+                    None | Some("") => json!({}),
+                    Some(raw) => match serde_json::from_str::<Value>(raw) {
+                        Ok(v) if v.is_object() => v,
+                        _ => return Ok(false),
+                    },
+                };
+                let prefix = format!("{c}_{i}_{kind}_v");
+                let used: Vec<(String,)> = sqlx::query_as(
+                    "SELECT id FROM media WHERE account_id=$1 AND id LIKE $2
+                     UNION ALL SELECT media_id FROM media_versions WHERE account_id=$1 AND media_id LIKE $2")
+                    .bind(a).bind(format!("{prefix}%")).fetch_all(&mut *$tx).await?;
+                let suffix = used.iter().filter_map(|(s,)| s.strip_prefix(&prefix)?.parse::<u64>().ok())
+                    .max().unwrap_or_default().checked_add(1).ok_or(ArchiveError::Invalid)?;
+                let new_id = format!("{prefix}{suffix}");
+                let kept = sqlx::query(
+                    "INSERT INTO media_versions(account_id,chat_id,message_id,media_id,type,telegram_file_id,
+                     file_path,file_name,file_size,mime_type,width,height,duration,content_hash,downloaded,
+                     download_date,skip_reason,first_seen,date,captured_at,source)
+                     SELECT account_id,chat_id,message_id,id,type,$5,file_path,file_name,file_size,mime_type,
+                     width,height,duration,content_hash,downloaded,download_date,skip_reason,created_at,$6,
+                     CURRENT_TIMESTAMP,'backup' FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
+                     AND id=$4 AND downloaded=0 AND telegram_file_id IS NOT DISTINCT FROM $7
+                     AND file_name IS NOT DISTINCT FROM $8 AND download_attempts=$9 AND skip_reason IS NULL
+                     ON CONFLICT(account_id,media_id) DO NOTHING")
+                    .bind(a).bind(c).bind(i).bind(&row.id).bind(stored).bind(since)
+                    .bind(&row.file).bind(&row.name).bind(row.attempts).execute(&mut *$tx).await?;
+                if kept.rows_affected() != 1 { return Ok(false); }
+                let changed = sqlx::query(
+                    "UPDATE media SET id=$5,type=$6,telegram_file_id=$7,file_name=NULL,file_path=NULL,
+                     file_size=NULL,mime_type=NULL,width=NULL,height=NULL,duration=NULL,content_hash=NULL,
+                     download_date=NULL,download_attempts=0,created_at=CURRENT_TIMESTAMP
+                     WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND id=$4 AND downloaded=0
+                     AND telegram_file_id IS NOT DISTINCT FROM $8 AND file_name IS NOT DISTINCT FROM $9
+                     AND download_attempts=$10 AND skip_reason IS NULL")
+                    .bind(a).bind(c).bind(i).bind(&row.id).bind(&new_id).bind(kind).bind(&next_file)
+                    .bind(&row.file).bind(&row.name).bind(row.attempts).execute(&mut *$tx).await?;
+                if changed.rows_affected() != 1 { return Ok(false); }
+                let spans = data.get("entities").filter(|v| v.as_array().is_some_and(|a| !a.is_empty()));
+                let rich = data.get("rich_message").filter(|v| v.is_object());
+                let mut payload = json!({"chat_id":c,"date":since.format("%FT%T%.6f").to_string(),
+                    "message_id":i,"text":text});
+                for salted in [false, true] {
+                    if salted { payload["entities"] = json!(spans); }
+                    payload.sort_all_objects();
+                    let hash = format!("{:x}", Sha256::digest(payload.to_string()));
+                    let inserted = sqlx::query(
+                        "INSERT INTO message_versions(account_id,chat_id,message_id,text,date,change_hash,
+                         source,entities,rich_message) VALUES($1,$2,$3,$4,$5,$6,'backup',$7,$8)
+                         ON CONFLICT(account_id,change_hash) DO NOTHING")
+                        .bind(a).bind(c).bind(i).bind(&text).bind(since).bind(&hash)
+                        .bind(spans.map(Value::to_string)).bind(rich.map(Value::to_string))
+                        .execute(&mut *$tx).await?;
+                    if inserted.rows_affected() != 0 || salted { break; }
+                    let (prior, source): (Option<String>, Option<String>) = sqlx::query_as(
+                        "SELECT entities,source FROM message_versions WHERE account_id=$1 AND change_hash=$2")
+                        .bind(a).bind(&hash).fetch_one(&mut *$tx).await?;
+                    if source.is_none() || prior.and_then(|s| serde_json::from_str::<Value>(&s).ok()).as_ref() == spans {
+                        break;
+                    }
+                }
+                // A partial rich tree must never erase the archived caption.
+                let caption = if m.rich_message.is_some() && m.message.is_empty() {
+                    text.as_deref()
+                } else {
+                    data["entities"] = entities(m);
+                    data.as_object_mut().unwrap().remove("rich_message");
+                    Some(m.message.as_str())
+                };
+                sqlx::query("UPDATE messages SET text=$4,edit_date=$5,edit_hide=$6,raw_data=$7
+                             WHERE account_id=$1 AND chat_id=$2 AND id=$3")
+                    .bind(a).bind(c).bind(i).bind(caption).bind(edit).bind(i32::from(m.edit_hide))
+                    .bind(data.to_string()).execute(&mut *$tx).await?;
+                $tx.commit().await?;
+                row.id = new_id;
+            }};
+        }
+        match self.db {
+            Database::Sqlite(pool) => {
+                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+                apply!(tx);
+            }
+            Database::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+                    .bind(a)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                sqlx::query("SELECT id FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3 FOR UPDATE")
+                    .bind(a).bind(c).bind(i).fetch_optional(&mut *tx).await?;
+                apply!(tx);
+            }
+        }
+        row.attempts = 0;
+        row.file = Some(next_file);
+        row.name = None;
+        row.path = None;
+        row.hash = None;
+        Ok(true)
+    }
+}
+
+fn cdn(scope: &AccountScopedConfig<'_>) -> Option<Options> {
+    let mut opts = Options::new(i32::try_from(scope.account.api_id?).ok()?);
+    opts.device_model
+        .clone_from(&scope.base.telegram_device_model);
+    if let Some(proxy) = &scope.base.telegram_proxy {
+        opts = opts.with_proxy(proxy).ok()?;
+    }
+    Some(opts)
+}
+
+impl Pass<'_> {
+    async fn transfer(
+        &self,
+        source: &impl Transfer,
+        scope: &AccountScopedConfig<'_>,
+        row: &Item,
+        live: &Live,
+        path: &Path,
+    ) -> ta_telegram::Result<()> {
+        let policy = &self.cfg.media;
+        let cdn = cdn(scope);
+        let options = DownloadOptions {
+            cdn: cdn.as_ref(),
+            parallel: policy.parallel_download_enabled.then(|| Parallel {
+                min_bytes: policy.get_parallel_download_min_size_bytes() as u64,
+                requests: policy.parallel_download_connections as usize,
+                part_bytes: policy.get_parallel_download_part_size_bytes() as i32,
+            }),
+        };
+        let mut fresh;
+        let mut request = &live.file.download;
+        for attempt in 1..=3 {
+            let save = source.save(request, path, &options);
+            let result = if policy.download_timeout_seconds > 0 {
+                let limit = Duration::from_secs(policy.download_timeout_seconds as u64);
+                let Ok(result) = tokio::time::timeout(limit, save).await else {
+                    continue;
+                };
+                result
+            } else {
+                save.await
+            };
+            match result {
+                Ok(FileOutcome::Saved { bytes }) if bytes == live.size as u64 => return Ok(()),
+                Err(Error::Size) => continue,
+                Err(Error::RefreshFile) if attempt < 3 => {
+                    let mut reply = tokio::time::timeout(
+                        Duration::from_secs(120),
+                        source.lookup(row.chat, &[row.message]),
+                    )
+                    .await
+                    .map_err(|_| Error::RefreshFile)??;
+                    let m = reply
+                        .remove(&row.message)
+                        .flatten()
+                        .ok_or(Error::RefreshFile)?;
+                    fresh = observe(scope, policy, row, &m).ok_or(Error::RefreshFile)?;
+                    if m.id != row.message
+                        || fresh.file.id != live.file.id
+                        || fresh.file.kind != live.file.kind
+                        || fresh.size != live.size
+                        || fresh.reason.is_some()
+                    {
+                        return Err(Error::RefreshFile);
+                    }
+                    request = &fresh.file.download;
+                }
+                // Exhausted retries with the same confirmed attachment are
+                // a transfer failure. A missing or changed refresh above is not.
+                Err(Error::RefreshFile) => return Err(Error::Size),
+                Err(err) => return Err(err),
+                Ok(_) => return Err(Error::Size),
+            }
+        }
+        Err(Error::Size)
+    }
+
+    // The publisher owns the private directory and can satisfy the request
+    // locally. Dropping the async half closes the channel, aborting publication.
+    async fn publish(
+        &self,
+        source: &impl Transfer,
+        scope: &AccountScopedConfig<'_>,
+        row: &Item,
+        live: &Live,
+    ) -> ta_telegram::Result<StoredFile> {
+        let (send_path, receive_path) = oneshot::channel();
+        let (finish, completion) = oneshot::channel();
+        let db = self.db.clone();
+        let (account, chat) = (i64::from(self.account), row.chat);
+        let root = std::path::absolute(&self.cfg.media_path)?;
+        let deduplicate = self.cfg.deduplicate_media;
+        let mut name = live.name.clone();
+        let size = live.size as u64;
+        let old = row.path.clone();
+        let hash = row.hash.clone().filter(|h| !h.is_empty());
+        let worker = tokio::task::spawn_blocking(move || {
+            use ta_media::layout::{SHARED, broken_shared_link_target, resolve_stored_media_path};
+            if let Some(path) = old
+                .as_deref()
+                .and_then(|p| resolve_stored_media_path(&root, Path::new(p)))
+                && path.parent() == Some(root.join(chat.to_string()).as_path())
+                && broken_shared_link_target(&path, &root.join(SHARED)).is_some()
+                && let Some(original) = path.file_name().and_then(|n| n.to_str())
+            {
+                name = original.to_owned();
+            }
+            let request = download::Download {
+                account_id: account,
+                chat_id: chat,
+                name: &name,
+                declared: DeclaredSize::Document(size),
+                deduplicate,
+            };
+            let outcome = download::store_download(
+                &root,
+                request,
+                |path| {
+                    send_path
+                        .send(path.to_owned())
+                        .map_err(|_| io::ErrorKind::Interrupted)?;
+                    if !matches!(completion.blocking_recv(), Ok(true)) {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    if path.metadata()?.len() != size {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    if let Some(expected) = &hash
+                        && ta_media::atomic::compute_file_hash(path)? != *expected
+                    {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    Ok(None)
+                },
+                |a, digest| {
+                    tokio::runtime::Handle::current()
+                        .block_on(ta_media_db::find_media_by_content_hash(&db, a, digest))
+                        .ok()
+                        .flatten()
+                },
+            );
+            match outcome {
+                Ok(DownloadOutcome::Stored(file))
+                    if file.size == size && (hash.is_none() || file.content_hash == hash) =>
+                {
+                    Ok(file)
+                }
+                _ => Err(Error::Size),
+            }
+        });
+        let result = if let Ok(path) = receive_path.await {
+            self.transfer(source, scope, row, live, &path).await
+        } else {
+            Ok(())
+        };
+        let _ = finish.send(result.is_ok());
+        let published = worker.await.map_err(|_| Error::Stopped)?;
+        result?;
+        published
+    }
+
+    // A concurrent edit may have re-keyed the row during transfer. Only
+    // complete the matching retained version, never recreate the old ID.
+    async fn complete(&self, row: &Item, stored: StoredFile) -> ta_backup::Result<bool> {
+        let path = stored.path.to_str().ok_or(ArchiveError::Storage)?;
+        let name = stored
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or(ArchiveError::Storage)?;
+        macro_rules! finish {
+            ($table:literal, $key:literal) => {
+                execute!(self.db, concat!("UPDATE ", $table,
+                    " SET downloaded=1,download_date=CURRENT_TIMESTAMP,file_path=$6,file_name=$7,
+                     file_size=$8,content_hash=$9,skip_reason=NULL
+                     WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND ", $key, "=$4
+                     AND telegram_file_id=$5 AND downloaded=0 AND skip_reason IS NULL
+                     AND file_path IS NOT DISTINCT FROM $10 AND content_hash IS NOT DISTINCT FROM $11"),
+                    self.account, row.chat, i64::from(row.message), &row.id, &row.file,
+                    path, name, stored.size as i64, &stored.content_hash, &row.path, &row.hash)?
+            };
+        }
+        Ok(finish!("media", "id") == 1 || finish!("media_versions", "media_id") == 1)
+    }
+}
+
+impl Pass<'_> {
+    async fn process(
+        &self,
+        source: &impl Transfer,
+        scope: &AccountScopedConfig<'_>,
+        row: &mut Item,
+        m: &t::Message,
+        report: &mut Report,
+    ) -> Result<(), CaptureError> {
+        let policy = &self.cfg.media;
+        let topic = match &m.reply_to {
+            Some(e::MessageReplyHeader::Header(h)) if h.forum_topic => {
+                h.reply_to_top_id.or(h.reply_to_msg_id).map(i64::from)
+            }
+            _ => None,
+        };
+        if self.cfg.should_skip_topic(row.chat, topic)
+            || (!policy.download_youtube_videos && m.media.as_ref().is_some_and(youtube))
+        {
+            report.skipped += 1;
+            return Ok(());
+        }
+        let Some(live) = observe(scope, policy, row, m) else {
+            self.charge(row).await?;
+            report.skipped += 1;
+            return Ok(());
+        };
+        let file = live.file.id.to_string();
+        let message = i64::from(row.message);
+        type Canonical = (String, i32, Option<String>, Option<String>);
+        let canonical: Option<Canonical> = rows!(self.db,
+            fetch_optional, "SELECT id,downloaded,telegram_file_id,file_name FROM media
+             WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 ORDER BY downloaded DESC,id LIMIT 1",
+            self.account, row.chat, message).map_err(ArchiveError::from)?;
+        let Some((id, saved, current, name)) = canonical else {
+            return Ok(());
+        };
+        if id != row.id {
+            // Only a successful canonical row makes its old pending twin
+            // redundant. Never unlink a file or delete a different attachment.
+            if saved == 1
+                && ta_messages::stored_media_file_id(current.as_deref(), name.as_deref())
+                    .is_none_or(|f| f == file)
+                && row
+                    .file
+                    .as_deref()
+                    .is_none_or(|f| f.is_empty() || f == file)
+            {
+                report.twins += execute!(self.db,
+                    "DELETE FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND id=$4
+                     AND downloaded=0 AND telegram_file_id IS NOT DISTINCT FROM $5
+                     AND EXISTS (SELECT 1 FROM media twin WHERE twin.account_id=$1 AND twin.chat_id=$2
+                         AND twin.message_id=$3 AND twin.id=$6 AND twin.downloaded=1
+                         AND twin.telegram_file_id IS NOT DISTINCT FROM $7)",
+                     self.account, row.chat, message, &row.id, &row.file, id, current)
+                    .map_err(ArchiveError::from)?;
+            }
+            return Ok(());
+        }
+        if saved != 0 || current != row.file || name != row.name {
+            return Ok(());
+        }
+        let preview = row.kind == "webpage" && live.file.kind == "webpage";
+        let stored = ta_messages::stored_media_file_id(current.as_deref(), name.as_deref());
+        // A filename prefix alone is a guess on an unedited message.
+        // Once versioning is required, a failed save always blocks the write.
+        if !preview
+            && let Some(old) = stored.filter(|&f| f != file)
+            && (m.edit_date.is_some() || current.as_deref().is_some_and(|f| !f.is_empty()))
+            && !self.replace(row, old, m, &live).await?
+        {
+            self.charge(row).await?;
+            report.skipped += 1;
+            return Ok(());
+        }
+        let refresh = preview && stored.is_some_and(|old| old != file);
+        let changed = execute!(self.db,
+            "UPDATE media SET type=$5,telegram_file_id=$6,file_name=$7,mime_type=$8,file_size=$9,
+             width=$10,height=$11,duration=$12,skip_reason=$13,
+             file_path=CASE WHEN $14=1 THEN NULL ELSE file_path END,
+             content_hash=CASE WHEN $14=1 THEN NULL ELSE content_hash END
+             WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND id=$4 AND downloaded=0
+             AND skip_reason IS NULL AND download_attempts=$15 AND telegram_file_id IS NOT DISTINCT FROM $16
+             AND file_name IS NOT DISTINCT FROM $17 AND file_path IS NOT DISTINCT FROM $18
+             AND content_hash IS NOT DISTINCT FROM $19",
+            self.account, row.chat, message, &row.id, live.file.kind, &file, &live.name, &live.mime, live.size,
+            live.width, live.height, live.duration, live.reason, i32::from(refresh), row.attempts,
+            &row.file, &row.name, &row.path, &row.hash).map_err(ArchiveError::from)?;
+        if changed == 0 || live.reason.is_some() {
+            report.skipped += 1;
+            return Ok(());
+        }
+        row.file = Some(file);
+        if refresh {
+            row.path = None;
+            row.hash = None;
+        }
+        match self.publish(source, scope, row, &live).await {
+            Ok(stored) => report.downloaded += usize::from(self.complete(row, stored).await?),
+            Err(err) if stop(&err) => return Err(err.into()),
+            Err(Error::RefreshFile) => report.skipped += 1,
+            Err(_) => {
+                self.charge(row).await?;
+                report.failed += 1;
+            }
+        }
+        Ok(())
+    }
+
+    async fn drain(&self, source: &impl Transfer, index: usize) -> Result<Report, CaptureError> {
+        let mut report = Report::default();
+        let mut chats = BTreeMap::<i64, BTreeMap<i32, Vec<Item>>>::new();
+        for row in self.queue(&mut report).await? {
+            chats
+                .entry(row.chat)
+                .or_default()
+                .entry(row.message)
+                .or_default()
+                .push(row);
+        }
+        if report.capped != 0 {
+            eprintln!(
+                "{} media file(s) reached MEDIA_MAX_DOWNLOAD_ATTEMPTS ({}).",
+                report.capped, self.cfg.media.max_media_download_attempts
+            );
+        }
+        if chats.is_empty() {
+            return Ok(report);
+        }
+        // DOWNLOAD_MEDIA controls new capture. Existing failures have their
+        // own retry gate, including the account's normalized skip list.
+        let mut mapping = self.cfg.clone();
+        mapping.media.download_media = true;
+        mapping.media.max_media_size_mb = 0;
+        mapping.media.download_media_types.clear();
+        mapping.media.download_document_mime_types.clear();
+        let mut scope = mapping.for_account(index).ok_or(ArchiveError::Invalid)?;
+        scope.filters.skip_media_chat_ids.clone_from(self.skip);
+        for (chat, mut items) in chats {
+            if self.skip.contains(&chat) {
+                continue;
+            }
+            let ids: Vec<_> = items.keys().copied().collect();
+            for batch in ids.chunks(100) {
+                let replies = match source.lookup(chat, batch).await {
+                    Ok(replies) => replies,
+                    Err(err) if stop(&err) => return Err(err.into()),
+                    Err(_) => {
+                        report.failed += batch.iter().map(|id| items[id].len()).sum::<usize>();
+                        continue;
+                    }
+                };
+                for id in batch {
+                    let Some(reply) = replies.get(id) else {
+                        continue;
+                    };
+                    let mut group = items.remove(id).unwrap_or_default();
+                    // Resolve the lowest pending ID before its twins even
+                    // when another row had fewer attempts.
+                    group.sort_by(|left, right| left.id.cmp(&right.id));
+                    for mut row in group {
+                        match reply {
+                            Some(m)
+                                if m.id != *id
+                                    || PeerId::from(&m.peer_id).bot_api_dialog_id()
+                                        != Some(chat) => {}
+                            Some(m) if m.media.is_some() => {
+                                self.process(source, &scope, &mut row, m, &mut report)
+                                    .await?;
+                            }
+                            _ => {
+                                self.charge(&row).await?;
+                                report.skipped += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+}
+
+pub(super) async fn run(
+    db: &Database,
+    client: &Account,
+    cfg: &Config,
+    index: usize,
+    account: i32,
+    skip: &Ids,
+) -> Result<usize, CaptureError> {
+    let reader = Reader::new(client.backup().with_retry(Retry {
+        retries: 3,
+        max_wait: Duration::from_secs(cfg.media.media_flood_sleep_threshold.max(0) as u64),
+        ..Retry::from_env()
+    }));
+    let pass = Pass {
+        db,
+        account,
+        cfg,
+        skip,
+    };
+    let r = pass.drain(&reader, index).await?;
+    if r.oversize + r.filtered + r.cleared > 0 {
+        eprintln!(
+            "Media skip reasons changed: {} oversize, {} filtered, {} cleared.",
+            r.oversize, r.filtered, r.cleared
+        );
+    }
+    if r.downloaded + r.failed + r.skipped > 0 || r.twins > 0 {
+        eprintln!(
+            "Pending media retry: {} downloaded, {} skipped, {} failed, {} duplicate row(s) removed.",
+            r.downloaded, r.skipped, r.failed, r.twins
+        );
+    }
+    Ok(r.downloaded)
+}
