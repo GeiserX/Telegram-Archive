@@ -14,7 +14,6 @@ macro_rules! fetch {
         }
     };
 }
-pub(crate) use fetch;
 
 #[derive(Default)]
 pub(crate) struct Server {
