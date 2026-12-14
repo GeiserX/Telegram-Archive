@@ -1,6 +1,8 @@
 # Your first backup
 
-This page shows how to follow the first run and how to check that it worked.
+For the [Rust services](docker.md#rust-services), run `backup` once before enabling the scheduler. Check every account's summary for unresolved items, inaccessible chats and failed downloads. Compare a sample of messages and media with the viewer. Use [Rust commands](../reference/cli.md#rust-commands) for statistics, status and media checks.
+
+The following startup sequence and log examples describe the Python images.
 
 ## What the first run does
 

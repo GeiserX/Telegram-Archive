@@ -109,5 +109,5 @@ from the same inputs give byte-identical wheels.
 
 `.github/workflows/wheels.yml` runs these steps on a native runner for each
 target. The Linux x86_64 runner also repeats `disjoint` and `upgrade` with the
-newest published 9.x wheel. It uploads the wheels as run artifacts and
-publishes nothing.
+newest published 9.x wheel. The release workflow publishes `tg-archive`
+through trusted publishing, then the bridge once, for 10.0.0.

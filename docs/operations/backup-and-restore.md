@@ -4,9 +4,15 @@
 
 Telegram Archive has no backup command for the archive itself. The `export` command writes messages to a JSON file. It leaves out media files, the Telegram session and everything the viewer stores, so it is not a backup. A real backup is a copy of the data directory, plus a database dump when you run PostgreSQL.
 
+## Rust storage
+
+In the [Rust Compose example](../getting-started/docker.md#rust-services), the archive is in `./backups` and only the backup mounts `./session-native`. With both services stopped, preserve the database, linked media, hidden files, viewer state and matching configuration together. Protect the account stores separately. Never put them in the viewer's mount or mix them with Telethon files. Follow [Moving to Rust](upgrading.md#moving-to-rust) for a change of runtime, including rollback.
+
 ## Where everything lives
 
-The stock `docker-compose.yml` mounts `./data` into both containers at `/data`. Every file the backup container and the viewer write is under that directory:
+The layout and commands below describe the Python Compose installation.
+
+The stock `docker-compose.yml` mounts `./data` at `/data` for backup and shares only `./data/backups` with the viewer. Include any [separate SQLite directory](../getting-started/docker.md#shared-settings) and its sidecars in the snapshot and restore both services’ access to it. The default layout is shown below.
 
 ```text
 data/

@@ -11,12 +11,10 @@ The archive uses SQLite by default. The database is one file, `/data/backups/tel
 | Setup | Nothing to do | One more container, or an external server |
 | Where the data lives | A file under `./data` | The PostgreSQL server |
 | Backup | Copy the file with both containers stopped | `pg_dump` |
-| Viewer's `/data` mount | Must be read-write | May be `:ro` |
+| Viewer's `/data/backups` mount | Must be read-write | May be `:ro` |
 
 !!! warning "Both containers need the same database settings"
-    The backup and the viewer must resolve to the same database, or the viewer shows no data. The viewer has no `env_file`. It only receives the variables listed in its `environment:` block, which covers `DATABASE_URL`, `DB_TYPE`, `DB_PATH` and the `POSTGRES_*` variables.
-
-    Setting `DATABASE_DIR` or `DATABASE_PATH` only in `.env` is the usual cause. Use `DB_PATH`, which both containers receive. [Run with Docker](../getting-started/docker.md#what-the-stock-compose-file-does) explains why.
+    The stock Compose file passes `DATABASE_URL`, `DB_TYPE`, `DATABASE_PATH`, `DATABASE_DIR`, `DB_PATH` and the `POSTGRES_*` variables to both services. Check older files for missing viewer settings. If SQLite lives outside `/data/backups`, [mount its directory](../getting-started/docker.md#shared-settings) in the viewer too. A healthy viewer can be reading an empty database.
 
 ## How the database location is resolved
 
@@ -61,7 +59,7 @@ The backup image refuses to start with `ERROR: unrecognised database configurati
 
 - The database runs in write-ahead log (WAL) mode with `synchronous=NORMAL`. On a read-only file the app skips WAL and logs a warning.
 - `DATABASE_TIMEOUT` sets how long a connection waits for a lock, in seconds. The default is 60. Invalid, zero or negative values fall back to 60. It has no effect on PostgreSQL. Raise it on slow disks if the logs show `database is locked`.
-- The viewer needs write access to the `/data` mount. It writes to the WAL files, the shared `.push-secret` file for live updates and the thumbnail cache.
+- The viewer needs write access to `/data/backups` and any separate SQLite directory. It writes to the WAL files, the shared `.push-secret` file for live updates and the thumbnail cache.
 - `DB_ECHO=true` logs every SQL statement. Only the literal `true`, in any case, turns it on.
 
 `DATABASE_TIMEOUT` and `DB_ECHO` are not in the viewer's `environment:` block. Add them there if the viewer should use them too.
@@ -107,11 +105,11 @@ docker compose exec telegram-backup alembic current
 - The database user must be allowed to run `CREATE EXTENSION pg_trgm`. The schema needs it.
 - The backup's entrypoint tries to reach the server 30 times, 2 seconds apart. If the server never answers, it exits.
 - Each process keeps a fixed connection pool of 5, plus up to 10 overflow connections. It is not configurable.
-- The viewer's `/data` mount may be read-only, `./data:/data:ro`, because no database files live there.
+- To mount media read-only in the viewer, first create `./data/backups/media` for UID 1000. Keep the thumbnail cache writable if used. Never share the login directory.
 
 ## Migrations
 
-The backup image's entrypoint runs Alembic on every start, except for the `auth` command.
+For Rust, [migrate the copy](../operations/upgrading.md#check-the-copy) with the backup CLI before starting the viewer. The following Alembic instructions apply to Python. The Python backup image's entrypoint runs Alembic on every start except `auth`.
 
 - On SQLite, when the database file does not exist yet, it creates it directly at the newest revision.
 - Some databases have tables but no `alembic_version` table. For these, the entrypoint works out the revision from the tables it finds and records it, up to revision 018. Then it upgrades to the newest revision. Every revision after 018 can run safely on a schema that already has its changes.
