@@ -78,11 +78,11 @@ async fn serve(
         let metadata = file.metadata().await?;
         let size = metadata.len();
         let modified = metadata.modified()?;
-        let seconds = modified
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_secs_f64();
-        let date = httpdate::fmt_http_date(modified);
+        let (seconds, header_time) = match modified.duration_since(UNIX_EPOCH) {
+            Ok(since) => (since.as_secs_f64(), modified),
+            Err(err) => (-err.duration().as_secs_f64(), UNIX_EPOCH),
+        };
+        let date = httpdate::fmt_http_date(header_time);
         // Starlette derives the validator from Python's float repr and byte length.
         let digest = md5::compute(format!("{seconds:?}-{size}"));
         let tag = format!("\"{digest:x}\"");
@@ -147,13 +147,14 @@ fn not_modified(headers: &HeaderMap, tag: &str, date: &str) -> bool {
         })
 }
 
-fn parse_ranges(value: &str, size: u64) -> Result<Vec<Range<u64>>, &'static str> {
+fn parse_ranges(value: &str, size: u64) -> Result<Option<Vec<Range<u64>>>, &'static str> {
     let (unit, value) = value.split_once('=').ok_or("Malformed range header.")?;
     if !unit.trim().eq_ignore_ascii_case("bytes") {
-        return Err("Only support bytes range");
+        // RFC 9110 §14.2: ignore Range headers with unknown units.
+        return Ok(None);
     }
     if value.matches(',').count() >= 100 {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let mut ranges = value
         .split(',')
@@ -188,7 +189,7 @@ fn parse_ranges(value: &str, size: u64) -> Result<Vec<Range<u64>>, &'static str>
             merged.push(range);
         }
     }
-    Ok(merged)
+    Ok(Some(merged))
 }
 
 fn ranged(
@@ -202,27 +203,37 @@ fn ranged(
 ) -> Response {
     let mut builder = Response::builder().header(CONTENT_TYPE, mime);
     let mut ranges = Vec::new();
-    if let Some(value) = headers.get(RANGE)
+    // RFC 9110 §14.2: Range applies only to GET, never to HEAD.
+    if !head
+        && let Some(value) = headers.get(RANGE)
         && headers.get(IF_RANGE).is_none_or(|v| v == tag || v == date)
     {
-        ranges = match parse_ranges(value.to_str().unwrap_or_default(), size) {
+        if let Some(parsed) = match parse_ranges(value.to_str().unwrap_or_default(), size) {
             Ok(ranges) => ranges,
             Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
-        };
-        if ranges.iter().any(|r| r.start >= size) {
-            return (
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                [(CONTENT_RANGE, format!("bytes */{size}"))],
-                "",
-            )
-                .into_response();
-        }
-        if ranges.iter().any(Range::is_empty) {
-            return (
-                StatusCode::BAD_REQUEST,
-                "Range header: start must be less than end",
-            )
-                .into_response();
+        } {
+            if parsed.iter().any(|r| r.start < size && r.is_empty()) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "Range header: start must be less than end",
+                )
+                    .into_response();
+            }
+            if !parsed.is_empty() {
+                let satisfiable: Vec<_> = parsed
+                    .into_iter()
+                    .filter(|r| r.start < size && !r.is_empty())
+                    .collect();
+                if satisfiable.is_empty() {
+                    return (
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        [(CONTENT_RANGE, format!("bytes */{size}"))],
+                        "",
+                    )
+                        .into_response();
+                }
+                ranges = satisfiable;
+            }
         }
     }
     let mut closing = String::new();

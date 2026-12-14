@@ -294,10 +294,7 @@ async fn methods_and_slash_redirects() {
     ] {
         let (parts, body) = request(&app, "GET", path, &[]).await;
         assert_eq!(parts.status, 307);
-        assert_eq!(
-            parts.headers["location"],
-            format!("http://example.invalid{target}")
-        );
+        assert_eq!(parts.headers["location"], target);
         assert!(body.is_empty());
     }
 }
@@ -421,6 +418,11 @@ async fn framework_documents_only_mounted_operations() {
             for path in ["/", "/sw.js", "/api/health"] {
                 assert!(schema["paths"][path]["get"]["operationId"].is_string());
             }
+            let login_req = &schema["paths"]["/api/login"]["post"]["requestBody"];
+            assert_eq!(login_req["required"], true);
+            let props = &login_req["content"]["application/json"]["schema"]["properties"];
+            assert_eq!(props["username"]["type"], "string");
+            assert_eq!(props["password"]["type"], "string");
         } else {
             assert_eq!(parts.headers["content-type"], "text/html; charset=utf-8");
             assert!(!body.is_empty());
@@ -465,4 +467,71 @@ fn invalid_launch_settings_fail_without_disclosing_values() {
             format!("Invalid {key}")
         );
     }
+}
+
+#[tokio::test]
+async fn static_assets_follow_rfc9110_ranges_and_handle_pre_epoch_mtime() {
+    let root = fixture();
+    let app = app(ViewerConfig::new(root.path()));
+
+    // Unknown range unit is ignored per RFC 9110 §14.2 -> 200 full asset.
+    let (parts, body) = request(&app, "GET", "/static/sw.js", &[("range", "items=0-0")]).await;
+    assert_eq!(parts.status, 200);
+    assert_eq!(body, &b"0123456789"[..]);
+
+    // HEAD ignores Range per RFC 9110 §14.2 -> 200 with full Content-Length.
+    let (parts, body) = request(&app, "HEAD", "/static/sw.js", &[("range", "bytes=0-0")]).await;
+    assert_eq!(parts.status, 200);
+    assert_eq!(parts.headers["content-length"], "10");
+    assert!(body.is_empty());
+
+    // Mixed satisfiable + unsatisfiable byte-range set returns 206 with the satisfiable member.
+    let (parts, body) = request(
+        &app,
+        "GET",
+        "/static/sw.js",
+        &[("range", "bytes=0-0,20-30")],
+    )
+    .await;
+    assert_eq!(parts.status, 206);
+    assert_eq!(parts.headers["content-range"], "bytes 0-0/10");
+    assert_eq!(body, &b"0"[..]);
+
+    // Unsatisfiable-only range still returns 416.
+    let (parts, _) = request(&app, "GET", "/static/sw.js", &[("range", "bytes=20-30")]).await;
+    assert_eq!(parts.status, 416);
+
+    // Pre-epoch mtime (1969-12-31) serves 200 instead of 500.
+    let old_file = root.path().join("static/old.txt");
+    fs::write(&old_file, b"vintage").unwrap();
+    let f = fs::File::options().write(true).open(&old_file).unwrap();
+    let pre_epoch = std::time::UNIX_EPOCH - std::time::Duration::from_secs(86_400);
+    f.set_modified(pre_epoch).unwrap();
+    let (parts, body) = request(&app, "GET", "/static/old.txt", &[]).await;
+    assert_eq!(parts.status, 200);
+    assert_eq!(body, &b"vintage"[..]);
+}
+
+#[tokio::test]
+async fn probe_accepts_all_sqlite_url_forms_and_mixed_cors_wildcard_disables_credentials() {
+    assert!(DatabaseProbe::from_url("sqlite::memory:").is_ok());
+    assert!(DatabaseProbe::from_url("sqlite+aiosqlite::memory:").is_ok());
+    assert!(DatabaseProbe::from_url("sqlite://relative.db").is_ok());
+    assert!(DatabaseProbe::from_url("sqlite:///relative.db").is_ok());
+
+    let mut cfg = ViewerConfig::new(WEB);
+    cfg.cors_origins = "*, https://allowed.example".into();
+    let (parts, _) = request(
+        &app(cfg),
+        "GET",
+        "/api/health",
+        &[("origin", "https://unlisted.example")],
+    )
+    .await;
+    assert_eq!(parts.headers["access-control-allow-origin"], "*");
+    assert!(
+        !parts
+            .headers
+            .contains_key("access-control-allow-credentials")
+    );
 }
