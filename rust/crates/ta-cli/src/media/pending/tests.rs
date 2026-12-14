@@ -53,6 +53,32 @@ fn document_filter_marks_only_what_the_9x_sql_declines() {
     assert!(!filtered(&cfg.media, "photo", Some("text/plain"), None));
 }
 
+// 9.x runs that check in SQLite, whose LOWER and LIKE fold ASCII only. A
+// KELVIN SIGN (U+212A) lowercases to `k` in Unicode but not there.
+#[test]
+fn document_filter_folds_case_like_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from_map([
+        ("BACKUP_PATH", dir.path().to_str().unwrap()),
+        ("DOWNLOAD_DOCUMENT_MIME_TYPES", "video/x-matroska"),
+    ])
+    .unwrap();
+    assert!(cfg.media.download_document_mime_extensions.contains(".mkv"));
+    for (mime, name, declined) in [
+        (None, Some("FILM.MKV"), false),
+        (None, Some("FILM.M\u{212A}V"), true),
+        (Some("VIDEO/X-MATROSKA"), None, false),
+        (Some("VIDEO/X-MATRO\u{212A}A"), None, true),
+        (Some("VIDEO/X-MATRO\u{212A}A; codecs=x"), None, true),
+    ] {
+        assert_eq!(
+            filtered(&cfg.media, "document", mime, name),
+            declined,
+            "{mime:?} {name:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn filters_precede_limit_and_reclassify_even_capped_and_downloaded_rows() {
     let (dir, db) = fixture().await;
