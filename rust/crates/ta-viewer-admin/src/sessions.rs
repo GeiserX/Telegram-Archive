@@ -125,33 +125,66 @@ pub async fn end_all(
         keep: candidate.map(|key| (key, admin.username.as_str())),
     };
     let mut ended = admin.cached(target);
-    let deleted: Vec<(String, String)> = with_pool!(admin.db, pool, {
-        let mut tx = pool.begin().await?;
-        let deleted: Vec<(String, String)> = sqlx::query_as(
-            "DELETE FROM viewer_sessions
-            WHERE $1 IS NULL OR token <> $1 OR username <> $2 RETURNING token, username",
-        )
-        .bind(candidate)
-        .bind(&admin.username)
-        .fetch_all(&mut *tx)
-        .await?;
-        // Every session ends, the configured master's too, so the channels
-        // stored without a name (theirs, as in 9.x) go as well.
-        let owners = deleted
-            .iter()
-            .map(|(_, name)| name.as_str())
-            .chain(ended.values().map(String::as_str))
-            .chain([""]);
-        ta_db::purge_channels_many(&mut *tx, owners).await?;
-        tx.commit().await?;
-        deleted
-    });
-    let purged: HashSet<String> = deleted
-        .iter()
-        .map(|(_, name)| name)
-        .chain(ended.values())
-        .cloned()
-        .collect();
+    let (deleted, purged, kept): (Vec<(String, String)>, HashSet<String>, bool) =
+        with_pool!(admin.db, pool, {
+            let mut tx = pool.begin().await?;
+            let deleted: Vec<(String, String, String, Option<i32>)> = sqlx::query_as(
+                "DELETE FROM viewer_sessions
+                WHERE $1 IS NULL OR token <> $1 OR username <> $2
+                RETURNING token, username, role, source_token_id",
+            )
+            .bind(candidate)
+            .bind(&admin.username)
+            .fetch_all(&mut *tx)
+            .await?;
+            let kept = match candidate {
+                Some(key) => {
+                    admin
+                        .live
+                        .as_ref()
+                        .is_some_and(|live| live.contains(key, &admin.username))
+                        || sqlx::query_scalar::<_, bool>(
+                            "SELECT EXISTS(SELECT 1 FROM viewer_sessions
+                             WHERE token = $1 AND username = $2)",
+                        )
+                        .bind(key)
+                        .bind(&admin.username)
+                        .fetch_one(&mut *tx)
+                        .await?
+                }
+                None => false,
+            };
+            let mut owners: HashSet<String> = ended.values().cloned().collect();
+            for (_, name, role, source_id) in &deleted {
+                if role == "token" {
+                    if let Some(id) = source_id {
+                        let current: Option<String> = sqlx::query_scalar(concat!(
+                            "SELECT ",
+                            ta_db::share_name!(),
+                            " FROM viewer_tokens WHERE id = $1"
+                        ))
+                        .bind(*id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        owners.extend(current);
+                    }
+                } else {
+                    owners.insert(name.clone());
+                }
+            }
+            // Only purge legacy unnamed 9.x channels (owned by the configured
+            // master) when no master session is kept.
+            if !kept {
+                owners.insert(String::new());
+            }
+            ta_db::purge_channels_many(&mut *tx, &owners).await?;
+            tx.commit().await?;
+            let deleted = deleted
+                .into_iter()
+                .map(|(token, name, _, _)| (token, name))
+                .collect();
+            (deleted, owners, kept)
+        });
     ended.extend(deleted);
     let ended = admin.end_cached(target, ended);
     // A session that lived only in memory and began after the snapshot was
@@ -170,27 +203,6 @@ pub async fn end_all(
         });
     }
     let current_ended = caller.is_some_and(|key| ended.get(key) == Some(&admin.username));
-    let kept = if let Some(key) = candidate {
-        admin
-            .live
-            .as_ref()
-            .is_some_and(|live| live.contains(key, &admin.username))
-            || with_pool!(
-                admin.db,
-                pool,
-                sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM viewer_sessions
-                WHERE token = $1 AND username = $2)"
-                )
-                .bind(key)
-                .bind(&admin.username)
-                .fetch_one(pool)
-                .await
-                .unwrap_or(false)
-            )
-    } else {
-        false
-    };
     let action = if kept {
         "sessions_ended_all:kept_current"
     } else {

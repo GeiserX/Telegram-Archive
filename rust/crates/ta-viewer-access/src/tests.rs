@@ -852,4 +852,92 @@ async fn share_links_with_one_label_lose_push_and_revoking_one_clears_the_name()
     assert_eq!(channels().await, ["https://example.invalid/3"]);
 }
 
+// A stale session of a renamed share link must never delete channels now
+// owned by another principal under its old label, whether the stale session
+// logs out or the renamed link is revoked.
+#[tokio::test]
+async fn stale_renamed_share_session_never_purges_new_owners_channels() {
+    let db = memory().await;
+    execute!(
+        &db,
+        "INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids)
+         VALUES (1,'a','h1','s','operator','[]'), (2,'a','h2','s','operator','[]');
+         INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+         VALUES ('s1','token:a','token',1,unixepoch(),unixepoch()),
+                ('s1-second','token:a','token',1,unixepoch(),unixepoch());
+         UPDATE viewer_tokens SET label='b' WHERE id=1;
+         INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+         VALUES ('https://example.invalid/token2','sample','sample','token:a'),
+                ('https://example.invalid/token1','sample','sample','token:b')"
+    );
+    let remaining = || {
+        let db = &db;
+        async move {
+            let Database::Sqlite(pool) = db else {
+                unreachable!()
+            };
+            sqlx::query_scalar::<_, String>(
+                "SELECT endpoint FROM push_subscriptions ORDER BY endpoint",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap()
+        }
+    };
+    // Path (a): logging out s1 purges token 1's current name (`token:b`) and
+    // leaves token 2's channel under `token:a` intact.
+    end_session(&db, "s1").await.unwrap();
+    assert_eq!(remaining().await, ["https://example.invalid/token2"]);
+    // Path (b): revoking token 1 (with another stale `token:a` session) also
+    // leaves token 2's channel under `token:a` intact.
+    execute!(
+        &db,
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+         VALUES ('https://example.invalid/token1b','sample','sample','token:b')"
+    );
+    revoke_share(&db, 1).await.unwrap();
+    assert_eq!(remaining().await, ["https://example.invalid/token2"]);
+}
+
+// End-all with keep_current=true preserves the kept master's legacy unnamed
+// 9.x channels (username NULL or empty string).
+#[tokio::test]
+async fn end_all_keep_current_preserves_legacy_unnamed_channels() {
+    let db = memory().await;
+    let a = app(&db, config());
+    let master_cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    execute!(
+        &db,
+        "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
+         VALUES ('other-sess','reader','viewer',unixepoch(),unixepoch());
+         INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+         VALUES ('https://example.invalid/null','sample','sample',NULL),
+                ('https://example.invalid/empty','sample','sample',''),
+                ('https://example.invalid/reader','sample','sample','reader')"
+    );
+    request(
+        &a,
+        "/api/admin/sessions/end-all",
+        r#"{"keep_current":true}"#,
+        &[("cookie", &master_cookie)],
+        200,
+    )
+    .await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let left: Vec<String> =
+        sqlx::query_scalar("SELECT endpoint FROM push_subscriptions ORDER BY endpoint")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        left,
+        [
+            "https://example.invalid/empty",
+            "https://example.invalid/null"
+        ]
+    );
+}
+
 mod sso;

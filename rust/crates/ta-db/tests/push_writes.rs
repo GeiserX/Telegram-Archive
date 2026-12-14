@@ -84,21 +84,20 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
 enum Kind {
     Code,
     Text,
+    Delimiter,
     Comment,
 }
 
-/// Whether the `r` at `i` opens a raw string, alone or after a `b`.
-fn raw_start(src: &[u8], i: usize) -> bool {
-    let word = |j: Option<usize>| {
-        j.and_then(|j| src.get(j))
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-    };
-    let before = i.checked_sub(1);
-    !word(before) || (src[i - 1] == b'b' && !word(before.and_then(|j| j.checked_sub(1))))
+/// Whether the byte before `i` is not an identifier character.
+fn prefix_start(src: &[u8], i: usize) -> bool {
+    i.checked_sub(1)
+        .and_then(|j| src.get(j))
+        .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
 }
 
-/// Classify every byte as code, string or character literal text, or
-/// comment. Lifetimes stay code.
+/// Classify every byte as code, string or character literal text, literal
+/// delimiter/prefix (`"`, `#`, `r`, `b`, `c`, `br`, `cr`), or comment.
+/// Lifetimes stay code.
 fn lex(src: &[u8]) -> Vec<Kind> {
     let mut kinds = vec![Kind::Code; src.len()];
     let mut i = 0;
@@ -129,7 +128,31 @@ fn lex(src: &[u8]) -> Vec<Kind> {
                 }
                 Kind::Comment
             }
-            (b'r', b'"' | b'#') if raw_start(src, i) => {
+            (b'b' | b'c', b'r') if prefix_start(src, i) && matches!(at(i + 2), b'"' | b'#') => {
+                let mut j = i + 2;
+                while at(j) == b'#' {
+                    j += 1;
+                }
+                if at(j) != b'"' {
+                    i += 1;
+                    continue;
+                }
+                let hashes = j - (i + 2);
+                let open_end = (j + 1).min(src.len());
+                kinds[start..open_end].fill(Kind::Delimiter);
+                i = open_end;
+                let text_start = i;
+                while i < src.len() && !(src[i] == b'"' && (1..=hashes).all(|k| at(i + k) == b'#'))
+                {
+                    i += 1;
+                }
+                kinds[text_start..i.min(src.len())].fill(Kind::Text);
+                let close_end = (i + 1 + hashes).min(src.len());
+                kinds[i.min(src.len())..close_end].fill(Kind::Delimiter);
+                i = close_end;
+                continue;
+            }
+            (b'r', b'"' | b'#') if prefix_start(src, i) => {
                 let mut j = i + 1;
                 while at(j) == b'#' {
                     j += 1;
@@ -139,21 +162,46 @@ fn lex(src: &[u8]) -> Vec<Kind> {
                     continue;
                 }
                 let hashes = j - i - 1;
-                i = j + 1;
+                let open_end = (j + 1).min(src.len());
+                kinds[start..open_end].fill(Kind::Delimiter);
+                i = open_end;
+                let text_start = i;
                 while i < src.len() && !(src[i] == b'"' && (1..=hashes).all(|k| at(i + k) == b'#'))
                 {
                     i += 1;
                 }
-                i += 1 + hashes;
-                Kind::Text
+                kinds[text_start..i.min(src.len())].fill(Kind::Text);
+                let close_end = (i + 1 + hashes).min(src.len());
+                kinds[i.min(src.len())..close_end].fill(Kind::Delimiter);
+                i = close_end;
+                continue;
             }
-            (b'"', _) => {
-                i += 1;
+            (b'b' | b'c', b'"') if prefix_start(src, i) => {
+                let open_end = (i + 2).min(src.len());
+                kinds[start..open_end].fill(Kind::Delimiter);
+                i = open_end;
+                let text_start = i;
                 while i < src.len() && src[i] != b'"' {
                     i += if src[i] == b'\\' { 2 } else { 1 };
                 }
+                kinds[text_start..i.min(src.len())].fill(Kind::Text);
+                let close_end = (i + 1).min(src.len());
+                kinds[i.min(src.len())..close_end].fill(Kind::Delimiter);
+                i = close_end;
+                continue;
+            }
+            (b'"', _) => {
+                kinds[start] = Kind::Delimiter;
                 i += 1;
-                Kind::Text
+                let text_start = i;
+                while i < src.len() && src[i] != b'"' {
+                    i += if src[i] == b'\\' { 2 } else { 1 };
+                }
+                kinds[text_start..i.min(src.len())].fill(Kind::Text);
+                let close_end = (i + 1).min(src.len());
+                kinds[i.min(src.len())..close_end].fill(Kind::Delimiter);
+                i = close_end;
+                continue;
             }
             (b'\'', b'\\') => {
                 i += 3;
@@ -274,11 +322,15 @@ fn functions(src: &[u8], kinds: &[Kind]) -> Vec<(String, Range<usize>)> {
     out
 }
 
-/// Byte offsets where the table name starts, with comments removed and
-/// whitespace, quotes, commas, `#`, `+` and backslash line breaks ignored.
+/// Byte offsets where the table name starts, with comments, literal
+/// delimiters/prefixes, whitespace, commas, `+` and backslash line breaks
+/// ignored.
 fn mentions(src: &[u8], kinds: &[Kind], skip: &[Range<usize>]) -> Vec<usize> {
     let kept: Vec<(u8, usize)> = (0..src.len())
-        .filter(|&i| kinds[i] != Kind::Comment && !skip.iter().any(|s| s.contains(&i)))
+        .filter(|&i| {
+            !matches!(kinds[i], Kind::Comment | Kind::Delimiter)
+                && !skip.iter().any(|s| s.contains(&i))
+        })
         .filter(|&i| !src[i].is_ascii_whitespace() && !b"\",#+\\".contains(&src[i]))
         .map(|i| (src[i].to_ascii_lowercase(), i))
         .collect();
@@ -364,6 +416,8 @@ const AFTER: &str = "DELETE FROM public.push_subscriptions";
 fn other<'a>(x: &'a str) -> char {
     let b = concat!("DELETE FROM push_", "subscriptions");
     let c = r#"UPDATE Push_Subscriptions SET x = 1"#;
+    let d = concat!(r"push_", r"subscriptions");
+    let e = concat!(r#"push_"#, br"subscriptions");
     '{'
 }
 fn declared();
@@ -386,5 +440,8 @@ fn later() { let _ = "push_subscriptions"; }
                 .map_or_else(String::new, |(name, _)| name.clone())
         })
         .collect();
-    assert_eq!(names, ["writer", "", "other", "other", "later"]);
+    assert_eq!(
+        names,
+        ["writer", "", "other", "other", "other", "other", "later"]
+    );
 }
