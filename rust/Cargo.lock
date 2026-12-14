@@ -4604,6 +4604,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "regex",
+ "regex-syntax",
  "serde_json",
  "sqlx",
  "ta-config",
