@@ -745,14 +745,27 @@ fn regressions() -> Vec<(&'static str, Vec<Op>)> {
     ]
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// Sequences checked at once. Each one hashes passwords on the blocking
+/// pool, so this also bounds the CPU the test takes.
+const AT_ONCE: usize = 2;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_ownership_holds_over_random_sequences() {
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
     let mut runs = tokio::task::JoinSet::new();
-    for (label, ops) in regressions() {
-        runs.spawn(async move { holds(ops, label).await });
-    }
-    for seed in 0..160 {
-        runs.spawn(async move { holds(sequence(seed, 32), &format!("seed {seed}")).await });
+    let sequences = regressions()
+        .into_iter()
+        .map(|(label, ops)| (label.to_owned(), ops))
+        .chain((0..160).map(|seed| (format!("seed {seed}"), sequence(seed, 32))));
+    for (label, ops) in sequences {
+        let slots = slots.clone();
+        runs.spawn(async move {
+            let _slot = slots
+                .acquire_owned()
+                .await
+                .expect("the semaphore stays open");
+            holds(ops, &label).await
+        });
     }
     while let Some(result) = runs.join_next().await {
         if let Err(panic) = result {
