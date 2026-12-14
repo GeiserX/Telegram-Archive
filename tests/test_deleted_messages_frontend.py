@@ -333,12 +333,12 @@ const el = {{
 const markJumpTarget = () => SCROLLED.push(['outline', ...Object.keys(openDeletedMessages.value)])
 const findMessageElement = () => el
 const nextTick = (fn) => Promise.resolve().then(fn)
-const pendingLink = null
+let viewEpoch = 0
 const window = {{ matchMedia: () => ({{ matches: true }}) }}
 """
         return _run_setup_program(
             self.html,
-            (*_FOLD_DECLARATIONS, "const scrollToMessage = (msgId, instant = false) =>"),
+            (*_FOLD_DECLARATIONS, "const scrollToMessage = (msgId, instant = false, hold = false) =>"),
             _FOLD_PRELUDE + prelude,
             f"""scrollToMessage({target})
 setTimeout(() => console.log(JSON.stringify({{ open: Object.keys(openDeletedMessages.value), scrolled: SCROLLED }})), 20)""",
@@ -360,7 +360,7 @@ setTimeout(() => console.log(JSON.stringify({{ open: Object.keys(openDeletedMess
             rows.append(row)
         out = _run_setup_program(
             self.html,
-            (*_FOLD_DECLARATIONS, "const scrollToMessage = (msgId, instant = false) =>"),
+            (*_FOLD_DECLARATIONS, "const scrollToMessage = (msgId, instant = false, hold = false) =>"),
             _FOLD_PRELUDE
             + f"""
 ALBUMS = {{ 77: {json.dumps(rows)} }}
@@ -369,7 +369,7 @@ const markJumpTarget = () => {{}}
 const el = {{ dataset: {{ msgId: '11' }}, querySelector: () => null, scrollIntoView: () => {{}} }}
 const findMessageElement = () => el
 const nextTick = (fn) => Promise.resolve().then(fn)
-const pendingLink = null
+let viewEpoch = 0
 const window = {{ matchMedia: () => ({{ matches: false }}) }}
 """,
             """scrollToMessage(12)

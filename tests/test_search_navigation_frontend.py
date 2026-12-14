@@ -103,6 +103,27 @@ def _functions(html: str, names: tuple[tuple[str, bool], ...]) -> str:
     )
 
 
+def _view_epoch(html: str) -> str:
+    """The template's view epoch: noteViewPick, viewTicket and startViewJump.
+
+    The program declares ``ref``, ``jumpTarget``, ``stopHoldingJumpTarget``,
+    ``heldLink`` and ``holdLink`` itself.
+    """
+    if "const viewTicket = () =>" not in html:
+        # The template before the epoch: its own counters, so a test runs there
+        # and fails on its assertion, not on a missing name.
+        return (
+            "\nlet viewPickSeq = 0;\nlet viewEpoch = 0;\nlet pendingLink = null;\nlet linkPicking = false;\n"
+            + _functions(html, (("noteViewPick", False), ("asLinkPick", False)))
+            + "\n"
+        )
+    return (
+        "\nlet viewEpoch = 0;\nlet jumpPicking = false;\n"
+        + _functions(html, (("noteViewPick", False), ("viewTicket", False), ("startViewJump", False)))
+        + "\n"
+    )
+
+
 def test_chat_search_counter_advances_before_the_page_catches_up() -> None:
     """Fifty-five fast Next clicks end on hit 56, not on whatever page returns first."""
     html = INDEX_HTML.read_text(encoding="utf-8")
@@ -1347,7 +1368,10 @@ const picks = [];
 const toasts = [];
 const showToast = message => toasts.push(message);
 const nextTick = async () => {};
-const asLinkPick = fn => fn();
+const jumpTarget = ref(null);
+const stopHoldingJumpTarget = () => {};
+let heldLink = null;
+const holdLink = () => {};
 const topics = ref([{ id: 3, title: 'Topic' }]);
 const GENERAL_TOPIC_ID = 1;
 const reloadViewAfterFailedJump = async () => assert.fail('no reload');
@@ -1362,10 +1386,11 @@ const resolveChatById = async ref => {
     return { ref, is_forum: ref === 'older' && stage === 'topic' };
 };
 const selectChat = async chat => {
+    noteViewPick();
     picks.push(chat.ref);
     selectedChat.value = chat;
 };
-const selectTopic = async () => { picks.push('topic'); };
+const selectTopic = async () => { noteViewPick(); picks.push('topic'); };
 const fetch = async () => {
     await pause();
     return { ok: true, json: async () => [{ id: 22, reply_to_top_id: 3 }] };
@@ -1377,6 +1402,7 @@ const loadMessagesAroundId = async (id, current) => {
     return true;
 };
 """
+        + _view_epoch(html)
         + _functions(
             html,
             (
@@ -1837,6 +1863,7 @@ def test_selected_chat_hit_reveals_its_transcript(already_loaded: bool) -> None:
             + f"\nconst alreadyLoaded = {str(already_loaded).lower()};\n"
             + """
 let chatVersion = 0;
+let viewEpoch = 0;
 const page = ref(0);
 const loading = ref(false);
 const messagesLoadError = ref(false);
@@ -1927,6 +1954,7 @@ const loadMessagesAroundId = async id => opened.push(['window', id]);
     [
         *((stage, "another chat") for stage in ("chat", "topic", "window", "none")),
         *((stage, "a new search") for stage in ("chat", "topic", "window")),
+        *((stage, "typing") for stage in ("chat", "topic", "window")),
     ],
 )
 def test_tag_jump_yields_to_a_new_view_pick(stage: str, leave: str) -> None:
@@ -1934,6 +1962,9 @@ def test_tag_jump_yields_to_a_new_view_pick(stage: str, leave: str) -> None:
 
     Picking another chat is one such pick. Starting a new search in the chat on
     screen is another: the old jump must not move on and clear that search.
+    Typing that search is one already, before its 300 ms debounce ends: a jump
+    that resolves inside the debounce must not switch the chat and clear the
+    query, or the debounced search finds the view changed and never runs.
     """
     html = INDEX_HTML.read_text(encoding="utf-8")
     _run_node(
@@ -1944,11 +1975,8 @@ const chatSearchListOpen = ref(true);
 const chatSearchOpen = ref(true);
 const messageHighlight = ref(null);
 const jumpTarget = ref(null);
-let viewPickSeq = 0;
-let pendingLink = null;
 let heldLink = null;
 const holdLink = () => {};
-let linkPicking = false;
 const stopHoldingJumpTarget = () => {};
 const location = { href: 'https://example.test/' };
 const views = [];
@@ -1957,7 +1985,6 @@ const topics = ref([{ id: 3 }]);
 const GENERAL_TOPIC_ID = 1;
 const nextTick = async () => {};
 const showToast = message => assert.fail(message);
-const asLinkPick = () => assert.fail('tag results should use a normal view pick');
 const reloadViewAfterFailedJump = async () => assert.fail('no reload');
 let reached;
 let resume;
@@ -1973,23 +2000,34 @@ const fetch = async () => {
     if (stage === 'topic') await pause();
     return { ok: true, json: async () => [{ id: 22, reply_to_top_id: 3 }] };
 };
+// Like the real ones, a pick clears the chat search's query.
 const selectChat = async chat => {
     noteViewPick();
     views.push(chat.ref);
     selectedChat.value = chat;
+    messageSearchQuery.value = '';
     chatSearchHitsSeq++;
 };
 const selectTopic = async (chat, topic) => {
     noteViewPick();
     views.push(topic.id);
+    messageSearchQuery.value = '';
     chatSearchHitsSeq++;
 };
+// The window keeps the pane, but jumps into it only under its epoch.
 const loadMessagesAroundId = async (id, current) => {
+    const epoch = viewEpoch;
     if (stage === 'window') await pause();
     if (current && !current()) return;
+    if (epoch !== viewEpoch) return;
     opened.push(id);
     return true;
 };
+// What typing in the chat search closes over.
+let messageSearchDebounceTimer = null;
+const searchFilteredMessages = async () => assert.fail('no filtered search');
+const clearChatSearchView = async () => assert.fail('no cleared search');
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // What a new text search in the chat on screen closes over.
 let messageSearchNavSeq = 0;
 const messageSearchIndex = ref(0);
@@ -2007,13 +2045,15 @@ const goToSearchResult = async index => { searchJumps.push(index); };
 """
         + _search_predicates(html)
         + "\n"
+        + _view_epoch(html)
         + _functions(
             html,
             (
-                ("noteViewPick", False),
                 ("openNotificationTarget", True),
                 ("openTagResultInChat", True),
                 ("startChatSearch", True),
+                ("searchMessages", True),
+                ("onMessageSearchInput", False),
             ),
         )
         + """
@@ -2031,6 +2071,24 @@ const goToSearchResult = async index => { searchJumps.push(index); };
         waiting,
         jump.then(() => assert.ok(resume, `tag jump never reached the ${stage} pause`)),
     ]);
+    if (leave === 'typing') {
+        // The reader opens the search again and types while the jump waits.
+        const viewsBefore = [...views];
+        const chatBefore = selectedChat.value.ref;
+        messageSearchQuery.value = 'lantern';
+        onMessageSearchInput();
+        resume();
+        await jump;
+        assert.deepEqual(views, viewsBefore, 'the old jump picked a view while the reader typed');
+        assert.equal(selectedChat.value.ref, chatBefore);
+        assert.deepEqual(opened, []);
+        assert.equal(messageSearchQuery.value, 'lantern', 'the old jump cleared what the reader typed');
+        await sleep(350);
+        assert.deepEqual(chatSearchHits.value, [{ id: 5 }], 'the typed search never ran');
+        assert.deepEqual(searchJumps, [0]);
+        completed = true;
+        return;
+    }
     if (leave === 'a new search') {
         const viewsBefore = [...views];
         const chatBefore = selectedChat.value.ref;

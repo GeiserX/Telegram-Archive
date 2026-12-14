@@ -183,10 +183,15 @@ const ref = value => ({ value });
 const messageSearchQuery = ref('');
 const selectedChat = ref({ id: 42 });
 let messageSearchDebounceTimer = null;
+// selectChat and every typed character note a view pick.
+let viewEpoch = 0;
+let jumpPicking = false;
+const noteViewPick = () => { viewEpoch++; };
 let searchCalls = 0;
 const searchMessages = async () => { searchCalls += 1; };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 """,
+            _extract_const_arrow_function(html, "viewTicket", asynchronous=False),
             _extract_const_arrow_function(html, "onMessageSearchInput", asynchronous=False),
             """
 (async () => {
@@ -202,6 +207,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     // not then run the previous chat's query over the new view.
     messageSearchQuery.value = 'holiday';
     onMessageSearchInput();
+    noteViewPick();
     selectedChat.value = { id: 99 };
     messageSearchQuery.value = '';
     await sleep(450);
@@ -398,6 +404,7 @@ const toasts = [];
 const showToast = message => { toasts.push(message); };
 const console = { error: () => {}, log: () => {}, warn: () => {} };
 const fetch = async () => ({ ok: true, json: async () => [{id: 99}] });
+const startViewJump = () => ({ current: () => true, pick: open => open() });
 """,
             _extract_const_arrow_function(html, "resolveChatById", asynchronous=True),
             _extract_const_arrow_function(html, "openNotificationTarget", asynchronous=True),
@@ -667,6 +674,7 @@ const fetch = async url => {
     if (url === '/api/chats/archivedTargetRef') return { ok: true, json: async () => archived };
     return { ok: false, status: 404, json: async () => ({ detail: 'Chat not found' }) };
 };
+const startViewJump = () => ({ current: () => true, pick: open => open() });
 """,
             _extract_const_arrow_function(html, "resolveChatById", asynchronous=True),
             _extract_const_arrow_function(html, "openNotificationTarget", asynchronous=True),
@@ -1696,7 +1704,7 @@ const localStorage = {
 };
 const unsubscribeFromPush = async () => { calls.push('unsubscribeFromPush'); };
 const fetch = async (url) => { calls.push(`fetch:${url}`); return { ok: true }; };
-const holdLink = () => {};
+const noteViewPick = () => {};
 """,
             _extract_const_arrow_function(html, "performLogout", asynchronous=True),
             """

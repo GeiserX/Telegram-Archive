@@ -11861,8 +11861,21 @@
                 // while a bare capture (`const myVersion = chatVersion`) is a passive read
                 // used by background polls so they never cancel a user-initiated action.
                 // This asymmetry is deliberate — polls follow, they don't preempt.
+                // chatVersion guards the pane's messages only: the newest load that
+                // replaced them owns them. viewEpoch (below) guards everything a view
+                // change ends. The two differ on purpose: a forum's topic list or a
+                // chat search with no hits changes the view but keeps the pane, so a
+                // window still loading for that pane may fill it, but may not scroll
+                // or outline it. And one load can replace another (a newer jump
+                // window, a viewer filter rebuild) without the reader changing view.
                 let chatVersion = 0  // Incremented on each selectChat to invalidate stale requests
-                let viewPickSeq = 0  // Updated by noteViewPick when the reader changes views
+                // The one view epoch. Every view change the reader makes moves it
+                // (noteViewPick): a chat or topic pick, close, Back, a chat search
+                // as it is typed, started or cleared, a new jump, sign-out. Every
+                // async view writer captures it when it starts and checks it before
+                // each side effect: picking a chat, clearing a query, scrolling,
+                // outlining, centering. A jump's own picks keep its ticket (viewTicket).
+                let viewEpoch = 0
 
                 // Minimal toast for surfacing background failures that would otherwise be
                 // console-only (and thus invisible to the user, who just sees a stalled UI).
@@ -12644,8 +12657,10 @@
                 const openMessageSearchResult = async (row, externalGuard = null) => {
                     if (!row?.chat?.ref || row.id == null) return
                     const query = searchQuery.value.trim()
-                    const current = () => searchQuery.value.trim() === query && (!externalGuard || externalGuard())
-                    const opened = await openNotificationTarget(row.chat.ref, row.id, current, { guardWindow: true })
+                    const jump = startViewJump()
+                    const current = () => jump.current() && searchQuery.value.trim() === query &&
+                        (!externalGuard || externalGuard())
+                    const opened = await openNotificationTarget(row.chat.ref, row.id, { jump, guard: current })
                     if (!opened || !query || !current()) return
                     if (selectedChat.value?.ref !== row.chat.ref) return
                     // A hit found only in a voice transcript opens that bubble so its
@@ -12861,10 +12876,10 @@
 
                 // v6.2.0: Navigate back from topics view to parent chat list (pops all topic-related entries)
                 const navigateBackToChats = () => {
-                    // Leaving a linked forum's topic list abandons the link, or its
-                    // topic lookup would reopen the topic when it answers, and a
-                    // refresh would reopen a link kept for a retry.
-                    if (heldLink) noteViewPick()
+                    // Leaving a forum's topic list is a view change: a link or a tag
+                    // jump still looking up its topic must not reopen it, and a
+                    // refresh must not reopen a link kept for a retry.
+                    noteViewPick()
                     while (navStack.value.length > 1) {
                         const top = navStack.value[navStack.value.length - 1]
                         if (top.type === 'topics' || (top.type === 'chat' && top.topicId)) {
@@ -14205,15 +14220,17 @@
 
                 // Open what a notification points at, or say so instead of doing nothing.
                 // Returns whether the chat was opened, so the caller can decide to keep a
-                // shared link held and let a refresh retry it. A shared link passes
-                // its guard: the open stops after a wait once the reader has picked
-                // another view, and the picks it makes itself are not the reader's.
-                // A sidebar search also guards the message window because a newer
-                // result can still be resolving its chat while the old window loads.
-                // A link's window survives opening the topic drawer in the same pane.
-                const openNotificationTarget = async (chatRef, messageId, externalGuard = null, { guardWindow = false, pickView = null } = {}) => {
-                    const current = () => !externalGuard || externalGuard()
-                    const pick = pickView || (externalGuard && !guardWindow ? asLinkPick : (open) => open())
+                // shared link held and let a refresh retry it. The open is a jump: it
+                // runs under its ticket (jump, else a new view change) and stops
+                // after any wait once the reader has changed the view. The chat and
+                // topic picks it makes itself keep the ticket. A caller's guard adds
+                // its own condition (a sidebar search: its query is unchanged), and it
+                // also guards the message window. hold keeps the target centered as
+                // late content settles (a shared link).
+                const openNotificationTarget = async (chatRef, messageId, { jump = null, guard = null, hold = false } = {}) => {
+                    const ticket = jump || startViewJump()
+                    const current = () => ticket.current() && (!guard || guard())
+                    const pick = ticket.pick
                     const targetChat = await resolveChatById(chatRef)
                     if (!current()) return false
                     if (!targetChat) {
@@ -14269,8 +14286,9 @@
                     // message is far outside the loaded page. scrollToMessage only
                     // worked for already-rendered rows — fine for a fresh push
                     // notification, silently a no-op for a shared link to history.
-                    if (guardWindow && !current()) return false
-                    const jumped = await loadMessagesAroundId(messageId, guardWindow ? current : null)
+                    // The window takes the epoch from here, which is the jump's.
+                    if (!current()) return false
+                    const jumped = await loadMessagesAroundId(messageId, guard, false, hold)
                     // Once the reader has left, a failed window must not reopen the chat.
                     if (!current()) return false
                     if (jumped === false) await pick(() => reloadViewAfterFailedJump(targetChat))
@@ -14406,35 +14424,52 @@
                     await openNotificationTarget(chatRef, messageId)
                 }
 
-                // The shared link being opened ({ chatRef, messageId }), or null. The
-                // reader picking a chat or a topic abandons it at once.
-                let pendingLink = null
-                // True only while the link itself calls selectChat or selectTopic.
-                let linkPicking = false
+                // True only while a jump runs a view pick of its own.
+                let jumpPicking = false
 
-                // Run one view pick on behalf of the link. The pick notes itself in
-                // its synchronous start, so the flag only needs to cover the call.
-                const asLinkPick = (open) => {
-                    linkPicking = true
-                    try {
-                        return open()
-                    } finally {
-                        linkPicking = false
+                // Every view change calls this first: selectChat, selectTopic, closeChat,
+                // the topic list's Back, every chat search (as it is typed, and in
+                // startChatSearch, searchFilteredMessages, clearChatSearchView), a new
+                // jump (startViewJump) and sign-out. It moves viewEpoch, so every async
+                // view writer still on its way stops, and it ends the outline and the
+                // centering of the previous jump. A change by the reader also drops the
+                // held link's record, so a refresh does not reopen a link the reader left.
+                const noteViewPick = () => {
+                    viewEpoch++
+                    jumpTarget.value = null
+                    stopHoldingJumpTarget()
+                    if (jumpPicking) return
+                    if (heldLink) holdLink(null)
+                }
+
+                // The epoch a jump runs under. current() is false once the view changed
+                // after the jump started. pick(open) runs one view pick the jump makes
+                // itself (selectChat, selectTopic) and keeps the ticket: the pick moves
+                // the epoch in its synchronous start, and the ticket takes the new one.
+                const viewTicket = () => {
+                    let epoch = viewEpoch
+                    return {
+                        current: () => epoch === viewEpoch,
+                        pick: (open) => {
+                            jumpPicking = true
+                            try {
+                                return open()
+                            } finally {
+                                jumpPicking = false
+                                epoch = viewEpoch
+                            }
+                        },
                     }
                 }
 
-                // selectChat, selectTopic, closeChat and every chat search (startChatSearch,
-                // searchFilteredMessages, clearChatSearchView) call this first. Any view pick
-                // ends the outline and the centering of the previous jump. A pick by
-                // the reader also abandons the link and drops its record, so a
-                // refresh does not reopen a link the reader left.
-                const noteViewPick = () => {
-                    viewPickSeq++
-                    jumpTarget.value = null
-                    stopHoldingJumpTarget()
-                    if (linkPicking) return
-                    pendingLink = null
-                    if (heldLink) holdLink(null)
+                // A jump is a view change of its own: it ends the previous jump and
+                // anything else in flight, then runs under a new ticket. Only the shared
+                // link keeps the held record as it starts, since the record is its own.
+                const startViewJump = ({ keepLink = false } = {}) => {
+                    if (!keepLink) noteViewPick()
+                    const jump = viewTicket()
+                    if (keepLink) jump.pick(noteViewPick)
+                    return jump
                 }
 
                 // Whether the archive answers that this chat has no message with this id.
@@ -14472,27 +14507,21 @@
                     }
                     // No identifiers in the log line: message ids are PII.
                     console.log('[Link] Opening a linked chat')
-                    const link = { chatRef, messageId }
-                    pendingLink = link
-                    const current = () => pendingLink === link
-                    try {
-                        const opened = await openNotificationTarget(chatRef, messageId, current)
-                        if (!current()) return
-                        if (opened) {
-                            holdLink(null)
-                            return
-                        }
-                        // Ask only when the chat did open: its pane, or a forum's topic list.
-                        const onChat = selectedChat.value?.ref === chatRef || currentNav.value?.chatRef === chatRef
-                        if (messageId === null || !onChat) return
-                        const missing = await linkedMessageMissing(chatRef, messageId)
-                        if (!current()) return
-                        if (missing) {
-                            showToast(t('Linked message unavailable'))
-                            holdLink(null)
-                        }
-                    } finally {
-                        pendingLink = null
+                    const jump = startViewJump({ keepLink: true })
+                    const opened = await openNotificationTarget(chatRef, messageId, { jump, hold: true })
+                    if (!jump.current()) return
+                    if (opened) {
+                        holdLink(null)
+                        return
+                    }
+                    // Ask only when the chat did open: its pane, or a forum's topic list.
+                    const onChat = selectedChat.value?.ref === chatRef || currentNav.value?.chatRef === chatRef
+                    if (messageId === null || !onChat) return
+                    const missing = await linkedMessageMissing(chatRef, messageId)
+                    if (!jump.current()) return
+                    if (missing) {
+                        showToast(t('Linked message unavailable'))
+                        holdLink(null)
                     }
                 }
 
@@ -16335,10 +16364,11 @@
                 }
 
                 const performLogout = async () => {
-                    // A held link belongs to this session. Signing out drops it, so
-                    // the next sign-in on this tab does not open it. A session that
-                    // ends on its own keeps it: the link opens after the new sign-in.
-                    holdLink(null)
+                    // Signing out is a view change: a jump on its way stops. A held link
+                    // belongs to this session, so it goes too, and the next sign-in on
+                    // this tab does not open it. A session that ends on its own keeps
+                    // it: the link opens after the new sign-in.
+                    noteViewPick()
                     // Drop this browser's push channel first: /api/push/unsubscribe
                     // is session-authenticated, so it has to run while the cookie is
                     // still valid, and push_enabled must go or the next load
@@ -16592,13 +16622,16 @@
                     stopMessageRefresh()
                 }
 
-                const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false) => {
+                const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false, hold = false) => {
                     if (!selectedChat.value) return false
                     // Same stale-response idiom as selectChat/selectTopic: bump chatVersion so
                     // in-flight polls/loads for the previous view discard themselves, and re-check
                     // after every await so a stale jump can never overwrite another view's pane or
                     // wipe its pagination state. loading also gates concurrent sentinel loads.
+                    // The window fills the pane while it is still the pane's newest load. The
+                    // jump into it (scroll, outline) also needs the view epoch it started under.
                     const myVersion = ++chatVersion
+                    const epoch = viewEpoch
                     const isCurrentIntent = () => {
                         return chatVersion === myVersion && (!externalGuard || externalGuard())
                     }
@@ -16656,7 +16689,10 @@
                         await nextTick()
                         if (!isCurrentIntent()) return
                         setupMessagesScrollObserver()
-                        const found = await scrollToMessage(messageId, instant)
+                        // The reader changed the view (a search, a forum's topic list) but
+                        // kept this pane: it keeps the messages, and the jump ends here.
+                        if (epoch !== viewEpoch) return
+                        const found = await scrollToMessage(messageId, instant, hold)
                         if (!isCurrentIntent()) return
                         return found
                     } catch (e) {
@@ -18298,14 +18334,8 @@
                 const openTagResultInChat = async (row) => {
                     if (!row?.chat_ref || row.id == null) return
                     const query = chatSearchTag.value
-                    let pickSeq = ++viewPickSeq
-                    const current = () => pickSeq === viewPickSeq
-                    const pickView = (open) => {
-                        // A jump owns the view picks it starts synchronously.
-                        const pending = open()
-                        pickSeq = viewPickSeq
-                        return pending
-                    }
+                    // A new view change: the tag search it leaves stops here too.
+                    const jump = startViewJump()
                     chatSearchListOpen.value = false
                     chatSearchOpen.value = false
                     messageSearchQuery.value = ''
@@ -18321,8 +18351,8 @@
                     messageSearchTotalFromHits.value = false
                     messageHighlight.value = null
                     chatSearchHitsError.value = false
-                    const opened = await openNotificationTarget(row.chat_ref, row.id, current, { guardWindow: true, pickView })
-                    if (opened && current() && query && selectedChat.value?.ref === row.chat_ref) {
+                    const opened = await openNotificationTarget(row.chat_ref, row.id, { jump })
+                    if (opened && jump.current() && query && selectedChat.value?.ref === row.chat_ref) {
                         messageHighlight.value = { query, messageId: row.id }
                     }
                 }
@@ -18345,14 +18375,17 @@
                     if (messageSearchDebounceTimer) {
                         clearTimeout(messageSearchDebounceTimer)
                     }
-                    const queryAtInput = messageSearchQuery.value
-                    const chatRefAtInput = selectedChat.value?.ref ?? null
+                    // Typing is the view change, not the request after the debounce: a
+                    // jump or a link still on its way stops now, before it can switch
+                    // the chat or clear what is being typed.
+                    noteViewPick()
+                    const search = viewTicket()
                     messageSearchDebounceTimer = setTimeout(() => {
                         messageSearchDebounceTimer = null
                         // A chat/topic switch clears the box and rebuilds the pane while the
-                        // timer is pending; running the old query then would wipe the new view.
-                        if ((selectedChat.value?.ref ?? null) !== chatRefAtInput) return
-                        if (messageSearchQuery.value !== queryAtInput) return
+                        // timer is pending, and a jump clears the query: either one is a
+                        // newer view change, and the old query would wipe the new view.
+                        if (!search.current()) return
                         searchMessages()
                     }, 300) // 300ms debounce, same as the sidebar search
                 }
@@ -21255,13 +21288,17 @@
                 let stopHoldingJumpTarget = () => {}
                 const holdJumpTarget = (msgId) => {
                     const pane = messagesContainer.value
-                    const center = () => centerJumpTarget(msgId)
+                    const epoch = viewEpoch
+                    const input = new AbortController()
+                    const stop = () => input.abort()
+                    const center = () => {
+                        if (epoch === viewEpoch) centerJumpTarget(msgId)
+                        else stop()
+                    }
                     center()
                     const layout = new ResizeObserver(center)
                     layout.observe(pane)
                     for (const row of pane.children) layout.observe(row)
-                    const input = new AbortController()
-                    const stop = () => input.abort()
                     for (const name of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
                         window.addEventListener(name, stop, { capture: true, passive: true, signal: input.signal })
                     }
@@ -21270,8 +21307,13 @@
                     stopHoldingJumpTarget = stop
                 }
 
-                const scrollToMessage = (msgId, instant = false) => {
+                // A jump to a rendered row. It runs after the next render, and only if
+                // the view has not changed since the call: a late one must not outline
+                // or scroll a view the reader has left.
+                const scrollToMessage = (msgId, instant = false, hold = false) => {
+                    const epoch = viewEpoch
                     return nextTick(async () => {
+                        if (epoch !== viewEpoch) return false
                         let el = findMessageElement(msgId)
                         if (!el) {
                             return false
@@ -21283,13 +21325,14 @@
                         if (landed && isDeletedFolded(landed)) {
                             openDeletedMessages.value = { ...openDeletedMessages.value, [deletedKey(landed)]: true }
                             await nextTick()
+                            if (epoch !== viewEpoch) return false
                             el = findMessageElement(msgId) || el
                         }
                         markJumpTarget(msgId)
-                        // A shared link lands at once, with no smooth scroll, and holds
-                        // its target centered while the page settles. Other jumps keep
-                        // their smooth scroll.
-                        if (pendingLink !== null && pendingLink.messageId === Number(msgId)) {
+                        // A shared link (hold) lands at once, with no smooth scroll, and
+                        // holds its target centered while the page settles. Other jumps
+                        // keep their smooth scroll.
+                        if (hold) {
                             holdJumpTarget(msgId)
                             return true
                         }
@@ -22407,6 +22450,8 @@
                 const focusAudioTrackMessage = async () => {
                     const track = audioTrack.value
                     if (!track) return
+                    // A jump like any other: it stops once the reader changes the view.
+                    const jump = startViewJump()
                     const trackTopicId = Number(track.topicId ?? GENERAL_TOPIC_ID)
                     // Re-navigate when the pane is another chat, or the same forum
                     // chat's pane is scoped to a different topic — the window fetch
@@ -22421,7 +22466,8 @@
                             audioError.value = t("This track's chat is not in the archive view")
                             return
                         }
-                        await selectChat(chat, { skipInitialLoad: true })
+                        await jump.pick(() => selectChat(chat, { skipInitialLoad: true }))
+                        if (!jump.current()) return
                         // A forum chat short-circuits selectChat into its topics list
                         // without touching selectedChat (that is what selectTopic is
                         // for) — continue into the track's own topic. selectChat just
@@ -22441,19 +22487,23 @@
                                 audioError.value = t("The track's topic is no longer in the archive")
                                 return
                             }
-                            await selectTopic(chat, topic, { skipInitialLoad: true })
+                            await jump.pick(() => selectTopic(chat, topic, { skipInitialLoad: true }))
+                            if (!jump.current()) return
                         }
                     }
                     // The pane must be the track's chat before loading a window by id.
                     if (track.chatId != null && (selectedChat.value?.id ?? null) !== track.chatId) return
                     await nextTick()
+                    if (!jump.current()) return
                     // #257: the queue reaches far past the loaded message window, so the
                     // track's row is usually NOT in the DOM — scrollToMessage alone just
                     // logged "Message not loaded yet" and did nothing. Mirror jumpToReply:
                     // fetch the window around the message first, which scrolls to it.
                     if (!findMessageElement(track.id)) {
                         const jumped = await loadMessagesAroundId(track.id)
-                        if (jumped === false && selectedChat.value) await reloadViewAfterFailedJump(selectedChat.value)
+                        if (jumped === false && selectedChat.value && jump.current()) {
+                            await jump.pick(() => reloadViewAfterFailedJump(selectedChat.value))
+                        }
                         return
                     }
                     scrollToMessage(track.id)
