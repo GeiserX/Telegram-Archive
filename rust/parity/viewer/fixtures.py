@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Build a closed SQLite database and synthetic media before copying either side."""
+"""Build isolated database templates and synthetic media before cloning either side."""
 
+import argparse
 import os
 from datetime import datetime
 from pathlib import Path
@@ -11,10 +12,14 @@ from sqlalchemy.orm import Session
 
 from telegram_archive.db.models import Account, Base, Chat, CustomEmoji, Media, Message, MessageVersion
 
+from .postgres import url
 
-def populate(db, root):
+
+def populate(db, root, legacy):
     stamp = datetime(2024, 1, 2, 12)
     for account, ref in [(1, "sample-room"), (2, "other-room")]:
+        if legacy and account == 1:
+            continue  # Already present before migration.
         db.add(Account(id=account, label=ref))
         db.add(Chat(account_id=account, id=7, ref=ref, type="private", title=ref, created_at=stamp, updated_at=stamp))
         db.add(
@@ -35,18 +40,19 @@ def populate(db, root):
             account_id=1, chat_id=7, id=2, date=stamp, created_at=stamp, text="retained", is_deleted=1, deleted_at=stamp
         )
     )
-    db.add(
-        MessageVersion(
-            account_id=1,
-            chat_id=7,
-            message_id=1,
-            date=stamp,
-            captured_at=stamp,
-            text="before",
-            change_hash="a" * 64,
-            source="sync",
+    if not legacy:
+        db.add(
+            MessageVersion(
+                account_id=1,
+                chat_id=7,
+                message_id=1,
+                date=stamp,
+                captured_at=stamp,
+                text="before",
+                change_hash="a" * 64,
+                source="sync",
+            )
         )
-    )
     db.flush()
     image = Image.new("RGB", (32, 24), "teal")
     for name in ("7/picture.png", "avatars/users/7_1.jpg", "_emoji/8.webp", ".thumbs/320/7/picture.png.webp"):
@@ -78,18 +84,68 @@ def populate(db, root):
         )
 
 
-def build(root: Path):
-    root.mkdir()
-    engine = create_engine(f"sqlite:///{root}/archive.db")
+def upgrade_legacy(engine, database_url):
+    from alembic import command
+    from alembic.config import Config
+
+    config = Config()
+    config.set_main_option("script_location", "telegram_archive/alembic")
+    os.environ["DATABASE_URL"] = database_url
     try:
-        Base.metadata.create_all(engine)
+        command.upgrade(config, "022")
+        # Seed the original multi-account schema before full-text indexes
+        # and version metadata existed. Revision 022 supplies account 1.
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                """INSERT INTO chats (account_id,id,ref,type,title,last_synced_message_id,created_at,updated_at)
+                   VALUES (1,7,'sample-room','private','sample-room',1,'2024-01-02 12:00:00','2024-01-02 12:00:00')"""
+            )
+            conn.exec_driver_sql(
+                """INSERT INTO messages (account_id,chat_id,id,date,created_at,sender_id,text,is_pinned,is_outgoing,edit_date)
+                   VALUES (1,7,1,'2024-01-02 12:00:00','2024-01-02 12:00:00',7,'legacy #sample',1,0,'2024-01-02 12:00:00')"""
+            )
+            conn.exec_driver_sql(
+                """INSERT INTO message_versions (account_id,chat_id,message_id,date,captured_at,text,change_hash)
+                   VALUES (1,7,1,'2024-01-02 12:00:00','2024-01-02 12:00:00','before','legacy')"""
+            )
+        command.upgrade(config, "head")
+    finally:
+        del os.environ["DATABASE_URL"]
+    with engine.connect() as conn:
+        if conn.exec_driver_sql("SELECT source FROM message_versions WHERE text='before'").scalar_one() is not None:
+            raise ValueError("unexpected source on a pre-035 edit")
+
+
+def build(root: Path, database_url):
+    root.mkdir()
+    engine = create_engine(database_url)
+    legacy = root.name == "legacy"
+    try:
+        if legacy:
+            upgrade_legacy(engine, database_url)
+        else:
+            Base.metadata.create_all(engine)
         if root.name != "empty":
             with Session(engine) as db, db.begin():
-                populate(db, root)
+                populate(db, root, legacy)
+        with engine.connect() as conn:
+            counts = conn.exec_driver_sql(
+                "SELECT (SELECT count(*) FROM chats), (SELECT count(*) FROM messages), (SELECT count(*) FROM media)"
+            ).one()
+            expected = (0, 0, 0) if root.name == "empty" else (2, 3, 3)
+            if counts != expected:
+                raise ValueError(f"invalid fixture {root.name}: expected {expected}, got {counts}")
     finally:
         engine.dispose()
 
 
 if __name__ == "__main__":
-    for name in ("empty", "archive"):
-        build(Path(os.environ["HOME"]) / name)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--postgresql", action="store_true")
+    parser.add_argument("--legacy", action="store_true")
+    args = parser.parse_args()
+    directory = Path(os.environ["HOME"])
+    for name in ("empty", "archive", "legacy") if args.legacy else ("empty", "archive"):
+        root = directory / name
+        database_url = url(directory.parent, name) if args.postgresql else f"sqlite:///{root}/archive.db"
+        build(root, database_url)

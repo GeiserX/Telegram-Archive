@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   reference:
-    name: Python parity harness controls
+    name: Archive comparisons and browser checks
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -38,6 +38,10 @@ jobs:
           python-version: '3.14'
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv sync --locked --extra dev --no-install-project
+      - name: Install media encoders
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ffmpeg
       - name: Use local PostgreSQL tools
         run: |
           pg_bin=$(pg_config --bindir)
@@ -100,3 +104,25 @@ jobs:
           export TA_UPGRADE_CLI="$PWD/rust/target/debug/telegram-archive"
           bash rust/ci/check-revision.sh "$TA_UPGRADE_CLI"
           uv run --no-sync python -m unittest -v rust.parity.upgrade.test_v10_config
+      - name: Compare all viewer operations on SQLite and PostgreSQL
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked --bin telegram-archive-viewer --features ta-viewer/parity-clock
+          uv run --no-sync python -m rust.parity.viewer --binary rust/target/debug/telegram-archive-viewer --full
+      - name: Browse a Rust-generated archive and play its attachments
+        env:
+          CHROME_CHANNEL: chrome
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked --bin generate-dummy-db
+          work=$(mktemp -d)
+          trap 'rm -r -- "$work"' EXIT
+          rust/target/debug/generate-dummy-db --data-dir "$work/sample"
+          npm ci --ignore-scripts --prefix rust/parity/browser
+          uv run --no-sync python rust/parity/browser/demo.py "$work/sample" "$RUNNER_TEMP/screens" rust/target/debug/telegram-archive-viewer
+      - name: Keep the dark-mode screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-dark
+          path: ${{ runner.temp }}/screens/*.png
+          if-no-files-found: warn
+          retention-days: 7
