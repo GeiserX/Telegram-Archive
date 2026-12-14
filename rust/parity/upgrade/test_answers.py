@@ -577,3 +577,21 @@ def test_old_timestamp_from_native_viewer_fails(tmp_path):
 
     findings, _ = stage(tmp_path, Stub(unchanged))
     assert {item["side"] for item in findings if item["kind"] == "viewer-differs"} == {"python", "rust"}
+
+
+def test_a_viewer_that_never_gets_ready_is_stopped(tmp_path, monkeypatch):
+    def never_ready(child, port):
+        raise RuntimeError("viewer did not bind")
+
+    monkeypatch.setattr(answers.driver, "ready", never_ready)
+    started = []
+    real = answers.subprocess.Popen
+
+    def popen(*args, **kwargs):
+        started.append(real(*args, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(answers.subprocess, "Popen", popen)
+    with pytest.raises(RuntimeError, match="did not bind"), answers.ExitStack() as stack:
+        answers.launch(stack, ["sleep", "60"], tmp_path, tmp_path, tmp_path, {}, ("pw", b"k"))
+    assert started and started[0].poll() is not None, "the viewer outlived its comparison"
