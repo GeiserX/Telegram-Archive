@@ -579,7 +579,11 @@ fn session_names_never_put_the_store_on_the_lock_file() {
         );
     }
     // Names that only contain the lock name keep working.
-    for good in [".tg-archive.lock.bak", "tg-archive.lock", ".tg-archive.locks"] {
+    for good in [
+        ".tg-archive.lock.bak",
+        "tg-archive.lock",
+        ".tg-archive.locks",
+    ] {
         assert!(Config::from_map([("SESSION_NAME", good)]).is_ok(), "{good}");
     }
 }
