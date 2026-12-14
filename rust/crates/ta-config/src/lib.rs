@@ -184,10 +184,8 @@ pub(crate) fn session_name_problem(dir: &Path, name: &str) -> Option<&'static st
 /// The rule on a joined store path, read with Windows rules when `windows`
 /// is set. Pure string logic, so the Windows cases are tested everywhere.
 pub(crate) fn store_name_problem(joined: &str, windows: bool) -> Option<&'static str> {
-    let bytes = joined.as_bytes();
-    let path = if windows && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-    {
-        &joined[2..]
+    let path = if windows {
+        &joined[windows_drive_len(joined)..]
     } else {
         joined
     };
@@ -638,6 +636,31 @@ impl Config {
     }
 }
 
+/// The length of the drive part of a Windows path, as Python's
+/// `ntpath.splitdrive` finds it: `X:`, a `\\server\share` or
+/// `\\?\UNC\server\share` root, or a device such as `\\?\X:` or `\\.\X:`.
+/// Either slash counts. A root with a missing part is all drive.
+fn windows_drive_len(path: &str) -> usize {
+    let b = path.as_bytes();
+    let sep = |i: usize| matches!(b.get(i), Some(b'\\' | b'/'));
+    if sep(0) && sep(1) {
+        let unc = b.len() >= 8
+            && b[2] == b'?'
+            && sep(3)
+            && b[4..7].eq_ignore_ascii_case(b"UNC")
+            && sep(7);
+        let next = |from: usize| (from..b.len()).find(|&i| sep(i));
+        let Some(first) = next(if unc { 8 } else { 2 }) else {
+            return b.len();
+        };
+        return next(first + 1).unwrap_or(b.len());
+    }
+    if b.len() >= 2 && b[1] == b':' {
+        return 2;
+    }
+    0
+}
+
 #[cfg(test)]
 mod join_tests {
     use super::join_same_drive;
@@ -696,6 +719,18 @@ mod store_name_tests {
             (r"C:\data\session\", Some(FILE_NAME)),
             (r"C:\data\session\..", Some(FILE_NAME)),
             ("C:archive", None),
+            (r"\\?\C:", Some(FILE_NAME)),
+            (r"\\?\C:.tg-archive.lock", Some(FILE_NAME)),
+            (r"\\.\C:.tg-archive.lock", Some(FILE_NAME)),
+            (r"\\server\share", Some(FILE_NAME)),
+            (r"\\?\UNC\server\share", Some(FILE_NAME)),
+            ("//server/share", Some(FILE_NAME)),
+            (r"\\server\share\", Some(FILE_NAME)),
+            (r"\\?\C:\data\.tg-archive.lock", Some(LOCK_NAME)),
+            (r"\\?\UNC\server\share\.tg-archive.lock", Some(LOCK_NAME)),
+            (r"\\server\share\work", None),
+            (r"\\?\C:\data\work", None),
+            (r"\\?\UNC\server\share\work", None),
             (r"C:\data\session\telegram_backup", None),
         ] {
             assert_eq!(store_name_problem(joined, true), problem, "{joined}");
