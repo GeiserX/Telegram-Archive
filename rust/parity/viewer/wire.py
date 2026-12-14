@@ -31,7 +31,20 @@ def compare(left, right, path="$"):
         for index, (a, b) in enumerate(zip(left, right, strict=True)):
             compare(a, b, f"{path}[{index}]")
     elif left != right:
-        raise AssertionError(f"{path}: different {type(left).__name__} values")
+        raise AssertionError(
+            f"{path}: different {type(left).__name__} values: expected {shown(path, left)}, actual {shown(path, right)}"
+        )
+
+
+# Never print what could be a credential, even a test one.
+PRIVATE = re.compile(r"cookie|token|auth|secret|password|session|signature", re.IGNORECASE)
+
+
+def shown(path, value):
+    if PRIVATE.search(path):
+        return "<hidden>"
+    text = repr(value)
+    return text if len(text) <= 120 else text[:117] + "..."
 
 
 def expect(actual, expected):

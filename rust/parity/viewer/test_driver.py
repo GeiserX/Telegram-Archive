@@ -46,6 +46,55 @@ class DriverTests(unittest.TestCase):
                 mimetypes.knownfiles = saved
                 mimetypes.init()
 
+    def test_every_differing_case_is_reported(self):
+        class Fixed:
+            def __init__(self, answers):
+                self.answers = iter(answers)
+
+            def step(self, case):
+                return next(self.answers)
+
+        steps = [get("/api/health"), get("/api/chats"), get("/api/stats")]
+        same = [{"status": 200}] * 3
+        passed = []
+        driver.check([Fixed(same), Fixed(same)], steps, passed)
+        self.assertEqual(passed, steps)
+
+        changed = [{"status": 200, "type": "a"}, {"status": 200}, {"status": 200, "type": "b"}]
+        planted = [{"status": 200, "type": "x"}, {"status": 200}, {"status": 200, "type": "y"}]
+        passed = []
+        with self.assertRaises(driver.CaseFailures) as raised:
+            driver.check([Fixed(changed), Fixed(planted)], steps, passed)
+        self.assertEqual(passed, [steps[1]])
+        self.assertEqual(
+            raised.exception.differences,
+            [
+                "GET /api/health (200) $.type: different str values: expected 'a', actual 'x'",
+                "GET /api/stats (200) $.type: different str values: expected 'b', actual 'y'",
+            ],
+        )
+        with self.assertRaisesRegex(AssertionError, r"\$\.session: different str values: expected <hidden>"):
+            compare({"session": "one"}, {"session": "two"})
+
+    def test_differing_cases_fail_the_run_and_are_all_listed(self):
+        def finish(directory, item, *args):
+            passed = args[-3]
+            passed.extend(item.steps[1:])
+            raise driver.CaseFailures([f"GET /first-of-{item.name} (200) $.x: planted"])
+
+        with (
+            tempfile.TemporaryDirectory() as root,
+            redirect_stdout(io.StringIO()) as out,
+            patch.object(driver, "prepare"),
+            patch.object(driver, "exercise", side_effect=finish),
+        ):
+            self.assertEqual(driver.run(Path(root), Path("candidate"), False, False), 1)
+        lines = out.getvalue().splitlines()
+        suite = list(scenarios("x"))
+        self.assertEqual(sum(line.startswith("FAIL sqlite/") for line in lines), len(suite))
+        self.assertIn(f"failures={len(suite)}", lines[-2])
+        self.assertTrue(all("skipped=0" in line for line in lines if " passed=" in line and "failed=1" in line))
+
     def test_planted_response_differences(self):
         reference = self.capture(httpx.Response(200, json={"items": [True, 2, None]}))
         for changed in [[False, 2, None], [1, 2, None], [True, 2.0, None], [True, None, 2], [True, 2]]:
