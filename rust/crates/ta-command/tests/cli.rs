@@ -36,6 +36,7 @@ impl Handlers for Recorder {
         if self.rows == 0 {
             return Ok(false);
         }
+        self.record("layout")?;
         self.backup(ctx).await?;
         Ok(true)
     }
@@ -253,7 +254,7 @@ fn dispatch_every_command() {
         ),
         (
             "backfill-topics -c -1001234567890",
-            "layout,reset -1001234567890,backup",
+            "reset -1001234567890,layout,backup",
         ),
     ] {
         f.handler.calls.clear();
@@ -602,7 +603,7 @@ fn topic_reset_waits_for_valid_settings_and_stops_on_no_match() {
     let mut f = Fixture::new(&[&topics[..], LOGIN].concat());
     let (out, _) = f.expect(BIN, &["backfill-topics", "-c", "-5"], 1);
     assert!(out.contains("not in the archive"));
-    assert_eq!(f.handler.calls, ["layout", "reset -5"]);
+    assert_eq!(f.handler.calls, ["reset -5"]);
     assert_eq!(f.env.get("CHAT_IDS"), None);
     assert_eq!(f.env.get("DOWNLOAD_MEDIA"), Some("true"));
 }
@@ -633,7 +634,7 @@ fn topic_overrides_stay_in_their_invocation() {
     assert_eq!(
         f.handler.calls,
         [
-            "layout", "reset -5", "layout", "backup", "layout", "reset -6", "backup"
+            "reset -5", "layout", "backup", "reset -6", "layout", "backup"
         ]
     );
 }
