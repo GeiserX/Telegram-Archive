@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Negative controls for the runner. No service or archive needed."""
 
+import base64
 import io
 import subprocess
+import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 import httpx
 
 from . import __main__ as driver
-from .scenarios import CALLBACK, Case, Scenario, get, scenarios
+from .provider import REDIRECT, Provider
+from .scenarios import CALLBACK, EPOCH, Case, Scenario, full_scenarios, get, scenarios
 from .wire import Peer, compare
 
 
@@ -84,8 +88,31 @@ class DriverTests(unittest.TestCase):
         missing = driver.gaps({False: {route}, True: {route}}, [get("/a", 404)], False)
         self.assertIn("success GET /a", missing)
 
+    def test_strict_matrix_and_self_check(self):
+        def finish(root, scenario, suite, candidate, password, key, seen, passed, verbose, create):
+            self.assertEqual(root.name == "postgresql", create is not None)
+            seen[scenario.callback] = {case.operation for item in suite for case in item.steps if not case.extra}
+            passed.extend(scenario.steps)
+
+        for flags, status in [(["--binary", __file__], 0), (["--self-check"], 1)]:
+            output = io.StringIO()
+            with (
+                self.subTest(flags=flags),
+                patch("sys.argv", ["viewer", "--full", *flags]),
+                redirect_stdout(output),
+                patch.object(driver, "prepare"),
+                patch.object(driver.postgres, "cluster", return_value=nullcontext(object())),
+                patch.object(driver, "exercise", side_effect=finish) as exercise,
+            ):
+                self.assertEqual(driver.main(), status, output.getvalue())
+                self.assertEqual(exercise.call_count, 2 * len(driver.REQUIRED))
+                self.assertEqual("external Rust candidate" in output.getvalue(), status == 1)
+                for backend in ("sqlite", "postgresql"):
+                    for item in driver.REQUIRED:
+                        self.assertIn(f"{backend}/{item} passed=", output.getvalue())
+
     def test_strict_rejects_passing_partial_matrix(self):
-        def finish(root, scenario, suite, candidate, password, key, seen, passed, verbose):
+        def finish(root, scenario, suite, candidate, password, key, seen, passed, verbose, create):
             seen[scenario.callback] = {case.operation for case in scenario.steps if not case.extra}
             passed.extend(scenario.steps)
 
@@ -96,11 +123,76 @@ class DriverTests(unittest.TestCase):
                 patch("sys.argv", ["viewer", "--binary", __file__, *flags]),
                 redirect_stdout(output),
                 patch.object(driver, "prepare"),
+                patch.object(driver, "full_scenarios", scenarios),
+                patch.object(driver.postgres, "cluster", return_value=nullcontext(object())) as cluster,
                 patch.object(driver, "exercise", side_effect=finish),
             ):
                 self.assertEqual(driver.main(), status)
                 self.assertIn("postgresql", output.getvalue())
                 self.assertIn("legacy/browse", output.getvalue())
+                self.assertEqual(cluster.called, bool(flags))
+
+    def test_negative_requirements_are_independent(self):
+        suite = list(full_scenarios("sample"))
+        steps = [step for item in suite for step in item.steps if not step.extra]
+        seen = {True: {step.operation for step in steps}, False: set()}
+        for label, statuses in (("denial", (401, 403)), ("invalid input", (400, 422)), ("missing record", (404,))):
+            passed = [step for step in steps if step.status not in statuses]
+            self.assertTrue(any(gap.startswith(label) for gap in driver.gaps(seen, passed, False)))
+
+    def test_postgres_socket_clones_and_cleanup_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                patch.object(driver.postgres.shutil, "which", side_effect=lambda tool: tool),
+                patch.object(driver.postgres.subprocess, "run") as run,
+                self.assertRaisesRegex(RuntimeError, "exercise failed"),
+                driver.postgres.cluster(root, driver.environment(root)) as create,
+            ):
+                (root / "cluster").mkdir()
+                (root / "cluster/postmaster.pid").touch()
+                left = create("reference", "archive")
+                right = create("candidate", "archive")
+                self.assertNotEqual(left, right)
+                self.assertIn(f"?host={root}", left)
+                raise RuntimeError("exercise failed")
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertIn(f"-h '' -k {root}", commands[1][commands[1].index("-o") + 1])
+            for command in commands[2:4]:
+                self.assertEqual(command[command.index("-T") + 1], "archive")
+            self.assertEqual(commands[-1][-1], "stop")
+
+    def test_provider_requires_valid_cookie_redirect_and_one_use_exchange(self):
+        from telegram_archive.web import oidc
+
+        mock = Provider("https://provider.invalid", "sample-secret")
+        config = oidc.OIDCConfig(mock.issuer, "sample", mock.secret, REDIRECT)
+        meta = {"authorization_endpoint": mock.issuer + "/authorize"}
+        normalized = []
+        for _ in range(2):
+            state = oidc.new_login_state()
+            cookie = oidc.sign_state(mock.secret, state["state"], state["nonce"], state["verifier"], EPOCH)
+            location = oidc.authorize_url(meta, config, state)
+            with self.assertRaisesRegex(AssertionError, "signature"):
+                mock.login(location, cookie + "x")
+            with self.assertRaisesRegex(AssertionError, "redirect"):
+                mock.login(location + "&extra=true", cookie)
+            bound, code, value = mock.login(location, cookie)
+            self.assertEqual(bound, state["state"])
+            normalized.append(value)
+            fields = {
+                "grant_type": ["authorization_code"],
+                "code": [code],
+                "redirect_uri": [REDIRECT],
+                "code_verifier": [state["verifier"]],
+            }
+            auth = "Basic " + base64.b64encode(b"sample:sample-secret").decode()
+            self.assertIsNone(mock.exchange(fields | {"code_verifier": ["wrong"]}, auth))
+            self.assertIsNone(mock.exchange(fields, None))
+            token = mock.exchange(fields, auth)["id_token"]
+            oidc.validate_id_token(token, mock.issuer, config, state["nonce"], EPOCH)
+            self.assertIsNone(mock.exchange(fields, auth))
+        self.assertEqual(*normalized)
 
     def test_broken_cursor_binding(self):
         with self.assertRaisesRegex(AssertionError, "next_cursor"):
