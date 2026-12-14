@@ -46,7 +46,7 @@ pub(super) async fn load(tx: &mut Tx, key: ChatKey, message_id: i64) -> Sql<Vec<
         .collect()
 }
 
-pub(super) async fn publish(tx: &mut Tx, key: ChatKey, row: &Media) -> Sql<bool> {
+pub(super) async fn publish(tx: &mut Tx, key: ChatKey, row: &Media, mode: Write) -> Sql<bool> {
     let account: i32 = checked(key.account_id)?;
     // SQLite holds BEGIN IMMEDIATE. On PostgreSQL backup's foreign key
     // takes a key-share lock on this message when inserting its media.
@@ -73,7 +73,7 @@ pub(super) async fn publish(tx: &mut Tx, key: ChatKey, row: &Media) -> Sql<bool>
     if occupied {
         return Ok(false);
     }
-    save(tx, key, row, Write::Replacement).await?;
+    save(tx, key, row, mode).await?;
     Ok(true)
 }
 
