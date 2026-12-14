@@ -274,7 +274,7 @@ class SynthesisTest(unittest.TestCase):
             "TELEGRAM_PROXY_SECRET": "dd0123456789abcdef0123456789abcdef",
             "EVENT_WEBHOOK_URL": "https://user:pw@hooks.internal.lan:8443/token/abc?x=1",
             "EVENT_WEBHOOK_HEADERS": '{"Authorization": "Bearer abc123def"}',
-            "TRANSCRIPTION_WEBHOOK_SECRET": "whsec_c2VjcmV0dmFsdWU=",
+            "TRANSCRIPTION_WEBHOOK_SECRET": "whsec_test_value",
             "TG_ACCOUNT_2_LABEL": "alice-work",
             "BACKUP_PATH": "/srv/alice/archive",
             "DISPLAY_CHAT_IDS": "-1001234567890, 224091347,-5550001",
