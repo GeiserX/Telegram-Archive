@@ -9,6 +9,7 @@ publish = false
 async-trait = "0.1"
 base64 = "0.23"
 bytes = "1"
+hex = "0.4"
 hmac = "0.13"
 mime_guess = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart", "stream"] }

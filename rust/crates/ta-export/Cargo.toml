@@ -9,6 +9,7 @@ publish = false
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
 flate2 = "1"
+hex = "0.4"
 jiff = "1.1"
 mime_guess = "2"
 regex = "1"

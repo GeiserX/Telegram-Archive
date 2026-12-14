@@ -11,6 +11,7 @@ chrono = { version = "0.4", default-features = false }
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 getrandom = "0.4"
+hex = "0.4"
 indexmap = "2"
 pathdiff = "0.2"
 serde_json = "1"
