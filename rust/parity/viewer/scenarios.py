@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Explicit request recipes, independent of the app's route table."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import quote
 
 EPOCH = 1735689600
@@ -51,6 +51,8 @@ PARAMS = dict(
     viewer_id="created-viewer",
     token_id="created-token",
     cursor="next",
+    state="pending",
+    code="sample-code",
 )
 
 
@@ -284,6 +286,56 @@ def scenarios(password):
                     ("delete", {"message_id": 1}),
                 ]
             ],
+            post("/api/logout"),
+            get("/api/accounts", 401),
+        ],
+    )
+
+
+def full_scenarios(password):
+    """Replay the smoke suite, then probe each applicable route with valid path parameters."""
+    smoke = list(scenarios(password))
+    yield from smoke
+    browse = next(item for item in smoke if item.name == "browse")
+    yield replace(browse, fixture="legacy")
+
+    successful = {}
+    for item in smoke:
+        for case in item.steps:
+            if not case.extra and case.status == 200:
+                successful.setdefault(case.operation, case)
+    denials = []
+    missing = []
+    for (_, path), case in successful.items():
+        if path.startswith("/api/admin/"):
+            denials.append(replace(case, status=401, params={"viewer_id": "1", "token_id": "1"}))
+        if "{chat_ref}" in path:
+            missing.append(replace(case, status=404, params=case.params | {"chat_ref": "missing"}))
+    login = browse.steps[0]
+    yield Scenario("denials", denials)
+    yield Scenario("missing", [login, *missing])
+    yield Scenario("invalid", [login, Case("PUT", TOKENS + "/{token_id}", 400, {}, {"token_id": "1"})])
+
+    # A numeric, globally classified address avoids DNS. We never trigger delivery.
+    endpoint = "https://[2001:3::1]/sample"
+    subscription = {"endpoint": endpoint, "keys": {"auth": "sample", "p256dh": "sample"}, "chat_ref": "sample-room"}
+    yield Scenario(
+        "push",
+        [
+            login,
+            get("/api/push/config"),
+            post("/api/push/subscribe", 404, subscription | {"chat_ref": "missing"}),
+            post("/api/push/subscribe", body=subscription),
+            post("/api/push/unsubscribe", body={"endpoint": endpoint}),
+        ],
+    )
+    yield Scenario(
+        "oidc",
+        [
+            get("/api/oidc/login", 302),
+            get("/api/oidc/callback?code={code}&state={state}", 302),
+            get("/api/auth/check"),
+            get("/api/admin/chats"),
             post("/api/logout"),
             get("/api/accounts", 401),
         ],

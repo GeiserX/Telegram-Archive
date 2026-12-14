@@ -50,7 +50,8 @@ def signed_headers(key, body):
 
 
 class Peer:
-    def __init__(self, url, key):
+    def __init__(self, url, key, provider=None):
+        self.provider = provider
         self.client = httpx.Client(
             base_url=url,
             trust_env=False,
@@ -70,10 +71,24 @@ class Peer:
         self.client.close()
 
     def headers(self, response, case=None):
+        login = bool(case and case.operation == ("GET", "/api/oidc/login") and case.status == 302)
+        if login:
+            cookie = response.cookies["oidc_state"]
+            self.bindings["state"], self.bindings["code"], normalized = self.provider.login(
+                response.headers["location"], cookie
+            )
+        if case and case.operation == ("GET", "/api/oidc/callback") and case.status == 302:
+            if response.headers["location"] != "/" or self.bindings["code"] in self.provider.pending:
+                raise AssertionError("OIDC exchange did not complete")
         result = {}
         for name, value in response.headers.multi_items():
             if name in {"date", "server", "connection", "transfer-encoding"}:
                 continue
+            if login and name == "location":
+                # Provider.login already compared the full redirect including PKCE.
+                value = "<validated authorization URL>"
+            if login and name == "set-cookie" and value.startswith("oidc_state="):
+                value = value.replace(cookie, normalized, 1)
             if name == "set-cookie" and value.startswith("viewer_auth="):
                 pair, sep, flags = value.partition(";")
                 token = pair.removeprefix("viewer_auth=")
@@ -119,7 +134,7 @@ class Peer:
                 payload["token"] = "<share>"
         else:
             payload = hashlib.sha256(response.content).digest()
-        result = {"status": response.status_code, "body": payload, "headers": self.headers(response)}
+        result = {"status": response.status_code, "body": payload, "headers": self.headers(response, case)}
         if self.socket and case.target == "/internal/push":
             result["event"] = self.receive(body["type"])
         if self.socket and case.target == "/api/logout":
