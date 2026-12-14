@@ -1,0 +1,708 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Account-scoped, incremental Telegram capture. See [sweep].
+#![forbid(unsafe_code)]
+
+mod dialogs;
+mod mapping;
+mod migrations;
+#[macro_use]
+mod store;
+mod failures;
+mod topics;
+mod transport;
+mod wire;
+pub use wire::rich as rich_message;
+
+use chrono::Utc;
+use dialogs::{Catalog, Dialog};
+pub use mapping::{Attachment, Extra, Mapped, Names, convert, names};
+use std::{
+    collections::{BTreeMap, HashSet, VecDeque},
+    num::NonZeroUsize,
+    path::Path,
+    time::Duration,
+};
+use store::Store;
+use ta_assets::map::{Location, Previews};
+use ta_backup::{
+    Archive, Client, Document, Error, Folder, ForumTopic, HistoryMetadata, Message, Result,
+    SharedDialog, SharedKind, User,
+};
+use ta_config::AccountScopedConfig;
+use ta_db::Database;
+use ta_telegram::{Account, PeerRef, tl::enums as e};
+use tokio::time::Instant;
+use transport::Source;
+
+#[derive(Debug, thiserror::Error)]
+pub enum CaptureError {
+    #[error(transparent)]
+    Archive(#[from] Error),
+    #[error("Telegram read failed")]
+    Telegram,
+    #[error("Telegram rate limit exceeded, retry after {seconds} seconds")]
+    Flood { seconds: u32 },
+}
+
+impl From<ta_telegram::Error> for CaptureError {
+    fn from(error: ta_telegram::Error) -> Self {
+        match error {
+            ta_telegram::Error::Flood { seconds, .. } => Self::Flood { seconds },
+            _ => Self::Telegram,
+        }
+    }
+}
+
+/// Counts reflect this sweep, including already-known rows encountered on replay.
+#[derive(Default, Debug)]
+pub struct Report {
+    pub account_id: i32,
+    pub dialogs: usize,
+    /// Marked peers whose final history page was accessible in this sweep.
+    pub completed: Vec<i64>,
+    pub messages: usize,
+    pub downloads: usize,
+    pub topics: usize,
+    pub unresolved: usize,
+    pub inaccessible: usize,
+}
+
+/// Run once per account, serially. The caller owns the authorized account and
+/// migrated database. The account's retry policy applies to every page/chunk.
+pub async fn sweep(
+    db: Database,
+    account: &Account,
+    mut config: AccountScopedConfig<'_>,
+) -> std::result::Result<Report, CaptureError> {
+    let e::User::User(me) = account.me() else {
+        return Err(Error::Invalid.into());
+    };
+    if me.bot || me.id <= 0 {
+        return Err(Error::Invalid.into());
+    }
+    let index = u32::try_from(config.account.index).map_err(|_| Error::Invalid)?;
+    let batch = usize::try_from(config.base.batch_size)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .ok_or(Error::Invalid)?;
+    let archive = Archive::open(
+        db.clone(),
+        config.base.media_path.clone(),
+        me.id,
+        index,
+        &config.account.label,
+    )
+    .await?;
+    let store = Store {
+        db,
+        account: archive.account_id(),
+    };
+    config.normalize_filter_ids(&store.chat_ids().await?);
+    let source = account.backup();
+    let followed = store
+        .followed(config.base.follow_chat_migrations)
+        .await
+        .unwrap_or_else(|_| {
+            eprintln!("Could not load followed migrations.");
+            Default::default()
+        });
+    let catalog = dialogs::discover(source, &config, me.id, followed, &store).await?;
+    let mut client = TelegramClient::new(source, store, config, me.id, catalog, batch);
+    client.run(&archive).await
+}
+
+/// Apply the legacy topic, quote, edit and media fields to a recovered gap batch.
+pub async fn enrich(db: &Database, account: i32, chat: i64, rows: &[Extra]) -> Result<()> {
+    Store {
+        db: db.clone(),
+        account,
+    }
+    .enrich(chat, rows)
+    .await
+}
+
+/// Transfer a gap attachment with reference checks and the media parallel policy.
+pub async fn download_attachment(
+    source: ta_telegram::Backup<'_>,
+    peer: PeerRef,
+    message: i64,
+    file: &Attachment,
+    config: &ta_config::MediaConfig,
+) -> Result<Vec<u8>> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("payload");
+    download_attachment_to(source, peer, message, file, config, &path).await?;
+    read_attachment(&path, file.download.expected_bytes).await
+}
+
+// Only callers explicitly requesting the original byte API need this copy.
+async fn read_attachment(path: &Path, expected: Option<u64>) -> Result<Vec<u8>> {
+    let bytes = tokio::fs::read(path).await.map_err(|_| Error::Client)?;
+    if Some(bytes.len() as u64) != expected {
+        return Err(Error::Client);
+    }
+    Ok(bytes)
+}
+
+/// File-backed gap transfer. The caller owns a fresh, absent destination
+/// and its cleanup, as for [Client::download_to].
+pub async fn download_attachment_to(
+    source: ta_telegram::Backup<'_>,
+    peer: PeerRef,
+    message: i64,
+    file: &Attachment,
+    config: &ta_config::MediaConfig,
+    path: &Path,
+) -> Result<()> {
+    transport::transfer(&source, peer, message, file, path, config, None)
+        .await
+        .map_err(|_| Error::Client)
+}
+
+struct History {
+    peer: PeerRef,
+    chat: i64,
+    after: Option<i32>,
+    earliest: Option<Instant>,
+    received: Option<chrono::NaiveDateTime>,
+    ready: VecDeque<(Mapped, HistoryMetadata, Option<Location>)>,
+    batch_len: usize,
+    maps: Vec<Location>,
+    current: Option<(i64, Attachment)>,
+    metadata: Option<HistoryMetadata>,
+    progress: failures::Progress,
+}
+
+/// One page of converted rows. File references live only until the next message.
+struct TelegramClient<'a, S> {
+    source: S,
+    store: Store,
+    config: AccountScopedConfig<'a>,
+    owner: i64,
+    catalog: Catalog,
+    batch: NonZeroUsize,
+    history: Option<History>,
+    report: Report,
+    seen_topics: HashSet<(i64, i64)>,
+    live_migrations: BTreeMap<i64, i64>,
+    has_primary: bool,
+    failure: Option<CaptureError>,
+    rich_paused: Option<Instant>,
+    descriptions_paused: bool,
+    previews: Previews,
+    cdn: Option<ta_telegram::Options>,
+}
+
+impl<'a, S: Source> TelegramClient<'a, S> {
+    fn new(
+        source: S,
+        store: Store,
+        config: AccountScopedConfig<'a>,
+        owner: i64,
+        catalog: Catalog,
+        batch: NonZeroUsize,
+    ) -> Self {
+        let report = Report {
+            account_id: store.account,
+            unresolved: catalog.unresolved,
+            ..Report::default()
+        };
+        Self {
+            source,
+            store,
+            cdn: transport::cdn_options(&config),
+            config,
+            owner,
+            catalog,
+            batch,
+            history: None,
+            report,
+            seen_topics: HashSet::new(),
+            live_migrations: BTreeMap::new(),
+            has_primary: false,
+            failure: None,
+            rich_paused: None,
+            descriptions_paused: false,
+            previews: Previews::history(),
+        }
+    }
+
+    async fn run(&mut self, archive: &Archive) -> std::result::Result<Report, CaptureError> {
+        let wanted = migrations::additions(&self.config, &self.catalog.followed);
+        let admitted = self.catalog.admit_followed(&self.source, &wanted).await?;
+        self.report.unresolved += wanted.len() - admitted.len();
+        // Both lists and all required lookups succeeded. Run once, even if
+        // every primary dialog was excluded, before the migration replay.
+        self.catalog
+            .apply_exclusions(&self.store, &self.config)
+            .await;
+        self.capture(archive).await?;
+
+        if !self.has_primary {
+            return Ok(std::mem::take(&mut self.report));
+        }
+        let before = self.report.completed.len();
+        let (adopted, ready) = self.reconcile_migrations().await?;
+        if ready > 0 {
+            self.capture(archive).await?;
+        }
+        if adopted > 0 {
+            eprintln!(
+                "FOLLOW_CHAT_MIGRATIONS adopted {adopted} supergroup(s), captured {} this run.",
+                self.report.completed.len() - before
+            );
+        }
+        Ok(std::mem::take(&mut self.report))
+    }
+
+    async fn capture(&mut self, archive: &Archive) -> std::result::Result<(), CaptureError> {
+        let batch = self.batch;
+        let result = archive.sweep(self, Utc::now().naive_utc(), batch).await;
+        if let Err(Error::Client) = result
+            && let Some(error) = self.failure.take()
+        {
+            return Err(error);
+        }
+        result?;
+        Ok(())
+    }
+
+    fn dialog(&self, id: i64) -> Result<&Dialog> {
+        self.catalog.peers.get(&id).ok_or(Error::Invalid)
+    }
+
+    // ta-backup commits each full batch before asking for another row, and
+    // commits the final partial batch before requesting pins.
+    async fn finish_maps(&mut self) -> Result<()> {
+        let h = self.history.as_mut().ok_or(Error::Invalid)?;
+        h.batch_len = 0;
+        for location in h.maps.drain(..) {
+            if self
+                .previews
+                .capture(
+                    &self.store.db,
+                    self.store.account,
+                    &self.config,
+                    Some(&self.source),
+                    location,
+                )
+                .await?
+                .is_some()
+            {
+                self.report.downloads += 1;
+            }
+        }
+        Ok(())
+    }
+
+    async fn read_page(&mut self) -> Result<()> {
+        let h = self.history.as_mut().ok_or(Error::Invalid)?;
+        let after = h.after.ok_or(Error::Invalid)?;
+        if let Some(earliest) = h.earliest {
+            tokio::time::sleep_until(earliest).await;
+        }
+        h.earliest = Some(Instant::now() + Duration::from_secs(1));
+        let page = match self.source.page(h.peer, after).await {
+            Ok(p) => p,
+            Err(err) if transport::inaccessible(&err) => {
+                h.after = None;
+                self.report.inaccessible += 1;
+                return Ok(());
+            }
+            Err(err) => return Err(failed(&mut self.failure, err)),
+        };
+        if page.next.is_some_and(|id| id <= after) {
+            return Err(Error::Invalid);
+        }
+        // A mismatched dialog or nonascending page is a source error, never
+        // evidence that the same message failed on a second run.
+        let mut previous = after;
+        for raw in &page.messages {
+            mapping::validate(raw, h.chat)?;
+            if raw.id() <= previous || page.next.is_some_and(|next| raw.id() > next) {
+                return Err(Error::Invalid);
+            }
+            previous = raw.id();
+        }
+        // Only fetch a new page after draining the previous one. A slow
+        // transfer must not make later rows on the page look newly observed.
+        debug_assert!(h.ready.is_empty());
+        h.received = Some(page.received);
+        h.after = page.next;
+        if h.after.is_none() {
+            self.report.completed.push(h.chat);
+        }
+        for mut raw in page.messages {
+            let id = i64::from(raw.id());
+            if matches!(raw, e::Message::Empty(_)) {
+                continue;
+            }
+            if self
+                .config
+                .base
+                .should_skip_topic(h.chat, mapping::topic(&raw))
+            {
+                h.progress.accept(id);
+                continue;
+            }
+            if let e::Message::Message(m) = &mut raw
+                && m.message.is_empty()
+                && let Some(e::RichMessage::Message(r)) = &m.rich_message
+                && r.part
+                && self.rich_paused.is_none_or(|until| Instant::now() >= until)
+            {
+                match self.source.rich(h.peer, m.id).await {
+                    Ok(rows) => complete_rich(m, rows),
+                    Err(ta_telegram::Error::Flood { seconds, .. }) => {
+                        self.rich_paused =
+                            Some(Instant::now() + Duration::from_secs(seconds.into()))
+                    }
+                    Err(_) => {}
+                }
+            }
+            let location = match &raw {
+                e::Message::Message(m) => Location::from_message(h.chat, m),
+                _ => None,
+            };
+            match mapping::map_content(raw, &page.names, &self.config, self.owner, h.chat) {
+                Ok(Some((mut mapped, mut fields))) => {
+                    h.progress.accept(id);
+                    // An absent aggregate on a complete history read clears
+                    // previous counts. Gap recovery retains its legacy semantics.
+                    mapped.message.reactions.get_or_insert_default();
+                    fields.sender = page.profiles.get(&mapped.message.sender.id).cloned();
+                    let location = location.filter(|_| fields.media.is_some());
+                    h.ready.push_back((mapped, fields, location));
+                }
+                Ok(None) => return Err(Error::Invalid),
+                Err(Error::Invalid) => h.progress.failed(&self.store, h.chat, id).await,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn complete_rich(original: &mut ta_telegram::tl::types::Message, rows: Vec<e::Message>) {
+    let Some(tree) = &original.rich_message else {
+        return;
+    };
+    let prefix = ta_messages::render_rich_message(&wire::rich(tree)).0;
+    for row in rows {
+        if let e::Message::Message(m) = row
+            && m.id == original.id
+            && m.peer_id == original.peer_id
+            && m.edit_date == original.edit_date
+            && m.message.is_empty()
+            && let Some(tree @ e::RichMessage::Message(r)) = &m.rich_message
+            && !r.part
+            && ta_messages::render_rich_message(&wire::rich(tree))
+                .0
+                .starts_with(&prefix)
+        {
+            original.rich_message = m.rich_message;
+            break;
+        }
+    }
+}
+
+fn failed(slot: &mut Option<CaptureError>, err: ta_telegram::Error) -> Error {
+    *slot = Some(err.into());
+    Error::Client
+}
+
+impl<S: Source> Client for TelegramClient<'_, S> {
+    async fn dialogs(&mut self, archived: bool) -> Result<Vec<User>> {
+        let list = self.catalog.list(archived, &self.config);
+        if !archived {
+            self.has_primary = !list.is_empty();
+        }
+        Ok(list)
+    }
+
+    fn shared_dialog(&self, chat: i64) -> Option<SharedDialog<'_>> {
+        let d = self.catalog.peers.get(&chat)?;
+        let kind = if d.kind.is_group {
+            SharedKind::Group
+        } else if d.kind.is_channel {
+            SharedKind::Channel
+        } else {
+            return None;
+        };
+        Some(SharedDialog {
+            kind,
+            title: &d.name,
+            username: d.username.as_deref(),
+            participants: d.participants,
+            forum: d.forum,
+        })
+    }
+
+    async fn topics(&mut self, chat: i64) -> Result<Vec<ForumTopic>> {
+        let peer = self.dialog(chat)?.peer;
+        let mut topics = Vec::new();
+        let mut cursor = Some(ta_telegram::TopicCursor::first(peer));
+        while let Some(c) = cursor {
+            let page = match self.source.topics(c).await {
+                Ok(page) => page,
+                Err(_) => {
+                    // Keep any accepted pages. Only a failed listing with no
+                    // usable topics warrants the per-root fallback.
+                    if topics.is_empty() {
+                        self.infer_topics(chat, peer).await;
+                    }
+                    break;
+                }
+            };
+            cursor = page.next;
+            let ids: Vec<_> = page
+                .raw
+                .iter()
+                .filter_map(|t| match t {
+                    e::ForumTopic::Topic(t)
+                        if !self.config.base.should_skip_topic(chat, Some(t.id.into())) =>
+                    {
+                        t.icon_emoji_id
+                    }
+                    _ => None,
+                })
+                .collect();
+            let mut icons = std::collections::HashMap::new();
+            if !ids.is_empty()
+                && let Ok(docs) = self.source.icons(&ids).await
+            {
+                for doc in docs {
+                    if let e::Document::Document(d) = doc
+                        && let Some(alt) = d.attributes.iter().find_map(|a| match a {
+                            e::DocumentAttribute::CustomEmoji(v) if !v.alt.is_empty() => {
+                                Some(v.alt.clone())
+                            }
+                            e::DocumentAttribute::Sticker(v) if !v.alt.is_empty() => {
+                                Some(v.alt.clone())
+                            }
+                            _ => None,
+                        })
+                    {
+                        icons.insert(d.id, alt);
+                    }
+                }
+            }
+            for topic in page.raw {
+                let e::ForumTopic::Topic(t) = topic else {
+                    continue;
+                };
+                if mapping::marked(&t.peer)? != chat {
+                    return Err(Error::Invalid);
+                }
+                if !t.title_missing
+                    && !t.title.is_empty()
+                    && !self
+                        .config
+                        .base
+                        .should_skip_topic(chat, Some(i64::from(t.id)))
+                {
+                    let id = i64::from(t.id);
+                    topics.push(ForumTopic {
+                        id,
+                        title: t.title,
+                        date: mapping::time(t.date)?,
+                        icon_color: t.icon_color,
+                        icon_emoji_id: t.icon_emoji_id,
+                        icon_emoji: t.icon_emoji_id.and_then(|id| icons.get(&id).cloned()),
+                        closed: t.closed,
+                        pinned: t.pinned,
+                        hidden: t.hidden,
+                    });
+                    self.count_topic(chat, id);
+                }
+            }
+        }
+        Ok(topics)
+    }
+
+    async fn history(&mut self, chat: i64, after: i64) -> Result<()> {
+        let after = i32::try_from(after).map_err(|_| Error::Invalid)?;
+        if after < 0 {
+            return Err(Error::Invalid);
+        }
+        let peer = self.dialog(chat)?.peer;
+        let details =
+            if self.config.base.media.download_chat_description && !self.descriptions_paused {
+                match self.source.description(peer).await {
+                    Ok(observed) => Some(observed),
+                    Err(ta_telegram::Error::Flood { .. }) => {
+                        self.descriptions_paused = true;
+                        None
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+        let d = self.dialog(chat)?;
+        self.store.describe(chat, d, details).await?;
+        if let Some(avatar) = d.avatar {
+            let capture = ta_assets::avatar::Capture {
+                db: &self.store.db,
+                account: self.store.account,
+                owner: self.owner,
+                scope: &self.config,
+            };
+            let source = &self.source;
+            let cdn = self.cdn.as_ref();
+            let short_wait = self.config.base.media.media_flood_sleep_threshold;
+            let _ = capture
+                .dialog(avatar, |req, path| async move {
+                    source
+                        .save(
+                            &req,
+                            &path,
+                            &ta_telegram::DownloadOptions {
+                                cdn,
+                                parallel: None,
+                            },
+                            short_wait,
+                        )
+                        .await
+                })
+                .await;
+        }
+
+        self.history = Some(History {
+            peer,
+            chat,
+            after: (after < i32::MAX).then_some(after),
+            earliest: None,
+            received: None,
+            ready: VecDeque::new(),
+            batch_len: 0,
+            maps: Vec::new(),
+            current: None,
+            metadata: None,
+            progress: failures::Progress::new(i64::from(after)),
+        });
+        // Only selected dialogs contribute live evidence. An unrelated group
+        // seen during discovery must never expand this account's scope.
+        if let Some(target) = self
+            .dialog(chat)?
+            .migrated_to
+            .and_then(|p| p.id.bot_api_dialog_id())
+        {
+            self.live_migrations.insert(chat, target);
+        }
+        self.report.dialogs += 1;
+        Ok(())
+    }
+
+    async fn next_message(&mut self) -> Result<Option<Message>> {
+        let h = self.history.as_mut().ok_or(Error::Invalid)?;
+        h.current = None;
+        if h.batch_len == self.batch.get() {
+            self.finish_maps().await?;
+        }
+        loop {
+            let h = self.history.as_mut().ok_or(Error::Invalid)?;
+            if let Some((mapped, fields, location)) = h.ready.pop_front() {
+                h.batch_len += 1;
+                h.maps.extend(location);
+                h.current = mapped.file.map(|f| (mapped.message.id, f));
+                h.metadata = Some(fields);
+                self.report.messages += 1;
+                return Ok(Some(mapped.message));
+            }
+            if h.after.is_none() {
+                return Ok(None);
+            }
+            self.read_page().await?;
+        }
+    }
+
+    fn history_observed_at(&self) -> chrono::NaiveDateTime {
+        self.history
+            .as_ref()
+            .and_then(|h| h.received)
+            .expect("history row must have a page timestamp")
+    }
+
+    fn take_metadata(&mut self) -> Option<HistoryMetadata> {
+        self.history.as_mut()?.metadata.take()
+    }
+
+    fn history_cursor_limit(&self) -> Option<i64> {
+        self.history.as_ref()?.progress.limit()
+    }
+
+    fn filtered_through(&self) -> Option<i64> {
+        self.history.as_ref()?.progress.suffix()
+    }
+
+    async fn download(&mut self, chat: i64, message: i64, document: &Document) -> Result<Vec<u8>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("payload");
+        self.download_to(chat, message, document, &path).await?;
+        read_attachment(&path, Some(document.size)).await
+    }
+
+    async fn download_to(
+        &mut self,
+        chat: i64,
+        message: i64,
+        document: &Document,
+        path: &Path,
+    ) -> Result<()> {
+        let h = self.history.as_ref().ok_or(Error::Invalid)?;
+        let (id, file) = h.current.as_ref().ok_or(Error::Invalid)?;
+        if h.chat != chat
+            || *id != message
+            || file.id != document.id
+            || file.download.expected_bytes != Some(document.size)
+        {
+            return Err(Error::Invalid);
+        }
+        transport::transfer(
+            &self.source,
+            h.peer,
+            message,
+            file,
+            path,
+            &self.config.base.media,
+            self.cdn.as_ref(),
+        )
+        .await
+        .map_err(|err| failed(&mut self.failure, err))?;
+        // Count completed transfers only. The writer checks again while hashing.
+        let meta = tokio::fs::symlink_metadata(path).await?;
+        if !meta.is_file() {
+            return Err(Error::Storage);
+        }
+        if meta.len() != document.size {
+            return Err(Error::ShortDownload);
+        }
+        self.report.downloads += 1;
+        Ok(())
+    }
+
+    async fn pinned(&mut self, chat: i64, limit: usize) -> Result<Vec<i64>> {
+        self.finish_maps().await?;
+        let h = self.history.take().ok_or(Error::Invalid)?;
+        if h.chat != chat {
+            return Err(Error::Invalid);
+        }
+        h.progress.finish(&self.store, chat).await;
+        match self.source.pins(h.peer).await {
+            Ok(mut ids) => {
+                ids.truncate(limit);
+                Ok(ids)
+            }
+            Err(e) if transport::inaccessible(&e) => self.store.pins(chat).await,
+            Err(e) => Err(failed(&mut self.failure, e)),
+        }
+    }
+
+    async fn folders(&mut self) -> Result<Vec<Folder>> {
+        self.catalog.folders(&self.store).await
+    }
+}
+
+#[cfg(test)]
+mod tests;
