@@ -82,17 +82,19 @@ fn document_kept(cfg: &MediaConfig, mime: Option<&str>, name: Option<&str>) -> b
     if types.is_empty() || (mime.is_none() && name.is_none()) {
         return true;
     }
-    let mime = mime.unwrap_or_default().to_lowercase();
-    let name = name.unwrap_or_default().to_lowercase();
+    // SQLite's LOWER and LIKE fold ASCII letters only, so U+212A KELVIN SIGN
+    // never matches `k` there. Fold the same way on both sides.
+    let mime = mime.unwrap_or_default().to_ascii_lowercase();
+    let name = name.unwrap_or_default().to_ascii_lowercase();
     types.contains(&mime)
         || types.iter().any(|t| {
-            mime.strip_prefix(t.as_str())
+            mime.strip_prefix(t.to_ascii_lowercase().as_str())
                 .is_some_and(|rest| rest.contains(';'))
         })
         || cfg
             .download_document_mime_extensions
             .iter()
-            .any(|extension| name.ends_with(extension.as_str()))
+            .any(|extension| name.ends_with(extension.to_ascii_lowercase().as_str()))
 }
 
 impl Pass<'_> {
