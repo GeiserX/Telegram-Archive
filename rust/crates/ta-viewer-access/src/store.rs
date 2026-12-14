@@ -162,7 +162,7 @@ pub(super) async fn issue(db: &Database, key: &str, login: Login<'_>) -> Result<
                 (token,username,role,allowed_chat_ids,allowed_accounts,allowed_chat_refs,
                  no_download,source_token_id,created_at,last_accessed)
                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9)")
-                .bind(key).bind(&user.username).bind(user.role).bind(restricted.then_some("[]"))
+                .bind(&key).bind(&user.username).bind(user.role).bind(restricted.then_some("[]"))
                 .bind(&user.accounts).bind(&user.refs).bind(i32::from(user.no_download))
                 .bind(source).bind(timestamp).execute(&mut *$tx).await?;
             // Keep the new session and the newest nine others, as Python
