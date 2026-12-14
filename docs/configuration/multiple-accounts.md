@@ -2,6 +2,8 @@
 
 One archive can hold several Telegram accounts.
 
+For Rust, each session name identifies a private directory. [Authorize each new owner](../getting-started/telegram-login.md#rust-login) with a fresh name. When adding an account, run `auth` with just the new account configured and its intended session name, then restore the full indexed settings for capture. The steps below that reuse existing session files apply to Python.
+
 ## Single-account and indexed mode
 
 An install starts in single-account mode. It reads one account from `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` and `TELEGRAM_PHONE`.

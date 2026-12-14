@@ -2,6 +2,8 @@
 
 This page covers one-off jobs on an archive that is already running.
 
+For the [Rust services](../getting-started/docker.md#rust-services), pass the [command](../reference/cli.md#rust-commands) directly, for example `docker compose run --rm telegram-backup check-media`. The entrypoint can migrate the database before the command runs. Use a copy for dry runs. The Python examples and repository scripts below require the Python installation.
+
 ## Ground rules
 
 Stop the backup service before any command that connects to Telegram, and start it again afterwards. See [One client per session](../getting-started/telegram-login.md#one-client-per-session).
@@ -323,7 +325,7 @@ The rows that point at them are then copied as they are. The report and the dry 
 
 ## Maintenance scripts
 
-The repository's `scripts/` folder ships in the backup image under `/app/scripts`. It is not part of the PyPI package. Run a script in the backup container from `/app`. When a script has `--dry-run`, always run it with that flag first:
+The repository's `scripts/` folder ships in the Python backup image under `/app/scripts`. It is not part of the PyPI package. Run a script in the backup container from `/app`. When a script has `--dry-run`, always run it with that flag first:
 
 ```bash
 docker compose run --rm telegram-backup python scripts/detect_albums.py --dry-run

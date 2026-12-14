@@ -1,7 +1,7 @@
 name: Wheels
 
 # Test each tg-archive wheel on its native runner, with the telegram-archive
-# bridge beside it. Nothing in this workflow publishes.
+# bridge beside it. The release workflow publishes the checked set.
 on:
   # Every pull request, so stacked release branches build all five wheels too.
   pull_request:
