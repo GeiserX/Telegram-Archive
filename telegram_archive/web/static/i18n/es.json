@@ -668,6 +668,7 @@
   "Go to message from {name}": "Ir al mensaje de {name}",
   "Invalid or expired token": "Token no válido o caducado",
   "Invalid username or password": "Usuario o contraseña incorrectos",
+  "Share login is unavailable in this setup": "El acceso con enlace compartido no está disponible en esta configuración",
   "It came back on {time}.": "Volvió el {time}.",
   "Login failed": "No se pudo iniciar sesión",
   "Media viewer": "Visor multimedia",

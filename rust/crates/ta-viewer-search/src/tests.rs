@@ -237,6 +237,28 @@ async fn unrelated_tags_do_not_use_up_the_scan_cap() {
     assert_eq!(page["results"][0]["text"], "old #cats");
 }
 
+// A cashtag matches case-sensitively, so other-case decoys never use up the cap.
+#[tokio::test]
+async fn other_case_cashtags_do_not_use_up_the_scan_cap() {
+    let db = archive().await;
+    sqlx::raw_sql(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000)
+         INSERT INTO messages (account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+         SELECT 1,8,1000+i,'2021-01-01 00:00:00','x $k',0,0 FROM n;
+         UPDATE messages SET text='old $K', date='2019-01-01 00:00:00'
+         WHERE account_id=1 AND chat_id=8 AND id=1;",
+    )
+    .execute(pool(&db))
+    .await
+    .unwrap();
+    let app = viewer(&db, all(), false);
+    let page = request(&app, "/api/tags/%24K", 200).await;
+    assert_eq!(page["total"], 1, "{page}");
+    assert_eq!(page["total_capped"], false, "{page}");
+    assert_eq!(page["truncated"], false, "{page}");
+    assert_eq!(page["results"][0]["text"], "old $K");
+}
+
 // F018: a scan that read exactly the cap and found the end is not truncated.
 #[tokio::test]
 async fn truncation_needs_a_candidate_past_the_cap() {
