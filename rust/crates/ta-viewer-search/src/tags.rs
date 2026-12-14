@@ -54,6 +54,30 @@ async fn service_filter(db: &Database) -> Result<&'static str, Error> {
 }
 
 const SCAN_CAP: usize = 3000;
+const LOOKAHEAD: usize = SCAN_CAP + 1;
+
+/// The LIKE body of the SQL prefilter: a superset of what the boundary regex
+/// accepts. SQLite folds only ASCII case in `lower()` and LIKE, and PostgreSQL
+/// ILIKE folds by the database locale, so a hashtag letter with a case
+/// variant outside ASCII becomes a one-character wildcard. Simple case
+/// folding maps one character to one, so `_` covers every variant. `k` and
+/// `s` stand in too: the Kelvin sign and the long s fold to them. Cashtags
+/// match case-sensitively and are ASCII, so they keep every letter.
+fn candidate(tag: &str) -> String {
+    let hashtag = tag.starts_with('#');
+    tag.chars()
+        .map(|c| match c {
+            '_' => r"\_".to_owned(),
+            'k' | 'K' | 's' | 'S' if hashtag => "_".to_owned(),
+            c if hashtag && !c.is_ascii() && cased(c) => "_".to_owned(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
+fn cased(c: char) -> bool {
+    !c.to_lowercase().eq(c.to_uppercase())
+}
 
 // Python's \w is letters, numbers and underscore, excluding combining marks.
 static VALID: LazyLock<Regex> =
@@ -100,7 +124,7 @@ pub(super) async fn search(
         regex::escape(&tag)
     ))
     .expect("validated literal tag");
-    let pattern = format!("%{}%", tag.replace('_', r"\_"));
+    let pattern = format!("%{}%", candidate(&tag));
     let grants = Grants::from(&user.scope);
     let pg = matches!(db, Database::Postgres(_));
     let prefilter = if pg {
@@ -138,7 +162,7 @@ pub(super) async fn search(
                c.type AS chat_type
         FROM messages m {CHAT} {SENDER}
         WHERE m.text IS NOT NULL AND {prefilter} AND {filter} AND {fold}{visibility}
-        ORDER BY {ORDER} LIMIT {SCAN_CAP}",
+        ORDER BY {ORDER} LIMIT {LOOKAHEAD}",
         access(pg)
     );
 
@@ -176,7 +200,13 @@ pub(super) async fn search(
     let mut scanned = 0;
     let mut matched = 0;
     let mut results = Vec::new();
+    let mut capped = false;
     while let Some(row) = rows.try_next().await? {
+        // One row past the cap only proves the scan stopped before the end.
+        if scanned == SCAN_CAP {
+            capped = true;
+            break;
+        }
         scanned += 1;
         if boundary.is_match(&row.text) {
             if (offset..end).contains(&matched) {
@@ -189,7 +219,6 @@ pub(super) async fn search(
         }
     }
     let more = matched > end;
-    let capped = scanned == SCAN_CAP;
     Ok(Json(json!({
         "tag": tag, "results": results, "has_more": more, "truncated": capped && !more,
         "total": (offset == 0).then_some(matched), "total_capped": (offset == 0).then_some(capped)
