@@ -35,7 +35,7 @@ type Pending = watch::Receiver<Option<Option<PathBuf>>>;
 
 pub(super) struct Cache {
     configured: Option<PathBuf>,
-    state: std::sync::Mutex<Option<(PathBuf, Option<tempfile::TempDir>)>>,
+    state: std::sync::Mutex<HashMap<PathBuf, (PathBuf, Option<tempfile::TempDir>)>>,
     images: Semaphore,
     videos: Semaphore,
     // One shared generation per destination, as in 9.x. Waiters only watch it,
@@ -56,7 +56,10 @@ fn open_cache(
     configured: Option<&Path>,
 ) -> Option<(PathBuf, Option<tempfile::TempDir>)> {
     let dir = configured
-        .map(Path::to_path_buf)
+        .map(|base| {
+            let scope = format!("{:x}", Sha256::digest(media.as_os_str().as_encoded_bytes()));
+            base.join(scope)
+        })
         .unwrap_or_else(|| media.join(".thumbs"));
     if std::fs::create_dir_all(&dir).is_ok()
         && let Ok(path) = dir.canonicalize()
@@ -71,7 +74,12 @@ fn open_cache(
 }
 impl Cache {
     pub(super) fn new(media: Option<&Path>, configured: Option<&Path>) -> Self {
-        let initial = media.and_then(|media| open_cache(media, configured));
+        let mut initial = HashMap::new();
+        if let Some(media) = media
+            && let Some(entry) = open_cache(media, configured)
+        {
+            initial.insert(media.to_path_buf(), entry);
+        }
         Self {
             configured: configured.map(Path::to_path_buf),
             state: std::sync::Mutex::new(initial),
@@ -83,12 +91,12 @@ impl Cache {
     }
     fn cache_root(&self, media: &Path) -> Option<PathBuf> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((path, _)) = guard.as_ref() {
+        if let Some((path, _)) = guard.get(media) {
             return Some(path.clone());
         }
         let created = open_cache(media, self.configured.as_deref())?;
         let path = created.0.clone();
-        *guard = Some(created);
+        guard.insert(media.to_path_buf(), created);
         Some(path)
     }
     async fn destination(&self, media: &Path, rel: &Path) -> Option<PathBuf> {

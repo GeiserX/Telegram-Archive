@@ -910,3 +910,53 @@ async fn f025_gallery_has_more_counts_gallery_items_not_storage_rows() {
     assert_eq!(p2["items"][0]["id"], "9_photo");
     assert_eq!(p2["has_more"], false);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn thumbnail_cache_follows_switched_media_root_symlink() {
+    use std::os::unix::fs::symlink;
+
+    for use_configured_cache in [false, true] {
+        let db = sqlite(
+            "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+             VALUES (1,7,'room','private',0);
+            INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+             VALUES (1,7,1,1,'2024-01-02 12:00:00','photo',0,0);
+            INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded)
+             VALUES (1,7,1,'m1','photo','7/photo.png',1);",
+        )
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let root_a = tmp.path().join("root-a");
+        let root_b = tmp.path().join("root-b");
+        fs::create_dir_all(root_a.join("7")).unwrap();
+        fs::create_dir_all(root_b.join("7")).unwrap();
+        image::RgbImage::from_pixel(64, 64, image::Rgb([220, 20, 20]))
+            .save(root_a.join("7/photo.png"))
+            .unwrap();
+        image::RgbImage::from_pixel(64, 64, image::Rgb([20, 20, 220]))
+            .save(root_b.join("7/photo.png"))
+            .unwrap();
+        let link = tmp.path().join("media");
+        symlink(&root_a, &link).unwrap();
+        let configured = use_configured_cache.then(|| tmp.path().join("cache"));
+        let router = router_with_options(
+            db,
+            Options {
+                media_root: link.clone(),
+                thumbnail_cache: configured,
+                ..Options::default()
+            },
+        );
+        let app = client(&router, "master", false, r#"["room"]"#);
+
+        let (_, first) = request(&app, "/media/thumb/320/room/1_photo", &[], 200).await;
+        fs::remove_file(&link).unwrap();
+        symlink(&root_b, &link).unwrap();
+        let (_, second) = request(&app, "/media/thumb/320/room/1_photo", &[], 200).await;
+        assert_ne!(
+            first, second,
+            "switching media_root symlink from A to B must serve B's thumbnail (configured={use_configured_cache})"
+        );
+    }
+}
