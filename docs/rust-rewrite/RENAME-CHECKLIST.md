@@ -29,8 +29,6 @@ curl -fsSL "https://itunes.apple.com/lookup?id=${IOS_APP_ID:?set the public App 
   jq -e '.results[0].version | split(".") | map(tonumber) | . >= [0,2,6]'
 ```
 
-- [ ] Restore the two `API-10.md` links in `docs/operations/upgrading.md` and `docs/reference/api.md` once the viewer contract stage is merged.
-
 - [ ] Confirm ownership or availability of both new Docker Hub names and the new PyPI project before the GitHub move. A 404 alone does not establish availability. Confirm the names in each publisher dashboard. Save the current Pages root and 404 page for rollback.
 
 ```bash
