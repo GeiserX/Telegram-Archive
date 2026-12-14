@@ -21,6 +21,13 @@ impl Recorder {
 }
 
 impl Handlers for Recorder {
+    async fn migration_status(&mut self, env: &Environment) -> HandlerResult<String> {
+        self.record(format!(
+            "migration-status {}",
+            env.get("DATABASE_PATH").unwrap_or("default")
+        ))?;
+        Ok("Database schema revision: 001".into())
+    }
     async fn migrate(&mut self, env: &Environment) -> HandlerResult {
         self.record(format!(
             "migrate {}",
@@ -936,4 +943,15 @@ fn disabled_dotenv_and_repeated_startup() {
     fs::write(&path, "DELETION_MODE=bad").unwrap();
     f.expect(BIN, &["status"], 0);
     assert_eq!(f.env.get("DELETION_MODE"), None);
+}
+
+#[test]
+fn migrate_status_reports_the_stamp_without_migrating() {
+    let mut f = Fixture::new(&[]);
+    let (out, _) = f.expect(BIN, &["migrate", "--status"], 0);
+    assert_eq!(out, "Database schema revision: 001\n");
+    assert_eq!(f.handler.calls, ["migration-status default"]);
+    f.handler.calls.clear();
+    f.expect(BIN, &["migrate"], 0);
+    assert_eq!(f.handler.calls, ["migrate default"]);
 }
