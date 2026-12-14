@@ -144,6 +144,11 @@ pub async fn subscribe(
     if !data["chat_id"].is_null() {
         return Err(bad("chat_id is no longer accepted; send chat_ref"));
     }
+    // Keys the encoder would refuse can never receive a push: refuse them now
+    // instead of storing a registration that answers "subscribed" and is dead.
+    if !vapid::valid_keys(p256dh, auth) {
+        return Err(bad("Invalid subscription keys"));
+    }
     endpoint(raw)
         .await
         .ok_or_else(|| bad("Invalid subscription endpoint"))?;
@@ -298,17 +303,19 @@ pub async fn unsubscribe(
     }
     let data: Value = serde_json::from_slice(&body).map_err(|_| bad("Invalid JSON"))?;
     let raw = field(&data, "endpoint").ok_or_else(|| bad("Missing endpoint"))?;
-    let result = query!(
+    // The browser has already left the push service. A failed delete must say
+    // so, so the browser keeps the endpoint and retries; a missing row is
+    // still a success.
+    query!(
         &app.db,
         fetch_optional,
         (i32,),
         "DELETE FROM push_subscriptions WHERE endpoint=$1 AND username=$2 RETURNING id",
         raw,
         &user.username
-    );
-    Ok(Json(
-        json!({"status":if result.is_ok() {"unsubscribed"} else {"not_found"}}),
-    ))
+    )
+    .map_err(unavailable)?;
+    Ok(Json(json!({"status":"unsubscribed"})))
 }
 
 #[derive(FromRow)]
