@@ -4368,7 +4368,9 @@ dependencies = [
 name = "ta-scope"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -4463,6 +4465,7 @@ dependencies = [
  "ta-viewer-media",
  "ta-viewer-messages",
  "ta-viewer-search",
+ "ta-viewer-shape",
  "ta-viewer-stats",
  "ta-viewer-transcripts",
  "tempfile",
@@ -4554,6 +4557,7 @@ dependencies = [
  "ta-scope",
  "ta-viewer-access",
  "ta-viewer-admin",
+ "ta-viewer-shape",
  "tokio",
  "tokio-stream",
  "tokio-tungstenite",
@@ -4643,6 +4647,20 @@ dependencies = [
  "ta-scope",
  "ta-search",
  "tempfile",
+ "tokio",
+ "tower",
+]
+
+[[package]]
+name = "ta-viewer-shape"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "chrono-tz",
+ "futures-util",
+ "serde_json",
+ "ta-clock",
  "tokio",
  "tower",
 ]

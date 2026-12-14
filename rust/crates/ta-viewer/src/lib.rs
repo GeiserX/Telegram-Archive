@@ -17,7 +17,9 @@ use axum::{
 use serde_json::json;
 use tower_http::catch_panic::CatchPanicLayer;
 
+mod server;
 pub use health::DatabaseProbe;
+pub use server::serve;
 
 pub struct ViewerConfig {
     /// Directory containing templates/index.html and static/.
@@ -28,6 +30,22 @@ pub struct ViewerConfig {
     pub open_path: bool,
     pub cors_origins: String,
     pub database: Option<DatabaseProbe>,
+}
+
+// Wheels place the binary under telegram_archive/_bin. Resolve the bundled
+// assets here so the normal environment and --env-file precedence still apply.
+fn default_web_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| {
+            let bin = path.parent()?;
+            if bin.file_name()? != "_bin" {
+                return None;
+            }
+            Some(bin.parent()?.join("web"))
+        })
+        .filter(|root| root.join("templates/index.html").is_file())
+        .unwrap_or_else(|| PathBuf::from("telegram_archive/web"))
 }
 
 impl ViewerConfig {
@@ -46,7 +64,8 @@ impl ViewerConfig {
     pub fn from_env() -> Result<Self, &'static str> {
         let mut config = Self::new(
             ta_config::environment::var_os("VIEWER_WEB_DIR")
-                .unwrap_or_else(|| "telegram_archive/web".into()),
+                .map(PathBuf::from)
+                .unwrap_or_else(default_web_dir),
         );
         config.theme = ta_config::environment::var("VIEWER_DEFAULT_THEME").unwrap_or_default();
         config.background =
@@ -101,8 +120,10 @@ pub fn router(config: ViewerConfig, routes: Router) -> Router {
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed);
     // Preflight must run before method dispatch so Axum does not add an Allow header.
+    // The v10 shape layer sits inside CORS so it sees the handler's own response.
     Router::new()
         .fallback_service(application)
+        .layer(middleware::from_fn(ta_viewer_shape::layer))
         .layer(middleware::from_fn_with_state(cors, policy::apply))
         .layer(CatchPanicLayer::custom(|_| {
             ViewerError::Internal.into_response()
