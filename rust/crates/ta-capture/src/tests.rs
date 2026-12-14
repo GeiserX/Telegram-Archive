@@ -1313,3 +1313,55 @@ async fn guessed_legacy_id_does_not_discard_a_completed_history_download() {
     assert_eq!((downloaded, file.as_deref()), (1, Some("12")));
     assert_eq!(std::fs::read(path.unwrap()).unwrap(), b"abc");
 }
+
+#[tokio::test]
+async fn a_clean_pass_keeps_no_failure_from_the_pass_before() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), temp.path().join("media"), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let config = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+    let mut capture = client(
+        Fake {
+            script: Some(vec![]),
+            ..Default::default()
+        },
+        &db,
+        archive.account_id(),
+        &config,
+    );
+    // An earlier pass recorded a failure that the archive then swallowed.
+    capture.failure = Some(CaptureError::Telegram);
+    capture.capture(&archive).await.unwrap();
+    assert!(capture.failure.is_none());
+}
+
+// 9.x writes SQLite times with exactly six fractional digits, and SQLite
+// compares them as text, so a sub-microsecond clock must not leak through.
+#[tokio::test]
+async fn deleted_account_time_keeps_six_fractional_digits() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let store = Store {
+        db: db.clone(),
+        account: 1,
+    };
+    let mut dialog = forum_dialog();
+    (dialog.kind, dialog.forum, dialog.deleted) = (ChatKind::default(), false, true);
+    let at = chrono::DateTime::from_timestamp(1_735_689_600, 123_456_789)
+        .unwrap()
+        .naive_utc();
+    ta_backup::fix_clock(Some(at));
+    store.describe(42, &dialog, None).await.unwrap();
+    ta_backup::fix_clock(None);
+    let Database::Sqlite(pool) = &db else {
+        panic!()
+    };
+    let text: String = sqlx::query_scalar("SELECT account_deleted_at FROM users WHERE id=42")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(text, "2025-01-01 00:00:00.123456");
+}
