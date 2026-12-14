@@ -38,7 +38,10 @@ with an optional `+asyncpg` suffix and SQLx connection parameters.
   the active search path. A legacy estimate follows the entrypoint's checks
   through `018`. Migration validates the layout separately before using it.
 - Call `db.migrate().await?` on a writable connection with other writers
-  stopped. Empty databases get all 24 tables, indexes, search objects,
+  stopped. A read-only SQLite archive already at the head revision still
+  migrates: `migrate_report()` lists the optional change feed indexes it could
+  not create, and `Migrated::warning()` gives the line to show. A read-only
+  archive that needs a required migration fails. Empty databases get all 24 tables, indexes, search objects,
   default account 1 and Alembic bookkeeping. SQLite uses FTS5 when compiled
   in. PostgreSQL needs generated column support and permission to install
   `pg_trgm` if absent. Run migrations in one application schema.

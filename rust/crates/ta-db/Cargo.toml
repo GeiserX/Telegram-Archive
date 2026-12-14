@@ -11,7 +11,6 @@ base64 = "0.23"
 chrono = "0.4"
 fs2 = "0.4"
 getrandom = "0.4"
-log = "0.4"
 serde_json = "1"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "sqlite", "postgres", "chrono"] }
 thiserror = "2"
@@ -19,6 +18,5 @@ tokio = { version = "1", features = ["rt"] }
 url = "2"
 
 [dev-dependencies]
-log = { version = "0.4", features = ["std"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }

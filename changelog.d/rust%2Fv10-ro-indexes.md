@@ -1,0 +1,1 @@
+- `migrate` now succeeds on a read-only SQLite archive that is already at the head revision, as 9.x does. It skips the four optional change feed indexes and prints one warning that names them. Change feed queries on that archive stay slower until it is migrated writable. A read-only archive that needs a required migration still fails.

@@ -1,4 +1,4 @@
-use ta_db::{Database, Error, HEAD, OPTIONAL_INDEXES, connect, migrate};
+use ta_db::{Database, Error, HEAD, OPTIONAL_INDEXES, connect, migrate, migrate_report};
 
 #[tokio::test]
 async fn fresh_sqlite_and_fts_triggers() {
@@ -412,28 +412,6 @@ async fn sqlite_change_pages_read_in_index_order() {
     }
 }
 
-struct Warnings(std::sync::Mutex<Vec<String>>);
-
-impl log::Log for Warnings {
-    fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() <= log::Level::Warn
-    }
-    fn log(&self, record: &log::Record) {
-        if self.enabled(record.metadata()) {
-            self.0.lock().unwrap().push(record.args().to_string());
-        }
-    }
-    fn flush(&self) {}
-}
-
-static WARNINGS: Warnings = Warnings(std::sync::Mutex::new(Vec::new()));
-
-fn warnings() -> Vec<String> {
-    let _ = log::set_logger(&WARNINGS);
-    log::set_max_level(log::LevelFilter::Warn);
-    WARNINGS.0.lock().unwrap().clone()
-}
-
 /// A file archive at the head revision without v10's optional indexes, as
 /// 9.x leaves it.
 async fn head_archive_without_indexes(path: &std::path::Path) -> String {
@@ -474,47 +452,70 @@ fn set_read_only(path: &std::path::Path, read_only: bool) {
     std::fs::set_permissions(path, permissions).unwrap();
 }
 
+/// Migrate once through `url` and return the warnings it reports.
+async fn warnings(url: &str) -> ta_db::Result<Vec<String>> {
+    let db = connect(url).await.unwrap();
+    let report = migrate_report(&db).await;
+    db.close().await;
+    report.map(|report| report.warning().into_iter().collect())
+}
+
+const SKIPPED: &str = "read-only archive: skipping 4 optional indexes; queries on the change feed will be slower (ix_message_versions_event_at, ix_reaction_history_event_at, ix_messages_deleted_event_at, ix_media_transcripts_event_at)";
+
 #[tokio::test]
 async fn read_only_archive_at_head_skips_only_the_optional_indexes() {
-    // Install the capture before any migrate logs.
-    warnings();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("archive.db");
     let url = head_archive_without_indexes(&path).await;
     let before = std::fs::read(&path).unwrap();
-    // Opened read-only by its URL, and by a file the process cannot write.
-    let ro = connect(&format!("{url}?mode=ro")).await.unwrap();
-    ro.migrate().await.unwrap();
-    ro.close().await;
+    // Opened read-only by its URL, and as a file the process cannot write.
+    let mut seen = warnings(&format!("{url}?mode=ro")).await.unwrap();
     set_read_only(&path, true);
-    let locked = connect(&url).await.unwrap();
-    locked.migrate().await.unwrap();
-    locked.close().await;
+    seen.extend(warnings(&url).await.unwrap());
     set_read_only(&path, false);
+    assert_eq!(seen, [SKIPPED, SKIPPED]);
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    let skipped: Vec<String> = warnings()
-        .into_iter()
-        .filter(|w| w.starts_with("read-only archive"))
-        .collect();
-    assert!(!skipped.is_empty());
-    for warning in &skipped {
-        assert!(
-            warning.starts_with("read-only archive: skipping 4 optional indexes; queries on the change feed will be slower"),
-            "{warning}"
-        );
-        assert!(
-            OPTIONAL_INDEXES.iter().all(|name| warning.contains(name)),
-            "{warning}"
-        );
-    }
     assert!(indexes(&url).await.is_empty());
-    // The same archive, writable, gains all four.
-    let db = connect(&url).await.unwrap();
-    db.migrate().await.unwrap();
-    db.close().await;
+    // The same archive, writable, gains all four and warns about nothing.
+    assert_eq!(warnings(&url).await.unwrap(), Vec::<String>::new());
     let mut expected = OPTIONAL_INDEXES.map(String::from).to_vec();
     expected.sort();
     assert_eq!(indexes(&url).await, expected);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_only_folder_at_head_skips_the_optional_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("archive");
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("archive.db");
+    let url = head_archive_without_indexes(&path).await;
+    let before = std::fs::read(&path).unwrap();
+    // The file is writable, but its folder cannot hold a journal.
+    set_read_only(&folder, true);
+    let seen = warnings(&url).await;
+    set_read_only(&folder, false);
+    assert_eq!(seen.unwrap(), [SKIPPED]);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_failure_other_than_read_only_still_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let url = head_archive_without_indexes(&path).await;
+    let db = connect(&url).await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    // Another object holds the first index's name, so creating it fails.
+    sqlx::query("CREATE TABLE ix_message_versions_event_at (x)")
+        .execute(pool)
+        .await
+        .unwrap();
+    db.close().await;
+    assert!(warnings(&url).await.is_err());
 }
 
 #[tokio::test]
@@ -536,18 +537,15 @@ async fn read_only_archive_behind_head_still_fails() {
         .unwrap();
     db.close().await;
     let before = std::fs::read(&path).unwrap();
-    let ro = connect(&format!("{url}?mode=ro")).await.unwrap();
-    assert!(ro.migrate().await.is_err());
-    ro.close().await;
+    assert!(warnings(&format!("{url}?mode=ro")).await.is_err());
     set_read_only(&path, true);
-    let locked = connect(&url).await.unwrap();
-    assert!(locked.migrate().await.is_err());
-    locked.close().await;
+    let locked = warnings(&url).await;
     set_read_only(&path, false);
+    assert!(locked.is_err());
     assert_eq!(std::fs::read(&path).unwrap(), before);
     // Writable, the same archive upgrades: only the open mode failed it.
+    assert_eq!(warnings(&url).await.unwrap(), Vec::<String>::new());
     let db = connect(&url).await.unwrap();
-    db.migrate().await.unwrap();
     assert_eq!(
         db.capabilities().await.unwrap().revision.as_deref(),
         Some(HEAD)

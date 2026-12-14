@@ -10,7 +10,7 @@ mod share;
 mod viewer;
 
 pub use connect::{connect, postgres_options};
-pub use migrate::{HEAD, OPTIONAL_INDEXES, migrate};
+pub use migrate::{HEAD, Migrated, OPTIONAL_INDEXES, migrate, migrate_report};
 pub use schema::Capabilities;
 pub use settings::sqlite_url;
 pub use share::{
@@ -38,6 +38,11 @@ impl Database {
 
     pub async fn migrate(&self) -> Result<()> {
         migrate(self).await
+    }
+
+    /// [Database::migrate], and report what it had to leave undone.
+    pub async fn migrate_report(&self) -> Result<Migrated> {
+        migrate_report(self).await
     }
 
     pub async fn close(&self) {
