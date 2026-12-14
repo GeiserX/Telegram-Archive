@@ -44,8 +44,8 @@ impl Endpoint {
         // The internal viewer request must always stay on its direct route.
         if webhook {
             let setting = |name: &str| {
-                std::env::var(name.to_ascii_lowercase())
-                    .or_else(|_| std::env::var(name))
+                ta_config::environment::var(&name.to_ascii_lowercase())
+                    .or_else(|_| ta_config::environment::var(name))
                     .ok()
                     .filter(|s| !s.is_empty())
             };
@@ -61,7 +61,8 @@ impl Endpoint {
                 builder = builder.proxy(proxy);
             }
             if url.scheme() == "https"
-                && let Some(ca) = std::env::var_os("SSL_CERT_FILE").filter(|s| !s.is_empty())
+                && let Some(ca) =
+                    ta_config::environment::var_os("SSL_CERT_FILE").filter(|s| !s.is_empty())
             {
                 let pem = std::fs::read(ca).map_err(|_| ConfigError::HttpEndpoint)?;
                 let certs = reqwest::Certificate::from_pem_bundle(&pem)

@@ -4265,6 +4265,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "ta-config",
  "ta-db",
  "tempfile",
  "tokio",
@@ -4281,6 +4282,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "ta-config",
  "thiserror 2.0.21",
  "tokio",
 ]

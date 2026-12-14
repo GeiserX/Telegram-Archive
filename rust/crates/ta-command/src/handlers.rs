@@ -59,6 +59,10 @@ impl MediaReport {
 /// always fails. Handlers own connections, cleanup and report rendering.
 #[allow(async_fn_in_trait)]
 pub trait Handlers {
+    /// Report its current stamp without creating or upgrading the database.
+    async fn migration_status(&mut self, _env: &Environment) -> Result<String> {
+        unavailable()
+    }
     /// Upgrade the database selected by the supplied environment.
     async fn migrate(&mut self, _env: &Environment) -> Result {
         unavailable()

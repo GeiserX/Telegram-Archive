@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+fn read(role: Role, items: &[(&str, &str)]) -> Loaded {
+    Loaded::read(
+        role,
+        items.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+        None,
+        true,
+    )
+}
+
+#[test]
+fn aliases_respect_the_old_priority_and_do_not_prepare_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("not-created");
+    let path = base.to_str().unwrap();
+    let loaded = read(
+        Role::Backup,
+        &[
+            ("BACKUP_PATH", path),
+            ("DATABASE_PATH", "picked.db"),
+            ("DATABASE_DIR", "ignored"),
+            ("DB_PATH", "unused.db"),
+            ("INCLUDE_CHAT_IDS", "1"),
+            ("GLOBAL_INCLUDE_CHAT_IDS", "2"),
+            ("EXCLUDE_CHAT_IDS", "3"),
+            ("GLOBAL_EXCLUDE_CHAT_IDS", ""),
+            ("INCLUDE_FOLDER_IDS", "4"),
+        ],
+    );
+    let cfg = loaded.config().unwrap();
+    assert!(cfg.database_path.ends_with("picked.db"));
+    assert_eq!(cfg.filters.global.include_ids, [2].into());
+    assert_eq!(cfg.filters.global.exclude_ids, [3].into());
+    assert_eq!(cfg.filters.global.include_folder_ids, [4].into());
+    assert!(!base.exists());
+    assert_eq!(loaded.report.warnings.len(), 5);
+    let loaded = read(
+        Role::Backup,
+        &[("DATABASE_DIR", "dir"), ("DB_PATH", "unused.db")],
+    );
+    assert!(
+        loaded
+            .config()
+            .unwrap()
+            .database_path
+            .ends_with("dir/telegram_backup.db")
+    );
+}
+
+#[test]
+fn file_values_and_empty_lists_are_role_scoped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("list");
+    let name = path.to_str().unwrap();
+    fs::write(&path, "7,8\r\n9\n").unwrap();
+    let loaded = read(Role::Backup, &[("CHAT_IDS_FILE", name), ("CHAT_IDS", "")]);
+    assert_eq!(loaded.config().unwrap().filters.chat_ids, [7, 8, 9].into());
+    assert_eq!(loaded.report.sources["CHAT_IDS"], "CHAT_IDS_FILE");
+    assert!(
+        read(Role::Backup, &[("CHAT_IDS_FILE", name), ("CHAT_IDS", "1")])
+            .config()
+            .is_none()
+    );
+    for content in [b" ,\r\n".to_vec(), vec![0xff], vec![b'1'; 1024 * 1024 + 1]] {
+        fs::write(&path, content).unwrap();
+        assert!(
+            read(Role::Backup, &[("CHAT_IDS_FILE", name)])
+                .config()
+                .is_none()
+        );
+    }
+    fs::write(&path, "synthetic\n\n").unwrap();
+    let loaded = read(Role::Viewer, &[("VIEWER_PASSWORD_FILE", name)]);
+    assert_eq!(loaded.report.values["VIEWER_PASSWORD"], "synthetic\n");
+    fs::remove_file(&path).unwrap();
+    assert!(
+        read(Role::Backup, &[("VIEWER_PASSWORD_FILE", name)])
+            .config()
+            .is_some()
+    );
+    assert!(
+        read(Role::Viewer, &[("VIEWER_PASSWORD_FILE", name)])
+            .config()
+            .is_none()
+    );
+    assert!(
+        read(Role::Viewer, &[("DELETION_MODE", "invalid")])
+            .config()
+            .is_some()
+    );
+}
+
+#[test]
+fn grouped_diagnostics_precede_side_effects() {
+    let report = read(
+        Role::Backup,
+        &[
+            ("BATCH_SIZE", "bad"),
+            ("DELETION_MODE", "maybe"),
+            ("CHAT_IDS", "malformed"),
+            ("LOG_LEVEL", "nope"),
+            ("LISTEN_DELETION", "true"),
+        ],
+    )
+    .report;
+    let issues = report.errors.join("\n");
+    for key in ["BATCH_SIZE", "DELETION_MODE", "CHAT_IDS"] {
+        assert!(issues.contains(key), "{issues}");
+    }
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|s| s.contains("LISTEN_DELETIONS"))
+    );
+    assert!(report.warnings.iter().any(|s| s.contains("LOG_LEVEL")));
+    assert!(!issues.contains("malformed"));
+    for key in ["ALLOW_ANONYMOUS_VIEWER", "TRUST_PROXY_HEADERS", "DB_ECHO"] {
+        let loaded = read(Role::Viewer, &[(key, "1")]);
+        assert!(loaded.config().is_none(), "{key}");
+        assert!(read(Role::Viewer, &[(key, "true")]).config().is_some());
+    }
+    let empty = read(Role::Backup, &[("CHAT_TYPES", "")]);
+    assert!(empty.config().unwrap().filters.chat_types.is_empty());
+    assert!(
+        empty
+            .report
+            .warnings
+            .iter()
+            .any(|s| s.contains("CHAT_TYPES"))
+    );
+}
+
+#[test]
+fn explicit_dotenv_never_overwrites_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("override");
+    fs::write(&path, "BATCH_SIZE=6\nCHAT_IDS=4,5\n").unwrap();
+    let loaded = Loaded::read(
+        Role::Backup,
+        Values::from([("BATCH_SIZE".into(), "7".into())]),
+        Some(&path),
+        false,
+    );
+    assert_eq!(loaded.config().unwrap().batch_size, 7);
+    assert_eq!(loaded.report.sources["BATCH_SIZE"], "environment");
+    assert_eq!(loaded.report.sources["CHAT_IDS"], "--env-file");
+}
+
+#[test]
+fn every_index_reports_its_own_missing_credentials() {
+    let loaded = read(
+        Role::Backup,
+        &[
+            ("TG_ACCOUNT_1_API_ID", "broken"),
+            ("TG_ACCOUNT_3_LABEL", "only"),
+            ("BATCH_SIZE", "bad"),
+        ],
+    );
+    let messages = loaded.report.errors.join("\n");
+    for key in [
+        "TG_ACCOUNT_1_API_ID",
+        "TG_ACCOUNT_1_API_HASH",
+        "TG_ACCOUNT_1_PHONE_NUMBER",
+        "TG_ACCOUNT_2_API_ID",
+        "TG_ACCOUNT_3_API_HASH",
+        "TG_ACCOUNT_3_PHONE_NUMBER",
+        "BATCH_SIZE",
+    ] {
+        assert!(messages.contains(key), "{key} missing in {messages}");
+    }
+}
+#[test]
+fn migration_keeps_viewer_settings_without_reading_its_files() {
+    let loaded = read(
+        Role::Backup,
+        &[
+            ("VIEWER_PASSWORD_FILE", "/nonexistent/viewer"),
+            ("VIEWER_USERNAME", "example"),
+            ("CHAT_TYPES", ""),
+            ("OIDC_CLIENT_SECRET", "private-example"),
+        ],
+    );
+    assert!(loaded.config().is_some());
+    assert!(
+        !loaded
+            .effective()
+            .any(|(k, _)| k == "VIEWER_PASSWORD" || k == "OIDC_CLIENT_SECRET")
+    );
+    let mut out = vec![];
+    let mut err = vec![];
+    assert_eq!(
+        commands::run(
+            &["migrate".to_owned()],
+            &loaded.migration_report(),
+            &mut out,
+            &mut err
+        ),
+        0
+    );
+    let text = String::from_utf8(out).unwrap();
+    for line in [
+        "# VIEWER_PASSWORD_FILE=",
+        "VIEWER_USERNAME=example",
+        "# OIDC_CLIENT_SECRET=",
+        "CHAT_TYPES=",
+    ] {
+        assert!(text.contains(line), "missing {line} in {text}");
+    }
+    assert!(!text.contains("private-example") && !text.contains("/nonexistent/viewer"));
+}
+
+#[test]
+fn native_upgrade_finds_a_skipped_checkout_without_loading_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let nested = root.join("other/bin");
+    fs::create_dir_all(&nested).unwrap();
+    let old = root.join(".env");
+    fs::write(&old, b"\xff").unwrap();
+    let lookup = |selected: &Path| legacy_dotenv(std::iter::once(nested.clone()), selected);
+    assert_eq!(lookup(&nested.join(".env")), None);
+    fs::create_dir(root.join("telegram_archive")).unwrap();
+    fs::write(root.join("telegram_archive/config.py"), "").unwrap();
+    fs::write(root.join("pyproject.toml"), "").unwrap();
+    assert_eq!(lookup(&nested.join(".env")), Some(old.clone()));
+    assert_eq!(lookup(&old), None);
+    let explicit = nested.join("custom");
+    fs::write(&explicit, "BATCH_SIZE=8").unwrap();
+    let loaded = Loaded::read(Role::Backup, Values::new(), Some(&explicit), false);
+    assert_eq!(loaded.config().unwrap().batch_size, 8);
+    assert!(
+        !loaded
+            .report
+            .warnings
+            .iter()
+            .any(|s| s.contains("checkout"))
+    );
+}
+
+#[test]
+fn combined_migration_reports_viewer_conflicts_without_opening_viewer_files() {
+    let loaded = read(
+        Role::Backup,
+        &[
+            ("VIEWER_PASSWORD", "synthetic"),
+            ("VIEWER_PASSWORD_FILE", "/never/read"),
+            ("AUTH_SESSION_DAYS", "bad"),
+        ],
+    );
+    assert!(loaded.config().is_some());
+    let report = loaded.migration_report();
+    assert_eq!(report.errors.len(), 2);
+    assert!(report.errors.iter().any(|e| e.contains("both set")));
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("AUTH_SESSION_DAYS"))
+    );
+    let explicit = read(Role::Backup, &[("CHAT_TYPES", "NONE")]);
+    assert!(explicit.config().is_some());
+    assert_eq!(explicit.migration_report().values["CHAT_TYPES"], "none");
+    let viewer = read(Role::Viewer, &[("CHAT_TYPES", "none")]);
+    assert!(!viewer.migration_report().values.contains_key("CHAT_TYPES"));
+}
