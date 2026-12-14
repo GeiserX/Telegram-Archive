@@ -143,7 +143,7 @@ Message bubbles are opaque in every theme, so text stays readable over the pictu
         environment:
           VIEWER_CHAT_BACKGROUND: wallpaper.jpg
         volumes:
-          - ./data:/data
+          - ./data/backups:/data/backups
           - ./wallpaper.jpg:/app/telegram_archive/web/static/wallpaper.jpg:ro
     ```
 

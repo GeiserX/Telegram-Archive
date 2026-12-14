@@ -8,6 +8,11 @@ on:
     paths:
       - 'rust/**'
       - 'telegram_archive/**'
+      - '.env.example'
+      - 'telegram.env.example'
+      - 'docker-compose.yml'
+      - '.gitignore'
+      - '.dockerignore'
       - 'pyproject.toml'
       - 'uv.lock'
       - '.github/workflows/parity.yml'

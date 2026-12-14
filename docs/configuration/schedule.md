@@ -15,12 +15,22 @@ The `schedule` command opens one shared Telegram connection per account and keep
 
 ### The backup command
 
-The `backup` command runs one backup over every account and exits. It fails only when every account failed. It runs no gap-fill, starts no listener and writes no heartbeat.
+The `backup` command runs one backup over every account and exits. It runs no gap-fill, starts no listener and writes no heartbeat. For multi-account backups, Python reports failure if all accounts fail. Rust reports a failure if any account cannot resume or its backup fails. Check each account’s result.
 
 !!! warning "Stop the scheduler before a one-shot backup"
     Stop the `schedule` process first and start it again afterwards. See [One client per session](../getting-started/telegram-login.md#one-client-per-session).
 
-=== "Docker"
+=== "Rust images"
+
+    With the [Rust services](../getting-started/docker.md#rust-services), stop the scheduler first. Review the backup result before restarting it.
+
+    ```bash
+    docker compose stop telegram-backup
+    docker compose run --rm telegram-backup backup
+    docker compose start telegram-backup
+    ```
+
+=== "Python images"
 
     ```bash
     docker compose stop telegram-backup

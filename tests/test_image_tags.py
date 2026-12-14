@@ -547,10 +547,8 @@ def test_dev_images_follow_the_same_names_rule(version, backup, viewer, tmp_path
 def test_dev_images_push_each_target_once_to_every_name():
     builds = DEV.split("uses: docker/build-push-action@")[1:]
     assert len(builds) == 2
-    # Before the 10.0 switch each role still has its own Python Dockerfile, so
-    # only the tags tell the two builds apart.
-    assert "tags: ${{ steps.names.outputs.backup }}" in builds[0]
-    assert "tags: ${{ steps.names.outputs.viewer }}" in builds[1]
+    assert "target: backup" in builds[0] and "tags: ${{ steps.names.outputs.backup }}" in builds[0]
+    assert "target: viewer" in builds[1] and "tags: ${{ steps.names.outputs.viewer }}" in builds[1]
     assert DEV.index("id: names") < DEV.index("uses: docker/build-push-action@")
     assert "platforms: linux/amd64\n" in builds[0] and "platforms: linux/amd64\n" in builds[1]
 

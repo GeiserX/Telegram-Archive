@@ -1,6 +1,6 @@
 # Rust workspace
 
-Python still ships both applications. The [port plan](../docs/rust-rewrite/PLAN.md) lists the compatibility checks required before a switch.
+The native program runs the backup and viewer. The Python source remains the comparison reference. See the [port plan](../docs/rust-rewrite/PLAN.md) and [upgrade procedure](../docs/operations/upgrading.md#upgrading-to-100).
 
 From the repository root, install stable Rust with Clippy and rustfmt, Python 3.14 and uv. Run the workspace checks and the search comparison with these commands.
 
