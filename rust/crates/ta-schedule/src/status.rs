@@ -170,7 +170,7 @@ pub fn heartbeat_fresh(
     now: DateTime<Utc>,
     max_age: Duration,
 ) -> bool {
-    modified.is_some_and(|t| now - t < max_age)
+    modified.is_some_and(|t| t <= now && now - t < max_age)
 }
 
 /// Use file metadata so a stale file with plausible contents cannot pass.
@@ -180,8 +180,9 @@ pub fn heartbeat_file_fresh(
     max_age: Duration,
 ) -> bool {
     let modified = std::fs::metadata(path)
-        .and_then(|m| m.modified())
         .ok()
+        .filter(|m| m.is_file())
+        .and_then(|m| m.modified().ok())
         .map(DateTime::from);
     heartbeat_fresh(modified, now, max_age)
 }

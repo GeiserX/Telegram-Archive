@@ -45,6 +45,7 @@ def test_all_replays_every_checkpoint_on_both_databases(tmp_path, monkeypatch):
         "restart": ["before-first-commit", "at-commit", "buffered-file", "recover-file", "no-repeats"],
         "rich": ["blocks-and-spans", "live-formatting", "same-second-edits", "rich-overlap"],
         "shared_document": ["shared-file", "reuse-on-delivery", "overlap"],
+        "short_live": ["before-attachment", "short-live-download", "recover-on-overlap"],
     }
     candidate = tmp_path.resolve() / "replay"
     monkeypatch.setattr(sys, "argv", ["backup", "--candidate", str(candidate), "--all", "--backend", "both"])
@@ -429,3 +430,44 @@ def test_short_live_download_is_retried_by_overlapping_history(tmp_path):
     assert len(rows) == 1
     assert Path(rows[0][0]).read_bytes() == bytes.fromhex(data["history"][1]["document"]["hex"])
     assert harness.encode(["traffic", ["download", 2, 12345, 3]]) in resumed
+
+
+@pytest.mark.parametrize("first", ["rust", "python"])
+def test_handoff_reuses_the_same_archive_and_detects_drift(tmp_path, monkeypatch, first, capsys):
+    fixture = tmp_path / "switch.json"
+    fixture.write_text(json.dumps({"version": 1, "steps": [{"name": str(i)} for i in range(3)]}))
+    candidate = ["candidate"]
+    writers = []
+
+    def run(command, path, index, root, refs, socket):
+        del path, socket
+        counter = root / "writes"
+        assert (int(counter.read_text()) if counter.is_file() else 0) == index
+        assert refs.setdefault("root", root) == root
+        assert refs.setdefault("next", 0) == index
+        refs["next"] += 1
+        counter.write_text(str(index + 1))
+        if root.name == "reference":
+            assert command == harness.REFERENCE
+        else:
+            writers.append(command)
+            if index == 1:
+                return ["drift"]
+        return ["stable"]
+
+    monkeypatch.setattr(harness, "run", run)
+    assert harness.compare(fixture, candidate, first=first) == 1
+    assert "1 different, 0 skipped" in capsys.readouterr().out
+    py = harness.REFERENCE
+    assert writers == ([candidate, py, candidate] if first == "rust" else [py, candidate, py])
+
+
+def test_handoff_cannot_pass_without_two_writers_and_a_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["backup", "--handoff"])
+    with pytest.raises(SystemExit) as exc:
+        harness.main()
+    assert exc.value.code == 2
+    fixture = tmp_path / "one.json"
+    fixture.write_text(json.dumps({"version": 1, "steps": [{"name": "start"}]}))
+    with pytest.raises(ValueError, match="two checkpoints"):
+        harness.compare(fixture, ["candidate"], first="python")

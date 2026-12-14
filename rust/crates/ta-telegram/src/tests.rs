@@ -296,6 +296,26 @@ fn settings() -> enums::PeerNotifySettings {
 }
 
 #[tokio::test]
+async fn whitelist_requests_all_folders_with_a_bounded_page_size() {
+    let end = enums::messages::Dialogs::Dialogs(t::messages::Dialogs {
+        dialogs: vec![],
+        messages: vec![],
+        chats: vec![],
+        users: vec![],
+    });
+    let mock = Mock::new([Ok(end.to_bytes()), Ok(end.to_bytes())]);
+    for (i, budget) in [103, 3].into_iter().enumerate() {
+        mock.backup()
+            .dialogs(DialogCursor::all().with_limit(budget))
+            .await
+            .unwrap();
+        let request: messages::GetDialogs = mock.request(i);
+        assert_eq!(request.folder_id, None);
+        assert_eq!(request.limit, budget.min(100) as i32);
+    }
+}
+
+#[tokio::test]
 async fn folders_advance_by_peer_and_message_together() {
     let dialog = t::Dialog {
         pinned: false,

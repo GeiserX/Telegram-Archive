@@ -15,7 +15,7 @@ use ta_import::{Accounts, ChatKey, ChatPatch, Message, Names, Result, Storage, m
 pub use ta_import::{Options, Summary};
 use tokio::runtime::Handle;
 
-/// Run streaming JSON conversion and file I/O off the async executor. Individual
+/// Run JSON or HTML conversion and file I/O off the async executor. Individual
 /// checkpoints, batches, media rows and cursor advances commit independently.
 pub async fn import(
     db: &Database,
@@ -292,7 +292,11 @@ impl Storage for ImportStore {
     }
 
     fn publish_media(&mut self, key: ChatKey, row: Media) -> Result<bool> {
-        self.write(async |tx| media::publish(tx, key, &row).await)
+        self.write(async |tx| media::publish(tx, key, &row, media::Write::Replacement).await)
+    }
+
+    fn refresh_media(&mut self, key: ChatKey, row: Media) -> Result<bool> {
+        self.write(async |tx| media::publish(tx, key, &row, media::Write::Metadata).await)
     }
 
     fn advance_sync(&mut self, key: ChatKey, last_message_id: i64) -> Result<()> {
