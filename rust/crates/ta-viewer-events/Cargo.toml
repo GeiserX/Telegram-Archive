@@ -34,3 +34,4 @@ tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }
 ta-viewer-access = { path = "../ta-viewer-access" }
 ta-viewer-admin = { path = "../ta-viewer-admin" }
+tokio = { version = "1", features = ["rt-multi-thread"] }
