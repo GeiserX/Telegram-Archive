@@ -533,6 +533,12 @@ fn a_held_session_names_the_other_process_and_points_at_schedule() {
             "{command}: {err}"
         );
         assert!(err.contains("run the schedule command"), "{command}: {err}");
+        // The standalone listener says up front that it holds the sessions.
+        assert_eq!(
+            err.contains("The listener holds the account sessions, so no other process can use them while it runs."),
+            command == "listener",
+            "{command}: {err}"
+        );
         assert!(!err.contains("test-value"));
     }
     drop(held);
