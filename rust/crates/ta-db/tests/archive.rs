@@ -1,4 +1,4 @@
-use ta_db::{Database, Error, HEAD, connect, migrate};
+use ta_db::{Database, Error, HEAD, OPTIONAL_INDEXES, connect, migrate};
 
 #[tokio::test]
 async fn fresh_sqlite_and_fts_triggers() {
@@ -410,4 +410,163 @@ async fn sqlite_change_pages_read_in_index_order() {
         assert!(found.contains(index), "{table}: {found}");
         assert!(!found.contains("TEMP B-TREE"), "{table}: {found}");
     }
+}
+
+struct Warnings(std::sync::Mutex<Vec<String>>);
+
+impl log::Log for Warnings {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            self.0.lock().unwrap().push(record.args().to_string());
+        }
+    }
+    fn flush(&self) {}
+}
+
+static WARNINGS: Warnings = Warnings(std::sync::Mutex::new(Vec::new()));
+
+fn warnings() -> Vec<String> {
+    let _ = log::set_logger(&WARNINGS);
+    log::set_max_level(log::LevelFilter::Warn);
+    WARNINGS.0.lock().unwrap().clone()
+}
+
+/// A file archive at the head revision without v10's optional indexes, as
+/// 9.x leaves it.
+async fn head_archive_without_indexes(path: &std::path::Path) -> String {
+    let url = format!("sqlite:///{}", path.display());
+    let db = connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    for name in OPTIONAL_INDEXES {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX {name}")))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    db.close().await;
+    url
+}
+
+async fn indexes(url: &str) -> Vec<String> {
+    let db = Database::connect(&format!("{url}?mode=ro")).await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let names = sqlx::query_scalar(
+        "SELECT name FROM sqlite_schema WHERE type='index' AND name LIKE 'ix_%_event_at' ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    db.close().await;
+    names
+}
+
+fn set_read_only(path: &std::path::Path, read_only: bool) {
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(read_only);
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+
+#[tokio::test]
+async fn read_only_archive_at_head_skips_only_the_optional_indexes() {
+    // Install the capture before any migrate logs.
+    warnings();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let url = head_archive_without_indexes(&path).await;
+    let before = std::fs::read(&path).unwrap();
+    // Opened read-only by its URL, and by a file the process cannot write.
+    let ro = connect(&format!("{url}?mode=ro")).await.unwrap();
+    ro.migrate().await.unwrap();
+    ro.close().await;
+    set_read_only(&path, true);
+    let locked = connect(&url).await.unwrap();
+    locked.migrate().await.unwrap();
+    locked.close().await;
+    set_read_only(&path, false);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let skipped: Vec<String> = warnings()
+        .into_iter()
+        .filter(|w| w.starts_with("read-only archive"))
+        .collect();
+    assert!(!skipped.is_empty());
+    for warning in &skipped {
+        assert!(
+            warning.starts_with("read-only archive: skipping 4 optional indexes; queries on the change feed will be slower"),
+            "{warning}"
+        );
+        assert!(
+            OPTIONAL_INDEXES.iter().all(|name| warning.contains(name)),
+            "{warning}"
+        );
+    }
+    assert!(indexes(&url).await.is_empty());
+    // The same archive, writable, gains all four.
+    let db = connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    db.close().await;
+    let mut expected = OPTIONAL_INDEXES.map(String::from).to_vec();
+    expected.sort();
+    assert_eq!(indexes(&url).await, expected);
+}
+
+#[tokio::test]
+async fn read_only_archive_behind_head_still_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let url = head_archive_without_indexes(&path).await;
+    // One required migration is missing: the archive is stamped one revision
+    // behind the head.
+    let db = connect(&url).await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let behind = format!("{:03}", HEAD.parse::<u32>().unwrap() - 1);
+    sqlx::query("UPDATE alembic_version SET version_num=$1")
+        .bind(&behind)
+        .execute(pool)
+        .await
+        .unwrap();
+    db.close().await;
+    let before = std::fs::read(&path).unwrap();
+    let ro = connect(&format!("{url}?mode=ro")).await.unwrap();
+    assert!(ro.migrate().await.is_err());
+    ro.close().await;
+    set_read_only(&path, true);
+    let locked = connect(&url).await.unwrap();
+    assert!(locked.migrate().await.is_err());
+    locked.close().await;
+    set_read_only(&path, false);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    // Writable, the same archive upgrades: only the open mode failed it.
+    let db = connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    assert_eq!(
+        db.capabilities().await.unwrap().revision.as_deref(),
+        Some(HEAD)
+    );
+    db.close().await;
+}
+
+#[test]
+fn parity_lists_the_same_optional_indexes() {
+    // The Python parity harness allows exactly these extra indexes.
+    let parity = include_str!("parity.py");
+    let block = parity.split("V10_INDEXES = {").nth(1).unwrap();
+    let mut listed: Vec<&str> = block[..block.find('}').unwrap()]
+        .split(',')
+        .map(|name| name.trim().trim_matches('"'))
+        .filter(|name| !name.is_empty())
+        .collect();
+    listed.sort_unstable();
+    let mut optional = OPTIONAL_INDEXES.to_vec();
+    optional.sort_unstable();
+    assert_eq!(listed, optional);
 }

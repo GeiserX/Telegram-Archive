@@ -10,7 +10,7 @@ mod share;
 mod viewer;
 
 pub use connect::{connect, postgres_options};
-pub use migrate::{HEAD, migrate};
+pub use migrate::{HEAD, OPTIONAL_INDEXES, migrate};
 pub use schema::Capabilities;
 pub use settings::sqlite_url;
 pub use share::{

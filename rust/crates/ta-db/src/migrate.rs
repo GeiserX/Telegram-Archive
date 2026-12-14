@@ -269,6 +269,21 @@ const CHANGE_INDEXES: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
+/// The optional indexes v10 adds to a SQLite archive at the head revision.
+pub const OPTIONAL_INDEXES: [&str; 4] = [
+    CHANGE_INDEXES[0].2,
+    CHANGE_INDEXES[1].2,
+    CHANGE_INDEXES[2].2,
+    CHANGE_INDEXES[3].2,
+];
+
+// SQLITE_READONLY and its extended codes: the connection or the file cannot
+// be written. Any other failure stays an error.
+fn read_only(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Database(e)
+        if e.code().and_then(|c| c.parse::<i32>().ok()).is_some_and(|c| c & 0xff == 8))
+}
+
 // columns.txt is the ORM's table, ordered primary key and non-key columns.
 // Extra columns and private rollback tables can survive Python upgrades.
 fn validate(schema: &Capabilities) -> Result<()> {
@@ -538,14 +553,28 @@ impl Session<'_> {
     /// archive. Writes only when an index is missing.
     async fn extend(&mut self) -> Result<()> {
         let schema = self.inspect().await?;
-        if matches!(self, Self::Sqlite(_)) {
+        if let Self::Sqlite(c) = self {
             // The change feed orders SQLite timestamps by a fixed-width form,
             // so Python's six-digit fractions and bare seconds tie. Index that
             // exact expression, or every page sorts the whole stream.
+            let mut skipped = Vec::new();
             for (table, column, name, sql) in CHANGE_INDEXES {
                 if schema.has_column(table, column) && !schema.has_index(name) {
-                    self.run(*sql).await?;
+                    // These indexes are optional. An archive opened read-only
+                    // keeps working without them, as it does on 9.x.
+                    match sqlx::raw_sql(*sql).execute(&mut **c).await {
+                        Ok(_) => {}
+                        Err(error) if read_only(&error) => skipped.push(*name),
+                        Err(error) => return Err(error.into()),
+                    }
                 }
+            }
+            if !skipped.is_empty() {
+                log::warn!(
+                    "read-only archive: skipping {} optional indexes; queries on the change feed will be slower ({})",
+                    skipped.len(),
+                    skipped.join(", ")
+                );
             }
         }
         Ok(())
