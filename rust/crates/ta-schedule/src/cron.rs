@@ -18,7 +18,7 @@ pub enum CronError {
 }
 
 pub fn local_timezone() -> Result<Tz, CronError> {
-    let zone = std::env::var("TZ")
+    let zone = ta_config::environment::var("TZ")
         .ok()
         .filter(|s| !s.is_empty())
         .or_else(|| iana_time_zone::get_timezone().ok())

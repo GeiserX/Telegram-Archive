@@ -62,7 +62,10 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
         .await;
 }
 
-async fn send(socket: &mut WebSocket, frame: Value) -> bool {
+async fn send(socket: &mut WebSocket, mut frame: Value) -> bool {
+    // Every frame leaves here, so v10 timestamps and booleans are written in one place,
+    // whether the event came from the backup's notification or from polling.
+    ta_viewer_shape::frame(&mut frame);
     matches!(
         tokio::time::timeout(
             Duration::from_secs(10),

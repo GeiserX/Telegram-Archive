@@ -50,7 +50,12 @@ impl Admin {
     pub(super) fn cached(&self, target: Revocation<'_>) -> HashMap<String, String> {
         self.live
             .as_ref()
-            .map(|live| live.matching(target).into_iter().collect())
+            .map(|live| {
+                live.matching(target)
+                    .into_iter()
+                    .map(|(key, username)| (ta_scope::viewer_session_id(&key), username))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -65,7 +70,9 @@ impl Admin {
     ) -> HashMap<String, String> {
         if let Some(live) = &self.live {
             for (key, username) in live.revoke(target) {
-                ended.entry(key).or_insert(username);
+                ended
+                    .entry(ta_scope::viewer_session_id(&key))
+                    .or_insert(username);
             }
         }
         ended
@@ -131,7 +138,7 @@ pub async fn end_all(
             "DELETE FROM viewer_sessions
             WHERE $1 IS NULL OR token <> $1 OR username <> $2 RETURNING token, username",
         )
-        .bind(candidate)
+        .bind(candidate.map(ta_scope::viewer_session_id))
         .bind(&admin.username)
         .fetch_all(&mut *tx)
         .await?;
@@ -169,7 +176,8 @@ pub async fn end_all(
             tx.commit().await?;
         });
     }
-    let current_ended = caller.is_some_and(|key| ended.get(key) == Some(&admin.username));
+    let current_ended = caller
+        .is_some_and(|key| ended.get(&ta_scope::viewer_session_id(key)) == Some(&admin.username));
     let kept = if let Some(key) = candidate {
         admin
             .live
@@ -182,7 +190,7 @@ pub async fn end_all(
                     "SELECT EXISTS(SELECT 1 FROM viewer_sessions
                 WHERE token = $1 AND username = $2)"
                 )
-                .bind(key)
+                .bind(ta_scope::viewer_session_id(key))
                 .bind(&admin.username)
                 .fetch_one(pool)
                 .await

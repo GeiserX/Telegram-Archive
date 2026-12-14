@@ -1,7 +1,6 @@
 //! Viewer updates over PostgreSQL LISTEN/NOTIFY or the SQLite HTTP push route.
 
 use std::{
-    env,
     future::{Future, poll_fn},
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
@@ -76,18 +75,18 @@ impl Default for RealtimeConfig {
 impl RealtimeConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
         let mut config = Self {
-            database_url: env::var("DATABASE_URL").unwrap_or_default(),
-            db_type: env::var("DB_TYPE").unwrap_or_default(),
+            database_url: ta_config::environment::var("DATABASE_URL").unwrap_or_default(),
+            db_type: ta_config::environment::var("DB_TYPE").unwrap_or_default(),
             ..Self::default()
         };
         if !uses_postgres(&config.database_url, &config.db_type) {
-            if let Ok(host) = env::var("VIEWER_HOST") {
+            if let Ok(host) = ta_config::environment::var("VIEWER_HOST") {
                 config.viewer_host = host;
             }
-            if let Ok(port) = env::var("VIEWER_PORT") {
+            if let Ok(port) = ta_config::environment::var("VIEWER_PORT") {
                 config.viewer_port = port.parse().map_err(|_| ConfigError::HttpEndpoint)?;
             }
-            config.push_secret = env::var("INTERNAL_PUSH_SECRET").ok();
+            config.push_secret = ta_config::environment::var("INTERNAL_PUSH_SECRET").ok();
         }
         Ok(config)
     }

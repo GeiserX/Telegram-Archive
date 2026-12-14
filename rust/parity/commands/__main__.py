@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .cases import DB, Case, cases, seed
@@ -35,7 +35,6 @@ def invoke(case: Case, root: Path, candidate: Path | None = None) -> Result:
         "LANG": "en_US.UTF-8",
         "NO_COLOR": "1",
         "COLUMNS": "80",
-        "PYTHON_DOTENV_DISABLED": "1",
         "LOG_LEVEL": "ERROR",
         "BACKUP_PATH": str(root / "backups"),
         "SESSION_DIR": str(root / "session"),
@@ -44,9 +43,13 @@ def invoke(case: Case, root: Path, candidate: Path | None = None) -> Result:
         "ENABLE_LISTENER": "true",
         **case.env,
     }
+    # Native discovery stops here. The 9.x switch is Python-only and
+    # deliberately elicits an ignored-setting warning from the new binary.
+    (root / ".env").touch(exist_ok=False)
     if candidate:
         argv = [str(candidate), *case.args]
     else:
+        env["PYTHON_DOTENV_DISABLED"] = "1"
         env["PYTHONPATH"] = str(ROOT)
         argv = [sys.executable, "-B", "-s", "-P"]
         if case.args == ("check-health",):
@@ -100,6 +103,29 @@ def observe(case: Case, initial: Path, candidate: Path | None = None) -> Result:
     return result
 
 
+def expected_native(case: Case, reference: Result) -> Result:
+    """Require the approved migration notices without discarding any candidate diagnostics."""
+    notices = {
+        "path-new-parent": ("DATABASE_PATH",),
+        "path-url": ("DATABASE_DIR", "DATABASE_PATH"),
+        "path-long": ("DATABASE_DIR", "DATABASE_PATH"),
+        "path-dir": ("DATABASE_DIR",),
+    }
+    if case.name == "bad-config":
+        original = (
+            b"Stats failed: TELEGRAM_API_ID must be the numeric API ID from https://my.telegram.org/apps "
+            b"(it looks like a placeholder or typo is still in place)\n"
+        )
+        if reference.stderr != original:
+            raise AssertionError("9.x invalid API ID diagnostic changed")
+        return replace(reference, stderr=b"error: TELEGRAM_API_ID: expected an integer.\n")
+    prefix = b"".join(
+        f"warning: Translated {name} to DB_PATH. Update the name before v11.\n".encode()
+        for name in notices.get(case.name, ())
+    )
+    return replace(reference, stderr=prefix + reference.stderr) if prefix else reference
+
+
 def run(selected: list[Case], binary: Path, work: Path) -> int:
     counts = Counter()
     template = work / "template.db"
@@ -124,7 +150,7 @@ def run(selected: list[Case], binary: Path, work: Path) -> int:
         reference = observe(case, initial)
         if reference.code != case.code:
             raise RuntimeError(f"{case.name}: expected Python exit {case.code}, got {reference!r}")
-        changes = compare(case, reference, observe(case, initial, binary))
+        changes = compare(case, expected_native(case, reference), observe(case, initial, binary))
         shutil.rmtree(initial)
         if changes:
             print(f"DIFF {case.name} {' '.join(changes)}")
