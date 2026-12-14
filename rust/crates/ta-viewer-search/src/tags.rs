@@ -66,11 +66,15 @@ const LOOKAHEAD: usize = SCAN_CAP + 1;
 /// SQLite reads it as a GLOB pattern, PostgreSQL as a regular expression.
 /// Route validation admits only letters, digits and `_` after `#`, and `$`
 /// before a cashtag. Any other character is still matched literally.
+/// A cashtag matches case-sensitively, so its letters are not folded.
 fn candidate(tag: &str, pg: bool) -> String {
+    let fold = tag.starts_with('#');
     let mut out = String::from(if pg { "" } else { "*" });
     for c in tag.chars() {
         let mut class = ClassUnicode::new([ClassUnicodeRange::new(c, c)]);
-        class.case_fold_simple();
+        if fold {
+            class.case_fold_simple();
+        }
         let variants: String = class
             .iter()
             .flat_map(|range| range.start()..=range.end())
@@ -342,11 +346,8 @@ mod tests {
         assert_eq!(candidate("#a.b", true), r"\#[Aa]\.[Bb]");
         assert_eq!(candidate("#c++", true), r"\#[Cc]\+\+");
         assert_eq!(candidate("#x[1]", true), r"\#[Xx]\[1\]");
-        assert_eq!(candidate("$XY", true), r"\$[Xx][Yy]");
-        assert_eq!(
-            candidate("$a|b(c)^{2}\\", true),
-            r"\$[Aa]\|[Bb]\([Cc]\)\^\{2\}\\"
-        );
+        assert_eq!(candidate("$XY", true), r"\$XY");
+        assert_eq!(candidate("$a|b(c)^{2}\\", true), r"\$a\|b\(c\)\^\{2\}\\");
         assert_eq!(candidate("#k\u{17f}", true), "\\#[Kk\u{212a}][Ss\u{17f}]");
     }
 }
