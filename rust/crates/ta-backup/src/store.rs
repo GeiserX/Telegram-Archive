@@ -47,7 +47,6 @@ impl Drop for FixedClock {
     }
 }
 
-
 /// SQLAlchemy's SQLite DATETIME codec always includes six fractional digits.
 /// Keep native timestamp binds on PostgreSQL.
 pub struct Stamp(pub Time);
