@@ -53,6 +53,18 @@ jobs:
         run: uv run --no-sync python -m rust.parity.backup
       - name: Compare independent Python viewers
         run: uv run --no-sync python -m rust.parity.viewer --self-check --inventory
+      - name: Compare interrupted writes and recovery with Python
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked -p ta-cli -p ta-backup --bins
+          cli="$PWD/rust/target/debug/telegram-archive"
+          uv run --no-sync python -m rust.parity.upgrade.interrupt --candidate "$cli"
+          uv run --no-sync python -m rust.parity.upgrade.recover --candidate "$cli" --replay "$PWD/rust/target/debug/rust-replay"
+      - name: Compare documented configuration examples and public issue key combinations
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked -p ta-config --example config_probe
+          export TA_CONFIG_PROBE="$PWD/rust/target/debug/examples/config_probe"
+          uv run --no-sync python -m unittest rust.parity.upgrade.test_configs
+          uv run --no-sync python -m rust.parity.upgrade.configs --candidate "$TA_CONFIG_PROBE" --issue-groups rust/parity/upgrade/issue-groups.json
       - name: Replay backup and listener traffic through the Rust writer
         shell: bash
         run: |
