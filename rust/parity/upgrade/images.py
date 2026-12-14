@@ -56,6 +56,22 @@ EXPECTED_ROWS = {"chats": 2, "messages": 3, "media": 1, "reactions": 1, "sync_st
 RECORDED_TABLES = ("users", *EXPECTED_ROWS)
 CLIP = 600
 STATUS_CODE = {"pass": 0, "fail": 1, "error": 2}
+# The release whose published image must refuse a v10 archive or leave it unchanged.
+PUBLISHED_9_TAG = "v9.14.2"
+SECTIONS = {
+    "migrations",
+    "python-vs-rust",
+    "media-unchanged",
+    "viewer-after-migrations",
+    "rust-repeat",
+    "python-opens-rust",
+    "viewer-after-reopen",
+}
+
+
+def required_sections(tag: str) -> set[str]:
+    return SECTIONS | ({"published-9-start"} if tag == PUBLISHED_9_TAG else set())
+
 
 # Read from inside the image with its own interpreter. It only looks at files
 # and installed distributions; it never imports the application.
@@ -514,7 +530,7 @@ def check_seed(facts: dict, orm: bool, backend: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def check_report(report: dict, rust_sha: str) -> list[str]:
+def check_report(report: dict, rust_sha: str, tag: str = "") -> list[str]:
     """The comparison passes only on a complete, passing report for this exact Rust binary."""
     problems = []
     if report.get("passed") is not True:
@@ -528,15 +544,7 @@ def check_report(report: dict, rust_sha: str) -> list[str]:
         problems.append(f"report covers {sorted(backends)}, expected postgres and sqlite")
     for backend, outcome in backends.items():
         sections = outcome.get("sections") or {}
-        required = {
-            "migrations",
-            "python-vs-rust",
-            "media-unchanged",
-            "viewer-after-migrations",
-            "rust-repeat",
-            "python-opens-rust",
-            "viewer-after-reopen",
-        }
+        required = required_sections(tag)
         if required - sections.keys():
             problems.append(f"{backend}: missing {sorted(required - sections.keys())}")
         if outcome.get("failed") is not False or not sections:
@@ -681,6 +689,12 @@ def exercise(tag: str, digest: str | None, args, context: dict) -> dict:
         ]
         if args.expect_version:
             argv += ["--expect-version", args.expect_version]
+        if tag == PUBLISHED_9_TAG:
+            # This tag's image is the published 9.14.2 image: start it on a v10 archive too.
+            argv += ["--published-9", image["id"], "--docker", args.docker, "--docker-home", str(Path.home())]
+            argv += ["--published-9-seconds", str(args.published_9_seconds)]
+            if args.published_9_command:
+                argv += ["--published-9-command", args.published_9_command]
         env = {
             "PATH": os.environ.get("PATH", os.defpath),
             "HOME": str(work),
@@ -705,7 +719,7 @@ def exercise(tag: str, digest: str | None, args, context: dict) -> dict:
         )
         if sha256(sqlite_file) != before:
             result["problems"].append("compare modified the SQLite fixture")
-        problems = check_report(report, context["rust"]["sha256"])
+        problems = check_report(report, context["rust"]["sha256"], tag)
         if report.get("viewer_sha256") != context["viewer"]["sha256"]:
             problems.append("comparison ran a different viewer")
         if report.get("sqlite_source_sha256") != before:
@@ -822,6 +836,14 @@ def parse(argv: list[str]):
     parser.add_argument("--build-timeout", type=float, default=1800.0, help="seconds per pull or source build")
     parser.add_argument("--keep", action="store_true", help="copy fixtures and compare copies into --out on pass too")
     parser.add_argument("--keep-images", action="store_true", help="leave pulled and built images in Docker")
+    parser.add_argument(
+        "--published-9-seconds", type=float, default=120.0, help="how long the 9.14.2 image may run on a v10 archive"
+    )
+    parser.add_argument(
+        "--published-9-command",
+        default="",
+        help="red controls only: replace the 9.14.2 image's command when it starts on a v10 archive",
+    )
     args = parser.parse_args(argv)
 
     if args.all == bool(args.tags):
@@ -871,7 +893,7 @@ def parse(argv: list[str]):
     args.out = args.out.resolve()
     if args.out.exists() and any(args.out.iterdir()):
         parser.error("--out must be empty or missing")
-    if min(args.timeout, args.compare_timeout, args.build_timeout) <= 0:
+    if min(args.timeout, args.compare_timeout, args.build_timeout, args.published_9_seconds) <= 0:
         parser.error("timeouts must be positive")
     try:
         safe_path(args.seed)

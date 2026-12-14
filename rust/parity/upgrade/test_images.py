@@ -63,6 +63,28 @@ def test_verdict_requires_python_9142_and_both_viewer_runs():
             sections[section] = saved
 
 
+@pytest.mark.parametrize("verdict", [check_report, images.check_report], ids=["ci", "driver"])
+def test_9142_needs_a_clean_published_start_on_a_v10_archive(verdict):
+    digest = "2" * 64
+    sections = {name: {"passed": True, "findings": []} for name in SECTIONS}
+    report = {
+        "passed": True,
+        "telegram_archive": "9.14.2",
+        "rust": {"sha256": digest},
+        "backends": {db: {"failed": False, "sections": dict(sections)} for db in BACKENDS},
+    }
+    # Older releases do not start the published 9.14.2 image; 9.14.2 must.
+    assert verdict(report, digest, "v9.10.0") == []
+    assert verdict(report, digest, "v9.14.2")
+    for db in BACKENDS:
+        report["backends"][db]["sections"]["published-9-start"] = {"passed": True, "findings": []}
+    assert verdict(report, digest, "v9.14.2") == []
+    # A start that changed a row is not a pass.
+    changed = {"passed": False, "findings": [{"kind": "rows", "table": "messages"}]}
+    report["backends"]["sqlite"]["sections"]["published-9-start"] = changed
+    assert verdict(report, digest, "v9.14.2")
+
+
 def test_tag_evidence_rejects_reused_reports_even_with_updated_hashes(tmp_path):
     from rust.ci.upgrade_images import check_tag, sha256
 

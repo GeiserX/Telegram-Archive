@@ -3,6 +3,7 @@
 
 import json
 import os
+import shlex
 import sqlite3
 import sys
 from contextlib import closing
@@ -365,3 +366,91 @@ def test_window_bounds_are_inclusive_and_padded():
     assert window.contains(start + timedelta(seconds=3))
     assert not window.contains(start + timedelta(seconds=4))
     assert not window.contains(datetime(2025, 12, 31, 23, 59, 59))
+
+
+# ---------------------------------------------------------------------------
+# The published 9.14.2 image started on a v10 archive: a stand-in docker client
+# ---------------------------------------------------------------------------
+
+FAKE_DOCKER = """#!{python}
+# Stand-in for `docker run <image>`: the 9.14.2 entrypoint migrates, then runs the command.
+import os, subprocess, sys
+args = sys.argv[1:]
+if args[:1] == ["rm"]:
+    sys.exit(0)
+assert args[0] == "run", args
+image = {image!r}
+if {broken!r}:
+    print("Unable to find image locally", file=sys.stderr)
+    sys.exit(125)
+env = {{"PATH": os.defpath, "PYTHONPATH": {repo!r}, "PYTHON_DOTENV_DISABLED": "1"}}
+for flag, value in zip(args, args[1:]):
+    if flag == "--env":
+        key, _, item = value.partition("=")
+        env[key] = item
+command = args[args.index(image) + 1 :]
+print("SQLite database found at " + env["DATABASE_PATH"] + " - running migrations...", flush=True)
+env["DATABASE_URL"] = "sqlite:///" + env["DATABASE_PATH"]
+code = subprocess.run([sys.executable, "-m", "telegram_archive", "migrate"], env=env).returncode
+if code or not command:
+    sys.exit(code or 1)  # the scheduler stops: synthetic credentials reach no server
+os.execvpe(command[0], command, env)
+"""
+
+CHANGE_ROW = shlex.join(
+    [
+        "python3",
+        "-c",
+        "import os, sqlite3; c = sqlite3.connect(os.environ['DATABASE_PATH']); "
+        "c.execute('UPDATE messages SET text=? WHERE rowid=(SELECT min(rowid) FROM messages)', ('changed',)); "
+        "c.commit()",
+    ]
+)
+ADD_FILE = shlex.join(["python3", "-c", "import os; open(os.environ['BACKUP_PATH'] + '/written-by-9', 'w').close()"])
+
+
+@pytest.mark.parametrize(
+    ("command", "broken", "seconds", "kind"),
+    [
+        ("", False, "300", None),  # positive control: 9.14.2 starts, stops, changes nothing
+        ("sleep 60", False, "3", None),  # still running at the limit, nothing changed
+        (CHANGE_ROW, False, "300", "rows"),  # red control: a start that changes a row fails
+        (ADD_FILE, False, "300", "file"),  # red control: a start that writes a file fails
+        ("", True, "300", "published-start-did-not-run"),  # the image never ran: no proof
+    ],
+)
+def test_published_9_start_must_refuse_or_change_nothing(tmp_path, monkeypatch, command, broken, seconds, kind):
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    version = project_ready()
+    if version is None:
+        pytest.skip("needs the project checkout around rust/parity/upgrade")
+    rust = tmp_path / "fake-rust"
+    rust.write_text(FAKE.format(python=sys.executable, repo=str(compare.ROOT), plant=None))
+    rust.chmod(0o755)
+    docker = tmp_path / "fake-docker"
+    image = "sha256:" + "9" * 64
+    docker.write_text(FAKE_DOCKER.format(python=sys.executable, repo=str(compare.ROOT), image=image, broken=broken))
+    docker.chmod(0o755)
+    report = tmp_path / "report.json"
+    argv = ["--rust", str(rust), "--expect-version", version, "--workdir", str(tmp_path / "work")]
+    argv += ["--report", str(report), "--timeout", "300", "--published-9", image, "--docker", str(docker)]
+    argv += ["--published-9-seconds", seconds]
+    if command:
+        argv += ["--published-9-command", command]
+    code = compare.main(argv)
+    result = json.loads(report.read_text())
+    assert "error" not in result, result.get("error")
+    outcome = result["backends"]["sqlite"]
+    start = outcome["sections"][compare.PUBLISHED_9]
+    if kind is None:
+        assert code == 0, start["findings"]
+        assert outcome["published_9"]["reached_archive"] is True
+        assert outcome["published_9"]["outcome"] == ("running" if command else "refused")
+        return
+    assert code == 1
+    assert kind in {f["kind"] for f in start["findings"]}, start
+
+
+def test_published_9_command_needs_the_image(cli):
+    with pytest.raises(SystemExit):
+        compare.parse(cli + ["--published-9-command", "true"])
