@@ -4,7 +4,7 @@
 mod formatting;
 mod media;
 pub use formatting::{Formatting, archive_json};
-pub use store::Stamp;
+pub use store::{Stamp, fix_clock, now};
 mod store;
 
 use chrono::NaiveDateTime;

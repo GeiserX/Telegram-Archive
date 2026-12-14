@@ -358,9 +358,15 @@ impl Tx {
         if live.is_none() {
             return Ok(0);
         }
+        // Media IDs are unique within each table only, so another message's
+        // current or earlier media can own the same transcript key.
         run!(self,"DELETE FROM media_transcripts WHERE account_id=$1 AND media_id IN (
             SELECT id FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 UNION ALL
-            SELECT media_id FROM media_versions WHERE account_id=$1 AND chat_id=$2 AND message_id=$3)",a,c,i);
+            SELECT media_id FROM media_versions WHERE account_id=$1 AND chat_id=$2 AND message_id=$3)
+            AND NOT EXISTS (SELECT 1 FROM media WHERE account_id=$1 AND id=media_transcripts.media_id
+                AND (chat_id<>$2 OR chat_id IS NULL OR message_id<>$3 OR message_id IS NULL))
+            AND NOT EXISTS (SELECT 1 FROM media_versions WHERE account_id=$1 AND media_id=media_transcripts.media_id
+                AND (chat_id<>$2 OR message_id<>$3))",a,c,i);
         run!(
             self,
             "DELETE FROM reactions WHERE account_id=$1 AND chat_id=$2 AND message_id=$3",

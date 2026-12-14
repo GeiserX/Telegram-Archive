@@ -256,6 +256,9 @@ impl<'a, S: Source> TelegramClient<'a, S> {
     }
 
     async fn capture(&mut self, archive: &Archive) -> std::result::Result<(), CaptureError> {
+        // A swallowed pin, topic or folder failure records an error too.
+        // Never let one pass report the previous pass's failure.
+        self.failure = None;
         let batch = self.batch;
         let result = archive.sweep(self, Utc::now().naive_utc(), batch).await;
         if let Err(Error::Client) = result
