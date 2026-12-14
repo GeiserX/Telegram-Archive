@@ -764,9 +764,12 @@ impl Listener<'_> {
             return Ok(None);
         }
         let attr = |k: &str| file.attrs[k].as_i64().and_then(|v| i32::try_from(v).ok());
+        // The message can be deleted while its file downloads. Selecting from
+        // messages then writes nothing, instead of an orphan or a foreign-key error.
         let saved_id: Option<(String,)> = rows!(&mut tx,fetch_optional,"INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,file_path,file_name,
             file_size,mime_type,width,height,duration,content_hash,downloaded,download_date,created_at)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,1,$15,$15)
+            SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,1,$15,$15
+            FROM messages WHERE account_id=$1 AND chat_id=$3 AND id=$4
             ON CONFLICT(account_id,id) DO UPDATE SET type=$5,telegram_file_id=$6,file_path=$7,file_name=$8,file_size=$9,
             mime_type=$10,width=$11,height=$12,duration=$13,content_hash=$14,downloaded=1,download_date=$15,skip_reason=NULL
             WHERE media.chat_id=$3 AND media.message_id=$4 AND (media.telegram_file_id IS NULL OR media.telegram_file_id=$6) AND media.downloaded=0 RETURNING id",
