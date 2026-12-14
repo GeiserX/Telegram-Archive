@@ -134,14 +134,9 @@ impl fmt::Debug for Config {
 // 9.x appends `.session` to the name as a string. Unless the name ends in a
 // file name, that lands inside a directory (`name/`) or changes how the path
 // resolves (`.`, `..`), and no store path could sit beside the file.
-pub(crate) const FILE_NAME: &str = "must end in a file name";
-
 // An empty name is refused too: 9.x then used `<dir>/.session`, which no
 // store path can sit beside.
-pub(crate) fn ends_in_file_name(name: &str) -> bool {
-    let last = name.rsplit(std::path::is_separator).next().unwrap_or("");
-    !matches!(last, "" | "." | "..")
-}
+pub(crate) const FILE_NAME: &str = "must end in a file name";
 
 /// Join a session name to its folder as Python's `os.path.join` does. On
 /// Windows, `Path::join` replaces the folder with a drive-relative name such
@@ -179,14 +174,39 @@ pub(crate) fn join_same_drive(dir: &str, name: &str) -> Option<String> {
 
 pub(crate) const LOCK_NAME: &str = "must not name the session lock file .tg-archive.lock";
 
-// The process lock is `.tg-archive.lock` in the session folder. The store of
-// `x` and of `x.session` is `x`, so either spelling would put the store on
-// the lock file. Compare without case for case-insensitive file systems.
-pub(crate) fn names_lock_file(name: &str) -> bool {
-    let last = name.rsplit(std::path::is_separator).next().unwrap_or("");
-    last.strip_suffix(".session")
+/// Why `name` cannot name a session store in `dir`, if it cannot. Judge the
+/// joined path, not the name, so a drive prefix or separator in the name
+/// cannot hide what the store path really ends in.
+pub(crate) fn session_name_problem(dir: &Path, name: &str) -> Option<&'static str> {
+    store_name_problem(&session_join(dir, name).to_string_lossy(), cfg!(windows))
+}
+
+/// The rule on a joined store path, read with Windows rules when `windows`
+/// is set. Pure string logic, so the Windows cases are tested everywhere.
+pub(crate) fn store_name_problem(joined: &str, windows: bool) -> Option<&'static str> {
+    let path = if windows {
+        &joined[windows_drive_len(joined)..]
+    } else {
+        joined
+    };
+    let last = path
+        .rsplit(|c| c == '/' || (windows && c == '\\'))
+        .next()
+        .unwrap_or("");
+    if matches!(last, "" | "." | "..") {
+        return Some(FILE_NAME);
+    }
+    // The process lock is `.tg-archive.lock` in the session folder. The store
+    // of `x` and of `x.session` is `x`, so either spelling would put the store
+    // on the lock file. Compare without case for case-insensitive file systems.
+    if last
+        .strip_suffix(".session")
         .unwrap_or(last)
         .eq_ignore_ascii_case(".tg-archive.lock")
+    {
+        return Some(LOCK_NAME);
+    }
+    None
 }
 
 fn absolute(path: impl AsRef<Path>) -> Result<PathBuf> {
@@ -616,6 +636,31 @@ impl Config {
     }
 }
 
+/// The length of the drive part of a Windows path, as Python's
+/// `ntpath.splitdrive` finds it: `X:`, a `\\server\share` or
+/// `\\?\UNC\server\share` root, or a device such as `\\?\X:` or `\\.\X:`.
+/// Either slash counts. A root with a missing part is all drive.
+fn windows_drive_len(path: &str) -> usize {
+    let b = path.as_bytes();
+    let sep = |i: usize| matches!(b.get(i), Some(b'\\' | b'/'));
+    if sep(0) && sep(1) {
+        let unc = b.len() >= 8
+            && b[2] == b'?'
+            && sep(3)
+            && b[4..7].eq_ignore_ascii_case(b"UNC")
+            && sep(7);
+        let next = |from: usize| (from..b.len()).find(|&i| sep(i));
+        let Some(first) = next(if unc { 8 } else { 2 }) else {
+            return b.len();
+        };
+        return next(first + 1).unwrap_or(b.len());
+    }
+    if b.len() >= 2 && b[1] == b':' {
+        return 2;
+    }
+    0
+}
+
 #[cfg(test)]
 mod join_tests {
     use super::join_same_drive;
@@ -653,5 +698,78 @@ mod join_tests {
         ] {
             assert_eq!(join_same_drive(dir, name), None, "{dir} + {name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod store_name_tests {
+    use super::{FILE_NAME, LOCK_NAME, store_name_problem};
+
+    #[test]
+    fn the_joined_path_decides_on_every_platform() {
+        // What Windows `Path::join` gives for a drive-relative name.
+        for (joined, problem) in [
+            ("C:.tg-archive.lock", Some(LOCK_NAME)),
+            ("C:.tg-archive.lock.session", Some(LOCK_NAME)),
+            ("c:.TG-Archive.LOCK", Some(LOCK_NAME)),
+            (r"C:\data\session\.tg-archive.lock", Some(LOCK_NAME)),
+            ("C:", Some(FILE_NAME)),
+            ("C:.", Some(FILE_NAME)),
+            ("C:..", Some(FILE_NAME)),
+            (r"C:\data\session\", Some(FILE_NAME)),
+            (r"C:\data\session\..", Some(FILE_NAME)),
+            ("C:archive", None),
+            (r"\\?\C:", Some(FILE_NAME)),
+            (r"\\?\C:.tg-archive.lock", Some(FILE_NAME)),
+            (r"\\.\C:.tg-archive.lock", Some(FILE_NAME)),
+            (r"\\server\share", Some(FILE_NAME)),
+            (r"\\?\UNC\server\share", Some(FILE_NAME)),
+            ("//server/share", Some(FILE_NAME)),
+            (r"\\server\share\", Some(FILE_NAME)),
+            (r"\\?\C:\data\.tg-archive.lock", Some(LOCK_NAME)),
+            (r"\\?\UNC\server\share\.tg-archive.lock", Some(LOCK_NAME)),
+            (r"\\server\share\work", None),
+            (r"\\?\C:\data\work", None),
+            (r"\\?\UNC\server\share\work", None),
+            (r"C:\data\session\telegram_backup", None),
+        ] {
+            assert_eq!(store_name_problem(joined, true), problem, "{joined}");
+        }
+        // On POSIX a colon and a backslash are ordinary file name bytes.
+        for (joined, problem) in [
+            ("/data/session/C:.tg-archive.lock", None),
+            (r"/data/session/a\.tg-archive.lock", None),
+            ("/data/session/.tg-archive.lock", Some(LOCK_NAME)),
+            ("/data/session/", Some(FILE_NAME)),
+            ("/data/session/.", Some(FILE_NAME)),
+            ("/data/session/..", Some(FILE_NAME)),
+            ("/data/session/telegram_backup", None),
+        ] {
+            assert_eq!(store_name_problem(joined, false), problem, "{joined}");
+        }
+    }
+
+    // On Windows the session folder joins as Python does, so a drive-relative
+    // name lands inside the folder. The joined path must still be refused.
+    #[test]
+    fn drive_relative_names_are_judged_after_the_same_drive_join() {
+        let dir = r"C:\data\session";
+        for (name, problem) in [
+            ("C:.tg-archive.lock", LOCK_NAME),
+            ("C:.tg-archive.lock.session", LOCK_NAME),
+            ("c:.TG-Archive.LOCK", LOCK_NAME),
+            ("C:", FILE_NAME),
+            ("C:.", FILE_NAME),
+            ("C:..", FILE_NAME),
+        ] {
+            let joined = super::join_same_drive(dir, name).unwrap();
+            assert_eq!(
+                store_name_problem(&joined, true),
+                Some(problem),
+                "{name} -> {joined}"
+            );
+        }
+        let joined = super::join_same_drive(dir, "C:work").unwrap();
+        assert_eq!(store_name_problem(&joined, true), None);
     }
 }
