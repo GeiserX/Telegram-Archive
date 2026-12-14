@@ -44,6 +44,27 @@ class BenchmarkTests(unittest.TestCase):
             with patch.object(viewer, "get", side_effect=[payload, invalid]), self.assertRaises(ValueError):
                 viewer.exercise(None, routes, 1, {})
 
+    def test_v10_shape_normalization(self):
+        routes = {
+            "chats": "/api/chats?limit=50",
+            "search": "/api/search/messages?q=the&limit=20",
+        }
+        py_chats = b'{"chats":[{"id":1,"is_forum":0,"is_archived":1,"last_message_date":"2026-01-15T12:00:00"}],"has_more":0}'
+        rs_chats = b'{"chats":[{"id":1,"is_forum":false,"is_archived":true,"last_message_date":"2026-01-15T12:00:00Z"}],"has_more":false}'
+        py_search = b'{"results":[{"id":1,"date":"2026-01-15T12:00:00","is_deleted":0,"chat":{"is_forum":1}}],"has_more":0,"indexed":1,"total_capped":0}'
+        rs_search = b'{"results":[{"id":1,"date":"2026-01-15T12:00:00Z","is_deleted":false,"chat":{"is_forum":true}}],"has_more":false,"indexed":true,"total_capped":false}'
+        expected = {}
+        with patch.object(viewer, "get", side_effect=[py_chats, py_search]):
+            viewer.exercise(None, routes, 0, expected, python=True)
+        with patch.object(viewer, "get", side_effect=[rs_chats, rs_search]):
+            viewer.exercise(None, routes, 0, expected, python=False)
+        # Skipping normalization on Python's 9.x response must fail against Rust's v10 response.
+        unnormalized = {}
+        with patch.object(viewer, "get", side_effect=[py_chats, py_search]):
+            viewer.exercise(None, routes, 0, unnormalized, python=False)
+        with patch.object(viewer, "get", side_effect=[rs_chats, rs_search]), self.assertRaises(ValueError):
+            viewer.exercise(None, routes, 0, unnormalized, python=False)
+
     def test_http_failure(self):
         client = Mock()
         client.getresponse.return_value.status = 404
