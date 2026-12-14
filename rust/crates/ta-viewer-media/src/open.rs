@@ -486,6 +486,8 @@ mod tests {
         // For a value pasted into AppleScript or Python program text.
         "\" & do shell script \"touch MARK\" & \"",
         "\"; import os; os.system(\"touch MARK\"); \"",
+        // A name that reads as options to the program that gets it.
+        "-rf --help",
     ];
 
     // Runs the command the viewer would start for `template` on `path`, in
@@ -1111,6 +1113,41 @@ mod tests {
             );
             for place in [dir.path(), parent.as_path()] {
                 assert!(!place.join("MARK").exists(), "{template:?}");
+            }
+        }
+    }
+
+    // The guarantee at the process boundary: no argument of the process the
+    // viewer starts carries the file's path, folder or name. They travel only
+    // in the TA_OPEN_* variables.
+    #[cfg(not(windows))]
+    #[test]
+    fn the_started_process_gets_the_file_only_from_its_environment() {
+        let path = Path::new("/srv/ta-open-folder-7f3a/ta-open-file-9c2e.jpg");
+        let expected = [
+            ("TA_OPEN_PATH", path.as_os_str()),
+            ("TA_OPEN_DIR", path.parent().unwrap().as_os_str()),
+            ("TA_OPEN_FILENAME", path.file_name().unwrap()),
+        ];
+        for (shell, templates) in [(Shell::Posix, MUST_PASS), (Shell::Cmd, MUST_PASS_CMD)] {
+            for template in templates {
+                let command = prepare(shell, template, path)
+                    .unwrap_or_else(|refused| panic!("{template:?}: {refused:?}"));
+                for arg in command.get_args() {
+                    let arg = arg.to_string_lossy();
+                    assert!(
+                        !arg.contains("ta-open-folder-7f3a") && !arg.contains("ta-open-file-9c2e"),
+                        "{template:?} put the file in the argument {arg:?}"
+                    );
+                }
+                for (name, value) in expected {
+                    assert!(
+                        command
+                            .get_envs()
+                            .any(|(key, set)| key == name && set == Some(value)),
+                        "{template:?} does not set {name}"
+                    );
+                }
             }
         }
     }
