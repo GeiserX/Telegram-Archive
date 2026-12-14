@@ -452,6 +452,78 @@ async fn backfill_refused_by_settings_or_a_held_store_changes_nothing() {
     pool.close().await;
 }
 
+/// A version 7 Telethon session with an authorization key, as 9.x leaves it.
+async fn telethon_file(path: &Path) {
+    use sqlx::Connection;
+    let url = format!("sqlite://{}?mode=rwc", path.display());
+    let mut db = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE version (version integer primary key);
+        INSERT INTO version VALUES (7);
+        CREATE TABLE sessions (dc_id integer primary key, server_address text, port integer,
+            auth_key blob, takeout_id integer);
+        CREATE TABLE entities (id integer primary key, hash integer not null, username text,
+            phone integer, name text, date integer);
+        CREATE TABLE update_state (id integer primary key, pts integer, qts integer,
+            date integer, seq integer);",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO sessions VALUES (2,'149.154.167.51',443,$1,NULL)")
+        .bind(vec![7_u8; 256])
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+}
+
+// v10 never takes the 9.x session lock (.tg-archive.lock), so a Telethon
+// import is not refused beside a v10 process on the same data directory.
+// Only a 9.x holding that lock stops it.
+#[cfg(unix)]
+#[tokio::test]
+async fn telethon_import_runs_beside_v10_and_stops_for_a_running_9x() {
+    let f = Fixture::new();
+    // Account 1's store, held as a running v10 backup or listener holds it.
+    let running = hold_default_store(f.0.path());
+    let source = f.0.path().join("old.session");
+    telethon_file(&source).await;
+    let import = || {
+        let mut cmd = f.command();
+        for (n, phone) in [(1, "00001"), (2, "00002")] {
+            cmd.env(format!("TG_ACCOUNT_{n}_API_ID"), "1")
+                .env(format!("TG_ACCOUNT_{n}_API_HASH"), "test-value")
+                .env(format!("TG_ACCOUNT_{n}_PHONE_NUMBER"), phone);
+        }
+        cmd.args(["auth", "import-telethon", "--account", "2", "--from"])
+            .arg(&source);
+        cmd
+    };
+    // Control: 9.x holds its lock in the session folder while it runs.
+    let nine = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(f.0.path().join("session/.tg-archive.lock"))
+        .unwrap();
+    nine.try_lock().unwrap();
+    let (_, err) = invoke(&mut import(), 1);
+    assert!(err.contains("9.x holds .tg-archive.lock"), "{err}");
+    assert!(!f.0.path().join("session/telegram_backup_account2").exists());
+    drop(nine);
+    let (out, err) = invoke(&mut import(), 0);
+    assert!(
+        out.contains("Account 2: imported the Telethon session"),
+        "{out}{err}"
+    );
+    assert!(f.0.path().join("session/telegram_backup_account2").is_dir());
+    let (_, err) = invoke(&mut import(), 1);
+    assert!(err.contains("already exists"), "{err}");
+    drop(running);
+}
+
 #[tokio::test]
 async fn html_import_requires_a_chat_and_persists_joined_messages_across_pages() {
     let f = Fixture::new();

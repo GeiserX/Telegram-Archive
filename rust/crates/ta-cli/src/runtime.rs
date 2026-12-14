@@ -510,6 +510,60 @@ fn show_qr(uri: &str) -> bool {
     terminal.flush().is_ok()
 }
 
+/// Build the native session of one account from a 9.x Telethon file, which
+/// stays untouched. v10 never holds the 9.x session lock (.tg-archive.lock)
+/// itself, so only a running 9.x refuses the import, never this process or
+/// another v10 process on the same data directory.
+pub async fn import_telethon(
+    ctx: Context<'_>,
+    from: String,
+    account: Option<usize>,
+) -> HandlerResult {
+    let accounts = &ctx.config.accounts;
+    let target = match account {
+        Some(n) => accounts.iter().find(|a| a.index == n),
+        None if accounts.len() == 1 => accounts.first(),
+        None => {
+            return Err(Failure::failed(
+                "Several accounts are configured. Choose one with --account N.",
+            ));
+        }
+    };
+    let Some(target) = target else {
+        return Err(Failure::failed("No configured account has that number."));
+    };
+    let index = target.index;
+    match ta_telegram::telethon::import(std::path::Path::new(&from), &target.session_path).await {
+        Ok(imported) => {
+            let state = if imported.update_state {
+                "with its update state"
+            } else {
+                "without an update state"
+            };
+            writeln!(
+                ctx.out,
+                "Account {index}: imported the Telethon session (data center {}) {state}.",
+                imported.dc_id
+            )?;
+            Ok(())
+        }
+        Err(ta_telegram::Error::File(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(Failure::Failed(format!(
+                "Account {index}: a native session already exists. It was not replaced."
+            )))
+        }
+        Err(ta_telegram::Error::Invalid(reason)) => {
+            Err(Failure::Failed(format!("Account {index}: {reason}.")))
+        }
+        Err(ta_telegram::Error::Unauthorized) => Err(Failure::Failed(format!(
+            "Account {index}: the Telethon session holds no authorization key. Log in with auth instead."
+        ))),
+        Err(_) => Err(Failure::Failed(format!(
+            "Account {index}: the Telethon session could not be imported."
+        ))),
+    }
+}
+
 pub async fn auth(ctx: Context<'_>, qr: bool) -> HandlerResult {
     for account in &ctx.config.accounts {
         let index = account.index;

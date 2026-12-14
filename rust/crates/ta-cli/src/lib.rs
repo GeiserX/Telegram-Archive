@@ -61,6 +61,15 @@ impl Handlers for Commands {
         media::check(ctx, repair, chat_id).await
     }
 
+    async fn import_telethon(
+        &mut self,
+        ctx: Context<'_>,
+        from: String,
+        account: Option<usize>,
+    ) -> HandlerResult {
+        runtime::import_telethon(ctx, from, account).await
+    }
+
     async fn auth(&mut self, ctx: Context<'_>, qr: bool) -> HandlerResult {
         runtime::auth(ctx, qr).await
     }
