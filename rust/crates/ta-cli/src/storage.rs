@@ -97,12 +97,15 @@ impl Target {
         }
     }
 
-    async fn open(self, timeout: f64) -> ta_db::Result<Database> {
+    pub fn database_url(self) -> ta_db::Result<String> {
         let url = match self {
             Self::Url(url) => url,
             Self::File(file) => ta_db::sqlite_url(&file)?,
         };
-        Database::connect_with_timeout(&url, timeout).await
+        Ok(url)
+    }
+    async fn open(self, timeout: f64) -> ta_db::Result<Database> {
+        Database::connect_with_timeout(&self.database_url()?, timeout).await
     }
 }
 

@@ -97,6 +97,9 @@ pub async fn backup_account(
 pub async fn backup(ctx: Context<'_>) -> HandlerResult {
     with_db(ctx.env, async |db| {
         check_schema(db).await?;
+        if db.record_backup_database(&ctx.config.backup_path).await.is_err() {
+            writeln!(ctx.err, "warning: Cannot record the backup database identity for the viewer.")?;
+        }
         let mut failed = false;
         for account in &ctx.config.accounts {
             let i = account.index;
@@ -162,6 +165,16 @@ pub async fn schedule(ctx: Context<'_>) -> HandlerResult {
     };
     with_db(ctx.env, async |db| {
         check_schema(db).await?;
+        if db
+            .record_backup_database(&ctx.config.backup_path)
+            .await
+            .is_err()
+        {
+            writeln!(
+                ctx.err,
+                "warning: Cannot record the backup database identity for the viewer."
+            )?;
+        }
         let jobs = Jobs {
             db,
             cfg: Arc::new(cfg.clone()),
@@ -528,6 +541,16 @@ pub async fn standalone(ctx: Context<'_>) -> HandlerResult {
     };
     with_db(ctx.env, async |db| {
         check_schema(db).await?;
+        if db
+            .record_backup_database(&ctx.config.backup_path)
+            .await
+            .is_err()
+        {
+            writeln!(
+                ctx.err,
+                "warning: Cannot record the backup database identity for the viewer."
+            )?;
+        }
         let jobs = Jobs {
             db,
             env: ctx.env,

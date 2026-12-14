@@ -97,6 +97,16 @@ async fn start() -> Result<(TcpListener, axum::Router), String> {
     ta_viewer_access::protect_sessions(&db)
         .await
         .map_err(|_| "Could not protect viewer sessions. Check database write permissions.")?;
+    match db.backup_database_matches(&settings.backup_path).await {
+        Ok(Some(true)) => (),
+        Ok(Some(false)) => eprintln!(
+            "warning: Viewer and backup database locations or revisions differ. Check DATABASE_URL, DB_TYPE and the archive mount."
+        ),
+        Ok(None) => eprintln!(
+            "warning: The backup database location could not be verified. Check the viewer and backup select the same archive."
+        ),
+        Err(_) => eprintln!("warning: Could not check the backup database identity."),
+    }
     if ta_viewer_stats::initialize(&db, settings.backup_path.clone())
         .await
         .is_err()
