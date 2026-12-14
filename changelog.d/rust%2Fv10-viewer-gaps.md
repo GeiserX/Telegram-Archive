@@ -1,0 +1,1 @@
+- Fix viewer media gallery cursors for untyped items, `has_more` across twin rows, late media root mounts, custom emoji disk checks, multi-range responses, and cache validator precedence.
