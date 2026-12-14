@@ -1,0 +1,398 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The one named v10 difference in viewer payloads: explicit timestamps and booleans.
+
+v10 writes every API timestamp in UTC with a ``Z`` and every API boolean as a JSON
+boolean. 9.14.2 wrote most timestamps with no offset, one in the backup's local time,
+and many booleans as ``0`` or ``1``. This module maps a 9.14.2 (Python) payload to the
+payload v10 must send, so the differential harness compares Python and Rust with this
+one difference named and nothing else relaxed.
+
+Only the fields listed in ``ROUTES`` and ``FRAMES`` change. Every other key, value,
+type, null and list order passes through untouched. A listed field that holds a value
+of an unexpected type raises ``ShapeError`` with its path, so a surprise is reported,
+never smoothed over. Nulls stay null and absent keys stay absent.
+
+Canonical v10 timestamp: ``YYYY-MM-DDTHH:MM:SS[.ffffff]Z``. The fraction has six
+digits and appears only when the microseconds are not zero, as Python's
+``isoformat()`` writes it. Precision below a microsecond is cut, never rounded.
+"""
+
+import copy
+import json
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta, tzinfo
+from zoneinfo import ZoneInfo
+
+DIFFERENCE = "v10-api-types"
+
+# Field kinds.
+UTC_TIME = "utc-time"  # naive values are UTC; an offset is converted to UTC
+LOCAL_TIME = "local-time"  # naive values are in the backup's time zone (backup_tz)
+BOOLEAN = "boolean"  # 0 or 1 becomes false or true; a boolean stays as it is
+
+# Path steps: a key name, ``ITEMS`` for every element of a list, ``VALUES`` for every
+# value of an object whose keys are data (custom emoji ids).
+ITEMS = "[]"
+VALUES = "{}"
+
+
+class ShapeError(ValueError):
+    """A listed field held a value v10 has no rule for."""
+
+
+@dataclass(frozen=True)
+class Field:
+    path: tuple[str, ...]
+    kind: str
+
+    @property
+    def label(self) -> str:
+        out = ""
+        for step in self.path:
+            out += step if step in (ITEMS, VALUES) else ("." if out else "") + step
+        return out
+
+
+_PART = re.compile(r"([^\[\]{}]*)((?:\[\]|\{\})*)")
+
+
+def _steps(name: str) -> tuple[str, ...]:
+    """``chats[].preview.date`` as ("chats", "[]", "preview", "date")."""
+    steps = []
+    for part in name.split("."):
+        match = _PART.fullmatch(part)
+        if match is None or not part:
+            raise ValueError(f"bad field name {name!r}")
+        key, markers = match.groups()
+        if key:
+            steps.append(key)
+        steps.extend(markers[i : i + 2] for i in range(0, len(markers), 2))
+    return tuple(steps)
+
+
+def _fields(kind: str, *names: str) -> tuple[Field, ...]:
+    return tuple(Field(_steps(name), kind) for name in names)
+
+
+def _under(prefix: str, fields: tuple[Field, ...]) -> tuple[Field, ...]:
+    head = _steps(prefix)
+    return tuple(Field(head + field.path, field.kind) for field in fields)
+
+
+TRANSCRIPT_VIEW = _fields(UTC_TIME, "requested_at", "completed_at")
+TRANSCRIPT_ROW = _fields(UTC_TIME, "requested_at", "completed_at", "created_at", "job_stored_at") + _fields(
+    BOOLEAN, "diarize"
+)
+MEDIA = (
+    _fields(BOOLEAN, "downloaded", "no_download")
+    + _under("transcripts[]", TRANSCRIPT_VIEW)
+    + _under("transcript", TRANSCRIPT_VIEW)
+)
+SNAPSHOT = _fields(UTC_TIME, "observed_at") + _fields(BOOLEAN, "differs_from_first")
+# One message as the messages, pinned and by-date routes and the new_message frame give it.
+MESSAGE = (
+    _fields(
+        UTC_TIME,
+        "date",
+        "edit_date",
+        "created_at",
+        "deleted_at",
+        "sender_account_deleted_at",
+    )
+    + _fields(
+        BOOLEAN,
+        "is_outgoing",
+        "is_pinned",
+        "is_deleted",
+        "edit_hide",
+        "text_may_be_truncated",
+    )
+    + _under("media", MEDIA)
+    + _fields(UTC_TIME, "removed_reactions[].removed_at", "removed_reactions[].back_at")
+    + _fields(UTC_TIME, "reaction_history[].observed_at")
+    + _under("snapshots.poll", SNAPSHOT)
+    + _under("snapshots.preview", SNAPSHOT)
+)
+CHAT_ROW = _fields(UTC_TIME, "account_deleted_at", "created_at", "updated_at", "last_message_date") + _fields(
+    BOOLEAN, "is_forum", "is_archived"
+)
+VERSION = (
+    _fields(UTC_TIME, "date", "captured_at")
+    + _fields(BOOLEAN, "media_only")
+    + _fields(BOOLEAN, "media[].downloaded", "media[].no_download")
+    + _fields(UTC_TIME, "media[].first_seen", "media[].date", "media[].captured_at")
+)
+LISTENER = _fields(LOCAL_TIME, "active_since") + _fields(UTC_TIME, "last_update_at", "last_rate_limit_at")
+
+CHAT = "/api/chats/{chat_ref}"
+
+# (method, route template) -> the fields that change or must already be booleans.
+ROUTES: dict[tuple[str, str], tuple[Field, ...]] = {
+    ("GET", "/api/auth/check"): _fields(
+        BOOLEAN,
+        "authenticated",
+        "auth_required",
+        "no_download",
+        "proxy_auth",
+        "setup_required",
+        "oidc_enabled",
+    ),
+    ("POST", "/api/login"): _fields(BOOLEAN, "success"),
+    ("POST", "/api/logout"): _fields(BOOLEAN, "success"),
+    ("POST", "/auth/token"): _fields(BOOLEAN, "success", "no_download"),
+    ("GET", "/api/stats"): _fields(UTC_TIME, "stats_calculated_at", "last_backup_time")
+    + _fields(LOCAL_TIME, "listener_active_since")
+    + _fields(
+        BOOLEAN,
+        "show_stats",
+        "listener_active",
+        "backup_in_progress",
+        "push_enabled",
+        "enable_notifications",
+    ),
+    ("GET", "/api/status"): _fields(UTC_TIME, "backup.last_run", "stats_calculated_at")
+    + _fields(BOOLEAN, "backup.in_progress", "listeners[].active")
+    + _under("listeners[]", LISTENER),
+    ("GET", "/api/chats"): _under("chats[]", CHAT_ROW)
+    + _fields(UTC_TIME, "chats[].preview.date")
+    + _fields(BOOLEAN, "chats[].preview.outgoing", "has_more"),
+    ("GET", CHAT): CHAT_ROW,
+    ("GET", CHAT + "/messages"): _under("[]", MESSAGE),
+    ("GET", CHAT + "/pinned"): _under("[]", MESSAGE),
+    ("GET", CHAT + "/messages/by-date"): MESSAGE,
+    ("GET", CHAT + "/messages/{message_id}/versions"): _under("[]", VERSION),
+    ("GET", CHAT + "/topics"): _fields(UTC_TIME, "topics[].date", "topics[].last_message_date")
+    + _fields(BOOLEAN, "topics[].is_closed", "topics[].is_pinned", "topics[].is_hidden"),
+    ("GET", CHAT + "/stats"): _fields(UTC_TIME, "first_message_date", "last_message_date"),
+    ("GET", CHAT + "/avatars"): _fields(UTC_TIME, "[].seen_at") + _fields(BOOLEAN, "[].available"),
+    ("GET", CHAT + "/media"): _fields(UTC_TIME, "items[].message_date", "items[].deleted_at")
+    + _fields(BOOLEAN, "items[].is_deleted", "has_more")
+    + _under("items[]", MEDIA),
+    ("GET", "/api/search/messages"): _fields(UTC_TIME, "results[].date", "results[].chat.account_deleted_at")
+    + _fields(
+        BOOLEAN,
+        "results[].is_deleted",
+        "results[].chat.is_forum",
+        "has_more",
+        "indexed",
+        "total_capped",
+    ),
+    ("GET", "/api/tags/{tag}"): _fields(UTC_TIME, "results[].date")
+    + _fields(BOOLEAN, "results[].is_outgoing", "has_more", "truncated", "total_capped"),
+    ("GET", "/api/changes"): _fields(UTC_TIME, "changes[].date", "next_before"),
+    ("GET", "/api/custom-emoji"): _fields(BOOLEAN, "{}.text_color", "{}.ready"),
+    ("GET", "/api/transcription/status"): _fields(BOOLEAN, "enabled", "configured"),
+    ("GET", "/api/media/{media_id}/transcripts"): _under("[]", TRANSCRIPT_ROW),
+    ("POST", "/api/media/{media_id}/transcripts"): TRANSCRIPT_ROW,
+    ("GET", CHAT + "/media/{media_key}/transcripts"): _under("[]", TRANSCRIPT_VIEW),
+    ("POST", CHAT + "/media/{media_key}/transcripts"): TRANSCRIPT_VIEW,
+    ("POST", "/media/open/{chat_ref}/{media_key}"): _fields(BOOLEAN, "ok"),
+    ("POST", "/media/open-path/{chat_ref}/{media_key}"): _fields(BOOLEAN, "ok"),
+    ("GET", "/api/push/config"): _fields(BOOLEAN, "enabled"),
+    ("GET", "/api/notifications/settings"): _fields(BOOLEAN, "enabled"),
+    ("GET", "/api/admin/viewers"): _fields(UTC_TIME, "viewers[].created_at", "viewers[].updated_at")
+    + _fields(BOOLEAN, "viewers[].is_active", "viewers[].no_download"),
+    ("POST", "/api/admin/viewers"): _fields(BOOLEAN, "is_active", "no_download"),
+    ("PUT", "/api/admin/viewers/{viewer_id}"): _fields(BOOLEAN, "is_active"),
+    ("DELETE", "/api/admin/viewers/{viewer_id}"): _fields(BOOLEAN, "success"),
+    ("GET", "/api/admin/chats"): _fields(UTC_TIME, "chats[].account_deleted_at"),
+    ("GET", "/api/admin/audit"): _fields(UTC_TIME, "logs[].created_at"),
+    ("GET", "/api/admin/tokens"): _fields(
+        UTC_TIME, "tokens[].expires_at", "tokens[].last_used_at", "tokens[].created_at"
+    )
+    + _fields(BOOLEAN, "tokens[].is_revoked", "tokens[].no_download"),
+    ("POST", "/api/admin/tokens"): _fields(UTC_TIME, "expires_at", "created_at") + _fields(BOOLEAN, "no_download"),
+    ("PUT", "/api/admin/tokens/{token_id}"): _fields(UTC_TIME, "expires_at")
+    + _fields(BOOLEAN, "is_revoked", "no_download"),
+    ("DELETE", "/api/admin/tokens/{token_id}"): _fields(BOOLEAN, "success"),
+    ("POST", "/api/admin/sessions/end-all"): _fields(BOOLEAN, "success", "current_session_ended"),
+}
+
+# WebSocket event frame type -> the fields that change. Control frames have none.
+FRAMES: dict[str, tuple[Field, ...]] = {
+    "new_message": _under("message", MESSAGE),
+    "edit": _fields(UTC_TIME, "edit_date") + _fields(BOOLEAN, "edit_hide") + _under("media", MEDIA),
+    "delete": _fields(UTC_TIME, "deleted_at"),
+    "pin": _fields(BOOLEAN, "pinned"),
+}
+
+# Left as 9.14.2 wrote them, on purpose. Listed so the doc and the tests can check it.
+UNCHANGED = (
+    "raw_data and every key inside it (stored Telegram data)",
+    "GET /api/chats/{chat_ref}/export, both formats (a file format shared with the export command)",
+    "calendar dates (YYYY-MM-DD) such as messages/dates and query parameters echoed back",
+    "counts and ids that only look like flags (version_count, use_count, reaction_history_omitted)",
+)
+
+_TIME = re.compile(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})?")
+_SEGMENT = re.compile(r"\{[^/{}]+\}")
+
+
+def canonical_time(value: datetime) -> str:
+    """An aware datetime in the one v10 form."""
+    if value.tzinfo is None:
+        raise ShapeError("canonical_time needs an aware datetime")
+    value = value.astimezone(UTC)
+    text = value.strftime("%Y-%m-%dT%H:%M:%S")
+    if value.microsecond:
+        text += f".{value.microsecond:06d}"
+    return text + "Z"
+
+
+def _time(value, kind: str, zone: tzinfo, label: str):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ShapeError(f"{label}: expected a timestamp string, found {type(value).__name__}")
+    match = _TIME.fullmatch(value)
+    if match is None:
+        raise ShapeError(f"{label}: not an ISO 8601 timestamp")
+    day, clock, fraction, offset = match.groups()
+    micro = int((fraction or "0")[:6].ljust(6, "0"))
+    try:
+        parsed = datetime.fromisoformat(f"{day}T{clock}").replace(microsecond=micro)
+    except ValueError as error:
+        raise ShapeError(f"{label}: not a valid date and time") from error
+    if offset == "Z":
+        parsed = parsed.replace(tzinfo=UTC)
+    elif offset is not None:
+        sign = 1 if offset[0] == "+" else -1
+        hours, minutes = int(offset[1:3]), int(offset[4:6])
+        parsed = (parsed - sign * timedelta(hours=hours, minutes=minutes)).replace(tzinfo=UTC)
+    elif kind == LOCAL_TIME:
+        parsed = parsed.replace(tzinfo=zone)
+    else:
+        parsed = parsed.replace(tzinfo=UTC)
+    return canonical_time(parsed)
+
+
+def _boolean(value, label: str):
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise ShapeError(f"{label}: expected 0, 1 or a boolean, found {value!r:.40}")
+
+
+def _apply(node, field: Field, steps: tuple[str, ...], zone: tzinfo, where: str):
+    step, rest = steps[0], steps[1:]
+    if step in (ITEMS, VALUES):
+        if node is None:
+            return
+        wanted = list if step == ITEMS else dict
+        if not isinstance(node, wanted):
+            raise ShapeError(f"{where}: expected {wanted.__name__}, found {type(node).__name__}")
+        keys = range(len(node)) if step == ITEMS else list(node)
+        for key in keys:
+            child = f"{where}[{key}]" if step == ITEMS else f"{where}.{key}"
+            if rest:
+                _apply(node[key], field, rest, zone, child)
+            else:
+                node[key] = _convert(node[key], field.kind, zone, child)
+        return
+    if node is None:
+        return
+    if not isinstance(node, dict):
+        raise ShapeError(f"{where}: expected an object, found {type(node).__name__}")
+    if step not in node:
+        return
+    child = f"{where}.{step}"
+    if rest:
+        _apply(node[step], field, rest, zone, child)
+    else:
+        node[step] = _convert(node[step], field.kind, zone, child)
+
+
+def _convert(value, kind: str, zone: tzinfo, label: str):
+    if kind == BOOLEAN:
+        return _boolean(value, label)
+    return _time(value, kind, zone, label)
+
+
+def _route(method: str, path: str) -> tuple[Field, ...] | None:
+    path = path.partition("?")[0]
+    key = (method.upper(), path)
+    if key in ROUTES:
+        return ROUTES[key]
+    best = None
+    for (route_method, template), fields in ROUTES.items():
+        if route_method != key[0]:
+            continue
+        pattern = "".join(
+            "[^/]+" if _SEGMENT.fullmatch(piece) else re.escape(piece) for piece in re.split(r"(\{[^/{}]+\})", template)
+        )
+        if re.fullmatch(pattern, path):
+            literal = len(_SEGMENT.sub("", template))
+            if best is None or literal > best[0]:
+                best = (literal, fields)
+    return best[1] if best else None
+
+
+def _map(payload, fields: tuple[Field, ...], backup_tz: str):
+    zone = UTC if backup_tz == "UTC" else ZoneInfo(backup_tz)
+    result = copy.deepcopy(payload)
+    if not fields or not isinstance(result, (dict, list)):
+        return result
+    for field in fields:
+        _apply(result, field, field.path, zone, "$")
+    return result
+
+
+def expected_v10(
+    method: str,
+    path: str,
+    payload: object,
+    *,
+    status: int = 200,
+    backup_tz: str = "UTC",
+) -> object:
+    """The payload v10 must answer where 9.14.2 answered ``payload``.
+
+    ``path`` is a route template (``/api/chats/{chat_ref}``) or a concrete path; a
+    query string is ignored. ``method`` ``WS`` maps a WebSocket frame. A non-2xx
+    ``status`` and a route with no listed fields return an unchanged copy.
+    ``backup_tz`` is the IANA zone the 9.x backup wrote ``active_since`` in.
+    """
+    if method.upper() == "WS":
+        return expected_v10_frame(payload, backup_tz=backup_tz)
+    if not 200 <= status < 300:
+        return copy.deepcopy(payload)
+    return _map(payload, _route(method, path) or (), backup_tz)
+
+
+def expected_v10_frame(frame: object, *, backup_tz: str = "UTC") -> object:
+    """The WebSocket frame v10 must send where 9.14.2 sent ``frame``."""
+    kind = frame.get("type") if isinstance(frame, dict) else None
+    return _map(frame, FRAMES.get(kind, ()), backup_tz)
+
+
+def manifest() -> list[tuple[str, str, str, str]]:
+    """Every listed field as (method, route or frame, field, kind), in a stable order."""
+    rows = [(method, route, field.label, field.kind) for (method, route), fields in ROUTES.items() for field in fields]
+    rows += [
+        ("WS", f"/ws/updates {kind}", field.label, field.kind) for kind, fields in FRAMES.items() for field in fields
+    ]
+    return rows
+
+
+def expected_response(method, path, original):
+    """Adjust only the 9.x side. Keep Content-Length strict after a JSON type change."""
+    result = dict(original)
+    if isinstance(original.get("body"), (dict, list)):
+        body = original["body"]
+        updated = expected_v10(method, path, body, status=original["status"])
+        result["body"] = updated
+        headers = original.get("headers", {})
+        if "content-length" in headers:
+
+            def size(data):
+                return len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+            (old_length,) = headers["content-length"]
+            result["headers"] = {**headers, "content-length": [str(int(old_length) + size(updated) - size(body))]}
+    if "event" in original:
+        result["event"] = expected_v10_frame(original["event"])
+    if "frames" in original:
+        result["frames"] = [expected_v10_frame(frame) for frame in original["frames"]]
+    return result

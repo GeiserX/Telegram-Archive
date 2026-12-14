@@ -13,6 +13,7 @@ from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
 
+from ..viewer.v10_shapes import expected_response
 from .common import ROOT, environment, launch, reap
 
 HOST = "127.0.0.1"
@@ -77,18 +78,20 @@ def ready(child, client, start):
     raise TimeoutError("viewer did not become ready")
 
 
-def check(name, data, expected):
+def check(name, path, data, expected, *, python=False):
     payload = json.loads(data)
     rows = payload if name == "messages" else payload["results" if name == "search" else name]
     if not isinstance(rows, list) or not rows or (name == "messages" and len(rows) != 50):
         raise ValueError(f"unexpected {name} page")
+    if python:
+        payload = expected_response("GET", path, {"status": 200, "body": payload})["body"]
     # JSON objects may have different key order. Preserve array order and types.
     normalized = json.dumps(payload, sort_keys=True, allow_nan=False)
     if normalized != expected.setdefault(name, normalized):
         raise ValueError(f"{name} response differs from the first warm-up")
 
 
-def exercise(client, routes, rounds, expected):
+def exercise(client, routes, rounds, expected, *, python=False):
     samples = {key: [] for key in routes}
     elapsed = 0
     for i in range(rounds + 1):
@@ -102,7 +105,7 @@ def exercise(client, routes, rounds, expected):
         if i:
             elapsed += time.perf_counter() - start
         for name, data in batch.items():
-            check(name, data, expected)
+            check(name, routes[name], data, expected, python=python)
     return samples, elapsed
 
 
@@ -143,7 +146,7 @@ def trial(binary, home, archive, routes, rounds, expected):
     with launch(command, home, env) as (child, start):
         with closing(HTTPConnection(HOST, port, timeout=15)) as client:
             startup = ready(child, client, start)
-            samples, elapsed = exercise(client, routes, rounds, expected)
+            samples, elapsed = exercise(client, routes, rounds, expected, python=not binary)
         if child.poll() is not None:
             raise RuntimeError("viewer exited before shutdown")
         rss = reap(child, 10, stop=True)
