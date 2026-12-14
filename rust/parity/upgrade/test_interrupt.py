@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Prove the matrix accepts the Python reference and detects real durable differences."""
+
+import os
+import shutil
+import sys
+
+import pytest
+
+from rust.parity.upgrade.interrupt import (
+    CASES,
+    PYTHON,
+    check_media_reference,
+    check_reference,
+    clone,
+    compare,
+    fingerprint,
+    lock,
+    migrate_blank,
+    unlock,
+)
+
+pytestmark = pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores the read-only permissions under test"
+)
+
+# A candidate that delegates to the real Python CLI, with planted behaviour
+# before (PRE) or after (POST) the reference migration.
+SCRIPT = """\
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+{pre}
+status = subprocess.run([sys.executable, "-m", "telegram_archive", *sys.argv[1:]]).returncode
+{post}
+sys.exit(status)
+"""
+
+
+def candidate(tmp_path, pre="", post=""):
+    path = tmp_path / "candidate.py"
+    path.write_text(SCRIPT.format(pre=pre, post=post), encoding="utf-8")
+    return [sys.executable, str(path)]
+
+
+@pytest.fixture(scope="module")
+def blank(tmp_path_factory):
+    return migrate_blank(tmp_path_factory.mktemp("schema"))
+
+
+@pytest.fixture
+def base(tmp_path):
+    folder = tmp_path / "base"
+    folder.mkdir()
+    return folder
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_reference_repeats(base, blank, case):
+    assert compare(base, blank, case, PYTHON) == 0
+
+
+def test_detects_a_migrator_that_drops_the_wal(tmp_path, base, blank, capsys):
+    # Committed rows of the killed backup live only in the WAL.
+    pre = """\
+for suffix in ("-wal", "-shm"):
+    Path(os.environ["DATABASE_PATH"] + suffix).unlink(missing_ok=True)
+"""
+    assert compare(base, blank, "checkpoint", candidate(tmp_path, pre=pre)) > 0
+    lines = capsys.readouterr().out.splitlines()
+    assert any(line.startswith("-after-migrate messages ") for line in lines)
+    assert any(line.startswith("-after-migrate sync_status ") for line in lines)
+
+
+def test_detects_changed_row_media_and_status(tmp_path, base, blank, capsys):
+    post = """\
+if status == 0:
+    db = sqlite3.connect(os.environ["DATABASE_PATH"])
+    with db:
+        db.execute("UPDATE messages SET text='planted difference' WHERE chat_id=101 AND id=2")
+    db.close()
+    file = Path("data/backups/media/101/doc.bin")
+    file.write_bytes(b"!" + file.read_bytes()[1:])
+    status = 17
+"""
+    assert compare(base, blank, "interrupt", candidate(tmp_path, post=post)) > 0
+    output = capsys.readouterr().out
+    assert "+migrate exit 17" in output
+    assert "planted difference" in output
+    assert "candidate migrate changed media" in output
+    assert "+tree file data/backups/media/101/doc.bin" in output
+
+
+def test_detects_a_resurrected_uncommitted_row(tmp_path, base, blank, capsys):
+    # Message 51 was only ever inside the transaction the writer never committed.
+    post = """\
+db = sqlite3.connect(os.environ["DATABASE_PATH"])
+db.executescript('''
+    CREATE TEMP TABLE planted AS SELECT * FROM messages WHERE chat_id=-1000000000202 AND id=50;
+    UPDATE planted SET id=51;
+    INSERT INTO main.messages SELECT * FROM planted;
+''')
+db.close()
+"""
+    assert compare(base, blank, "interrupt", candidate(tmp_path, post=post)) > 0
+    lines = capsys.readouterr().out.splitlines()
+    assert any(line.startswith("+after-migrate messages ") and "'id': 51" in line for line in lines)
+
+
+def test_read_only_copy_must_stay_untouched(tmp_path, base, blank, capsys):
+    post = 'os.chmod(os.environ["DATABASE_PATH"], 0o644)'
+    assert compare(base, blank, "readonly", candidate(tmp_path, post=post)) > 0
+    assert "candidate changed its read-only copy" in capsys.readouterr().out
+
+
+def test_original_must_stay_untouched(tmp_path, base, blank, capsys):
+    # The candidate's working copy sits beside the read-only source.
+    post = """\
+media = Path("../source/data/backups/media")
+os.chmod(media, 0o755)
+(media / "stray.bin").write_bytes(b"stray")
+"""
+    assert compare(base, blank, "media", candidate(tmp_path, post=post)) > 0
+    output = capsys.readouterr().out
+    assert "media: the original archive changed" in output
+    assert "+file data/backups/media/stray.bin" in output
+
+
+def test_reference_checks_reject_an_unseeded_archive(tmp_path, blank):
+    copy = tmp_path / "blank.db"
+    shutil.copyfile(blank, copy)
+    for case in CASES:
+        with pytest.raises(ValueError, match=case):
+            check_reference(case, copy, {})
+    with pytest.raises(ValueError, match="Missing files"):
+        check_media_reference("media", ["python check-media exit 1", "python check-media |   Files in place:   1"])
+
+
+def test_clone_keeps_bytes_and_links_and_lock_holds(tmp_path):
+    source = tmp_path / "source"
+    (source / "a").mkdir(parents=True)
+    (source / "a/file.bin").write_bytes(b"\x00bytes\xff")
+    (source / "a/link.bin").symlink_to("../_shared/missing.bin")
+    lock(source)
+    try:
+        clone(source, tmp_path / "copy")
+        assert fingerprint(source) == fingerprint(tmp_path / "copy")
+        assert os.access(tmp_path / "copy/a/file.bin", os.W_OK)
+        with pytest.raises(PermissionError):
+            (source / "a/new.bin").write_bytes(b"")
+        with pytest.raises(PermissionError):
+            (source / "a/file.bin").write_bytes(b"")
+    finally:
+        unlock(source)
