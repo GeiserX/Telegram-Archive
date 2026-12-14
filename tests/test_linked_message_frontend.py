@@ -1187,9 +1187,11 @@ const selectedMessage = ref(null)
                 _setup_function(html, "const closeChatSearch = async () =>"),
                 _optional(html, "const dropChatSearch = () =>", ""),
                 _setup_function(html, "const resetChatSearchState = () =>"),
-                _setup_function(html, "const clearChatSearchView = async () =>"),
+                _setup_function(html, "const clearChatSearchView = async ("),
                 _setup_function(html, "const searchMessages = async () =>"),
                 _setup_function(html, "const onMessageSearchInput = () =>"),
+                _optional(html, "const keepChatSearch = () =>", "const keepChatSearch = () => {}"),
+                _optional(html, "const armChatSearch = () =>", ""),
                 _setup_function(html, "const startChatSearch = async () =>"),
                 _setup_function(html, _first(html, *_GO_TO_HIT_DECLARATION)),
                 _setup_function(html, "const openTagResultInChat = async (row) =>"),
@@ -1571,6 +1573,60 @@ for (const [name, start] of Object.entries(JUMPS)) {
         )
         self.assertEqual(out["seen"], {"search": ["", 0, 0]})
         self.assertTrue(out["outlined"])
+
+    def test_a_jump_that_ends_a_filtered_search_returns_the_pane_to_its_timeline(self) -> None:
+        # The deleted (or edited) list is open, the reader types a query, and
+        # within the 300 ms debounce jumps to a row that list shows: the
+        # playbar's message, or a day. The jump ends the filter, and the
+        # filter's rows go with it: the pane never shows them without the
+        # filter named. The jump still lands on its message.
+        jumps = {
+            "playbar": "chats.value = Object.values(CHATS)\n"
+            + "audioTrack.value = { chatId: 100, id: 42, topicId: null }\nawait focusAudioTrackMessage()",
+            "date jump": "selectedDate.value = '2026-01-02'\nawait jumpToDate()",
+        }
+        for name, jump in jumps.items():
+            for flag in ("deletedOnly", "editedOnly"):
+                with self.subTest(jump=name, filter=flag):
+                    out = self._run(
+                        "",
+                        "selectedChat.value = CHATS.target\nchatSearchOpen.value = true\n"
+                        + f"{flag}.value = true\nmessages.value = [{{ id: 42, filtered: true }}]\n"
+                        + "messageSearchQuery.value = 'lantern'\nonMessageSearchInput()\n"
+                        + jump
+                        + "\nawait sleep(350)\n"
+                        + "SEEN.search = [deletedOnly.value, editedOnly.value, messageSearchQuery.value]\n"
+                        + "SEEN.filteredRows = messages.value.filter((m) => m.filtered).length\n"
+                        + "SEEN.bottom = VIEW_CALLS.includes('bottom')",
+                    )
+                    self.assertEqual(out["seen"]["search"], [False, False, ""])
+                    self.assertEqual(out["seen"]["filteredRows"], 0, "the filter's rows stayed without the filter")
+                    # The jump places the view: the rebuilt timeline does not scroll it away.
+                    self.assertFalse(out["seen"]["bottom"], "the rebuild scrolled away from the jump")
+                    self.assertEqual(out["chat"], "target")
+                    self.assertTrue(out["outlined"], "the jump did not land on its message")
+
+    def test_a_view_change_that_keeps_the_pane_keeps_the_search_typed_in_it(self) -> None:
+        # The reader types a chat search, and within the 300 ms debounce leaves
+        # a forum's topic list in the sidebar, or opens one. The pane stays, so
+        # the search being typed in it runs: the query never stays in the field
+        # over the previous query's hits.
+        for name, change in (
+            ("topics' Back", "navigateBackToChats()"),
+            ("a forum's topic list", "void selectChat(CHATS.forum)"),
+        ):
+            with self.subTest(name):
+                out = self._run(
+                    "",
+                    "selectedChat.value = CHATS.target\nmessages.value = [{ id: 43 }, { id: 42 }]\n"
+                    + "navStack.value.push({ type: 'topics', chatRef: 'forum' })\nchatSearchOpen.value = true\n"
+                    + "HITS = [{ id: 42 }]\nmessageSearchQuery.value = 'lantern'\nonMessageSearchInput()\n"
+                    + change
+                    + "\nawait sleep(350)\n"
+                    + "SEEN.search = [messageSearchQuery.value, chatSearchHits.value.length, messageSearchTotal.value]",
+                )
+                self.assertEqual(out["chat"], "target")
+                self.assertEqual(out["seen"], {"search": ["lantern", 1, 1]})
 
     def test_leaving_for_the_chat_list_abandons_the_link(self) -> None:
         # The phone's Back button while the window loads. A refresh must not

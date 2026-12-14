@@ -193,6 +193,9 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 """,
             _extract_const_arrow_function(html, "viewTicket", asynchronous=False),
             _extract_const_arrow_function(html, "onMessageSearchInput", asynchronous=False),
+            _extract_const_arrow_function(html, "armChatSearch", asynchronous=False)
+            if "const armChatSearch = () =>" in html
+            else "",
             """
 (async () => {
     for (const char of 'birthday22') {

@@ -2070,6 +2070,7 @@ const goToSearchResult = async index => { searchJumps.push(index); };
                 ("onMessageSearchInput", False),
             ),
         )
+        + ("\n" + _functions(html, (("armChatSearch", False),)) if "const armChatSearch = () =>" in html else "")
         + """
 (async () => {
     const jump = openTagResultInChat({ chat_ref: 'tag-chat', id: 22 });

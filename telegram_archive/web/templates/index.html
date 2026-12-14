@@ -12887,6 +12887,7 @@
                     // jump still looking up its topic must not reopen it, and a
                     // refresh must not reopen a link kept for a retry.
                     noteViewPick()
+                    keepChatSearch()
                     while (navStack.value.length > 1) {
                         const top = navStack.value[navStack.value.length - 1]
                         if (top.type === 'topics' || (top.type === 'chat' && top.topicId)) {
@@ -14477,12 +14478,21 @@
                 // link keeps the held record as it starts, since the record is its own.
                 // A chat search still waiting out its debounce is abandoned with the
                 // view: its query and the previous query's hits go with it, so the
-                // field never shows one query over another's results.
+                // field never shows one query over another's results. A deleted or
+                // edited filter goes too, and its rows with it: the pane goes back to
+                // its timeline, as clearing the filter does, so a jump to a row the
+                // filter showed never lands in that list without its filter named.
+                // The jump's own window, when it loads one, replaces that timeline.
                 const startViewJump = ({ keepLink = false } = {}) => {
-                    if (messageSearchDebounceTimer) dropChatSearch()
+                    let filtered = false
+                    if (messageSearchDebounceTimer) {
+                        filtered = messageFilterOn()
+                        dropChatSearch()
+                    }
                     if (!keepLink) noteViewPick()
                     const jump = viewTicket()
                     if (keepLink) jump.pick(noteViewPick)
+                    if (filtered) jump.pick(() => clearChatSearchView(false))
                     return jump
                 }
 
@@ -17308,6 +17318,8 @@
                     noteViewPick()
                     // v6.2.0: If forum chat, open topics list instead
                     if (chat.is_forum) {
+                        // The pane stays, and so does the search being typed in it.
+                        keepChatSearch()
                         await openForumTopics(chat)
                         return
                     }
@@ -18033,7 +18045,9 @@
                     messageSearchTotalLoading.value = false
                 }
 
-                const clearChatSearchView = async () => {
+                // A jump that ends a filter rebuilds the timeline under it, but the
+                // jump places the view (toBottom false), so the rebuild never scrolls it.
+                const clearChatSearchView = async (toBottom = true) => {
                     // A closed pane has no timeline to rebuild, poll or scroll.
                     if (!selectedChat.value) return
                     noteViewPick()
@@ -18049,7 +18063,7 @@
                     if (chatVersion !== myVersion) return
                     setupMessagesScrollObserver()
                     startMessageRefresh()
-                    scrollToBottom()
+                    if (toBottom) scrollToBottom()
                 }
 
                 const searchMessages = async () => {
@@ -18414,13 +18428,23 @@
                 }
 
                 const onMessageSearchInput = () => {
-                    if (messageSearchDebounceTimer) {
-                        clearTimeout(messageSearchDebounceTimer)
-                    }
                     // Typing is the view change, not the request after the debounce: a
                     // jump or a link still on its way stops now, before it can switch
                     // the chat or clear what is being typed.
                     noteViewPick()
+                    armChatSearch()
+                }
+                // A view change that keeps the pane (a forum's topic list, the topics'
+                // Back) keeps the search being typed in it too: the search runs under
+                // the new view, so the query never stays over the previous hits.
+                const keepChatSearch = () => {
+                    if (messageSearchDebounceTimer) armChatSearch()
+                }
+                // Run the typed search after the debounce, under the current view.
+                const armChatSearch = () => {
+                    if (messageSearchDebounceTimer) {
+                        clearTimeout(messageSearchDebounceTimer)
+                    }
                     const search = viewTicket()
                     const chat = selectedChat.value
                     messageSearchDebounceTimer = setTimeout(() => {
@@ -23056,13 +23080,14 @@
                     // Capture the chat's ref to detect if user switches chats during async operations
                     const chatRefAtStart = selectedChat.value.ref
                     const topicIdAtStart = activeTopicId()
-                    const dateRequestVersion = chatVersion
                     const selectedDateAtStart = selectedDate.value
                     const selectedDateHadAvailability = calendarAvailableDates.value?.has(selectedDateAtStart) === true
                     const jumpRequestSeq = ++dateJumpRequestSeq
                     // A date jump is a jump: it ends the previous one (and a shared link
-                    // still opening), and any view change after this ends it.
+                    // still opening), and any view change after this ends it. It reads
+                    // the pane's version after its start, which can rebuild the pane.
                     const jump = startViewJump()
+                    const dateRequestVersion = chatVersion
                     const stale = () => !jump.current() || jumpRequestSeq !== dateJumpRequestSeq ||
                         chatVersion !== dateRequestVersion || selectedChat.value?.ref !== chatRefAtStart ||
                         activeTopicId() !== topicIdAtStart
