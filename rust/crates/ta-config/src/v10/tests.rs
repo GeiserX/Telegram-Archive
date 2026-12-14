@@ -300,3 +300,32 @@ fn an_invalid_part_size_falls_back_with_a_warning() {
         );
     }
 }
+
+#[test]
+fn a_boolean_9x_read_as_false_is_refused_with_its_name_and_value() {
+    for key in ["ALLOW_ANONYMOUS_VIEWER", "TRUST_PROXY_HEADERS", "DB_ECHO"] {
+        for (raw, shown) in [
+            ("1", "1"),
+            ("yes", "yes"),
+            ("ON", "ON"),
+            (" TRUE ", "\" TRUE \""),
+        ] {
+            let loaded = read(Role::Viewer, &[(key, raw)]);
+            assert!(loaded.config().is_none(), "{key}={raw:?}");
+            assert!(
+                loaded.report.errors.contains(&format!(
+                    "{key}={shown}: 9.x read this value as false; set true or false explicitly."
+                )),
+                "{key}={raw:?}: {:?}",
+                loaded.report.errors
+            );
+        }
+        for raw in ["true", "TRUE", "false", "0", "no", ""] {
+            let loaded = read(Role::Viewer, &[(key, raw)]);
+            assert!(
+                !loaded.report.errors.iter().any(|e| e.contains("9.x read")),
+                "{key}={raw:?}"
+            );
+        }
+    }
+}

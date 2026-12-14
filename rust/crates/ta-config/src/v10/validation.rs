@@ -140,8 +140,14 @@ impl Report {
                     if matches!(boolean(name, clean, false), Ok(true))
                         && !value.eq_ignore_ascii_case("true")
                     {
+                        // Booleans are not secret. Quote a value with spaces.
+                        let shown = if value.as_str() == clean {
+                            clean.to_owned()
+                        } else {
+                            format!("{value:?}")
+                        };
                         self.errors.push(format!(
-                            "{name} was false in 9.x but would become true. Write true or false."
+                            "{name}={shown}: 9.x read this value as false; set true or false explicitly."
                         ));
                     }
                 }
