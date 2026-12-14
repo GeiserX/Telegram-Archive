@@ -47,9 +47,16 @@ jobs:
       - name: Compare independent Python viewers
         run: uv run --no-sync python -m rust.parity.viewer --self-check --inventory
       - name: Replay backup and listener traffic through the Rust writer
+        shell: bash
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked --bin rust-replay
-          uv run --no-sync python -m rust.parity.backup --candidate rust/target/debug/rust-replay --all --backend both --handoff
+          uv run --no-sync python -m rust.parity.backup --candidate rust/target/debug/rust-replay --all --backend both --handoff | tee "$RUNNER_TEMP/replay.log"
+          # Only a handoff replay prints these. Fail if a merge drops the flag.
+          for first in rust python; do
+            for backend in sqlite postgres; do
+              grep -Ex "Handoff starting with $first $backend replay, [0-9]+ checkpoints, 0 different, 0 skipped" "$RUNNER_TEMP/replay.log"
+            done
+          done
       - name: Install media encoders
         run: |
           sudo apt-get update
