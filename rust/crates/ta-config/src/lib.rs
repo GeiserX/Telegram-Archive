@@ -655,10 +655,16 @@ fn windows_drive_len(path: &str) -> usize {
         };
         return next(first + 1).unwrap_or(b.len());
     }
-    if b.len() >= 2 && b[1] == b':' {
-        return 2;
+    // A rooted path such as `\:x` has no drive.
+    if sep(0) {
+        return 0;
     }
-    0
+    // `X:`, where X is any one character, as in Python.
+    let mut chars = path.chars();
+    match (chars.next(), chars.next()) {
+        (Some(first), Some(':')) => first.len_utf8() + 1,
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
@@ -731,6 +737,14 @@ mod store_name_tests {
             (r"\\server\share\work", None),
             (r"\\?\C:\data\work", None),
             (r"\\?\UNC\server\share\work", None),
+            // Expected values are Python's ntpath.splitdrive.
+            (r"\:", None),
+            (r"\:.tg-archive.lock", None),
+            ("/:x", None),
+            ("é:", Some(FILE_NAME)),
+            ("é:.tg-archive.lock", Some(LOCK_NAME)),
+            (r"é:\data\work", None),
+            ("α:x", None),
             (r"C:\data\session\telegram_backup", None),
         ] {
             assert_eq!(store_name_problem(joined, true), problem, "{joined}");
