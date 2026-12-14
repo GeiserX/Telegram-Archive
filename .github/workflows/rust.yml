@@ -51,6 +51,8 @@ jobs:
           bash ci/integration.sh 2>&1 | tee "$RUNNER_TEMP/integration.log"
           # The merge round trip through both PostgreSQL databases must have run.
           grep -Fx 'test sqlite_to_postgres_to_postgres_to_sqlite ... ok' "$RUNNER_TEMP/integration.log"
+          # Both anamorphic thumbnail tests (ta-thumbnails, ta-viewer-media) must have run.
+          test "$(grep -c 'anamorphic_video_keeps_display_aspect \.\.\. ok' "$RUNNER_TEMP/integration.log")" -eq 2
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
