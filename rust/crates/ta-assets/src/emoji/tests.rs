@@ -439,7 +439,7 @@ async fn download_date_keeps_six_fractional_digits() {
     let at = chrono::DateTime::from_timestamp(1_735_689_600, 123_456_789)
         .unwrap()
         .naive_utc();
-    ta_backup::fix_clock(Some(at));
+    let _clock = ta_backup::fix_clock(at);
     let report = fetch(
         &db,
         root.path(),
@@ -448,7 +448,6 @@ async fn download_date_keeps_six_fractional_digits() {
         async |req, path| write(req, path).await,
     )
     .await;
-    ta_backup::fix_clock(None);
     assert_eq!(report.unwrap().saved, 1);
     // 9.x writes exactly six digits, and SQLite compares the text.
     let stored: String = sqlx::query_scalar("SELECT download_date FROM custom_emoji")
