@@ -595,3 +595,9 @@ def test_a_viewer_that_never_gets_ready_is_stopped(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="did not bind"), answers.ExitStack() as stack:
         answers.launch(stack, ["sleep", "60"], tmp_path, tmp_path, tmp_path, {}, ("pw", b"k"))
     assert started and started[0].poll() is not None, "the viewer outlived its comparison"
+
+
+def test_a_viewer_that_dies_after_it_is_ready_fails_the_comparison(tmp_path, monkeypatch):
+    monkeypatch.setattr(answers.driver, "ready", lambda child, port: child.wait(timeout=30))
+    with pytest.raises(RuntimeError, match="exited before teardown \\(3\\)"), answers.ExitStack() as stack:
+        answers.launch(stack, ["sh", "-c", "exit 3"], tmp_path, tmp_path, tmp_path, {}, ("pw", b"k"))
