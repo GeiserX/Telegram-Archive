@@ -1,0 +1,1 @@
+- A finished transcription of media that an edit replaced still updates the open chat. If the viewer cannot work out which chat to update, it does not save the result, so the provider's retry delivers both.
