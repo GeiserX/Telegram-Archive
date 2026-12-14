@@ -14,6 +14,7 @@ be byte-identical at the end.
 """
 
 import argparse
+import ast
 import asyncio
 import difflib
 import hashlib
@@ -43,6 +44,26 @@ SIDECARS = tuple(f"{DB.as_posix()}{suffix}" for suffix in ("", "-wal", "-shm"))
 # Python 9.14.2 ships Alembic head 044, and so does ta_db::HEAD. A new
 # revision on either side must fail here until the driver is reviewed.
 HEAD = "044"
+# The SQLite indexes v10 may add to a 9.x archive. Read from the one list
+# ta-db's own schema test keeps, so this allowance cannot drift from it.
+V10_INDEX_LIST = ROOT / "rust/crates/ta-db/tests/parity.py"
+
+
+def v10_indexes(path: Path = V10_INDEX_LIST) -> frozenset[str]:
+    for node in ast.parse(path.read_text()).body:
+        if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["V10_INDEXES"]:
+            return frozenset(ast.literal_eval(node.value))
+    raise ValueError(f"{path}: no V10_INDEXES list")
+
+
+V10_INDEXES = v10_indexes()
+V10_INDEX_LINE = re.compile(r"^(?:[a-z-]+ )?schema \('index', '([^']+)'")
+
+
+def without_v10_indexes(state: list[str]) -> list[str]:
+    """The candidate's state without the v10 indexes it may add; anything else still differs."""
+    return [line for line in state if (m := V10_INDEX_LINE.match(line)) is None or m[1] not in V10_INDEXES]
+
 
 ACCOUNT = 1
 PEER = 303
@@ -572,7 +593,7 @@ def run_case(base: Path, source: Path, case: str, candidate: list[str], report: 
                 print("python migrate changed committed state:")
                 print(*difflib.unified_diff(committed, rows, "baseline", "python", n=0, lineterm=""), sep="\n")
                 failures += 1
-        states.append(state)
+        states.append(state if label == "python" else without_v10_indexes(state))
     if states[0] != states[1]:
         print(*difflib.unified_diff(*states, "python", "candidate", n=0, lineterm=""), sep="\n")
         failures += 1

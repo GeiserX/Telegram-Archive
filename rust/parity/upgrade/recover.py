@@ -53,6 +53,7 @@ from rust.parity.upgrade.interrupt import (
     migrate_blank,
     publish,
     unlock,
+    without_v10_indexes,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -407,7 +408,7 @@ def run_case(
         for problem in problems:
             print(f"{label}: {problem}")
         failures += bool(problems)
-        states.append(state)
+        states.append(state if label == "python" else without_v10_indexes(state))
     if states[0] != states[1]:
         print(*difflib.unified_diff(*states, "python", "candidate", n=0, lineterm=""), sep="\n")
         failures += 1
