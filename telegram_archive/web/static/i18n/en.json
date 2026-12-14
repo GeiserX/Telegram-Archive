@@ -668,6 +668,7 @@
   "Go to message from {name}": "Go to message from {name}",
   "Invalid or expired token": "Invalid or expired token",
   "Invalid username or password": "Invalid username or password",
+  "Share login is unavailable in this setup": "Share login is unavailable in this setup",
   "It came back on {time}.": "It came back on {time}.",
   "Login failed": "Login failed",
   "Media viewer": "Media viewer",

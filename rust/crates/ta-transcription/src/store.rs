@@ -109,6 +109,11 @@ pub trait Store: Sync {
         job_id: Option<&str>,
         outcome: &Outcome,
     ) -> Result<Vec<i64>, Self::Error>;
+    /// Atomically ignore a job already finalized anywhere. Otherwise fill the
+    /// open rows, across accounts, that already hold this job. A row without
+    /// a job is never filled here: the audio hash alone does not say which
+    /// attempt a delivery answers. Return only the IDs that changed.
+    async fn fill_job(&self, job_id: &str, outcome: &Outcome) -> Result<Vec<i64>, Self::Error>;
     /// Fill a specific open row even if a sibling already used this job ID.
     /// In that case omit the duplicate job ID on the new row.
     async fn finish(
@@ -132,17 +137,25 @@ pub trait Store: Sync {
 
 /// Apply verified callback data or a feed event. A completion carrying only
 /// a result URL is left open for reconciliation.
+///
+/// A delivery fills only the rows that hold its job. The same audio can have
+/// a later attempt that is not submitted yet, so a hash match alone would
+/// answer that attempt with an old job's result. A delivery without a job ID
+/// writes nothing for the same reason: a redelivered jobless failure would
+/// otherwise fail whatever attempt is open for that audio now. An attempt
+/// whose job ID is not stored yet gets its outcome from the straggler poll.
 pub async fn apply_job_outcome<S: Store>(
     store: &S,
     data: &Value,
     version: Option<&str>,
 ) -> Result<Vec<i64>, S::Error> {
-    let (Some(hash), Some(outcome)) = (metadata_hash(data), job_outcome(data, version)) else {
+    let job = data["job_id"].as_str().filter(|s| !s.is_empty());
+    let (Some(_), Some(job), Some(outcome)) =
+        (metadata_hash(data), job, job_outcome(data, version))
+    else {
         return Ok(vec![]);
     };
-    store
-        .fill_open(hash, data["job_id"].as_str(), &outcome)
-        .await
+    store.fill_job(job, &outcome).await
 }
 
 pub(crate) async fn finish_job<S: Store>(
