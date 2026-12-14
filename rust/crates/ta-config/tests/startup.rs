@@ -162,7 +162,7 @@ ignored invalid line
         // cannot read the developer's dotenv file. Exercise module discovery
         // from an unrelated working directory and the standalone fallback.
         let executable = root.path().join("synthetic-config-test");
-        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        copy_outside_this_process(&std::env::current_exe().unwrap(), &executable);
         if scenario == "valid" {
             let module = root.path().join("telegram_archive");
             fs::create_dir(&module).unwrap();
@@ -410,4 +410,17 @@ fn drive_relative_session_name_stays_in_the_session_folder() {
     ])
     .unwrap();
     assert_eq!(c.accounts[0].session_path, session);
+}
+
+/// Copy an executable without ever holding a write descriptor on it here.
+/// A child forked by another test thread could inherit that descriptor, and
+/// running the copy would then fail with "Text file busy". `cp` holds it in
+/// its own process instead, and closes it before it exits.
+fn copy_outside_this_process(from: &Path, to: &Path) {
+    if cfg!(unix) {
+        let status = Command::new("cp").arg(from).arg(to).status().unwrap();
+        assert!(status.success(), "cp exited with {status}");
+    } else {
+        fs::copy(from, to).unwrap();
+    }
 }
