@@ -81,3 +81,10 @@ jobs:
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked -p ta-listener --example listener-replay
           uv run --no-sync python -m rust.parity.listener --candidate rust/target/debug/examples/listener-replay --backend both
+      - name: Verify settings and database identity without modifying an archive
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked --bin telegram-archive
+          export TA_UPGRADE_ENTRYPOINTS="$PWD/rust/docker"
+          export TA_UPGRADE_CLI="$PWD/rust/target/debug/telegram-archive"
+          bash rust/ci/check-revision.sh "$TA_UPGRADE_CLI"
+          uv run --no-sync python -m unittest -v rust.parity.upgrade.test_v10_config
