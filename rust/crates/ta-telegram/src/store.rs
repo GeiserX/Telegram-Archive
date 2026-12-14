@@ -77,7 +77,12 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
         files.mode(0o600);
     }
     let lock = files.open(&marker)?;
-    lock.try_lock().map_err(|_| Error::Store)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        // Name the database itself: that is the file operators know.
+        Err(fs::TryLockError::WouldBlock) => return Err(Error::StoreHeld(db)),
+        Err(fs::TryLockError::Error(_)) => return Err(Error::Store),
+    }
     still_at(&lock, &marker)?;
     if fresh {
         files.open(&db)?;

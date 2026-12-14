@@ -45,6 +45,10 @@ pub enum Error {
     Reply(&'static str),
     #[error("cannot access the account store")]
     Store,
+    /// Another process holds the account store's lock. Only one process can
+    /// use a session at a time; stop the other one or run it through it.
+    #[error("the session file {} is in use by another process", .0.display())]
+    StoreHeld(std::path::PathBuf),
     #[error("authorization required")]
     Unauthorized,
     #[error("account identity did not match")]
