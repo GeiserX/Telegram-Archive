@@ -43,7 +43,7 @@ class TestSamePhoneNumber(unittest.TestCase):
         self.assertTrue(_same_phone_number("0015555550100", "+15555550100"))
 
     def test_separators_are_ignored(self) -> None:
-        self.assertTrue(_same_phone_number("+34 687 01 69 94", "+34-687-016-994"))
+        self.assertTrue(_same_phone_number("+1 555 555 0100", "+1-555-555-0100"))
 
     def test_a_genuinely_different_number_is_reported(self) -> None:
         self.assertFalse(_same_phone_number("+15555550100", "+15555550101"))
