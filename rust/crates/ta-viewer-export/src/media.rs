@@ -155,7 +155,7 @@ async fn still(source: &Path) -> Option<Vec<u8>> {
                 "-frames:v",
                 "1",
                 "-vf",
-                "scale=320:320:force_original_aspect_ratio=decrease",
+                "scale=trunc(iw*sar):ih,setsar=1,scale=320:320:force_original_aspect_ratio=decrease",
                 "-f",
                 "image2pipe",
                 "-vcodec",
