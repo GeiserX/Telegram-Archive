@@ -157,7 +157,11 @@ def request(peer, url, status=200, headers=None):
     response = peer.client.get(url, headers=headers)
     end_time = time.time()
     expect(response.status_code, status)
-    fields = peer.headers(response, get(url, status))
+    fields = (
+        peer.headers(response, get(url, status))
+        if len(inspect.signature(peer.headers).parameters) >= 2
+        else peer.headers(response)
+    )
     if "content-length" in fields:
         expect(fields["content-length"], [str(len(response.content))])
     return fields, response.content, start_time, end_time
