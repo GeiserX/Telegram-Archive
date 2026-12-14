@@ -871,10 +871,17 @@ class Precedence(Case):
 
     @unittest.skipIf(IN_CONTAINER, "container mode is forced here")
     def test_native_warning_without_any_file(self):
-        result = self.config(["check"], self.backup_env(), container=False)
-        self.assertIn("No local .env found", result.out)
-        quiet = self.config(["check"], self.backup_env())
-        self.assertNotIn("No local .env found", quiet.out)
+        hint = "No local .env found"
+        # An environment that already configures v10 needs no file.
+        native = self.config(["check", "--strict"], self.backup_env(), container=False)
+        self.assertEqual(native.code, 0, native.text)
+        self.assertNotIn(hint, native.out)
+        # No settings at all, or a 9.x name, looks like an upgrade in progress.
+        for env in (dict(PATH="/usr/bin:/bin", HOME=self.base["HOME"]), self.backup_env(INCLUDE_CHAT_IDS="1")):
+            result = self.config(["check"], env, container=False)
+            self.assertIn(hint, result.out, sorted(env))
+        quiet = self.config(["check"], self.backup_env(INCLUDE_CHAT_IDS="1"))
+        self.assertNotIn(hint, quiet.out)
 
     @unittest.skipIf(IN_CONTAINER, "container mode is forced here")
     def test_native_upgrade_names_the_skipped_checkout(self):
