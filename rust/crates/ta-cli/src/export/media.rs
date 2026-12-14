@@ -4,17 +4,24 @@ use std::{
     path::{Path, PathBuf},
 };
 use ta_command::Context;
+use ta_db::Database;
 use ta_export::{
     Value,
-    media::{ArchiveMedia, MediaSource},
+    media::{ArchiveMedia, MediaSource, media_source_in, names_file},
 };
 use tokio::runtime::Handle;
 
 type Generate = fn(&Path) -> Option<Vec<u8>>;
 
 /// One export's media, with the viewer's poster cache and still settings.
-/// The root is canonicalized once, here.
-pub(super) struct Files(ArchiveMedia<Generate>);
+/// The root is canonicalized once, here. The archive rows decide whether a
+/// missing file may come from the shared old chat folder, as in the viewer.
+pub(super) struct Files {
+    media: ArchiveMedia<Generate>,
+    root: PathBuf,
+    canonical: Option<PathBuf>,
+    db: Option<Database>,
+}
 
 impl Files {
     pub fn new(ctx: &Context<'_>) -> Self {
@@ -23,11 +30,18 @@ impl Files {
             .get("THUMBNAIL_CACHE_DIR")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        Self(ArchiveMedia::new(
-            &ctx.config.media_path,
-            cache.as_deref(),
-            video as Generate,
-        ))
+        let root = ctx.config.media_path.clone();
+        Self {
+            media: ArchiveMedia::new(&root, cache.as_deref(), video as Generate),
+            canonical: root.canonicalize().ok(),
+            root,
+            db: None,
+        }
+    }
+
+    /// The archive the export reads, to confirm which files a chat names.
+    pub fn attach(&mut self, db: Database) {
+        self.db = Some(db);
     }
 }
 
@@ -39,8 +53,61 @@ fn video(source: &Path) -> Option<Vec<u8>> {
 }
 
 impl MediaSource for Files {
-    fn resolve(&self, stored: &str) -> Option<PathBuf> {
-        self.0.resolve(stored)
+    fn resolve(&self, stored: &str, account_id: i64, chat_id: i64) -> Option<PathBuf> {
+        media_source_in(
+            stored,
+            self.canonical.as_deref()?,
+            &self.root,
+            chat_id,
+            |relative| self.owns(account_id, chat_id, relative),
+        )
+    }
+
+    // Runs on the export's blocking worker. A failed read confirms nothing.
+    fn owns(&self, account_id: i64, chat_id: i64, relative: &str) -> bool {
+        let Some(db) = &self.db else {
+            return false;
+        };
+        let Some(name) = relative.rsplit('/').next().filter(|n| !n.is_empty()) else {
+            return false;
+        };
+        let pattern = format!(
+            "%{}",
+            name.replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
+        // The LIKE only narrows the chat's rows to this file name; each stored
+        // form (relative, absolute, Windows) is then matched exactly.
+        const SQL: &str = "SELECT file_path FROM media
+            WHERE account_id=$1 AND chat_id=$2 AND file_path LIKE $3 ESCAPE '\\'
+            UNION ALL SELECT file_path FROM media_versions
+            WHERE account_id=$1 AND chat_id=$2 AND file_path LIKE $3 ESCAPE '\\'";
+        let paths: sqlx::Result<Vec<String>> = Handle::current().block_on(async {
+            match db {
+                Database::Sqlite(pool) => {
+                    sqlx::query_scalar(SQL)
+                        .bind(account_id)
+                        .bind(chat_id)
+                        .bind(&pattern)
+                        .fetch_all(pool)
+                        .await
+                }
+                Database::Postgres(pool) => {
+                    sqlx::query_scalar(SQL)
+                        .bind(account_id)
+                        .bind(chat_id)
+                        .bind(&pattern)
+                        .fetch_all(pool)
+                        .await
+                }
+            }
+        });
+        paths.is_ok_and(|paths| {
+            paths
+                .iter()
+                .any(|stored| names_file(stored, &self.root, relative))
+        })
     }
 
     fn poster(
@@ -49,7 +116,7 @@ impl MediaSource for Files {
         source: &Path,
         may_generate: bool,
     ) -> io::Result<Option<Vec<u8>>> {
-        self.0.poster(media, source, may_generate)
+        self.media.poster(media, source, may_generate)
     }
 }
 
@@ -76,7 +143,12 @@ mod tests {
         let cached = root.join(".thumbs/320/-7/fixture.mp4.webp");
         let poster = tokio::task::spawn_blocking(move || {
             let media = serde_json::json!({"file_path":"-7/fixture.mp4"});
-            let mut files = Files(ArchiveMedia::new(&root, None, video as Generate));
+            let mut files = Files {
+                media: ArchiveMedia::new(&root, None, video as Generate),
+                canonical: root.canonicalize().ok(),
+                root: root.clone(),
+                db: None,
+            };
             files.poster(&media, &clip, true).unwrap().unwrap()
         })
         .await

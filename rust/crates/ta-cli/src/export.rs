@@ -11,6 +11,7 @@ mod tests;
 use crate::storage::with_db;
 use source::Source;
 use std::io::{self, BufWriter, Write};
+use ta_db::Database;
 use ta_command::{Context, Export, ExportChat, Failure, Format, HandlerResult, optional_id};
 use ta_export::cli::{BackupArgs, BackupCommand, ChatArgs};
 use tokio::sync::mpsc;
@@ -26,7 +27,7 @@ pub async fn backup(ctx: Context<'_>, args: Export) -> HandlerResult {
     let args = BackupArgs {
         command: Some(command),
     };
-    run(ctx, move |source, out, err| args.run(source, out, err)).await
+    run(ctx, move |source, _, out, err| args.run(source, out, err)).await
 }
 
 pub async fn chat(ctx: Context<'_>, args: ExportChat) -> HandlerResult {
@@ -49,7 +50,8 @@ pub async fn chat(ctx: Context<'_>, args: ExportChat) -> HandlerResult {
     };
     let mut files = media::Files::new(&ctx);
     let zone = ta_export::export_timezone(Some(ctx.config.viewer.viewer_timezone.name()));
-    run(ctx, move |source, out, err| {
+    run(ctx, move |source, db, out, err| {
+        files.attach(db);
         args.run(source, &mut files, zone, ta_export::APP_VERSION, out, err)
     })
     .await
@@ -75,16 +77,19 @@ impl Write for Output {
 
 async fn run(
     ctx: Context<'_>,
-    write: impl FnOnce(&mut Source, &mut BufWriter<Output>, &mut Vec<u8>) -> i32 + Send + 'static,
+    write: impl FnOnce(&mut Source, Database, &mut BufWriter<Output>, &mut Vec<u8>) -> i32
+    + Send
+    + 'static,
 ) -> HandlerResult {
     with_db(ctx.env, async |db| {
         let mut source = Source::begin(db)
             .await
             .map_err(|_| Failure::failed("Export failed: DatabaseError"))?;
         let (tx, mut rx) = mpsc::channel(2);
+        let db = db.clone();
         let worker = tokio::task::spawn_blocking(move || {
             let mut err = Vec::new();
-            let code = write(&mut source, &mut BufWriter::new(Output(tx)), &mut err);
+            let code = write(&mut source, db, &mut BufWriter::new(Output(tx)), &mut err);
             (code, err)
         });
         while let Some(chunk) = rx.recv().await {
