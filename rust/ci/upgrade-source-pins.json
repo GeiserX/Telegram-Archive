@@ -1,0 +1,5 @@
+{
+  "_comment": "Build these two releases from the pinned commits because their Docker tags are unavailable.",
+  "v3.0.0": "a9c603aedae6c5b2608274e7e3353eeb1a19035f",
+  "v7.18.0": "9a4c7f88e600a41c1253363f2d581e508a7acf91"
+}
