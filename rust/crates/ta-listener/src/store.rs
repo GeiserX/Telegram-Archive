@@ -1,0 +1,845 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Operations outside the private-dialog writer's model. Use the same
+//! account lock as ta-backup when deciding whether to replace prior state.
+use crate::{
+    Ids, Listener, Result, Target,
+    delivery::Before,
+    driver::key,
+    media::Attachment,
+    wire::{Message, Peers},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{NaiveDateTime as Time, Utc};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::{Postgres, Sqlite, Transaction};
+use ta_backup::{Client, Stamp, Update, User, archive_json};
+use ta_db::Database;
+
+pub(super) enum Outcome {
+    Missing,
+    Inserted,
+    Applied {
+        preserved: Option<String>,
+        prior: Before,
+    },
+    Unchanged,
+}
+
+enum Tx {
+    Lite(Transaction<'static, Sqlite>),
+    Pg(Transaction<'static, Postgres>),
+}
+
+macro_rules! read {
+    ($db:expr,$how:ident,$sql:literal $(,$arg:expr)* $(,)?)=>{
+        match &$db {
+            Database::Sqlite(p)=>sqlx::query_as($sql)$(.bind($arg))*.$how(p).await?,
+            Database::Postgres(p)=>sqlx::query_as($sql)$(.bind($arg))*.$how(p).await?,
+        }
+    }
+}
+macro_rules! rows {
+    ($tx:expr,$how:ident,$sql:literal $(,$arg:expr)* $(,)?)=>{
+        match &mut *$tx {
+            Tx::Lite(t)=>sqlx::query_as($sql)$(.bind($arg))*.$how(&mut **t).await?,
+            Tx::Pg(t)=>sqlx::query_as($sql)$(.bind($arg))*.$how(&mut **t).await?,
+        }
+    }
+}
+macro_rules! write {
+    ($tx:expr,$sql:literal $(,$arg:expr)* $(,)?)=>{
+        match &mut *$tx {
+            Tx::Lite(t)=>{sqlx::query($sql)$(.bind($arg))*.execute(&mut **t).await?;}
+            Tx::Pg(t)=>{sqlx::query($sql)$(.bind($arg))*.execute(&mut **t).await?;}
+        }
+    }
+}
+
+impl Tx {
+    async fn commit(self) -> Result<()> {
+        match self {
+            Self::Lite(t) => t.commit().await?,
+            Self::Pg(t) => t.commit().await?,
+        }
+        Ok(())
+    }
+    async fn emoji(&mut self, id: i64) -> Result<()> {
+        write!(
+            self,
+            "INSERT INTO custom_emoji(document_id) VALUES($1) ON CONFLICT DO NOTHING",
+            id
+        );
+        Ok(())
+    }
+}
+
+impl Listener<'_> {
+    async fn writer(&self) -> Result<Tx> {
+        Ok(match &self.db {
+            Database::Sqlite(p) => Tx::Lite(p.begin_with("BEGIN IMMEDIATE").await?),
+            Database::Postgres(p) => {
+                let mut tx = p.begin().await?;
+                sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+                    .bind(self.account_id())
+                    .fetch_one(&mut *tx)
+                    .await?;
+                Tx::Pg(tx)
+            }
+        })
+    }
+
+    /// Publish the two sets together only after both reads succeed.
+    pub async fn reload_scope(&mut self) -> Result<()> {
+        let a = self.account_id();
+        let chats: Vec<(i64,)> = read!(
+            self.db,
+            fetch_all,
+            "SELECT id FROM chats WHERE account_id=$1",
+            a
+        );
+        let mut followed = Ids::new();
+        if self.config.base.follow_chat_migrations {
+            let row: Option<(String,)> = read!(
+                self.db,
+                fetch_optional,
+                "SELECT value FROM metadata WHERE key=$1 AND value IS NOT NULL",
+                key("followed_migrations", a)
+            );
+            if let Some((raw,)) = row
+                && let Ok(Value::Array(list)) = serde_json::from_str(&raw)
+            {
+                followed.extend(list.iter().filter_map(Value::as_i64));
+            }
+        }
+        self.tracked = chats
+            .into_iter()
+            .map(|c| c.0)
+            .chain(followed.iter().copied())
+            .collect();
+        self.followed = followed;
+        Ok(())
+    }
+
+    pub(super) async fn note_emoji(&self, id: i64) -> Result<()> {
+        let mut tx = self.writer().await?;
+        tx.emoji(id).await?;
+        tx.commit().await
+    }
+    // The writer also repairs missing history baselines on unchanged reads.
+    // Only visible aggregate changes should reach viewer subscribers.
+    pub(super) async fn reaction_changed(
+        &self,
+        chat: i64,
+        id: i64,
+        counts: &crate::Counts,
+    ) -> Result<bool> {
+        let prior:Vec<(Option<String>,Option<i32>)>=read!(self.db,fetch_all,
+            "SELECT r.emoji,r.count FROM messages m LEFT JOIN reactions r
+             ON r.account_id=m.account_id AND r.chat_id=m.chat_id AND r.message_id=m.id AND r.removed_at IS NULL
+             WHERE m.account_id=$1 AND m.chat_id=$2 AND m.id=$3",self.account_id(),chat,id);
+        if prior.is_empty() {
+            return Ok(false);
+        }
+        let mut diff = std::collections::HashMap::<&str, i64>::new();
+        for (emoji, n) in &prior {
+            if let (Some(key), Some(n)) = (emoji, n) {
+                *diff.entry(key).or_default() += i64::from(*n)
+            }
+        }
+        for (emoji, n) in counts {
+            *diff.entry(emoji).or_default() -= i64::from(*n)
+        }
+        Ok(diff.values().any(|v| *v != 0))
+    }
+
+    pub(super) async fn resolve(&self, id: i64) -> Result<Option<i64>> {
+        let rows: Vec<(i64,)> = read!(
+            self.db,
+            fetch_all,
+            "SELECT chat_id FROM messages WHERE account_id=$1 AND id=$2 AND chat_id > -1000000000000 LIMIT 2",
+            self.account_id(),
+            id
+        );
+        Ok(match rows.as_slice() {
+            [(c,)] => Some(*c),
+            _ => None,
+        })
+    }
+    pub(super) async fn pin(&self, chat: i64, id: i64, pinned: bool) -> Result<()> {
+        let mut tx = self.writer().await?;
+        write!(
+            &mut tx,
+            "UPDATE messages SET is_pinned=$4 WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+            self.account_id(),
+            chat,
+            id,
+            i32::from(pinned)
+        );
+        tx.commit().await
+    }
+    pub(super) async fn chat_title(&self, chat: i64) -> Result<String> {
+        type Title = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let row: Option<Title> = read!(
+            self.db,
+            fetch_optional,
+            "SELECT title,first_name,last_name,username FROM chats WHERE account_id=$1 AND id=$2",
+            self.account_id(),
+            chat
+        );
+        let Some((title, first, last, username)) = row else {
+            return Ok(String::new());
+        };
+        if let Some(title) = title.filter(|s| !s.is_empty()) {
+            return Ok(title);
+        }
+        let name = [first, last]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        Ok(match username.filter(|s| !s.is_empty()) {
+            Some(u) if name.is_empty() => u,
+            Some(u) => format!("{name} (@{u})"),
+            None => name,
+        })
+    }
+
+    // Read the preimage while holding the same account lock as the mutation.
+    // Repeated tombstones still update the viewer, but never fire a second hook.
+    pub(super) async fn remove(&self, c: i64, id: i64, now: Time) -> Result<Option<Before>> {
+        let a = self.account_id();
+        let mut tx = self.writer().await?;
+        // Match the reaction writer and chat purge before touching child rows.
+        if let Tx::Pg(transaction) = &mut tx {
+            sqlx::query("SELECT id FROM chats WHERE account_id=$1 AND id=$2 FOR UPDATE")
+                .bind(a)
+                .bind(c)
+                .fetch_optional(&mut **transaction)
+                .await?;
+        }
+        let prior = if self.wants(crate::Hook::MessageDeleted, c) {
+            type Deleted = (Option<i64>, Option<String>, Option<String>, Option<String>);
+            let row: Option<Deleted> = rows!(&mut tx,fetch_optional,
+                "SELECT m.sender_id,m.sender_name,m.text,
+                   (SELECT f.type FROM media f WHERE f.account_id=m.account_id AND f.chat_id=m.chat_id
+                    AND f.message_id=m.id ORDER BY f.id LIMIT 1)
+                 FROM messages m WHERE m.account_id=$1 AND m.chat_id=$2 AND m.id=$3 AND m.is_deleted=0",
+                a,c,id);
+            row.map(|(sender_id, sender_name, text, media_type)| Before {
+                sender_id,
+                sender_name,
+                text,
+                media_type,
+            })
+        } else {
+            None
+        };
+        match self.config.base.listener.deletion_mode {
+            ta_config::DeletionMode::Soft => {
+                write!(
+                    &mut tx,
+                    "UPDATE messages SET is_deleted=1,deleted_at=COALESCE(deleted_at,$4)
+                      WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+                    a, c, id, now
+                );
+            }
+            ta_config::DeletionMode::Hard => {
+                write!(
+                    &mut tx,
+                    "DELETE FROM metadata WHERE key=$1",
+                    format!("{}{id}", ta_backup::reaction_prefix(a, c))
+                );
+                write!(&mut tx,"DELETE FROM media_transcripts WHERE account_id=$1 AND media_id IN
+            (SELECT id FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
+             UNION SELECT media_id FROM media_versions WHERE account_id=$1 AND chat_id=$2 AND message_id=$3)",a,c,id);
+                write!(
+                    &mut tx,
+                    "DELETE FROM reactions WHERE account_id=$1 AND chat_id=$2 AND message_id=$3",
+                    a, c, id
+                );
+                // media, media_versions, message_versions, reaction_history and
+                // message_snapshots have cascading foreign keys on this triple.
+                write!(
+                    &mut tx,
+                    "DELETE FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+                    a, c, id
+                );
+            }
+        }
+        tx.commit().await?;
+        Ok(prior)
+    }
+
+    pub(super) async fn poll_targets(&self, poll: i64) -> Result<Vec<Target>> {
+        let candidates: Vec<(i64, i64, Option<i64>, String)> = read!(
+            self.db,
+            fetch_all,
+            "SELECT chat_id,id,reply_to_top_id,raw_data FROM messages WHERE account_id=$1
+             AND raw_data LIKE '%poll%' AND raw_data LIKE $2 ORDER BY chat_id,id",
+            self.account_id(),
+            format!("%{poll}%")
+        );
+        Ok(candidates
+            .into_iter()
+            .filter_map(|(c, id, t, raw)| {
+                let parsed: Value = serde_json::from_str(&raw).ok()?;
+                (parsed["poll"]["id"] == poll).then_some((c, id, t))
+            })
+            .collect())
+    }
+
+    pub(super) async fn snapshots(&self, c: i64, id: i64, states: &Value) -> Result<u64> {
+        let a = self.account_id();
+        let mut tx = self.writer().await?;
+        let row: Option<(Option<String>,)> = rows!(
+            &mut tx,
+            fetch_optional,
+            "SELECT raw_data FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+            a,
+            c,
+            id
+        );
+        let Some((original,)) = row else { return Ok(0) };
+        let mut raw = match original.as_deref() {
+            None | Some("") => json!({}),
+            Some(text) => {
+                serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
+            }
+        };
+        let mut latest = json!({});
+        for (kind, _) in ta_messages::SNAPSHOT_RAW_KEYS {
+            if states[kind].is_null() {
+                continue;
+            }
+            let history: Vec<(String,)> = rows!(
+                &mut tx,
+                fetch_all,
+                "SELECT payload FROM message_snapshots WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND kind=$4 ORDER BY id DESC",
+                a,
+                c,
+                id,
+                kind
+            );
+            if let Some(v) = history
+                .iter()
+                .filter_map(|(s,)| serde_json::from_str::<Value>(s).ok())
+                .find(Value::is_object)
+            {
+                latest[kind] = v;
+            }
+        }
+        let plan = ta_messages::snapshot_plan(&raw, &latest, states);
+        if plan.fills != json!({})
+            && let Some(fields) = raw.as_object_mut()
+        {
+            fields.extend(plan.fills.as_object().unwrap().clone());
+            write!(
+                &mut tx,
+                "UPDATE messages SET raw_data=$4 WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+                a,
+                c,
+                id,
+                archive_json(&raw)
+            );
+        }
+        for (kind, state) in &plan.rows {
+            write!(&mut tx,"INSERT INTO message_snapshots(account_id,chat_id,message_id,kind,payload,observed_at,source)
+                     VALUES($1,$2,$3,$4,$5,$6,'listener')",a,c,id,*kind,state.to_string(),Utc::now().naive_utc());
+        }
+        tx.commit().await?;
+        Ok(plan.rows.len() as u64)
+    }
+}
+
+type Prior = (
+    Option<String>,
+    Time,
+    Option<Time>,
+    Option<i32>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+);
+
+impl Listener<'_> {
+    pub(super) async fn save(
+        &self,
+        client: &mut impl Client,
+        msg: &Message<'_>,
+        peers: &Peers<'_>,
+        row: &Value,
+        edit: bool,
+        file: Option<&Attachment>,
+    ) -> Result<(Outcome, Option<String>)> {
+        let a = self.account_id();
+        let c = msg.chat();
+        let id = msg.id();
+        let now = Utc::now().naive_utc();
+        let mut tx = self.writer().await?;
+        let prior: Option<Prior> = rows!(
+            &mut tx,
+            fetch_optional,
+            "SELECT text,date,edit_date,edit_hide,raw_data,sender_id,sender_name FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+            a,
+            c,
+            id
+        );
+        if edit && prior.is_none() && !self.config.base.listener.listen_new_messages {
+            return Ok((Outcome::Missing, None));
+        }
+        let incoming = &row["raw_data"];
+        let text = row["text"].as_str().unwrap_or_default();
+        let hidden = i32::from(row["edit_hide"] == 1);
+        let sender = row["sender_id"].as_i64();
+        let identity = peers.identity(c);
+        let user = sender.map(|id| peers.identity(id)).unwrap_or_default();
+        let reply = row["reply_to_msg_id"].as_i64();
+        let service = matches!(msg, Message::Service(_));
+        let outgoing = i32::from(row["is_outgoing"] == 1);
+        // The backup writer can represent plain private rows. Rich content,
+        // partial peers and groups need a single wider insert instead.
+        if file.is_none()
+            && prior.is_none()
+            && c > 0
+            && !service
+            && hidden == 0
+            && msg.topic().is_none()
+            && incoming == &json!({"entities":[]})
+            && identity["deleted"] != true
+            && user["deleted"] != true
+            && outgoing == i32::from(sender == Some(self.owner))
+            && let (Some(first), Some(sender_id), Some(name)) = (
+                identity["first_name"].as_str(),
+                sender,
+                user["first_name"].as_str(),
+            )
+            && sender_id > 0
+            && row["sender_name"] == name
+            && !first.is_empty()
+            && !name.is_empty()
+            && identity["last_name"].is_null()
+            && identity["username"].is_null()
+            && user["username"].is_null()
+            && user["phone"].is_null()
+            && user["bot"] != true
+        {
+            tx.commit().await?;
+            let peer = User {
+                id: c,
+                first_name: first.into(),
+            };
+            let m = ta_backup::Message {
+                id,
+                date: msg.date(),
+                sender: User {
+                    id: sender_id,
+                    first_name: name.into(),
+                },
+                text: text.into(),
+                reply_to: reply,
+                edit_date: msg.edit_date(),
+                document: None,
+                reactions: None,
+            };
+            self.archive
+                .listener()
+                .dispatch(client, &peer, Update::New(m), now)
+                .await?;
+            return Ok((Outcome::Inserted, None));
+        }
+        if !edit || prior.is_none() {
+            let kind = peers.kind(c).map(|k| {
+                if k.is_user {
+                    "private"
+                } else if k.is_group {
+                    "group"
+                } else {
+                    "channel"
+                }
+            });
+            let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
+            let title = match incoming["action_type"].as_str() {
+                Some("chat_edit_title" | "chat_create" | "channel_create") => {
+                    incoming["new_title"].as_str()
+                }
+                _ => identity["title"].as_str(),
+            };
+            let deleted = (identity["deleted"] == true).then_some(now);
+            write!(&mut tx,"INSERT INTO chats(account_id,id,ref,type,title,username,first_name,last_name,is_forum,
+                    last_synced_message_id,created_at,updated_at,account_deleted_at)
+                VALUES($1,$2,$3,COALESCE($4,'unknown'),$5,$6,$7,$8,COALESCE($9,0),0,$10,$10,$11)
+                ON CONFLICT(account_id,id) DO UPDATE SET type=COALESCE($4,chats.type),title=COALESCE($5,chats.title),
+                    username=COALESCE($6,chats.username),first_name=COALESCE($7,chats.first_name),
+                    last_name=COALESCE($8,chats.last_name),is_forum=COALESCE($9,chats.is_forum),
+                    updated_at=$10,account_deleted_at=COALESCE(chats.account_deleted_at,$11)",
+                a,c,token,kind,title,name(&identity,"username"),name(&identity,"first_name"),name(&identity,"last_name"),
+                identity["forum"].as_bool().map(i32::from),now,deleted);
+            if !service
+                && let Some(uid) = sender.filter(|s| *s > 0)
+                && !user.is_null()
+            {
+                write!(&mut tx,"INSERT INTO users(id,username,first_name,last_name,phone,is_bot,created_at,updated_at,account_deleted_at)
+                    VALUES($1,$2,$3,$4,$5,$6,$7,$7,$8) ON CONFLICT(id) DO UPDATE SET username=COALESCE($2,users.username),
+                    first_name=COALESCE($3,users.first_name),last_name=COALESCE($4,users.last_name),
+                    phone=COALESCE($5,users.phone),is_bot=$6,updated_at=$7,account_deleted_at=COALESCE(users.account_deleted_at,$8)",
+                    uid,name(&user,"username"),name(&user,"first_name"),name(&user,"last_name"),name(&user,"phone"),
+                    i32::from(user["bot"]==true),now,(user["deleted"]==true).then_some(now));
+            }
+        }
+        let (storage, replaced) = if let Some(file) = file {
+            self.prepare_media(&mut tx, *msg, edit && prior.is_some(), file)
+                .await?
+        } else {
+            (None, false)
+        };
+        let outcome = if let Some(prior) = prior {
+            self.update_text(&mut tx, msg, row, prior, edit, replaced)
+                .await?
+        } else {
+            write!(&mut tx,"INSERT INTO messages(account_id,chat_id,id,sender_id,sender_name,date,text,reply_to_msg_id,
+                    reply_to_top_id,edit_date,edit_hide,raw_data,created_at,is_outgoing,is_pinned)
+                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,0)",a,c,id,sender,row["sender_name"].as_str(),
+                    Stamp(msg.date()),text,reply,msg.topic(),msg.edit_date().map(Stamp),hidden,archive_json(incoming),Stamp(now),outgoing);
+            Outcome::Inserted
+        };
+        for doc in ta_messages::custom_emoji_ids_from_entities(&incoming["entities"]) {
+            tx.emoji(doc).await?
+        }
+        tx.commit().await?;
+        Ok((outcome, storage))
+    }
+
+    async fn update_text(
+        &self,
+        tx: &mut Tx,
+        msg: &Message<'_>,
+        row: &Value,
+        prior: Prior,
+        edit: bool,
+        replaced: bool,
+    ) -> Result<Outcome> {
+        let (old, date, edited, hidden, raw, sender_id, sender_name) = prior;
+        let (a, c, id) = (self.account_id(), msg.chat(), msg.id());
+        let text = row["text"].as_str().unwrap_or_default();
+        let old_text = old.as_deref().unwrap_or_default();
+        let incoming = &row["raw_data"];
+        let mut archived: Option<Value> = match raw.as_deref() {
+            None | Some("") => Some(json!({})),
+            Some(s) => serde_json::from_str::<Value>(s)
+                .ok()
+                .filter(Value::is_object),
+        };
+        let previous = archived.clone().unwrap_or_default();
+        let entities_changed =
+            previous.get("entities").is_some() && previous["entities"] != incoming["entities"];
+        let rich_changed = previous.get("rich_message").is_some()
+            && previous["rich_message"] != incoming["rich_message"];
+        let stamp = msg.edit_date();
+        let partial = row["text_may_be_truncated"] == true && old_text.starts_with(text);
+        let text = if partial { old_text } else { text };
+        let apply = (replaced && stamp > edited && text == old_text)
+            || !partial
+                && if text != old_text {
+                    (!edit && old_text.is_empty()) || (stamp >= edited && (edit || stamp.is_some()))
+                } else {
+                    row["edit_hide"] != 1
+                        && stamp.is_some()
+                        && ((stamp > edited && (entities_changed || rich_changed))
+                            || (edit && stamp == edited && entities_changed))
+                };
+        if let Some(raw) = archived.as_mut() {
+            if !partial && (apply || text == old_text) {
+                for key in ["entities", "rich_message"] {
+                    if apply || (raw.get(key).is_none() && incoming[key] != json!([])) {
+                        if incoming[key].is_null() {
+                            raw.as_object_mut().unwrap().remove(key);
+                        } else {
+                            raw[key] = incoming[key].clone()
+                        }
+                    }
+                }
+            }
+            if !edit {
+                for (k, v) in incoming.as_object().unwrap() {
+                    match k.as_str() {
+                        "poll" | "webpage" | "entities" | "rich_message" => {}
+                        "geo_live" => raw[k] = ta_messages::merge_geo_live(&raw[k], v),
+                        _ => raw[k] = v.clone(),
+                    }
+                }
+            }
+            if raw != &previous {
+                write!(
+                    tx,
+                    "UPDATE messages SET raw_data=$4 WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+                    a,
+                    c,
+                    id,
+                    archive_json(raw)
+                );
+            }
+        }
+        if !apply {
+            return Ok(Outcome::Unchanged);
+        }
+        let since = if hidden == Some(1) {
+            date
+        } else {
+            edited.unwrap_or(date)
+        };
+        let mut payload = json!({"chat_id":c,"date":since.format("%FT%T%.6f").to_string(),"message_id":id,"text":old});
+        payload.sort_all_objects();
+        let entities = previous
+            .get("entities")
+            .filter(|v| v.as_array().is_some_and(|spans| !spans.is_empty()))
+            .map(archive_json);
+        let rich = previous
+            .get("rich_message")
+            .filter(|v| !v.is_null())
+            .map(archive_json);
+        let mut hash = hex::encode(Sha256::digest(payload.to_string()));
+        let conflict: Option<(Option<String>,)> = rows!(
+            tx,
+            fetch_optional,
+            "SELECT entities FROM message_versions WHERE account_id=$1 AND change_hash=$2 AND source IS NOT NULL",
+            a,
+            &hash
+        );
+        if conflict.is_some_and(|(prior,)| prior != entities) {
+            payload["entities"] = previous["entities"].clone();
+            payload.sort_all_objects();
+            hash = hex::encode(Sha256::digest(payload.to_string()));
+        }
+        write!(tx,"INSERT INTO message_versions(account_id,chat_id,message_id,text,date,change_hash,captured_at,entities,rich_message,source)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'listener') ON CONFLICT(account_id,change_hash) DO NOTHING",
+            a,c,id,old.as_deref(),Stamp(since),hash,Stamp(Utc::now().naive_utc()),entities,rich);
+        write!(
+            tx,
+            "UPDATE messages SET text=$4,edit_date=$5,edit_hide=$6 WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+            a,
+            c,
+            id,
+            text,
+            stamp.or(edited).map(Stamp),
+            i32::from(row["edit_hide"] == 1)
+        );
+        Ok(Outcome::Applied {
+            preserved: partial.then(|| old_text.to_owned()),
+            prior: Before {
+                sender_id: sender_id
+                    .filter(|id| *id != 0)
+                    .or_else(|| row["sender_id"].as_i64()),
+                sender_name,
+                text: old,
+                media_type: None,
+            },
+        })
+    }
+}
+
+fn name<'a>(user: &'a Value, field: &str) -> Option<&'a str> {
+    user[field]
+        .as_str()
+        .filter(|s| user["deleted"] != true && !s.trim().is_empty())
+}
+
+impl Listener<'_> {
+    async fn prepare_media(
+        &self,
+        tx: &mut Tx,
+        msg: Message<'_>,
+        edit: bool,
+        file: &Attachment,
+    ) -> Result<(Option<String>, bool)> {
+        let (a, c, id) = (self.account_id(), msg.chat(), msg.id());
+        let mut replaced = false;
+        type MediaRow = (String, Option<String>, i32, Option<String>, Option<String>);
+        let prior:Option<MediaRow>=rows!(tx,fetch_optional,
+            "SELECT id,telegram_file_id,downloaded,type,file_name FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
+            ORDER BY downloaded DESC,id LIMIT 1",a,c,id);
+        let mut storage = format!("{c}_{id}_{}", file.kind);
+        if let Some((old, identity, downloaded, kind, name)) = prior {
+            let current = ta_messages::stored_media_file_id(identity.as_deref(), name.as_deref());
+            if current.is_some_and(|s| s != file.id) {
+                if !edit
+                    || msg.edit_date().is_none()
+                    || (file.kind == "webpage" && kind.as_deref() == Some("webpage"))
+                {
+                    return Ok((None, false));
+                }
+                let (date, stamp, hidden): (Time, Option<Time>, Option<i32>) = rows!(
+                    tx,
+                    fetch_one,
+                    "SELECT date,edit_date,edit_hide FROM messages WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+                    a,
+                    c,
+                    id
+                );
+                if msg.edit_date() < stamp
+                    || (msg.edit_date() == stamp
+                        && matches!(msg,Message::Regular(m) if m.edit_hide))
+                {
+                    return Ok((None, false));
+                }
+                replaced = true;
+                let since = if hidden == Some(1) {
+                    date
+                } else {
+                    stamp.unwrap_or(date)
+                };
+                let now = Utc::now().naive_utc();
+                write!(tx,"INSERT INTO media_versions(account_id,chat_id,message_id,media_id,type,telegram_file_id,
+                    file_path,file_name,file_size,mime_type,width,height,duration,content_hash,downloaded,download_date,
+                    skip_reason,first_seen,date,captured_at,source)
+                    SELECT account_id,chat_id,message_id,id,type,telegram_file_id,file_path,file_name,file_size,mime_type,
+                    width,height,duration,content_hash,downloaded,download_date,skip_reason,created_at,$3,$4,'listener'
+                    FROM media WHERE account_id=$1 AND id=$2",a,&old,Stamp(since),Stamp(now));
+                let versions: Vec<(String,)> = rows!(
+                    tx,
+                    fetch_all,
+                    "SELECT media_id FROM media_versions WHERE account_id=$1 AND chat_id=$2 AND message_id=$3",
+                    a,
+                    c,
+                    id
+                );
+                let next = versions
+                    .iter()
+                    .filter_map(|(s,)| s.rsplit_once("_v")?.1.parse::<u64>().ok())
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                storage.push_str(&format!("_v{next}"));
+                write!(tx,"UPDATE media SET id=$3,type=$4,telegram_file_id=$5,file_path=NULL,file_name=NULL,file_size=NULL,
+                    mime_type=NULL,width=NULL,height=NULL,duration=NULL,content_hash=NULL,downloaded=0,download_attempts=0,
+                    skip_reason=NULL,download_date=NULL,created_at=$6 WHERE account_id=$1 AND id=$2",a,old,&storage,file.kind,&file.id,now);
+            } else {
+                if kind.as_deref() != Some(file.kind) {
+                    write!(
+                        tx,
+                        "UPDATE media SET type=$3 WHERE account_id=$1 AND id=$2",
+                        a, &old, file.kind
+                    );
+                }
+                if downloaded != 0 {
+                    return Ok((None, false));
+                }
+                storage = old;
+            }
+        } else if edit {
+            return Ok((None, false));
+        }
+        Ok((Some(storage), replaced))
+    }
+    pub(super) async fn capture(
+        &self,
+        client: &mut impl Client,
+        msg: Message<'_>,
+        file: Attachment,
+        storage: &str,
+    ) -> Result<Option<Value>> {
+        let (a, c, id) = (self.account_id(), msg.chat(), msg.id());
+        let Some(saved) = file.fetch(self, client, c, id).await else {
+            return Ok(None);
+        };
+        let mut tx = self.writer().await?;
+        let current: Option<(String, Option<String>)> = rows!(
+            &mut tx,
+            fetch_optional,
+            "SELECT id,telegram_file_id FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 ORDER BY downloaded DESC,id LIMIT 1",
+            a,
+            c,
+            id
+        );
+        if current.is_some_and(|(key, fid)| key != storage || fid.is_some_and(|s| s != file.id)) {
+            return Ok(None);
+        }
+        let attr = |k: &str| file.attrs[k].as_i64().and_then(|v| i32::try_from(v).ok());
+        let saved_id: Option<(String,)> = rows!(&mut tx,fetch_optional,"INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,file_path,file_name,
+            file_size,mime_type,width,height,duration,content_hash,downloaded,download_date,created_at)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,1,$15,$15)
+            ON CONFLICT(account_id,id) DO UPDATE SET type=$5,telegram_file_id=$6,file_path=$7,file_name=$8,file_size=$9,
+            mime_type=$10,width=$11,height=$12,duration=$13,content_hash=$14,downloaded=1,download_date=$15,skip_reason=NULL
+            WHERE media.chat_id=$3 AND media.message_id=$4 AND (media.telegram_file_id IS NULL OR media.telegram_file_id=$6) AND media.downloaded=0 RETURNING id",
+            a,storage,c,id,file.kind,&file.id,&saved.path,&file.name,saved.bytes,file.attrs["mime_type"].as_str(),attr("width"),attr("height"),attr("duration"),&saved.hash,Stamp(Utc::now().naive_utc()));
+        tx.commit().await?;
+        if saved_id.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(
+            json!({"id":storage,"type":file.kind,"file_path":saved.path,"file_name":file.name,"file_size":saved.bytes,
+            "mime_type":file.attrs["mime_type"],"width":attr("width"),"height":attr("height"),"duration":attr("duration"),"downloaded":1}),
+        ))
+    }
+}
+
+// Keys include an explicit account delimiter so that, for example, the
+// default account never reads a second account's snapshots on restart.
+impl Listener<'_> {
+    fn reaction_prefix(&self) -> String {
+        format!("listener:reaction:{}:", self.account_id())
+    }
+
+    pub(super) async fn journal_reactions(&self, incoming: &crate::Pending) -> Result<()> {
+        let prefix = self.reaction_prefix();
+        let mut tx = self.writer().await?;
+        for ((chat, id), snapshot) in incoming {
+            // Require a written row even if a database trigger skips an upsert.
+            let _: (String,) = rows!(
+                &mut tx,
+                fetch_one,
+                "INSERT INTO metadata(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value RETURNING key",
+                format!("{prefix}{chat}:{id}"),
+                snapshot.encode()?
+            );
+        }
+        tx.commit().await
+    }
+
+    pub(super) async fn restore_reactions(&self) -> Result<crate::Pending> {
+        use crate::reactions::MAX_PENDING;
+        let prefix = self.reaction_prefix();
+        let rows: Vec<(String, String)> = read!(
+            self.db,
+            fetch_all,
+            "SELECT key,value FROM metadata WHERE key LIKE $1 ORDER BY key LIMIT $2",
+            format!("{prefix}%"),
+            (MAX_PENDING + 1) as i64
+        );
+        if rows.len() > MAX_PENDING {
+            return Err(crate::Error::Invalid);
+        }
+        let mut pending = crate::Pending::new();
+        for (key, value) in rows {
+            let (chat, id) = key
+                .strip_prefix(&prefix)
+                .and_then(|key| key.split_once(':'))
+                .ok_or(crate::Error::Invalid)?;
+            let chat = chat.parse().map_err(|_| crate::Error::Invalid)?;
+            let id = id.parse().map_err(|_| crate::Error::Invalid)?;
+            pending.insert((chat, id), crate::Snapshot::decode(&value)?);
+        }
+        Ok(pending)
+    }
+
+    pub(super) async fn forget_reaction(
+        &self,
+        (chat, id): (i64, i64),
+        snapshot: &crate::Snapshot,
+    ) -> Result<()> {
+        let mut tx = self.writer().await?;
+        write!(
+            &mut tx,
+            "DELETE FROM metadata WHERE key=$1 AND value=$2",
+            format!("{}{chat}:{id}", self.reaction_prefix()),
+            snapshot.encode()?
+        );
+        tx.commit().await
+    }
+}

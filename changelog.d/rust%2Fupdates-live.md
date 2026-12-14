@@ -1,0 +1,1 @@
+- Apply live Telegram events, update the viewer and queue matching audio and video for transcription.

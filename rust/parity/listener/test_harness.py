@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise production Python handlers and plant changes outside both implementations."""
+
+import json
+import sys
+from datetime import datetime
+
+import pytest
+
+from rust.parity.listener import __main__ as harness
+from rust.parity.listener.cases import CASES, controls, encode
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_listener_controls(tmp_path, case):
+    checkpoints = list(harness.replay(case, harness.PYTHON, tmp_path.resolve() / "archive"))
+    assert [name for name, _, _ in checkpoints] == [
+        "seed",
+        *(step.name for step in CASES[case]),
+    ]
+    assert not [(name, error) for name, _, error in checkpoints if error]
+    step = CASES[case][0]
+    _, snapshot, _ = checkpoints[1]
+    report = json.loads(snapshot[-1])[1]
+    # Equality between two empty results must not pass either positive control.
+    table = {"reactions": "reaction_history", "edits": "messages"}.get(case, "media")
+    missing = [line for line in snapshot if json.loads(line)[:2] != ["row", table]]
+    with pytest.raises(AssertionError, match=table):
+        controls(case, step, missing, report)
+    if case == "reuse":
+        with pytest.raises(AssertionError, match="requests"):
+            controls(case, step, snapshot, report | {"traffic": [["download", 2, 12345, 3]]})
+
+
+def test_clock_binding_is_per_cell_and_keeps_event_dates_literal():
+    def record(mid, time):
+        return encode(
+            [
+                "row",
+                "messages",
+                {"id": mid, "date": time, "created_at": time, "deleted_at": None},
+            ]
+        )
+
+    first = datetime(2025, 1, 1)
+    second = datetime(2025, 1, 2)
+    third = datetime(2025, 1, 3)
+    stamp = "2025-01-01 12:00:00.123456"
+    snapshot = [record(3, stamp)]
+    bindings = {}
+    initial = harness.bind_clocks(snapshot, bindings, "burst", first, second)
+    row = json.loads(initial[0])[2]
+    assert row["created_at"] == {"clock": "burst"}
+    assert row["date"] == stamp
+    assert harness.bind_clocks(snapshot, bindings, "clear", second, third) == initial
+    copied = [record(4, stamp)]
+    assert harness.bind_clocks(copied, bindings, "clear", second, third) == copied
+    changed = [record(3, "2025-01-01 12:00:00.123457")]
+    assert harness.bind_clocks(changed, bindings, "clear", second, third) != initial
+
+
+def test_external_candidate_drift_reaches_cli(tmp_path, capsys, monkeypatch):
+    candidate = tmp_path / "candidate"
+    candidate.write_text(f"""#!{sys.executable}
+import runpy, sqlite3, sys
+from pathlib import Path
+sys.dont_write_bytecode = True
+sys.path[:0] = {sys.path!r}
+root = Path(sys.argv[1])
+runpy.run_module("rust.parity.listener.reference", run_name="__main__")
+with sqlite3.connect(root / "archive.sqlite") as db:
+    db.execute("UPDATE messages SET raw_data = 'planted' WHERE id=2")
+    path = Path(db.execute("SELECT file_path FROM media WHERE message_id=2").fetchone()[0])
+    path.write_bytes(b"xyz")
+    path.unlink()
+    path.symlink_to("../missing")
+""")
+    candidate.chmod(0o700)
+    # Only corrupt the final delivery, so no later event can repair the link.
+    monkeypatch.setitem(CASES, "reuse", CASES["reuse"][:1])
+    monkeypatch.setattr(sys, "argv", ["listener", "--case", "reuse", "--candidate", str(candidate)])
+    assert harness.main() == 1
+    diff = capsys.readouterr().out
+    assert '+["row", "messages"' in diff and "planted" in diff
+    assert '+["sha256", "backup/media/_shared/' in diff
+    assert '+["symlink", "backup/media/7/' in diff and "../missing" in diff
+
+
+def test_unstable_reference_prevents_candidate_launch(monkeypatch):
+    calls = []
+
+    def unstable(case, command, root, socket=None):
+        calls.append(command)
+        yield "seed", [encode(len(calls))], None
+
+    monkeypatch.setattr(harness, "replay", unstable)
+    with pytest.raises(AssertionError, match="unstable Python results"):
+        harness.compare("reuse", ["never"])
+    assert calls == [harness.PYTHON, harness.PYTHON]
+
+
+def test_unchanged_observation_is_required_only_for_its_own_message_and_process():
+    start, end = datetime(2025, 1, 1), datetime(2025, 1, 2)
+    report = encode(["report", {}])
+    expected = harness.candidate_rows("reactions", "unchanged", [report])
+
+    def observed(value, key=harness.WATERMARK, name="unchanged"):
+        row = encode(["row", "metadata", {"key": key, "value": value}])
+        return harness.bind_clocks([row], {}, name, start, end) + [report]
+
+    stamp = "1735689600000001"
+    assert observed(stamp) == expected
+    assert observed(stamp + ".101") == expected
+    assert observed(stamp + ".000") != expected
+    assert harness.candidate_rows("reactions", "unchanged", expected) == expected
+    assert [report] != expected
+    assert observed("1735689599999999") != expected
+    assert observed("1735776000000001") != expected
+    assert observed(int(stamp)) != expected
+    assert observed(stamp, "reaction_observed_us:2:7:3") != expected
+    assert observed(stamp, name="clear") != harness.candidate_rows("reactions", "clear", [report])
+
+
+def test_postgres_observation_clocks_stay_bound_to_their_first_delivery():
+    start, end = datetime(2025, 1, 1), datetime(2025, 1, 2)
+    stamp = {"timestamp": "2025-01-01T03:00:00.000000"}
+    row = {
+        "id": 3,
+        "account_id": 1,
+        "chat_id": 7,
+        "date": stamp,
+        "created_at": stamp,
+        "deleted_at": None,
+    }
+    lines = [encode(["row", "messages", row])]
+    bindings = {}
+    expected = [encode(["row", "messages", {**row, "created_at": {"clock": "first"}}])]
+    assert harness.bind_clocks(lines, bindings, "first", start, end) == expected
+    assert harness.bind_clocks(lines, bindings, "later", end, end) == expected
+    assert harness.bind_clocks(lines, {}, "later", end, end) == lines
+
+
+def test_finer_receipt_must_belong_to_this_history_change():
+    start, end = datetime(2025, 1, 1), datetime(2025, 1, 2)
+    row = {
+        "account_id": 1,
+        "chat_id": 7,
+        "message_id": 3,
+        "id": 1,
+        "observed_at": "2025-01-01 00:00:00.000001",
+    }
+
+    def compare(row, stamp):
+        lines = [
+            encode(["row", "reaction_history", row]),
+            encode(["row", "metadata", {"key": harness.WATERMARK, "value": stamp}]),
+        ]
+        return harness.bind_clocks(lines, {}, "clear", start, end)
+
+    stamp = "1735689600000001.900"
+    assert len(compare(row, stamp)) == 1
+    assert len(compare(row | {"message_id": 4}, stamp)) == 2
+    assert len(compare(row, "1735689600000002.900")) == 2
+    assert len(compare(row, "1735689600000001")) == 2

@@ -4522,6 +4522,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "ta-listener"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "grammers-session",
+ "hex",
+ "indexmap 2.15.0",
+ "rand 0.9.5",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "ta-assets",
+ "ta-backup",
+ "ta-capture",
+ "ta-config",
+ "ta-db",
+ "ta-jobs",
+ "ta-media",
+ "ta-messages",
+ "ta-notify",
+ "ta-telegram",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "wiremock",
+]
+
+[[package]]
 name = "ta-media"
 version = "0.1.0"
 dependencies = [
