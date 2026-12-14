@@ -118,7 +118,7 @@ For Rust, [migrate the copy](../operations/upgrading.md#check-the-copy) with the
 
 The viewer never migrates. On PostgreSQL it has no tables until the backup has run once, so it answers with errors until then. During an upgrade it also answers with errors for the seconds a migration takes.
 
-A pip install has no entrypoint. Run `telegram-archive migrate` yourself, before any other command and after every upgrade. [Install from PyPI](../getting-started/pip.md) explains why the order matters.
+A pip install has no entrypoint. Run `archive-tg migrate` yourself, before any other command and after every upgrade. [Install from PyPI](../getting-started/pip.md) explains why the order matters.
 
 To check or run migrations by hand:
 
@@ -221,7 +221,7 @@ It copies each table in primary-key order and merges rows, so a row that already
     - The mover does not copy avatar history. The avatar files stay on disk and the current avatar carries over, but the viewer no longer lists earlier profile photos.
     - There is no way back from PostgreSQL to SQLite. Keep the SQLite file.
 
-To combine two archives, SQLite or PostgreSQL in any mix, use `telegram-archive merge`. See [Merge two archives](../operations/maintenance.md#merge-two-archives).
+To combine two archives, SQLite or PostgreSQL in any mix, use `archive-tg merge`. See [Merge two archives](../operations/maintenance.md#merge-two-archives).
 
 ## PostgreSQL backups
 

@@ -2,7 +2,7 @@
 
 ## No built-in backup command
 
-Telegram Archive has no backup command for the archive itself. The `export` command writes messages to a JSON file. It leaves out media files, the Telegram session and everything the viewer stores, so it is not a backup. A real backup is a copy of the data directory, plus a database dump when you run PostgreSQL.
+Archive-TG has no backup command for the archive itself. The `export` command writes messages to a JSON file. It leaves out media files, the Telegram session and everything the viewer stores, so it is not a backup. A real backup is a copy of the data directory, plus a database dump when you run PostgreSQL.
 
 ## Rust storage
 
@@ -128,7 +128,7 @@ Restore the database and the media from the same backup. A database newer than i
     docker compose up -d
     ```
 
-When the backup container starts, it migrates a restored copy from an older release to the current one. With a pip install, run `telegram-archive migrate` before you start anything else. See [Upgrading](upgrading.md) for how migrations run.
+When the backup container starts, it migrates a restored copy from an older release to the current one. With a pip install, run `archive-tg migrate` before you start anything else. See [Upgrading](upgrading.md) for how migrations run.
 
 To move a SQLite archive to PostgreSQL, see [SQLite and PostgreSQL](../configuration/database.md). To combine two archives into one, see [Merge two archives](maintenance.md#merge-two-archives).
 
