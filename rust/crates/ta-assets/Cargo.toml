@@ -1,0 +1,22 @@
+[package]
+name = "ta-assets"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+chrono = "0.4"
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "chrono"] }
+ta-config = { path = "../ta-config" }
+ta-db = { path = "../ta-db" }
+ta-media = { path = "../ta-media" }
+ta-messages = { path = "../ta-messages" }
+ta-telegram = { path = "../ta-telegram" }
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "test-util"] }

@@ -1,0 +1,1 @@
+- Record profile photo history, cache map previews and queue custom emoji with the configured connection settings.

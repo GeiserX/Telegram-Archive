@@ -4321,6 +4321,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ta-assets"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "ta-config",
+ "ta-db",
+ "ta-media",
+ "ta-messages",
+ "ta-telegram",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ta-backup"
 version = "0.1.0"
 dependencies = [
