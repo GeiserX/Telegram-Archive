@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 
 mod accounts;
+/// Numeric syntax shared with the command line.
+pub mod decimal;
 mod env;
 
 /// Read resolved defaults after calling `Config::from_env`.
@@ -196,6 +198,13 @@ impl Config {
     pub fn from_env() -> Result<Self> {
         let (env, warnings) = Env::process()?;
         Self::parse(&env, true, warnings)
+    }
+
+    /// Resolve process and dotenv settings without preparing capture directories.
+    /// The viewer initializes only the storage its selected database needs.
+    pub fn viewer_from_env() -> Result<Self> {
+        let (env, warnings) = Env::process()?;
+        Self::parse(&env, false, warnings)
     }
 
     /// Parse only the supplied values. Does not read dotenv or create directories.
