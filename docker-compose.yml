@@ -156,7 +156,7 @@ services:
       VIEWER_HOST: 0.0.0.0
       VIEWER_PORT: "8000"
       SESSION_DIR: /tmp/session
-      # Generated from the viewer rows in telegram-archive config docs.
+      # Keep desktop commands out of the container even if a native .env sets them.
       ALLOW_ANONYMOUS_VIEWER: ${ALLOW_ANONYMOUS_VIEWER:-false}
       AUTH_PROXY_ADMIN_USERS:
       AUTH_PROXY_DEFAULT_ACCESS: ${AUTH_PROXY_DEFAULT_ACCESS:-none}
@@ -169,8 +169,6 @@ services:
       INTERNAL_PUSH_SECRET_FILE: ${INTERNAL_PUSH_SECRET_FILE:-}
       LOG_FORMAT:
       MEDIA_MAX_DOWNLOAD_ATTEMPTS:
-      MEDIA_OPEN_CMD:
-      MEDIA_OPEN_PATH_CMD:
       OIDC_ADMIN_USERS:
       OIDC_CLIENT_ID:
       OIDC_CLIENT_SECRET:
@@ -186,8 +184,9 @@ services:
       TRANSCRIPTION_ASK_RATE_LIMIT: ${TRANSCRIPTION_ASK_RATE_LIMIT:-30}
       TRANSCRIPTION_ENABLED: ${TRANSCRIPTION_ENABLED:-true}
       TRANSCRIPTION_URL:
-      TRANSCRIPTION_WEBHOOK_SECRET:
-      TRANSCRIPTION_WEBHOOK_SECRET_FILE:
+      # Optional signed transcription callback. Uncomment one source only.
+      # TRANSCRIPTION_WEBHOOK_SECRET:
+      # TRANSCRIPTION_WEBHOOK_SECRET_FILE:
       TZ:
       VAPID_PRIVATE_KEY:
       VAPID_PRIVATE_KEY_FILE:

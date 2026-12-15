@@ -35,7 +35,7 @@ Work through each item before the viewer leaves `127.0.0.1`.
 | Expose the transcription callback only if you use it | `/api/transcriptions/callback` receives finished transcripts from your akou transcription server. It checks the signature of every request. | The route exists only when `TRANSCRIPTION_ENABLED` is true and `TRANSCRIPTION_WEBHOOK_SECRET` holds a `whsec_` secret. Leave it reachable if your transcription server calls back through the proxy. Otherwise block it. See [Voice transcription](../configuration/transcription.md). |
 
 !!! warning "The viewer container only sees listed variables"
-    The stock compose file passes an explicit list of variables to the viewer. `SECURE_COOKIES`, `TRUST_PROXY_HEADERS`, `CORS_ORIGINS`, `INTERNAL_PUSH_SECRET` and the `AUTH_PROXY_*` variables are on that list. `TRANSCRIPTION_WEBHOOK_SECRET` is on the list but commented out, so uncomment it to install the callback route. A viewer variable you add yourself must also go in the viewer's `environment:` block, or setting it in `.env` has no effect.
+    The stock Compose file passes an explicit list of variables to the viewer. `SECURE_COOKIES`, `TRUST_PROXY_HEADERS`, `CORS_ORIGINS`, `INTERNAL_PUSH_SECRET` and the `AUTH_PROXY_*` variables are on that list. For signed callbacks, uncomment either `TRANSCRIPTION_WEBHOOK_SECRET` or `TRANSCRIPTION_WEBHOOK_SECRET_FILE` in the main viewer's `environment:` block. If you use a file, mount it in the viewer too. Both lines are commented out by default. Setting either variable in `.env` alone leaves the callback disabled.
 
 ## Cookies and client IPs
 
@@ -100,7 +100,7 @@ Web Push works only on HTTPS pages or on `localhost`. Serve the viewer over HTTP
 
 `MEDIA_OPEN_CMD` and `MEDIA_OPEN_PATH_CMD` add the **Open** and **Show in folder** buttons to the info panel. They are shown only to the master login. Each click runs a shell command on the machine that serves the viewer. Before running it, the viewer removes environment variables whose names look like secrets.
 
-They are meant for a viewer you run natively on your own computer. The stock compose file deliberately does not pass them to the container. Do not set them on a viewer that other people can reach.
+They are meant for a viewer you run natively on your own computer. The stock Compose file omits both commands from the main and restricted viewers, even when you set them in `.env`. Do not set them on a viewer that other people can reach.
 
 ## Example nginx server block
 

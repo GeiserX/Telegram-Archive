@@ -166,7 +166,8 @@ class ComposeUpgradeTest(unittest.TestCase):
             self.assertTrue(backup.get(key))
             self.assertNotIn(key, services["telegram-viewer"])
 
-    def test_restricted_viewer_has_its_own_login(self):
+    @staticmethod
+    def with_restricted_viewer() -> str:
         # Enable the shipped example and its secret without starting any services.
         start = COMPOSE.index("  # telegram-channel-viewer:")
         end = COMPOSE.index("\n\n", start)
@@ -174,13 +175,33 @@ class ComposeUpgradeTest(unittest.TestCase):
         compose = COMPOSE[:start] + example + COMPOSE[end:]
         compose = compose.replace("\n# secrets:\n", "\nsecrets:\n")
         compose = compose.replace("#   channel_viewer_password:", "  channel_viewer_password:")
+        return compose
+
+    def test_legacy_settings_cannot_enable_viewer_commands_or_callback(self):
+        settings = {
+            "MEDIA_OPEN_CMD": "x",
+            "MEDIA_OPEN_PATH_CMD": "y",
+            "TRANSCRIPTION_WEBHOOK_SECRET": "whsec_example",
+            "TRANSCRIPTION_WEBHOOK_SECRET_FILE": "/run/secrets/callback",
+        }
+        services = render(
+            "TRANSCRIPTION_ENABLED=true\n" + "".join(f"{k}={v}\n" for k, v in settings.items()),
+            compose=self.with_restricted_viewer(),
+        )
+        self.assertEqual(services["telegram-viewer"]["TRANSCRIPTION_ENABLED"], "true")
+        for viewer in ("telegram-viewer", "telegram-channel-viewer"):
+            for key in settings:
+                with self.subTest(viewer=viewer, setting=key):
+                    self.assertIsNone(services[viewer].get(key), key)
+
+    def test_restricted_viewer_has_its_own_login(self):
         services = render(
             "TELEGRAM_API_HASH=example\nTELEGRAM_PROXY_PASSWORD=example\nTG_ACCOUNT_1_API_HASH=example\n"
             "TRANSCRIPTION_API_KEY=example\nVIEWER_USERNAME=main\nVIEWER_PASSWORD=main-password\n"
             "CORS_ORIGINS=\nVIEWER_TIMEZONE=\nLOG_LEVEL=\nPUSH_NOTIFICATIONS=\nVAPID_CONTACT=\n"
             "ALLOW_ANONYMOUS_VIEWER=true\nDISPLAY_CHAT_IDS_FILE=/run/secrets/main_chats\n",
             shell={"DB_PATH": "/data/backups/alternate.db"},
-            compose=compose,
+            compose=self.with_restricted_viewer(),
         )
         main = services["telegram-viewer"]
         restricted = services["telegram-channel-viewer"]
