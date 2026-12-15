@@ -290,15 +290,13 @@ pub(super) async fn remove(db: &Database, key: &str) -> Result<Option<(String, S
 /// End one session and remove its owner's push channels in one transaction.
 /// On an error nothing changes, so the same cookie can retry the logout.
 #[cfg(test)]
-pub(super) static END_SESSION_AFTER_READ: std::sync::Mutex<
-    Option<
-        Box<
-            dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
-                + Send
-                + Sync,
-        >,
-    >,
-> = std::sync::Mutex::new(None);
+type AfterReadHook = Box<
+    dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+#[cfg(test)]
+pub(super) static END_SESSION_AFTER_READ: std::sync::Mutex<Option<AfterReadHook>> =
+    std::sync::Mutex::new(None);
 
 pub async fn end_session(db: &Database, key: &str) -> Result<Option<(String, String)>, Error> {
     macro_rules! run {
