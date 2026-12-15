@@ -1,0 +1,1 @@
+- Scheduled backups now start listeners concurrently. A slow listener no longer holds up the other listeners or the first backup.
