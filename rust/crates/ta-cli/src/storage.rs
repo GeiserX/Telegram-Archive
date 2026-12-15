@@ -98,14 +98,10 @@ impl Target {
     }
 
     pub fn database_url(self) -> ta_db::Result<String> {
-        let url = match self {
-            Self::Url(url) => url,
-            Self::File(file) => {
-                let url = Url::from_file_path(file).map_err(|_| ta_db::Error::InvalidUrl)?;
-                format!("sqlite:///{}", url.path())
-            }
-        };
-        Ok(url)
+        match self {
+            Self::Url(url) => Ok(url),
+            Self::File(file) => ta_db::sqlite_url(&file),
+        }
     }
     async fn open(self, timeout: f64) -> ta_db::Result<Database> {
         Database::connect_with_timeout(&self.database_url()?, timeout).await
@@ -167,6 +163,34 @@ mod tests {
             Target::Url("sqlite:///archive.db?mode=ro".into())
                 .merge_location()
                 .is_err()
+        );
+    }
+
+    /// The archive file named by BACKUP_PATH must be the file SQLite opens.
+    /// A file: URL turns C:\a into /C:/a, which Windows opens as C:\C:\a.
+    /// The temporary directory is on a drive there, so this fails on Windows
+    /// if database_url routes through Url::from_file_path.
+    #[tokio::test]
+    async fn sqlite_url_backup_path_opens_the_named_file() {
+        let root = tempfile::tempdir().unwrap();
+        let backup = root.path().join("data dir");
+        std::fs::create_dir_all(&backup).unwrap();
+        #[cfg(windows)]
+        assert!(
+            matches!(
+                backup.components().next(),
+                Some(std::path::Component::Prefix(_))
+            ),
+            "expected a Windows drive or prefix in {}",
+            backup.display()
+        );
+        let env = Environment::from_map([("BACKUP_PATH", backup.to_str().unwrap())]);
+        let db = Target::resolve(&env).unwrap().open(5.0).await.unwrap();
+        let created = backup.join("telegram_backup.db").is_file();
+        db.close().await;
+        assert!(
+            created,
+            "SQLite did not create BACKUP_PATH/telegram_backup.db"
         );
     }
 

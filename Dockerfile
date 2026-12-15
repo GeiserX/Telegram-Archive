@@ -191,9 +191,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl jq \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /app/src/web \
     && ln -s /app/telegram_archive/web/static /app/src/web/static
-COPY telegram_archive/web/templates/ telegram_archive/web/templates/
-COPY telegram_archive/web/static/ telegram_archive/web/static/
-COPY --from=builder /build/rust/target/release/telegram-archive /usr/local/bin/
+# Keep root ownership and allow UID 1000 to read assets from a private checkout.
+COPY --chmod=u=rwX,go=rX telegram_archive/web/templates/ telegram_archive/web/templates/
+COPY --chmod=u=rwX,go=rX telegram_archive/web/static/ telegram_archive/web/static/
+COPY --from=builder --chmod=755 /build/rust/target/release/telegram-archive /usr/local/bin/
 
 COPY --chmod=755 rust/docker/start-viewer.sh /usr/local/bin/start-viewer
 COPY --chmod=755 <<'EOF' /usr/local/bin/check-viewer
@@ -231,6 +232,9 @@ exec telegram-archive check-health "$@"
 EOF
 RUN for name in python python3 uvicorn alembic; do \
         ln -s start-archive "/usr/local/bin/$name"; \
+    done && mkdir -p /usr/local/libexec && \
+    for module in listener config; do \
+        ln -s ../bin/telegram-archive "/usr/local/libexec/telegram_archive.$module"; \
     done
 
 USER telegram

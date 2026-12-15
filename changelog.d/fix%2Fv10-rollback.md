@@ -1,0 +1,1 @@
+- The viewer rollback script accepts custom Compose service names with `--viewer-service` and `--backup-service`. It accepts both `9.14.2` and `v9.14.2` for the restored viewer image.

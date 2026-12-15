@@ -6,6 +6,7 @@ on:
     paths:
       - '.dockerignore'
       - 'docker-compose.yml'
+      - 'rust/parity/upgrade/test_compose_render.py'
       - 'rust/Cargo.toml'
       - 'rust/Cargo.lock'
       - 'rust/crates/**'
@@ -47,13 +48,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check the Compose upgrade with synthetic settings
+        if: matrix.arch == 'amd64'
+        run: python3 rust/parity/upgrade/test_compose_render.py
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build both images on native Linux runners
         run: |
           docker buildx build --platform "linux/$ARCH" --load --provenance=false \
             --file Dockerfile --target backup --tag "$BACKUP" .
+          # Simulate a checkout under umask 077 before the viewer smoke test.
+          chmod -R go-rwx telegram_archive/web/{templates,static}
           docker buildx build --platform "linux/$ARCH" --load --provenance=false \
             --file Dockerfile --target viewer --tag "$VIEWER" .
+          chmod -R go+rX telegram_archive/web/{templates,static}
       - name: Build Python rollback images on the same architecture
         run: |
           docker buildx build --platform "linux/$ARCH" --load --target python-rollback \
