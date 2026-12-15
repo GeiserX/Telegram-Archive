@@ -8,7 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-COMPOSE = (Path(__file__).resolve().parents[3] / "docker-compose.yml").read_text(encoding="utf-8")
+REPO = Path(__file__).resolve().parents[3]
+COMPOSE = (REPO / "docker-compose.yml").read_text(encoding="utf-8")
 POSTGRES = {
     "POSTGRES_HOST": "postgres",
     "POSTGRES_PORT": "5432",
@@ -16,7 +17,27 @@ POSTGRES = {
     "POSTGRES_USER": "telegram",
 }
 DB = {"DB_TYPE": "sqlite", "DB_PATH": "/data/backups/telegram_backup.db", **POSTGRES}
-VIEWER = {"AUTH_SESSION_DAYS": "30", "MAX_WS_CONNECTIONS": "200", "MAX_WS_SUBSCRIPTIONS_PER_CONNECTION": "16"}
+VIEWER = {
+    "ALLOW_ANONYMOUS_VIEWER": "false",
+    "AUTH_PROXY_DEFAULT_ACCESS": "none",
+    "AUTH_SESSION_DAYS": "30",
+    "CORS_ORIGINS": "*",
+    "LOG_LEVEL": "INFO",
+    "MAX_WS_CONNECTIONS": "200",
+    "MAX_WS_SUBSCRIPTIONS_PER_CONNECTION": "16",
+    "OIDC_DEFAULT_ACCESS": "none",
+    "OIDC_SCOPES": "openid email profile",
+    "OIDC_USERNAME_CLAIM": "email",
+    "PUSH_NOTIFICATIONS": "basic",
+    "SHOW_STATS": "true",
+    "STATS_CALCULATION_HOUR": "3",
+    "TRANSCRIPTION_ASK_MAX_OPEN": "50",
+    "TRANSCRIPTION_ASK_RATE_LIMIT": "30",
+    "TRANSCRIPTION_ENABLED": "true",
+    "TRUST_PROXY_HEADERS": "false",
+    "VAPID_CONTACT": "mailto:admin@example.com",
+    "VIEWER_TIMEZONE": "Europe/Madrid",
+}
 
 
 def render(
@@ -79,6 +100,34 @@ class ComposeUpgradeTest(unittest.TestCase):
         self.assert_database(services, settings)
         self.assertFalse(services["telegram-backup"].get("DATABASE_URL"))
         self.assertEqual(services["telegram-backup"].get("CHAT_IDS"), "17")
+
+    def test_alternate_file_replaces_legacy_paths_and_file_secrets(self):
+        services = render(
+            "DATABASE_PATH=/data/backups/old.db\nDATABASE_DIR=/data/old\n"
+            "DATABASE_URL_FILE=/run/secrets/url\nPOSTGRES_PASSWORD_FILE=/run/secrets/db\n"
+            "INTERNAL_PUSH_SECRET_FILE=/run/secrets/push\n",
+            alternate="DB_PATH=/data/backups/new.db\nPOSTGRES_PASSWORD=example\nINTERNAL_PUSH_SECRET=example\n",
+        )
+        self.assert_database(services, {"DB_PATH": "/data/backups/new.db", "POSTGRES_PASSWORD": "example"})
+        for role, settings in services.items():
+            # Even empty aliases would trigger warnings from the v10 config loader.
+            with self.subTest(role=role):
+                self.assertIsNone(settings.get("DATABASE_PATH"))
+                self.assertIsNone(settings.get("DATABASE_DIR"))
+                self.assertEqual(settings.get("INTERNAL_PUSH_SECRET"), "example")
+            for key in ("DATABASE_URL_FILE", "POSTGRES_PASSWORD_FILE", "INTERNAL_PUSH_SECRET_FILE"):
+                with self.subTest(role=role, setting=key):
+                    self.assertEqual(settings.get(key), "", key)
+
+    def test_session_name_example_uses_the_project_environment(self):
+        example = (REPO / ".env.example").read_text(encoding="utf-8").splitlines()
+        login = (REPO / "telegram.env.example").read_text(encoding="utf-8").splitlines()
+        line = "# SESSION_NAME=telegram_backup"
+        self.assertEqual(example.count(line), 1, "SESSION_NAME in .env.example")
+        self.assertNotIn(line, login)
+        services = render("SESSION_NAME=archive", telegram="TELEGRAM_API_ID=123")
+        self.assertEqual(services["telegram-backup"]["SESSION_NAME"], "archive")
+        self.assertNotIn("SESSION_NAME", services["telegram-viewer"])
 
     def test_shell_whitelist_survives_exclusion_cleanup_settings(self):
         services = render("GLOBAL_EXCLUDE_CHAT_IDS=42\nEXCLUDE_DELETE_EXISTING=true\n", shell={"CHAT_IDS": "42"})
@@ -149,12 +198,17 @@ class ComposeUpgradeTest(unittest.TestCase):
         services = render(
             "TELEGRAM_API_HASH=example\nTELEGRAM_PROXY_PASSWORD=example\nTG_ACCOUNT_1_API_HASH=example\n"
             "TRANSCRIPTION_API_KEY=example\nVIEWER_USERNAME=main\nVIEWER_PASSWORD=main-password\n"
+            "CORS_ORIGINS=\nVIEWER_TIMEZONE=\nLOG_LEVEL=\nPUSH_NOTIFICATIONS=\nVAPID_CONTACT=\n"
             "ALLOW_ANONYMOUS_VIEWER=true\nDISPLAY_CHAT_IDS_FILE=/run/secrets/main_chats\n",
             shell={"DB_PATH": "/data/backups/alternate.db"},
             compose=self.with_restricted_viewer(),
         )
         main = services["telegram-viewer"]
         restricted = services["telegram-channel-viewer"]
+        for key in ("CORS_ORIGINS", "VIEWER_TIMEZONE", "LOG_LEVEL", "PUSH_NOTIFICATIONS", "VAPID_CONTACT"):
+            with self.subTest(setting=key):
+                self.assertEqual(restricted.get(key), VIEWER[key], key)
+                self.assertEqual(main.get(key), VIEWER[key], key)
         self.assertEqual(main["VIEWER_PASSWORD"], "main-password")
         self.assertFalse(main.get("VIEWER_PASSWORD_FILE"))
         self.assertEqual(restricted["VIEWER_PASSWORD_FILE"], "/run/secrets/channel_viewer_password")
