@@ -498,6 +498,32 @@ fn a_schedule_the_scheduler_rejects_fails_the_check() {
 }
 
 #[test]
+fn a_bad_postgres_port_fails_only_when_the_options_choose_the_database() {
+    let pg = [("DB_TYPE", "postgresql"), ("POSTGRES_PORT", "bad")];
+    let loaded = read(Role::Backup, &pg);
+    assert!(loaded.config().is_none());
+    assert_eq!(
+        loaded.report.errors,
+        ["POSTGRES_PORT must be an integer from 1 to 65535."]
+    );
+    // The connection parses the value as it is, so a space is refused too.
+    let spaced = read(
+        Role::Backup,
+        &[("DB_TYPE", "postgres"), ("POSTGRES_PORT", " 5432")],
+    );
+    assert!(spaced.config().is_none());
+    let mut url = pg.to_vec();
+    url.push(("DATABASE_URL", "postgresql://archive@db.invalid/telegram"));
+    assert!(read(Role::Backup, &url).config().is_some());
+    assert!(read(Role::Backup, &pg[1..]).config().is_some());
+    assert!(
+        read(Role::Backup, &[pg[0], ("POSTGRES_PORT", "5433")])
+            .config()
+            .is_some()
+    );
+}
+
+#[test]
 fn a_renamed_file_list_gets_one_rollback_hint() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ids");

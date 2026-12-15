@@ -254,6 +254,17 @@ impl Report {
             Some("postgres" | "postgresql")
         );
         let actual_pg = url.map_or(pg, |v| v.starts_with("postgres"));
+        // The connection reads the port only from these options.
+        if pg
+            && url.is_none()
+            && self
+                .values
+                .get("POSTGRES_PORT")
+                .is_some_and(|v| !matches!(v.parse::<u16>(), Ok(1..)))
+        {
+            self.errors
+                .push("POSTGRES_PORT must be an integer from 1 to 65535.".into());
+        }
         if self.present("DB_TYPE") && actual_pg != pg {
             self.warnings.push("DATABASE_URL overrides the conflicting DB_TYPE. Check that both containers use the same database.".into());
         }
