@@ -1140,20 +1140,28 @@ impl Archive {
 
     // Only restore the path of the same confirmed file. A replacement
     // must never put its bytes behind the previous version's links.
+    // An older release recorded cut downloads as complete, with the short
+    // file's size and hash. That hash cannot judge the whole file, so it is
+    // dropped when the recorded size differs from Telegram's. The link step
+    // then completes the old file only if it is a prefix of the new one.
     pub(super) async fn prior_file(
         &self,
         chat: i64,
         message: i64,
         file: i64,
+        size: u64,
     ) -> Result<Option<(String, Option<String>)>> {
         let mut tx = Tx::begin(&self.db).await?;
-        let row: Option<(Option<String>, Option<String>, Option<String>)> = rows!(&mut tx, fetch_optional,
-            "SELECT telegram_file_id,file_path,content_hash FROM media
+        let row: Option<(Option<String>, Option<String>, Option<String>, Option<i64>)> = rows!(&mut tx, fetch_optional,
+            "SELECT telegram_file_id,file_path,content_hash,file_size FROM media
              WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 ORDER BY downloaded DESC,id LIMIT 1",
             self.account,chat,message);
         tx.commit().await?;
         Ok(match row {
-            Some((Some(id), Some(path), hash)) if id == file.to_string() => Some((path, hash)),
+            Some((Some(id), Some(path), hash, recorded)) if id == file.to_string() => {
+                let whole = recorded.and_then(|r| u64::try_from(r).ok()) == Some(size);
+                Some((path, hash.filter(|_| whole)))
+            }
             _ => None,
         })
     }

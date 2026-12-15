@@ -216,17 +216,24 @@ fn link(path: &Path, shared: &Path, target: &Path) -> Result<()> {
         return Ok(());
     }
     let suffix = target.strip_prefix(shared).map_err(|_| Error::Storage)?;
-    // Older direct downloads can stop with a regular file already at the
-    // chat path. Only complete it if the verified blob starts with every
-    // byte of that file. The shared publisher rechecks under its lock.
-    if let Ok(entry) = path.symlink_metadata()
-        && entry.is_file()
-    {
+    // Older downloads can stop with a short file at the chat path, or with
+    // a chat link to a short shared file. Only complete that file if the
+    // verified blob starts with every byte of it, so every link to it heals.
+    // The shared publisher rechecks under its lock.
+    let short = match path.symlink_metadata() {
+        Ok(entry) if entry.is_file() => Some(path.to_owned()),
+        Ok(entry) if entry.is_symlink() => path
+            .canonicalize()
+            .ok()
+            .filter(|old| old.starts_with(shared) && old.is_file()),
+        _ => None,
+    };
+    if let Some(old) = short {
         let size = target.metadata()?.len();
-        if entry.len() >= size {
+        if old.metadata()?.len() >= size {
             return Err(Error::Storage);
         }
-        ta_media::atomic::replace_prefix(path, target, size)?;
+        ta_media::atomic::replace_prefix(&old, target, size)?;
         return Ok(());
     }
     let relative = Path::new("../_shared").join(suffix);
@@ -500,7 +507,9 @@ impl Archive {
             .as_deref()
             .filter(|name| stored(name, doc))
             .map_or_else(|| filename(doc), str::to_owned);
-        let prior = self.prior_file(chat, item.message.id, doc.id).await?;
+        let prior = self
+            .prior_file(chat, item.message.id, doc.id, doc.size)
+            .await?;
         let root = self.media.clone();
         let size = doc.size;
         let setup = tokio::task::spawn_blocking(move || {
