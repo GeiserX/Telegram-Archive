@@ -324,7 +324,10 @@ impl Source for Fake {
         Ok(m.into())
     }
     fn refresh_policy(&self) -> &RefreshPolicy {
-        self.policy.as_ref().unwrap_or_else(RefreshPolicy::from_env)
+        match &self.policy {
+            Some(policy) => policy,
+            None => RefreshPolicy::from_env(),
+        }
     }
 }
 
