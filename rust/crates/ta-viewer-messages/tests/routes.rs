@@ -493,6 +493,51 @@ async fn bounded_history_preserves_old_drop_and_return() {
 }
 
 #[tokio::test]
+async fn sender_badge_ignores_display_chat_ids() {
+    let db = sqlite().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    // Account 2 sent this message but holds only chat 7, outside the display filter.
+    sqlx::query(
+        "INSERT INTO messages(account_id,chat_id,id,sender_id,date,is_pinned,is_outgoing)
+         VALUES(1,8,1,70,'2024-03-10 05:00:00',0,0)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for (role, refs, expected) in [
+        ("master", None, json!(2)),
+        ("viewer", Some(r#"["empty","other-room"]"#), json!(2)),
+        ("viewer", Some(r#"["empty"]"#), Value::Null),
+    ] {
+        let app = router(&db).layer(Extension(Principal {
+            username: role.into(),
+            role: role.into(),
+            no_download: false,
+            scope: ChatScope::from_columns([8], None, refs, false),
+        }));
+        let page = get(&app, "empty/messages", 200).await;
+        assert_eq!(page[0]["sender_account_id"], expected, "{role} {refs:?}");
+        get(&app, "other-room/messages", 404).await;
+    }
+}
+
+#[tokio::test]
+async fn sender_badge_uses_account_grants_before_chat_refs() {
+    let db = sqlite().await;
+    let viewer = router(&db).layer(Extension(Principal {
+        username: "viewer".into(),
+        role: "viewer".into(),
+        no_download: false,
+        scope: ChatScope::from_columns([], Some("[1,2]"), Some(r#"["sample-room"]"#), false),
+    }));
+    let page = read(&viewer, "?before_id=3&limit=1").await;
+    assert_eq!(page[0]["sender_account_id"], 2);
+    get(&viewer, "other-room/messages", 404).await;
+}
+
+#[tokio::test]
 async fn direct_ref_and_sender_entitlements_are_independent() {
     let db = sqlite().await;
     let user = Principal {
