@@ -81,7 +81,7 @@ pub(super) async fn candidates(db: &Database) -> Result<Vec<Candidate>, Error> {
             "SELECT id,token_salt,token_hash FROM viewer_tokens
          WHERE is_revoked=0 AND (expires_at IS NULL OR expires_at >= $1)"
         )
-        .bind(ta_clock::now().naive_utc())
+        .bind(ta_db::Stamp(ta_clock::now().naive_utc()))
         .fetch_all(pool)
         .await
     )
@@ -145,7 +145,7 @@ pub(super) async fn issue(db: &Database, key: &str, login: Login<'_>) -> Result<
                          WHERE id=$2 AND token_salt=$3 AND token_hash=$4 AND is_revoked=0
                          AND (expires_at IS NULL OR expires_at >= $1)
                          RETURNING label,allowed_accounts,allowed_chat_refs,allowed_chat_ids,no_download"
-                    ).bind(ta_clock::now().naive_utc()).bind(id).bind(salt).bind(hash)
+                    ).bind(ta_db::Stamp(ta_clock::now().naive_utc())).bind(id).bind(salt).bind(hash)
                      .fetch_optional(&mut *$tx).await?;
                     let (label, accounts, refs, legacy, no_download) = row.ok_or(Failure::TOKEN)?;
                     let mut user = Identity::viewer(
@@ -393,7 +393,7 @@ pub(super) async fn audit(
         let _=sqlx::query("INSERT INTO viewer_audit_log
             (username,role,action,endpoint,ip_address,user_agent,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)")
             .bind(clamp(name,255)).bind(clamp(role,20)).bind(action).bind(endpoint)
-            .bind(ip.map(|s|clamp(s,45))).bind(agent).bind(ta_clock::now().naive_utc()).execute(pool).await;
+            .bind(ip.map(|s|clamp(s,45))).bind(agent).bind(ta_db::Stamp(ta_clock::now().naive_utc())).execute(pool).await;
     })
 }
 

@@ -214,7 +214,7 @@ async fn fill(db: &Database, job: &str, outcome: Outcome) -> Result<Vec<Changed>
         .bind(words)
         .bind(segments)
         .bind(models)
-        .bind(now)
+        .bind(ta_db::Stamp(now))
         .bind(job),
         fetch_all
     )?)

@@ -326,6 +326,28 @@ fn share(name: &str) -> Principal {
     }
 }
 
+// A link expires at its stored instant: `expires_at>now` refuses it at that
+// exact second. 9.x stored the time with six fractional digits, so the
+// bound must carry them too, or `.000000` sorts after the bare second.
+#[tokio::test]
+async fn a_share_link_is_refused_at_its_exact_expiry_second() {
+    let (app, pool) = fixture().await;
+    sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts,expires_at)
+       VALUES (1,'shared','a','x','operator','[]','[1]','2030-01-01 00:00:00.000000');").execute(&pool).await.unwrap();
+    let expiry = chrono::DateTime::from_timestamp(1_893_456_000, 0).unwrap();
+    let identity = access::Identity::new(&app, share("token:shared"), &HeaderMap::new());
+    let before = {
+        let _clock = ta_clock::fix(expiry - chrono::Duration::microseconds(1));
+        identity.refresh(&app).await.unwrap().is_some()
+    };
+    let at = {
+        let _clock = ta_clock::fix(expiry);
+        identity.refresh(&app).await.unwrap().is_some()
+    };
+    assert!(before);
+    assert!(!at);
+}
+
 // A rename moves a link to a new name. Its old sessions keep the old name,
 // which the link no longer mints, so they cannot register; the device opens
 // the link again and subscribes under the new name. A later link with the
