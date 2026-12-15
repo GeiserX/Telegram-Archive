@@ -56,6 +56,7 @@ python_script() {
     unsupported_python
 }
 
+archive=telegram-archive
 case "${1:-}" in
     python|python3)
         if [ "${2:-}" != -m ] || [ $# -lt 3 ]; then python_script "$@"; fi
@@ -82,6 +83,13 @@ case "${1:-}" in
             telegram_archive.scheduler|src.scheduler)
                 [ $# -eq 0 ] || unsupported_python
                 set -- schedule ;;
+            telegram_archive.listener|src.listener|telegram_archive.config|src.config)
+                [ $# -eq 0 ] || unsupported_python
+                # The CLI selects these modules by argv[0]. Keep the argument
+                # list nonempty so startup loads settings instead of taking
+                # the no-argument help path. Neither module parses arguments.
+                archive=/usr/local/libexec/telegram_archive.${module#*.}
+                set -- -- ;;
             telegram_archive.export_backup|src.export_backup)
                 case $(command_word "$@") in
                     ""|-h|--help|export|list-chats|stats) ;;
@@ -89,7 +97,11 @@ case "${1:-}" in
                 esac ;;
             *) unsupported_python ;;
         esac
-        echo "Running the legacy Python command as telegram-archive. Replace it with telegram-archive <command>." >&2 ;;
+        if [ "$archive" = telegram-archive ]; then
+            echo "Running the legacy Python command as telegram-archive. Replace it with telegram-archive <command>." >&2
+        else
+            echo "Running the legacy Python command as telegram-archive." >&2
+        fi ;;
     uvicorn) refuse "$viewer_refusal" ;;
     # alembic upgrade head and telegram-archive migrate both apply every pending
     # migration. The status command does not perform startup migration.
@@ -116,4 +128,4 @@ fi
 # Config commands never migrate, connect or create anything. An exec command
 # runs beside the started container, which has already migrated.
 if [ -z "$exec_alias" ]; then export TA_CONTAINER_MIGRATE=1; fi
-exec telegram-archive "$@"
+exec "$archive" "$@"
