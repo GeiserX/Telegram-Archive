@@ -162,3 +162,39 @@ fn image_marker_skips_dotenv_and_probe_ignores_unrelated_errors_after_separator(
             .contains("scheduler heartbeat")
     );
 }
+
+#[test]
+fn config_check_refuses_a_database_url_the_programs_cannot_parse() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let run = |args: &[&str], url: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_telegram-archive"))
+            .current_dir(root)
+            .env_clear()
+            .env("TA_CONTAINER_MIGRATE", "1")
+            .env("BACKUP_PATH", root.join("archive"))
+            .env("SESSION_DIR", root.join("sessions"))
+            .env("TELEGRAM_API_ID", "100")
+            .env("TELEGRAM_API_HASH", "0123456789abcdef0123456789abcdef")
+            .env("TELEGRAM_PHONE", "+15550000001")
+            .env("DATABASE_URL", url)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+        let text =
+            String::from_utf8(result.stdout).unwrap() + &String::from_utf8(result.stderr).unwrap();
+        (result.status.code(), text)
+    };
+    let good = "sqlite:///archive.db";
+    for args in [&["config", "check"][..], &["viewer", "config", "check"]] {
+        let (_, text) = run(args, good);
+        assert!(!text.contains("DATABASE_URL:"), "{text}");
+        let (code, text) = run(args, "garbage");
+        assert_eq!(code, Some(1), "{text}");
+        assert!(
+            text.contains("DATABASE_URL: invalid archive database URL"),
+            "{text}"
+        );
+    }
+}
