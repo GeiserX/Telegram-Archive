@@ -229,6 +229,38 @@ async fn owner(db: &Database, user: i64) -> Result<Option<i32>, sqlx::Error> {
     Ok(row.map(|(id,)| id))
 }
 
+struct RefreshPolicy {
+    max_attempts: u64,
+    timeout: std::time::Duration,
+}
+
+impl RefreshPolicy {
+    fn from_env() -> &'static Self {
+        static POLICY: std::sync::OnceLock<RefreshPolicy> = std::sync::OnceLock::new();
+        POLICY.get_or_init(|| {
+            let integer = |key: &str, default: u64| {
+                let Ok(raw) = ta_config::environment::var(key) else {
+                    return default;
+                };
+                match raw.trim().parse::<i64>() {
+                    Ok(value) => value.max(0) as u64,
+                    Err(_) => {
+                        eprintln!("Invalid {key}, using default={default}");
+                        default
+                    }
+                }
+            };
+            Self {
+                max_attempts: integer("MEDIA_REFRESH_MAX_ATTEMPTS", 3),
+                timeout: std::time::Duration::from_secs(integer(
+                    "MEDIA_REFRESH_TIMEOUT_SECONDS",
+                    120,
+                )),
+            }
+        })
+    }
+}
+
 // A deleted message was explicitly answered. An ambiguous lookup stays
 // absent from the map so a transient failure never authorizes a write.
 type Replies = BTreeMap<i32, Option<t::Message>>;

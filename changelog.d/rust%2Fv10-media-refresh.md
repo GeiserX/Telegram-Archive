@@ -1,0 +1,1 @@
+- Pending downloads and verification now use MEDIA_REFRESH_MAX_ATTEMPTS and MEDIA_REFRESH_TIMEOUT_SECONDS when retrying a transfer or refreshing a file reference.
