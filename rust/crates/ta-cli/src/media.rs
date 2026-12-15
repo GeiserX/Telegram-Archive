@@ -7,7 +7,7 @@ use ta_config::{AccountScopedConfig, Ids};
 use ta_db::Database;
 use ta_media_db::{CheckOptions, CleanupPolicy};
 use ta_telegram::{
-    Account, Backup, DialogCursor, Error, Folder, Observation, PeerId,
+    Account, Backup, DialogCursor, Error, Observation, PeerId, Retry,
     tl::{enums as e, types as t},
 };
 
@@ -188,13 +188,20 @@ pub async fn sweep(
         .await
         .map_err(ta_backup::Error::from)?;
     cleanup(&db, cfg, &report, &skip).await?;
+    let source = client.backup().with_retry(Retry {
+        retries: 3,
+        max_wait: std::time::Duration::from_secs(media.media_flood_sleep_threshold.max(0) as u64),
+        ..Retry::from_env()
+    });
+    let reader = Reader::new(source, cfg.whitelist_resolve_dialog_limit);
     if report.dialogs != 0 {
-        report.downloads += pending::run(&db, client, cfg, index, report.account_id, &skip).await?;
+        report.downloads +=
+            pending::run(&db, &reader, cfg, index, report.account_id, &skip).await?;
         let _ = ta_assets::emoji::drain(&db, root, client.backup(), ta_assets::emoji::Pass::Backup)
             .await;
     }
     if cfg.verify_media {
-        let r = verify::run(&db, client, cfg, report.account_id, skip).await?;
+        let r = verify::run(&db, &reader, cfg, report.account_id, skip).await?;
         if r.media_root_not_visible {
             ta_say::err!("Media verification skipped because the media directory is unavailable.");
         } else {
@@ -262,14 +269,14 @@ type Reader<'a> = MediaReader<Backup<'a>>;
 
 struct MediaReader<S> {
     source: S,
-    refreshed: tokio::sync::OnceCell<()>,
+    budget: tokio::sync::Mutex<usize>,
 }
 
 impl<S: Directory> MediaReader<S> {
-    fn new(source: S, _limit: i64) -> Self {
+    fn new(source: S, limit: i64) -> Self {
         Self {
             source,
-            refreshed: tokio::sync::OnceCell::new(),
+            budget: tokio::sync::Mutex::new(usize::try_from(limit.max(0)).unwrap_or(usize::MAX)),
         }
     }
 
@@ -283,19 +290,20 @@ impl<S: Directory> MediaReader<S> {
         if let Some(reference) = self.source.peer(peer).await? {
             return Ok(reference);
         }
-        // A newly authorized store may not have cached channel references.
-        // Populate the cache at most once for this account's maintenance pass.
-        self.refreshed
-            .get_or_try_init(|| async {
-                for folder in [Folder::Main, Folder::Archived] {
-                    let mut next = Some(DialogCursor::first(folder));
-                    while let Some(cursor) = next {
-                        next = self.source.dialogs(cursor, usize::MAX).await?.1;
-                    }
-                }
-                Ok::<_, Error>(())
-            })
-            .await?;
+        // Spend the sweep's budget before the first RPC. A failed or
+        // cancelled refresh must not restart on the next channel miss.
+        let mut budget = self.budget.lock().await;
+        let mut remaining = std::mem::take(&mut *budget);
+        let mut cursor = DialogCursor::all();
+        while remaining > 0 {
+            let (count, next) = self.source.dialogs(cursor, remaining).await?;
+            remaining = remaining.saturating_sub(count);
+            let Some(next) = next.filter(|_| count > 0) else {
+                break;
+            };
+            cursor = next;
+        }
+        drop(budget);
         self.source
             .peer(peer)
             .await?
