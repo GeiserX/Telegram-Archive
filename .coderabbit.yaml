@@ -20,6 +20,9 @@ reviews:
     - "!**/__pycache__/**"
     - "!**/*.pyc"
     - "!telegram_archive/alembic/versions/**"
+    - "!rust/crates/ta-viewer/api/vendor/**/*.js"
+    - "!rust/crates/ta-viewer/api/vendor/**/*.css"
+    - "!rust/crates/ta-viewer/api/vendor/**/*.map"
   path_instructions:
     - path: "telegram_archive/**"
       instructions: |
