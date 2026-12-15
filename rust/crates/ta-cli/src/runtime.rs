@@ -59,8 +59,11 @@ pub(crate) async fn resume(cfg: &Config, index: usize) -> JobResult<Client> {
     )
     .await
     .map_err(|e| {
+        // Best effort: a closed stderr must not panic a run that still holds
+        // other accounts' clients.
         if matches!(e, ta_telegram::Error::StoreHeld(_)) {
-            eprintln!("Account {index}: {STORE_HELD}");
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Account {index}: {STORE_HELD}");
         }
         JobError
     })
@@ -856,6 +859,8 @@ async fn teardown<J: BackupJobs>(jobs: &J, index: usize) -> bool {
     jobs.disconnect(index).await.is_ok() && closed
 }
 
+#[cfg(test)]
+mod resume_tests;
 #[cfg(test)]
 mod standalone_tests;
 #[cfg(test)]
