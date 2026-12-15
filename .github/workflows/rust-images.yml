@@ -116,7 +116,7 @@ jobs:
       - name: Verify both binaries report the requested release candidate
         run: |
           for image in "$BACKUP" "$VIEWER"; do
-            test "$(docker run --rm --network none "$image" --version)" = "telegram-archive $EXPECTED_VERSION"
+            test "$(docker run --rm --network none "$image" --version)" = "Archive-TG $EXPECTED_VERSION"
           done
       - name: Save the tested images for publication
         if: github.event_name == 'workflow_dispatch' && inputs.publish
@@ -178,7 +178,7 @@ jobs:
           for image in telegram-archive telegram-archive-viewer; do
             suffix=${image#telegram-archive}
             names=()
-            if (( major >= 10 )); then names+=("drumsergio/tg-archive$suffix"); fi
+            if (( major >= 10 )); then names+=("drumsergio/archive-tg$suffix"); fi
             if (( major <= 10 )); then names+=("drumsergio/telegram-archive$suffix"); fi
             primary="docker://docker.io/${names[0]}"
             podman manifest push --all --digestfile "$image.digest" "localhost/$image:$VERSION" "$primary:$VERSION"

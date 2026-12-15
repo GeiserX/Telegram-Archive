@@ -46,7 +46,7 @@ jobs:
     # required reviewers are the approval step.
     environment:
       name: pypi
-      url: https://pypi.org/project/tg-archive/
+      url: https://pypi.org/project/archive-tg/
     permissions:
       contents: read
       id-token: write
@@ -83,7 +83,7 @@ jobs:
 
   pypi-bridge:
     name: Publish the final telegram-archive release
-    # After tg-archive exists on PyPI, so the bridge's requirement resolves.
+    # After archive-tg exists on PyPI, so the bridge's requirement resolves.
     needs: [pypi, wheels]
     if: ${{ github.ref_name == 'v10.0.0' }}
     runs-on: ubuntu-latest
@@ -110,16 +110,17 @@ jobs:
           path: bridge
       - name: Check the bridge
         run: python rust/packaging/wheel.py check-bridge bridge/*.whl
-      - name: Wait until tg-archive 10.0.0 is installable from PyPI
+      - name: Wait until archive-tg 10.0.0 is installable from PyPI
+        id: verify-native
         run: |
           for _ in $(seq 1 30); do
-            if python -m pip download --disable-pip-version-check --no-deps --no-cache-dir \
-                --only-binary :all: --dest "$RUNNER_TEMP/probe" "tg-archive==${GITHUB_REF_NAME#v}"; then
+            if python -m pip download --index-url https://pypi.org/simple --disable-pip-version-check --no-deps --no-cache-dir \
+                --only-binary :all: --dest "$RUNNER_TEMP/probe" "archive-tg==${GITHUB_REF_NAME#v}"; then
               exit 0
             fi
             sleep 20
           done
-          echo "tg-archive ${GITHUB_REF_NAME#v} is not on PyPI; the bridge would not install" >&2
+          echo "archive-tg ${GITHUB_REF_NAME#v} is not on PyPI; the bridge would not install" >&2
           exit 1
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:

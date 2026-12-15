@@ -561,12 +561,13 @@ fn account_path_aliases_and_whitelist_overrides() {
 
 #[test]
 fn session_names_never_put_the_store_on_the_lock_file() {
-    let lock = ".tg-archive.lock";
+    let lock = ".telegram-archive.lock";
     for bad in [
         lock,
-        ".tg-archive.lock.session",
-        ".TG-Archive.LOCK",
-        "sub/.tg-archive.lock",
+        ".tg-archive.lock",
+        ".telegram-archive.lock.session",
+        ".TELEGRAM-ARCHIVE.LOCK",
+        "sub/.telegram-archive.lock",
     ] {
         let error = Config::from_map([("SESSION_NAME", bad)]).unwrap_err();
         assert!(error.to_string().contains(lock), "{bad}: {error}");
@@ -580,9 +581,9 @@ fn session_names_never_put_the_store_on_the_lock_file() {
     }
     // Names that only contain the lock name keep working.
     for good in [
-        ".tg-archive.lock.bak",
-        "tg-archive.lock",
-        ".tg-archive.locks",
+        ".telegram-archive.lock.bak",
+        "telegram-archive.lock",
+        ".telegram-archive.locks",
     ] {
         assert!(Config::from_map([("SESSION_NAME", good)]).is_ok(), "{good}");
     }

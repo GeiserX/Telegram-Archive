@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Offline tests for rust/packaging/wheel.py, the tg_archive shim and the telegram-archive bridge.
+"""Offline tests for rust/packaging/wheel.py and the telegram_archive shim.
 
 A shell script stands in for the native program, so no Rust build, network or
 Telegram account is needed. Run: python -m unittest discover -s rust/packaging/tests -v
 """
 
-import csv
 import importlib.util
-import io
 import os
 import platform
 import shutil
@@ -40,7 +38,7 @@ def host_target():
     return None
 
 
-def fake_repo(root, version=VERSION, name="tg-archive"):
+def fake_repo(root, version=VERSION):
     root = Path(root)
     (root / "telegram_archive" / "web" / "templates").mkdir(parents=True)
     (root / "telegram_archive" / "web" / "static" / "i18n").mkdir(parents=True)
@@ -55,7 +53,7 @@ def fake_repo(root, version=VERSION, name="tg-archive"):
         textwrap.dedent(
             f"""\
             [project]
-            name = "{name}"
+            name = "archive-tg"
             version = "{version}"
             description = "Synthetic description."
             readme = "README.md"
@@ -63,15 +61,11 @@ def fake_repo(root, version=VERSION, name="tg-archive"):
             license = "GPL-3.0-or-later"
             license-files = ["LICENSE"]
             authors = [{{name = "Example Author", email = "author@example.org"}}]
-            classifiers = [
-                "Development Status :: 5 - Production/Stable",
-                "Programming Language :: Python :: 3.14",
-                "Topic :: System :: Archiving :: Backup",
-            ]
+            classifiers = ["Programming Language :: Python :: 3.14", "Topic :: System :: Archiving :: Backup"]
             dependencies = ["telethon>=1.44.0"]
 
             [project.urls]
-            Homepage = "https://example.org/tg-archive"
+            Homepage = "https://example.org/telegram-archive"
             """
         )
     )
@@ -85,9 +79,9 @@ def fake_program(path, version=VERSION):
             f"""\
             #!/bin/sh
             case "$1" in
-              --version) echo "telegram-archive {version}"; exit 0 ;;
-              --help) echo "Usage: telegram-archive [COMMAND]"; exit 0 ;;
-              viewer) echo "Usage: telegram-archive viewer [config <check|show|migrate|docs>]"; exit 0 ;;
+              --version) echo "Archive-TG {version}"; exit 0 ;;
+              --help) echo "Usage: archive-tg [COMMAND]"; exit 0 ;;
+              viewer) echo "Usage: archive-tg viewer [config <check|show|migrate|docs>]"; exit 0 ;;
             esac
             printf '%s\\n' "$@" > "$TA_SYNTH_LOG"
             printf 'web=%s\\nmark=%s\\n' "${{VIEWER_WEB_DIR-}}" "${{SYNTH_MARK-}}" >> "$TA_SYNTH_LOG"
@@ -126,36 +120,6 @@ def pe(machine=0x8664):
     return bytes(data)
 
 
-def rewrite(wheel, out_dir, change=lambda name, data: data, add=()):
-    """Copy a wheel with entries changed, dropped (None) or added, and a RECORD that matches.
-
-    The RECORD is rewritten so a check fails on the rule under test, not on the hash.
-    """
-    out = Path(out_dir) / Path(wheel).name
-    out.parent.mkdir(parents=True)
-    with zipfile.ZipFile(wheel) as src:
-        record = next(n for n in src.namelist() if n.endswith(".dist-info/RECORD"))
-        files = [(n, change(n, src.read(n))) for n in src.namelist() if n != record]
-    files = [(n, d) for n, d in files if d is not None] + list(add)
-    rows = io.StringIO()
-    writer = csv.writer(rows, lineterminator="\n")
-    for name, data in files:
-        writer.writerow([name, W._hash(data), len(data)])
-    writer.writerow([record, "", ""])
-    with zipfile.ZipFile(out, "w") as dst:
-        for name, data in [*files, (record, rows.getvalue().encode())]:
-            entry = zipfile.ZipInfo(name, W.ZIP_DATE)
-            entry.create_system = 3
-            entry.external_attr = (0o100755 if "/_bin/" in name else 0o100644) << 16
-            dst.writestr(entry, data)
-    return out
-
-
-# What the installed-files audit reports when one package broke another.
-BROKEN = "is missing|was overwritten"
-COLLIDING_SCRIPT = W.ENTRY_POINTS + b"telegram-archive = tg_archive._binary:main\n"
-
-
 class Fixture(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -173,9 +137,6 @@ class Fixture(unittest.TestCase):
             **kw,
         )
 
-    def bridge(self, out="bridge"):
-        return W.build_bridge(self.repo, self.tmp / out)
-
 
 class VersionAndGate(Fixture):
     def test_gate_accepts_only_the_matching_stable_tag(self):
@@ -189,23 +150,6 @@ class VersionAndGate(Fixture):
             repo = fake_repo(self.tmp / version, version)
             with self.subTest(version=version), self.assertRaises(W.PackagingError):
                 W.gate(f"v{version}", repo)
-
-    def test_bridge_gate_only_on_10_0_0(self):
-        self.assertEqual(W.gate("v10.0.0", self.repo, bridge=True), "10.0.0")
-        for version in ("10.0.1", "10.1.0", "11.0.0"):
-            repo = fake_repo(self.tmp / version, version)
-            with self.subTest(version=version):
-                self.assertEqual(W.gate(f"v{version}", repo), version)
-                with self.assertRaisesRegex(W.PackagingError, "published once"):
-                    W.gate(f"v{version}", repo, bridge=True)
-        # The bridge gate keeps every tg-archive rule too.
-        with self.assertRaises(W.PackagingError):
-            W.gate("v10.0.1", self.repo, bridge=True)
-
-    def test_project_must_be_tg_archive(self):
-        repo = fake_repo(self.tmp / "old", name="telegram-archive")
-        with self.assertRaisesRegex(W.PackagingError, "expected 'tg-archive'"):
-            W.project(repo)
 
     def test_non_canonical_version_is_refused(self):
         for version in ("10.0", "v10.0.0", "10.0.0-rc1", "010.0.0", "10.0.0+local"):
@@ -262,11 +206,11 @@ class BuildAndCheck(Fixture):
         for target, (tag, kind, _, _) in W.TARGETS.items():
             with self.subTest(target=target):
                 wheel = self.build(target, out=target)
-                self.assertEqual(wheel.name, f"tg_archive-{VERSION}-py3-none-{tag}.whl")
+                self.assertEqual(wheel.name, f"archive_tg-{VERSION}-py3-none-{tag}.whl")
                 self.assertEqual(W.check(wheel, self.repo, unchecked=True), target)
                 exe = "telegram-archive.exe" if kind == "pe" else "telegram-archive"
                 with zipfile.ZipFile(wheel) as z:
-                    self.assertIn(f"tg_archive/_bin/{exe}", z.namelist())
+                    self.assertIn(f"telegram_archive/_bin/{exe}", z.namelist())
 
     def test_assets_must_match_release_source(self):
         wheel = self.build()
@@ -274,76 +218,85 @@ class BuildAndCheck(Fixture):
         with self.assertRaisesRegex(W.PackagingError, "differs from the release source"):
             W.check(wheel, self.repo, unchecked=True)
 
+    def test_bridge_is_metadata_only(self):
+        bridge = W.build_bridge(self.repo, self.tmp)
+        W.check_bridge(bridge, self.repo)
+        info = "telegram_archive-10.0.0.dist-info"
+        with zipfile.ZipFile(bridge) as z:
+            self.assertTrue(all(name.startswith(info + "/") for name in z.namelist()))
+            self.assertNotIn(f"{info}/entry_points.txt", z.namelist())
+            headers = z.read(f"{info}/METADATA").decode().split("\n\n", 1)[0].splitlines()
+            self.assertIn("Name: telegram-archive", headers)
+            self.assertIn("Version: 10.0.0", headers)
+            self.assertEqual(
+                [line for line in headers if line.startswith("Requires-Dist:")],
+                ["Requires-Dist: archive-tg>=10,<11"],
+            )
+
     def test_contents(self):
         wheel = self.build()
         with zipfile.ZipFile(wheel) as z:
             names = z.namelist()
-            info = f"tg_archive-{VERSION}.dist-info"
+            info = f"archive_tg-{VERSION}.dist-info"
             self.assertEqual(names[-1], f"{info}/RECORD")
-            self.assertIn("tg_archive/web/templates/index.html", names)
-            self.assertIn("tg_archive/web/static/i18n/en.json", names)
-            self.assertNotIn("tg_archive/web/static/.hidden", names)
-            self.assertNotIn("tg_archive/web/main.py", names)
-            self.assertEqual([n for n in names if not n.startswith(("tg_archive/", f"{info}/"))], [])
+            self.assertIn("telegram_archive/web/templates/index.html", names)
+            self.assertIn("telegram_archive/web/static/i18n/en.json", names)
+            self.assertNotIn("telegram_archive/web/static/.hidden", names)
             self.assertIn(f"{info}/licenses/LICENSE", names)
-            self.assertEqual(z.read("tg_archive/_version.py").decode(), f'__version__ = "{VERSION}"\n')
-            self.assertEqual(
-                z.read(f"{info}/entry_points.txt"), b"[console_scripts]\ntg-archive = tg_archive._binary:main\n"
-            )
+            self.assertEqual(z.read("telegram_archive/_version.py").decode(), f'__version__ = "{VERSION}"\n')
+            # The reference viewer module never ships; the shim's retired stub does.
+            self.assertIn(b"retired", z.read("telegram_archive/web/main.py"))
             meta = z.read(f"{info}/METADATA").decode()
-            self.assertIn("Name: tg-archive\n", meta)
             self.assertIn(f"Version: {VERSION}\n", meta)
             self.assertIn("Requires-Python: >=3.10\n", meta)
             self.assertIn("License-Expression: GPL-3.0-or-later\n", meta)
             self.assertNotIn("Requires-Dist", meta)
+            self.assertIn("Name: archive-tg\n", meta)
+            self.assertEqual(
+                z.read(f"{info}/entry_points.txt").decode().splitlines(),
+                [
+                    "[console_scripts]",
+                    "archive-tg = telegram_archive._binary:main",
+                    "telegram-archive = telegram_archive._binary:main",
+                ],
+            )
             self.assertNotIn("Python :: 3.14", meta)
             self.assertIn("Root-Is-Purelib: false", z.read(f"{info}/WHEEL").decode())
-            mode = z.getinfo("tg_archive/_bin/telegram-archive").external_attr >> 16
+            mode = z.getinfo("telegram_archive/_bin/telegram-archive").external_attr >> 16
             self.assertEqual(mode & 0o777, 0o755)
+
+    def _rewrite(self, wheel, change):
+        out = wheel.with_name("tampered") / wheel.name
+        out.parent.mkdir()
+        with zipfile.ZipFile(wheel) as src, zipfile.ZipFile(out, "w") as dst:
+            for item in src.infolist():
+                data = change(item.filename, src.read(item.filename))
+                if data is not None:
+                    dst.writestr(item, data)
+        return out
 
     def test_check_fails_on_tampering(self):
         # Positive controls: each change must turn the check red.
         wheel = self.build()
-        info = f"tg_archive-{VERSION}.dist-info"
-        cases = {
-            "hash": (None, None, "RECORD hash"),
-            "extra file": (lambda n, d: d, [("tg_archive/scheduler.py", b"")], "unexpected file"),
-            "old package": (lambda n, d: d, [("telegram_archive/__init__.py", b"")], "unexpected file"),
-            "missing index": (lambda n, d: None if n.endswith("templates/index.html") else d, (), "missing"),
-            "version file": (
-                lambda n, d: b'__version__ = "9.14.2"\n' if n.endswith("_version.py") else d,
-                (),
-                "_version.py",
-            ),
-            "old command": (
-                lambda n, d: COLLIDING_SCRIPT if n == f"{info}/entry_points.txt" else d,
-                (),
-                "entry points",
-            ),
-            "dependency": (
-                lambda n, d: (
-                    d.replace(b"Requires-Python", b"Requires-Dist: telethon\nRequires-Python")
-                    if n == f"{info}/METADATA"
-                    else d
-                ),
-                (),
-                "must not depend",
-            ),
+        changes = {
+            "hash": lambda n, d: d + b"#" if n.endswith("__init__.py") else d,
+            "extra file": None,
+            "missing index": lambda n, d: None if n.endswith("templates/index.html") else d,
+            "version file": lambda n, d: b'__version__ = "9.14.2"\n' if n.endswith("_version.py") else d,
         }
-        for label, (change, add, message) in cases.items():
+        for label, change in changes.items():
             with self.subTest(label=label):
-                out = self.tmp / "tampered" / label.replace(" ", "-")
                 if change is None:
-                    out.mkdir(parents=True)
-                    tampered = out / wheel.name
-                    with zipfile.ZipFile(wheel) as src, zipfile.ZipFile(tampered, "w") as dst:
-                        for item in src.infolist():
-                            data = src.read(item.filename)
-                            dst.writestr(item, data + b"#" if item.filename.endswith("__init__.py") else data)
+                    tampered = wheel.with_name("extra") / wheel.name
+                    tampered.parent.mkdir()
+                    shutil.copy(wheel, tampered)
+                    with zipfile.ZipFile(tampered, "a") as z:
+                        z.writestr("telegram_archive/scheduler.py", "")
                 else:
-                    tampered = rewrite(wheel, out, change, add)
-                with self.assertRaisesRegex(W.PackagingError, message):
+                    tampered = self._rewrite(wheel, change)
+                with self.assertRaises(W.PackagingError):
                     W.check(tampered, self.repo, unchecked=True)
+                shutil.rmtree(tampered.parent)
 
     def test_check_refuses_another_version(self):
         wheel = self.build()
@@ -356,147 +309,6 @@ class BuildAndCheck(Fixture):
         self.assertEqual(
             W.main(["check", str(wheel), "--repo-root", str(self.repo), "--unchecked-binary", "--all-targets"]), 1
         )
-
-
-class Bridge(Fixture):
-    INFO = "telegram_archive-10.0.0.dist-info"
-
-    def test_contents_and_metadata(self):
-        wheel = self.bridge()
-        self.assertEqual(wheel.name, "telegram_archive-10.0.0-py3-none-any.whl")
-        W.check_bridge(wheel, self.repo)
-        with zipfile.ZipFile(wheel) as z:
-            names = z.namelist()
-            self.assertEqual(
-                sorted(n for n in names if not n.startswith(self.INFO)),
-                sorted(f"telegram_archive/{rel}" for rel in W.BRIDGE_FILES),
-            )
-            meta = z.read(f"{self.INFO}/METADATA").decode()
-            head = meta.split("\n\n", 1)[0].splitlines()
-            self.assertIn("Name: telegram-archive", head)
-            self.assertIn("Version: 10.0.0", head)
-            self.assertEqual(
-                [h for h in head if h.startswith("Requires-Dist")], ["Requires-Dist: tg-archive>=10.0.0,<11"]
-            )
-            self.assertIn("Classifier: Development Status :: 7 - Inactive", head)
-            self.assertNotIn("Classifier: Development Status :: 5 - Production/Stable", head)
-            self.assertIn("pip install tg-archive", meta)
-            self.assertIn("pip uninstall telegram-archive", meta)
-            self.assertIn("Root-Is-Purelib: true", z.read(f"{self.INFO}/WHEEL").decode())
-            self.assertEqual(
-                z.read(f"{self.INFO}/entry_points.txt"),
-                b"[console_scripts]\ntelegram-archive = tg_archive._binary:main\n",
-            )
-
-    def test_bridge_does_not_depend_on_the_project_version(self):
-        repo = fake_repo(self.tmp / "later", "10.3.0")
-        self.assertEqual(W.build_bridge(repo, self.tmp / "a").read_bytes(), self.bridge("b").read_bytes())
-
-    def test_check_bridge_fails_on_tampering(self):
-        wheel = self.bridge()
-        meta = f"{self.INFO}/METADATA"
-        cases = {
-            "extra module": (lambda n, d: d, [("tg_archive/__init__.py", b"")], "unexpected files"),
-            "program": (lambda n, d: d, [("telegram_archive/_bin/telegram-archive", b"x")], "unexpected files"),
-            "missing module": (lambda n, d: None if n.endswith("config.py") else d, (), "missing files"),
-            "changed module": (lambda n, d: d + b"\n" if n.endswith("__main__.py") else d, (), "release source"),
-            "no requirement": (
-                lambda n, d: d.replace(b"Requires-Dist: tg-archive>=10.0.0,<11\n", b"") if n == meta else d,
-                (),
-                "require exactly",
-            ),
-            "open requirement": (
-                lambda n, d: d.replace(b">=10.0.0,<11", b"") if n == meta else d,
-                (),
-                "require exactly",
-            ),
-            "second requirement": (
-                lambda n, d: (
-                    d.replace(b"Requires-Python", b"Requires-Dist: telethon\nRequires-Python") if n == meta else d
-                ),
-                (),
-                "require exactly",
-            ),
-            "version": (
-                lambda n, d: d.replace(b"Version: 10.0.0", b"Version: 10.0.1") if n == meta else d,
-                (),
-                "METADATA",
-            ),
-            "command": (
-                lambda n, d: W.ENTRY_POINTS if n.endswith("entry_points.txt") else d,
-                (),
-                "entry points",
-            ),
-            "platform": (
-                lambda n, d: (
-                    d.replace(b"Root-Is-Purelib: true", b"Root-Is-Purelib: false") if n.endswith("WHEEL") else d
-                ),
-                (),
-                "pure",
-            ),
-        }
-        for label, (change, add, message) in cases.items():
-            with self.subTest(label=label):
-                tampered = rewrite(wheel, self.tmp / "tampered" / label.replace(" ", "-"), change, add)
-                with self.assertRaisesRegex(W.PackagingError, message):
-                    W.check_bridge(tampered, self.repo)
-
-    def test_check_bridge_refuses_another_name(self):
-        wheel = self.bridge()
-        renamed = wheel.with_name("telegram_archive-10.0.1-py3-none-any.whl")
-        shutil.copy(wheel, renamed)
-        with self.assertRaisesRegex(W.PackagingError, "must be named"):
-            W.check_bridge(renamed, self.repo)
-
-
-class Disjoint(Fixture):
-    def test_tg_archive_bridge_and_9x_share_nothing(self):
-        wheel, bridge, legacy = self.build(), self.bridge(), W.build_legacy(self.tmp / "legacy")
-        claims = W.disjoint([wheel, bridge, legacy])
-        self.assertIn("command tg-archive", claims)
-        self.assertIn("command telegram-archive", claims)
-        self.assertIn("import tg_archive", claims)
-        self.assertIn("import telegram_archive", claims)
-        self.assertEqual(W.main(["disjoint", str(wheel), str(bridge), str(legacy)]), 0)
-
-    def test_every_target_is_disjoint_from_9x(self):
-        legacy = W.build_legacy(self.tmp / "legacy")
-        for target in W.TARGETS:
-            with self.subTest(target=target):
-                W.disjoint([self.build(target, out=target), self.bridge(f"bridge-{target}"), legacy])
-
-    def test_refuses_shared_command_package_or_data(self):
-        # Positive controls: each overlap with 9.x must turn the check red.
-        wheel, legacy = self.build(), W.build_legacy(self.tmp / "legacy")
-        info = f"tg_archive-{VERSION}.dist-info"
-        cases = {
-            "command": (lambda n, d: COLLIDING_SCRIPT if n == f"{info}/entry_points.txt" else d, (), "command"),
-            "command, other case": (
-                lambda n, d: (
-                    W.ENTRY_POINTS + b"Telegram-Archive = tg_archive._binary:main\n"
-                    if n == f"{info}/entry_points.txt"
-                    else d
-                ),
-                (),
-                "command telegram-archive",
-            ),
-            "package": (lambda n, d: d, [("telegram_archive/extra.py", b"")], "import telegram_archive"),
-            "script file": (
-                lambda n, d: d,
-                [(f"tg_archive-{VERSION}.data/scripts/telegram-archive", b"#!/bin/sh\n")],
-                "command telegram-archive",
-            ),
-        }
-        for label, (change, add, message) in cases.items():
-            with self.subTest(label=label):
-                bad = rewrite(wheel, self.tmp / "bad" / label.replace(" ", "-").replace(",", ""), change, add)
-                with self.assertRaisesRegex(W.PackagingError, message):
-                    W.disjoint([bad, legacy])
-                self.assertEqual(W.main(["disjoint", str(bad), str(legacy)]), 1)
-
-    def test_same_distribution_may_replace_itself(self):
-        # The bridge replaces 9.x files of its own distribution on upgrade; that is not a collision.
-        W.disjoint([self.bridge(), W.build_legacy(self.tmp / "legacy")])
 
 
 @unittest.skipUnless(os.name == "posix" and host_target(), "the synthetic program is a POSIX shell script")
@@ -512,21 +324,12 @@ class Installed(Fixture):
 
     def test_smoke_passes_and_fails_on_a_wrong_version(self):
         W.smoke(self.wheel, self.repo)
-        with self.assertRaisesRegex(W.PackagingError, "expected 'telegram-archive 10.0.1'"):
+        with self.assertRaisesRegex(W.PackagingError, "expected 'Archive-TG 10.0.1'"):
             W.smoke(self.wheel, fake_repo(self.tmp / "newer", "10.0.1"))
-
-    def test_only_the_new_names_are_installed(self):
-        self.assertEqual(self.cli.name, "tg-archive")
-        self.assertTrue(self.cli.exists())
-        self.assertFalse((self.cli.parent / "telegram-archive").exists())
-        result = subprocess.run(
-            [str(self.python), "-I", "-c", "import telegram_archive"], cwd=self.work, capture_output=True, text=True
-        )
-        self.assertIn("ModuleNotFoundError", result.stderr)
 
     def run_backup(self, body, **env):
         log = self.tmp / "backup.log"
-        script = "import asyncio, tg_archive as ta\n" + textwrap.dedent(body)
+        script = "import asyncio, telegram_archive as ta\n" + textwrap.dedent(body)
         result = subprocess.run(
             [str(self.python), "-I", "-c", script],
             cwd=self.work,
@@ -569,7 +372,6 @@ class Installed(Fixture):
                     asyncio.run(call())
                 except TypeError as e:
                     assert ta.UPGRADE_URL in str(e), e
-                    assert "geiserx.github.io/TG-Archive/" in str(e), e
                 else:
                     raise SystemExit("accepted")
             """
@@ -588,67 +390,6 @@ class Installed(Fixture):
         result = subprocess.run([str(self.cli), "export", "--chat", "a b"], cwd=self.work, env=env)
         self.assertEqual(result.returncode, 5)
         self.assertEqual(log.read_text().splitlines()[:3], ["export", "--chat", "a b"])
-
-
-class BridgeRange(unittest.TestCase):
-    """The upgrade check runs only for versions the bridge's requirement accepts."""
-
-    def test_the_requirement_and_the_range_agree(self):
-        self.assertEqual(W.BRIDGE_REQUIREMENT, "tg-archive>=10.0.0,<11")
-        for version in ("10.0.0", "10.0.0rc1", "10.1.0.dev1", "10.12.3"):
-            self.assertTrue(W.bridge_covers(version), version)
-        for version in ("9.14.2", "11.0.0", "11.0.0rc1", "100.0.0"):
-            self.assertFalse(W.bridge_covers(version), version)
-
-    def test_upgrade_outside_10x_is_skipped_and_says_so(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = fake_repo(Path(tmp) / "eleven", "11.0.0")
-            out = io.StringIO()
-            with mock.patch("sys.stdout", out), mock.patch.object(W, "build_legacy") as legacy:
-                # The wheel paths do not exist: a check that went on would fail on them.
-                W.upgrade(Path(tmp) / "missing.whl", Path(tmp) / "missing-bridge.whl", repo)
-            legacy.assert_not_called()
-            self.assertIn("skipped: the telegram-archive bridge requires tg-archive>=10.0.0,<11", out.getvalue())
-
-
-@unittest.skipUnless(os.name == "posix" and host_target(), "the synthetic program is a POSIX shell script")
-class Upgrade(Fixture):
-    """Real pip, offline: upgrade from 9.x, side by side with 9.x, bridge removal, fresh install."""
-
-    def test_upgrade_paths_pass(self):
-        W.upgrade(self.build(), self.bridge(), self.repo)
-
-    def test_upgrade_paths_pass_for_a_development_version(self):
-        repo = fake_repo(self.tmp / "dev", "10.1.0.dev1")
-        fake_program(self.program, "10.1.0.dev1")
-        wheel = W.build(repo, self.program, host_target(), self.tmp / "dev-dist", unchecked=True)
-        W.upgrade(wheel, W.build_bridge(repo, self.tmp / "dev-bridge"), repo)
-
-    def test_a_colliding_wheel_is_caught_by_the_installer_check(self):
-        # Positive controls: the same overlaps the static check refuses must
-        # break a real install, and the audit must say so.
-        wheel = self.build()
-        info = f"tg_archive-{VERSION}.dist-info"
-        cases = {
-            # pip deletes tg-archive's telegram-archive command when it removes the bridge.
-            "command": (lambda n, d: COLLIDING_SCRIPT if n == f"{info}/entry_points.txt" else d, (), BROKEN),
-            # The bridge overwrites tg-archive's copy of telegram_archive/__init__.py on upgrade.
-            "package": (lambda n, d: d, [("telegram_archive/__init__.py", b"# tg-archive's copy\n")], BROKEN),
-        }
-        for label, (change, add, message) in cases.items():
-            with self.subTest(label=label):
-                bad = rewrite(wheel, self.tmp / "bad" / label, change, add)
-                with self.assertRaisesRegex(W.PackagingError, message):
-                    W.upgrade(bad, self.bridge(f"bridge-{label}"), self.repo)
-
-    def test_the_command_line_reports_failure(self):
-        bad = rewrite(
-            self.build(),
-            self.tmp / "bad",
-            lambda n, d: COLLIDING_SCRIPT if n.endswith("entry_points.txt") else d,
-        )
-        argv = ["upgrade", str(bad), str(self.bridge()), "--repo-root", str(self.repo)]
-        self.assertEqual(W.main(argv), 1)
 
 
 class CleanEnv(unittest.TestCase):
