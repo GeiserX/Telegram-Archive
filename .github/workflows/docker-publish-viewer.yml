@@ -36,7 +36,7 @@ on:
         type: string
 
 env:
-  DOCKER_IMAGE: drumsergio/tg-archive-viewer
+  DOCKER_IMAGE: drumsergio/archive-tg-viewer
   LEGACY_DOCKER_IMAGE: drumsergio/telegram-archive-viewer
 
 jobs:

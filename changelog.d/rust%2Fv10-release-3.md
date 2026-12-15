@@ -1,1 +1,0 @@
-- Docs: pip installs run `tg-archive migrate`, the QR login starts with `auth --qr`, and the Open and Show in folder commands pass file paths through `TA_OPEN_PATH`, `TA_OPEN_DIR` and `TA_OPEN_FILENAME`.

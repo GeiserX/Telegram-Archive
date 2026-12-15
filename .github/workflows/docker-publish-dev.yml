@@ -11,8 +11,8 @@ on:
         default: false
 
 env:
-  DOCKER_IMAGE: drumsergio/tg-archive
-  DOCKER_IMAGE_VIEWER: drumsergio/tg-archive-viewer
+  DOCKER_IMAGE: drumsergio/archive-tg
+  DOCKER_IMAGE_VIEWER: drumsergio/archive-tg-viewer
   LEGACY_DOCKER_IMAGE: drumsergio/telegram-archive
   LEGACY_DOCKER_IMAGE_VIEWER: drumsergio/telegram-archive-viewer
 

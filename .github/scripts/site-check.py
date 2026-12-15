@@ -34,7 +34,7 @@ Exit 1 on any of these, each printed as one ERROR line:
     `<textarea/>` counts as unclosed: HTML ignores that slash), or any
     <plaintext>, in a page's article outside inline SVG and MathML: a browser's HTML parser
     treats everything after it as text, so the rest of the page disappears (Markdown passes
-    `<title>` written in prose through as a real tag; TG Archive shipped that way);
+    `<title>` written in prose through as a real tag; Archive-TG shipped that way);
   - a "Copy as Markdown" button (data-md-copy-url) whose Markdown copy does not exist in the
     site: the llmstxt plugin writes the copies, and only for pages its `sections` globs match.
   - a link that cannot be resolved to a file (a %00 in its path): an error, not a traceback;

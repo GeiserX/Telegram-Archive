@@ -165,4 +165,4 @@ When the viewer runs natively with `uvicorn` and the proxy runs on the same host
 
 ## Reporting a vulnerability
 
-Do not open a public issue. Follow the steps in [SECURITY.md](https://github.com/GeiserX/TG-Archive/blob/main/SECURITY.md).
+Do not open a public issue. Follow the steps in [SECURITY.md](https://github.com/GeiserX/Archive-TG/blob/main/SECURITY.md).

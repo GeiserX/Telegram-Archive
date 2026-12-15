@@ -2,7 +2,7 @@
 
 > **Decided 2026-10-01: `1C 2A 3B 4C 5C 6A 7C 8.1B 8.2A 8.3A 8.4C 8.5A 9C 10C`.** Everything targets 9.0. 7C drops the flat `message_versions` list from both exports in 9.0 instead of deprecating it first. 3B extends the backfill command the location and contact work adds, so the archive has one command that reads messages again from Telegram. 8.2, 8.3 and 8.5 keep today's behaviour.
 
-The fix lanes merged as [#517](https://github.com/GeiserX/TG-Archive/pull/517) to [#522](https://github.com/GeiserX/TG-Archive/pull/522) left decisions only the owner can make. This page lists them, each with what happens today, the options and a recommendation. Ten questions remain after checking each candidate against the code on `main`. [Dropped candidates](#dropped) lists the ones the code or the roadmap already answers.
+The fix lanes merged as [#517](https://github.com/GeiserX/Archive-TG/pull/517) to [#522](https://github.com/GeiserX/Archive-TG/pull/522) left decisions only the owner can make. This page lists them, each with what happens today, the options and a recommendation. Ten questions remain after checking each candidate against the code on `main`. [Dropped candidates](#dropped) lists the ones the code or the roadmap already answers.
 
 The pictures are the real viewer on the demo archive, with a small script per option that puts a demo message in the state the question is about. [How the pictures were made](#how-the-pictures-were-made) has the commands.
 
@@ -91,7 +91,7 @@ In the pictures, "That first one looks like a postcard" had its edit time moved 
 
 ## 4. Reaction history is overwritten
 
-**Today.** `reconcile_reactions` keeps one row per emoji. When a count drops without reaching zero, say from 7 to 5, it writes the new count over the old one. When a taken-back emoji comes back, it clears `removed_at` on the same row. Both earlier states are lost, against the archive principle. Bead `Telegram-Archive-50y` tracks it. The viewer's list of reactions taken back shows only emojis that went to zero and stayed there.
+**Today.** `reconcile_reactions` keeps one row per emoji. When a count drops without reaching zero, say from 7 to 5, it writes the new count over the old one. When a taken-back emoji comes back, it clears `removed_at` on the same row. Both earlier states are lost, against the archive principle. Bead `Archive-TG-50y` tracks it. The viewer's list of reactions taken back shows only emojis that went to zero and stayed there.
 
 In the pictures, seven hearts dropped to five, and the surprised face was taken back and given again.
 

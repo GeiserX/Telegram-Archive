@@ -252,7 +252,7 @@ class CommandSurface(Case):
     def test_version_and_docs_need_no_settings(self):
         result = self.run_cli(["--version"], {"PATH": "/usr/bin:/bin"})
         self.assertEqual(result.code, 0, result.err)
-        self.assertTrue(result.out.startswith("telegram-archive "))
+        self.assertTrue(result.out.startswith("Archive-TG "))
         clean = self.run_cli(["config", "docs"], self.base)
         broken = self.run_cli(["config", "docs"], dict(self.base, BATCH_SIZE="broken", CHAT_IDS="abc"))
         self.assertEqual(clean.code, 0, clean.err)
@@ -294,7 +294,7 @@ class CommandSurface(Case):
         for args in (["--help"], ["check", "--help"], ["help"]):
             result = self.config(args, self.backup_env())
             self.assertEqual(result.code, 0, f"{args}: {result.text}")
-            self.assertIn("usage: telegram-archive config", result.out)
+            self.assertIn("usage: archive-tg config", result.out)
 
 
 class CheckExitCodes(Case):
@@ -1234,7 +1234,7 @@ class LegacyCommands(Case):
                 self.assertIn("ALLOW_ANONYMOUS_VIEWER", result.err)
                 self.assertNotIn("198.51.100.7", result.err)
         version = self.entry("start-viewer.sh", ["--version"], self.viewer_env())
-        self.assertTrue(version.out.startswith("telegram-archive "), version.text)
+        self.assertTrue(version.out.startswith("Archive-TG "), version.text)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# Telegram Archive viewer
+# Archive-TG viewer
 
 The Rust executable serves the existing web interface, static files, service worker, API and WebSocket. It shares a database connection pool across health checks and route handlers. The Python release remains the default.
 

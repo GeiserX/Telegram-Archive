@@ -1,6 +1,6 @@
 # ta-db
 
-SQLx storage and schema management for Telegram Archive 9.14.2 (Alembic head
+SQLx storage and schema management for Archive-TG 9.14.2 (Alembic head
 `044`). The library has no Python runtime dependency.
 
 ```rust,no_run

@@ -18,7 +18,7 @@ refuse() {
     exit 2
 }
 
-viewer_refusal="This image runs the backup. Run the viewer and its config commands from the tg-archive-viewer image."
+viewer_refusal="This image runs the backup. Run the viewer and its config commands from the archive-tg-viewer image."
 
 unsupported_python() {
     refuse "Unsupported Python command. This image has no Python. Use telegram-archive <command>, or python -m telegram_archive <command>."
@@ -103,7 +103,7 @@ case "${1:-}" in
         else
             refuse "Unsupported Alembic command. Use telegram-archive migrate to upgrade the database schema."
         fi ;;
-    telegram-archive) shift ;;
+    archive-tg|telegram-archive) shift ;;
 esac
 
 # The viewer faces the internet, so it never runs next to the Telegram sessions.
