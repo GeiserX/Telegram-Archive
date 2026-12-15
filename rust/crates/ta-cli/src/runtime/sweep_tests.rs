@@ -14,19 +14,23 @@ struct Fake {
 impl Drop for Fake {
     fn drop(&mut self) {
         if !self.shut {
+            // A panic that drops several clients poisons the log after the first.
             self.log
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(format!("drop {}", self.index));
         }
     }
 }
 
 /// Account `refuses`, if any, fails to resume. Everything else succeeds.
+/// With `reports`, each sweep writes a line to the process stderr through the
+/// shared helper, as the media sweep and a first-start import do.
 #[derive(Default)]
 struct Recorder {
     log: Log,
     refuses: Option<usize>,
+    reports: bool,
 }
 
 impl Recorder {
@@ -61,8 +65,11 @@ impl Sweeps for Recorder {
     async fn sweep(
         &self,
         client: &Fake,
-        _: usize,
+        index: usize,
     ) -> Result<ta_capture::Report, ta_capture::CaptureError> {
+        if self.reports {
+            ta_say::err!("Account {index}: a media file was skipped.");
+        }
         Ok(ta_capture::Report {
             account_id: i32::try_from(client.index).unwrap(),
             ..Default::default()
@@ -113,6 +120,71 @@ async fn a_closed_stdout_after_the_first_sweep_shuts_down_every_held_client() {
     let result = sweep_with(&sweeps, &[1, 2, 3], Some(5), &mut Closed, &mut Vec::new()).await;
     assert!(result.is_err());
     assert_eq!(sweeps.log(), ["shutdown 1", "shutdown 2", "shutdown 3"]);
+}
+
+const CHILD: &str = "TA_SWEEP_CLOSED_STDERR_CHILD";
+const NAME: &str =
+    "runtime::sweep_tests::a_sweep_that_reports_to_a_closed_stderr_shuts_down_every_held_client";
+
+/// Each account's sweep reports a line to a stderr nobody reads. Every held
+/// client must still be shut down, not dropped.
+#[cfg(unix)]
+#[test]
+fn a_sweep_that_reports_to_a_closed_stderr_shuts_down_every_held_client() {
+    use std::process::{Command, Stdio};
+    if std::env::var_os(CHILD).is_some() {
+        let sweeps = Recorder {
+            reports: true,
+            ..Default::default()
+        };
+        let run = std::panic::AssertUnwindSafe(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(sweep_with(
+                    &sweeps,
+                    &[1, 2, 3],
+                    Some(5),
+                    &mut Vec::new(),
+                    &mut std::io::sink(),
+                ))
+        });
+        let _ = std::panic::catch_unwind(run);
+        let log = sweeps
+            .log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        ta_say::out!("log {log:?}").unwrap();
+        return;
+    }
+    let child = |stderr: Stdio| {
+        Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .stdin(Stdio::null())
+            .stderr(stderr)
+            .output()
+            .unwrap()
+    };
+    let shut = r#"log ["shutdown 1", "shutdown 2", "shutdown 3"]"#;
+    // Control: with stderr open, the reports are there.
+    let open = child(Stdio::piped());
+    assert!(
+        String::from_utf8_lossy(&open.stderr).contains("Account 3: a media file was skipped."),
+        "{open:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&open.stdout).contains(shut),
+        "{open:?}"
+    );
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let closed = child(writer.into());
+    assert!(
+        String::from_utf8_lossy(&closed.stdout).contains(shut),
+        "{closed:?}"
+    );
 }
 
 /// With no account to hold, a chat the archive lacks stops the run at the
