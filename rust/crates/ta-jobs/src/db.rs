@@ -93,7 +93,7 @@ impl Tx {
              VALUES ($1,$2,'queued',$3,$3) ON CONFLICT DO NOTHING RETURNING CAST(id AS BIGINT)",
             account,
             id,
-            now
+            ta_db::Stamp(now)
         );
         Ok(row.map(|(id,)| id))
     }
@@ -104,5 +104,63 @@ impl Tx {
             Self::Pg(tx) => tx.commit().await?,
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tx;
+    use sqlx::SqlitePool;
+    use ta_db::Database;
+
+    // SQLite compares DATETIME as text. 9.x binds its 24-hour cutoff with six
+    // fractional digits, so a request v10 wrote at that same instant must
+    // store six digits too, or `2026-01-01 00:00:00` sorts before
+    // `2026-01-01 00:00:00.000000` and drops out of the count.
+    #[tokio::test]
+    async fn a_request_at_the_cutoff_instant_counts_for_9x() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::connect(&format!("sqlite:///{}/archive.db", dir.path().display()))
+            .await
+            .unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        seed(pool).await;
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0)
+            .unwrap()
+            .naive_utc();
+        let mut tx = Tx::begin(&db).await.unwrap();
+        tx.insert(1, "m", at).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let stored: String =
+            sqlx::query_scalar("SELECT CAST(requested_at AS TEXT) FROM media_transcripts")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, ta_db::Stamp(at).sqlite_text());
+        let counted: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM media_transcripts WHERE requested_at >= $1")
+                .bind(at.format("%F %T%.6f").to_string())
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(counted, 1, "stored {stored}");
+    }
+
+    async fn seed(pool: &SqlitePool) {
+        sqlx::raw_sql(
+            "INSERT OR IGNORE INTO accounts(id) VALUES (1);
+             INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+               VALUES (1,1,'c1_1','private',1);
+             INSERT INTO messages(account_id,id,chat_id,date,is_outgoing,is_pinned)
+               VALUES (1,1,1,'2026-01-01 00:00:00.000000',0,0);
+             INSERT INTO media(account_id,chat_id,message_id,id,type,downloaded)
+               VALUES (1,1,1,'m','voice',1);",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
     }
 }

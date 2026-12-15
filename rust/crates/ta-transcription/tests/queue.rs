@@ -25,7 +25,7 @@ struct Rows {
     applied: HashSet<String>,
     skipped: Vec<String>,
     limits: Vec<usize>,
-    reject_hash: Option<String>,
+    reject: Option<String>,
     copied: Vec<(i64, i64)>,
 }
 #[async_trait]
@@ -38,7 +38,7 @@ impl Store for Memory {
         outcome: &Outcome,
     ) -> Result<Vec<i64>, Self::Error> {
         let mut db = self.rows.lock().unwrap();
-        if db.reject_hash.as_deref() == Some(hash) {
+        if db.reject.as_deref() == Some(hash) {
             return Err("write failed");
         }
         if id.is_some_and(|j| db.applied.contains(j)) {
@@ -60,6 +60,28 @@ impl Store for Memory {
         if !ids.is_empty()
             && let Some(id) = id
         {
+            db.applied.insert(id.to_owned());
+        }
+        for row in &ids {
+            db.outcomes.insert(*row, outcome.clone());
+        }
+        Ok(ids)
+    }
+    async fn fill_job(&self, id: &str, outcome: &Outcome) -> Result<Vec<i64>, Self::Error> {
+        let mut db = self.rows.lock().unwrap();
+        if db.reject.as_deref() == Some(id) {
+            return Err("write failed");
+        }
+        if db.applied.contains(id) {
+            return Ok(vec![]);
+        }
+        let ids: Vec<_> = db
+            .jobs
+            .iter()
+            .filter(|j| j.job_id == id && !db.outcomes.contains_key(&j.row_id))
+            .map(|j| j.row_id)
+            .collect();
+        if !ids.is_empty() {
             db.applied.insert(id.to_owned());
         }
         for row in &ids {
@@ -211,7 +233,10 @@ async fn feed_replays_only_unstored_rows_and_follows_local_result_route() {
             .await
             .unwrap();
     }
-    q.rows.lock().unwrap().reject_hash = Some("h2".into());
+    for (row, job) in [(1, "job/a"), (2, "job/a"), (3, "b")] {
+        q.attach(row, job, OpenStatus::Running).await.unwrap();
+    }
+    q.rows.lock().unwrap().reject = Some("b".into());
     let page = json!({"events":[{"type":"other"},{"type":"transcription.completed","data":{"deleted":true,"job_id":"gone"}},
         {"type":"transcription.completed","data":{"job_id":"job/a","metadata":{"content_hash":"h1"},"result_url":"https://ignored.invalid"}},
         {"type":"transcription.cancelled","data":{"job_id":"b","metadata":{"content_hash":"h2"}},"cursor":8}]});
@@ -239,7 +264,7 @@ async fn feed_replays_only_unstored_rows_and_follows_local_result_route() {
         Err(ReconcileError::Store("write failed"))
     ));
     assert_eq!(q.cursor().await.unwrap(), None);
-    q.rows.lock().unwrap().reject_hash = None;
+    q.rows.lock().unwrap().reject = None;
     q.enqueue(2, &q.media[0], &c.identity(&akou()))
         .await
         .unwrap();
@@ -577,7 +602,7 @@ async fn configured_akou_never_sends_to_sync_server() {
 }
 
 #[tokio::test]
-async fn signed_callback_and_replay_fill_only_open_twins() {
+async fn signed_callback_fills_only_rows_holding_its_job() {
     let s = MockServer::start().await;
     let c = client(&s, json!({}));
     let (_file, q) = fixture(3);
@@ -591,6 +616,8 @@ async fn signed_callback_and_replay_fill_only_open_twins() {
         .await
         .unwrap();
     let key = WebhookKey::parse("whsec_c3ludGhldGlj").unwrap();
+    // Rows 1 and 2 share the audio but hold no job: they may be later
+    // attempts. A jobless delivery and another job's outcome leave them open.
     let raw=br#"{"type":"transcription.completed","data":{"text":"ok","metadata":{"content_hash":"h"}}}"#;
     let data = key
         .callback(
@@ -602,16 +629,31 @@ async fn signed_callback_and_replay_fill_only_open_twins() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(
-        apply_job_outcome(&q, &data, Some("3")).await.unwrap(),
-        [1, 2]
-    );
     assert!(
         apply_job_outcome(&q, &data, Some("3"))
             .await
             .unwrap()
             .is_empty()
     );
-    assert_eq!(q.open_jobs(2).await.unwrap()[0].row_id, 3);
+    let mut other = data.clone();
+    other["job_id"] = "earlier-job".into();
+    assert!(
+        apply_job_outcome(&q, &other, Some("3"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut own = data.clone();
+    own["job_id"] = "another-job".into();
+    assert_eq!(apply_job_outcome(&q, &own, Some("3")).await.unwrap(), [3]);
+    assert!(
+        apply_job_outcome(&q, &own, Some("3"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(q.open_jobs(2).await.unwrap().is_empty());
+    let outcomes = q.rows.lock().unwrap().outcomes.len();
+    assert_eq!(outcomes, 1);
     assert!(s.received_requests().await.unwrap().is_empty());
 }

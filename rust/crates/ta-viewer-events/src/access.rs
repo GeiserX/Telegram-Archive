@@ -189,7 +189,7 @@ macro_rules! refresh_on {
                              AND is_revoked=0 AND (expires_at IS NULL OR expires_at>$2)"
                         ))
                         .bind(&$self.user.username)
-                        .bind(ta_clock::now().naive_utc())
+                        .bind(ta_db::Stamp(ta_clock::now().naive_utc()))
                         .fetch_all(&mut *$conn)
                         .await?
                     }

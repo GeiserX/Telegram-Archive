@@ -305,7 +305,7 @@ impl World {
                     .method("POST")
                     .uri(SUB)
                     .body(Body::from(
-                        json!({"endpoint":endpoint,"keys":{"p256dh":"synthetic","auth":"fixture"}})
+                        json!({"endpoint":endpoint,"keys":{"p256dh":P256DH,"auth":AUTH}})
                             .to_string(),
                     ))
                     .unwrap();

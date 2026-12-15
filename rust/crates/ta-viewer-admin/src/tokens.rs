@@ -102,8 +102,8 @@ pub async fn create(admin: Admin, body: Bytes) -> Result {
         .bind(&admin.username)
         .bind(&refs)
         .bind(no_download)
-        .bind(expires_at)
-        .bind(created_at)
+        .bind(expires_at.map(ta_db::Stamp))
+        .bind(ta_db::Stamp(created_at))
         .fetch_one(&mut *tx)
         .await?;
         // The link claims its name: channels left under it must not reach
