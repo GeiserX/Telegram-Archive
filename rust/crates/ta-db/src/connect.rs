@@ -62,14 +62,38 @@ pub async fn connect(url: &str) -> Result<Database> {
     with_timeout(url, timeout.trim().parse().unwrap_or(60.0)).await
 }
 
-pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
+/// What [`with_timeout`] would open, parsed without opening anything.
+pub(crate) enum Target<'a> {
+    Sqlite(&'a str, Box<SqliteConnectOptions>),
+    Postgres(Box<PgConnectOptions>),
+}
+
+pub(crate) fn target(url: &str) -> Result<Target<'_>> {
     let (scheme, rest) = url.split_once(':').ok_or(Error::InvalidUrl)?;
-    let db = match scheme {
-        "sqlite" | "sqlite+aiosqlite" => sqlite(rest, timeout).await,
+    match scheme {
+        "sqlite" | "sqlite+aiosqlite" => {
+            let target = sqlite_target(rest);
+            let path = target.split_once('?').map_or(target, |(path, _)| path);
+            if path.is_empty() {
+                return Err(Error::InvalidUrl);
+            }
+            let options = SqliteConnectOptions::from_str(target).map_err(|_| Error::InvalidUrl)?;
+            Ok(Target::Sqlite(target, Box::new(options)))
+        }
         "postgres" | "postgresql" | "postgresql+asyncpg" | "postgres+asyncpg"
             if rest.starts_with("//") =>
         {
-            let opts = postgres_options(url)?.disable_statement_logging();
+            Ok(Target::Postgres(Box::new(postgres_options(url)?)))
+        }
+        _ => Err(Error::InvalidUrl),
+    }
+}
+
+pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
+    let db = match target(url)? {
+        Target::Sqlite(target, options) => sqlite(target, *options, timeout).await,
+        Target::Postgres(opts) => {
+            let opts = opts.disable_statement_logging();
             PgPoolOptions::new()
                 .max_connections(15)
                 .after_connect(|conn, _| {
@@ -83,7 +107,6 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
                 .map(Database::Postgres)
                 .map_err(|_| Error::Open)
         }
-        _ => Err(Error::InvalidUrl),
     }?;
     match &db {
         Database::Sqlite(pool) => {
@@ -103,14 +126,9 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
     Ok(db)
 }
 
-async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
-    let target = sqlite_target(rest);
+async fn sqlite(target: &str, options: SqliteConnectOptions, timeout: f64) -> Result<Database> {
     let (path, params) = target.split_once('?').unwrap_or((target, ""));
-    if path.is_empty() {
-        return Err(Error::InvalidUrl);
-    }
-    let mut options = SqliteConnectOptions::from_str(target)
-        .map_err(|_| Error::InvalidUrl)?
+    let mut options = options
         .disable_statement_logging()
         .busy_timeout(busy_timeout(timeout))
         .synchronous(SqliteSynchronous::Normal)

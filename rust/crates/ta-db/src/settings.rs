@@ -7,11 +7,20 @@ impl Database {
     /// DATABASE_URL takes priority over DB_TYPE. The config parser has already
     /// resolved DATABASE_PATH, DATABASE_DIR, DB_PATH and BACKUP_PATH in order.
     pub async fn from_config(config: &ta_config::Config) -> Result<Self> {
-        let url = archive_url(&config.database_path, |key| {
-            config.database_option(key).map(str::to_owned)
-        })?;
-        crate::connect::with_timeout(&url, config.database_timeout).await
+        crate::connect::with_timeout(&configured_url(config)?, config.database_timeout).await
     }
+
+    /// Parse the database settings as [`Database::from_config`] does, without
+    /// opening, creating or connecting to anything.
+    pub fn check_config(config: &ta_config::Config) -> Result<()> {
+        crate::connect::target(&configured_url(config)?).map(drop)
+    }
+}
+
+fn configured_url(config: &ta_config::Config) -> Result<String> {
+    archive_url(&config.database_path, |key| {
+        config.database_option(key).map(str::to_owned)
+    })
 }
 
 pub(crate) fn archive_url(file: &Path, get: impl Fn(&str) -> Option<String>) -> Result<String> {

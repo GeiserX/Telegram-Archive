@@ -50,6 +50,12 @@ fn main() -> ExitCode {
         } else {
             Loaded::from_process(role, file.as_deref())
         };
+        if options.first().is_some_and(|v| v == "check")
+            && let Some(config) = loaded.config()
+            && let Err(error) = ta_db::Database::check_config(config)
+        {
+            loaded.report.errors.push(format!("DATABASE_URL: {error}"));
+        }
         if role == Role::Viewer
             && options.first().is_some_and(|v| v == "check")
             && let Some(config) = loaded.config()
