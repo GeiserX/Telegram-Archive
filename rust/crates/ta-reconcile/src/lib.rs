@@ -143,7 +143,12 @@ async fn run(
                 .ok()
                 .and_then(|r| wire::pins(peer, &r))
             {
-                Some(ids) => store.pins(chat, ids).await?,
+                // A rejected replacement leaves this chat's pins and goes on.
+                Some(ids) => {
+                    if store.pins(chat, ids).await.is_err() {
+                        changes.failed_batches += 1;
+                    }
+                }
                 None => changes.failed_batches += 1,
             }
         }
