@@ -469,6 +469,7 @@ const COOKIE: &[(&str, &str)] = &[("cookie", "misc=sample; viewer_auth=current")
 #[tokio::test]
 async fn end_all_validates_first_and_clears_cookie_even_if_audit_fails() {
     let (pool, app) = setup().await;
+    link(&app, "one").await;
     session(&pool, "current", "operator", None).await;
     session(&pool, "other", "reader", None).await;
     session(&pool, "share", "token:one", Some(1)).await;
@@ -1134,6 +1135,36 @@ async fn end_all_keep_current_preserves_legacy_unnamed_channels() {
         left,
         [None, Some(String::new()), Some("operator".to_owned())]
     );
+}
+
+// End-all must never purge push channels under a stale pre-rename share-link
+// username: after a share link is renamed and another principal takes the old
+// name, end-all purges the renamed link's current name and keeps the new
+// owner's channel (even when the stale session is also in LiveSessions).
+#[tokio::test]
+async fn end_all_does_not_purge_stale_renamed_share_name() {
+    let (pool, app) = setup().await;
+    let memory = Arc::new(Memory(std::sync::Mutex::new(vec![(
+        "s1".into(),
+        "token:old".into(),
+    )])));
+    let cache: Arc<dyn LiveSessions> = memory;
+    let app = app.layer(Extension(cache));
+
+    link(&app, "old").await;
+    session(&pool, "s1", "token:old", Some(1)).await;
+    call(&app, "PUT", "tokens/1", json!({"label": "new"}), 200).await;
+    assert!(owners(&pool).await.is_empty());
+
+    // Another principal takes the old name and subscribes, while token 1
+    // subscribes under its current name.
+    link(&app, "old").await;
+    channel(&pool, Some("token:old")).await;
+    channel(&pool, Some("token:new")).await;
+
+    let (_, response) = send(&app, "POST", END, "", &[], 200).await;
+    assert_eq!(response["ended"], 1);
+    assert_eq!(owners(&pool).await, ["token:old"]);
 }
 
 // Creating an inactive viewer claims nothing in push_owner, so existing

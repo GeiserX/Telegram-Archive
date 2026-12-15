@@ -125,9 +125,28 @@ pub async fn end_all(
         keep: candidate.map(|key| (key, admin.username.as_str())),
     };
     let mut ended = admin.cached(target);
-    let (deleted, purged, kept): (Vec<(String, String)>, HashSet<String>, bool) =
-        with_pool!(admin.db, pool, {
-            let mut tx = pool.begin().await?;
+    macro_rules! run_end_all {
+        ($tx:expr) => {{
+            let mut tx = $tx;
+            // Lock matching share links in ascending id order before deleting
+            // viewer_sessions so concurrent token updates/deletes take locks
+            // in the same order, and so stale pre-rename sessions purge only
+            // their link's current name.
+            let token_ids: Vec<i32> = sqlx::query_scalar(
+                "SELECT DISTINCT source_token_id FROM viewer_sessions
+                 WHERE ($1 IS NULL OR token <> $1 OR username <> $2)
+                   AND role = 'token' AND source_token_id IS NOT NULL
+                 ORDER BY source_token_id",
+            )
+            .bind(candidate)
+            .bind(&admin.username)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut link_names: HashMap<i32, Option<String>> = HashMap::new();
+            for id in token_ids {
+                let current = ta_db::share_link_name(&mut *tx, id.into()).await?;
+                link_names.insert(id, current);
+            }
             let deleted: Vec<(String, String, String, Option<i32>)> = sqlx::query_as(
                 "DELETE FROM viewer_sessions
                 WHERE $1 IS NULL OR token <> $1 OR username <> $2
@@ -154,18 +173,25 @@ pub async fn end_all(
                 }
                 None => false,
             };
-            let mut owners: HashSet<String> = ended.values().cloned().collect();
+            let deleted_keys: HashSet<String> = deleted
+                .iter()
+                .map(|(token, _, _, _)| token.clone())
+                .collect();
+            // Include only cache-only sessions from the pre-tx snapshot; any
+            // persisted session is resolved from viewer_sessions/viewer_tokens
+            // below so a stale cached username never purges another owner.
+            let mut owners: HashSet<String> = ended
+                .iter()
+                .filter(|(key, _)| !deleted_keys.contains(*key))
+                .map(|(_, name)| name.clone())
+                .collect();
             for (_, name, role, source_id) in &deleted {
                 if role == "token" {
                     if let Some(id) = source_id {
-                        let current: Option<String> = sqlx::query_scalar(concat!(
-                            "SELECT ",
-                            ta_db::share_name!(),
-                            " FROM viewer_tokens WHERE id = $1"
-                        ))
-                        .bind(*id)
-                        .fetch_optional(&mut *tx)
-                        .await?;
+                        let current = match link_names.get(id) {
+                            Some(name) => name.clone(),
+                            None => ta_db::share_link_name(&mut *tx, (*id).into()).await?,
+                        };
                         owners.extend(current);
                     }
                 } else {
@@ -183,22 +209,40 @@ pub async fn end_all(
                 .into_iter()
                 .map(|(token, name, _, _)| (token, name))
                 .collect();
-            (deleted, owners, kept)
-        });
+            (deleted, deleted_keys, owners, kept)
+        }};
+    }
+    let (deleted, deleted_keys, purged, kept): (
+        Vec<(String, String)>,
+        HashSet<String>,
+        HashSet<String>,
+        bool,
+    ) = match &admin.db {
+        Database::Sqlite(pool) => run_end_all!(pool.begin_with("BEGIN IMMEDIATE").await?),
+        Database::Postgres(pool) => run_end_all!(pool.begin().await?),
+    };
     ended.extend(deleted);
-    let ended = admin.end_cached(target, ended);
+    let revoked_cache = admin
+        .live
+        .as_ref()
+        .map(|live| live.revoke(target))
+        .unwrap_or_default();
     // A session that lived only in memory and began after the snapshot was
     // ended too, but its owner's channels were not in the transaction.
-    // Remove them now; an error here still reports the failure.
-    let late: Vec<&str> = ended
-        .values()
-        .filter(|name| !purged.contains(*name))
-        .map(String::as_str)
+    // Never include persisted sessions here: their owners were already
+    // resolved and purged inside the transaction above.
+    let late: Vec<String> = revoked_cache
+        .iter()
+        .filter(|(key, name)| !deleted_keys.contains(key) && !purged.contains(name))
+        .map(|(_, name)| name.clone())
         .collect();
+    for (key, username) in revoked_cache {
+        ended.entry(key).or_insert(username);
+    }
     if !late.is_empty() {
         with_pool!(admin.db, pool, {
             let mut tx = pool.begin().await?;
-            ta_db::purge_channels_many(&mut *tx, late).await?;
+            ta_db::purge_channels_many(&mut *tx, &late).await?;
             tx.commit().await?;
         });
     }
