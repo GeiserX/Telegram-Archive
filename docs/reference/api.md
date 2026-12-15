@@ -533,7 +533,7 @@ The ZIP holds one folder, `ChatExport_<chat name>/`, laid out the way Telegram D
 
 | Path | Content |
 |------|---------|
-| `index.html` | The chat, the filters, the export time in UTC, the TG Archive version, the media options, the count of files left out by reason, and a link to each page with its first and last day. |
+| `index.html` | The chat, the filters, the export time in UTC, the Archive-TG version, the media options, the count of files left out by reason, and a link to each page with its first and last day. |
 | `messages.html`, `messages2.html`, … | The messages, oldest first. A page ends after 1000 messages or 40 players. |
 | `css/style.css` | The one stylesheet, light or dark from the system setting. |
 | `photos/` | `photo` |

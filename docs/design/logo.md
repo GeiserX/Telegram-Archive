@@ -121,7 +121,7 @@ In this repository:
 - A small-size drawing of the mark with a heavier outline, for the favicon
 - `docs/stylesheets/theme.css`, if the accent changes to teal
 
-In TG-Archive-iOS:
+In Archive-TG-iOS:
 
 - `AppIcon.png`, `docs/images/banner.svg` and `docs/images/social-preview.png`
 - The App Store subtitle. The rejection names it too: it holds the name of this project, which contains "Telegram". A subtitle with no brand in it, for example "Read your self-hosted backup", removes that.

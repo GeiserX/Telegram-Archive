@@ -1,15 +1,15 @@
-# Contributing to TG Archive
+# Contributing to Archive-TG
 
-Thank you for considering contributing to TG Archive!
+Thank you for considering contributing to Archive-TG!
 
 ## Quick Start
 
 1. Fork the repository
-2. Clone your fork. Use your fork's own URL and folder name: a fork made before the rename may still be called `Telegram-Archive`.
+2. Clone your fork. Use your fork's own URL and folder name: a fork made before the rename may still be called `Archive-TG`.
 
    ```bash
-   git clone https://github.com/YOUR_USERNAME/TG-Archive.git
-   cd TG-Archive
+   git clone https://github.com/YOUR_USERNAME/Archive-TG.git
+   cd Archive-TG
    ```
 
 3. Install dependencies:
@@ -171,7 +171,7 @@ src/                    # Old package name, kept for Docker compose files; not i
 
 ## Reporting Bugs
 
-Please use the [GitHub issue tracker](https://github.com/GeiserX/TG-Archive/issues) with the bug report template. Include:
+Please use the [GitHub issue tracker](https://github.com/GeiserX/Archive-TG/issues) with the bug report template. Include:
 
 - Clear description
 - Steps to reproduce

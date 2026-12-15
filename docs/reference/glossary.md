@@ -8,7 +8,7 @@ With `ALLOW_ANONYMOUS_VIEWER=true` and no other login method set, every visitor 
 
 ## The archive
 
-The saved data: the media folder and session files under the data directory, plus the database, which is a file in that directory on SQLite and a separate PostgreSQL volume otherwise. The backup writes it and the viewer reads it. The product itself is called TG Archive. See [Backing up the archive](../operations/backup-and-restore.md#where-everything-lives).
+The saved data: the media folder and session files under the data directory, plus the database, which is a file in that directory on SQLite and a separate PostgreSQL volume otherwise. The backup writes it and the viewer reads it. The product itself is called Archive-TG. See [Backing up the archive](../operations/backup-and-restore.md#where-everything-lives).
 
 ## Archive status
 
