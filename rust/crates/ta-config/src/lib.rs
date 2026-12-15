@@ -137,13 +137,48 @@ impl fmt::Debug for Config {
 // An empty name is refused too: 9.x then used `<dir>/.session`, which no
 // store path can sit beside.
 pub(crate) const FILE_NAME: &str = "must end in a file name";
+
+/// Join a session name to its folder as Python's `os.path.join` does. On
+/// Windows, `Path::join` replaces the folder with a drive-relative name such
+/// as `C:work`, while Python keeps a folder on the same drive.
+pub(crate) fn session_join(dir: &Path, name: &str) -> PathBuf {
+    if cfg!(windows)
+        && let Some(joined) = dir.to_str().and_then(|dir| join_same_drive(dir, name))
+    {
+        return PathBuf::from(joined);
+    }
+    dir.join(name)
+}
+
+/// `ntpath.join(dir, name)` when `name` is relative to the drive of `dir`.
+/// Returns `None` for every other case, where `Path::join` already agrees.
+/// Pure string logic, so it is tested on every platform.
+pub(crate) fn join_same_drive(dir: &str, name: &str) -> Option<String> {
+    fn drive(path: &str) -> Option<&str> {
+        let bytes = path.as_bytes();
+        (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':').then(|| &path[..2])
+    }
+    let name_drive = drive(name)?;
+    let rest = &name[2..];
+    if rest.starts_with(['\\', '/']) || !drive(dir)?.eq_ignore_ascii_case(name_drive) {
+        return None;
+    }
+    // Python keeps the drive letter as the name writes it.
+    let mut joined = format!("{name_drive}{}", &dir[2..]);
+    if joined.len() > 2 && !joined.ends_with(['\\', '/']) {
+        joined.push('\\');
+    }
+    joined.push_str(rest);
+    Some(joined)
+}
+
 pub(crate) const LOCK_NAME: &str = "must not name the session lock file .tg-archive.lock";
 
 /// Why `name` cannot name a session store in `dir`, if it cannot. Judge the
 /// joined path, not the name, so a drive prefix or separator in the name
 /// cannot hide what the store path really ends in.
 pub(crate) fn session_name_problem(dir: &Path, name: &str) -> Option<&'static str> {
-    store_name_problem(&dir.join(name).to_string_lossy(), cfg!(windows))
+    store_name_problem(&session_join(dir, name).to_string_lossy(), cfg!(windows))
 }
 
 /// The rule on a joined store path, read with Windows rules when `windows`
@@ -305,7 +340,7 @@ impl Config {
             api_hash: env.get("TELEGRAM_API_HASH").map(str::to_owned),
             phone: env.get("TELEGRAM_PHONE").map(str::to_owned),
             label: "default".into(),
-            session_path: session_dir.join(&session_name),
+            session_path: session_join(&session_dir, &session_name),
             session_name,
             filters,
         };
@@ -633,6 +668,46 @@ fn windows_drive_len(path: &str) -> usize {
 }
 
 #[cfg(test)]
+mod join_tests {
+    use super::join_same_drive;
+
+    // Expected values are Python's `ntpath.join(dir, name)`.
+    #[test]
+    fn a_drive_relative_session_name_stays_in_its_folder_as_in_python() {
+        for (dir, name, python) in [
+            (r"C:\data\session", "C:work", r"C:\data\session\work"),
+            (r"C:\data\session", "c:work", r"c:\data\session\work"),
+            (r"c:\data\session", "C:work", r"C:\data\session\work"),
+            (r"C:\data\session\", "C:work", r"C:\data\session\work"),
+            (r"C:\", "C:work", r"C:\work"),
+            ("C:/data/session", "C:work", r"C:/data/session\work"),
+            (
+                r"C:\data\session",
+                r"C:sub\work",
+                r"C:\data\session\sub\work",
+            ),
+        ] {
+            assert_eq!(
+                join_same_drive(dir, name).as_deref(),
+                Some(python),
+                "{dir} + {name}"
+            );
+        }
+        // Path::join already matches Python for these.
+        for (dir, name) in [
+            (r"C:\data\session", "D:work"),
+            (r"C:\data\session", r"C:\work"),
+            (r"C:\data\session", "C:/work"),
+            (r"C:\data\session", "work"),
+            (r"\\server\share\s", "C:work"),
+            ("/data/session", "C:work"),
+        ] {
+            assert_eq!(join_same_drive(dir, name), None, "{dir} + {name}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod store_name_tests {
     use super::{FILE_NAME, LOCK_NAME, store_name_problem};
 
@@ -686,5 +761,29 @@ mod store_name_tests {
         ] {
             assert_eq!(store_name_problem(joined, false), problem, "{joined}");
         }
+    }
+
+    // On Windows the session folder joins as Python does, so a drive-relative
+    // name lands inside the folder. The joined path must still be refused.
+    #[test]
+    fn drive_relative_names_are_judged_after_the_same_drive_join() {
+        let dir = r"C:\data\session";
+        for (name, problem) in [
+            ("C:.tg-archive.lock", LOCK_NAME),
+            ("C:.tg-archive.lock.session", LOCK_NAME),
+            ("c:.TG-Archive.LOCK", LOCK_NAME),
+            ("C:", FILE_NAME),
+            ("C:.", FILE_NAME),
+            ("C:..", FILE_NAME),
+        ] {
+            let joined = super::join_same_drive(dir, name).unwrap();
+            assert_eq!(
+                store_name_problem(&joined, true),
+                Some(problem),
+                "{name} -> {joined}"
+            );
+        }
+        let joined = super::join_same_drive(dir, "C:work").unwrap();
+        assert_eq!(store_name_problem(&joined, true), None);
     }
 }
