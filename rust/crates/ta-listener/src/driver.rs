@@ -153,8 +153,9 @@ impl<'a> Listener<'a> {
             }
             .await;
             // Shutdown, failed checkpoint, transport stop or dispatch error.
-            self.drain_reactions(client, &mut window).await?;
-            result
+            // Keep that first error. The drain counts its own failures.
+            let drained = self.drain_reactions(client, &mut window).await;
+            result.and(drained)
         };
         // This future runs concurrently even while the transport is waiting
         // for differences or a file. Dropping it cannot orphan a timer task.
