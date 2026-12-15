@@ -1,5 +1,8 @@
 # Run on Unraid
 
+!!! warning "Existing installations"
+    Before the next update, replace `latest` with `drumsergio/telegram-archive:9` and `drumsergio/telegram-archive-viewer:9` in **Repository**. Switch both to `:10` only when you are ready to [upgrade](#upgrade-and-rollback). Skip the new login below if you have a working 9.x session.
+
 Unraid installs both images from **Community Applications**: `Telegram Archive` is the archiver, `Telegram Archive Viewer` is the web interface. They are separate containers that share one folder on disk.
 
 The templates live in [GeiserX/docker-templates](https://github.com/GeiserX/docker-templates); [the archiver's](https://github.com/GeiserX/docker-templates/blob/main/drumsergio/telegram-archive.xml) and [the viewer's](https://github.com/GeiserX/docker-templates/blob/main/drumsergio/telegram-archive-viewer.xml) are the exact XML that Community Applications shows you.
@@ -44,9 +47,9 @@ docker run -it --rm \
   python -m telegram_archive auth
 ```
 
-The Community Applications templates use the `9` tag. To move to 10.0, follow the [upgrade instructions](../operations/upgrading.md#upgrading-to-100) before changing either image. Existing installations can still point to `latest`. To stay on 9.x, set **Repository** to `drumsergio/telegram-archive:9` for the backup and `drumsergio/telegram-archive-viewer:9` for the viewer before the next update. If you pin a more specific version, use that same version for login.
+Use the same version for login and capture. The example uses the 9.x templates. For a new 10.0 install, use `drumsergio/telegram-archive:10 auth` on the last two lines in place of the 9.x image and Python command. Choose `auth --qr` before starting if you prefer a QR code.
 
-Enter the code it asks for, and your two-step verification password if the account has one. If the code never arrives, type `qr` at the prompt, or run the same command with `--qr` after `auth`, and scan the QR code from your phone. The session file lands in the `session` folder and every later start reuses it. The [login page](telegram-login.md) shows what the prompts look like and what to do when the code never arrives.
+Enter the code and any two-step verification password. Keep the same session folder in the template. After an interrupted 10.0 login, keep existing stores and retry only the affected account with an unused `SESSION_NAME` in both the command and template. See [Telegram login](telegram-login.md#rust-login).
 
 ## 4. Start it
 
@@ -54,7 +57,13 @@ Start the container from the Docker tab. Its log should show the migrations runn
 
 ## 5. Install the viewer
 
-Install `Telegram Archive Viewer` and point **Backups** at the same `/mnt/user/appdata/telegram-archive/backups` folder. The database file sits there, and SQLite writes a journal beside it, so the viewer needs that mount read-write even though it never changes a message. Open it on the port you chose. Set **Username** and **Password**: without them the viewer has no login, and anything on your network can read the whole archive.
+Install `Telegram Archive Viewer` and point **Backups** at the same `/mnt/user/appdata/telegram-archive/backups` folder. The database file sits there, and SQLite writes a journal beside it, so the viewer needs that mount read-write even though it never changes a message. Open it on the port you chose. Set **Username** and **Password**. Without credentials or another login provider, the viewer returns HTTP 503 unless you explicitly enable `ALLOW_ANONYMOUS_VIEWER`.
+
+## Upgrade and rollback
+
+1. On 9.14.2, disable automatic starts and stop both containers. Save the templates, settings and [a verified backup](../operations/backup-and-restore.md) of the session and backups folders and any external database.
+2. Keep the paths and account names. Set both repositories to `:10`. Start the archiver first. It imports the login automatically. Check the migration and accounts before starting the viewer.
+3. To roll back, stop both containers. Restore the saved folders, database and templates with the 9.14.2 images. Start the archiver and then the viewer. To keep a database written by 10.0, [revoke viewer sessions first](../operations/upgrading.md#rollback-100).
 
 ## When something goes wrong
 
