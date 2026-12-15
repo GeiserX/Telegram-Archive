@@ -312,6 +312,6 @@ impl Listener<'_> {
                 _ => {}
             }
         }
-        self.flush(client, pending.iter(), false).await
+        self.flush(client, pending.iter()).await
     }
 }
