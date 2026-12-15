@@ -674,13 +674,61 @@ impl WhitelistSource for Backup<'_> {
     async fn retry(&self, catalog: &mut Catalog, pending: &Ids) {
         // Isolate failures so a bad peer cannot prevent later retries.
         for &id in pending {
-            let _ = direct(*self, catalog, &Ids::from([id])).await;
+            let _ = direct(self, catalog, &Ids::from([id])).await;
         }
     }
 }
 
+/// One peer's own failure: an inaccessible or invalid chat. Flood, transport,
+/// authorization and server errors end the lookup instead.
+fn peer_error(error: &ta_telegram::Error) -> bool {
+    inaccessible(error)
+        || matches!(
+            error,
+            ta_telegram::Error::Rpc {
+                code: 400 | 403 | 406,
+                ..
+            }
+        )
+}
+
+trait DirectSource {
+    async fn peer(&self, id: PeerId) -> ta_telegram::Result<Option<PeerRef>>;
+    async fn peer_dialogs(
+        &self,
+        peers: &[PeerRef],
+    ) -> ta_telegram::Result<e::messages::PeerDialogs>;
+    /// An accessible chat absent from both dialog folders, from its full info.
+    async fn hidden_chat(&self, peer: PeerRef) -> ta_telegram::Result<Option<Dialog>>;
+}
+
+impl DirectSource for Backup<'_> {
+    async fn peer(&self, id: PeerId) -> ta_telegram::Result<Option<PeerRef>> {
+        Backup::peer(self, id).await
+    }
+
+    async fn peer_dialogs(
+        &self,
+        peers: &[PeerRef],
+    ) -> ta_telegram::Result<e::messages::PeerDialogs> {
+        Backup::peer_dialogs(self, peers).await
+    }
+
+    async fn hidden_chat(&self, peer: PeerRef) -> ta_telegram::Result<Option<Dialog>> {
+        let e::messages::ChatFull::Full(full) = self.full_chat(peer).await?;
+        if Some(full.full_chat.id()) != peer.id.bare_id() {
+            return Ok(None);
+        }
+        Ok(Dialog::entity(
+            &e::Peer::from(peer.id),
+            &full.users,
+            &full.chats,
+        ))
+    }
+}
+
 async fn direct(
-    source: Backup<'_>,
+    source: &impl DirectSource,
     catalog: &mut Catalog,
     wanted: &Ids,
 ) -> std::result::Result<(), CaptureError> {
@@ -693,23 +741,58 @@ async fn direct(
         }
     }
     let mut budget = usize::MAX;
+    let mut failed = Ids::new();
     for chunk in refs.chunks(100) {
-        let e::messages::PeerDialogs::Dialogs(r) = match source.peer_dialogs(chunk).await {
-            Ok(r) => r,
-            Err(e) if inaccessible(&e) => continue,
-            Err(e) => return Err(e.into()),
+        // One bad peer fails the whole batch, so ask for each peer on its own.
+        let replies = match source.peer_dialogs(chunk).await {
+            Ok(r) => vec![r],
+            Err(e) if !peer_error(&e) => return Err(e.into()),
+            Err(_) => {
+                let mut replies = vec![];
+                for peer in chunk {
+                    match source.peer_dialogs(std::slice::from_ref(peer)).await {
+                        Ok(r) => replies.push(r),
+                        Err(e) if peer_error(&e) => failed.extend(peer.id.bot_api_dialog_id()),
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                replies
+            }
         };
-        catalog.collect(
-            DialogPage {
-                dialogs: &r.dialogs,
-                messages: &r.messages,
-                users: &r.users,
-                chats: &r.chats,
-            },
-            None,
-            Some(wanted),
-            &mut budget,
-        )?;
+        for reply in &replies {
+            let e::messages::PeerDialogs::Dialogs(r) = reply;
+            catalog.collect(
+                DialogPage {
+                    dialogs: &r.dialogs,
+                    messages: &r.messages,
+                    users: &r.users,
+                    chats: &r.chats,
+                },
+                None,
+                Some(wanted),
+                &mut budget,
+            )?;
+        }
+    }
+    // An accessible supergroup can be absent from both dialog folders.
+    for peer in &refs {
+        let Some(id) = peer.id.bot_api_dialog_id() else {
+            continue;
+        };
+        if id > 0
+            || failed.contains(&id)
+            || !wanted.contains(&id)
+            || catalog.excluded.contains(&id)
+            || catalog.peers.contains_key(&id)
+        {
+            continue;
+        }
+        match source.hidden_chat(*peer).await {
+            Ok(Some(d)) => catalog.insert(id, d),
+            Ok(None) => {}
+            Err(e) if peer_error(&e) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
 }
@@ -731,7 +814,7 @@ pub(crate) async fn discover(
     if config.whitelist_mode() {
         let additions = migrations::additions(config, &catalog.followed);
         let limit = config.base.whitelist_resolve_dialog_limit;
-        direct(source, &mut catalog, &config.chat_ids).await?;
+        direct(&source, &mut catalog, &config.chat_ids).await?;
         if limit > 0 {
             catalog.lookup_followed(&source, &additions).await?;
         }
@@ -771,7 +854,7 @@ pub(crate) async fn discover(
             .filter(|id| !catalog.peers.contains_key(id))
             .copied()
             .collect();
-        direct(source, &mut catalog, &missing).await?;
+        direct(&source, &mut catalog, &missing).await?;
         catalog.primary = includes;
         // A directly resolved include, absent from both lists, is synthetic.
         catalog.direct_admissions = missing
@@ -869,6 +952,115 @@ mod tests {
                 .to_bytes(),
         );
         t::Dialog::from_bytes(&raw).unwrap().into()
+    }
+
+    /// Fails a peer_dialogs batch that holds a bad peer, as Telegram does.
+    #[derive(Default)]
+    struct Direct {
+        bad: HashMap<i64, (i32, &'static str)>,
+        flood: Ids,
+        hidden: Ids,
+        batches: std::cell::RefCell<Vec<usize>>,
+        lookups: std::cell::RefCell<Vec<i64>>,
+    }
+
+    impl DirectSource for Direct {
+        async fn peer(&self, id: PeerId) -> ta_telegram::Result<Option<PeerRef>> {
+            Ok(Some(id.to_ambient_ref()))
+        }
+
+        async fn peer_dialogs(
+            &self,
+            peers: &[PeerRef],
+        ) -> ta_telegram::Result<e::messages::PeerDialogs> {
+            self.batches.borrow_mut().push(peers.len());
+            let ids: Vec<i64> = peers
+                .iter()
+                .filter_map(|p| p.id.bot_api_dialog_id())
+                .collect();
+            if let Some(&(code, name)) = ids.iter().find_map(|id| self.bad.get(id)) {
+                return Err(ta_telegram::Error::Rpc {
+                    code,
+                    name: name.into(),
+                    value: None,
+                });
+            }
+            if ids.iter().any(|id| self.flood.contains(id)) {
+                return Err(ta_telegram::Error::Flood {
+                    seconds: 5,
+                    premium: false,
+                });
+            }
+            let shown: Vec<i64> = ids
+                .into_iter()
+                .filter(|id| !self.hidden.contains(id))
+                .map(|id| -id)
+                .collect();
+            Ok(t::messages::PeerDialogs {
+                dialogs: shown.iter().copied().map(dialog).collect(),
+                messages: vec![],
+                chats: shown.iter().copied().map(chat).collect(),
+                users: vec![],
+                state: t::updates::State {
+                    pts: 0,
+                    qts: 0,
+                    date: 0,
+                    seq: 0,
+                    unread_count: 0,
+                }
+                .into(),
+            }
+            .into())
+        }
+
+        async fn hidden_chat(&self, peer: PeerRef) -> ta_telegram::Result<Option<Dialog>> {
+            let id = peer.id.bot_api_dialog_id().unwrap();
+            self.lookups.borrow_mut().push(id);
+            Ok(self.hidden.contains(&id).then(|| group(-id)))
+        }
+    }
+
+    #[tokio::test]
+    async fn one_bad_peer_costs_only_itself_and_a_hidden_group_still_resolves() {
+        let source = Direct {
+            bad: HashMap::from([
+                (-2, (400, "PEER_ID_INVALID")),
+                (-3, (406, "CHANNEL_PRIVATE")),
+            ]),
+            hidden: Ids::from([-4]),
+            ..Default::default()
+        };
+        let mut catalog = Catalog::default();
+        direct(&source, &mut catalog, &Ids::from([-1, -2, -3, -4]))
+            .await
+            .unwrap();
+        let found: Ids = catalog.peers.keys().copied().collect();
+        assert_eq!(found, Ids::from([-1, -4]));
+        // The failed batch of 4 is retried one peer at a time.
+        assert_eq!(source.batches.take(), [4, 1, 1, 1, 1]);
+        // Only the accessible peer missing from the dialogs gets a full lookup.
+        assert_eq!(source.lookups.take(), [-4]);
+    }
+
+    #[tokio::test]
+    async fn flood_and_server_errors_still_end_the_direct_lookup() {
+        for source in [
+            Direct {
+                flood: Ids::from([-2]),
+                ..Default::default()
+            },
+            Direct {
+                bad: HashMap::from([(-2, (500, "INTERNAL"))]),
+                ..Default::default()
+            },
+        ] {
+            let mut catalog = Catalog::default();
+            assert!(
+                direct(&source, &mut catalog, &Ids::from([-1, -2]))
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[derive(Default)]
