@@ -159,6 +159,15 @@ pub(crate) fn sqlite_target(rest: &str) -> &str {
         .unwrap_or(rest)
 }
 
+/// SQLx opens these targets as a new, empty in-memory database, even when
+/// they also name a file: `:memory:`, or `mode=memory` in the query.
+pub(crate) fn sqlite_in_memory(target: &str) -> bool {
+    let (database, params) = target.split_once('?').unwrap_or((target, ""));
+    database == ":memory:"
+        || url::form_urlencoded::parse(params.as_bytes())
+            .any(|(key, value)| key == "mode" && value == "memory")
+}
+
 /// Report the Alembic stamp without creating a database or running the
 /// startup migration. Never infer a stamp from an unstamped schema.
 pub async fn read_stamp(url: &str) -> Result<Option<String>> {
@@ -173,6 +182,11 @@ async fn read_stamp_inner(url: &str, limit: Duration) -> Result<Option<String>> 
     match url.split_once(':') {
         Some(("sqlite" | "sqlite+aiosqlite", rest)) => {
             let target = sqlite_target(rest);
+            // A memory database has no stamp: never report its emptiness as
+            // the state of the file it names.
+            if sqlite_in_memory(target) {
+                return Err(Error::InvalidUrl);
+            }
             let opts = SqliteConnectOptions::from_str(target)
                 .map_err(|_| Error::InvalidUrl)?
                 .disable_statement_logging()
@@ -282,6 +296,25 @@ mod tests {
                 .as_deref(),
             Some("001")
         );
+        // A memory database would read as unstamped, whatever file it names.
+        for memory in ["?mode=memory", "?cache=private&mode=memory"] {
+            assert!(matches!(
+                read_stamp(&format!("{url}{memory}")).await,
+                Err(Error::InvalidUrl)
+            ));
+        }
+        // Control: an ordinary read-only file URL still reads the stamp.
+        assert_eq!(
+            read_stamp(&format!("{url}?mode=ro"))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("001")
+        );
+        assert!(matches!(
+            read_stamp("sqlite::memory:").await,
+            Err(Error::InvalidUrl)
+        ));
         sqlx::query("INSERT INTO alembic_version VALUES ('002')")
             .execute(&mut conn)
             .await

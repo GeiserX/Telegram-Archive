@@ -12,7 +12,7 @@ mod env;
 
 /// Read resolved defaults after calling `Config::from_env`.
 pub mod environment {
-    pub use crate::env::{var, var_os};
+    pub use crate::env::{first_var, var, var_os};
 
     /// Load dotenv defaults before validating launch arguments, without opening storage.
     pub fn load() -> crate::Result<()> {
@@ -173,7 +173,11 @@ pub(crate) fn join_same_drive(dir: &str, name: &str) -> Option<String> {
     Some(joined)
 }
 
-pub(crate) const LOCK_NAME: &str = "must not name the session lock file .tg-archive.lock";
+pub(crate) const LOCK_NAME: &str =
+    "must not name a session lock file (.telegram-archive.lock or .tg-archive.lock)";
+
+/// The session lock file, and its 9.x name, which a store must never use.
+const LOCK_FILES: [&str; 2] = [".telegram-archive.lock", ".tg-archive.lock"];
 
 /// Why `name` cannot name a session store in `dir`, if it cannot. Judge the
 /// joined path, not the name, so a drive prefix or separator in the name
@@ -197,13 +201,20 @@ pub(crate) fn store_name_problem(joined: &str, windows: bool) -> Option<&'static
     if matches!(last, "" | "." | "..") {
         return Some(FILE_NAME);
     }
-    // The process lock is `.tg-archive.lock` in the session folder. The store
-    // of `x` and of `x.session` is `x`, so either spelling would put the store
-    // on the lock file. Compare without case for case-insensitive file systems.
-    if last
-        .strip_suffix(".session")
-        .unwrap_or(last)
-        .eq_ignore_ascii_case(".tg-archive.lock")
+    // The process lock is in the session folder. The store of `x` and of
+    // `x.session` is `x`, so either spelling would put the store on the lock
+    // file. Compare without case for case-insensitive file systems.
+    let store = last.strip_suffix(".session").unwrap_or(last);
+    // Windows drops trailing dots and spaces from a name when it resolves a
+    // path, except in a verbatim `\\?\` path.
+    let store = if windows && !joined.starts_with(r"\\?\") {
+        store.trim_end_matches(['.', ' '])
+    } else {
+        store
+    };
+    if LOCK_FILES
+        .iter()
+        .any(|lock| store.eq_ignore_ascii_case(lock))
     {
         return Some(LOCK_NAME);
     }
@@ -748,6 +759,18 @@ mod store_name_tests {
             (r"é:\data\work", None),
             ("α:x", None),
             (r"C:\data\session\telegram_backup", None),
+            // Windows drops trailing dots and spaces, except in verbatim paths.
+            (r"C:\data\session\.tg-archive.lock.", Some(LOCK_NAME)),
+            (r"C:\data\session\.tg-archive.lock .", Some(LOCK_NAME)),
+            (r"C:\data\session\.tg-archive.lock.session", Some(LOCK_NAME)),
+            (r"C:\data\session\.telegram-archive.lock", Some(LOCK_NAME)),
+            (r"C:\data\session\.Telegram-Archive.lock. ", Some(LOCK_NAME)),
+            (
+                r"C:\data\session\.telegram-archive.lock.session",
+                Some(LOCK_NAME),
+            ),
+            (r"\\?\C:\data\.tg-archive.lock.", None),
+            (r"C:\data\session\.tg-archive.locks", None),
         ] {
             assert_eq!(store_name_problem(joined, true), problem, "{joined}");
         }
@@ -760,6 +783,14 @@ mod store_name_tests {
             ("/data/session/.", Some(FILE_NAME)),
             ("/data/session/..", Some(FILE_NAME)),
             ("/data/session/telegram_backup", None),
+            // POSIX keeps trailing dots and spaces in a file name.
+            ("/data/session/.tg-archive.lock.", None),
+            ("/data/session/.tg-archive.lock ", None),
+            ("/data/session/.telegram-archive.lock", Some(LOCK_NAME)),
+            (
+                "/data/session/.telegram-archive.lock.session",
+                Some(LOCK_NAME),
+            ),
         ] {
             assert_eq!(store_name_problem(joined, false), problem, "{joined}");
         }

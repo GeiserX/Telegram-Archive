@@ -243,8 +243,17 @@ fn check(report: &Report, strict: bool, for9: bool) -> Output {
     };
     let _ = writeln!(out, "config check ({role}): {verdict} ({counts})");
     if failed {
-        out.push_str(
-            "Fix .env, run `telegram-archive config check` again, then `docker compose up -d`.\n",
+        // Repeat the same check: the role and flags decide what it reports.
+        let viewer = if report.role == Role::Viewer {
+            "viewer "
+        } else {
+            ""
+        };
+        let strict = if strict { " --strict" } else { "" };
+        let for9 = if for9 { " --for 9" } else { "" };
+        let _ = writeln!(
+            out,
+            "Fix each setting above where it is set, run `telegram-archive {viewer}config check{strict}{for9}` again, then `docker compose up -d`."
         );
     }
     Output {
@@ -297,7 +306,13 @@ fn is_phone(name: &str) -> bool {
 }
 
 fn mask_phone(value: &str) -> String {
-    let chars: Vec<char> = value.trim().chars().collect();
+    // Mask the digits, not positions: separators such as `-` or spaces
+    // would otherwise take the place of a hidden digit.
+    let chars: Vec<char> = value
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '+')
+        .collect();
     if chars.len() <= 6 {
         return "•".repeat(chars.len());
     }
@@ -552,7 +567,9 @@ fn env_value(value: &str) -> String {
             .all(|c| c.is_ascii_alphanumeric() || "-_.,:/+@=*%~^[]{}()".contains(c));
     if value.is_empty() || plain {
         value.to_owned()
-    } else if !value.contains('\'') && !value.contains('\n') {
+    } else if !value.contains(['\'', '\n', '\\']) {
+        // A backslash takes the double-quoted form below, where compose and
+        // the dotenv reader both decode `\\` to one backslash.
         // Single quotes are literal in compose: no escapes, no interpolation.
         format!("'{value}'")
     } else {
@@ -970,6 +987,35 @@ mod tests {
     }
 
     #[test]
+    fn the_retry_hint_repeats_the_same_check() {
+        let mut viewer = report(Role::Viewer, &[]);
+        viewer.warnings.push("a warning".into());
+        let (_, out, _) = call(&viewer, &["check", "--strict"]);
+        assert!(
+            out.contains("run `telegram-archive viewer config check --strict` again"),
+            "{out}"
+        );
+        let mut backup = report(Role::Backup, &[]);
+        backup.rollback.push("9.x cannot load a file".into());
+        let (code, out, _) = call(&backup, &["check", "--for", "9", "--strict"]);
+        assert_eq!(code, EXIT_INVALID);
+        assert!(
+            out.contains("run `telegram-archive config check --strict --for 9` again"),
+            "{out}"
+        );
+        backup.errors.push("an error".into());
+        let (_, out, _) = call(&backup, &["check"]);
+        assert!(
+            out.contains("run `telegram-archive config check` again"),
+            "{out}"
+        );
+        // A passing check prints no retry hint.
+        let (code, out, _) = call(&report(Role::Viewer, &[]), &["check", "--strict"]);
+        assert_eq!(code, EXIT_OK);
+        assert!(!out.contains("again"), "{out}");
+    }
+
+    #[test]
     fn rollback_items_appear_only_with_for_9_and_count_as_warnings() {
         let mut r = report(Role::Backup, &[]);
         r.rollback
@@ -1285,8 +1331,37 @@ mod tests {
         assert_eq!(env_value("0 3 * * *"), "'0 3 * * *'");
         assert_eq!(env_value("it's $HOME"), "\"it's $$HOME\"");
         assert_eq!(env_value("a\nb"), "\"a\\nb\"");
+        // Read the emitted line back with the same dotenv reader.
+        for value in [
+            "archive\\",
+            "C:\\data\\",
+            "a\\b",
+            "a\\\\b",
+            "it's",
+            "0 3 * * *",
+            "a\nb",
+            "plain",
+            "",
+            "tab\tand \"quote\"\\",
+        ] {
+            let line = format!("NAME={}\n", env_value(value));
+            let (read, warnings) = crate::env::Env::default().dotenv(&line);
+            assert!(warnings.is_empty(), "{line:?}: {warnings:?}");
+            assert_eq!(read.get("NAME"), Some(value), "{line:?}");
+        }
         assert_eq!(mask_phone("+15551234567"), "+15••••••567");
         assert_eq!(mask_phone("12345"), "•••••");
+        // Separators are not digits: mask by digit, never by position.
+        assert_eq!(mask_phone("+12-345"), "••••••");
+        assert_eq!(mask_phone("+1 555 123-4567"), "+15••••••567");
+        assert_eq!(mask_phone("(555) 123-4567"), "555••••567");
+        for formatted in ["+12-345", "+1 555 123-4567", "(555) 123-4567"] {
+            let digits = mask_phone(formatted)
+                .chars()
+                .filter(char::is_ascii_digit)
+                .count();
+            assert!(digits <= 6, "{formatted}");
+        }
         assert_eq!(group_of("TG_ACCOUNT_12_PHONE_NUMBER"), "TG_ACCOUNT_12");
         assert_eq!(group_of("VIEWER_PORT"), "VIEWER");
     }

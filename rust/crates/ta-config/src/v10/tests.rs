@@ -600,3 +600,131 @@ fn a_renamed_file_list_gets_one_rollback_hint() {
         ["9.x cannot load INCLUDE_CHAT_IDS_FILE. Supply INCLUDE_CHAT_IDS before rollback."],
     );
 }
+
+#[test]
+fn migration_keeps_the_viewer_parser_warnings() {
+    let report = read(
+        Role::Backup,
+        &[
+            ("VIEWER_TIMEZONE", "not-a-zone"),
+            ("STATS_CALCULATION_HOUR", "25"),
+        ],
+    )
+    .migration_report();
+    assert_eq!(report.errors, Vec::<String>::new());
+    for expected in [
+        "Unknown VIEWER_TIMEZONE, using UTC",
+        "STATS_CALCULATION_HOUR must be in 0-23, using 3",
+    ] {
+        let count = report.warnings.iter().filter(|w| *w == expected).count();
+        assert_eq!(count, 1, "{expected}: {:?}", report.warnings);
+    }
+    // Control: valid viewer values add no warning.
+    let report = read(
+        Role::Backup,
+        &[("VIEWER_TIMEZONE", "UTC"), ("STATS_CALCULATION_HOUR", "4")],
+    )
+    .migration_report();
+    assert_eq!(report.warnings, Vec::<String>::new());
+}
+
+#[test]
+fn a_numbering_gap_is_one_error_and_later_accounts_keep_their_names() {
+    let errors = read(Role::Backup, &[("TG_ACCOUNT_60_LABEL", "example")])
+        .report
+        .errors;
+    let gaps: Vec<&String> = errors
+        .iter()
+        .filter(|e| e.contains("missing account"))
+        .collect();
+    assert_eq!(
+        gaps,
+        [
+            "TG_ACCOUNT_1_API_ID to TG_ACCOUNT_59_API_ID: missing accounts, indexes must start at 1 with no gaps."
+        ],
+        "{errors:?}"
+    );
+    // Account 5 is checked as account 5: its own errors keep its number.
+    let accounts = |second: &'static str| {
+        let key = |field: &str| format!("TG_ACCOUNT_{second}_{field}");
+        vec![
+            ("TG_ACCOUNT_1_API_ID".to_owned(), "1"),
+            ("TG_ACCOUNT_1_API_HASH".to_owned(), "example"),
+            ("TG_ACCOUNT_1_PHONE_NUMBER".to_owned(), "+10000000001"),
+            (key("API_ID"), "5"),
+            (key("API_HASH"), "example"),
+            (key("PHONE_NUMBER"), "+10000000005"),
+            (key("SESSION_NAME"), ".."),
+        ]
+    };
+    let errors = |second| {
+        let items = accounts(second);
+        let refs: Vec<(&str, &str)> = items.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        read(Role::Backup, &refs).report.errors
+    };
+    assert_eq!(
+        errors("5"),
+        [
+            "TG_ACCOUNT_2_API_ID to TG_ACCOUNT_4_API_ID: missing accounts, indexes must start at 1 with no gaps.",
+            "TG_ACCOUNT_5_SESSION_NAME: must end in a file name.",
+        ]
+    );
+    // Control: the same accounts without a gap report only the bad name.
+    assert_eq!(
+        errors("2"),
+        ["TG_ACCOUNT_2_SESSION_NAME: must end in a file name."]
+    );
+}
+
+#[test]
+fn a_huge_sparse_account_index_is_checked_without_materializing_the_gap() {
+    // A pasted Telegram id as the index must not allocate one entry per gap.
+    let started = std::time::Instant::now();
+    let errors = read(Role::Backup, &[("TG_ACCOUNT_1000000000_LABEL", "example")])
+        .report
+        .errors;
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(
+        errors.iter().any(|e| e
+            == "TG_ACCOUNT_1_API_ID to TG_ACCOUNT_999999999_API_ID: missing accounts, indexes must start at 1 with no gaps."),
+        "{errors:?}"
+    );
+    assert!(errors.len() < 10, "{errors:?}");
+}
+
+#[test]
+fn transport_settings_from_the_env_file_reach_the_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.env");
+    fs::write(
+        &file,
+        "NO_PROXY=recipient.invalid\nhttps_proxy=http://file.invalid\nhttp_proxy=http://file.invalid\nSSL_CERT_FILE=/certs/ca.pem\nTA_CONTAINER=1\n",
+    )
+    .unwrap();
+    let loaded = Loaded::read(
+        Role::Backup,
+        [("HTTP_PROXY".to_owned(), "http://process.invalid".to_owned())].into(),
+        Some(&file),
+        true,
+    );
+    assert_eq!(
+        loaded.get("NO_PROXY").map(String::as_str),
+        Some("recipient.invalid")
+    );
+    assert_eq!(
+        loaded.get("SSL_CERT_FILE").map(String::as_str),
+        Some("/certs/ca.pem")
+    );
+    assert_eq!(
+        loaded.get("https_proxy").map(String::as_str),
+        Some("http://file.invalid")
+    );
+    // The process spelling hides the file's other spelling of that variable.
+    assert_eq!(
+        loaded.get("HTTP_PROXY").map(String::as_str),
+        Some("http://process.invalid")
+    );
+    assert_eq!(loaded.get("http_proxy"), None);
+    // Launcher controls still come only from the process.
+    assert_eq!(loaded.get("TA_CONTAINER"), None);
+}
