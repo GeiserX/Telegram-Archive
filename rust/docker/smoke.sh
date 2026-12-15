@@ -457,6 +457,7 @@ else:
     assert get(f"/media/{ref}/{mid}_photo") == path.read_bytes()
     assert b"<title>Telegram Archive</title>" in get("/")
     assert get("/sw.js") and json.loads(get("/static/manifest.json"))["name"]
+    assert json.loads(get("/static/i18n/en.json"))
 PY
 }
 

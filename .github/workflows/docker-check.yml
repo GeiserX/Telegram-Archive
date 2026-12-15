@@ -52,8 +52,11 @@ jobs:
         run: |
           docker buildx build --platform "linux/$ARCH" --load --provenance=false \
             --file Dockerfile --target backup --tag "$BACKUP" .
+          # Simulate a checkout under umask 077 before the viewer smoke test.
+          chmod -R go-rwx telegram_archive/web/{templates,static}
           docker buildx build --platform "linux/$ARCH" --load --provenance=false \
             --file Dockerfile --target viewer --tag "$VIEWER" .
+          chmod -R go+rX telegram_archive/web/{templates,static}
       - name: Build Python rollback images on the same architecture
         run: |
           docker buildx build --platform "linux/$ARCH" --load --target python-rollback \
