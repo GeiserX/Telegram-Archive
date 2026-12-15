@@ -2311,3 +2311,91 @@ async fn empty_backup_snapshot_without_reactions_writes_no_observation_key() {
     live.flush(at).await.unwrap();
     assert_eq!(keys().await, ["reaction_observed_us:1:44:7"]);
 }
+
+// An older release recorded a cut download as complete, sized and hashed
+// from the short file. The next pass downloads the whole file and completes
+// the old one in place, both a shared blob behind a chat link and a plain
+// file at the chat path.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cut_download_recorded_as_complete_is_completed_in_place() {
+    use sha2::{Digest, Sha256};
+    let (_, pool, dir, a) = setup().await;
+    let root = dir.path();
+    // Create the chat with a first page.
+    let mut client = Transport::new(vec![message(1)]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let cut = hex::encode(Sha256::digest([1]));
+    let bucket = format!("_shared/{}", &cut[..2]);
+    for folder in ["44", &bucket] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    let blob = root.join(&bucket).join("123_scan.bin");
+    std::fs::write(&blob, [1]).unwrap();
+    std::os::unix::fs::symlink(
+        format!("../{bucket}/123_scan.bin"),
+        root.join("44/123_scan.bin"),
+    )
+    .unwrap();
+    std::fs::write(root.join("44/124_scan.bin"), [1]).unwrap();
+    for (id, file) in [(7, 123), (8, 124)] {
+        sqlx::query(
+            "INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+             VALUES (1,44,$1,'2025-01-01 00:00:00.000000','',0,0)",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,file_path,
+                file_name,file_size,content_hash,downloaded)
+             VALUES (1,$1,44,$2,'document',$3,$4,$5,1,$6,1)",
+        )
+        .bind(format!("44_{id}_document"))
+        .bind(id)
+        .bind(file.to_string())
+        .bind(format!("44/{file}_scan.bin"))
+        .bind(format!("{file}_scan.bin"))
+        .bind(&cut)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let page = [(7, 123), (8, 124)].map(|(id, file)| Message {
+        document: Some(Document {
+            id: file,
+            name: "scan.bin".into(),
+            size: 3,
+            mime_type: "application/octet-stream".into(),
+        }),
+        ..message(id)
+    });
+    let mut client = Transport::new(page.into());
+    client.downloads = [Ok(vec![1, 2, 3]), Ok(vec![1, 2, 3])].into();
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(client.transfers, 2);
+    let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        "SELECT message_id,downloaded,file_size,content_hash FROM media
+         WHERE message_id IN (7,8) ORDER BY message_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let whole = hex::encode(Sha256::digest([1, 2, 3]));
+    assert_eq!(rows, [(7, 1, 3, whole.clone()), (8, 1, 3, whole)]);
+    // The chat link still points at the old blob, which is now whole.
+    assert_eq!(
+        std::fs::read_link(root.join("44/123_scan.bin")).unwrap(),
+        std::path::Path::new(&format!("../{bucket}/123_scan.bin"))
+    );
+    assert_eq!(std::fs::read(&blob).unwrap(), [1, 2, 3]);
+    assert_eq!(
+        std::fs::read(root.join("44/124_scan.bin")).unwrap(),
+        [1, 2, 3]
+    );
+}
