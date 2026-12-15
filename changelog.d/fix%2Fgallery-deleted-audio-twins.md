@@ -1,0 +1,1 @@
+- Show completed transcripts in the Voice gallery when duplicate audio cleanup removed the original recording.
