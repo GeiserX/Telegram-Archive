@@ -41,14 +41,19 @@ VIEWER = {
 
 
 def render(
-    dotenv: str = "", *, shell: dict[str, str] | None = None, alternate: str | None = None, telegram: str = ""
+    dotenv: str = "",
+    *,
+    shell: dict[str, str] | None = None,
+    alternate: str | None = None,
+    telegram: str = "",
+    compose: str = COMPOSE,
 ) -> dict[str, dict[str, str | None]]:
     # Keep the caller's project, settings and credentials out of the render.
     keep = ("PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "PROGRAMFILES", "PROGRAMDATA", "TEMP", "TMPDIR")
     env = {k: os.environ[k] for k in keep if k in os.environ}
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        (root / "docker-compose.yml").write_text(COMPOSE, encoding="utf-8")
+        (root / "docker-compose.yml").write_text(compose, encoding="utf-8")
         (root / ".env").write_text(dotenv, encoding="utf-8")
         if telegram:
             (root / "telegram.env").write_text(telegram, encoding="utf-8")
@@ -160,6 +165,46 @@ class ComposeUpgradeTest(unittest.TestCase):
         for key in ("TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TELEGRAM_PHONE"):
             self.assertTrue(backup.get(key))
             self.assertNotIn(key, services["telegram-viewer"])
+
+    def test_restricted_viewer_has_its_own_login(self):
+        # Enable the shipped example and its secret without starting any services.
+        start = COMPOSE.index("  # telegram-channel-viewer:")
+        end = COMPOSE.index("\n\n", start)
+        example = COMPOSE[start:end].replace("  # ", "  ")
+        compose = COMPOSE[:start] + example + COMPOSE[end:]
+        compose = compose.replace("\n# secrets:\n", "\nsecrets:\n")
+        compose = compose.replace("#   channel_viewer_password:", "  channel_viewer_password:")
+        services = render(
+            "TELEGRAM_API_HASH=example\nTELEGRAM_PROXY_PASSWORD=example\nTG_ACCOUNT_1_API_HASH=example\n"
+            "TRANSCRIPTION_API_KEY=example\nVIEWER_USERNAME=main\nVIEWER_PASSWORD=main-password\n"
+            "CORS_ORIGINS=\nVIEWER_TIMEZONE=\nLOG_LEVEL=\nPUSH_NOTIFICATIONS=\nVAPID_CONTACT=\n"
+            "ALLOW_ANONYMOUS_VIEWER=true\nDISPLAY_CHAT_IDS_FILE=/run/secrets/main_chats\n",
+            shell={"DB_PATH": "/data/backups/alternate.db"},
+            compose=compose,
+        )
+        main = services["telegram-viewer"]
+        restricted = services["telegram-channel-viewer"]
+        for key in ("CORS_ORIGINS", "VIEWER_TIMEZONE", "LOG_LEVEL", "PUSH_NOTIFICATIONS", "VAPID_CONTACT"):
+            with self.subTest(setting=key):
+                self.assertEqual(restricted.get(key), VIEWER[key], key)
+                self.assertEqual(main.get(key), VIEWER[key], key)
+        self.assertEqual(main["VIEWER_PASSWORD"], "main-password")
+        self.assertFalse(main.get("VIEWER_PASSWORD_FILE"))
+        self.assertEqual(restricted["VIEWER_PASSWORD_FILE"], "/run/secrets/channel_viewer_password")
+        self.assertEqual(restricted["VIEWER_USERNAME"], "public_viewer")
+        self.assertEqual(restricted["DISPLAY_CHAT_IDS"], "-1001234567890,-1009876543210")
+        for key in (
+            "VIEWER_PASSWORD",
+            "ALLOW_ANONYMOUS_VIEWER",
+            "DISPLAY_CHAT_IDS_FILE",
+            "TELEGRAM_API_HASH",
+            "TELEGRAM_PROXY_PASSWORD",
+            "TG_ACCOUNT_1_API_HASH",
+            "TRANSCRIPTION_API_KEY",
+        ):
+            with self.subTest(setting=key):
+                self.assertIsNone(restricted.get(key), key)
+        self.assertEqual(restricted.get("DB_PATH"), main["DB_PATH"])
 
     def test_blank_chat_types_stays_blank(self):
         self.assertEqual(render("CHAT_TYPES=\n")["telegram-backup"].get("CHAT_TYPES"), "")
