@@ -481,6 +481,39 @@ fn policy(key: &'static str, value: Option<&'static str>) -> RefreshPolicy {
     RefreshPolicy::from_lookup(|name| (name == key).then_some(value).flatten().map(Into::into))
 }
 
+// /dev/full fails every write with ENOSPC. Rust's stderr ignores only EBADF,
+// so this is the failing stderr that made eprintln! panic.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_invalid_refresh_setting_warns_without_panicking_on_a_failing_stderr() {
+    const CHILD: &str = "TA_TEST_REFRESH_WARNING";
+    if std::env::var_os(CHILD).is_none() {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tests::an_invalid_refresh_setting_warns_without_panicking_on_a_failing_stderr",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stderr(full)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+    assert_eq!(
+        policy("MEDIA_REFRESH_MAX_ATTEMPTS", Some("many")).max_attempts,
+        3
+    );
+}
+
 #[tokio::test]
 async fn the_attempt_count_comes_from_media_refresh_max_attempts() {
     let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
