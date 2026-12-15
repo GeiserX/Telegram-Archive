@@ -6,17 +6,16 @@ Telegram Archive has no backup command for the archive itself. The `export` comm
 
 ## Rust storage
 
-In the [Rust Compose example](../getting-started/docker.md#rust-services), the archive is in `./backups` and only the backup mounts `./session-native`. With both services stopped, preserve the database, linked media, hidden files, viewer state and matching configuration together. Protect the account stores separately. Never put them in the viewer's mount or mix them with Telethon files. Follow [Moving to Rust](upgrading.md#moving-to-rust) for a change of runtime, including rollback.
+The [10.0 Compose file](../getting-started/docker.md#rust-services) stores the archive in `./data/backups` and private account stores in `./data/session`. Save both folders, including any 9.x login files. See [Upgrading](upgrading.md#moving-to-rust) before changing versions.
 
 ## Where everything lives
 
-The layout and commands below describe the Python Compose installation.
-
-The stock `docker-compose.yml` mounts `./data` at `/data` for backup and shares only `./data/backups` with the viewer. Include any [separate SQLite directory](../getting-started/docker.md#shared-settings) and its sidecars in the snapshot and restore both services’ access to it. The default layout is shown below.
+The 10.0 `docker-compose.yml` mounts `./data` at `/data` for backup and shares only `./data/backups` with the viewer. Include any [separate SQLite directory](../getting-started/docker.md#shared-settings) and its sidecars in the snapshot and restore both services’ access to it. The example includes the 9.x files that 10.0 can import.
 
 ```text
 data/
 ├── session/                                  # Telegram logins, one set per account
+│   ├── telegram_backup/session.sqlite        # 10.0 store, keep its whole directory
 │   ├── telegram_backup.session               # account 1, or the single account
 │   ├── telegram_backup_account2.session      # accounts 2 and up: telegram_backup_account<N>
 │   ├── telegram_backup.session.authenticated # copy written after each successful login
@@ -41,7 +40,7 @@ data/
 
 Two file suffixes are temporary. A download in progress ends in `.part`. While media verification replaces a file, the backup container renames the old copy with a `.verify-bak` suffix. If the new download fails, it puts the old copy back. Neither needs to be in a backup.
 
-With PostgreSQL there is no `.db`, `-wal`, `-shm` or `.push-secret` file. The database lives in the `postgres_data` volume instead.
+With PostgreSQL there is no `.db`, `-wal`, `-shm` or `.push-secret` file. The bundled server stores the database in its project’s `postgres_data` volume.
 
 The database holds more than messages. Viewer accounts, login sessions, share tokens, the audit log, the Web Push VAPID keys and settings are all stored there. Restoring the database restores all of them.
 
@@ -49,11 +48,11 @@ The database holds more than messages. Viewer accounts, login sessions, share to
 
 | Item | Why |
 |------|-----|
-| `data/session/` | Without it you have to log in to Telegram again. Treat it like a password. |
+| `./data/session/` | Without it you have to log in to Telegram again. Treat it like a password. |
 | The database | On SQLite, `telegram_backup.db` with its `-wal` and `-shm` files. On PostgreSQL, a `pg_dump`. |
 | `data/backups/.push-secret` | Keeps real-time updates between the two containers working on SQLite. The containers create a new one if it is missing. |
 | `data/backups/media/` | Every downloaded file, including `_shared/`. Keep its `.sharded` and `.repaired-175-v2` marker files. |
-| `.env` and `docker-compose.yml` | Your credentials, filters and database settings. |
+| `.env`, `telegram.env` if present, `docker-compose.yml` and secret files | Your credentials, filters and database settings. |
 
 You can leave out `media/.thumbs/`. The viewer rebuilds thumbnails on demand.
 
@@ -64,34 +63,30 @@ Deduplication is on by default. With it, media folders hold relative symlinks in
 
 ## Take a backup
 
-=== "SQLite"
+Use a new private directory for each snapshot. Replace `/path/to/backup` and the example database names as needed. Stop scheduled jobs, extra viewers and other writers first. Keep PostgreSQL running until the dump finishes.
 
-    A running SQLite database keeps recent commits in the `-wal` file. A copy taken while the containers write can miss them or catch the database half-written. Stop both containers first:
+```bash
+umask 077
+mkdir -m 700 /path/to/backup
+docker compose stop telegram-backup telegram-viewer
+```
 
-    ```bash
-    docker compose stop telegram-backup telegram-viewer
-    rsync -a data/ /path/to/backup/data/
-    cp .env docker-compose.yml /path/to/backup/
-    docker compose start telegram-backup telegram-viewer
-    ```
+For PostgreSQL only, save a dump. Stop if the command fails.
 
-    Each container gets up to 90 seconds to shut down cleanly, so `stop` can take that long during a large download. `cp -a data /path/to/backup/` or `tar -czf telegram-archive-data.tar.gz data` works in place of `rsync`.
+```bash
+docker compose exec -T postgres pg_dump -U telegram telegram_backup > /path/to/backup/telegram_backup.sql
+```
 
-    When the backup container starts again, it runs one backup straight away. Each chat resumes from its stored position. Then the container returns to its schedule.
+For both backends, copy the data and settings. Include custom mounts and any secret files outside `secrets/` separately.
 
-=== "PostgreSQL"
+```bash
+sudo rsync -a ./data/ /path/to/backup/data/
+cp -a .env docker-compose.yml /path/to/backup/
+if [ -f telegram.env ]; then cp -a telegram.env /path/to/backup/; fi
+if [ -d secrets ]; then sudo cp -a secrets /path/to/backup/; fi
+```
 
-    Stop the two app containers so the dump and the media folder describe the same moment. Leave `telegram-postgres` running, then dump the database and copy the rest of `data/`:
-
-    ```bash
-    docker compose stop telegram-backup telegram-viewer
-    docker exec telegram-postgres pg_dump -U telegram telegram_backup > telegram_backup.sql
-    rsync -a data/ /path/to/backup/data/
-    cp telegram_backup.sql .env docker-compose.yml /path/to/backup/
-    docker compose start telegram-backup telegram-viewer
-    ```
-
-    Use your own values if you changed `POSTGRES_USER` or `POSTGRES_DB`. The `rsync` step covers the session files and media.
+Check ownership, file counts and media links. Verify that the saved database opens in isolation and matches the original. For a routine backup, resume with `docker compose start telegram-backup telegram-viewer`. For an upgrade, leave both stopped.
 
 ## Restore
 
@@ -103,7 +98,7 @@ Restore the database and the media from the same backup. A database newer than i
     docker compose stop telegram-backup telegram-viewer
     ```
 
-2. Put `.env`, `docker-compose.yml` and `data/` back at the same paths. Keep the same database settings in both containers.
+2. Restore `.env`, `telegram.env` if present, secret files and `docker-compose.yml`. Set the current data aside and restore `./data/backups` and `./data/session` into clean paths. Include any separate mounts.
 
 3. If the target already has `telegram_backup.db-wal` or `telegram_backup.db-shm` files that are not from the backup, delete them. SQLite applies a leftover WAL file to the restored database on the next open.
 
@@ -113,18 +108,20 @@ Restore the database and the media from the same backup. A database newer than i
     sudo chown -R 1000:1000 data
     ```
 
-5. On PostgreSQL, load the dump into an empty database. These commands drop the current one and create it again:
+5. For bundled PostgreSQL, verify the target and save any newer data first. These commands **drop the current database**. Use your own role and database names. Stop at the first error.
 
     ```bash
-    docker compose up -d postgres
-    docker exec telegram-postgres dropdb -U telegram telegram_backup
+    docker compose up -d --wait postgres
+    docker exec telegram-postgres dropdb --if-exists -U telegram telegram_backup
     docker exec telegram-postgres createdb -U telegram telegram_backup
-    docker exec -i telegram-postgres psql -U telegram -d telegram_backup < telegram_backup.sql
+    docker exec telegram-postgres psql -v ON_ERROR_STOP=1 -U telegram -d telegram_backup -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm'
+    docker exec -i telegram-postgres psql -v ON_ERROR_STOP=1 -U telegram -d telegram_backup < /path/to/backup/telegram_backup.sql
     ```
 
-6. Start the stack:
+6. For a [rollback](upgrading.md#rollback-100), return to the rollback instructions before starting any application. For a routine 10.0 restore, migrate first.
 
     ```bash
+    docker compose run --rm telegram-backup migrate
     docker compose up -d
     ```
 
@@ -134,7 +131,7 @@ To move a SQLite archive to PostgreSQL, see [SQLite and PostgreSQL](../configura
 
 ## Before an upgrade
 
-Take a backup before every upgrade. Migrations only go forward, so that backup is the only way back. See [Upgrading](upgrading.md).
+Take a backup before every upgrade. Keep the backup until you have verified every account. See [Upgrading](upgrading.md).
 
 ## The session file
 
@@ -144,4 +141,4 @@ If a copy of the session file leaks, end that session in Telegram under **Settin
 
 ## Putting messages back into Telegram
 
-A backup of the archive is not the same as restoring a chat inside Telegram. The backup image carries a separate script, `scripts/restore_chat.py`, that re-sends archived messages into a chat. It sends them as the Telegram account of the session, writes the original sender and time into each message's text, and uploads media again as new files. It cannot recreate the original senders or timestamps. Stop the backup service while it runs. See [One client per session](../getting-started/telegram-login.md#one-client-per-session). Its flags, including `--dry-run`, are listed under [repository scripts](../reference/cli.md#repository-scripts).
+A backup of the archive is not the same as restoring a chat inside Telegram. The 9.x Python backup image carries a separate script, `scripts/restore_chat.py`, that re-sends archived messages into a chat. It sends them as the Telegram account of the session, writes the original sender and time into each message's text, and uploads media again as new files. It cannot recreate the original senders or timestamps. Stop the backup service while it runs. See [One client per session](../getting-started/telegram-login.md#one-client-per-session). Its flags, including `--dry-run`, are listed under [repository scripts](../reference/cli.md#repository-scripts).

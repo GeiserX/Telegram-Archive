@@ -4,7 +4,7 @@ Pick a database, point both containers at it, and move an existing SQLite archiv
 
 ## Which database
 
-The archive uses SQLite by default. The database is one file, `/data/backups/telegram_backup.db`, with `-wal` and `-shm` files beside it while it is in use. PostgreSQL is optional. Both backends support [live updates](../viewer/live-updates.md) and full-text search. They differ only in how updates reach the viewer. On SQLite the backup sends them to the viewer over HTTP. On PostgreSQL it uses the database's `LISTEN/NOTIFY`.
+The archive uses SQLite by default. The database is one file, `/data/backups/telegram_backup.db`, which can have `-wal` and `-shm` files beside it. PostgreSQL is optional. Both backends support [live updates](../viewer/live-updates.md) and full-text search. They differ only in how updates reach the viewer. On SQLite the backup sends them to the viewer over HTTP. On PostgreSQL it uses the database's `LISTEN/NOTIFY`.
 
 | | SQLite | PostgreSQL |
 |---|---|---|
@@ -18,7 +18,7 @@ The archive uses SQLite by default. The database is one file, `/data/backups/tel
 
 ## How the database location is resolved
 
-The app, Alembic and the backup image's entrypoint all use the same order. The first rule that matches wins.
+The backup, viewer and `migrate` use the same order. The first rule that matches wins.
 
 1. `DATABASE_URL`, if set.
 2. Otherwise, if `DB_TYPE` is `postgresql` or `postgres`, PostgreSQL. Upper and lower case both work. The URL is built from the five `POSTGRES_*` variables below.
@@ -28,10 +28,10 @@ The app, Alembic and the backup image's entrypoint all use the same order. The f
 |---|---|---|
 | `DATABASE_URL` | empty | Full URL. Beats every other database setting. |
 | `DB_TYPE` | `sqlite` | `sqlite`, `postgresql` or `postgres`. Used only when `DATABASE_URL` is empty. |
-| `DB_PATH` | `$BACKUP_PATH/telegram_backup.db` | SQLite file. The stock compose file sets `/data/backups/telegram_backup.db` in both services. |
+| `DB_PATH` | `$BACKUP_PATH/telegram_backup.db` | SQLite file. Both services default to `/data/backups/telegram_backup.db`. |
 | `DATABASE_PATH` | unset | Older full-path variable for SQLite. |
 | `DATABASE_DIR` | unset | Older directory variable for SQLite. |
-| `POSTGRES_HOST` | `localhost`, `postgres` in the compose file | Server host. |
+| `POSTGRES_HOST` | `localhost` | Set `POSTGRES_HOST=postgres` for the bundled service. |
 | `POSTGRES_PORT` | `5432` | Server port. |
 | `POSTGRES_USER` | `telegram` | Database user. |
 | `POSTGRES_PASSWORD` | empty | Database password. |
@@ -44,7 +44,7 @@ The app percent-encodes `POSTGRES_USER` and `POSTGRES_PASSWORD` when it builds t
 `DATABASE_URL` accepts these schemes:
 
 - `sqlite:///` and `sqlite+aiosqlite:///`
-- `postgresql://`, `postgresql+asyncpg://` and `postgres://`
+- `postgresql://`, `postgresql+asyncpg://`, `postgres+asyncpg://` and `postgres://`
 
 An absolute SQLite path needs four slashes. Three slashes make the path relative to `/app`, which is not the data volume and is read-only under the stock compose file.
 
@@ -53,16 +53,13 @@ DATABASE_URL=sqlite:////data/backups/telegram_backup.db
 DATABASE_URL=postgresql://telegram:change-me@postgres:5432/telegram_backup
 ```
 
-The backup image refuses to start with `ERROR: unrecognised database configuration` for any other scheme, such as `postgresql+psycopg2://`. It also refuses any `DB_TYPE` that is set to something other than `sqlite`, `postgres` or `postgresql`.
+Run `docker compose run --rm --no-deps telegram-backup config check` and repeat with `telegram-viewer` after [preparing the bind directories](../getting-started/docker.md#3-create-the-data-directory).
 
 ## SQLite settings
 
-- The database runs in write-ahead log (WAL) mode with `synchronous=NORMAL`. On a read-only file the app skips WAL and logs a warning.
-- `DATABASE_TIMEOUT` sets how long a connection waits for a lock, in seconds. The default is 60. Invalid, zero or negative values fall back to 60. It has no effect on PostgreSQL. Raise it on slow disks if the logs show `database is locked`.
-- The viewer needs write access to `/data/backups` and any separate SQLite directory. It writes to the WAL files, the shared `.push-secret` file for live updates and the thumbnail cache.
-- `DB_ECHO=true` logs every SQL statement. Only the literal `true`, in any case, turns it on.
-
-`DATABASE_TIMEOUT` and `DB_ECHO` are not in the viewer's `environment:` block. Add them there if the viewer should use them too.
+- `DATABASE_TIMEOUT` sets how long a connection waits for a lock. The default is 60 seconds. It has no effect on PostgreSQL.
+- Give the viewer write access to `/data/backups` and any separate SQLite directory. It writes viewer sessions, the shared `.push-secret` and the thumbnail cache.
+- Keep the database and its `-wal` and `-shm` files together when you [back up the archive](../operations/backup-and-restore.md).
 
 ## PostgreSQL with the stock compose file
 
@@ -78,70 +75,42 @@ The shipped `docker-compose.yml` carries a PostgreSQL service in comments. To tu
             condition: service_healthy
     ```
 
-4. Set the backend and a password in `.env`. The `postgres` service refuses to start without `POSTGRES_PASSWORD`.
+4. Set these values in `.env`. Replace the example password and remove any `DATABASE_URL` override.
 
     ```bash
     DB_TYPE=postgresql
+    POSTGRES_HOST=postgres
+    POSTGRES_DB=telegram_backup
     POSTGRES_PASSWORD=change-me
     ```
 
-5. Start the stack:
+5. Start PostgreSQL. Compose creates a separate `postgres_data` volume and `telegram-network` for each project by default.
 
     ```bash
-    docker compose up -d
+    docker compose up -d --wait postgres
     ```
 
-The compose file defaults `POSTGRES_HOST` to `postgres`, the service name. The code default is `localhost`, which matters only outside the compose file. The database variables are already in the viewer's `environment:` block, so both containers pick up the values from `.env`.
-
-On the first start the backup creates every table. Check the schema revision with:
-
-```bash
-docker compose exec telegram-backup alembic current
-```
+6. For a new installation, run the migration below before starting the applications. For a [rehearsal](../operations/upgrading.md#rehearse-100), restore the dump first.
 
 ### An external PostgreSQL server
 
-- Set `DATABASE_URL` or the `POSTGRES_*` variables in both services.
-- The database user must be allowed to run `CREATE EXTENSION pg_trgm`. The schema needs it.
-- The backup's entrypoint tries to reach the server 30 times, 2 seconds apart. If the server never answers, it exits.
-- Each process keeps a fixed connection pool of 5, plus up to 10 overflow connections. It is not configurable.
-- To mount media read-only in the viewer, first create `./data/backups/media` for UID 1000. Keep the thumbnail cache writable if used. Never share the login directory.
+Set `DATABASE_URL` or `DB_TYPE=postgresql` and the `POSTGRES_*` settings in both services. The server must be reachable from both containers. Give the database user permission to create `pg_trgm` or have an administrator install it first.
+
+For read-only media, create `./data/backups/media` for UID 1000 and keep the thumbnail cache writable. Keep login files private to the backup.
 
 ## Migrations
 
-For Rust, [migrate the copy](../operations/upgrading.md#check-the-copy) with the backup CLI before starting the viewer. The following Alembic instructions apply to Python. The Python backup image's entrypoint runs Alembic on every start except `auth`.
+10.0 and 9.14.2 use revision `044`. [Back up the archive](../operations/backup-and-restore.md) before upgrading. Stop the viewer and all writers. Confirm the database path or server and check the revision before applying changes.
 
-- On SQLite, when the database file does not exist yet, it creates it directly at the newest revision.
-- Some databases have tables but no `alembic_version` table. For these, the entrypoint works out the revision from the tables it finds and records it, up to revision 018. Then it upgrades to the newest revision. Every revision after 018 can run safely on a schema that already has its changes.
-- On PostgreSQL the entrypoint takes a database lock first, so two containers never migrate at the same time.
-- Migration 022, which rebuilds every table, refuses to run while another process holds a non-empty SQLite file. The container exits with a message asking you to stop the viewer. Under the stock compose file the restart policy retries it, and it runs once the file is free.
+```bash
+docker compose run --rm telegram-backup migrate --status
+docker compose run --rm telegram-backup migrate
+docker compose run --rm telegram-backup migrate --status
+```
 
-The viewer never migrates. On PostgreSQL it has no tables until the backup has run once, so it answers with errors until then. During an upgrade it also answers with errors for the seconds a migration takes.
+`--status` only reads the revision. For a new database, start with `migrate`. The backup image also migrates before `schedule` and most other commands. The viewer never migrates. With a native install, run `telegram-archive migrate` with the same settings before startup.
 
-A pip install has no entrypoint. Run `telegram-archive migrate` yourself, before any other command and after every upgrade. [Install from PyPI](../getting-started/pip.md) explains why the order matters.
-
-To check or run migrations by hand:
-
-=== "Docker"
-
-    ```bash
-    docker compose exec telegram-backup alembic current
-    ```
-
-=== "From a checkout"
-
-    ```bash
-    alembic -c telegram_archive/alembic.ini current
-    alembic -c telegram_archive/alembic.ini upgrade head
-    ```
-
-=== "pip"
-
-    ```bash
-    telegram-archive --data-dir ./data migrate
-    ```
-
-The newest revision is `038`, in 9.0.0. There is no supported downgrade. To go back to an older release, restore the backup you took before upgrading. See [Upgrading](../operations/upgrading.md).
+If the revision is unknown or migration fails, keep both applications stopped. Never edit the revision to bypass a failure. See [Upgrading](../operations/upgrading.md#rollback-100) for rollback.
 
 ## Search
 
@@ -158,7 +127,7 @@ If the SQLite build has no FTS5, the migration skips the index. Message search t
 
 ## Move an existing SQLite archive to PostgreSQL
 
-The backup image ships a mover script. The image entrypoint migrates the empty PostgreSQL database to the newest revision first. The script then copies every table except `avatar_history` and checks the counts.
+Complete this move on 9.14.2 before upgrading to 10.0. Only the Python backup image ships the mover script. The image entrypoint migrates the empty PostgreSQL database to the newest revision first. The script then copies every table except `avatar_history` and checks the counts.
 
 1. Stop both containers:
 
@@ -180,7 +149,7 @@ The backup image ships a mover script. The image entrypoint migrates the empty P
     docker network ls
     ```
 
-6. Run the mover from the backup image. Use the same tag your compose file pins, and your own network name and password:
+6. Run the mover from the 9.14.2 image. Supply your network name and password.
 
     ```bash
     docker run --rm -it \
@@ -191,15 +160,13 @@ The backup image ships a mover script. The image entrypoint migrates the empty P
       python scripts/migrate-sqlite-to-postgres.py --sqlite /sqlite.db
     ```
 
-7. Switch both containers to PostgreSQL. With the stock compose file that means `DB_TYPE=postgresql` and `POSTGRES_PASSWORD` in `.env`, and `depends_on` uncommented. Then start them:
+7. Switch both containers to PostgreSQL. With the stock compose file that means `DB_TYPE=postgresql`, `POSTGRES_HOST=postgres` and `POSTGRES_PASSWORD` in `.env`, and `depends_on` uncommented. Then start them:
 
     ```bash
     docker compose up -d
     ```
 
-    Because the mover runs through the image entrypoint, the empty PostgreSQL database is migrated to the newest revision before the copy starts. `alembic_version` is already at head when the backup container starts. If you run the mover outside the image, with a pip install or `--entrypoint python`, the database has no `alembic_version`. On its first start the backup then works out the revision from the schema, records it and upgrades.
-
-8. Check the result. `docker compose exec telegram-backup alembic current` shows the newest revision, and the viewer lists your chats and their messages. If the real-time listener is on, a new message also arrives as a [live update](../viewer/live-updates.md).
+8. Check the counts and open sample chats and messages in the viewer. Verify [live updates](../viewer/live-updates.md) if you use the listener. Take another backup before [upgrading to 10.0](../operations/upgrading.md#moving-to-rust).
 
 Mover options:
 

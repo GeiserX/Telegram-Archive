@@ -40,7 +40,7 @@ To limit growth, use `MAX_MEDIA_SIZE_MB`, `DOWNLOAD_MEDIA_TYPES`, `DOWNLOAD_DOCU
 To see how much space you use, pick one:
 
 - In the viewer, signed in with the master login, open the main menu, then Statistics or Archive status.
-- Run `docker compose exec telegram-backup stats`.
+- Run `docker compose exec telegram-backup telegram-archive stats`.
 - Run `du -sh data/backups/media` on the host.
 
 ## Set it up
@@ -61,14 +61,6 @@ curl -fsSL "$release/telegram.env.example" -o telegram.env
 
 In `telegram.env`, fill in your [Telegram application settings](telegram-login.md#credentials). In `.env` set `VIEWER_USERNAME` and `VIEWER_PASSWORD`. Keep both files private. Compose supplies only the viewer’s settings to the viewer container. When using the optional PostgreSQL service, set `POSTGRES_HOST=postgres` in `.env`. Leave database settings unset to use SQLite.
 
-```bash
-docker compose config --quiet
-docker compose run --rm --no-deps telegram-backup config check
-docker compose run --rm --no-deps telegram-viewer config check
-```
-
-Resolve errors before continuing. The viewer cannot check the database location against the backup until the first run.
-
 ### 3. Create the data directory
 
 ```bash
@@ -77,13 +69,25 @@ sudo install -d -m 700 -o 1000 -g 1000 data data/backups data/session
 
 For a new Linux install, prepare these directories before Compose creates the containers. Both services run as UID 1000. Only backup needs access to `data/session`. For an existing installation, preserve ownership and check [shared settings](#shared-settings) before changing mounts. `chmod 755` does not fix a `Permission denied` here. On Podman, add `--userns=keep-id:uid=1000,gid=1000` to your run commands instead. On macOS with Colima, use `mkdir -p data/backups data/session` as your own user. Colima shares the folder as that user.
 
+Check the configuration after both bind directories exist. The viewer refuses to create a missing `data/backups`.
+
+```bash
+docker compose config --quiet
+docker compose run --rm --no-deps telegram-backup config check
+docker compose run --rm --no-deps telegram-viewer config check
+```
+
+Resolve errors before continuing. The viewer cannot check the database location against the backup until the first run.
+
 ### 4. Log in to Telegram
+
+Skip this step for an existing 9.x login. The first backup imports it automatically. For a new login, choose phone or QR before you start. Append `--qr` to scan a code.
 
 ```bash
 docker compose run --rm telegram-backup auth
 ```
 
-The login code arrives in your Telegram app. If it never does, run the same command with `--qr` and scan the code from your phone. See [The code never arrives](telegram-login.md#the-code-never-arrives). If the account has two-step verification, the command then asks for that password. It does not show the password as you type it. The session is saved under `data/session`. Treat that file like a password: it gives full access to your account. Everything else about login is in [Log in to Telegram](telegram-login.md).
+The login code arrives in your Telegram app. If a login fails, preserve completed stores. Configure only the affected account with an unused session name before trying again. Restore the full account list with the working names afterwards. See [The code never arrives](telegram-login.md#the-code-never-arrives). If the account has two-step verification, the command then asks for that password. It does not show the password as you type it. The session is saved under `data/session`. Treat that file like a password: it gives full access to your account. Everything else about login is in [Log in to Telegram](telegram-login.md).
 
 ### 5. Start both containers
 
@@ -184,4 +188,4 @@ docker compose down
 
 This removes the containers and the network and keeps `./data`. With the optional PostgreSQL service, `docker compose down -v` also removes the `postgres_data` volume.
 
-The Telegram login stays valid until you end it. In Telegram, open **Settings > Devices** and terminate the backup's session. Then delete `./data` if you no longer want the archive. To move the archive to another machine instead, copy `./data`, `.env` and `docker-compose.yml` as described in [Backing up the archive](../operations/backup-and-restore.md), and never run both machines at once.
+The Telegram login stays valid until you end it. In Telegram, open **Settings > Devices** and terminate the backup's session. Then delete `./data` if you no longer want the archive. To move the archive to another machine instead, copy `./data/backups`, `./data/session`, `.env`, `telegram.env` if present, secret files, `docker-compose.yml` and any PostgreSQL dump as described in [Backing up the archive](../operations/backup-and-restore.md), and never run both machines at once.

@@ -1,5 +1,6 @@
 # Telegram Archive v10 stack: the backup and the viewer, from one .env.
 #
+# Upgrading from 9.x: skip `auth`; the first start imports the existing login.
 # First run:
 #   cp .env.example .env
 #   cp telegram.env.example telegram.env    # Telegram login, read by the backup only
