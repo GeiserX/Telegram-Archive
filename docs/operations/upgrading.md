@@ -158,6 +158,7 @@ Confirm that the next scheduled backup succeeds for every account. The heartbeat
 4. From the restored Compose directory, run the rollback script from your 10.0 checkout. Keep all other viewer instances and backup jobs stopped. For PostgreSQL, keep the database server running.
 
     ```sh
+    # For custom Compose names, append --viewer-service NAME or --backup-service NAME, or both.
     sh /path/to/v10/scripts/rollback-viewer.sh --revoke-all
     ```
 
