@@ -162,10 +162,18 @@ Before 7.11.3, a download could keep a temporary suffix, so a file was saved as 
 
 ### Within a run
 
-The 10.0 backup makes up to 3 download attempts per file in one run, including the first. It accepts `MEDIA_REFRESH_MAX_ATTEMPTS` and `MEDIA_REFRESH_TIMEOUT_SECONDS` from 9.x but does not use their values yet.
+10.0 uses fixed retry limits. It accepts `MEDIA_REFRESH_MAX_ATTEMPTS` and `MEDIA_REFRESH_TIMEOUT_SECONDS` from 9.x but does not use their values yet.
 
-- When Telegram's download link for the file has expired, the backup fetches the message again and retries at once.
-- Any other failure, such as a timeout or a short file, ends the attempts for that file in this run. The file stays pending for the next run.
+A file is downloaded first while its messages are archived:
+
+- When Telegram's download link for the file has expired, the backup fetches the message again and retries, up to 3 attempts including the first.
+- Any other failure, such as a timeout or a short file, leaves the file pending for the retry pass.
+
+The [retry pass](#across-runs) at the end of the same run makes up to 3 attempts per pending file:
+
+- A timeout or a short file is retried at once.
+- When the download link has expired, the backup fetches the message again and retries. Fetching the message has a fixed limit of 120 seconds.
+- Any other failure, or a file that still fails after 3 attempts, stays pending for the next run.
 
 Two settings limit the time spent on one file:
 
