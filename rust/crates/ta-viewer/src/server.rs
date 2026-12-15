@@ -161,7 +161,8 @@ async fn start_statistics(db: &ta_db::Database, settings: &ta_config::Config) {
         .await
         .is_err()
     {
-        eprintln!("Initial statistics unavailable");
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "Initial statistics unavailable");
     }
     tokio::spawn(ta_viewer_stats::daily(
         db.clone(),

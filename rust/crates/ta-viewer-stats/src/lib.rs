@@ -56,7 +56,8 @@ pub async fn daily(db: Database, storage: std::path::PathBuf, viewer: ta_config:
             .await
             .is_err()
         {
-            eprintln!("Daily statistics unavailable");
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr().lock(), "Daily statistics unavailable");
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
     }
