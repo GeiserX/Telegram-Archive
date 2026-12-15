@@ -567,8 +567,6 @@ fn session_names_never_put_the_store_on_the_lock_file() {
         ".tg-archive.lock.session",
         ".TG-Archive.LOCK",
         "sub/.tg-archive.lock",
-        ".telegram-archive.lock",
-        ".telegram-archive.lock.session",
     ] {
         let error = Config::from_map([("SESSION_NAME", bad)]).unwrap_err();
         assert!(error.to_string().contains(lock), "{bad}: {error}");
@@ -585,6 +583,8 @@ fn session_names_never_put_the_store_on_the_lock_file() {
         ".tg-archive.lock.bak",
         "tg-archive.lock",
         ".tg-archive.locks",
+        // Only the 9.x lock name is reserved.
+        ".telegram-archive.lock",
     ] {
         assert!(Config::from_map([("SESSION_NAME", good)]).is_ok(), "{good}");
     }

@@ -308,10 +308,13 @@ fn is_phone(name: &str) -> bool {
 fn mask_phone(value: &str) -> String {
     // Mask the digits, not positions: separators such as `-` or spaces
     // would otherwise take the place of a hidden digit.
+    // Only a leading `+` is kept: one inside the number is a separator.
+    let value = value.trim();
     let chars: Vec<char> = value
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '+')
+        .strip_prefix('+')
+        .map(|_| '+')
+        .into_iter()
+        .chain(value.chars().filter(char::is_ascii_digit))
         .collect();
     if chars.len() <= 6 {
         return "•".repeat(chars.len());
@@ -1355,7 +1358,15 @@ mod tests {
         assert_eq!(mask_phone("+12-345"), "••••••");
         assert_eq!(mask_phone("+1 555 123-4567"), "+15••••••567");
         assert_eq!(mask_phone("(555) 123-4567"), "555••••567");
-        for formatted in ["+12-345", "+1 555 123-4567", "(555) 123-4567"] {
+        assert_eq!(mask_phone("+12+345"), "••••••");
+        assert_eq!(mask_phone("+1+555+123+4567"), "+15••••••567");
+        for formatted in [
+            "+12-345",
+            "+1 555 123-4567",
+            "(555) 123-4567",
+            "+12+345",
+            "1+2+3+4+5+6+7",
+        ] {
             let digits = mask_phone(formatted)
                 .chars()
                 .filter(char::is_ascii_digit)
