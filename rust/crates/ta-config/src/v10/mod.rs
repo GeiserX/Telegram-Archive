@@ -324,7 +324,11 @@ impl Loaded {
     fn inputs(vars: Values, file: Option<&Path>, container: bool, report: &mut Report) -> Values {
         let env = Env(vars);
         let mut input = Values::new();
-        if !container && file.is_none() {
+        // An explicit --env-file is always read. The implicit ./.env is not
+        // when the environment turns it off, as in 9.x.
+        let implicit =
+            !container && !crate::env::dotenv_disabled(env.raw("PYTHON_DOTENV_DISABLED"));
+        if implicit && file.is_none() {
             let dirs = std::env::current_dir().into_iter().chain(
                 std::env::current_exe()
                     .ok()
@@ -336,7 +340,7 @@ impl Loaded {
                 report.warnings.push("No local .env found. For a native 9.x upgrade, select the checkout file with --env-file PATH.".to_owned());
             }
         }
-        if file.is_some() || !container {
+        if file.is_some() || implicit {
             let path = file.unwrap_or(Path::new(".env"));
             match fs::read_to_string(path) {
                 Ok(contents) => {

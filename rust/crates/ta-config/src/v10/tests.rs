@@ -885,3 +885,38 @@ fn an_unknown_db_type_warns_and_names_the_sqlite_file() {
         );
     }
 }
+
+#[test]
+fn python_dotenv_disabled_skips_only_the_implicit_env_file() {
+    const NAME: &str = "v10::tests::python_dotenv_disabled_skips_only_the_implicit_env_file";
+    // A child process, so the working directory holds only synthetic files.
+    if let Ok(mode) = std::env::var("TA_V10_DOTENV_CHILD") {
+        let batch = |l: &Loaded| l.report.values.get("BATCH_SIZE").cloned();
+        let implicit = Loaded::read(Role::Backup, Loaded::variables(), None, false);
+        let explicit = Path::new("explicit.env");
+        let chosen = Loaded::read(Role::Backup, Loaded::variables(), Some(explicit), false);
+        assert_eq!(batch(&chosen).as_deref(), Some("8"));
+        let expected = (mode == "enabled").then_some("7");
+        assert_eq!(batch(&implicit).as_deref(), expected, "{mode}");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(".env"), "BATCH_SIZE=7\n").unwrap();
+    fs::write(dir.path().join("explicit.env"), "BATCH_SIZE=8\n").unwrap();
+    for (mode, value) in [
+        ("disabled", "1"),
+        ("disabled", "Yes"),
+        ("enabled", "0"),
+        ("enabled", ""),
+    ] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(dir.path())
+            .env("TA_V10_DOTENV_CHILD", mode)
+            .env("PYTHON_DOTENV_DISABLED", value)
+            .env_remove("BATCH_SIZE")
+            .args(["--exact", NAME])
+            .status()
+            .unwrap();
+        assert!(status.success(), "{mode} {value:?}");
+    }
+}

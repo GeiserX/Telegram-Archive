@@ -72,10 +72,7 @@ impl Env {
     }
 
     fn discover(&self) -> Result<(Self, Vec<&'static str>)> {
-        if !matches!(
-            self.raw("PYTHON_DOTENV_DISABLED").to_lowercase().as_str(),
-            "1" | "true" | "t" | "yes" | "y"
-        ) {
+        if !dotenv_disabled(self.raw("PYTHON_DOTENV_DISABLED")) {
             // In source and packaged installs, start beside the configuration
             // module even when the caller has another working directory.
             let exe = env::current_exe()?;
@@ -232,6 +229,14 @@ fn dotenv_value(rhs: &str) -> Option<(String, &str)> {
         out.push(decoded);
     }
     None
+}
+
+/// python-dotenv's switch: these values turn off the implicit `.env`.
+pub(crate) fn dotenv_disabled(value: &str) -> bool {
+    matches!(
+        value.to_lowercase().as_str(),
+        "1" | "true" | "t" | "yes" | "y"
+    )
 }
 
 pub(crate) fn boolean(key: &str, raw: &str, default: bool) -> Result<bool> {
