@@ -672,7 +672,7 @@ async fn a_large_page_uses_the_same_boolean_contract() {
 
 #[tokio::test]
 async fn head_matches_shaped_get_headers_and_preserves_explicit_405() {
-    let raw = r#"{"messages":[{"id":1,"date":"2026-01-02T03:04:05","is_pinned":1}]}"#;
+    let raw = r#"[{"id":1,"date":"2026-01-02T03:04:05","is_pinned":1}]"#;
     let inner = Router::new()
         .route(
             "/api/chats/{chat_ref}/pinned",
