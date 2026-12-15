@@ -3,6 +3,8 @@
 
 import io
 import os
+import shutil
+import subprocess
 import sys
 import unittest
 from contextlib import redirect_stderr
@@ -112,6 +114,8 @@ class BenchmarkTests(unittest.TestCase):
             with common.launch([sys.executable, "-c", "pass"], home, common.environment(home)) as (child, _):
                 self.assertGreater(common.reap(child, 10), 0)
             command = [sys.executable, "-c", "import time; time.sleep(60)"]
+            with common.launch(command, home, common.environment(home)) as (child, _):
+                self.assertGreater(common.reap(child, 10, stop=True), 0)
             with (
                 redirect_stderr(io.StringIO()),
                 self.assertRaises(TimeoutError),
@@ -120,16 +124,36 @@ class BenchmarkTests(unittest.TestCase):
                 common.reap(child, 0)
             self.assertIsNotNone(child.returncode)
 
-    def test_reap_uses_child_vmhwm_over_inflated_wait4_rusage(self):
-        child = SimpleNamespace(pid=4242, returncode=None)
-        fake_usage = SimpleNamespace(ru_maxrss=80 * 1024)  # 80 MiB inherited from parent
-        status_text = "Name:\tviewer\nVmPeak:\t   10000 kB\nVmHWM:\t    2048 kB\n"
-        with (
-            patch.object(common.sys, "platform", "linux"),
-            patch.object(common.os, "wait4", return_value=(4242, 0, fake_usage)),
-            patch("builtins.open", return_value=io.StringIO(status_text)),
-        ):
-            self.assertEqual(common.reap(child, 10), 2048 * 1024)
+    def test_reap_excludes_parent_memory_after_large_allocation(self):
+        true_bin = shutil.which("true") or "/usr/bin/true"
+        probe = (
+            "from pathlib import Path; "
+            "from tempfile import TemporaryDirectory; "
+            "from rust.parity.bench import common; "
+            "buf = bytearray(500 * 1024 * 1024); "
+            "buf[::4096] = b'\\x01' * (len(buf) // 4096); "
+            "tmp = TemporaryDirectory(); "
+            "home = Path(tmp.name); "
+            f"ctx = common.launch([{true_bin!r}], home, common.environment(home)); "
+            "child, _ = ctx.__enter__(); "
+            "peak = common.reap(child, 10); "
+            "ctx.__exit__(None, None, None); "
+            "tmp.cleanup(); "
+            "print(peak)"
+        )
+        env = os.environ | {"PYTHONPATH": str(common.ROOT)}
+        out = subprocess.check_output([sys.executable, "-c", probe], env=env, text=True, timeout=60)
+        peak = int(out.strip().splitlines()[-1])
+        self.assertGreater(peak, 0)
+        self.assertLess(peak, 20 * 1024 * 1024, f"peak={peak} bytes after 500 MiB parent alloc")
+
+    def test_reap_reports_fast_target_memory_spike(self):
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            spike = "b = bytearray(64 * 1024 * 1024); b[::4096] = b'\\x01' * (len(b) // 4096)"
+            with common.launch([sys.executable, "-c", spike], home, common.environment(home)) as (child, _):
+                peak = common.reap(child, 10)
+            self.assertGreaterEqual(peak, 50 * 1024 * 1024, f"peak={peak} bytes for 64 MiB spike")
 
 
 if __name__ == "__main__":

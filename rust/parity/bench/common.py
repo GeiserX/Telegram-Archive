@@ -33,42 +33,66 @@ def stats(samples):
     return {"n": len(samples), "median": median(ordered), "p95": ordered[math.ceil(0.95 * len(ordered)) - 1]}
 
 
-def _vmhwm(pid):
-    """Read a live Linux child's post-exec peak RSS (bytes) from /proc."""
-    if sys.platform != "linux":
-        return None
+GNU_TIME = "/usr/bin/time"
+
+
+def _child_pids(pid):
     try:
-        with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as status:
-            for line in status:
-                if line.startswith("VmHWM:"):
-                    return int(line.split()[1]) * 1024
-    except OSError, ValueError, IndexError:
-        return None
-    return None
+        text = Path(f"/proc/{pid}/task/{pid}/children").read_text(encoding="ascii")
+    except OSError:
+        return []
+    pids = []
+    for token in text.split():
+        try:
+            pids.append(int(token))
+        except ValueError:
+            continue
+    return pids
+
+
+def _signal_children(pid, sig):
+    for child_pid in _child_pids(pid):
+        try:
+            os.kill(child_pid, sig)
+        except ProcessLookupError:
+            pass
 
 
 def reap(child, timeout, *, stop=False):
-    # On Linux, wait4 ru_maxrss includes the parent's pre-exec RSS when Popen
-    # forks. /proc/<pid>/status VmHWM tracks only the child's post-exec mm;
-    # read it before stopping and while waiting, falling back to wait4 only
-    # if the child exited before /proc could be sampled (or on macOS, where
-    # posix_spawn isolates ru_maxrss from the parent).
-    peak = _vmhwm(child.pid) or 0
+    # On Linux, os.wait4 ru_maxrss inherits the driver's pre-exec RSS across
+    # fork. launch() wraps the target in a tiny reaper (GNU /usr/bin/time) so
+    # wait4 runs on the grandchild from a ~2 MiB baseline. On macOS, Popen uses
+    # posix_spawn, so os.wait4 already isolates the child's ru_maxrss.
+    deadline = time.monotonic() + timeout
+    if sys.platform == "linux":
+        rss_path = getattr(child, "_rss_path", None)
+        if rss_path is None:
+            raise RuntimeError("Linux reap requires a child started through launch()")
+        if stop:
+            while child.poll() is None and not _child_pids(child.pid) and time.monotonic() < deadline:
+                time.sleep(0.001)
+            _signal_children(child.pid, signal.SIGTERM)
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            child.wait(timeout=remaining)
+        except subprocess.TimeoutExpired as error:
+            raise TimeoutError(f"child did not exit in {timeout}s") from error
+        ok = child.returncode == 0 or (stop and child.returncode in (-signal.SIGTERM, 128 + signal.SIGTERM))
+        if not ok:
+            raise RuntimeError(f"child exited with status {child.returncode}")
+        lines = rss_path.read_text(encoding="ascii", errors="replace").strip().splitlines()
+        if not lines:
+            raise RuntimeError("reaper did not record peak RSS")
+        return int(lines[-1].strip()) * 1024
     if stop:
         os.kill(child.pid, signal.SIGTERM)
-    deadline = time.monotonic() + timeout
     while True:
-        hwm = _vmhwm(child.pid)
-        if hwm:
-            peak = max(peak, hwm)
         pid, status, usage = os.wait4(child.pid, os.WNOHANG)
         if pid:
             child.returncode = os.waitstatus_to_exitcode(status)
             if child.returncode != 0 and not (stop and child.returncode == -signal.SIGTERM):
                 raise RuntimeError(f"child exited with status {child.returncode}")
-            if peak:
-                return peak
-            return usage.ru_maxrss if sys.platform == "darwin" else usage.ru_maxrss * 1024
+            return usage.ru_maxrss
         if time.monotonic() >= deadline:
             raise TimeoutError(f"child did not exit in {timeout}s")
         time.sleep(0.001)
@@ -76,9 +100,17 @@ def reap(child, timeout, *, stop=False):
 
 @contextmanager
 def launch(command, home, env, stdout=subprocess.DEVNULL):
+    rss_path = None
+    argv = command
+    if sys.platform == "linux":
+        if not os.path.isfile(GNU_TIME):
+            raise RuntimeError("GNU /usr/bin/time is required on Linux for isolated RSS accounting")
+        rss_path = home / f".reaper-rss-{os.getpid()}-{time.monotonic_ns()}"
+        argv = [GNU_TIME, "-o", str(rss_path), "-f", "%M", "--", *command]
     with (home / "stderr.log").open("wb") as log:
         start = time.perf_counter()
-        child = subprocess.Popen(command, cwd=home, env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=log)
+        child = subprocess.Popen(argv, cwd=home, env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=log)
+        child._rss_path = rss_path
         try:
             yield child, start
         except Exception:
@@ -86,5 +118,9 @@ def launch(command, home, env, stdout=subprocess.DEVNULL):
             raise
         finally:
             if child.returncode is None:
+                if rss_path is not None:
+                    _signal_children(child.pid, signal.SIGKILL)
                 child.kill()
                 child.wait()
+            if rss_path is not None:
+                rss_path.unlink(missing_ok=True)
