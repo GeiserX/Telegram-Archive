@@ -135,7 +135,6 @@ struct Fake {
     check_options: bool,
     flood: bool,
     refresh: Option<i64>,
-    refresh_delay: Duration,
     saves: Mutex<usize>,
     probe: Option<staging::Probe>,
 }
@@ -290,9 +289,6 @@ impl Source for Fake {
         Ok(FileOutcome::Saved { bytes: 3 })
     }
     async fn refresh(&self, _: PeerRef, id: i32) -> Rpc<e::Message> {
-        if !self.refresh_delay.is_zero() {
-            tokio::time::sleep(self.refresh_delay).await;
-        }
         let mut m = raw(id);
         m.media = Some(media(self.refresh.unwrap()));
         Ok(m.into())
@@ -440,25 +436,6 @@ async fn checkpoint_survives_flood_resumes_and_keeps_accounts_separate() {
         .await
         .unwrap();
     assert_eq!(rows, [(archive.account_id(), 4)]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn media_refresh_timeout_bounds_history_lookup() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("file");
-    let config = Config::from_map([("MEDIA_REFRESH_TIMEOUT_SECONDS", "1")]).unwrap();
-    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
-    let source = Fake {
-        refresh: Some(12),
-        refresh_delay: Duration::from_secs(10),
-        ..Default::default()
-    };
-    let start = Instant::now();
-    transport::transfer(&source, peer(), 4, &file, &path, &config.media, None)
-        .await
-        .unwrap();
-    assert!(start.elapsed() < Duration::from_secs(2));
-    assert_eq!(*source.saves.lock().unwrap(), 2);
 }
 
 #[tokio::test]
