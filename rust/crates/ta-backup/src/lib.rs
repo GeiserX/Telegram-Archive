@@ -275,7 +275,10 @@ impl Prepared {
                 return Err(Error::Invalid);
             }
             info.size = info.size.or_else(|| i64::try_from(doc.size).ok());
-            info.mime.get_or_insert_with(|| doc.mime_type.clone());
+            // An empty type is no type, as in 9.x: a photo has none.
+            if info.mime.is_none() && !doc.mime_type.is_empty() {
+                info.mime = Some(doc.mime_type.clone());
+            }
         }
         Ok(Self {
             account,

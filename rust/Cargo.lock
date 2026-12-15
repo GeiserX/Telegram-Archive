@@ -4155,6 +4155,7 @@ dependencies = [
  "ta-backup",
  "ta-config",
  "ta-db",
+ "ta-media-db",
  "ta-messages",
  "ta-telegram",
  "tempfile",
