@@ -163,6 +163,11 @@ async fn start_statistics(db: &ta_db::Database, settings: &ta_config::Config) {
     {
         eprintln!("Initial statistics unavailable");
     }
+    tokio::spawn(ta_viewer_stats::daily(
+        db.clone(),
+        settings.backup_path.clone(),
+        settings.viewer.clone(),
+    ));
 }
 
 #[cfg(test)]
