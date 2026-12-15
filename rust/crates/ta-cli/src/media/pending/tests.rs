@@ -490,3 +490,17 @@ async fn changed_attachment_on_reference_refresh_is_not_published_or_charged() {
     let work = p.queue(&mut Report::default()).await.unwrap();
     assert_eq!((work[0].file.as_deref(), work[0].attempts), (Some("41"), 0));
 }
+
+#[tokio::test]
+async fn media_refresh_limit_includes_the_first_pending_attempt() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = Config::from_map([
+        ("BACKUP_PATH", dir.path().to_str().unwrap()),
+        ("MEDIA_REFRESH_MAX_ATTEMPTS", "1"),
+    ])
+    .unwrap();
+    let src = Refreshed(AtomicUsize::new(0));
+    pass(&db, &cfg).drain(&src, 1).await.unwrap();
+    assert_eq!(src.0.load(Ordering::Relaxed), 1);
+}

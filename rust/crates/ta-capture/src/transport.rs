@@ -243,7 +243,7 @@ pub(crate) async fn transfer(
     let mut refreshed;
     let mut current = original;
     // A refreshed reference must still identify the original attachment.
-    for attempt in 1..=3 {
+    for attempt in 1..=config.refresh_max_attempts {
         let save = source.save(
             &current.download,
             path,
@@ -251,20 +251,35 @@ pub(crate) async fn transfer(
             config.media_flood_sleep_threshold,
         );
         let result = if config.download_timeout_seconds > 0 {
-            tokio::time::timeout(
+            let Ok(result) = tokio::time::timeout(
                 Duration::from_secs(config.download_timeout_seconds as u64),
                 save,
             )
             .await
-            .map_err(|_| Error::Disconnected)?
+            else {
+                continue;
+            };
+            result
         } else {
             save.await
         };
         match result {
-            Ok(FileOutcome::Saved { bytes }) if bytes == size => return Ok(()),
-            Ok(_) => return Err(Error::Size),
-            Err(Error::RefreshFile) if attempt < 3 => {
-                let e::Message::Message(m) = source.refresh(peer, id).await? else {
+            Ok(FileOutcome::Saved { bytes }) => {
+                if bytes == size && path.symlink_metadata()?.len() == size {
+                    return Ok(());
+                }
+                // Short files and expired references share one attempt budget.
+                std::fs::remove_file(path)?;
+            }
+            Ok(FileOutcome::Exists) => return Err(Error::Size),
+            Err(Error::Size) => continue,
+            Err(Error::RefreshFile) if attempt < config.refresh_max_attempts => {
+                let Ok(reply) =
+                    tokio::time::timeout(config.refresh_timeout, source.refresh(peer, id)).await
+                else {
+                    continue;
+                };
+                let e::Message::Message(m) = reply? else {
                     return Err(Error::RefreshFile);
                 };
                 if m.id != id || PeerId::from(&m.peer_id) != peer.id {

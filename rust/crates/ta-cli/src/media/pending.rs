@@ -533,7 +533,7 @@ impl Pass<'_> {
         };
         let mut fresh;
         let mut request = &live.file.download;
-        for attempt in 1..=3 {
+        for attempt in 1..=policy.refresh_max_attempts {
             let save = source.save(request, path, &options);
             let result = if policy.download_timeout_seconds > 0 {
                 let limit = Duration::from_secs(policy.download_timeout_seconds as u64);
@@ -547,14 +547,16 @@ impl Pass<'_> {
             match result {
                 Ok(FileOutcome::Saved { bytes }) if bytes == live.size as u64 => return Ok(()),
                 Err(Error::Size) => continue,
-                Err(Error::RefreshFile) if attempt < 3 => {
-                    let mut reply = tokio::time::timeout(
-                        Duration::from_secs(120),
+                Err(Error::RefreshFile) if attempt < policy.refresh_max_attempts => {
+                    let Ok(reply) = tokio::time::timeout(
+                        policy.refresh_timeout,
                         source.lookup(row.chat, &[row.message]),
                     )
                     .await
-                    .map_err(|_| Error::RefreshFile)??;
-                    let m = reply
+                    else {
+                        continue;
+                    };
+                    let m = reply?
                         .remove(&row.message)
                         .flatten()
                         .ok_or(Error::RefreshFile)?;
