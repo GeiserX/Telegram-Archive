@@ -49,9 +49,7 @@ DIST = "archive_tg"
 PACKAGE = "telegram_archive"
 PROGRAM = "telegram-archive"
 ENTRY_POINTS = (
-    b"[console_scripts]\n"
-    b"archive-tg = telegram_archive._binary:main\n"
-    b"telegram-archive = telegram_archive._binary:main\n"
+    b"[console_scripts]\narchive-tg = telegram_archive._binary:main\ntelegram-archive = telegram_archive._binary:main\n"
 )
 
 BRIDGE_NAME = "telegram-archive"
@@ -838,7 +836,10 @@ def smoke(wheel, repo, real=False):
             if got != expected:
                 raise PackagingError(f"{' '.join(map(str, args[1:]))} printed {got!r}, expected {expected!r}")
         print(f"version {version}: ok")
-        _run([cli, "--help"], work, env)
+        for command in (cli, alias):
+            help_text = _run([command, "--help"], work, env)
+            if "Archive-TG" not in help_text or "usage: archive-tg " not in help_text:
+                raise PackagingError(f"{command.name} --help did not identify Archive-TG")
         if "archive-tg viewer" not in _run([cli, "viewer", "--help"], work, env):
             raise PackagingError("archive-tg viewer --help did not print the viewer usage")
         print("command line: ok")
