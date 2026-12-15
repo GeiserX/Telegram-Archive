@@ -181,6 +181,18 @@ impl Report {
                     self.errors
                         .push(format!("{name} must be a nonnegative integer."))
                 }
+                // The scheduler reads TZ as it is, with an optional leading colon.
+                "TZ" if self.role == Role::Backup
+                    && !value.is_empty()
+                    && value
+                        .trim_start_matches(':')
+                        .parse::<chrono_tz::Tz>()
+                        .is_err() =>
+                {
+                    self.errors.push(format!(
+                        "TZ={value:?} is not a time zone name such as Europe/Madrid or UTC."
+                    ))
+                }
                 // Only an empty value selects the default, as in the scheduler.
                 "SCHEDULE" if !value.is_empty() => {
                     if let Err(e) = crate::cron::Fields::parse(value) {

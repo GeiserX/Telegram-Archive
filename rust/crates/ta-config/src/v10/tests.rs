@@ -920,3 +920,29 @@ fn python_dotenv_disabled_skips_only_the_implicit_env_file() {
         assert!(status.success(), "{mode} {value:?}");
     }
 }
+
+#[test]
+fn tz_is_checked_and_an_explicit_utc_is_kept() {
+    for bad in ["Mars/Base", " UTC", "utc+2"] {
+        let loaded = read(Role::Backup, &[("TZ", bad)]);
+        assert_eq!(
+            loaded.report.errors,
+            [format!(
+                "TZ={bad:?} is not a time zone name such as Europe/Madrid or UTC."
+            )]
+        );
+    }
+    for good in ["UTC", ":UTC", "Europe/Madrid", ""] {
+        assert_eq!(
+            read(Role::Backup, &[("TZ", good)]).report.errors,
+            Vec::<String>::new(),
+            "{good}"
+        );
+    }
+    // An explicit UTC differs from unset, which means the system zone.
+    let loaded = read(Role::Backup, &[("TZ", "UTC")]);
+    let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+    commands::run(&["migrate".to_owned()], &loaded.report, &mut out, &mut err);
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.lines().any(|l| l == "TZ=UTC"), "{out}");
+}

@@ -970,8 +970,8 @@ pub(super) static SETTINGS: &[Setting] = &[
     .viewer(),
     row(
         "TZ",
-        Some("UTC"),
-        "Time zone of the schedule and the log lines.",
+        None,
+        "Time zone of the schedule and the log lines, such as Europe/Madrid. Unset means the system time zone.",
     ),
     row(
         "VAPID_CONTACT",
