@@ -21,4 +21,5 @@ tokio = { version = "1", features = ["fs", "time"] }
 
 [dev-dependencies]
 ta-backup = { path = "../ta-backup", features = ["test-clock"] }
+ta-media-db = { path = "../ta-media-db" }
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }
