@@ -679,8 +679,8 @@ async fn head_matches_shaped_get_headers_and_preserves_explicit_405() {
             get(move || async move {
                 (
                     [
-                        (header::CONTENT_TYPE, "application/json"),
-                        (header::CONTENT_LENGTH, &raw.len().to_string()),
+                        (header::CONTENT_TYPE, "application/json".to_owned()),
+                        (header::CONTENT_LENGTH, raw.len().to_string()),
                     ],
                     raw,
                 )
