@@ -4157,6 +4157,7 @@ dependencies = [
  "ta-clock",
  "ta-config",
  "ta-db",
+ "ta-media-db",
  "ta-messages",
  "ta-telegram",
  "tempfile",

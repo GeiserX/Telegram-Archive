@@ -1364,3 +1364,102 @@ async fn deleted_account_time_keeps_six_fractional_digits() {
         .unwrap();
     assert_eq!(text, "2025-01-01 00:00:00.123456");
 }
+
+// A link preview's photo carries no MIME type, as in 9.x. The YouTube
+// cleanup deletes only preview rows with one, the video files.
+#[tokio::test]
+async fn a_youtube_preview_photo_survives_the_video_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let media_root = root.path().join("media");
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), media_root.clone(), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    // Message 9 replays a 9.x row, which kept the MIME type empty.
+    sqlx::raw_sql(
+        "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+             VALUES(1,-1000000000007,'legacy','group',0);
+         INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+             VALUES(1,-1000000000007,9,'1970-01-01 00:00:51.000000','item 9',0,0);
+         INSERT INTO media(account_id,chat_id,message_id,id,type,telegram_file_id,downloaded)
+             VALUES(1,-1000000000007,9,'-1000000000007_9_webpage','webpage','31',0);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let preview = |id: i32, photo: i64| {
+        let mut m = raw(id);
+        let mut media = webpage("https://www.youtube.com/watch?v=x", "Clip", None);
+        let e::MessageMedia::WebPage(w) = &mut media else {
+            unreachable!()
+        };
+        let e::WebPage::Page(page) = &mut w.webpage else {
+            unreachable!()
+        };
+        page.photo = Some(
+            t::Photo {
+                id: photo,
+                has_stickers: false,
+                access_hash: 0,
+                file_reference: vec![],
+                date: 0,
+                dc_id: 1,
+                video_sizes: None,
+                sizes: vec![
+                    t::PhotoSize {
+                        r#type: "x".into(),
+                        w: 4,
+                        h: 3,
+                        size: 3,
+                    }
+                    .into(),
+                ],
+            }
+            .into(),
+        );
+        m.media = Some(media);
+        e::Message::from(m)
+    };
+    let cfg = Config::from_map([("DOWNLOAD_YOUTUBE_VIDEOS", "false")]).unwrap();
+    let mut sweep = client(
+        scripted(vec![preview(8, 30), preview(9, 31)]),
+        &db,
+        archive.account_id(),
+        &cfg,
+    );
+    assert_eq!(sweep.run(&archive).await.unwrap().downloads, 2);
+    let policy = ta_media_db::CleanupPolicy {
+        youtube_videos_delete_existing: true,
+        ..Default::default()
+    };
+    let report = ta_media_db::cleanup_youtube_videos(
+        &db,
+        &media_root,
+        i64::from(archive.account_id()),
+        &policy,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.deleted_records, 0);
+    let rows: Vec<(i64, Option<String>, String)> = sqlx::query_as(
+        "SELECT message_id,mime_type,file_path FROM media WHERE type='webpage' ORDER BY message_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.0, r.1.as_deref()))
+            .collect::<Vec<_>>(),
+        [(8, None), (9, None)]
+    );
+    for (_, _, path) in rows {
+        // The name keeps the .jpg the type gives a preview photo.
+        assert!(path.ends_with(".jpg"), "{path}");
+        assert_eq!(std::fs::read(path).unwrap(), b"abc");
+    }
+}

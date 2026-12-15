@@ -132,7 +132,9 @@ fn observe(media: &e::MessageMedia, config: &MediaConfig) -> Option<Observation>
     let mut meta = MediaMetadata::default();
     let (id, name, download) = if let Some(e::Photo::Photo(p)) = photo {
         meta.kind = if web { "webpage" } else { "photo" };
-        meta.mime = Some("image/jpeg".into());
+        // 9.x keeps no MIME type for a link preview's photo, and the YouTube
+        // cleanup reads one there as a video file.
+        meta.mime = (!web).then(|| "image/jpeg".into());
         let (size, w, h) = p
             .sizes
             .iter()
