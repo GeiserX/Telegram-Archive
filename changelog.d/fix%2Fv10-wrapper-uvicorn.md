@@ -1,0 +1,1 @@
+- Keep legacy Uvicorn commands on loopback by default, honor `UVICORN_HOST` and `UVICORN_PORT`, and explain how to migrate unsupported options. The stock viewer image still listens on all container interfaces.
