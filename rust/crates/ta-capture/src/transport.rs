@@ -262,6 +262,28 @@ pub(crate) fn cdn_options(config: &AccountScopedConfig<'_>) -> Option<Options> {
     Some(opts)
 }
 
+/// The refresh failures 9.x catches in `_refresh_message_for_media`
+/// (telegram_backup.py:4959-4961) before it tries the file again with the
+/// reference it has. Anything else still ends the transfer.
+fn retry_anyway(error: &Error) -> bool {
+    matches!(
+        error,
+        // RPCError: any error the server answered, flood waits included.
+        // RefreshFile also stands for a message that is gone, which 9.x
+        // treats the same way (:4962-4964).
+        Error::Rpc { .. }
+            | Error::Flood { .. }
+            | Error::Unauthorized
+            | Error::CodeExpired
+            | Error::RefreshFile
+            // ConnectionError: the connection broke or the sender stopped.
+            | Error::Disconnected
+            | Error::Stopped
+            // OSError
+            | Error::File(_)
+    )
+}
+
 pub(crate) async fn transfer(
     source: &impl Source,
     peer: PeerRef,
@@ -306,15 +328,17 @@ pub(crate) async fn transfer(
             Ok(FileOutcome::Saved { bytes }) if bytes == size => return Ok(()),
             Ok(_) => return Err(Error::Size),
             Err(Error::RefreshFile) if attempt < policy.max_attempts => {
-                // A refresh that misses its deadline keeps the current
-                // reference and tries the file again, as 9.x does
-                // (telegram_backup.py:4945-4961 and :5058-5063).
-                let Ok(fresh) =
-                    tokio::time::timeout(policy.timeout, source.refresh(peer, id)).await
-                else {
-                    continue;
-                };
-                let e::Message::Message(m) = fresh? else {
+                // A refresh that misses its deadline or fails the way
+                // retry_anyway lists keeps the current reference and tries
+                // the file again, as 9.x does (telegram_backup.py:4945-4961
+                // and :5058-5063).
+                let fresh =
+                    match tokio::time::timeout(policy.timeout, source.refresh(peer, id)).await {
+                        Ok(Ok(message)) => message,
+                        Ok(Err(error)) if !retry_anyway(&error) => return Err(error),
+                        _ => continue,
+                    };
+                let e::Message::Message(m) = fresh else {
                     return Err(Error::RefreshFile);
                 };
                 if m.id != id || PeerId::from(&m.peer_id) != peer.id {
