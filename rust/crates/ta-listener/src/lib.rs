@@ -266,14 +266,16 @@ impl<'a> Listener<'a> {
         Ok(())
     }
 
-    async fn delete(&mut self, known: Option<i64>, ids: &[i32]) -> Result<()> {
+    /// The messages that a hard delete removed.
+    async fn delete(&mut self, known: Option<i64>, ids: &[i32]) -> Result<Vec<(i64, i64)>> {
         let cfg = &self.config.base.listener;
+        let mut removed = Vec::new();
         if !cfg.listen_deletions {
             self.stats.deletions_skipped += ids.len() as u64;
-            return Ok(());
+            return Ok(removed);
         }
         if known.is_some_and(|c| !self.allows(c, None)) {
-            return Ok(());
+            return Ok(removed);
         }
         for &id in ids {
             self.stats.deletions_received += 1;
@@ -307,6 +309,7 @@ impl<'a> Listener<'a> {
                     date
                 }
                 DeletionMode::Hard => {
+                    removed.push((chat, id));
                     data["deletion_mode"] = "hard".into();
                     ta_backup::now().format("%FT%T%.6f").to_string()
                 }
@@ -318,7 +321,7 @@ impl<'a> Listener<'a> {
                     .await;
             }
         }
-        Ok(())
+        Ok(removed)
     }
 
     async fn message(
@@ -550,7 +553,7 @@ impl<'a> Listener<'a> {
         client: &mut impl Client,
         batch: &UpdateAndPeers,
         at: NaiveDateTime,
-        window: Option<&mut Pending>,
+        mut window: Option<&mut Pending>,
     ) -> Result<()> {
         let peers = Peers::new(&batch.1, &batch.2);
         let mut pending = IndexMap::new();
@@ -578,7 +581,13 @@ impl<'a> Listener<'a> {
                                 .ok_or(Error::Invalid)
                         })
                         .transpose()?;
-                    self.delete(chat, ids).await?;
+                    // A hard delete also removed the message's journaled snapshot.
+                    for key in self.delete(chat, ids).await? {
+                        pending.shift_remove(&key);
+                        if let Some(window) = window.as_deref_mut() {
+                            window.shift_remove(&key);
+                        }
+                    }
                 }
                 Event::Pins { peer, pinned, ids } => {
                     let chat = peer.bot_api_dialog_id().ok_or(Error::Invalid)?;

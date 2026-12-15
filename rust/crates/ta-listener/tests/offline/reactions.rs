@@ -423,3 +423,53 @@ async fn committed_snapshot_is_published_even_if_its_readback_fails() {
     assert_eq!(frames[0]["data"]["reactions"][0]["count"], 4);
     assert_eq!(staged(&pool).await, 0);
 }
+
+fn react_to(id: i32, n: i32) -> e::Update {
+    t::UpdateMessageReactions {
+        peer: t::PeerUser { user_id: 7 }.into(),
+        msg_id: id,
+        top_msg_id: None,
+        saved_peer_id: None,
+        reactions: aggregate(n, false),
+    }
+    .into()
+}
+
+#[tokio::test]
+async fn hard_delete_removes_the_journaled_reaction_snapshot() {
+    let cfg = config(&[
+        ("REACTION_DEBOUNCE_SECONDS", "3600"),
+        ("LISTEN_DELETIONS", "true"),
+        ("DELETION_MODE", "hard"),
+    ]);
+    let (mut listener, pool) = setup(&cfg).await;
+    listener
+        .apply(
+            &mut Offline,
+            &batch(vec![new(msg(7, 2, "two")), new(msg(7, 3, "three"))]),
+        )
+        .await
+        .unwrap();
+    let idle = Notify::new();
+    let mut live = Live::new(
+        &idle,
+        [
+            batch(vec![react_to(2, 4)]),
+            batch(vec![delete(&[2])]),
+            // Staging at the end of this envelope must not bring it back.
+            batch(vec![react_to(3, 1), delete(&[3])]),
+        ],
+    );
+    let (finish, stop) = tokio::sync::oneshot::channel();
+    let observe = async {
+        idle.notified().await;
+        assert_eq!(scalar(&pool, "SELECT count(*) FROM messages").await, 0);
+        assert_eq!(staged(&pool).await, 0);
+        finish.send(()).unwrap();
+    };
+    let mut client = Offline;
+    let drive = listener.drive(&mut live, &mut client, async { stop.await.unwrap() });
+    let (_, result) = tokio::join!(observe, drive);
+    result.unwrap();
+    assert_eq!(live.feed.acks, 3);
+}

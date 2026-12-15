@@ -260,6 +260,12 @@ impl Listener<'_> {
                     "DELETE FROM metadata WHERE key=$1",
                     format!("{}{id}", ta_backup::reaction_prefix(a, c))
                 );
+                // The listener's own journaled snapshot holds counts too.
+                write!(
+                    &mut tx,
+                    "DELETE FROM metadata WHERE key=$1",
+                    format!("{}{c}:{id}", self.reaction_prefix())
+                );
                 write!(&mut tx,"DELETE FROM media_transcripts WHERE account_id=$1 AND media_id IN
             (SELECT id FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
              UNION SELECT media_id FROM media_versions WHERE account_id=$1 AND chat_id=$2 AND message_id=$3)",a,c,id);
