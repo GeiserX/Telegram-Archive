@@ -153,7 +153,8 @@ async fn delivery_uses_archived_identity_and_first_tombstone_only() {
         .unwrap();
     assert_eq!(edited["old_text"], "old");
     assert_eq!(edited["new_text"], "new");
-    assert_eq!(edited["date"], "1970-01-01T00:00:55");
+    // 9.x sends the edit time with its UTC offset, as the webhook docs promise.
+    assert_eq!(edited["date"], "1970-01-01T00:00:55+00:00");
     let deleted = events
         .iter()
         .find(|e| e["event"] == "message_deleted")

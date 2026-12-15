@@ -476,12 +476,14 @@ impl<'a> Listener<'a> {
                 self.emit(NotificationType::Edit, chat, data).await;
                 if self.wants(Hook::MessageEdited, chat) {
                     prior.media_type = kind.or_else(|| msg.metadata_kind()).map(str::to_owned);
+                    // 9.x sends Telegram's edit time with its UTC offset.
+                    let date = msg.edit_date().map(|d| d.format("%FT%T+00:00").to_string());
                     self.webhook(
                         Hook::MessageEdited,
                         chat,
                         id,
                         prior,
-                        row["edit_date"].as_str(),
+                        date.as_deref(),
                         new_text,
                     )
                     .await;
