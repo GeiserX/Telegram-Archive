@@ -126,7 +126,7 @@ async fn cleanup(
         .map_err(|_| ta_backup::Error::Storage)?
         .failed;
     if failed > 0 {
-        eprintln!("Media cleanup could not remove {failed} item(s).");
+        ta_say::err!("Media cleanup could not remove {failed} item(s).");
     }
     Ok(())
 }
@@ -165,11 +165,16 @@ pub async fn sweep(
     if cfg.verify_media {
         let r = verify::run(&db, client, cfg, report.account_id, skip).await?;
         if r.media_root_not_visible {
-            eprintln!("Media verification skipped because the media directory is unavailable.");
+            ta_say::err!("Media verification skipped because the media directory is unavailable.");
         } else {
-            eprintln!(
+            ta_say::err!(
                 "Media verification checked {}, restored {}, downloaded {}, failed {}, queued {}, queue errors {}.",
-                r.checked, r.restored, r.redownloaded, r.failed, r.refetch, r.refetch_failed
+                r.checked,
+                r.restored,
+                r.redownloaded,
+                r.failed,
+                r.refetch,
+                r.refetch_failed
             );
         }
     }

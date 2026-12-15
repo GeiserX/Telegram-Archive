@@ -1,0 +1,2 @@
+- The first start checks an imported 9.x login before it keeps it. The new store is built and logged in to in a private staging folder, and it is put in place only after the check passes and that trial connection has fully stopped. A wrong phone number or a stop during the check leaves no store behind, so the next start imports again.
+- Commands no longer crash when the terminal or pipe that reads their output closes. A closed stdout ends the command quietly with exit status 141, and a closed stderr no longer stops the scheduler from disconnecting each account.

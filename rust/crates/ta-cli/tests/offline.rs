@@ -466,3 +466,28 @@ async fn html_import_requires_a_chat_and_persists_joined_messages_across_pages()
     );
     db.close().await;
 }
+
+/// A reader that goes away, as with `| head`, ends the command quietly with
+/// exit status 141: no panic and no error line. The help text and a
+/// command's own output both go through it.
+#[cfg(unix)]
+#[test]
+fn a_closed_stdout_ends_the_command_quietly() {
+    use std::process::Stdio;
+    let f = Fixture::new();
+    for args in [&["check-health", "--help"][..], &["migrate"][..]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = f
+            .command()
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(writer)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(141), "{args:?}: {err}");
+        assert!(!err.contains("panicked"), "{args:?}: {err}");
+        assert!(!err.contains("I/O error"), "{args:?}: {err}");
+    }
+}

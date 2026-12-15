@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![forbid(unsafe_code)]
 #![recursion_limit = "256"]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+#![cfg_attr(test, allow(clippy::print_stdout, clippy::print_stderr))]
 
 mod export;
 mod gaps;
@@ -196,11 +198,12 @@ fn heartbeat(env: &Environment) -> &str {
 // Like the container probe, use only process settings and the file's mtime.
 fn check_health(env: &Environment, args: &[OsString]) -> u8 {
     if matches!(args, [opt] if opt == "-h" || opt == "--help") {
-        println!("usage: telegram-archive check-health\nCheck the scheduler heartbeat file.");
-        return 0;
+        return ta_say::status(ta_say::out!(
+            "usage: telegram-archive check-health\nCheck the scheduler heartbeat file."
+        ));
     }
     if !args.is_empty() {
-        eprintln!("usage: telegram-archive check-health");
+        ta_say::err!("usage: telegram-archive check-health");
         return 2;
     }
     let Some(age) = env
@@ -212,7 +215,7 @@ fn check_health(env: &Environment, args: &[OsString]) -> u8 {
         .and_then(Duration::try_seconds)
         .filter(|age| *age > Duration::zero())
     else {
-        eprintln!("Invalid HEARTBEAT_MAX_AGE_SECONDS.");
+        ta_say::err!("Invalid HEARTBEAT_MAX_AGE_SECONDS.");
         return 1;
     };
     u8::from(!heartbeat_file_fresh(heartbeat(env), Utc::now(), age))
