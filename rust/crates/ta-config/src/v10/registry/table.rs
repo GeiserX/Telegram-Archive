@@ -109,7 +109,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "CHECKPOINT_INTERVAL",
         Some("1"),
-        "Save a chat's progress every N batches.",
+        "Accepted for 9.x compatibility. 10.0 ignores it and saves a chat's progress after every batch.",
     )
     .backup(),
     row(
@@ -504,13 +504,13 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "MEDIA_REFRESH_MAX_ATTEMPTS",
         Some("3"),
-        "Attempts per file within one run, the first included.",
+        "Accepted for 9.x compatibility. 10.0 ignores it and makes up to 3 download attempts per file within one run.",
     )
     .backup(),
     row(
         "MEDIA_REFRESH_TIMEOUT_SECONDS",
         Some("120"),
-        "Time limit for re-fetching one message to refresh its file reference.",
+        "Accepted for 9.x compatibility. 10.0 ignores it.",
     )
     .backup(),
     row(

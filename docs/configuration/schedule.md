@@ -141,7 +141,7 @@ Each chat has a stored position per account: the id of the newest message alread
 
 The backup saves its position after every batch of [`BATCH_SIZE`](../reference/environment-variables.md#batch_size) messages (100 by default). After a crash it fetches messages since the last saved position.
 
-10.x accepts `CHECKPOINT_INTERVAL` with a warning and ignores its value. Remove it to keep the 9.x default of one batch. You can no longer delay a save for several batches.
+10.0 accepts `CHECKPOINT_INTERVAL` but ignores its value, and it logs no warning. The backup saves after every batch, the 9.x default. A value above 1 does not delay the save.
 
 A message that fails to process holds the position just before it. The rest of the chat is still stored, and the failed message is tried again on the next run. Once the same message has failed on 2 separate runs, the position moves past it. The backup records its id in the metadata.
 
