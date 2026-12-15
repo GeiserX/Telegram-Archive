@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Every command runs with a clean environment, temporary paths and no login.
 use serde_json::Value;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
     time::{Duration, SystemTime},
 };
@@ -556,6 +558,7 @@ fn a_held_session_names_the_other_process_and_points_at_schedule() {
 }
 
 /// A version 7 Telethon session with an authorization key, as 9.x leaves it.
+#[cfg(unix)]
 async fn telethon_file(path: &Path) {
     use sqlx::Connection;
     let url = format!("sqlite://{}?mode=rwc", path.display());
