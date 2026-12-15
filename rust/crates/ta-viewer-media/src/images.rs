@@ -27,10 +27,11 @@ pub(super) async fn history(
     Params(reference): Params<String>,
 ) -> Result<Json<Value>> {
     let chat = app.chat(&user, &reference).await?;
+    let root = app.resolved_root();
     let mut entries = Vec::new();
     for (photo, seen) in sightings(&app, &chat).await? {
         let url = photo.map(|p| format!("/media/avatar/{reference}?photo_id={p}"));
-        let available = if let (Some(p), Some(root)) = (photo, &app.root) {
+        let available = if let (Some(p), Some(root)) = (photo, root.as_deref()) {
             files::contained(
                 root,
                 &avatar_dir(root, &chat.kind).join(format!("{}_{p}.jpg", chat.id)),
@@ -70,12 +71,13 @@ async fn avatar_file(
     app: &App,
     chat: Chat,
     explicit: Option<i64>,
+    head: bool,
     headers: &HeaderMap,
 ) -> Result<Response> {
     let root = app.root()?;
-    let dir = avatar_dir(root, &chat.kind);
+    let dir = avatar_dir(&root, &chat.kind);
     let dir = fs::canonicalize(dir).await.map_err(|_| no_file())?;
-    if !dir.starts_with(root) {
+    if !dir.starts_with(&root) {
         return Err(no_file());
     }
     let recorded: Option<i64> = with_pool!(app.db, |pool| sqlx::query_scalar::<_, Option<i64>>(
@@ -98,8 +100,8 @@ async fn avatar_file(
     }
     let photo = |p: i64| dir.join(format!("{}_{p}.jpg", chat.id));
     if let Some(p) = explicit.or(recorded) {
-        if let Some(path) = files::contained(root, &photo(p)).await {
-            return files::serve(&path, headers, "image/jpeg", None, files::PRIVATE).await;
+        if let Some(path) = files::contained(&root, &photo(p)).await {
+            return files::serve(&path, headers, head, "image/jpeg", None, files::PRIVATE).await;
         }
         if explicit.is_some() {
             return Err(no_file());
@@ -109,11 +111,11 @@ async fn avatar_file(
     // recorded a photo for the id, fall back only to photos this account saw,
     // newest sighting first, so another account's photo is never served.
     let path = if recorded.is_none() && seen.is_empty() {
-        newest(root, &dir, chat.id).await
+        newest(&root, &dir, chat.id).await
     } else {
         let mut found = None;
         for p in seen.iter().filter_map(|(p, _)| *p) {
-            if let Some(path) = files::contained(root, &photo(p)).await {
+            if let Some(path) = files::contained(&root, &photo(p)).await {
                 found = Some(path);
                 break;
             }
@@ -121,7 +123,7 @@ async fn avatar_file(
         found
     };
     let path = path.ok_or_else(no_file)?;
-    files::serve(&path, headers, "image/jpeg", None, files::PRIVATE).await
+    files::serve(&path, headers, head, "image/jpeg", None, files::PRIVATE).await
 }
 
 pub(super) async fn avatar(
@@ -129,6 +131,7 @@ pub(super) async fn avatar(
     Extension(user): Extension<Principal>,
     Params(reference): Params<String>,
     Query(args): Query<Args>,
+    method: Method,
     headers: HeaderMap,
 ) -> Result<Response> {
     let chat = app.chat(&user, &reference).await?;
@@ -136,12 +139,13 @@ pub(super) async fn avatar(
         .get("photo_id")
         .map(|v| integer("query", "photo_id", v))
         .transpose()?;
-    avatar_file(&app, chat, explicit, &headers).await
+    avatar_file(&app, chat, explicit, method == Method::HEAD, &headers).await
 }
 pub(super) async fn sender(
     State(app): State<Shared>,
     Extension(user): Extension<Principal>,
     Params((reference, message)): Params<(String, String)>,
+    method: Method,
     headers: HeaderMap,
 ) -> Result<Response> {
     let chat = app.chat(&user, &reference).await?;
@@ -161,6 +165,7 @@ pub(super) async fn sender(
             kind: "private".into(),
         },
         None,
+        method == Method::HEAD,
         &headers,
     )
     .await
@@ -256,9 +261,19 @@ pub(super) async fn emoji_info(
                 json!("ids must be 1 to 100 document ids"),
             )
         })?;
+    let root = app.resolved_root();
     let mut answer = json!({});
     for row in read_emoji(&app, &ids).await? {
-        let kind = row.ready().map(|(_, kind)| kind);
+        let kind = match (row.ready(), root.as_deref()) {
+            (Some((name, kind)), Some(root))
+                if files::contained(root, &root.join("_emoji").join(name))
+                    .await
+                    .is_some_and(|path| files::inline(&path).is_some()) =>
+            {
+                Some(kind)
+            }
+            _ => None,
+        };
         answer[row.document_id.to_string()] = json!({"kind":kind,"alt":row.alt,"text_color":row.text_color.unwrap_or(0)!=0,"ready":kind.is_some()});
     }
     Ok(Json(answer))
@@ -267,6 +282,7 @@ pub(super) async fn emoji(
     State(app): State<Shared>,
     Extension(user): Extension<Principal>,
     Params(raw): Params<String>,
+    method: Method,
     headers: HeaderMap,
 ) -> Result<Response> {
     let root = app.root()?;
@@ -274,13 +290,14 @@ pub(super) async fn emoji(
     let id = document(&raw).ok_or_else(no_file)?;
     let row = read_emoji(&app, &[id]).await?.pop().ok_or_else(no_file)?;
     let (name, _) = row.ready().ok_or_else(no_file)?;
-    let path = files::contained(root, &root.join("_emoji").join(name))
+    let path = files::contained(&root, &root.join("_emoji").join(name))
         .await
         .ok_or_else(no_file)?;
     let mime = files::inline(&path).ok_or_else(no_file)?;
     files::serve(
         &path,
         &headers,
+        method == Method::HEAD,
         mime,
         None,
         "private, max-age=31536000, immutable",

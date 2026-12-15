@@ -14795,7 +14795,7 @@
                             for (const editMsg of editRows) {
                                 editMsg.text = data.new_text
                                 editMsg.edit_date = data.edit_date
-                                editMsg.edit_hide = data.edit_hide ? 1 : 0
+                                editMsg.edit_hide = data.edit_hide ?? null
                                 // An edit of the formatting only keeps the text; the frame
                                 // carries the new entities (none when the text was cut).
                                 if ('entities' in data) {
@@ -18488,7 +18488,7 @@
 
                     // Check explicit flag first (available in v2.0+)
                     if (msg.is_outgoing !== undefined && msg.is_outgoing !== null) {
-                        return msg.is_outgoing === 1
+                        return msg.is_outgoing === true || msg.is_outgoing === 1
                     }
 
                     // Fallback for private chats (legacy)

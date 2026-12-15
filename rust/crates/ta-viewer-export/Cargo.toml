@@ -10,10 +10,10 @@ ta-config = { path = "../ta-config" }
 ta-db = { path = "../ta-db" }
 ta-export = { path = "../ta-export" }
 ta-scope = { path = "../ta-scope" }
+ta-thumbnails = { path = "../ta-thumbnails" }
 async-stream = "0.3"
 axum = "0.8"
 chrono = "0.4"
-image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 jiff = "0.2"
 percent-encoding = "2"
 serde_json = { version = "1", features = ["preserve_order"] }
