@@ -286,7 +286,7 @@ impl Report {
             // Any valid id: the account number may not fit one.
             "API_ID" => "1".to_owned(),
             "API_HASH" => "placeholder".to_owned(),
-            _ => format!("tg-archive-check-{index}"),
+            _ => format!("telegram-archive-check-{index}"),
         };
         for (dense, &index) in (1..).zip(&declared) {
             for field in ["API_ID", "API_HASH", "PHONE_NUMBER"] {
