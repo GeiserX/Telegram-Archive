@@ -191,6 +191,39 @@ ignored invalid line
 }
 
 #[test]
+fn an_installed_capture_snapshot_still_prepares_storage() {
+    // A subprocess, because the snapshot is installed once per process.
+    if let Some(root) = std::env::var_os("TA_CONFIG_INSTALL_CHILD") {
+        let archive = Path::new(&root).join("data/archive");
+        let values = [(
+            "BACKUP_PATH".to_owned(),
+            archive.to_str().unwrap().to_owned(),
+        )];
+        ta_config::v10::Loaded::read(ta_config::v10::Role::Backup, values.into(), None, true)
+            .install()
+            .unwrap();
+        // The viewer prepares only the storage its database needs.
+        Config::viewer_from_env().unwrap();
+        assert!(!archive.exists());
+        let c = Config::from_env().unwrap();
+        assert!(c.backup_path.is_dir() && c.session_dir.is_dir());
+        assert!(c.database_path.parent().unwrap().is_dir());
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env("TA_CONFIG_INSTALL_CHILD", root.path())
+        .args([
+            "--exact",
+            "an_installed_capture_snapshot_still_prepares_storage",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
 fn strict_bool_vocabulary_and_bounded_numeric_parsing() {
     for (value, expected) in [
         ("1", true),
