@@ -335,7 +335,7 @@ fn is_template(name: &str) -> bool {
 fn equals_default(setting: Option<&Setting>, value: &str) -> bool {
     setting
         .and_then(|s| s.default)
-        .is_some_and(|default| default.trim() == value.trim())
+        .is_some_and(|default| default == value)
 }
 
 struct Row {
@@ -1137,6 +1137,30 @@ mod tests {
         assert_eq!(code, EXIT_INVALID);
         assert!(out.is_empty());
         assert!(err.contains("nothing printed"));
+    }
+
+    #[test]
+    fn a_value_with_spaces_is_not_the_default() {
+        // The database connection keeps the space, so it names another database.
+        let r = report(
+            Role::Backup,
+            &[
+                ("POSTGRES_DB", "telegram_backup ", ".env"),
+                ("POSTGRES_USER", "telegram", ".env"),
+            ],
+        );
+        let real = |r: &Report, words: &[&str]| {
+            let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+            let code = run(&args(words), r, &mut out, &mut err);
+            (code, String::from_utf8(out).expect("utf-8 stdout"))
+        };
+        let (code, out) = real(&r, &["migrate"]);
+        assert_eq!(code, EXIT_OK);
+        assert!(out.contains("POSTGRES_DB='telegram_backup '\n"), "{out}");
+        assert!(!out.contains("POSTGRES_USER="), "{out}");
+        let (_, shown) = real(&r, &["show"]);
+        assert!(shown.contains("POSTGRES_DB"), "{shown}");
+        assert!(!shown.contains("POSTGRES_USER"), "{shown}");
     }
 
     #[test]
