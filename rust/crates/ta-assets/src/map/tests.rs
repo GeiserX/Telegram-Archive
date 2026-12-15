@@ -114,3 +114,32 @@ async fn rejects_redirected_chat_directory() {
     ));
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn coordinates_are_spelled_as_python_repr_spells_them() {
+    // Python 3: repr(float), checked against CPython.
+    for (bits, python) in [
+        (0x3eb2000000000000_u64, "1.0728836059570312e-06"),
+        (0x3f80050000000000, "0.007822036743164062"),
+        (0x3f800b0000000000, "0.007833480834960938"),
+        (0x3ee4f8b588e368f1, "1e-05"),
+        (0x4004000000000000, "2.5"),
+        (0x4066800000000000, "180.0"),
+        (0xc040ef34d6a161e5, "-33.8688"),
+        (0x3f1a36e2eb1c432d, "0.0001"),
+        (0x3fb999999999999a, "0.1"),
+        (0x8000000000000000, "-0.0"),
+        (0x0000000000000001, "5e-324"),
+        (0x419d6f3454800000, "123456789.125"),
+    ] {
+        assert_eq!(coordinate(f64::from_bits(bits)), python, "{bits:#x}");
+    }
+    // The cache key Python wrote for a point on such a tie.
+    let point = t::GeoPoint {
+        lat: f64::from_bits(0x3eb2000000000000),
+        long: 2.5,
+        access_hash: 11,
+        accuracy_radius: None,
+    };
+    assert_eq!(stem(&point), "map_a91cd5d3bc227335");
+}
