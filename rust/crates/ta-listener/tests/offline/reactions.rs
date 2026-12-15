@@ -356,7 +356,7 @@ async fn failed_checkpoint_error_survives_a_failed_final_drain() {
 
 // A trigger on the drain's own history row runs inside its commit, after the
 // listener compared the counts and before it reads them back.
-async fn drain_once(pool: &SqlitePool, trigger: &str) -> (bool, Vec<Value>) {
+async fn drain_once(pool: &SqlitePool, trigger: &'static str) -> (bool, Vec<Value>) {
     let cfg = config(&[("REACTION_DEBOUNCE_SECONDS", "3600")]);
     let mut listener = Listener::open(
         Database::Sqlite(pool.clone()),
