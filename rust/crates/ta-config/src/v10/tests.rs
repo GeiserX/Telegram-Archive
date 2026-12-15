@@ -413,14 +413,20 @@ fn oidc_warnings_follow_9x_for_optional_and_unpaired_settings() {
         !warnings.iter().any(|w| w.starts_with("OIDC_*")),
         "{warnings:?}"
     );
-    let (warnings, errors) = warned(&[("OIDC_ISSUER", "https://issuer.example")]);
-    assert!(
-        errors.iter().any(|e| e.contains("OIDC_CLIENT_ID")),
-        "{errors:?}"
-    );
-    assert!(
-        !warnings.iter().any(|w| w.starts_with("OIDC_*")),
-        "{warnings:?}"
+    // 9.x warns and keeps password login when only part of OIDC is set.
+    let mut partial = vec![("OIDC_ISSUER", "https://issuer.example")];
+    partial.extend(&paired[4..]);
+    let loaded = read(Role::Viewer, &partial);
+    assert!(loaded.config().is_some(), "{:?}", loaded.report.errors);
+    let missing = "OIDC_* is set but incomplete, single sign-on is OFF; missing: OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_REDIRECT_URI";
+    assert_eq!(
+        loaded
+            .report
+            .warnings
+            .iter()
+            .filter(|w| w.starts_with("OIDC_*"))
+            .collect::<Vec<_>>(),
+        [missing],
     );
 }
 

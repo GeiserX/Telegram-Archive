@@ -292,17 +292,13 @@ impl Report {
             ];
             let set = |key: &str| self.values.get(key).is_some_and(|v| !v.trim().is_empty());
             let missing: Vec<&str> = oidc.into_iter().filter(|key| !set(key)).collect();
-            if oidc.iter().any(|key| set(key)) {
-                for name in &missing {
-                    self.errors
-                        .push(format!("Set {name} to complete the OIDC configuration."));
-                }
-            } else if self
-                .values
-                .iter()
-                .any(|(k, v)| k.starts_with("OIDC_") && !v.trim().is_empty())
+            // As in 9.x, an incomplete OIDC setup leaves SSO off and password login on.
+            if !missing.is_empty()
+                && self
+                    .values
+                    .iter()
+                    .any(|(k, v)| k.starts_with("OIDC_") && !v.trim().is_empty())
             {
-                // As in 9.x, optional OIDC_* settings alone leave SSO off.
                 self.warnings.push(format!(
                     "OIDC_* is set but incomplete, single sign-on is OFF; missing: {}",
                     missing.join(", ")
