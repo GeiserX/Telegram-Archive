@@ -2,7 +2,7 @@
 
 Two processes that write one Telethon session can lose or corrupt the login. A
 process that opens a session first takes an exclusive, non-blocking OS lock on
-``.telegram-archive.lock`` in the folder that holds the ``.session`` file, and keeps
+``.tg-archive.lock`` in the folder that holds the ``.session`` file, and keeps
 it until it exits. That folder is ``SESSION_DIR``, or a subfolder of it when
 ``SESSION_NAME`` names one, taken as its real path: symlinks are followed before
 ``..``, as the operating system does when it opens the file (on Windows ``..``
@@ -44,7 +44,7 @@ from .fs_paths import os_real_path
 
 logger = logging.getLogger(__name__)
 
-LOCK_FILE_NAME = ".telegram-archive.lock"
+LOCK_FILE_NAME = ".tg-archive.lock"
 
 HELD_MESSAGE = (
     "Another Archive-TG process is using the session folder {folder}. "

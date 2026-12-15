@@ -3,9 +3,9 @@ set -eu
 
 # The viewer image runs the same binary as the backup, so this wrapper names
 # the viewer role on every native command line:
-#   (no command), viewer      -> telegram-archive viewer
-#   config <args>             -> telegram-archive viewer config <args>
-#   --version                 -> telegram-archive --version
+#   (no command), viewer      -> archive-tg viewer
+#   config <args>             -> archive-tg viewer config <args>
+#   --version                 -> archive-tg --version
 # A leading archive-tg or telegram-archive is optional. Other programs in the image, such as
 # sh or check-viewer, run unchanged. Anything else exits 2, so a backup command
 # never runs here. Notices go to stderr and never repeat argument values.
@@ -20,7 +20,7 @@ esac
 
 fail() {
     if [ -n "$exec_alias" ]; then
-        echo "$1 Use telegram-archive viewer with VIEWER_HOST and VIEWER_PORT." >&2
+        echo "$1 Use archive-tg viewer with VIEWER_HOST and VIEWER_PORT." >&2
     else
         echo "$1 Remove the command override and set VIEWER_HOST and VIEWER_PORT." >&2
     fi
@@ -28,7 +28,7 @@ fail() {
 }
 
 unsupported() {
-    echo "Unsupported viewer command. This image runs telegram-archive viewer and telegram-archive viewer config <command>. Run backup commands from the archive-tg image." >&2
+    echo "Unsupported viewer command. This image runs archive-tg viewer and archive-tg viewer config <command>. Run backup commands from the archive-tg image." >&2
     exit 2
 }
 
@@ -58,7 +58,7 @@ case "${1:-}" in
         shift 3 ;;
     alembic)
         [ -z "$native" ] || unsupported
-        echo "The viewer never changes the database schema. Run telegram-archive migrate from the archive-tg image." >&2
+        echo "The viewer never changes the database schema. Run archive-tg migrate from the archive-tg image." >&2
         exit 2 ;;
     *)
         if [ -z "$native" ] && command -v "$1" >/dev/null 2>&1; then exec "$@"; fi
@@ -86,7 +86,7 @@ done
 [ -n "$app" ] || fail "Unsupported Uvicorn application."
 export VIEWER_HOST VIEWER_PORT
 
-echo "Running the legacy Uvicorn command as telegram-archive viewer. Replace it with VIEWER_HOST and VIEWER_PORT." >&2
+echo "Running the legacy Uvicorn command as archive-tg viewer. Replace it with VIEWER_HOST and VIEWER_PORT." >&2
 if [ "${VIEWER_PORT:-}" != "$configured" ] && [ -z "${HEALTHCHECK_URL:-}" ]; then
     echo "The health check probes VIEWER_PORT. Set it to the --port value." >&2
 fi

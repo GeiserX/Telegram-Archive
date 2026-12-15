@@ -7,9 +7,7 @@ Standard library only, no network. Run from anywhere; paths are arguments.
   wheel.py build --binary PATH --target TRIPLE [--repo-root DIR] [--out DIR]
   wheel.py check WHEEL... [--repo-root DIR] [--all-targets]
   wheel.py smoke WHEEL [--repo-root DIR] [--real]
-  wheel.py bridge [--out DIR]
-  wheel.py check-bridge WHEEL
-  wheel.py gate --tag vX.Y.Z [--bridge] [--repo-root DIR]
+  wheel.py gate --tag vX.Y.Z [--repo-root DIR]
 
 The version has one source: ``[project].version`` in the repository's
 ``pyproject.toml``, the same file ``ta-export/build.rs`` compiles into
@@ -45,29 +43,11 @@ SHIM = HERE / "python" / "telegram_archive"
 DEFAULT_REPO = HERE.parent.parent
 
 NAME = "archive-tg"
-DIST = "archive_tg"
 PACKAGE = "telegram_archive"
 PROGRAM = "telegram-archive"
 ENTRY_POINTS = (
     b"[console_scripts]\narchive-tg = telegram_archive._binary:main\ntelegram-archive = telegram_archive._binary:main\n"
 )
-
-BRIDGE_NAME = "telegram-archive"
-BRIDGE_DIST = "telegram_archive"
-BRIDGE_VERSION = "10.0.0"
-BRIDGE_REQUIREMENT = "archive-tg>=10,<11"
-BRIDGE_SUMMARY = "This final release installs Archive-TG 10.x."
-BRIDGE_CLASSIFIERS = ["Development Status :: 7 - Inactive"]
-BRIDGE_README = """# Archive-TG
-
-Install `archive-tg` for future updates. The native wheel provides both
-`archive-tg` and `telegram-archive` and keeps the `telegram_archive` import.
-This final release only depends on Archive-TG 10.x.
-
-For 9.x, use a fresh environment or uninstall the old distribution before
-installing Archive-TG. The two versions install files at the same paths.
-See the [upgrade guide](https://geiserx.github.io/Archive-TG/operations/upgrading/).
-"""
 
 REQUIRES_PYTHON = ">=3.10"
 EXTRA_CLASSIFIERS = ["Environment :: Console", "Programming Language :: Rust"]
@@ -117,6 +97,11 @@ class PackagingError(Exception):
 # --- version -------------------------------------------------------------
 
 
+def distributions(version):
+    """Keep in-place upgrades under the original PyPI name throughout 10.x."""
+    return (NAME, PROGRAM) if version.startswith("10.") else (NAME,)
+
+
 def project(repo):
     path = Path(repo) / "pyproject.toml"
     try:
@@ -132,11 +117,8 @@ def project(repo):
     return data
 
 
-def gate(tag, repo, bridge=False):
-    """The only route to publishing: a vX.Y.Z tag equal to pyproject, stable, 10 or later.
-
-    With ``bridge``, also require the one version the telegram-archive bridge is published for.
-    """
+def gate(tag, repo):
+    """Require a stable vX.Y.Z tag equal to pyproject, 10 or later."""
     version = project(repo)["version"]
     if not tag.startswith("v") or tag[1:] != version:
         raise PackagingError(f"tag {tag!r} does not match pyproject.toml version {version!r}")
@@ -145,8 +127,6 @@ def gate(tag, repo, bridge=False):
         raise PackagingError(f"{version} is a pre-release or development version; only X.Y.Z is published")
     if int(match.group(1)) < FIRST_BINARY_MAJOR:
         raise PackagingError(f"{version} is below {FIRST_BINARY_MAJOR}.0.0; 9.x stays the pure Python package")
-    if bridge and version != BRIDGE_VERSION:
-        raise PackagingError(f"the {BRIDGE_NAME} bridge is published once, with {BRIDGE_VERSION}, not {version}")
     return version
 
 
@@ -231,7 +211,7 @@ def _files_under(root):
     return out
 
 
-def metadata(data, *, name, version, summary, readme, requires=(), classifiers=()):
+def metadata(data, *, name, version, summary, readme, classifiers=()):
     """Core metadata 2.4 from the root pyproject's shared fields."""
     lines = ["Metadata-Version: 2.4", f"Name: {name}", f"Version: {version}", f"Summary: {summary}"]
     for author in data.get("authors", []):
@@ -243,20 +223,17 @@ def metadata(data, *, name, version, summary, readme, requires=(), classifiers=(
     for license_file in data.get("license-files", []):
         lines.append(f"License-File: {license_file}")
     shared = [c for c in data.get("classifiers", []) if not c.startswith("Programming Language :: Python :: 3.")]
-    if any(c.startswith("Development Status ::") for c in classifiers):
-        shared = [c for c in shared if not c.startswith("Development Status ::")]
     lines += [f"Classifier: {c}" for c in sorted(set(shared + list(classifiers)))]
     lines.append(f"Requires-Python: {REQUIRES_PYTHON}")
-    lines += [f"Requires-Dist: {requirement}" for requirement in requires]
     for label, url in data.get("urls", {}).items():
         lines.append(f"Project-URL: {label}, {url}")
     lines.append("Description-Content-Type: text/markdown")
     return ("\n".join(lines) + "\n\n" + readme).encode()
 
 
-def _wheel_file(tags, purelib):
+def _wheel_file(tags):
     lines = ["Wheel-Version: 1.0", "Generator: archive-tg rust/packaging/wheel.py"]
-    lines.append(f"Root-Is-Purelib: {'true' if purelib else 'false'}")
+    lines.append("Root-Is-Purelib: false")
     lines += [f"Tag: {tag}" for tag in tags]
     return ("\n".join(lines) + "\n").encode()
 
@@ -292,15 +269,15 @@ def _write(path, info, files):
 # --- archive-tg wheel ----------------------------------------------------
 
 
-def wheel_name(version, target):
-    return f"{DIST}-{version}-py3-none-{TARGETS[target][0]}.whl"
+def wheel_name(version, target, name=NAME):
+    return f"{name.replace('-', '_')}-{version}-py3-none-{TARGETS[target][0]}.whl"
 
 
 def _exe(target):
     return f"{PROGRAM}.exe" if TARGETS[target][1] == "pe" else PROGRAM
 
 
-def entries(repo, binary, target, unchecked=False):
+def entries(repo, binary, target, unchecked=False, *, name=NAME):
     """Every (path in the wheel, bytes, executable) in wheel order, RECORD excluded."""
     if target not in TARGETS:
         raise PackagingError(f"unknown target {target!r}; known: {', '.join(TARGETS)}")
@@ -325,11 +302,11 @@ def entries(repo, binary, target, unchecked=False):
         for rel, path in _files_under(web / sub):
             out.append((f"{PACKAGE}/web/{sub}/{rel}", path.read_bytes(), False))
 
-    info = f"{DIST}-{version}.dist-info"
+    info = f"{name.replace('-', '_')}-{version}.dist-info"
     readme = (Path(repo) / data.get("readme", "README.md")).read_text(encoding="utf-8")
     meta = metadata(
         data,
-        name=NAME,
+        name=name,
         version=version,
         summary=data["description"],
         readme=readme,
@@ -337,51 +314,20 @@ def entries(repo, binary, target, unchecked=False):
     )
     tags = [f"py3-none-{tag}" for tag in TARGETS[target][0].split(".")]
     out.append((f"{info}/METADATA", meta, False))
-    out.append((f"{info}/WHEEL", _wheel_file(tags, purelib=False), False))
+    out.append((f"{info}/WHEEL", _wheel_file(tags), False))
     out.append((f"{info}/entry_points.txt", ENTRY_POINTS, False))
     out += _license_entries(repo, data, info)
     return version, info, out
 
 
-def build(repo, binary, target, out_dir, unchecked=False):
-    version, info, files = entries(repo, binary, target, unchecked)
-    return _write(Path(out_dir) / wheel_name(version, target), info, files)
-
-
-# --- telegram-archive bridge -----------------
-
-
-def bridge_name():
-    return f"{BRIDGE_DIST}-{BRIDGE_VERSION}-py3-none-any.whl"
-
-
-def bridge_entries(repo):
-    data = project(repo)
-    info = f"{BRIDGE_DIST}-{BRIDGE_VERSION}.dist-info"
-    out = []
-    meta = metadata(
-        data,
-        name=BRIDGE_NAME,
-        version=BRIDGE_VERSION,
-        summary=BRIDGE_SUMMARY,
-        readme=BRIDGE_README,
-        requires=[BRIDGE_REQUIREMENT],
-        classifiers=BRIDGE_CLASSIFIERS,
-    )
-    out.append((f"{info}/METADATA", meta, False))
-    out.append((f"{info}/WHEEL", _wheel_file(["py3-none-any"], purelib=True), False))
-    out += _license_entries(repo, data, info)
-    return info, out
-
-
-def build_bridge(repo, out_dir):
-    info, files = bridge_entries(repo)
-    return _write(Path(out_dir) / bridge_name(), info, files)
+def build(repo, binary, target, out_dir, unchecked=False, *, name=NAME):
+    version, info, files = entries(repo, binary, target, unchecked, name=name)
+    return _write(Path(out_dir) / wheel_name(version, target, name), info, files)
 
 
 # --- check ---------------------------------------------------------------
 
-WHEEL_FILE = re.compile(r"^archive_tg-(?P<version>[^-]+)-py3-none-(?P<platform>[^-]+)\.whl$")
+WHEEL_FILE = re.compile(r"^(?P<dist>archive_tg|telegram_archive)-(?P<version>[^-]+)-py3-none-(?P<platform>[^-]+)\.whl$")
 
 
 def _verify_record(z, label, info):
@@ -409,11 +355,11 @@ def _headers(meta):
 
 
 def check(path, repo, unchecked=False):
-    """Inspect a built archive-tg wheel the way an installer would, plus our own rules. Returns its target."""
+    """Inspect a native wheel the way an installer would, plus our own rules. Returns its target."""
     path = Path(path)
     match = WHEEL_FILE.fullmatch(path.name)
     if not match:
-        raise PackagingError(f"{path.name}: not a {DIST} py3-none-<platform> wheel name")
+        raise PackagingError(f"{path.name}: not a supported py3-none-<platform> wheel name")
     data = project(repo)
     version = data["version"]
     if match["version"] != version:
@@ -421,7 +367,10 @@ def check(path, repo, unchecked=False):
     target = next((t for t, spec in TARGETS.items() if spec[0] == match["platform"]), None)
     if target is None:
         raise PackagingError(f"{path.name}: platform {match['platform']} is not one we build")
-    info = f"{DIST}-{version}.dist-info"
+    distribution = match["dist"].replace("_", "-")
+    if distribution not in distributions(version):
+        raise PackagingError(f"{path.name}: unexpected distribution for {version}")
+    info = f"{match['dist']}-{version}.dist-info"
     exe = f"{PACKAGE}/_bin/{_exe(target)}"
 
     with zipfile.ZipFile(path) as z:
@@ -445,7 +394,7 @@ def check(path, repo, unchecked=False):
         if z.read(f"{PACKAGE}/_version.py").decode() != f'__version__ = "{version}"\n':
             raise PackagingError(f"{path.name}: _version.py does not say {version}")
         head = _headers(z.read(f"{info}/METADATA").decode())
-        if f"Version: {version}" not in head or f"Name: {NAME}" not in head:
+        if f"Version: {version}" not in head or f"Name: {distribution}" not in head:
             raise PackagingError(f"{path.name}: METADATA name or version is wrong")
         if any(line.startswith("Requires-Dist:") for line in head):
             raise PackagingError(f"{path.name}: the binary wheel must not depend on other packages")
@@ -465,31 +414,18 @@ def check(path, repo, unchecked=False):
     return target
 
 
-def check_bridge(path, repo):
-    """The metadata-only bridge requires exactly Archive-TG 10.x."""
-    path = Path(path)
-    if path.name != bridge_name():
-        raise PackagingError(f"{path.name}: the bridge wheel must be named {bridge_name()}")
-    data = project(repo)
-    info = f"{BRIDGE_DIST}-{BRIDGE_VERSION}.dist-info"
-    with zipfile.ZipFile(path) as z:
-        names = _verify_record(z, path.name, info)
-        expected = {f"{info}/{n}" for n in ("METADATA", "WHEEL", "RECORD")}
-        expected |= {f"{info}/licenses/{n}" for n in data.get("license-files", [])}
-        if set(names) != expected:
-            extra, missing = sorted(set(names) - expected), sorted(expected - set(names))
-            raise PackagingError(f"{path.name}: unexpected files {extra}, missing files {missing}")
-        head = _headers(z.read(f"{info}/METADATA").decode())
-        if f"Name: {BRIDGE_NAME}" not in head or f"Version: {BRIDGE_VERSION}" not in head:
-            raise PackagingError(f"{path.name}: METADATA name or version is wrong")
-        requires = [line for line in head if line.startswith("Requires-Dist:")]
-        if requires != [f"Requires-Dist: {BRIDGE_REQUIREMENT}"]:
-            raise PackagingError(f"{path.name}: the bridge must require exactly {BRIDGE_REQUIREMENT}, got {requires}")
-        if f"Requires-Python: {REQUIRES_PYTHON}" not in head:
-            raise PackagingError(f"{path.name}: Requires-Python must be {REQUIRES_PYTHON}")
-        wheel = z.read(f"{info}/WHEEL").decode().splitlines()
-        if "Root-Is-Purelib: true" not in wheel or [x for x in wheel if x.startswith("Tag: ")] != ["Tag: py3-none-any"]:
-            raise PackagingError(f"{path.name}: the bridge must be a pure py3-none-any wheel")
+def check_set(paths, repo, unchecked=False, all_targets=False):
+    """Require a complete set of distributions for each requested target."""
+    seen = []
+    for path in paths:
+        target = check(path, repo, unchecked)
+        seen.append((target, path.name.split("-", 1)[0].replace("_", "-")))
+        print(f"{path.name}: ok ({target})")
+    targets = TARGETS if all_targets else {target for target, _ in seen}
+    names = distributions(project(repo)["version"])
+    expected = [(target, name) for target in targets for name in names]
+    if sorted(seen) != sorted(expected):
+        raise PackagingError(f"expected one wheel per project and target: {sorted(expected)}, got {sorted(seen)}")
 
 
 API_CHECK = r"""
@@ -695,7 +631,7 @@ def _wait_until_empty(survivors, seconds):
 class ProcessTree:
     """Run a program so that it and every process it starts can be stopped and proven gone.
 
-    On Windows the tg-archive console script is a launcher that starts Python, which
+    On Windows each console script is a launcher that starts Python, which
     starts the program, so stopping the launcher alone leaves the program running with
     its executable locked. The launcher starts suspended and joins a job object before
     it runs, so no descendant can escape the job. On POSIX the program gets its own
@@ -830,7 +766,7 @@ def smoke(wheel, repo, real=False):
         work.mkdir()
         env = clean_env()
         expected = f"Archive-TG {version}"
-        alias = venv_paths(Path(tmp) / "venv", BRIDGE_NAME)[1]
+        alias = venv_paths(Path(tmp) / "venv", PROGRAM)[1]
         for args in ([cli, "--version"], [alias, "--version"], [python, "-I", "-m", "telegram_archive", "--version"]):
             got = _run(args, work, env).strip()
             if got != expected:
@@ -862,47 +798,36 @@ def smoke(wheel, repo, real=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
-    commands = ("build", "check", "smoke", "bridge", "check-bridge", "gate")
+    commands = ("build", "check", "smoke", "gate")
     for name in commands:
         p = sub.add_parser(name)
         p.add_argument("--repo-root", type=Path, default=DEFAULT_REPO)
         if name == "build":
             p.add_argument("--binary", type=Path, required=True)
             p.add_argument("--target", required=True, choices=sorted(TARGETS))
-        if name in ("build", "bridge"):
             p.add_argument("--out", type=Path, default=Path("dist"))
         if name == "check":
             p.add_argument("wheels", nargs="+", type=Path)
-            p.add_argument("--all-targets", action="store_true", help="require exactly one wheel per target")
-        if name in ("smoke", "check-bridge"):
-            p.add_argument("wheel", type=Path)
+            p.add_argument("--all-targets", action="store_true", help="require one wheel per project on every target")
         if name == "smoke":
+            p.add_argument("wheel", type=Path)
             p.add_argument("--real", action="store_true", help="also migrate a SQLite archive and start the viewer")
         if name == "gate":
             p.add_argument("--tag", required=True)
-            p.add_argument("--bridge", action="store_true", help=f"also require version {BRIDGE_VERSION}")
         if name in ("build", "check"):
             # Tests only: lets a synthetic shell-script program stand in for the real one.
             p.add_argument("--unchecked-binary", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
         if args.command == "build":
-            print(build(args.repo_root, args.binary, args.target, args.out, args.unchecked_binary))
+            for name in distributions(project(args.repo_root)["version"]):
+                print(build(args.repo_root, args.binary, args.target, args.out, args.unchecked_binary, name=name))
         elif args.command == "check":
-            targets = [check(w, args.repo_root, args.unchecked_binary) for w in args.wheels]
-            if args.all_targets and sorted(targets) != sorted(TARGETS):
-                raise PackagingError(f"expected one wheel for each of {sorted(TARGETS)}, got {sorted(targets)}")
-            for wheel, target in zip(args.wheels, targets, strict=True):
-                print(f"{wheel.name}: ok ({target})")
+            check_set(args.wheels, args.repo_root, args.unchecked_binary, args.all_targets)
         elif args.command == "smoke":
             smoke(args.wheel, args.repo_root, args.real)
-        elif args.command == "bridge":
-            print(build_bridge(args.repo_root, args.out))
-        elif args.command == "check-bridge":
-            check_bridge(args.wheel, args.repo_root)
-            print(f"{args.wheel.name}: ok")
         else:
-            print(gate(args.tag, args.repo_root, args.bridge))
+            print(gate(args.tag, args.repo_root))
     except PackagingError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

@@ -19,6 +19,8 @@ Telegram Desktop's own export is a one-off file with no earlier versions and no 
 
 The backup and viewer share one program. Run `archive-tg schedule` to archive messages or `archive-tg viewer` to browse them. Each [Docker image](docs/getting-started/docker.md) starts its own command. You can also [install the native program from PyPI](docs/getting-started/pip.md).
 
+For a new pip install, use `archive-tg`. To upgrade 9.x in place, run `python -m pip install -U "telegram-archive<11"`. Both projects ship the same files throughout 10.x. To switch to `archive-tg`, uninstall `telegram-archive` first.
+
 Running a 9.x install? Read [Upgrading to 10.0](docs/operations/upgrading.md#upgrading-to-100).
 
 ## Features

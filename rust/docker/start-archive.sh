@@ -21,7 +21,7 @@ refuse() {
 viewer_refusal="This image runs the backup. Run the viewer and its config commands from the archive-tg-viewer image."
 
 unsupported_python() {
-    refuse "Unsupported Python command. This image has no Python. Use telegram-archive <command>, or python -m telegram_archive <command>."
+    refuse "Unsupported Python command. This image has no Python. Use archive-tg <command>, or python -m telegram_archive <command>."
 }
 
 no_sign_in() {
@@ -47,7 +47,7 @@ python_script() {
     if [ $# -eq 2 ]; then
         case $2 in
             /app/scripts/healthcheck_backup.py|scripts/healthcheck_backup.py|./scripts/healthcheck_backup.py)
-                echo "Running the legacy health check as telegram-archive check-health. Replace it with telegram-archive check-health." >&2
+                echo "Running the legacy health check as archive-tg check-health. Replace it with archive-tg check-health." >&2
                 exec telegram-archive check-health ;;
             /app/scripts/healthcheck_viewer.py|scripts/healthcheck_viewer.py|./scripts/healthcheck_viewer.py)
                 refuse "$viewer_refusal" ;;
@@ -89,19 +89,19 @@ case "${1:-}" in
                 esac ;;
             *) unsupported_python ;;
         esac
-        echo "Running the legacy Python command as telegram-archive. Replace it with telegram-archive <command>." >&2 ;;
+        echo "Running the legacy Python command as archive-tg. Replace it with archive-tg <command>." >&2 ;;
     uvicorn) refuse "$viewer_refusal" ;;
     # alembic upgrade head and telegram-archive migrate both apply every pending
     # migration. The status command does not perform startup migration.
     alembic)
         if [ $# -eq 3 ] && [ "$2" = upgrade ] && [ "$3" = head ]; then
-            echo "Running the legacy Alembic command as telegram-archive migrate. Replace it with telegram-archive migrate." >&2
+            echo "Running the legacy Alembic command as archive-tg migrate. Replace it with archive-tg migrate." >&2
             set -- migrate
         elif [ $# -eq 2 ] && [ "$2" = current ]; then
-            echo "Use telegram-archive migrate --status instead of alembic current." >&2
+            echo "Use archive-tg migrate --status instead of alembic current." >&2
             set -- migrate --status
         else
-            refuse "Unsupported Alembic command. Use telegram-archive migrate to upgrade the database schema."
+            refuse "Unsupported Alembic command. Use archive-tg migrate to upgrade the database schema."
         fi ;;
     archive-tg|telegram-archive) shift ;;
 esac

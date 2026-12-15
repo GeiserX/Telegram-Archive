@@ -28,6 +28,7 @@ on:
       - 'overrides/**'
       - '.github/workflows/docs.yml'
       - '.github/pages-redirect.html'
+      - '.github/scripts/check-pages-redirect.cjs'
       - '.github/scripts/site-check.py'
       # getting-started/docker.md includes docker-compose.yml word for word
       # with pymdownx.snippets: a change to it must rebuild the site.
@@ -111,14 +112,8 @@ jobs:
       - name: Check the built site
         run: python -I .github/scripts/site-check.py site
 
-      # The account Pages site serves this file at the old project path.
-      - name: Package and verify the old Pages redirect
-        run: |
-          mkdir -p site/legacy-pages
-          cp .github/pages-redirect.html site/legacy-pages/index.html
-          test -s site/legacy-pages/index.html
-          grep -Fq 'https://geiserx.github.io/Archive-TG/' site/legacy-pages/index.html
-          grep -Fq 'location.replace(' site/legacy-pages/index.html
+      - name: Check bookmarked links on the account Pages site
+        run: node .github/scripts/check-pages-redirect.cjs
 
       # Push to main only: workflow_dispatch can be run on any branch, and the
       # push filter above does not apply to it. Same line as docs-pages-helm.yml.
