@@ -48,7 +48,16 @@ impl Location {
                 file(path.split('?').next().unwrap_or_default())
             }
             Some("postgres" | "postgresql") => {
-                let options = format!("postgresql://{rest}").parse::<PgConnectOptions>()?;
+                // The archive's own parser: asyncpg's ssl= becomes sslmode=,
+                // and keys SQLx does not read are dropped before SQLx could
+                // log their values.
+                let options =
+                    ta_db::postgres_options(&format!("postgresql://{rest}")).map_err(|error| {
+                        match error {
+                            ta_db::Error::InvalidSsl => refused(error.to_string()),
+                            _ => MergeError::Database,
+                        }
+                    })?;
                 Ok(Self::Postgres(Box::new(options)))
             }
             _ => Err(refused("only SQLite and PostgreSQL archives can be merged")),
@@ -408,6 +417,49 @@ fn sequence_needs_advance(last: i64, called: bool, floor: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // SQLx logs a URL key it does not read, with its value, once a logger
+    // is set. Only this test sets one in this binary.
+    #[test]
+    fn a_postgres_url_keeps_tls_and_logs_no_unknown_value() {
+        use sqlx::postgres::PgSslMode;
+        use std::str::FromStr;
+        static RECORDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        struct Capture;
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record) {
+                let line = format!("{} {}", record.target(), record.args());
+                RECORDS.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+            }
+            fn flush(&self) {}
+        }
+        log::set_logger(&Capture).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+        let seen = |text: &str| {
+            RECORDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|r| r.contains(text))
+        };
+        // Positive control: SQLx's own parser does reach the logger.
+        let _ = PgConnectOptions::from_str("postgresql://u@db.invalid/a?control-key=control-value");
+        assert!(seen("control-value"));
+        let secret = format!("pw-{}", std::process::id());
+        let url = format!("postgresql+asyncpg://u@db.invalid/a?ssl=require&sslpassword={secret}");
+        let Location::Postgres(options) = Location::parse(&url).unwrap() else {
+            panic!("not PostgreSQL")
+        };
+        assert!(matches!(options.get_ssl_mode(), PgSslMode::Require));
+        assert!(!seen(&secret));
+        assert!(matches!(
+            Location::parse("postgresql://u@db.invalid/a?ssl=true"),
+            Err(MergeError::Refused(_))
+        ));
+    }
 
     #[test]
     fn sequences_never_move_backwards() {
