@@ -1,7 +1,7 @@
 //! Shared bind types and transaction boundaries for both archive schemas.
 use chrono::{NaiveDateTime, Utc};
 use jiff::civil::DateTime;
-use sqlx::{Encode, Postgres, Sqlite, Transaction, Type, encode::IsNull, error::BoxDynError};
+use sqlx::{Postgres, Sqlite, Transaction};
 use std::time::Duration;
 use ta_db::Database;
 use ta_import::{Error, Result};
@@ -17,23 +17,19 @@ pub(crate) fn checked<T, U: TryFrom<T>>(value: T) -> Sql<U> {
     U::try_from(value).map_err(|_| sqlx::Error::Protocol("archive number out of range".into()))
 }
 
-// Python compares SQLite DATETIME values lexically including six decimal
-// places. PostgreSQL uses native timestamp parameters.
-#[derive(Clone, Copy)]
-pub(crate) struct Stamp(pub NaiveDateTime);
+// SQLite DATETIME text as 9.x writes it; PostgreSQL uses native timestamps.
+pub(crate) use ta_db::Stamp;
 
-impl Stamp {
-    pub fn now() -> Self {
-        Self(Utc::now().naive_utc())
-    }
+pub(crate) fn now() -> Stamp {
+    Stamp(Utc::now().naive_utc())
+}
 
-    pub fn from_civil(value: DateTime) -> Sql<Self> {
-        value
-            .to_string()
-            .parse()
-            .map(Self)
-            .map_err(|_| sqlx::Error::Protocol("invalid archive timestamp".into()))
-    }
+pub(crate) fn from_civil(value: DateTime) -> Sql<Stamp> {
+    value
+        .to_string()
+        .parse()
+        .map(Stamp)
+        .map_err(|_| sqlx::Error::Protocol("invalid archive timestamp".into()))
 }
 
 pub(crate) fn civil(value: NaiveDateTime) -> Sql<DateTime> {
@@ -42,31 +38,6 @@ pub(crate) fn civil(value: NaiveDateTime) -> Sql<DateTime> {
         .to_string()
         .parse()
         .map_err(|_| sqlx::Error::Protocol("invalid civil timestamp".into()))
-}
-
-impl<DB: sqlx::Database> Type<DB> for Stamp
-where
-    NaiveDateTime: Type<DB>,
-{
-    fn type_info() -> DB::TypeInfo {
-        <NaiveDateTime as Type<DB>>::type_info()
-    }
-}
-impl Encode<'_, Sqlite> for Stamp {
-    fn encode_by_ref(
-        &self,
-        buf: &mut sqlx::sqlite::SqliteArgumentsBuffer,
-    ) -> std::result::Result<IsNull, BoxDynError> {
-        Encode::<Sqlite>::encode(self.0.format("%F %T%.6f").to_string(), buf)
-    }
-}
-impl Encode<'_, Postgres> for Stamp {
-    fn encode_by_ref(
-        &self,
-        buf: &mut sqlx::postgres::PgArgumentBuffer,
-    ) -> std::result::Result<IsNull, BoxDynError> {
-        Encode::<Postgres>::encode(self.0, buf)
-    }
 }
 
 pub(crate) enum Tx {

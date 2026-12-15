@@ -121,7 +121,7 @@ pub async fn create(admin: Admin, body: Bytes) -> Result {
         .bind(active)
         .bind(no_download)
         .bind(&admin.username)
-        .bind(now())
+        .bind(ta_db::Stamp(now()))
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(duplicate)?;
@@ -202,7 +202,7 @@ pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Resul
         .bind(refs.flatten())
         .bind(active)
         .bind(no_download)
-        .bind(now())
+        .bind(ta_db::Stamp(now()))
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
