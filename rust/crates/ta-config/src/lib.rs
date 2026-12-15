@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod accounts;
+pub mod cron;
 /// Numeric syntax shared with the command line.
 pub mod decimal;
 mod env;
