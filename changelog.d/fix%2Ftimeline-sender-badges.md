@@ -1,0 +1,1 @@
+- Keep sender badges consistent between the timeline and search when display filters or chat grants hide an account’s chats.
