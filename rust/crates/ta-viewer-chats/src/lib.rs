@@ -28,7 +28,9 @@ use filter::Filter;
 use rows::Chat;
 
 type Reply = Result<Json<Value>, Error>;
-type StatsCache = HashMap<(i32, i64), (Instant, Value)>;
+// Keyed by the chat's ref too: a chat deleted and archived again keeps its
+// account and Telegram id but gets a new ref, and must not reuse old stats.
+type StatsCache = HashMap<(i32, i64, String), (Instant, Value)>;
 
 struct Viewer {
     db: Database,
@@ -199,8 +201,7 @@ async fn chats(
     Query(query): Query<HashMap<String, String>>,
 ) -> Reply {
     let filter = Filter::parse(query)?;
-    let page = storage::page(&v.db, &user.scope, &filter).await?;
-    let total = storage::count(&v.db, &user.scope, &filter).await?;
+    let (page, total) = storage::page_and_total(&v.db, &user.scope, &filter).await?;
     let mut rows = v
         .decorate(
             &user.scope,
@@ -246,7 +247,7 @@ async fn stats(
 ) -> Reply {
     // Always re-resolve the exact entitled copy, including on cache hits.
     let c = storage::resolve(&v.db, &user.scope, &chat_ref).await?;
-    let key = (c.account_id, c.id);
+    let key = (c.account_id, c.id, c.chat_ref.clone());
     const TTL: Duration = Duration::from_secs(60);
     if let Some((at, value)) = v.stats.lock().await.get(&key)
         && at.elapsed() <= TTL

@@ -134,6 +134,18 @@ impl App {
     }
 }
 
+/// The browser keys `encrypt` can use: `p256dh` an uncompressed P-256 point
+/// (65 octets) and `auth` 16 octets, both base64url as the browser sends them.
+pub fn valid_keys(p256dh: &str, auth: &str) -> bool {
+    let (Some(client), Some(auth)) = (decode(p256dh), decode(auth)) else {
+        return false;
+    };
+    client.len() == 65
+        && client[0] == 4
+        && auth.len() == 16
+        && PublicKey::from_sec1_bytes(&client).is_ok()
+}
+
 pub fn encrypt(p256dh: &str, auth: &str, data: &[u8]) -> Option<Vec<u8>> {
     // 86 octets of record header, one delimiter and a 16-octet GCM tag.
     if data.len() > 3993 {

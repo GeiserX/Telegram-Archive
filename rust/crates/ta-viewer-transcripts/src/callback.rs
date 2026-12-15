@@ -95,17 +95,20 @@ async fn callback(
     let Some(data) = data else {
         return Ok(StatusCode::NO_CONTENT);
     };
-    let Some(hash) = metadata_hash(&data) else {
+    if metadata_hash(&data).is_none() {
         return Ok(StatusCode::NO_CONTENT);
-    };
+    }
     let server = db::server(&db).await?;
     let version = server
         .version
         .as_deref()
         .filter(|_| server.name.as_deref() == Some("akou"));
-    if let Some(outcome) = job_outcome(&data, version) {
-        let job = data["job_id"].as_str().filter(|s| !s.is_empty());
-        let rows = fill(&db, hash, job, outcome).await?;
+    // Bind by job only. A row without a job may be a later attempt for the
+    // same audio, and a jobless delivery says nothing about which attempt it
+    // answers; both wait for the backup's own submission or straggler poll.
+    let job = data["job_id"].as_str().filter(|s| !s.is_empty());
+    if let (Some(job), Some(outcome)) = (job, job_outcome(&data, version)) {
+        let rows = fill(&db, job, outcome).await?;
         if let Some(sender) = parts.extensions.get::<Sender<TranscriptChange>>() {
             notify(&db, sender, rows).await?;
         }
@@ -147,13 +150,8 @@ async fn notify(
 type Changed = (i64, i64, String, String);
 
 // One statement applies the archive-wide replay check and fan-out together.
-// A matching job can fill several rows, but never replace recorded fields.
-async fn fill(
-    db: &Database,
-    hash: &str,
-    job: Option<&str>,
-    outcome: Outcome,
-) -> Result<Vec<Changed>> {
+// A job can fill several rows that hold it, but never replace recorded fields.
+async fn fill(db: &Database, job: &str, outcome: Outcome) -> Result<Vec<Changed>> {
     let (status, source, error, engine, version, result) = match outcome {
         Outcome::Done {
             source,
@@ -187,25 +185,37 @@ async fn fill(
     let segments = result.map(|r| serde_json::json!(r.segments).to_string());
     let models = result.map(|r| serde_json::json!(r.models).to_string());
     let now = ta_clock::now().naive_utc();
-    Ok(fetch!(db, sqlx::query_as(
-        "UPDATE media_transcripts SET
+    Ok(fetch!(
+        db,
+        sqlx::query_as(
+            "UPDATE media_transcripts SET
             status = $1, source = COALESCE(source, $2), error = COALESCE(error, $3),
             engine_name = COALESCE(engine_name, $4), engine_version = COALESCE(engine_version, $5),
             text = COALESCE(text, $6), language = COALESCE(language, $7),
             language_confidence = COALESCE(language_confidence, $8),
             duration_s = COALESCE(duration_s, $9), confidence = COALESCE(confidence, $10),
             words = COALESCE(words, $11), segments = COALESCE(segments, $12),
-            models = COALESCE(models, $13), completed_at = COALESCE(completed_at, $14),
-            job_id = COALESCE(job_id, $15),
-            job_stored_at = CASE WHEN job_id IS NULL AND $15 IS NOT NULL THEN $14 ELSE job_stored_at END
-         WHERE idempotency_key = $16 AND status IN ('queued', 'running')
-           AND (job_id IS NULL OR job_id = $15)
+            models = COALESCE(models, $13), completed_at = COALESCE(completed_at, $14)
+         WHERE job_id = $15 AND status IN ('queued', 'running')
            AND NOT EXISTS (SELECT 1 FROM media_transcripts
                            WHERE job_id = $15 AND status IN ('done', 'failed', 'skipped'))
          RETURNING CAST(id AS BIGINT), CAST(account_id AS BIGINT), media_id, status"
-    ).bind(status).bind(source.as_str()).bind(error).bind(engine).bind(version)
-        .bind(result.map(|r| &r.text)).bind(result.and_then(|r| r.language.as_deref()))
-        .bind(result.and_then(|r| r.language_confidence)).bind(result.and_then(|r| r.duration_s))
-        .bind(result.and_then(|r| r.confidence)).bind(words).bind(segments).bind(models)
-        .bind(now).bind(job).bind(hash), fetch_all)?)
+        )
+        .bind(status)
+        .bind(source.as_str())
+        .bind(error)
+        .bind(engine)
+        .bind(version)
+        .bind(result.map(|r| &r.text))
+        .bind(result.and_then(|r| r.language.as_deref()))
+        .bind(result.and_then(|r| r.language_confidence))
+        .bind(result.and_then(|r| r.duration_s))
+        .bind(result.and_then(|r| r.confidence))
+        .bind(words)
+        .bind(segments)
+        .bind(models)
+        .bind(ta_db::Stamp(now))
+        .bind(job),
+        fetch_all
+    )?)
 }

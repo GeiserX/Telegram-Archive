@@ -425,7 +425,7 @@ async fn stream(db: &Database, filter: &Filter, kind: Kind) -> Result<Vec<Event>
     }
     Ok(match db {
         Database::Sqlite(pool) => {
-            fetch!(pool, |d: NaiveDateTime| d.format("%F %T%.6f").to_string())
+            fetch!(pool, ta_db::Stamp)
         }
         Database::Postgres(pool) => fetch!(pool, std::convert::identity),
     })

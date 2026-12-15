@@ -686,7 +686,7 @@ impl Session<'_> {
                 Self::Sqlite(c) => {
                     sqlx::query(INSERT)
                         .bind(id)
-                        .bind(seen.format("%F %T%.6f").to_string())
+                        .bind(crate::Stamp(seen))
                         .execute(&mut **c)
                         .await?;
                 }
