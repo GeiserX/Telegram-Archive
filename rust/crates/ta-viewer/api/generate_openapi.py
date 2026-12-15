@@ -38,6 +38,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         os.environ["BACKUP_PATH"] = tmp
         os.environ["SESSION_DIR"] = tmp
+        os.environ["DATABASE_PATH"] = str(Path(tmp) / "telegram_backup.db")
         os.environ.pop("TRANSCRIPTION_WEBHOOK_SECRET", None)
         from telegram_archive.web.main import app
 
