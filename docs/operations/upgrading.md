@@ -111,7 +111,7 @@ docker compose pull telegram-backup telegram-viewer
 docker compose run --rm --no-deps telegram-backup config migrate
 ```
 
-`config migrate` previews settings in a private terminal and leaves files unchanged. If you adopt the new Compose file, put `SESSION_NAME`, shared settings and viewer settings in `.env`. Put Telegram credentials in `telegram.env`. Mount any `NAME_FILE` secrets read-only in the services that need them and unset the matching `NAME`.
+`config migrate` previews settings in a private terminal and leaves files unchanged. If you adopt the new Compose file, put `SESSION_NAME`, shared settings and viewer settings in `.env`. If you set a custom `SESSION_NAME` in `telegram.env`, move that line to `.env` before running `config migrate` or starting the backup. Otherwise Compose overrides it with `telegram_backup`, so the preview cannot recover the old name and the backup looks for the wrong login. Put Telegram credentials in `telegram.env`. Mount any `NAME_FILE` secrets read-only in the services that need them and unset the matching `NAME`.
 
 | Old name | Use in 10.x |
 | --- | --- |
@@ -206,7 +206,7 @@ curl -fsSLo ../ta-rollback/rollback-viewer.sh https://raw.githubusercontent.com/
 curl -fsSLo ../ta-rollback/prepare_viewer_rollback.py https://raw.githubusercontent.com/GeiserX/Telegram-Archive/v10.0.0/scripts/prepare_viewer_rollback.py
 ```
 
-If you renamed either Compose service, append `--viewer-service NAME` or `--backup-service NAME` to the command below. The defaults are `telegram-viewer` and `telegram-backup`.
+The script needs `python3` on the host to read the viewer image from the Compose configuration. If you renamed either Compose service, append `--viewer-service NAME` or `--backup-service NAME` to the command below. The defaults are `telegram-viewer` and `telegram-backup`.
 
 ```sh
 sh ../ta-rollback/rollback-viewer.sh --revoke-all
