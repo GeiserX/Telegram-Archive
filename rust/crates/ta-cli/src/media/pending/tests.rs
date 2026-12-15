@@ -733,3 +733,21 @@ async fn repair_completes_cut_files_and_preserves_unrelated_bytes() {
         assert_eq!((second.exit_code(false), second.present), (0, 1));
     }
 }
+
+#[tokio::test]
+async fn pending_still_checks_a_hash_recorded_at_the_declared_size() {
+    let (dir, db) = fixture().await;
+    let cfg = config(&dir);
+    let hash = format!("{:x}", Sha256::digest(b"xyz"));
+    execute!(
+        &db,
+        "UPDATE media SET downloaded=0,content_hash=$1 WHERE account_id=1 AND id='v'",
+        &hash
+    )
+    .unwrap();
+    let report = pass(&db, &cfg)
+        .drain(&Fake(document(41, 3), Action::Save), 1)
+        .await
+        .unwrap();
+    assert_eq!((report.downloaded, report.failed), (0, 1));
+}
