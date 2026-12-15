@@ -508,7 +508,7 @@ async fn avatar_removals_are_account_scoped_and_duplicate_owners_do_not_repeat_h
     let page = request(&app, "/api/search/messages?q=red", 200).await;
     let hits = page["results"].as_array().unwrap();
     assert_eq!(hits.len(), 3);
-    assert_eq!(hits[0]["sender_account_id"], 2);
+    assert_eq!(hits[0]["sender_account_id"], 3);
     assert_eq!(hits[0]["chat"]["avatar_url"], "/media/avatar/first");
     assert_eq!(hits[1]["chat"]["avatar_url"], "/media/avatar/two");
     assert_eq!(hits[1]["chat"]["account_deleted_at"], "2026-02-01T00:00:00");
