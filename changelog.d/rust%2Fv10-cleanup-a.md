@@ -1,0 +1,1 @@
+- The installed web app shows Telegram Archive. The 10.0 release plan keeps the existing package and image names and uses 9.14.2 as the Python baseline.

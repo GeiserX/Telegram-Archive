@@ -1,7 +1,7 @@
 {
   "id": "/",
   "name": "Telegram Archive",
-  "short_name": "TG Archive",
+  "short_name": "Telegram Archive",
   "description": "View your Telegram backup archive",
   "start_url": "/",
   "scope": "/",

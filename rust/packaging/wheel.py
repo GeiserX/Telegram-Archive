@@ -582,7 +582,7 @@ def _wait_until_empty(survivors, seconds):
 class ProcessTree:
     """Run a program so that it and every process it starts can be stopped and proven gone.
 
-    On Windows the tg-archive console script is a launcher that starts Python, which
+    On Windows the telegram-archive console script is a launcher that starts Python, which
     starts the program, so stopping the launcher alone leaves the program running with
     its executable locked. The launcher starts suspended and joins a job object before
     it runs, so no descendant can escape the job. On POSIX the program gets its own
