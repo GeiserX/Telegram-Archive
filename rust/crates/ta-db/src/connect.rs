@@ -87,7 +87,7 @@ fn recognized_query(rest: &str) -> String {
 
 #[test]
 fn unrecognized_query_keys_never_reach_sqlx() {
-    let secret = "pw-not-real";
+    let secret = &format!("pw-{}", std::process::id());
     let query = format!("sslmode=disable&sslpassword={secret}&options%5Bx%5D=1&ssl=true");
     let kept = recognized_query(&format!("u@db.invalid/archive?{query}"));
     assert_eq!(
@@ -309,8 +309,8 @@ mod tests {
         );
     }
 
-    fn fake_server(host: &str) -> (PgConnectOptions, &'static str) {
-        let (user, secret) = ("archive", "pw-not-real");
+    fn fake_server(host: &str) -> (PgConnectOptions, String) {
+        let (user, secret) = ("archive", format!("pw-{}", std::process::id()));
         let url = format!("postgresql://{user}:{secret}@{host}/archive?password={secret}");
         (postgres_options(&url).unwrap(), secret)
     }
@@ -325,7 +325,7 @@ mod tests {
             message.starts_with("could not open archive database archive@127.0.0.1:1/archive: "),
             "{message}"
         );
-        assert!(!message.contains(secret), "{message}");
+        assert!(!message.contains(&secret), "{message}");
         assert!(message.contains("Connection refused"), "{message}");
     }
 
@@ -386,7 +386,7 @@ mod tests {
             "{:?}",
             RECORDS.lock().unwrap_or_else(|e| e.into_inner())
         );
-        let secret = "pw-not-real";
+        let secret = &format!("pw-{}", std::process::id());
         postgres_options(&format!("postgresql://u@db.invalid/a?sslpassword={secret}")).unwrap();
         assert!(
             !seen(secret),
@@ -397,7 +397,7 @@ mod tests {
 
     #[test]
     fn postgres_target_names_the_server_without_secrets() {
-        let secret = "pw-not-real";
+        let secret = &format!("pw-{}", std::process::id());
         for (url, shown) in [
             (
                 "postgresql+asyncpg://role@/archive?host=%2Ftmp%2Fpg".to_owned(),
