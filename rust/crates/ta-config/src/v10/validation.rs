@@ -458,6 +458,26 @@ impl Report {
                 Ok(config) => {
                     self.warnings
                         .extend(config.warnings.iter().map(|s| (*s).to_owned()));
+                    // The connection treats any other value as SQLite. Say so,
+                    // and name the file, instead of refusing to start.
+                    if let Some(kind) = self.values.get("DB_TYPE").filter(|v| !v.is_empty())
+                        && !matches!(
+                            kind.to_ascii_lowercase().as_str(),
+                            "sqlite" | "postgres" | "postgresql"
+                        )
+                        && !self.present("DATABASE_URL")
+                    {
+                        let shown = if kind.trim() == kind {
+                            kind.clone()
+                        } else {
+                            format!("{kind:?}")
+                        };
+                        let warning = format!(
+                            "DB_TYPE={shown} is not sqlite or postgresql; using SQLite at {}.",
+                            config.database_path.display()
+                        );
+                        self.warnings.push(warning);
+                    }
                     if self.role == Role::Viewer && config.session_dir.is_dir() {
                         self.warnings.push(
                             "The viewer can see a session directory. Mount only the archive."

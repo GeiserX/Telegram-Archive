@@ -839,3 +839,49 @@ fn a_blank_number_means_unset() {
         ["MAX_WS_CONNECTIONS must be a nonnegative integer."]
     );
 }
+
+#[test]
+fn an_unknown_db_type_warns_and_names_the_sqlite_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("archive.db");
+    let path = file.to_str().unwrap();
+    for (kind, shown) in [
+        ("postgress", "postgress"),
+        (" postgresql", "\" postgresql\""),
+    ] {
+        let loaded = read(Role::Backup, &[("DB_TYPE", kind), ("DB_PATH", path)]);
+        assert_eq!(loaded.report.errors, Vec::<String>::new());
+        let expected = format!(
+            "DB_TYPE={shown} is not sqlite or postgresql; using SQLite at {}.",
+            loaded.config().unwrap().database_path.display()
+        );
+        assert!(expected.contains("archive.db"), "{expected}");
+        assert!(
+            loaded.report.warnings.contains(&expected),
+            "{:?}",
+            loaded.report.warnings
+        );
+    }
+    // Control: the known kinds, in any case, and an overriding URL say nothing.
+    for items in [
+        vec![("DB_TYPE", "SQLite")],
+        vec![("DB_TYPE", "PostgreSQL")],
+        vec![("DB_TYPE", "postgres")],
+        vec![("DB_TYPE", "")],
+        vec![
+            ("DB_TYPE", "postgress"),
+            ("DATABASE_URL", "sqlite:///archive.db"),
+        ],
+    ] {
+        let loaded = read(Role::Backup, &items);
+        assert!(
+            !loaded
+                .report
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("DB_TYPE=")),
+            "{items:?}: {:?}",
+            loaded.report.warnings
+        );
+    }
+}
