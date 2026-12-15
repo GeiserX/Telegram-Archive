@@ -35,6 +35,13 @@ A few results differ on unusual archives.
 - [Notifications](../viewer/live-updates.md#notification-modes). The viewer warns about `ENABLE_NOTIFICATIONS` and flags conflicts with `PUSH_NOTIFICATIONS`. Remove the old switch and set `PUSH_NOTIFICATIONS` to `off`, `basic` or `full` to keep your preferred mode.
 - [Secrets in diagnostics](troubleshooting.md#secrets-in-diagnostics). `config show` and diagnostics now hide secrets in webhook templates, shell commands and transcription URLs. Keep the original values in your private settings file.
 
+### Unraid { #unraid-100 }
+
+Unraid keeps the saved template of each installed container, so the new Community Applications templates (pinned to `:9`) only change new installs. An existing install keeps its own tag. If that tag is `:latest`, the next update moves it to 10.0.
+
+- To stay on 9.x: open **Docker**, click the container, choose **Edit**, and set **Repository** to `drumsergio/telegram-archive:9` for the archiver and `drumsergio/telegram-archive-viewer:9` for every viewer.
+- To move to 10.0: set both to `:10` the same way, after you follow the steps below.
+
 ### Check for blockers { #blockers-100 }
 
 Stay on 9.14.2 when one of the following applies.
@@ -50,7 +57,7 @@ Start on [9.14.2](#python-releases-before-100). Until you are ready, pin both im
 
 #### 1. Stop 9.x and verify a backup { #record-100 }
 
-**Stop 9.x by hand.** No released 9.x, up to 9.14.2, takes a session lock, so 10.0 cannot detect a running 9.x. For one release, 10.0 also refuses to start while another process holds the old `.tg-archive.lock`. Never run 9.x on the original and 10.0 on a copy at the same time, because Telegram can invalidate the shared login.
+**Stop 9.x by hand.** No released 9.x, up to 9.14.2, takes a session lock, so 10.0 cannot detect a running 9.x. 10.0 also refuses to start while another process holds `.tg-archive.lock`, the same lock file 9.x development builds take. Never run 9.x on the original and 10.0 on a copy at the same time, because Telegram can invalidate the shared login.
 
 10.0 takes a session lock. If the file system cannot lock files, 10.0 prints a warning and runs without the lock. Then nothing stops a second client, so make sure only one runs.
 
@@ -97,7 +104,7 @@ Stop if the restore fails or the inventory differs. Rehearse steps 3 through 6 h
 
 #### 3. Change both image tags { #settings-100 }
 
-Set `drumsergio/telegram-archive:10.0.0` and `drumsergio/telegram-archive-viewer:10.0.0`. Upgrade all viewers together. Check that UID 1000 can write the database directory and the private session folder. Keep session files out of viewer mounts. Review any custom viewer mounts before starting a container.
+Set `drumsergio/telegram-archive:10.0.0` and `drumsergio/telegram-archive-viewer:10.0.0`. Upgrade all viewers together. Check that UID 1000 can write the database directory and the private session folder. Keep session files out of viewer mounts. Review any custom viewer mounts before starting a container. On Unraid, change **Repository** in each container's **Edit** form, as [Unraid](#unraid-100) shows.
 
 ```bash
 docker compose pull telegram-backup telegram-viewer
@@ -135,8 +142,8 @@ Fix every error. Review all warnings, including settings absent from 9.x. `confi
 1. Check both services before migration. Compare `DB_PATH`, `DATABASE_URL` or the PostgreSQL server and database with the intended archive. For PostgreSQL, also check the schema and search path. A wrong path can create an empty database that passes health checks.
 
     ```bash
-    docker compose run --rm --no-deps telegram-backup config show
-    docker compose run --rm --no-deps telegram-viewer config show
+    docker compose run --rm --no-deps telegram-backup config show --all
+    docker compose run --rm --no-deps telegram-viewer config show --all
     ```
 
 2. Run `docker compose run --rm telegram-backup migrate --status`. For a 9.14.2 archive it must print `044 (head)`. With exclusive access, run `docker compose run --rm telegram-backup migrate` twice. After each pass, compare `docker compose run --rm telegram-backup status --json` and `docker compose run --rm telegram-backup stats` with your record. Stop on an unknown revision, a migration error or an unexpected difference. Never edit the schema stamp to proceed.
