@@ -4,22 +4,22 @@
 
 <p align="center">
   <a href="https://github.com/GeiserX/Telegram-Archive/releases"><img src="https://img.shields.io/github/v/release/GeiserX/Telegram-Archive?style=flat-square" alt="Release"></a>
-  <a href="https://github.com/GeiserX/Telegram-Archive/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/GeiserX/Telegram-Archive/tests.yml?style=flat-square&label=tests" alt="Tests"></a>
+  <a href="https://github.com/GeiserX/Telegram-Archive/actions/workflows/rust.yml"><img src="https://img.shields.io/github/actions/workflow/status/GeiserX/Telegram-Archive/rust.yml?style=flat-square&label=tests" alt="Tests"></a>
   <a href="https://github.com/GeiserX/Telegram-Archive/blob/main/LICENSE"><img src="https://img.shields.io/github/license/GeiserX/Telegram-Archive?style=flat-square" alt="License"></a>
   <a href="https://hub.docker.com/r/drumsergio/telegram-archive"><img src="https://img.shields.io/docker/pulls/drumsergio/telegram-archive?style=flat-square&logo=docker" alt="Docker Pulls"></a>
   <a href="https://codecov.io/gh/GeiserX/Telegram-Archive"><img src="https://codecov.io/gh/GeiserX/Telegram-Archive/graph/badge.svg" alt="Coverage"></a>
   <a href="https://owndata.club/projects/telegram-archive/"><img src="https://owndata.club/assets/badge/member.svg" alt="Member of OwnDataClub"></a>
 </p>
 
-Telegram Archive backs up one or more Telegram accounts to a machine you host. It saves messages, media, edits and deletions to SQLite or PostgreSQL on your own disk. A web viewer, which never talks to Telegram, lets you read and search what it saved.
+Telegram-Archive backs up one or more Telegram accounts to a machine you host. It saves messages, media, edits and deletions to SQLite or PostgreSQL on your own disk. A web viewer, which never talks to Telegram, lets you read and search what it saved.
 
 Telegram Desktop's own export is a one-off file with no earlier versions and no deleted messages; this runs on a schedule, keeps earlier versions and deleted messages, and can import that export too.
 
 <p align="center"><img src="https://raw.githubusercontent.com/GeiserX/Telegram-Archive/main/docs/images/screenshots/chat-desktop.png" alt="A group chat in the viewer, with a pinned message, a four-photo album, replies and reactions" width="880"></p>
 
-The backup and viewer share one program. Run `telegram-archive schedule` to archive messages or `telegram-archive viewer` to browse them. Each [Docker image](docs/getting-started/docker.md) starts its own command. You can also [install the native program from PyPI](docs/getting-started/pip.md).
+In 10.0 the backup and viewer share one native Rust program. Run `telegram-archive schedule` to archive messages or `telegram-archive viewer` to browse them. Each [Docker image](docs/getting-started/docker.md) starts its own command. You can also [install the native program from PyPI](docs/getting-started/pip.md).
 
-Running a 9.x install? Read [Upgrading to 10.0](docs/operations/upgrading.md#upgrading-to-100).
+To stay on Python 9.x, pin both images to `:9`. Read [Upgrading to 10.0](docs/operations/upgrading.md#upgrading-to-100) before switching.
 
 ## Features
 
@@ -79,4 +79,4 @@ If you are self-hosting Telegram Archive or keeping an off-site copy of your arc
 
 ## License
 
-[GPL-3.0-or-later](https://github.com/GeiserX/Telegram-Archive/blob/main/LICENSE). The backup uses grammers. The Python package uses [Telethon](https://github.com/LonamiWebs/Telethon).
+[GPL-3.0-or-later](https://github.com/GeiserX/Telegram-Archive/blob/main/LICENSE). The backup uses grammers.

@@ -91,6 +91,19 @@ A run that starts late, for example after the machine was asleep, still runs if 
 
 Accounts are backed up one after another, in configuration order. With several accounts, one run takes as long as all the accounts' runs added together. See [Multiple accounts](multiple-accounts.md).
 
+## Settings that can delete data
+
+Check these settings before you start the backup. At startup, one warning lists the active settings that can remove data.
+
+| Setting | What it can remove |
+| --- | --- |
+| `DELETION_MODE=hard` | Messages that Telegram reports as deleted, including their history and media. Use `soft` to keep and mark them. |
+| `EXCLUDE_DELETE_EXISTING=true` | Archived data for [excluded chats](choosing-chats.md). |
+| `SKIP_MEDIA_DELETE_EXISTING=true` | Previously downloaded media for chats in `SKIP_MEDIA_CHAT_IDS`. |
+| `YOUTUBE_VIDEOS_DELETE_EXISTING=true` | Saved YouTube previews when `DOWNLOAD_YOUTUBE_VIDEOS=false`. |
+
+To keep existing data, use `DELETION_MODE=soft` and set all three `*_DELETE_EXISTING` switches to `false`. Each switch works independently of `DELETION_MODE`.
+
 ## What one run does
 
 For each account, in order:
@@ -126,7 +139,9 @@ The last backup time is taken at the start of the run. The archive stores one va
 
 Each chat has a stored position per account: the id of the newest message already archived. A run fetches only messages with a higher id. A chat with no position starts from its first message, so the first run fetches the whole history. The position never moves back.
 
-Messages are written in batches of [`BATCH_SIZE`](../reference/environment-variables.md#batch_size) messages, 100 by default. The position is saved every [`CHECKPOINT_INTERVAL`](../reference/environment-variables.md#checkpoint_interval) batches. The default is 1, which is also the minimum. It is saved once more at the end of each chat. After a crash, only the messages since the last saved position are fetched again.
+The backup saves its position after every batch of [`BATCH_SIZE`](../reference/environment-variables.md#batch_size) messages (100 by default). After a crash it fetches messages since the last saved position.
+
+10.x accepts `CHECKPOINT_INTERVAL` with a warning and ignores its value. Remove it to keep the 9.x default of one batch. You can no longer delay a save for several batches.
 
 A message that fails to process holds the position just before it. The rest of the chat is still stored, and the failed message is tried again on the next run. Once the same message has failed on 2 separate runs, the position moves past it. The backup records its id in the metadata.
 
