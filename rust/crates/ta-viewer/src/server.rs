@@ -87,7 +87,7 @@ async fn start() -> Result<(TcpListener, axum::Router), String> {
         .parse()
         .map_err(|_| "Invalid VIEWER_PORT")?;
     let mut config = ViewerConfig::from_env()?;
-    let settings = ta_config::Config::from_env().map_err(|_| "Invalid archive settings")?;
+    let settings = ta_config::Config::viewer_from_env().map_err(|_| "Invalid archive settings")?;
     let db = ta_db::Database::from_config(&settings)
         .await
         .map_err(|_| "Cannot open archive database")?;

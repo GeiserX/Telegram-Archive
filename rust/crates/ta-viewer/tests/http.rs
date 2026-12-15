@@ -535,3 +535,30 @@ async fn probe_accepts_all_sqlite_url_forms_and_mixed_cors_wildcard_disables_cre
             .contains_key("access-control-allow-credentials")
     );
 }
+
+#[test]
+fn postgres_viewer_startup_does_not_create_session_or_backup_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("readonly-data");
+    fs::write(&blocker, b"not-a-dir").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_telegram-archive-viewer"))
+        .env_clear()
+        .env("PYTHON_DOTENV_DISABLED", "1")
+        .env("DB_TYPE", "postgresql")
+        .env("DATABASE_URL", "postgresql://127.0.0.1:1/telegram_backup")
+        .env("BACKUP_PATH", blocker.join("backups"))
+        .env("SESSION_DIR", blocker.join("session"))
+        .env("VIEWER_HOST", "127.0.0.1")
+        .env("VIEWER_PORT", "0")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Cannot open archive database"),
+        "expected viewer to reach DB connect without creating capture/session dirs; stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("Invalid archive settings"),
+        "viewer must not fail on unwritable session/backup dirs; stderr: {stderr}"
+    );
+}
