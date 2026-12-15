@@ -93,7 +93,7 @@ Accounts are backed up one after another, in configuration order. With several a
 
 ## Settings that can delete data
 
-Check these settings before you start the backup. At startup, one warning lists the active settings that can remove data.
+Check these settings before you start the backup. At `LOG_LEVEL=INFO`, `DEBUG` or `NOTSET`, the startup summary lists each enabled `*_DELETE_EXISTING` switch on a separate line. A standalone `backup` omits `DELETION_MODE`. Only `schedule` and `listener` show it, and only when both `ENABLE_LISTENER` and `LISTEN_DELETIONS` are on.
 
 | Setting | What it can remove |
 | --- | --- |

@@ -44,7 +44,7 @@ Use `auth` only for accounts without a usable login. Stop other clients first. I
 
 At the 10.0 `Login code:` prompt, typing `qr` sends it as a code. To switch to QR, press Ctrl+C and start again with `auth --qr`. Use an unused session name if the first attempt created a store.
 
-`auth` tries every configured account and needs a fresh directory for each. If a login stops halfway, keep the completed stores. Configure only the affected account with an unused session name for the retry. Restore the full account list with the working names before running `backup` or `schedule`.
+`auth` stops at the first failed login. Keep the completed stores. Retry with only the failed account configured and an unused session name. Then run `auth` separately for each account that came after it, using a fresh name for each. For each run, use the single-account settings or index the account as `TG_ACCOUNT_1_*`. Restore the full list with the working session names before running `backup` or `schedule`.
 
 Keep each `SESSION_DIR/SESSION_NAME/` directory private (mode `0700`) and its files, including `session.sqlite`, at `0600`. Omit `--data-dir` when using a custom `SESSION_DIR`.
 

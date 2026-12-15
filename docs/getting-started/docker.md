@@ -87,7 +87,7 @@ Skip this step for an existing 9.x login. The first backup imports it automatica
 docker compose run --rm telegram-backup auth
 ```
 
-The login code arrives in your Telegram app. If a login fails, preserve completed stores. Configure only the affected account with an unused session name before trying again. Restore the full account list with the working names afterwards. See [The code never arrives](telegram-login.md#the-code-never-arrives). If the account has two-step verification, the command then asks for that password. It does not show the password as you type it. The session is saved under `data/session`. Treat that file like a password: it gives full access to your account. Everything else about login is in [Log in to Telegram](telegram-login.md).
+The login code arrives in your Telegram app. `auth` stops at the first failure. Keep the completed stores. Retry the failed account alone with an unused session name. [Log in to each remaining account separately](telegram-login.md#create-a-login) before restoring the full list with the working names. See [The code never arrives](telegram-login.md#the-code-never-arrives). If the account has two-step verification, the command then asks for that password. It does not show the password as you type it. The session is saved under `data/session`. Treat that file like a password: it gives full access to your account. Everything else about login is in [Log in to Telegram](telegram-login.md).
 
 ### 5. Start both containers
 

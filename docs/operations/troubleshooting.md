@@ -208,7 +208,7 @@ This prints cached figures. They are all zero until the first backup has complet
 
 ## Secrets in diagnostics
 
-`config show` and diagnostics hide secrets embedded in webhook templates (`EVENT_WEBHOOK_BODY_TEMPLATE`), shell commands (`MEDIA_OPEN_CMD` and `MEDIA_OPEN_PATH_CMD`) and transcription URLs (`TRANSCRIPTION_URL`). The program still uses the original values. Check them in your private settings file and review any output before sharing it.
+`config show` can print `EVENT_WEBHOOK_BODY_TEMPLATE`, `MEDIA_OPEN_CMD`, `MEDIA_OPEN_PATH_CMD` and `TRANSCRIPTION_URL` in full. Remove embedded credentials from templates, commands and URLs before sharing configuration output or diagnostics.
 
 ## Reporting a bug
 
