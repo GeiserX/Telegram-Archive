@@ -779,3 +779,30 @@ async fn a_failed_batch_write_does_not_end_the_recent_scan() {
             .unwrap();
     assert_eq!(text, "after");
 }
+
+#[tokio::test]
+async fn a_rejected_pin_write_does_not_block_later_chats() {
+    let (db, p) = fixture().await;
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let s = Synthetic::default();
+    let cfg = Config::from_map([("SYNC_DELETIONS_EDITS", "false")]).unwrap();
+    sqlx::raw_sql(
+        "CREATE TRIGGER reject BEFORE UPDATE OF is_pinned ON messages WHEN NEW.chat_id=43
+            BEGIN SELECT RAISE(ABORT,'constraint'); END;",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    s.pins
+        .borrow_mut()
+        .extend([Ok(page(vec![])), Ok(page(vec![message(2, "").into()]))]);
+    let r = run(&store, &s, &cfg, vec![43, 42], true).await.unwrap();
+    assert_eq!(r.failed_batches, 1);
+    let pinned: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT chat_id,id FROM messages WHERE account_id=1 AND is_pinned=1 ORDER BY chat_id,id",
+    )
+    .fetch_all(&p)
+    .await
+    .unwrap();
+    assert_eq!(pinned, [(42, 2), (43, 1)]);
+}
