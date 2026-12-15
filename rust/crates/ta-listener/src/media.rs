@@ -2,7 +2,7 @@
 use crate::{Listener, wire::Message};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, time::Duration};
+use std::path::PathBuf;
 use ta_backup::{Client, Document};
 use ta_telegram::{Download, tl::enums as e};
 use tokio::fs;
@@ -222,17 +222,10 @@ impl Attachment {
             .await
             .ok()?
         };
-        match limit(cfg.download_timeout_seconds) {
-            Some(limit) => tokio::time::timeout(limit, transfer).await.ok()?,
-            None => transfer.await,
-        }
+        // A live download has no time limit. DOWNLOAD_TIMEOUT_SECONDS applies
+        // to the backup only, as in 9.x, whose listener downloads without one.
+        transfer.await
     }
-}
-
-// DOWNLOAD_TIMEOUT_SECONDS limits one download, and 0 turns the limit off,
-// as in the history capture.
-fn limit(seconds: i64) -> Option<Duration> {
-    (seconds > 0).then(|| Duration::from_secs(seconds as u64))
 }
 
 fn inspect(path: PathBuf, expected: u64) -> Option<File> {
@@ -258,17 +251,4 @@ fn inspect(path: PathBuf, expected: u64) -> Option<File> {
         hash: hex::encode(hash.finalize()),
         bytes: bytes as i64,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_zero_download_timeout_turns_the_limit_off() {
-        assert_eq!(limit(0), None);
-        assert_eq!(limit(-1), None);
-        assert_eq!(limit(1), Some(Duration::from_secs(1)));
-        assert_eq!(limit(3600), Some(Duration::from_secs(3600)));
-    }
 }
