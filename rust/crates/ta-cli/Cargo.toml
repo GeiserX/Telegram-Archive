@@ -10,6 +10,7 @@ name = "telegram-archive"
 path = "src/main.rs"
 
 [dependencies]
+ta-say = { path = "../ta-say" }
 ta-assets = { path = "../ta-assets" }
 async-trait = "0.1"
 chrono = "0.4"

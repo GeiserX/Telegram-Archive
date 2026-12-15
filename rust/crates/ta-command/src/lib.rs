@@ -2,6 +2,8 @@
 //! arguments **after** that name, an [Environment] and the host's [Handlers].
 //! Use [parse] for side-effect-free unified argument parsing.
 #![forbid(unsafe_code)]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+#![cfg_attr(test, allow(clippy::print_stdout, clippy::print_stderr))]
 
 mod args;
 use ta_config::decimal;
@@ -53,6 +55,7 @@ pub async fn run(
     let (code, message) = match result {
         Ok(()) => return 0,
         Err(Failure::Reported) => return 1,
+        Err(Failure::Closed) => return ta_say::CLOSED,
         Err(Failure::Failed(message)) => (1, message),
         Err(Failure::Refused(message)) => (2, message),
     };
@@ -62,6 +65,9 @@ pub async fn run(
 
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
+        if ta_say::closed(&error) {
+            return Self::Closed;
+        }
         Self::Failed(format!("I/O error ({})", error.kind()))
     }
 }

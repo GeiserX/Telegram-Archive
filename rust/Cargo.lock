@@ -4433,6 +4433,7 @@ dependencies = [
  "ta-messages",
  "ta-notify",
  "ta-reconcile",
+ "ta-say",
  "ta-schedule",
  "ta-telegram",
  "ta-thumbnails",
@@ -4460,6 +4461,7 @@ dependencies = [
  "regex",
  "ta-config",
  "ta-messages",
+ "ta-say",
  "tempfile",
  "time",
 ]
@@ -4717,6 +4719,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ta-say"
+version = "0.1.0"
+
+[[package]]
 name = "ta-schedule"
 version = "0.1.0"
 dependencies = [
@@ -4766,6 +4772,7 @@ dependencies = [
  "sha2 0.11.3",
  "sqlx",
  "ta-config",
+ "ta-say",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

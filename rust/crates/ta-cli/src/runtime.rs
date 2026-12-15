@@ -51,22 +51,39 @@ fn options(cfg: &Config, index: usize) -> JobResult<Options> {
 pub(crate) const STORE_HELD: &str = "another Telegram Archive process is using this account's session. Two processes on one Telegram session can lose the login, so this one stops. Stop the other process first. A standalone listener cannot run beside a backup or the schedule command: for backups and live updates together, run the schedule command alone.";
 
 pub(crate) async fn resume(cfg: &Config, index: usize) -> JobResult<Client> {
+    resume_until(cfg, index, std::future::pending()).await
+}
+
+/// [`resume`] that `stop` ends early, after every client the start ran has
+/// shut down.
+async fn resume_until(
+    cfg: &Config,
+    index: usize,
+    stop: impl std::future::Future<Output = ()>,
+) -> JobResult<Client> {
     let account = cfg.account(index).ok_or(JobError)?;
-    Client::resume(
+    Client::resume_until(
         &account.session_path,
         options(cfg, index)?,
         account.phone.as_deref().ok_or(JobError)?,
+        stop,
     )
     .await
     .map_err(|e| {
         // Best effort: a closed stderr must not panic a run that still holds
         // other accounts' clients.
         if matches!(e, ta_telegram::Error::StoreHeld(_)) {
-            use std::io::Write as _;
-            let _ = writeln!(std::io::stderr(), "Account {index}: {STORE_HELD}");
+            ta_say::err!("Account {index}: {STORE_HELD}");
         }
         JobError
     })
+}
+
+/// A resume running on its own task. Dropping `stop` ends it, and `task`
+/// finishes only once every client it started has shut down.
+struct Starting {
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 pub(crate) async fn check_schema(db: &Database) -> HandlerResult {
@@ -102,7 +119,7 @@ pub async fn backup_account(
     .await
     .is_err()
     {
-        eprintln!("Transcription drain failed.");
+        ta_say::err!("Transcription drain failed.");
     }
     Ok(())
 }
@@ -327,6 +344,7 @@ pub async fn schedule(ctx: Context<'_>) -> HandlerResult {
             env: ctx.env,
             drain: AsyncMutex::new(None),
             slots: cfg.accounts.iter().map(|_| Slot::default()).collect(),
+            starting: cfg.accounts.iter().map(|_| Default::default()).collect(),
         };
         runtime::run_forever(&jobs, &settings, Utc::now, shutdown)
             .await
@@ -346,11 +364,49 @@ struct Jobs<'a> {
     env: &'a Environment,
     drain: AsyncMutex<Option<jobs::Drain>>,
     slots: Vec<Slot>,
+    starting: Vec<std::sync::Mutex<Option<Starting>>>,
 }
 
 impl Jobs<'_> {
     fn slot(&self, i: usize) -> &Slot {
         &self.slots[i - 1]
+    }
+
+    /// Resume account `i` on a task this account keeps. A caller interrupted
+    /// mid-start, as by a stop during startup, abandons nothing: `disconnect`
+    /// stops that task and joins it, and a client it finishes with nobody
+    /// waiting is shut down there.
+    async fn start(&self, i: usize) -> JobResult<Client> {
+        let (stop, stopped) = oneshot::channel::<()>();
+        let (done, result) = oneshot::channel();
+        let cfg = self.cfg.clone();
+        let task = tokio::spawn(async move {
+            let resumed = resume_until(&cfg, i, async {
+                let _ = stopped.await;
+            })
+            .await;
+            if let Err(Ok(client)) = done.send(resumed) {
+                let _ = client.shutdown().await;
+            }
+        });
+        let previous = self.starting[i - 1]
+            .lock()
+            .unwrap()
+            .replace(Starting { stop, task });
+        debug_assert!(previous.is_none(), "one start at a time per account");
+        let resumed = result.await.unwrap_or(Err(JobError));
+        // The task has handed its client over and only returns from here on.
+        self.starting[i - 1].lock().unwrap().take();
+        resumed
+    }
+
+    /// Stop and join a start an interrupted caller left running.
+    async fn stop_start(&self, i: usize) {
+        let started = self.starting[i - 1].lock().unwrap().take();
+        if let Some(Starting { stop, task }) = started {
+            drop(stop);
+            let _ = task.await;
+        }
     }
 
     /// Replace a spent or stopped client under its lock. Join this account's
@@ -367,7 +423,7 @@ impl Jobs<'_> {
             // the account offline.
             let _ = old.shutdown().await;
         }
-        let fresh = resume(&self.cfg, i).await?;
+        let fresh = self.start(i).await?;
         slot.install(client, fresh);
         Ok(())
     }
@@ -386,7 +442,7 @@ impl Jobs<'_> {
 #[async_trait]
 impl BackupJobs for Jobs<'_> {
     fn event(&self, event: Event) {
-        eprintln!("Scheduler: {event:?}");
+        report(&event);
     }
 
     async fn heartbeat(&self, seconds: i64) -> JobResult {
@@ -401,7 +457,7 @@ impl BackupJobs for Jobs<'_> {
         let slot = self.slot(i);
         let mut client = slot.client.lock().await;
         if client.is_none() {
-            let fresh = resume(&self.cfg, i).await?;
+            let fresh = self.start(i).await?;
             slot.install(&mut client, fresh);
         }
         Ok(())
@@ -547,6 +603,7 @@ impl BackupJobs for Jobs<'_> {
     }
 
     async fn disconnect(&self, i: usize) -> JobResult {
+        self.stop_start(i).await;
         let slot = self.slot(i);
         let mut client = slot.client.lock().await;
         if let Some(client) = slot.release(&mut client)? {
@@ -585,6 +642,12 @@ impl BackupJobs for Jobs<'_> {
         self.drain.lock().await.take();
         Ok(())
     }
+}
+
+/// Say what the scheduler saw. Best effort: the scheduler reports from its
+/// teardown too, and a closed stderr must not skip the shutdowns after it.
+fn report(event: &Event) {
+    ta_say::err!("Scheduler: {event:?}");
 }
 
 /// A stopped pool fails every request at once with `Stopped`, so one cheap
@@ -756,6 +819,12 @@ pub async fn standalone(ctx: Context<'_>) -> HandlerResult {
                 .iter()
                 .map(|_| Slot::default())
                 .collect(),
+            starting: ctx
+                .config
+                .accounts
+                .iter()
+                .map(|_| Default::default())
+                .collect(),
         };
         let indexes = ctx.config.accounts.iter().map(|cfg| cfg.index);
         listen(&jobs, indexes, stop, ctx.err).await
@@ -859,6 +928,8 @@ async fn teardown<J: BackupJobs>(jobs: &J, index: usize) -> bool {
     jobs.disconnect(index).await.is_ok() && closed
 }
 
+#[cfg(test)]
+mod report_tests;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]

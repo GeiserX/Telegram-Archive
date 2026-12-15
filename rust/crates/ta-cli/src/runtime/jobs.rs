@@ -78,7 +78,7 @@ impl Drain {
         let runner = match notifier(db, cfg, env) {
             Ok(sender) => runner.with_notifier(Arc::new(sender)),
             Err(_) => {
-                eprintln!("Transcript notifications unavailable. Check viewer push settings.");
+                ta_say::err!("Transcript notifications unavailable. Check viewer push settings.");
                 runner
             }
         };
@@ -218,6 +218,7 @@ mod tests {
                 env: &self.env,
                 drain: Mutex::new(None),
                 slots: vec![],
+                starting: vec![],
             }
         }
     }
