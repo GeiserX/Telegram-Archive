@@ -5,7 +5,7 @@ use ta_config::{Config, Ids};
 use ta_db::Database;
 use ta_media::MediaRow;
 use ta_media_db::{Fetch, VerifyReport};
-use ta_telegram::{Account, Download, Error, FileOutcome, Retry};
+use ta_telegram::{Download, Error, FileOutcome};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
 
@@ -132,7 +132,7 @@ trait Fetcher: Send {
 struct Telegram<'a> {
     db: &'a Database,
     cfg: &'a Config,
-    reader: Reader<'a>,
+    reader: &'a Reader<'a>,
     failure: Option<Error>,
 }
 
@@ -142,7 +142,7 @@ impl Fetcher for Telegram<'_> {
         if self.failure.is_some() {
             return Err(Fetch::Unavailable);
         }
-        match transfer(self.db, &self.reader, self.cfg, row, message).await {
+        match transfer(self.db, self.reader, self.cfg, row, message).await {
             Ok(result) => result,
             Err(
                 e @ (Error::Flood { .. } | Error::Stopped | Error::Unauthorized | Error::Store),
@@ -210,20 +210,15 @@ async fn scan(
 
 pub(super) async fn run(
     db: &Database,
-    client: &Account,
+    reader: &Reader<'_>,
     cfg: &Config,
     account: i32,
     skip: Ids,
 ) -> Result<VerifyReport, ta_capture::CaptureError> {
-    let source = client.backup().with_retry(Retry {
-        retries: 3,
-        max_wait: Duration::from_secs(cfg.media.media_flood_sleep_threshold.max(0) as u64),
-        ..Retry::from_env()
-    });
     let mut fetcher = Telegram {
         db,
         cfg,
-        reader: Reader::new(source, cfg.whitelist_resolve_dialog_limit),
+        reader,
         failure: None,
     };
     let report = scan(db, cfg, account, skip, &mut fetcher)
