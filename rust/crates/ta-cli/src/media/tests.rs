@@ -241,3 +241,37 @@ async fn startup_leaves_empty_mount_alone_and_runs_both_passes_before_capture() 
     assert!(!report.failed(false));
     assert!(!String::from_utf8(out).unwrap().contains("example.jpg"));
 }
+
+#[tokio::test]
+async fn skip_cleanup_preserves_media_outside_capture() {
+    let (dir, db) = fixture().await;
+    let cfg = Config::from_map([
+        ("BACKUP_PATH", dir.path().to_str().unwrap()),
+        ("CHAT_IDS", "7"),
+        ("SKIP_MEDIA_CHAT_IDS", "7,8"),
+        ("SKIP_MEDIA_DELETE_EXISTING", "true"),
+    ])
+    .unwrap();
+    let path = cfg.media_path.join("8/other");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"abc").unwrap();
+    sql(
+        &db,
+        "INSERT INTO media_versions(account_id,chat_id,message_id,media_id,downloaded,date,captured_at)
+         VALUES (1,8,1,'older',0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+         INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at)
+         VALUES (1,'w','queued',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);",
+    )
+    .await;
+    cleanup(&db, 1, &cfg.for_account(1).unwrap()).await.unwrap();
+    let kept: (i64, i64, i64) = rows!(
+        &db,
+        fetch_one,
+        "SELECT (SELECT count(*) FROM media WHERE account_id=1 AND chat_id=8),
+                (SELECT count(*) FROM media_versions),
+                (SELECT count(*) FROM media_transcripts)"
+    )
+    .unwrap();
+    assert_eq!(kept, (1, 1, 1));
+    assert_eq!(fs::read(path).unwrap(), b"abc");
+}
