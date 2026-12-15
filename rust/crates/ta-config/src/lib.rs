@@ -173,11 +173,7 @@ pub(crate) fn join_same_drive(dir: &str, name: &str) -> Option<String> {
     Some(joined)
 }
 
-pub(crate) const LOCK_NAME: &str =
-    "must not name a session lock file (.telegram-archive.lock or .tg-archive.lock)";
-
-/// The session lock file, and its 9.x name, which a store must never use.
-const LOCK_FILES: [&str; 2] = [".telegram-archive.lock", ".tg-archive.lock"];
+pub(crate) const LOCK_NAME: &str = "must not name the session lock file .tg-archive.lock";
 
 /// Why `name` cannot name a session store in `dir`, if it cannot. Judge the
 /// joined path, not the name, so a drive prefix or separator in the name
@@ -201,9 +197,9 @@ pub(crate) fn store_name_problem(joined: &str, windows: bool) -> Option<&'static
     if matches!(last, "" | "." | "..") {
         return Some(FILE_NAME);
     }
-    // The process lock is in the session folder. The store of `x` and of
-    // `x.session` is `x`, so either spelling would put the store on the lock
-    // file. Compare without case for case-insensitive file systems.
+    // The process lock is `.tg-archive.lock` in the session folder. The store
+    // of `x` and of `x.session` is `x`, so either spelling would put the store
+    // on the lock file. Compare without case for case-insensitive file systems.
     let store = last.strip_suffix(".session").unwrap_or(last);
     // Windows drops trailing dots and spaces from a name when it resolves a
     // path, except in a verbatim `\\?\` path.
@@ -212,10 +208,7 @@ pub(crate) fn store_name_problem(joined: &str, windows: bool) -> Option<&'static
     } else {
         store
     };
-    if LOCK_FILES
-        .iter()
-        .any(|lock| store.eq_ignore_ascii_case(lock))
-    {
+    if store.eq_ignore_ascii_case(".tg-archive.lock") {
         return Some(LOCK_NAME);
     }
     None
@@ -763,12 +756,9 @@ mod store_name_tests {
             (r"C:\data\session\.tg-archive.lock.", Some(LOCK_NAME)),
             (r"C:\data\session\.tg-archive.lock .", Some(LOCK_NAME)),
             (r"C:\data\session\.tg-archive.lock.session", Some(LOCK_NAME)),
-            (r"C:\data\session\.telegram-archive.lock", Some(LOCK_NAME)),
-            (r"C:\data\session\.Telegram-Archive.lock. ", Some(LOCK_NAME)),
-            (
-                r"C:\data\session\.telegram-archive.lock.session",
-                Some(LOCK_NAME),
-            ),
+            (r"C:\data\session\.TG-Archive.LOCK. ", Some(LOCK_NAME)),
+            // Only the 9.x lock name is reserved.
+            (r"C:\data\session\.telegram-archive.lock", None),
             (r"\\?\C:\data\.tg-archive.lock.", None),
             (r"C:\data\session\.tg-archive.locks", None),
         ] {
@@ -786,11 +776,7 @@ mod store_name_tests {
             // POSIX keeps trailing dots and spaces in a file name.
             ("/data/session/.tg-archive.lock.", None),
             ("/data/session/.tg-archive.lock ", None),
-            ("/data/session/.telegram-archive.lock", Some(LOCK_NAME)),
-            (
-                "/data/session/.telegram-archive.lock.session",
-                Some(LOCK_NAME),
-            ),
+            ("/data/session/.telegram-archive.lock", None),
         ] {
             assert_eq!(store_name_problem(joined, false), problem, "{joined}");
         }
