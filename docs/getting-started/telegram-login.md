@@ -229,7 +229,7 @@ For 10.0, follow [Create a login](#create-a-login) with an unused name. On 9.x, 
 
 Two clients using the same login can cause Telegram to invalidate it. Stop the scheduler before running any command that connects to Telegram. This includes `auth`, `backup`, `fill-gaps`, `backfill-topics`, `reclassify-round-videos` and `backfill-details`.
 
-10.0 takes a session lock on `.telegram-archive.lock` in the session folder. If the file system cannot lock files, 10.0 prints a warning and runs without the lock. Then nothing stops a second client, so make sure only one runs.
+10.0 takes a session lock on `.tg-archive.lock` in the session folder. If the file system cannot lock files, 10.0 prints a warning and runs without the lock. Then nothing stops a second client, so make sure only one runs.
 
 No released 9.x version through 9.14.2 takes a session lock. Stop the scheduler, standalone listeners and Python scripts yourself. Separate copies of a session can share the same Telegram login even when they have different paths.
 
