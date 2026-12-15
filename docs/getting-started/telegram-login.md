@@ -4,7 +4,7 @@ The backup talks to Telegram as your own account, so it needs a logged-in sessio
 
 ## Credentials
 
-Supply these three values to the backup process. Use `backup.env` for the [Rust Compose example](docker.md#rust-services) or `.env` for Python Compose.
+Supply these three values to the backup process. Use `telegram.env` with the [10.0 Compose file](docker.md#rust-services). If you kept the 9.x Compose file, keep the credentials in `.env`.
 
 | Variable | What it is |
 |----------|------------|
@@ -24,18 +24,31 @@ To back up several accounts, declare them with the `TG_ACCOUNT_<N>_*` variables 
 
 ## Rust login
 
-Each owner must approve a new Telegram authorization before capture. If an owner cannot authorize, keep that installation on Python. Keep the existing Telethon files in place for rollback. Never copy, convert or mount them for Rust. Rehearse proxy settings on the isolated copy before switching.
+**Stop 9.x by hand before starting 10.0.** Never run 9.x on the original and 10.0 on a copy at the same time. Telegram can invalidate the shared login. [Back up the installation](../operations/upgrading.md#moving-to-rust) first.
 
-1. Stop the archive scheduler, listener and any other archive clients using these accounts. Give the backup a fresh, private `SESSION_DIR` such as `/data/session-native`. Keep it separate from the viewer and the archive mount. Omit `--data-dir` when setting a custom `SESSION_DIR`.
-2. Choose an unused `SESSION_NAME` without path separators, or distinct `TG_ACCOUNT_<N>_SESSION_NAME` values for [multiple accounts](../configuration/multiple-accounts.md). Let the command create each account directory.
-3. In a private terminal, run `docker compose run --rm telegram-backup auth` with the [Rust services](docker.md#rust-services) or `telegram-archive auth` with the [Rust executable](../reference/cli.md#rust-binaries). Append `--qr` to scan a QR code instead. Each owner completes their own prompts. Keep codes, passwords and QR images out of logs.
-4. Use the same settings for `backup` and `schedule`. Each private `SESSION_DIR/SESSION_NAME/` directory holds `session.sqlite` and a store marker. Keep directories at mode `0700` and files at `0600`. Only one running client may use a store.
+### Keep a 9.x login
 
-Rust `auth` tries every configured account in order and requires a fresh directory for each. If a login stops halfway, preserve the successful stores. Configure only the affected owner with an unused name for the retry, then restore the complete mapping before capture.
+Keep `SESSION_DIR` and each `SESSION_NAME`, including any `TG_ACCOUNT_<N>_SESSION_NAME`. With Compose, keep `./data/session` mounted privately on the backup. On first start, `backup` or `schedule` automatically imports each `<SESSION_NAME>.session` that has no native store yet. Keep the original Telethon files for rollback. Skip `auth`.
+
+For a file in a custom location, pass its path **inside the backup container**. For example, place a private copy at `./data/session/old.session` while both versions are stopped.
+
+```bash
+docker compose run --rm telegram-backup auth import-telethon --from /data/session/old.session
+```
+
+With several accounts, append `--account N` for the matching `TG_ACCOUNT_<N>_*` settings. The import leaves the source file intact and refuses to replace an existing store.
+
+### Create a login
+
+Use `auth` only for accounts without a usable login. Stop other clients first. In a private terminal, run `docker compose run --rm telegram-backup auth` or `telegram-archive auth`. Choose `--qr` before starting if you want to scan a QR code. Keep codes, passwords and QR images out of logs.
+
+`auth` tries every configured account and needs a fresh directory for each. If a login stops halfway, keep the completed stores. Configure only the affected account with an unused session name for the retry. Restore the full account list with the working names before running `backup` or `schedule`.
+
+Keep each `SESSION_DIR/SESSION_NAME/` directory private (mode `0700`) and its files, including `session.sqlite`, at `0600`. Omit `--data-dir` when using a custom `SESSION_DIR`.
 
 ## Run the login
 
-The remaining steps describe the Python client and its Telethon session files, including the Python helper scripts and proxy options.
+The following login commands are for 9.x only. They describe the Python client and its Telethon session files, including the Python helper scripts and proxy options.
 
 === "Docker"
 
@@ -82,6 +95,8 @@ When it succeeds, the command tells you to run a `scheduler.py` file. That file 
 
 ## Log in with a QR code
 
+For 10.0, use [Create a login](#create-a-login). The following commands and prompts apply to 9.x.
+
 A QR login needs no code. You scan a QR code from a Telegram app that is already logged in to the account.
 
 === "Docker"
@@ -116,7 +131,7 @@ Do not run the login again and again: Telegram limits how often you can ask for 
 
 ## Helper scripts
 
-The repository ships two wrappers around the Docker login.
+These two helper scripts describe the 9.x Docker login.
 
 `./init_auth.sh` checks that `.env` exists in the current directory, creates `data/backups` and runs the Docker login command above.
 
@@ -126,7 +141,7 @@ The script creates `data/backups` as your own user, and the container runs as ui
 
 ## Log in without a terminal
 
-If you cannot type answers to prompts, for example in a script or over SSH without a terminal, use the two-step login script.
+Only the 9.x Python image includes this two-step login script for use without a terminal.
 
 ```bash
 docker compose run --rm telegram-backup python scripts/auth_noninteractive.py send
@@ -189,7 +204,7 @@ The login counts as a new device on the account and appears in Telegram under Se
 
 ## Log in again
 
-When the logs show `Session not authorized`, Telegram no longer accepts the session. Stop the backup, log in, and start it again:
+For 10.0, follow [Create a login](#create-a-login) with an unused name. On 9.x, when the logs show `Session not authorized`, Telegram no longer accepts the session. Stop the backup, log in, and start it again:
 
 === "Docker"
 
@@ -210,25 +225,11 @@ When the logs show `Session not authorized`, Telegram no longer accepts the sess
 
 ## One client per session
 
-If two clients connect with one session, Telegram can invalidate the login. So only one of the commands below runs on a session directory at a time:
+Two clients using the same login can cause Telegram to invalidate it. Stop the scheduler before running any command that connects to Telegram. This includes `auth`, `backup`, `fill-gaps`, `backfill-topics`, `reclassify-round-videos` and `backfill-details`.
 
-- `backup`, `fill-gaps`, `backfill-topics`, `reclassify-round-videos` or `backfill-details`
-- `auth`
-- `python -m telegram_archive.listener`
-- `scripts/auth_noninteractive.py`
-- `scripts/restore_chat.py`
+10.0 uses `.telegram-archive.lock` in the session folder. Keep the folder on a local filesystem that supports locks. Leave the file in place. The operating system releases the lock when the process ends.
 
-`schedule` and each of these commands take an OS lock on `.tg-archive.lock` and keep it until they exit. The lock file sits in the folder that holds the `.session` file: `SESSION_DIR`, or its subfolder when `SESSION_NAME` names one. That is the real folder the system opens, after symlinks, so two paths to one folder share one lock. When another process holds the lock, the command stops at once with an error that says to stop the other process. The lock goes away when its process ends, even after a crash, so a leftover `.tg-archive.lock` file means nothing. If the filesystem cannot lock files, as with some network shares, the command logs one warning and runs without the lock. Then nothing stops a second process. Any other problem with the lock file, such as a file this user cannot open, stops the command with an error that names the folder.
-
-Limits of the lock:
-
-- Do not delete `.tg-archive.lock` while a command runs. The running command keeps its lock on the deleted file, and the next command creates a new file and does not see that lock.
-- On Windows, FAT drives and some network shares give no stable file ID. Two different paths to one folder may then not share one lock.
-- Volume GUID paths (`\\?\Volume{...}\`) and other `\\?\` paths are not supported as the session folder.
-
-Stop the backup service first, run the command, then start the service again. The command saves the current update state into the session, so the listener does not replay what happened while the service was stopped; those edits and deletions are recorded only if `SYNC_DELETIONS_EDITS` is on (off by default). `export`, `export-chat`, `stats`, `status` and `list-chats` never change archived data and never connect to Telegram, so they are safe while the service runs.
-
-Never point two installs at the same session file.
+No released 9.x version through 9.14.2 takes a session lock. Stop the scheduler, standalone listeners and Python scripts yourself. Separate copies of a session can share the same Telegram login even when they have different paths.
 
 ## Permission errors
 

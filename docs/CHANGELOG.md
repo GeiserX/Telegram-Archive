@@ -2,18 +2,20 @@
 
 All notable changes to this project are documented here.
 
-For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
+See [Upgrading](operations/upgrading.md) for the steps for each release.
 
 ## [Unreleased]
 
 ## [10.0.0]
 
-[Upgrade to 10.0](https://github.com/GeiserX/Telegram-Archive/blob/v10.0.0/docs/operations/upgrading.md#upgrading-to-100)
+[Upgrade to 10.0](operations/upgrading.md#upgrading-to-100)
 
 The backup and viewer now run as one native program. The two Docker images keep their existing names and start the appropriate command. SQLite and PostgreSQL stay at archive revision 044.
 
 ### Changed
 
+- Pin both images to `:9` until you are ready. Back up the archive and stop 9.x by hand. The first 10.0 backup imports existing Telegram logins automatically. Keep `./data/session` and skip `auth`. The session lock is `.telegram-archive.lock`.
+- Upgrade all viewers together. [Rolling back](operations/upgrading.md#rollback-100) with a database that 10.0 wrote signs everyone out of the viewer.
 - Run `telegram-archive config check` before starting either service. Use `config migrate` to preview the shared and backup-only environment files. The 9.x command aliases and renamed settings print a notice until v11.
 - The viewer returns UTC timestamps and JSON booleans. Update API clients before switching the server.
 - The PyPI package installs the native CLI and viewer. Applications that import the old Python classes or supply a Telethon client must stay on 9.x or call the CLI.
