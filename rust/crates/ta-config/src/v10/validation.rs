@@ -234,22 +234,65 @@ impl Report {
     }
 
     fn relationships(&mut self) {
-        if self.present("CHAT_IDS") {
-            let disabled = self
-                .values
-                .keys()
-                .filter(|k| {
-                    matches!(k.as_str(), "CHAT_TYPES")
-                        || k.ends_with("_INCLUDE_CHAT_IDS")
-                        || k.ends_with("_EXCLUDE_CHAT_IDS")
-                        || k.ends_with("_INCLUDE_FOLDER_IDS")
+        // CHAT_IDS turns off the other filters of each account that uses it.
+        let accounts: BTreeSet<Option<usize>> = self
+            .values
+            .iter()
+            .filter(|(_, v)| !v.trim().is_empty())
+            .filter_map(|(k, _)| {
+                let (index, field) = k.strip_prefix("TG_ACCOUNT_")?.split_once('_')?;
+                matches!(
+                    field,
+                    "API_ID" | "API_HASH" | "PHONE_NUMBER" | "SESSION_NAME" | "LABEL"
+                )
+                .then(|| index.parse().ok())?
+            })
+            .map(Some)
+            .collect();
+        let accounts = if accounts.is_empty() {
+            [None].into()
+        } else {
+            accounts
+        };
+        for account in accounts {
+            // The setting in effect for this account: its own value, unless
+            // empty, or else the global one. `none` clears an inherited value.
+            let effective = |name: &str| -> Option<String> {
+                if let Some(index) = account {
+                    let own = format!("TG_ACCOUNT_{index}_{name}");
+                    if let Some(value) = self.values.get(&own).map(|v| v.trim())
+                        && !value.is_empty()
+                    {
+                        return (!value.eq_ignore_ascii_case("none")).then_some(own);
+                    }
+                }
+                let global = match name {
+                    "INCLUDE_CHAT_IDS" => "GLOBAL_INCLUDE_CHAT_IDS",
+                    "EXCLUDE_CHAT_IDS" => "GLOBAL_EXCLUDE_CHAT_IDS",
+                    "INCLUDE_FOLDER_IDS" => "GLOBAL_INCLUDE_FOLDER_IDS",
+                    _ => name,
+                };
+                [global, name]
+                    .into_iter()
+                    .find(|key| self.present(key))
+                    .map(str::to_owned)
+            };
+            let Some(whitelist) = effective("CHAT_IDS") else {
+                continue;
+            };
+            let disabled: Vec<String> = crate::filters::FILTER_NAMES
+                .into_iter()
+                .filter(|name| {
+                    *name == "CHAT_TYPES"
+                        || name.ends_with("INCLUDE_CHAT_IDS")
+                        || name.ends_with("EXCLUDE_CHAT_IDS")
+                        || name.ends_with("INCLUDE_FOLDER_IDS")
                 })
-                .filter(|k| self.present(k))
-                .cloned()
-                .collect::<Vec<_>>();
-            if !disabled.is_empty() {
-                self.warnings
-                    .push(format!("CHAT_IDS overrides {}.", disabled.join(", ")));
+                .filter_map(effective)
+                .collect();
+            let warning = format!("{whitelist} overrides {}.", disabled.join(", "));
+            if !disabled.is_empty() && !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
             }
         }
         let url = self.values.get("DATABASE_URL").filter(|v| !v.is_empty());

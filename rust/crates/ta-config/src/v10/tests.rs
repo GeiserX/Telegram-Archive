@@ -582,6 +582,44 @@ fn an_incomplete_account_does_not_hide_the_errors_of_complete_ones() {
 }
 
 #[test]
+fn filter_override_warnings_follow_each_account() {
+    let overrides = |items: &[(&str, &str)]| {
+        read(Role::Backup, items)
+            .report
+            .warnings
+            .into_iter()
+            .filter(|w| w.contains(" overrides "))
+            .collect::<Vec<_>>()
+    };
+    let global = [("CHAT_IDS", "1"), ("GLOBAL_INCLUDE_CHAT_IDS", "2")];
+    assert_eq!(
+        overrides(&global),
+        ["CHAT_IDS overrides GLOBAL_INCLUDE_CHAT_IDS."]
+    );
+    let account = [
+        ("TG_ACCOUNT_1_API_ID", "1"),
+        ("TG_ACCOUNT_1_API_HASH", "example"),
+        ("TG_ACCOUNT_1_PHONE_NUMBER", "+10000000001"),
+    ];
+    // `none` clears the inherited whitelist, so the include list applies.
+    let mut cleared = [&global[..], &account[..]].concat();
+    cleared.push(("TG_ACCOUNT_1_CHAT_IDS", "none"));
+    assert_eq!(overrides(&cleared), Vec::<String>::new());
+    let mut own = [&global[..1], &account[..]].concat();
+    own.push(("TG_ACCOUNT_1_GROUPS_INCLUDE_CHAT_IDS", "3"));
+    assert_eq!(
+        overrides(&own),
+        ["CHAT_IDS overrides TG_ACCOUNT_1_GROUPS_INCLUDE_CHAT_IDS."]
+    );
+    let mut whitelist = [&global[1..], &account[..]].concat();
+    whitelist.push(("TG_ACCOUNT_1_CHAT_IDS", "4"));
+    assert_eq!(
+        overrides(&whitelist),
+        ["TG_ACCOUNT_1_CHAT_IDS overrides GLOBAL_INCLUDE_CHAT_IDS."]
+    );
+}
+
+#[test]
 fn a_renamed_file_list_gets_one_rollback_hint() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ids");
