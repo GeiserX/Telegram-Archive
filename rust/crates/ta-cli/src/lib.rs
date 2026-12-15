@@ -33,7 +33,19 @@ impl Handlers for Commands {
     }
 
     async fn migrate(&mut self, env: &Environment) -> HandlerResult {
-        with_db(env, async |db| db.migrate().await.map_err(db_error)).await
+        // migrate runs with the backup's settings against the same database,
+        // so it publishes the identity marker as the backup does. Otherwise a
+        // viewer started before the first backup cannot verify the database.
+        let root = std::path::absolute(env.get("BACKUP_PATH").unwrap_or("/data/backups"))
+            .map_err(|_| Failure::failed("Invalid BACKUP_PATH."))?;
+        with_db(env, async |db| {
+            db.migrate().await.map_err(db_error)?;
+            if db.record_backup_database(&root).await.is_err() {
+                eprintln!("warning: Cannot record the backup database identity for the viewer.");
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn reset_chat_sync_cursor(

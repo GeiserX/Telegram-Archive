@@ -34,6 +34,8 @@ export TA_MESSAGES_TEST_SOCKET="$socket" TA_ACCESS_TEST_SOCKET="$socket"
 export TA_VIEWER_CHATS_TEST_POSTGRES="postgresql+asyncpg:///chats_test?host=$socket&user=fixture"
 export TA_VIEWER_SEARCH_TEST_POSTGRES="postgresql+asyncpg:///search_test?host=$socket&user=fixture"
 export TA_CLI_EXPORT_TEST_POSTGRES="postgresql://fixture@localhost/exports_test?host=$socket"
+createdb identity_test
+export TA_CLI_IDENTITY_TEST_SOCKET="$socket"
 touch "$socket/import-store-fixture"
 export TA_IMPORT_TEST_SOCKET="$socket"
 # ta-db/tests/parity.py provisions its own Python database fixtures.

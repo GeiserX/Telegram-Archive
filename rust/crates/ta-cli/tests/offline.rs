@@ -56,6 +56,53 @@ fn invoke(cmd: &mut Command, code: i32) -> (String, String) {
     (stdout, stderr)
 }
 
+// The viewer's startup check reads the marker against its own settings.
+fn viewer_check(settings: &[(&str, &str)]) -> Option<bool> {
+    let config = ta_config::Config::from_map(settings.iter().copied()).unwrap();
+    Database::configured_backup_matches(&config).unwrap()
+}
+
+#[tokio::test]
+async fn a_migrated_archive_is_verified_before_the_first_backup() {
+    let f = Fixture::new();
+    f.migrate();
+    let backups = f.0.path().join("backups");
+    let backups = backups.to_str().unwrap();
+    assert_eq!(viewer_check(&[("BACKUP_PATH", backups)]), Some(true));
+    // Control: a viewer set to another database still gets the mismatch.
+    let other = f.0.path().join("other.db");
+    let other = other.to_str().unwrap();
+    assert_eq!(
+        viewer_check(&[("BACKUP_PATH", backups), ("DB_PATH", other)]),
+        Some(false)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the PostgreSQL cluster from ci/integration.sh"]
+async fn a_migrated_postgres_archive_is_verified_before_the_first_backup() {
+    let socket = std::env::var("TA_CLI_IDENTITY_TEST_SOCKET").unwrap();
+    let url = format!("postgresql://fixture@localhost/identity_test?host={socket}");
+    let root = tempfile::tempdir().unwrap();
+    let backups = root.path().to_str().unwrap();
+    let f = Fixture::new();
+    let out = invoke(
+        f.base_command()
+            .env("DATABASE_URL", &url)
+            .env("BACKUP_PATH", backups)
+            .arg("migrate"),
+        0,
+    )
+    .0;
+    assert!(out.contains("up to date"), "{out}");
+    let settings = [("BACKUP_PATH", backups), ("DATABASE_URL", url.as_str())];
+    assert_eq!(viewer_check(&settings), Some(true));
+    // Control: another database on the same server still mismatches.
+    let other = format!("postgresql://fixture@localhost/postgres?host={socket}");
+    let settings = [("BACKUP_PATH", backups), ("DATABASE_URL", other.as_str())];
+    assert_eq!(viewer_check(&settings), Some(false));
+}
+
 #[test]
 fn migration_uses_dotenv_and_ignores_unrelated_configuration() {
     let f = Fixture::new();
