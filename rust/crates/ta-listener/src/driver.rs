@@ -135,10 +135,20 @@ impl<'a> Listener<'a> {
                         self.stats.last_update = Some(Utc::now());
                         tx.send_replace(self.stats.clone());
                     }
-                    self.apply_envelope(client, batch, timed.then_some(&mut window))
+                    // The source repeats an envelope until its checkpoint. A
+                    // retry keeps the first receipt time and deletion budget.
+                    let at = *self.receipt.get_or_insert_with(|| Utc::now().naive_utc());
+                    let budget = self.budget(batch);
+                    self.apply_envelope(client, batch, at, timed.then_some(&mut window))
                         .await?;
                     tx.send_replace(self.stats.clone());
-                    source.ack().await?;
+                    if let Err(e) = source.ack().await {
+                        if let Some(windows) = budget {
+                            self.windows = windows;
+                        }
+                        return Err(e.into());
+                    }
+                    self.receipt = None;
                 }
             }
             .await;
@@ -293,7 +303,8 @@ impl Listener<'_> {
         for (id, observation) in lookup.observations() {
             match observation {
                 Observation::Present(enums::Message::Message(m)) => {
-                    self.message(client, Message::Regular(m), true, &peers, &mut pending)
+                    let at = Utc::now().naive_utc();
+                    self.message(client, Message::Regular(m), true, &peers, &mut pending, at)
                         .await?
                 }
                 Observation::Deleted => self.delete(Some(chat), &[id]).await?,

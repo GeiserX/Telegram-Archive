@@ -2,7 +2,7 @@
 //! A live receiver cannot read the next envelope until it checkpoints this
 //! one. Journal only the latest full aggregate per message in the archive.
 use crate::{Counts, Error, Listener, Result};
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime};
 use indexmap::IndexMap;
 use ta_backup::Client;
 
@@ -16,10 +16,10 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn new(counts: Counts, overwrite: bool) -> Self {
+    pub fn new(counts: Counts, overwrite: bool, at: NaiveDateTime) -> Self {
         Self {
             counts,
-            at: Utc::now().naive_utc(),
+            at,
             overwrite,
         }
     }
