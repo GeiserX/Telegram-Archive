@@ -1229,3 +1229,43 @@ async fn immediate_reaction_frame_follows_the_committed_aggregate() {
         assert_ne!(frame["type"], "reaction");
     }
 }
+
+#[tokio::test]
+async fn edit_reaches_delivery_even_when_its_media_row_needs_a_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "file"))]))
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,downloaded)
+            VALUES(1,'7_2_document',7,2,'document','777',1);
+        CREATE TRIGGER fail_capture BEFORE UPDATE ON media WHEN NEW.downloaded=1
+            BEGIN SELECT RAISE(ABORT,'retry'); END;",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let mut rx = l.subscribe();
+    let update = batch(vec![edit(doc(12345), 55)]);
+    assert!(l.apply(&mut Offline, &update).await.is_err());
+    sqlx::query("DROP TRIGGER fail_capture")
+        .execute(&p)
+        .await
+        .unwrap();
+    l.apply(&mut Offline, &update).await.unwrap();
+    assert_eq!(
+        scalar(
+            &p,
+            "SELECT count(*) FROM media WHERE telegram_file_id='12345' AND downloaded=1"
+        )
+        .await,
+        1
+    );
+    let mut edits = 0;
+    while let Ok(frame) = rx.try_recv() {
+        edits += usize::from(frame["type"] == "edit");
+    }
+    assert_eq!(edits, 1);
+}

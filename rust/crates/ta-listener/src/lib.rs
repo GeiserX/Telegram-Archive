@@ -389,17 +389,25 @@ impl<'a> Listener<'a> {
         let (outcome, storage) = self
             .save(client, &msg, peers, &row, edit, file.as_ref())
             .await?;
-        if let (Some(file), Some(storage)) = (file, storage)
-            && let Some(media) = self.capture(client, msg, file, &storage).await?
-        {
-            if let Some(delivery) = &mut self.delivery {
-                delivery.download(storage, &media);
+        let mut failure = None;
+        if let (Some(file), Some(storage)) = (file, storage) {
+            match self.capture(client, msg, file, &storage).await {
+                Ok(Some(media)) => {
+                    if let Some(delivery) = &mut self.delivery {
+                        delivery.download(storage, &media);
+                    }
+                    row["media"] = media;
+                }
+                Ok(None) => {}
+                // The edit is committed. Deliver it now: the retry for the
+                // media row finds the text unchanged and would deliver nothing.
+                Err(e) if edit => failure = Some(e),
+                Err(e) => return Err(e),
             }
-            row["media"] = media;
         }
         if matches!(outcome, store::Outcome::Missing) {
             self.stats.edits_skipped += 1;
-            return Ok(());
+            return failure.map_or(Ok(()), Err);
         }
         if (!edit || matches!(outcome, store::Outcome::Inserted))
             && let Message::Regular(m) = msg
@@ -492,7 +500,7 @@ impl<'a> Listener<'a> {
             }
             _ => self.stats.edits_skipped += 1,
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     /// Apply one whole envelope in wire order. Coalesce reactions within it,
