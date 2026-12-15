@@ -105,7 +105,6 @@ MESSAGE = (
         "is_outgoing",
         "is_pinned",
         "is_deleted",
-        "edit_hide",
         "text_may_be_truncated",
     )
     + _under("media", MEDIA)

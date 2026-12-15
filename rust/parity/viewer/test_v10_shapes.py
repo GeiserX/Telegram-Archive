@@ -137,7 +137,9 @@ class BooleanTests(unittest.TestCase):
     def test_edit_hide_keeps_its_three_states(self):
         rows = [message(edit_hide=1), message(edit_hide=0), message(edit_hide=None)]
         body = expected_v10("GET", CHAT + "/pinned", rows)
-        self.assertEqual([row["edit_hide"] for row in body], [True, False, None])
+        self.assertEqual([row["edit_hide"] for row in body], [1, 0, None])
+        self.assertIs(type(body[0]["edit_hide"]), int)
+        self.assertIs(type(body[1]["edit_hide"]), int)
 
 
 class ScopeTests(unittest.TestCase):
@@ -348,10 +350,11 @@ class WireResponse(unittest.TestCase):
             "body": [{"date": "2026-03-01T01:02:03", "is_outgoing": 1, "edit_hide": 0, "id": 1}],
         }
         after = expected_response("GET", "/api/chats/sample/messages?limit=2", before)
-        self.assertEqual(after["headers"], {"content-length": ["149"], "other": ["kept"]})
+        self.assertEqual(after["headers"], {"content-length": ["145"], "other": ["kept"]})
         self.assertEqual(before["headers"]["content-length"], ["141"])
         self.assertIs(after["body"][0]["is_outgoing"], True)
-        self.assertIs(after["body"][0]["edit_hide"], False)
+        self.assertEqual(after["body"][0]["edit_hide"], 0)
+        self.assertIs(type(after["body"][0]["edit_hide"]), int)
         self.assertIs(type(after["body"][0]["id"]), int)
         self.assertEqual(expected_response("GET", "/other", before), before)
 

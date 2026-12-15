@@ -254,7 +254,35 @@ fn edit_hide_keeps_its_three_states() {
         .iter()
         .map(|r| r["edit_hide"].clone())
         .collect();
-    assert_eq!(states, [json!(true), json!(false), Value::Null]);
+    assert_eq!(states, [json!(1), json!(0), Value::Null]);
+}
+
+#[test]
+fn edit_hide_stays_integer_on_all_message_routes() {
+    for path in [format!("{CHAT}/messages"), format!("{CHAT}/pinned")] {
+        let rows = json!([
+            message(json!({"edit_hide": 1})),
+            message(json!({"edit_hide": 0})),
+            message(json!({"edit_hide": null})),
+        ]);
+        let body = mapped("GET", &path, rows);
+        let arr = body.as_array().unwrap();
+        assert_eq!(arr[0]["edit_hide"].as_i64(), Some(1), "{path} edit_hide=1");
+        assert_eq!(arr[1]["edit_hide"].as_i64(), Some(0), "{path} edit_hide=0");
+        assert!(arr[2]["edit_hide"].is_null(), "{path} edit_hide=null");
+    }
+    for value in [1i64, 0] {
+        let by_date = mapped(
+            "GET",
+            &format!("{CHAT}/messages/by-date"),
+            message(json!({"edit_hide": value})),
+        );
+        assert_eq!(
+            by_date["edit_hide"].as_i64(),
+            Some(value),
+            "by-date edit_hide={value}"
+        );
+    }
 }
 
 #[test]
@@ -510,7 +538,7 @@ fn document_lists_exactly_the_manifest() {
     documented.sort();
     listed.sort();
     assert_eq!(documented, listed);
-    assert_eq!(listed.len(), 229);
+    assert_eq!(listed.len(), 225);
 }
 
 // The HTTP boundary, driven through a real axum router.
