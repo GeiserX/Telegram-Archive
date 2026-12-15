@@ -86,7 +86,21 @@ if [ -f telegram.env ]; then cp -a telegram.env /path/to/backup/; fi
 if [ -d secrets ]; then sudo cp -a secrets /path/to/backup/; fi
 ```
 
-Check ownership, file counts and media links. Verify that the saved database opens in isolation and matches the original. For a routine backup, resume with `docker compose start telegram-backup telegram-viewer`. For an upgrade, leave both stopped.
+Check ownership, file counts and media links. For SQLite, check a disposable copy of the saved database and any sidecars. Expect `ok` and compare the revision and message count with the original.
+
+```bash
+sudo mkdir -m 700 /path/to/backup/check
+sudo rsync -a --include='telegram_backup.db*' --exclude='*' /path/to/backup/data/backups/ /path/to/backup/check/
+sudo sqlite3 -readonly /path/to/backup/check/telegram_backup.db 'PRAGMA quick_check; SELECT version_num FROM alembic_version; SELECT count(*) FROM messages;'
+```
+
+For PostgreSQL, [restore the dump into an isolated project](upgrading.md#rehearse-100) and compare the same revision and count there.
+
+```bash
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U telegram -d telegram_backup -c 'SELECT version_num FROM alembic_version; SELECT count(*) FROM messages;'
+```
+
+Return to the original directory. For a routine backup, resume with `docker compose up -d` if you removed the containers, or `docker compose start telegram-backup telegram-viewer` if you only stopped them. For an upgrade, leave both stopped.
 
 ## Restore
 
@@ -112,10 +126,10 @@ Restore the database and the media from the same backup. A database newer than i
 
     ```bash
     docker compose up -d --wait postgres
-    docker exec telegram-postgres dropdb --if-exists -U telegram telegram_backup
-    docker exec telegram-postgres createdb -U telegram telegram_backup
-    docker exec telegram-postgres psql -v ON_ERROR_STOP=1 -U telegram -d telegram_backup -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm'
-    docker exec -i telegram-postgres psql -v ON_ERROR_STOP=1 -U telegram -d telegram_backup < /path/to/backup/telegram_backup.sql
+    docker compose exec -T postgres dropdb --if-exists -U telegram telegram_backup
+    docker compose exec -T postgres createdb -U telegram telegram_backup
+    docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U telegram -d telegram_backup -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm'
+    docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U telegram -d telegram_backup < /path/to/backup/telegram_backup.sql
     ```
 
 6. For a [rollback](upgrading.md#rollback-100), return to the rollback instructions before starting any application. For a routine 10.0 restore, migrate first.

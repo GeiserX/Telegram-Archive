@@ -59,7 +59,7 @@ curl -fsSL "$release/telegram.env.example" -o telegram.env
 
 ### 2. Write your settings
 
-In `telegram.env`, fill in your [Telegram application settings](telegram-login.md#credentials). In `.env` set `VIEWER_USERNAME` and `VIEWER_PASSWORD`. Keep both files private. Compose supplies only the viewer’s settings to the viewer container. When using the optional PostgreSQL service, set `POSTGRES_HOST=postgres` in `.env`. Leave database settings unset to use SQLite.
+In `telegram.env`, fill in your [Telegram application settings](telegram-login.md#credentials). In `.env` set `VIEWER_USERNAME` and `VIEWER_PASSWORD`. Keep both files private. Compose supplies only the viewer’s settings to the viewer container. The optional PostgreSQL service uses the Compose default `POSTGRES_HOST=postgres`. Leave database settings unset to use SQLite.
 
 ### 3. Create the data directory
 
