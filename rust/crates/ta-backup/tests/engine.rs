@@ -2516,3 +2516,48 @@ async fn without_deduplication_a_file_stays_at_its_chat_path() {
         .collect();
     assert_eq!(left, [path.file_name().unwrap().to_os_string()]);
 }
+
+// An empty raw_data holds nothing, and one that is not an object is kept
+// as it is. Neither stops an edit from applying.
+#[tokio::test]
+async fn an_empty_or_non_object_raw_data_still_takes_an_edit() {
+    let (_, pool, _dir, a) = setup().await;
+    // Create the chat with a first page.
+    let mut client = Transport::new(vec![message(1)]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    for (id, raw) in [(7, ""), (8, "[1]")] {
+        sqlx::query(
+            "INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned,raw_data)
+             VALUES (1,44,$1,'2025-01-01 00:00:00.000000','old',0,0,$2)",
+        )
+        .bind(id)
+        .bind(raw)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let page = [7, 8].map(|id| Message {
+        edit_date: Some(time()),
+        ..message(id)
+    });
+    let mut client = Transport::new(page.into());
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let rows: Vec<(i64, String, String)> =
+        sqlx::query_as("SELECT id,text,raw_data FROM messages WHERE id IN (7,8) ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows[0].1, "item 7");
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&rows[0].2)
+            .unwrap()
+            .is_object(),
+        "{}",
+        rows[0].2
+    );
+    assert_eq!((rows[1].1.as_str(), rows[1].2.as_str()), ("item 8", "[1]"));
+}
