@@ -945,11 +945,12 @@ pub(super) async fn run(
     account: i32,
     skip: &Ids,
 ) -> Result<usize, CaptureError> {
-    let reader = Reader::new(client.backup().with_retry(Retry {
+    let source = client.backup().with_retry(Retry {
         retries: 3,
         max_wait: Duration::from_secs(cfg.media.media_flood_sleep_threshold.max(0) as u64),
         ..Retry::from_env()
-    }));
+    });
+    let reader = Reader::new(source, cfg.whitelist_resolve_dialog_limit);
     let pass = Pass {
         db,
         account,
