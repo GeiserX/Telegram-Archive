@@ -43,7 +43,17 @@ if [ -n "$running" ]; then
     echo 'Stop both the backup and viewer before rollback.' >&2
     exit 1
 fi
-image=$(docker compose config --images "$viewer")
+# Compose can include dependencies in the selected service's configuration.
+image=$(python3 -I - "$viewer" <<'PY'
+import json
+import subprocess
+import sys
+
+viewer = sys.argv[1]
+config = subprocess.check_output(["docker", "compose", "config", "--format", "json", viewer])
+print(json.loads(config)["services"][viewer]["image"])
+PY
+)
 case "${image#docker.io/}" in
     drumsergio/telegram-archive-viewer:9.14.2|drumsergio/telegram-archive-viewer:v9.14.2) ;;
     *) echo 'Pin the restored viewer to 9.14.2 or v9.14.2 first.' >&2; exit 1 ;;

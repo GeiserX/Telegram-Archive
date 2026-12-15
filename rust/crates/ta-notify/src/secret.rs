@@ -10,10 +10,13 @@ pub fn resolve_internal_push_secret(database_url: &str, explicit: Option<&str>) 
     #[cfg(unix)]
     {
         let (scheme, path) = database_url.split_once(":///")?;
+        // Split off the query before decoding a literal '?' in the filename, as SQLx does.
+        let path = path.split_once('?').map_or(path, |(file, _)| file);
         if !scheme.starts_with("sqlite") || path.is_empty() || path.starts_with(":memory:") {
             return None;
         }
-        let db = std::path::absolute(path).ok()?;
+        let filename = percent_encoding::percent_decode_str(path);
+        let db = std::path::absolute(filename.decode_utf8().ok()?.as_ref()).ok()?;
         unix::resolve(db.parent()?).ok()
     }
     #[cfg(not(unix))]

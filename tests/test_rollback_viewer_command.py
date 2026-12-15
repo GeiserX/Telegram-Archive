@@ -27,8 +27,11 @@ case "$2" in
         test "$SCENARIO" != ps-error || exit 3
         if [ "$SCENARIO" = running ]; then echo running; fi ;;
     config)
-        test "$*" = "compose config --images $VIEWER"
-        if [ "$SCENARIO" = wrong-image ]; then echo other; else echo "drumsergio/telegram-archive-viewer:$TAG"; fi ;;
+        test "$*" = "compose config --format json $VIEWER"
+        image="drumsergio/telegram-archive-viewer:$TAG"
+        dependency=postgres
+        if [ "$SCENARIO" = wrong-image ]; then dependency=$image; image=other; fi
+        printf '{"services":{"db":{"image":"%s"},"%s":{"image":"%s"}}}\\n' "$dependency" "$VIEWER" "$image" ;;
     run)
         test "$*" = "compose run --rm --no-deps -T --entrypoint python $VIEWER - --revoke-all"
         cat > received
