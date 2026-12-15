@@ -245,7 +245,7 @@ impl RefreshPolicy {
                 match raw.trim().parse::<i64>() {
                     Ok(value) => value.max(0) as u64,
                     Err(_) => {
-                        eprintln!("Invalid {key}, using default={default}");
+                        ta_say::err!("Invalid {key}, using default={default}");
                         default
                     }
                 }
