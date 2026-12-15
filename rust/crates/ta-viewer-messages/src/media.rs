@@ -5,7 +5,7 @@ use crate::{
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::Path,
     sync::Arc,
     time::SystemTime,
@@ -234,8 +234,14 @@ pub async fn senders(chat: &Chat, rows: &mut [Value]) -> Result<()> {
             .is_some_and(|names| names.iter().any(|n| rule.allows(n, id)))
     };
     let scope = &chat.principal.scope;
-    let mut visible = HashSet::from([chat.account]);
-    if !scope.unrestricted() {
+    // Match search and the account picker. Direct account grants take precedence
+    // over chat refs. The display filter only controls which chats we show.
+    let mut visible = scope.allowed_accounts();
+    let mut holders = BTreeSet::new();
+    if visible.is_none()
+        && let Some(refs) = scope.allowed_chat_refs()
+    {
+        holders.insert(chat.account);
         let other: Vec<_> = rows
             .iter()
             .filter_map(|r| r["sender_account_id"].as_i64())
@@ -249,23 +255,19 @@ pub async fn senders(chat: &Chat, rows: &mut [Value]) -> Result<()> {
             for r in args
                 .rows(
                     chat.db(),
-                    format!("SELECT account_id,id,ref FROM chats WHERE account_id IN ({list})"),
+                    format!("SELECT account_id,ref FROM chats WHERE account_id IN ({list})"),
                 )
                 .await?
             {
-                let account = number(&r, "account_id")?;
-                if scope.allows(
-                    account,
-                    number(&r, "id")?,
-                    r["ref"].as_str().unwrap_or_default(),
-                ) {
-                    visible.insert(account);
+                if r["ref"].as_str().is_some_and(|name| refs.contains(name)) {
+                    holders.insert(number(&r, "account_id")?);
                 }
             }
         }
+        visible = Some(&holders);
     }
     for row in rows {
-        if !scope.unrestricted()
+        if let Some(visible) = visible
             && row["sender_account_id"]
                 .as_i64()
                 .is_some_and(|id| !visible.contains(&id))
