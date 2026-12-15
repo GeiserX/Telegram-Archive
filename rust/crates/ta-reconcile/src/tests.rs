@@ -255,7 +255,9 @@ async fn late_failure_rolls_back_version_edit_reaction_and_deletion() {
     let s = Synthetic::default();
     s.reply(vec![empty(2), message(1, "after").into()]);
     s.access.borrow_mut().push_back(Ok(true));
-    assert!(run(&store, &s, &config(), vec![42], false).await.is_err());
+    // The whole batch rolls back and counts as failed. The scan goes on.
+    let r = run(&store, &s, &config(), vec![42], false).await.unwrap();
+    assert_eq!((r.failed_batches, r.edited, r.deleted), (1, 0, 0));
     let stats:(i64,i64,i64,i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM message_versions),
        (SELECT COUNT(*) FROM reactions WHERE removed_at IS NULL),(SELECT COUNT(*) FROM messages WHERE is_deleted=0),
        (SELECT COUNT(*) FROM messages WHERE text='before')").fetch_one(&p).await.unwrap();
