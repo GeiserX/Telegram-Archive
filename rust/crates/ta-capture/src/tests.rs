@@ -1463,3 +1463,58 @@ async fn a_youtube_preview_photo_survives_the_video_cleanup() {
         assert_eq!(std::fs::read(path).unwrap(), b"abc");
     }
 }
+
+// A photo has no MIME type, as in 9.x: it reads one only from a document.
+#[tokio::test]
+async fn a_photo_is_archived_without_a_mime_type() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), root.path().join("media"), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let mut m = raw(8);
+    m.media = Some(
+        t::MessageMediaPhoto {
+            spoiler: false,
+            live_photo: false,
+            ttl_seconds: None,
+            video: None,
+            photo: Some(
+                t::Photo {
+                    id: 30,
+                    has_stickers: false,
+                    access_hash: 0,
+                    file_reference: vec![],
+                    date: 0,
+                    dc_id: 1,
+                    video_sizes: None,
+                    sizes: vec![
+                        t::PhotoSize {
+                            r#type: "x".into(),
+                            w: 4,
+                            h: 3,
+                            size: 3,
+                        }
+                        .into(),
+                    ],
+                }
+                .into(),
+            ),
+        }
+        .into(),
+    );
+    let cfg = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+    let mut sweep = client(scripted(vec![m.into()]), &db, archive.account_id(), &cfg);
+    assert_eq!(sweep.run(&archive).await.unwrap().downloads, 1);
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let row: (String, Option<String>, String) =
+        sqlx::query_as("SELECT type,mime_type,file_path FROM media WHERE message_id=8")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!((row.0.as_str(), row.1.as_deref()), ("photo", None));
+    assert!(row.2.ends_with("30.jpg"), "{}", row.2);
+}
