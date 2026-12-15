@@ -285,7 +285,8 @@ impl Loaded {
         if role == Role::Backup
             && input
                 .get("CHAT_TYPES")
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case("none"))
+                // Compose replaces an empty CHAT_TYPES= with every type.
+                .is_some_and(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("none"))
         {
             migration.insert("CHAT_TYPES".into(), "none".into());
         }

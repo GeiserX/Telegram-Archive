@@ -804,3 +804,88 @@ fn an_orphan_account_override_does_not_hide_the_other_accounts_errors() {
         );
     }
 }
+
+#[test]
+fn an_empty_chat_types_migrates_as_none() {
+    let migrate = |items: &[(&str, &str)]| {
+        let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+        commands::run(
+            &["migrate".to_owned()],
+            &read(Role::Backup, items).migration_report(),
+            &mut out,
+            &mut err,
+        );
+        String::from_utf8(out).unwrap()
+    };
+    // Compose replaces an empty CHAT_TYPES= with every type, so the empty
+    // selection is written as `none`.
+    for empty in ["", " "] {
+        let out = migrate(&[("CHAT_TYPES", empty)]);
+        assert!(out.contains("\nCHAT_TYPES=none\n"), "{empty:?}: {out}");
+    }
+    // Control: an unset CHAT_TYPES stays unset.
+    assert!(!migrate(&[]).contains("CHAT_TYPES="));
+}
+
+#[test]
+fn an_empty_chat_id_list_turns_no_filter_off() {
+    let overrides = |items: &[(&str, &str)]| {
+        read(Role::Backup, items)
+            .report
+            .warnings
+            .into_iter()
+            .filter(|w| w.contains(" overrides "))
+            .collect::<Vec<_>>()
+    };
+    // The parser drops empty entries, so `,,` selects no chats.
+    assert_eq!(
+        overrides(&[("CHAT_IDS", ",,"), ("GLOBAL_INCLUDE_CHAT_IDS", "2")]),
+        Vec::<String>::new()
+    );
+    let account = [
+        ("TG_ACCOUNT_1_API_ID", "1"),
+        ("TG_ACCOUNT_1_API_HASH", "example"),
+        ("TG_ACCOUNT_1_PHONE_NUMBER", "+10000000001"),
+        ("TG_ACCOUNT_1_CHAT_IDS", ",,"),
+        ("GLOBAL_INCLUDE_CHAT_IDS", "2"),
+    ];
+    assert_eq!(overrides(&account), Vec::<String>::new());
+    // Control: one id among the empty entries is a whitelist.
+    assert_eq!(
+        overrides(&[("CHAT_IDS", ",1,"), ("GLOBAL_INCLUDE_CHAT_IDS", "2")]),
+        ["CHAT_IDS overrides GLOBAL_INCLUDE_CHAT_IDS."]
+    );
+}
+
+#[test]
+fn a_duplicate_phone_does_not_hide_a_later_accounts_errors() {
+    let errors = read(
+        Role::Backup,
+        &[
+            ("TG_ACCOUNT_1_API_ID", "1"),
+            ("TG_ACCOUNT_1_API_HASH", "example"),
+            ("TG_ACCOUNT_1_PHONE_NUMBER", "+10000000001"),
+            ("TG_ACCOUNT_2_API_ID", "2"),
+            ("TG_ACCOUNT_2_API_HASH", "example"),
+            ("TG_ACCOUNT_2_PHONE_NUMBER", "+10000000001"),
+            ("TG_ACCOUNT_3_API_ID", "3"),
+            ("TG_ACCOUNT_3_API_HASH", "example"),
+            ("TG_ACCOUNT_3_PHONE_NUMBER", "+10000000003"),
+            ("TG_ACCOUNT_3_CHAT_IDS", "abc"),
+        ],
+    )
+    .report
+    .errors;
+    assert!(
+        errors.iter().any(|e| e.contains("duplicate phone number")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("TG_ACCOUNT_3_CHAT_IDS")),
+        "{errors:?}"
+    );
+    // The recovery itself must not invent missing settings or accounts.
+    assert!(!errors.iter().any(|e| e.contains("missing")), "{errors:?}");
+}

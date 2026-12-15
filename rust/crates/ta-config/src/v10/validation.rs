@@ -4,6 +4,21 @@ use crate::{ConfigError, env::boolean};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Name each moved account in `name` by the number the user wrote.
+fn index_of(key: &str) -> Option<(usize, &str)> {
+    let (n, field) = key.strip_prefix("TG_ACCOUNT_")?.split_once('_')?;
+    Some((n.parse().ok()?, field))
+}
+
+/// A valid stand-in for an account field in the private diagnostic copy.
+fn placeholder(field: &str, index: usize) -> String {
+    match field {
+        // Any valid id: the account number may not fit one.
+        "API_ID" => "1".to_owned(),
+        "API_HASH" => "placeholder".to_owned(),
+        _ => format!("tg-archive-check-{index}"),
+    }
+}
+
 fn written(name: &str, moved: &BTreeMap<usize, usize>) -> String {
     name.split(", ")
         .map(|part| {
@@ -236,10 +251,6 @@ impl Report {
                 moved.insert(dense, index);
             }
         }
-        fn index_of(key: &str) -> Option<(usize, &str)> {
-            let (n, field) = key.strip_prefix("TG_ACCOUNT_")?.split_once('_')?;
-            Some((n.parse().ok()?, field))
-        }
         if !moved.is_empty() {
             let back: BTreeMap<usize, usize> = moved.iter().map(|(&d, &i)| (i, d)).collect();
             let keys: Vec<String> = checking.0.keys().cloned().collect();
@@ -272,12 +283,6 @@ impl Report {
         }
         // Fill missing fields with placeholders in the private copy, so the
         // typed parser still checks every complete account.
-        let placeholder = |field: &str, index: usize| match field {
-            // Any valid id: the account number may not fit one.
-            "API_ID" => "1".to_owned(),
-            "API_HASH" => "placeholder".to_owned(),
-            _ => format!("tg-archive-check-{index}"),
-        };
         for (dense, &index) in (1..).zip(&declared) {
             for field in ["API_ID", "API_HASH", "PHONE_NUMBER"] {
                 let key = format!("TG_ACCOUNT_{index}_{field}");
@@ -346,6 +351,12 @@ impl Report {
             let Some(whitelist) = effective("CHAT_IDS") else {
                 continue;
             };
+            // Whitelist mode follows the parsed list, as at runtime: `,,`
+            // selects no chats and turns no filter off.
+            let raw = self.values.get(&whitelist).map_or("", String::as_str);
+            if crate::env::ids(&whitelist, raw).is_ok_and(|ids| ids.is_empty()) {
+                continue;
+            }
             let disabled: Vec<String> = crate::filters::FILTER_NAMES
                 .into_iter()
                 .filter(|name| {
@@ -481,18 +492,34 @@ impl Report {
                     }
                     self.errors
                         .push(format!("{}: {reason}.", written(&name, &moved)));
-                    let old = checking.0.len();
+                    let mut changed = false;
                     for key in name.split(", ") {
-                        checking.0.remove(key);
+                        // A required field or a session name gets a placeholder:
+                        // without it the account would be incomplete, and
+                        // dropping it would move the accounts after it.
+                        changed |= match index_of(key) {
+                            Some((
+                                index,
+                                field @ ("API_ID" | "API_HASH" | "PHONE_NUMBER" | "SESSION_NAME"),
+                            )) => {
+                                let value = placeholder(field, index);
+                                checking.0.insert(key.to_owned(), value.clone()) != Some(value)
+                            }
+                            _ => checking.0.remove(key).is_some(),
+                        };
                     }
-                    if old == checking.0.len() {
+                    if !changed {
                         if let Some(rest) = name.strip_prefix("TG_ACCOUNT_") {
-                            // Missing fields or an undeclared account have no bad
-                            // value to remove. Drop that account and keep checking
-                            // the others, or every account if none is named.
+                            // Only an undeclared account has nothing to repair:
+                            // drop its overrides and keep checking the others,
+                            // or every account if none is named.
                             let number: String =
                                 rest.chars().take_while(char::is_ascii_digit).collect();
                             let prefix = format!("TG_ACCOUNT_{number}_");
+                            if checking.0.contains_key(&format!("{prefix}API_ID")) {
+                                return None;
+                            }
+                            let old = checking.0.len();
                             checking
                                 .0
                                 .retain(|k, _| number.is_empty() || !k.starts_with(&prefix));
