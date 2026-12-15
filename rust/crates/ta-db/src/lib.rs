@@ -83,9 +83,10 @@ pub enum Error {
         "an archive database table is locked by another statement in this program; try again, and report it if it repeats"
     )]
     Locked,
-    /// SQLite 8.
+    /// SQLite 8. A WAL archive also needs its -wal and -shm files writable:
+    /// SQLite gives them the database file's mode when it creates them.
     #[error(
-        "the archive database is read-only: let this program write the database file and its folder, and check that the volume is not mounted read-only"
+        "the archive database is read-only: let this program write the database file, its -wal and -shm files and its folder, and check that the volume is not mounted read-only"
     )]
     ReadOnly,
     /// SQLite 13.
