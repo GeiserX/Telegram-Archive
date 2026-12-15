@@ -109,6 +109,19 @@ mod tests {
         assert_eq!(parsed.password(), Some("a%2Fb%23c%3F"));
     }
 
+    #[test]
+    fn a_blank_postgres_port_means_the_default() {
+        for blank in ["", " "] {
+            let url = archive_url(Path::new("unused"), |key| match key {
+                "DB_TYPE" => Some("postgresql".to_owned()),
+                "POSTGRES_PORT" => Some(blank.to_owned()),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(Url::parse(&url).unwrap().port(), Some(5432), "{blank:?}");
+        }
+    }
+
     /// Windows paths only mean what they say on Windows; elsewhere they are
     /// relative names. Either way the URL must name the same absolute file.
     const WINDOWS_SHAPES: [&str; 8] = [

@@ -804,3 +804,302 @@ fn an_orphan_account_override_does_not_hide_the_other_accounts_errors() {
         );
     }
 }
+
+#[test]
+fn a_blank_number_means_unset() {
+    let names = [
+        "VIEWER_PORT",
+        "AUTH_SESSION_DAYS",
+        "MAX_WS_CONNECTIONS",
+        "MAX_WS_SUBSCRIPTIONS_PER_CONNECTION",
+        "STATS_CALCULATION_HOUR",
+        "POSTGRES_PORT",
+    ];
+    for blank in ["", " "] {
+        let mut items: Vec<(&str, &str)> = names.iter().map(|&n| (n, blank)).collect();
+        items.push(("DB_TYPE", "postgresql"));
+        for role in [Role::Backup, Role::Viewer] {
+            let loaded = read(role, &items);
+            assert_eq!(loaded.report.errors, Vec::<String>::new(), "{blank:?}");
+            let named: Vec<&String> = loaded
+                .report
+                .warnings
+                .iter()
+                .filter(|w| names.iter().any(|n| w.contains(n)))
+                .collect();
+            assert!(named.is_empty(), "{blank:?}: {named:?}");
+            let config = loaded.config().unwrap();
+            assert_eq!(config.viewer.stats_calculation_hour, 3);
+        }
+    }
+    // Control: a non-blank bad value is still refused.
+    let loaded = read(Role::Viewer, &[("MAX_WS_CONNECTIONS", "x")]);
+    assert_eq!(
+        loaded.report.errors,
+        ["MAX_WS_CONNECTIONS must be a nonnegative integer."]
+    );
+}
+
+#[test]
+fn an_unknown_db_type_warns_and_names_the_sqlite_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("archive.db");
+    let path = file.to_str().unwrap();
+    for (kind, shown) in [
+        ("postgress", "postgress"),
+        (" postgresql", "\" postgresql\""),
+    ] {
+        let loaded = read(Role::Backup, &[("DB_TYPE", kind), ("DB_PATH", path)]);
+        assert_eq!(loaded.report.errors, Vec::<String>::new());
+        let expected = format!(
+            "DB_TYPE={shown} is not sqlite or postgresql; using SQLite at {}.",
+            loaded.config().unwrap().database_path.display()
+        );
+        assert!(expected.contains("archive.db"), "{expected}");
+        assert!(
+            loaded.report.warnings.contains(&expected),
+            "{:?}",
+            loaded.report.warnings
+        );
+    }
+    // Control: the known kinds, in any case, and an overriding URL say nothing.
+    for items in [
+        vec![("DB_TYPE", "SQLite")],
+        vec![("DB_TYPE", "PostgreSQL")],
+        vec![("DB_TYPE", "postgres")],
+        vec![("DB_TYPE", "")],
+        vec![
+            ("DB_TYPE", "postgress"),
+            ("DATABASE_URL", "sqlite:///archive.db"),
+        ],
+    ] {
+        let loaded = read(Role::Backup, &items);
+        assert!(
+            !loaded
+                .report
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("DB_TYPE=")),
+            "{items:?}: {:?}",
+            loaded.report.warnings
+        );
+    }
+}
+
+#[test]
+fn python_dotenv_disabled_skips_only_the_implicit_env_file() {
+    const NAME: &str = "v10::tests::python_dotenv_disabled_skips_only_the_implicit_env_file";
+    // A child process, so the working directory holds only synthetic files.
+    if let Ok(mode) = std::env::var("TA_V10_DOTENV_CHILD") {
+        let batch = |l: &Loaded| l.report.values.get("BATCH_SIZE").cloned();
+        let implicit = Loaded::read(Role::Backup, Loaded::variables(), None, false);
+        let explicit = Path::new("explicit.env");
+        let chosen = Loaded::read(Role::Backup, Loaded::variables(), Some(explicit), false);
+        assert_eq!(batch(&chosen).as_deref(), Some("8"));
+        let expected = (mode == "enabled").then_some("7");
+        assert_eq!(batch(&implicit).as_deref(), expected, "{mode}");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(".env"), "BATCH_SIZE=7\n").unwrap();
+    fs::write(dir.path().join("explicit.env"), "BATCH_SIZE=8\n").unwrap();
+    for (mode, value) in [
+        ("disabled", "1"),
+        ("disabled", "Yes"),
+        ("enabled", "0"),
+        ("enabled", ""),
+    ] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(dir.path())
+            .env("TA_V10_DOTENV_CHILD", mode)
+            .env("PYTHON_DOTENV_DISABLED", value)
+            .env_remove("BATCH_SIZE")
+            .args(["--exact", NAME])
+            .status()
+            .unwrap();
+        assert!(status.success(), "{mode} {value:?}");
+    }
+}
+
+#[test]
+fn tz_is_checked_and_an_explicit_utc_is_kept() {
+    for bad in ["Mars/Base", " UTC", "utc+2"] {
+        let loaded = read(Role::Backup, &[("TZ", bad)]);
+        assert_eq!(
+            loaded.report.errors,
+            [format!(
+                "TZ={bad:?} is not a time zone name such as Europe/Madrid or UTC."
+            )]
+        );
+    }
+    for good in ["UTC", ":UTC", "Europe/Madrid", ""] {
+        assert_eq!(
+            read(Role::Backup, &[("TZ", good)]).report.errors,
+            Vec::<String>::new(),
+            "{good}"
+        );
+    }
+    // An explicit UTC differs from unset, which means the system zone.
+    let loaded = read(Role::Backup, &[("TZ", "UTC")]);
+    let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+    commands::run(&["migrate".to_owned()], &loaded.report, &mut out, &mut err);
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.lines().any(|l| l == "TZ=UTC"), "{out}");
+}
+
+#[test]
+fn ids_ports_and_retry_counts_are_typed_once() {
+    let error = |items: &[(&str, &str)]| read(Role::Backup, items).report.errors;
+    for bad in ["2147483648", "-2147483649"] {
+        assert_eq!(
+            error(&[("TELEGRAM_API_ID", bad)]),
+            ["TELEGRAM_API_ID: expected an integer from -2147483648 to 2147483647."],
+            "{bad}"
+        );
+    }
+    let account = |id: &'static str| {
+        [
+            ("TG_ACCOUNT_1_API_ID", id),
+            ("TG_ACCOUNT_1_API_HASH", "hash-not-real"),
+            ("TG_ACCOUNT_1_PHONE_NUMBER", "+10000000001"),
+        ]
+    };
+    assert_eq!(
+        error(&account("4294967296")),
+        ["TG_ACCOUNT_1_API_ID: expected an integer from -2147483648 to 2147483647."]
+    );
+    assert_eq!(error(&account("2147483647")), Vec::<String>::new());
+    let loaded = read(Role::Backup, &[("TELEGRAM_API_ID", " 12345 ")]);
+    assert_eq!(loaded.config().unwrap().api_id, Some(12345));
+    for bad in ["1_0", "-1", "ten"] {
+        assert_eq!(
+            error(&[("MAX_FLOOD_RETRIES", bad)]),
+            ["MAX_FLOOD_RETRIES: expected a nonnegative integer."],
+            "{bad}"
+        );
+    }
+    let loaded = read(Role::Backup, &[("MAX_FLOOD_RETRIES", " 7 ")]);
+    assert_eq!(loaded.config().unwrap().max_flood_retries, 7);
+    assert_eq!(
+        read(Role::Backup, &[]).config().unwrap().max_flood_retries,
+        5
+    );
+    for role in [Role::Backup, Role::Viewer] {
+        for bad in ["0", "65536", "80_80"] {
+            assert_eq!(
+                read(role, &[("VIEWER_PORT", bad)]).report.errors,
+                ["VIEWER_PORT: expected an integer from 1 to 65535."],
+                "{bad}"
+            );
+        }
+        let loaded = read(role, &[("VIEWER_PORT", " 8080 ")]);
+        assert_eq!(loaded.config().unwrap().viewer.viewer_port, 8080);
+        assert_eq!(read(role, &[]).config().unwrap().viewer.viewer_port, 8000);
+    }
+}
+
+#[test]
+fn settings_only_9x_scripts_read_are_retired_with_a_reason() {
+    for (name, instead) in [
+        ("MEDIA_PATH", "BACKUP_PATH/media"),
+        ("SESSION_PATH", "SESSION_DIR and SESSION_NAME"),
+        ("SQLITE_PATH", "DB_PATH"),
+        ("TELEGRAM_PHONE_CODE_HASH", "never reads it"),
+    ] {
+        let loaded = read(Role::Backup, &[(name, "synthetic-value")]);
+        assert_eq!(loaded.report.errors, Vec::<String>::new(), "{name}");
+        let warning = loaded
+            .report
+            .warnings
+            .iter()
+            .find(|w| w.starts_with(&format!("{name} is ignored in v10. Read only by the 9.x")))
+            .unwrap_or_else(|| panic!("{name}: {:?}", loaded.report.warnings));
+        assert!(warning.contains(instead), "{warning}");
+        assert!(!warning.contains("synthetic-value"), "{warning}");
+    }
+}
+
+#[test]
+fn settings_the_runtime_will_read_are_typed_here() {
+    let config = read(Role::Backup, &[]).config().unwrap().clone();
+    assert!(!config.db_echo && !config.log_chat_titles);
+    assert_eq!(config.checkpoint_interval, 1);
+    assert_eq!(config.flood_wait_log_threshold, 10);
+    assert_eq!(config.media_refresh_max_attempts, 3);
+    assert_eq!(config.media_refresh_timeout_seconds, 120.);
+    let set = read(
+        Role::Backup,
+        &[
+            ("DB_ECHO", "true"),
+            ("LOG_CHAT_TITLES", "true"),
+            ("CHECKPOINT_INTERVAL", "4"),
+            ("FLOOD_WAIT_LOG_THRESHOLD", "30"),
+            ("MEDIA_REFRESH_MAX_ATTEMPTS", "5"),
+            ("MEDIA_REFRESH_TIMEOUT_SECONDS", "2.5"),
+        ],
+    );
+    let config = set.config().unwrap();
+    assert!(config.db_echo && config.log_chat_titles);
+    assert_eq!(config.checkpoint_interval, 4);
+    assert_eq!(config.flood_wait_log_threshold, 30);
+    assert_eq!(config.media_refresh_max_attempts, 5);
+    assert_eq!(config.media_refresh_timeout_seconds, 2.5);
+    for name in [
+        "FLOOD_WAIT_LOG_THRESHOLD",
+        "MEDIA_REFRESH_MAX_ATTEMPTS",
+        "MEDIA_REFRESH_TIMEOUT_SECONDS",
+    ] {
+        let errors = read(Role::Backup, &[(name, "soon")]).report.errors;
+        assert!(
+            errors.iter().any(|e| e.starts_with(name)),
+            "{name}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn the_viewer_time_zone_is_a_shared_setting() {
+    assert!(!registry::lookup("VIEWER_TIMEZONE").unwrap().viewer_only);
+    let loaded = read(Role::Backup, &[("VIEWER_TIMEZONE", "UTC")]);
+    assert_eq!(
+        loaded
+            .report
+            .values
+            .get("VIEWER_TIMEZONE")
+            .map(String::as_str),
+        Some("UTC")
+    );
+}
+
+#[test]
+fn an_empty_selection_with_nothing_included_warns() {
+    const NOTHING: &str = "CHAT_TYPES selects no types and no chat or folder ids are included, so nothing is archived.";
+    for types in ["", "none"] {
+        let loaded = read(Role::Backup, &[("CHAT_TYPES", types)]);
+        assert!(
+            loaded.report.warnings.iter().any(|w| w == NOTHING),
+            "{types:?}"
+        );
+        assert_eq!(loaded.report.errors, Vec::<String>::new());
+    }
+    // Control: an include, a whitelist or the default types say nothing.
+    for items in [
+        vec![("CHAT_TYPES", ""), ("CHAT_IDS", "5")],
+        vec![("CHAT_TYPES", ""), ("GLOBAL_INCLUDE_CHAT_IDS", "5")],
+        vec![("CHAT_TYPES", ""), ("GROUPS_INCLUDE_CHAT_IDS", "5")],
+        vec![("CHAT_TYPES", ""), ("GLOBAL_INCLUDE_FOLDER_IDS", "2")],
+        vec![],
+    ] {
+        let loaded = read(Role::Backup, &items);
+        assert!(
+            !loaded
+                .report
+                .warnings
+                .iter()
+                .any(|w| w.contains("nothing is archived")),
+            "{items:?}"
+        );
+    }
+    // The parser is unchanged: the empty selection still loads.
+    assert!(read(Role::Backup, &[("CHAT_TYPES", "")]).config().is_some());
+}

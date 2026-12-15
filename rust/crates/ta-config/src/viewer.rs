@@ -18,6 +18,8 @@ pub struct ViewerConfig {
     pub vapid_public_key: String,
     pub vapid_contact: String,
     pub stats_calculation_hour: u8,
+    /// The viewer's HTTP port, also the backup's push target without PostgreSQL.
+    pub viewer_port: u16,
     pub show_stats: bool,
 }
 
@@ -56,6 +58,7 @@ impl ViewerConfig {
                 }
             },
             show_stats: env.flag("SHOW_STATS", true)?,
+            viewer_port: 8000,
         })
     }
 }

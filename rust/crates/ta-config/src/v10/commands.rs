@@ -1477,4 +1477,41 @@ mod tests {
         let r = report(Role::Backup, &[("POSTGRES_PORT", "5432", ".env")]);
         assert!(!real(&r, &["migrate"]).contains("POSTGRES_PORT="));
     }
+
+    #[test]
+    fn urls_and_templates_that_carry_tokens_are_never_printed() {
+        const TOKEN: &str = "TOKENCANARY-4c2e";
+        let r = report(
+            Role::Backup,
+            &[
+                (
+                    "TRANSCRIPTION_URL",
+                    "https://asr.example.invalid/?token=TOKENCANARY-4c2e",
+                    ".env",
+                ),
+                (
+                    "TRANSCRIPTION_CALLBACK_URL",
+                    "https://archive.example.invalid/hook/TOKENCANARY-4c2e",
+                    ".env",
+                ),
+                (
+                    "EVENT_WEBHOOK_BODY_TEMPLATE",
+                    "{\"key\":\"TOKENCANARY-4c2e\"}",
+                    ".env",
+                ),
+            ],
+        );
+        for words in [
+            &["show"][..],
+            &["show", "--all"],
+            &["show", "--json"],
+            &["migrate"],
+        ] {
+            let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+            run(&args(words), &r, &mut out, &mut err);
+            let out = String::from_utf8(out).unwrap() + &String::from_utf8(err).unwrap();
+            assert!(!out.contains(TOKEN), "{words:?} printed a token:\n{out}");
+            assert!(out.contains("TRANSCRIPTION_URL"), "{words:?}");
+        }
+    }
 }
