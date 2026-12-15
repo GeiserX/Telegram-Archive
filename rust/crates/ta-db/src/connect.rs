@@ -1,8 +1,8 @@
 use crate::{Database, Error, Result, schema::Session};
 use sqlx::{
-    ConnectOptions,
+    ConnectOptions, Connection,
     postgres::{PgConnectOptions, PgPoolOptions},
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous},
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 use std::{str::FromStr, time::Duration};
 
@@ -24,6 +24,7 @@ pub fn postgres_options(url: &str) -> Result<PgConnectOptions> {
     ) {
         return Err(Error::InvalidUrl);
     }
+    let rest = &recognized_query(rest)?;
     // The URL crate rejects userinfo without a hostname. SQLAlchemy allows
     // this for Unix sockets. Only fill that syntactic gap if SQLx really
     // selected a socket, so a bad path cannot silently fall back to TCP.
@@ -39,6 +40,126 @@ pub fn postgres_options(url: &str) -> Result<PgConnectOptions> {
         return Ok(opts);
     }
     PgConnectOptions::from_str(&format!("postgresql://{rest}")).map_err(|_| Error::InvalidUrl)
+}
+
+/// asyncpg's `ssl` values (`SSLMode` in its connect_utils.py). 9.x passed
+/// `?ssl=` to asyncpg unchanged, and asyncpg refused any other value.
+const SSL_MODES: [&str; 6] = [
+    "disable",
+    "allow",
+    "prefer",
+    "require",
+    "verify-ca",
+    "verify-full",
+];
+
+/// Keep only the query keys SQLx reads (sqlx-postgres 0.9 options/parse.rs).
+/// SQLx logs any other key at WARN with its value, so a key such as
+/// `sslpassword` would print a secret once a logger is installed. A dropped
+/// key is logged here by name only.
+///
+/// 9.x archives ask for TLS with asyncpg's `?ssl=require`, which SQLx does
+/// not read. It becomes `sslmode`, so TLS stays enforced. Like asyncpg,
+/// `ssl` wins over `sslmode`.
+fn recognized_query(rest: &str) -> Result<String> {
+    let Some((base, query)) = rest.split_once('?') else {
+        return Ok(rest.to_owned());
+    };
+    let query = query.split_once('#').map_or(query, |(query, _)| query);
+    let pairs: Vec<_> = url::form_urlencoded::parse(query.as_bytes()).collect();
+    let ssl = match pairs.iter().find(|(key, _)| key == "ssl") {
+        Some((_, mode)) if SSL_MODES.contains(&&**mode) => Some(mode),
+        Some(_) => return Err(Error::InvalidSsl),
+        None => None,
+    };
+    let mut kept = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in &pairs {
+        let known = matches!(
+            &**key,
+            "sslmode"
+                | "ssl-mode"
+                | "sslrootcert"
+                | "ssl-root-cert"
+                | "ssl-ca"
+                | "sslcert"
+                | "ssl-cert"
+                | "sslkey"
+                | "ssl-key"
+                | "statement-cache-capacity"
+                | "host"
+                | "hostaddr"
+                | "port"
+                | "dbname"
+                | "user"
+                | "password"
+                | "application_name"
+                | "options"
+        ) || (key.starts_with("options[") && key.ends_with(']'));
+        let replaced = ssl.is_some() && matches!(&**key, "sslmode" | "ssl-mode");
+        if key == "ssl" || replaced {
+            continue;
+        }
+        if known {
+            kept.append_pair(key, value);
+        } else {
+            log::warn!("ignoring archive database URL option {key:?}: it has no effect here");
+        }
+    }
+    if let Some(mode) = ssl {
+        kept.append_pair("sslmode", mode);
+    }
+    let kept = kept.finish();
+    Ok(if kept.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}?{kept}")
+    })
+}
+
+#[test]
+fn unrecognized_query_keys_never_reach_sqlx() {
+    let secret = &format!("pw-{}", std::process::id());
+    let query = format!("sslmode=disable&sslpassword={secret}&options%5Bx%5D=1");
+    let kept = recognized_query(&format!("u@db.invalid/archive?{query}")).unwrap();
+    assert_eq!(
+        kept,
+        "u@db.invalid/archive?sslmode=disable&options%5Bx%5D=1"
+    );
+    let opts = postgres_options(&format!("postgresql://u@db.invalid/archive?{query}")).unwrap();
+    assert!(!format!("{opts:?}").contains(secret));
+}
+
+#[test]
+fn asyncpg_ssl_values_still_choose_the_tls_mode() {
+    use sqlx::postgres::PgSslMode;
+    let mode = |query: &str| {
+        postgres_options(&format!(
+            "postgresql+asyncpg://u@db.invalid/archive?{query}"
+        ))
+        .map(|opts| opts.get_ssl_mode())
+    };
+    assert!(matches!(mode("ssl=require"), Ok(PgSslMode::Require)));
+    assert!(matches!(mode("ssl=verify-ca"), Ok(PgSslMode::VerifyCa)));
+    assert!(matches!(mode("ssl=verify-full"), Ok(PgSslMode::VerifyFull)));
+    assert!(matches!(mode("ssl=prefer"), Ok(PgSslMode::Prefer)));
+    assert!(matches!(mode("ssl=allow"), Ok(PgSslMode::Allow)));
+    assert!(matches!(mode("ssl=disable"), Ok(PgSslMode::Disable)));
+    // asyncpg reads `ssl` before `sslmode`.
+    assert!(matches!(
+        mode("sslmode=disable&ssl=require"),
+        Ok(PgSslMode::Require)
+    ));
+    assert_eq!(
+        recognized_query("u@db.invalid/archive?ssl=require").unwrap(),
+        "u@db.invalid/archive?sslmode=require"
+    );
+    // asyncpg 0.30+ refuses these, so 9.x never started with them.
+    for value in ["true", "false", "1", "0", "no", ""] {
+        assert!(
+            matches!(mode(&format!("ssl={value}")), Err(Error::InvalidSsl)),
+            "{value:?}"
+        );
+    }
 }
 
 #[test]
@@ -69,26 +190,25 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
         "postgres" | "postgresql" | "postgresql+asyncpg" | "postgres+asyncpg"
             if rest.starts_with("//") =>
         {
-            let opts = postgres_options(url)?.disable_statement_logging();
-            PgPoolOptions::new()
-                .max_connections(15)
-                .after_connect(|conn, _| {
-                    Box::pin(async move {
-                        sqlx::query("SET TIME ZONE 'UTC'").execute(conn).await?;
-                        Ok(())
-                    })
-                })
-                .connect_with(opts)
-                .await
-                .map(Database::Postgres)
-                .map_err(|_| Error::Open)
+            postgres(postgres_options(url)?.disable_statement_logging(), ACQUIRE).await
         }
         _ => Err(Error::InvalidUrl),
     }?;
     match &db {
         Database::Sqlite(pool) => {
-            let mut conn = pool.acquire().await?;
-            Session::Sqlite(&mut conn).check_revision().await?;
+            // A lock or a read-only file often shows only here, on the first
+            // read. Name the file with the advice, as an open failure does.
+            let named = |error: Error| match error {
+                Error::Busy | Error::Locked | Error::ReadOnly | Error::Full => {
+                    open_failed(pool.connect_options().get_filename().display(), error)
+                }
+                error => error,
+            };
+            let mut conn = pool.acquire().await.map_err(|e| named(e.into()))?;
+            Session::Sqlite(&mut conn)
+                .check_revision()
+                .await
+                .map_err(named)?;
             // SQLx normally returns a dropped connection in a background task.
             // An immediate legacy upgrade could open a second connection and
             // contend with the revision reader for the exclusive WAL lock.
@@ -113,7 +233,6 @@ async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
         .map_err(|_| Error::InvalidUrl)?
         .disable_statement_logging()
         .busy_timeout(busy_timeout(timeout))
-        .synchronous(SqliteSynchronous::Normal)
         .pragma("cache_size", "-64000");
     // SQLx already implements explicit modes. Never override mode=rw/ro
     // with CREATE, even when the path or parameters are percent-encoded.
@@ -130,27 +249,137 @@ async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
         }
     }
     if !memory {
-        let filename = std::path::absolute(options.get_filename()).map_err(|_| Error::Open)?;
+        let filename = std::path::absolute(options.get_filename())
+            .map_err(|error| open_failed(options.get_filename().display(), error))?;
         options = options.filename(filename);
     }
     if !memory && create {
         if let Some(parent) = options.get_filename().parent() {
-            std::fs::create_dir_all(parent).map_err(|_| Error::Open)?;
+            std::fs::create_dir_all(parent)
+                .map_err(|error| open_failed(options.get_filename().display(), error))?;
         }
         options = options.create_if_missing(true);
     }
-    // Do not issue a persistent journal_mode change on an existing archive.
-    let mut pool = SqlitePoolOptions::new();
+    // A new archive starts in WAL, as every archive 9.x wrote did. An
+    // existing file keeps its journal mode, so a read-only viewer and a file
+    // where WAL cannot work are never changed. synchronous=NORMAL is safe only
+    // in WAL: with a rollback journal it can corrupt the file on power loss,
+    // so such a file keeps SQLite's FULL, as it did under 9.x.
+    if !memory && create && is_empty(options.get_filename()) {
+        options = options.journal_mode(SqliteJournalMode::Wal);
+    }
+    let mut pool = SqlitePoolOptions::new().after_connect(|conn, _| {
+        Box::pin(async move {
+            let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+                .fetch_one(&mut *conn)
+                .await?;
+            if mode.eq_ignore_ascii_case("wal") {
+                sqlx::query("PRAGMA synchronous=NORMAL")
+                    .execute(&mut *conn)
+                    .await?;
+            }
+            Ok(())
+        })
+    });
     if memory {
         pool = pool
             .max_connections(1)
             .idle_timeout(None)
             .max_lifetime(None);
     }
+    let target = options.get_filename().display().to_string();
     pool.connect_with(options)
         .await
         .map(Database::Sqlite)
-        .map_err(|_| Error::Open)
+        .map_err(|error| open_failed(target, sqlx_cause(&error)))
+}
+
+/// A missing file, or an empty one an installer made, has no journal mode yet.
+fn is_empty(file: &std::path::Path) -> bool {
+    match std::fs::metadata(file) {
+        Ok(meta) => meta.len() == 0,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// SQLx's own default. Tests pass a shorter one.
+const ACQUIRE: Duration = Duration::from_secs(30);
+/// Bounds the one diagnostic attempt made after a pool timeout.
+const PROBE: Duration = Duration::from_secs(5);
+
+async fn postgres(opts: PgConnectOptions, acquire: Duration) -> Result<Database> {
+    let target = postgres_target(&opts);
+    let pool = PgPoolOptions::new()
+        .max_connections(15)
+        .acquire_timeout(acquire)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET TIME ZONE 'UTC'").execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_with(opts.clone())
+        .await;
+    match pool {
+        Ok(pool) => Ok(Database::Postgres(pool)),
+        // The pool retries a failed connection until its acquire timeout and
+        // then reports only the timeout. One bounded direct attempt names the
+        // real cause: refused, wrong password, TLS. A server that accepts and
+        // then stalls keeps the timeout as the cause.
+        Err(sqlx::Error::PoolTimedOut) => {
+            let probe = async {
+                match opts.connect().await {
+                    Ok(conn) => {
+                        let _ = conn.close().await;
+                        None
+                    }
+                    Err(error) => Some(sqlx_cause(&error)),
+                }
+            };
+            let cause = tokio::time::timeout(PROBE, probe)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| sqlx_cause(&sqlx::Error::PoolTimedOut));
+            Err(open_failed(target, cause))
+        }
+        Err(error) => Err(open_failed(target, sqlx_cause(&error))),
+    }
+}
+
+fn open_failed(target: impl ToString, cause: impl ToString) -> Error {
+    Error::Open {
+        target: target.to_string(),
+        cause: cause.to_string(),
+    }
+}
+
+/// The driver's own words. A database error keeps only its message, so no
+/// error wrapper can echo connection details.
+/// A SQLite code with known advice adds that advice.
+fn sqlx_cause(error: &sqlx::Error) -> String {
+    let cause = match error {
+        sqlx::Error::Database(e) => e.message().to_owned(),
+        e => e.to_string(),
+    };
+    match crate::sqlite_code(error).and_then(Error::sqlite) {
+        Some(advice) => format!("{cause}; {advice}"),
+        None => cause,
+    }
+}
+
+/// Name a server without its password or query string.
+fn postgres_target(opts: &PgConnectOptions) -> String {
+    let host = match opts.get_socket() {
+        Some(socket) => socket.display().to_string(),
+        None => opts.get_host().to_owned(),
+    };
+    format!(
+        "{}@{host}:{}/{}",
+        opts.get_username(),
+        opts.get_port(),
+        opts.get_database().unwrap_or_default()
+    )
 }
 
 pub(crate) fn sqlite_target(rest: &str) -> &str {
@@ -162,6 +391,277 @@ pub(crate) fn sqlite_target(rest: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_sqlite_open_error_names_the_path_and_the_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory cannot be opened as a database file. The name holds
+        // characters the URL escapes, so only the plain path matches.
+        let path = dir.path().join("100% done? Ünï");
+        std::fs::create_dir(&path).unwrap();
+        let url = format!("{}?mode=rw", crate::sqlite_url(&path).unwrap());
+        let message = connect(&url).await.unwrap_err().to_string();
+        let shown = std::path::absolute(&path).unwrap();
+        let prefix = format!("could not open archive database {}: ", shown.display());
+        assert!(message.starts_with(&prefix), "{message}");
+        assert!(!message.contains("?mode=rw"), "{message}");
+        assert!(
+            message.contains("unable to open database file"),
+            "{message}"
+        );
+    }
+
+    async fn journal(url: &str) -> (String, i64) {
+        let Database::Sqlite(pool) = connect(url).await.unwrap() else {
+            panic!()
+        };
+        let mut conn = pool.acquire().await.unwrap();
+        let mode = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        let sync = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        (mode, sync)
+    }
+
+    #[tokio::test]
+    async fn a_new_sqlite_archive_starts_in_wal_and_an_old_one_keeps_its_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = |name: &str| crate::sqlite_url(&dir.path().join(name)).unwrap();
+        // 1 is NORMAL, 2 is FULL.
+        assert_eq!(journal(&url("new.db")).await, ("wal".into(), 1));
+        std::fs::write(dir.path().join("provisioned.db"), b"").unwrap();
+        assert_eq!(journal(&url("provisioned.db")).await, ("wal".into(), 1));
+        // A file in a rollback journal is left in it, and keeps FULL.
+        let old = dir.path().join("old.db");
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&old)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::raw_sql("CREATE TABLE t(x); DROP TABLE t;")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        assert_eq!(journal(&url("old.db")).await, ("delete".into(), 2));
+        // A reader of a WAL archive changes nothing and gets NORMAL.
+        let ro = format!("{}?mode=ro", url("new.db"));
+        assert_eq!(journal(&ro).await, ("wal".into(), 1));
+    }
+
+    #[tokio::test]
+    async fn sqlite_failures_carry_their_own_advice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("advice.db");
+        let url = crate::sqlite_url(&path).unwrap();
+        let Database::Sqlite(pool) = connect(&url).await.unwrap() else {
+            panic!()
+        };
+        sqlx::raw_sql("CREATE TABLE t(x)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // 5: another connection holds the write lock past the busy timeout.
+        let Database::Sqlite(quick) = with_timeout(&url, 0.001).await.unwrap() else {
+            panic!()
+        };
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO t VALUES(1)")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let busy = sqlx::query("INSERT INTO t VALUES(2)")
+            .execute(&quick)
+            .await
+            .unwrap_err();
+        assert_eq!(Error::from(busy), Error::Busy);
+        holder.rollback().await.unwrap();
+        // 8: a read-only open refuses writes.
+        let Database::Sqlite(ro) = connect(&format!("{url}?mode=ro")).await.unwrap() else {
+            panic!()
+        };
+        let readonly = sqlx::query("INSERT INTO t VALUES(3)")
+            .execute(&ro)
+            .await
+            .unwrap_err();
+        assert_eq!(Error::from(readonly), Error::ReadOnly);
+        // 13: the file may not grow.
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&path)
+            .connect()
+            .await
+            .unwrap();
+        let pages: i64 = sqlx::query_scalar("PRAGMA page_count")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA max_page_count={pages}"
+        )))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let full = sqlx::query("INSERT INTO t VALUES(zeroblob(1000000))")
+            .execute(&mut conn)
+            .await
+            .unwrap_err();
+        assert_eq!(Error::from(full), Error::Full);
+        conn.close().await.unwrap();
+        // Other failures keep the plain message.
+        let other = sqlx::query("INSERT INTO missing VALUES(1)")
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert_eq!(Error::from(other), Error::Sql);
+    }
+
+    #[tokio::test]
+    async fn a_locked_archive_names_the_file_and_the_advice_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held.db");
+        // A rollback journal, where an exclusive lock also stops readers.
+        let mut holder = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::raw_sql("CREATE TABLE t(x); BEGIN EXCLUSIVE; INSERT INTO t VALUES(1);")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        let url = crate::sqlite_url(&path).unwrap();
+        let message = with_timeout(&url, 0.001).await.unwrap_err().to_string();
+        let shown = std::path::absolute(&path).unwrap();
+        let prefix = format!("could not open archive database {}: ", shown.display());
+        assert!(message.starts_with(&prefix), "{message}");
+        assert!(message.contains(&Error::Busy.to_string()), "{message}");
+        holder.close().await.unwrap();
+    }
+
+    fn fake_server(host: &str) -> (PgConnectOptions, String) {
+        let (user, secret) = ("archive", format!("pw-{}", std::process::id()));
+        let url = format!("postgresql://{user}:{secret}@{host}/archive?password={secret}");
+        (postgres_options(&url).unwrap(), secret)
+    }
+
+    #[tokio::test]
+    async fn a_postgres_open_error_names_the_cause_and_never_the_password() {
+        // Port 1 refuses the connection without any server.
+        let (opts, secret) = fake_server("127.0.0.1:1");
+        let error = postgres(opts, Duration::from_secs(1)).await.unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.starts_with("could not open archive database archive@127.0.0.1:1/archive: "),
+            "{message}"
+        );
+        assert!(!message.contains(&secret), "{message}");
+        assert!(message.contains("Connection refused"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_postgres_server_keeps_the_pool_timeout_within_the_bound() {
+        // Accepts every connection and never answers the startup message.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                held.push(stream);
+            }
+        });
+        let (opts, _) = fake_server(&host);
+        let bound = Duration::from_secs(1) + PROBE + Duration::from_secs(10);
+        let error = tokio::time::timeout(bound, postgres(opts, Duration::from_secs(1)))
+            .await
+            .expect("the diagnostic attempt must be bounded")
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.ends_with(": pool timed out while waiting for an open connection"),
+            "{message}"
+        );
+    }
+
+    // SQLx reports an unrecognized URL key, with its value, through tracing,
+    // which forwards to `log` when no tracing subscriber is set. The process
+    // logger prints third-party warnings, so a secret there would be printed.
+    #[test]
+    fn no_log_record_carries_an_unrecognized_url_secret() {
+        static RECORDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        struct Capture;
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record) {
+                let line = format!("{} {}", record.target(), record.args());
+                RECORDS.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+            }
+            fn flush(&self) {}
+        }
+        log::set_logger(&Capture).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+        let seen = |text: &str| {
+            RECORDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|r| r.contains(text))
+        };
+        // Positive control: SQLx's own parser does reach the logger.
+        let _ = PgConnectOptions::from_str("postgresql://u@db.invalid/a?control-key=control-value");
+        assert!(
+            seen("control-value"),
+            "{:?}",
+            RECORDS.lock().unwrap_or_else(|e| e.into_inner())
+        );
+        let secret = &format!("pw-{}", std::process::id());
+        postgres_options(&format!("postgresql://u@db.invalid/a?sslpassword={secret}")).unwrap();
+        // The dropped key is named, so a typo or an asyncpg-only option shows.
+        assert!(
+            seen("\"sslpassword\""),
+            "{:?}",
+            RECORDS.lock().unwrap_or_else(|e| e.into_inner())
+        );
+        assert!(
+            !seen(secret),
+            "{:?}",
+            RECORDS.lock().unwrap_or_else(|e| e.into_inner())
+        );
+    }
+
+    #[test]
+    fn postgres_target_names_the_server_without_secrets() {
+        let secret = &format!("pw-{}", std::process::id());
+        for (url, shown) in [
+            (
+                "postgresql+asyncpg://role@/archive?host=%2Ftmp%2Fpg".to_owned(),
+                "role@/tmp/pg:5432/archive",
+            ),
+            (
+                format!("postgresql://role@db.invalid:5433/archive?password={secret}"),
+                "role@db.invalid:5433/archive",
+            ),
+            (
+                format!("postgresql://role@db.invalid/archive?sslmode=disable&password={secret}"),
+                "role@db.invalid:5432/archive",
+            ),
+            (
+                format!("postgresql://role@db.invalid/archive?sslpassword={secret}"),
+                "role@db.invalid:5432/archive",
+            ),
+        ] {
+            let target = postgres_target(&postgres_options(&url).unwrap());
+            assert_eq!(target, shown, "{url}");
+            assert!(!target.contains(secret));
+        }
+    }
 
     #[test]
     fn timeout_is_positive_and_fits_sqlite() {

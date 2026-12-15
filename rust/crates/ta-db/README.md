@@ -29,9 +29,12 @@ with an optional `+asyncpg` suffix and SQLx connection parameters.
 
 - Connecting never runs DDL. SQLite creates missing directories and files by
   default. Use `?mode=ro` for a viewer or `?mode=rw` to require an existing file.
-  The SQLx pool enables foreign keys, uses NORMAL synchronous mode, sets a
-  64,000 KiB cache and reads `DATABASE_TIMEOUT` in seconds. It preserves the
-  file's journal mode. In-memory archives use one persistent pool connection.
+  The SQLx pool enables foreign keys, sets a 64,000 KiB cache and reads
+  `DATABASE_TIMEOUT` in seconds. A new or empty file starts in WAL mode, as
+  under 9.x. An existing file keeps its journal mode. Synchronous mode is
+  NORMAL in WAL and SQLite's FULL otherwise, because NORMAL with a rollback
+  journal can corrupt the file on power loss. In-memory archives use one
+  persistent pool connection.
 - `capabilities()` returns a snapshot of tables, columns, ordered primary keys,
   index names, independent message and transcript search support, and the
   Alembic version. Refresh it after upgrading. The PostgreSQL probes follow

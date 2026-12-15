@@ -4167,6 +4167,7 @@ dependencies = [
  "chrono",
  "fs2",
  "getrandom 0.4.4",
+ "log",
  "serde_json",
  "sqlx",
  "ta-config",
