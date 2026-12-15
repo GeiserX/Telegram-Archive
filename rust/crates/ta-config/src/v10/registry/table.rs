@@ -222,6 +222,7 @@ pub(super) static SETTINGS: &[Setting] = &[
         Some(""),
         "Request body template. Empty sends the built-in JSON body.",
     )
+    .hidden()
     .backup(),
     row(
         "EVENT_WEBHOOK_CHAT_IDS",
@@ -874,6 +875,7 @@ pub(super) static SETTINGS: &[Setting] = &[
         Some(""),
         "Callback URL sent to akou with each job. Empty polls instead.",
     )
+    .hidden()
     .backup(),
     row(
         "TRANSCRIPTION_DIARIZE",
@@ -951,7 +953,8 @@ pub(super) static SETTINGS: &[Setting] = &[
         "TRANSCRIPTION_URL",
         Some(""),
         "Base URL of the transcription server. Empty means no server.",
-    ),
+    )
+    .hidden(),
     row(
         "TRANSCRIPTION_WEBHOOK_SECRET",
         Some(""),

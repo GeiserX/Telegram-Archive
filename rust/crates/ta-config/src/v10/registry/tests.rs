@@ -192,6 +192,7 @@ fn secrets_are_exactly_the_proposal_list() {
     let secrets: BTreeSet<_> = settings().filter(|s| s.secret).map(|s| s.name).collect();
     let expected: BTreeSet<_> = [
         "DATABASE_URL",
+        "EVENT_WEBHOOK_BODY_TEMPLATE",
         "EVENT_WEBHOOK_HEADERS",
         "EVENT_WEBHOOK_URL",
         "INTERNAL_PUSH_SECRET",
@@ -203,6 +204,8 @@ fn secrets_are_exactly_the_proposal_list() {
         "TELEGRAM_PROXY_SECRET",
         "TG_ACCOUNT_<N>_API_HASH",
         "TRANSCRIPTION_API_KEY",
+        "TRANSCRIPTION_CALLBACK_URL",
+        "TRANSCRIPTION_URL",
         "TRANSCRIPTION_WEBHOOK_SECRET",
         "VAPID_PRIVATE_KEY",
         "VIEWER_PASSWORD",
