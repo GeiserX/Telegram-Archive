@@ -138,7 +138,7 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `SYNC_DELETIONS_EDITS_OLDER_PER_RUN` | `0` | backup |  | <span id="sync_deletions_edits_older_per_run"></span>Also re-check up to this many messages older than the window per run and account. |
 | `TELEGRAM_API_HASH` | unset | backup | secret, `_FILE` | <span id="telegram_api_hash"></span>API hash of the single account, from my.telegram.org. |
 | `TELEGRAM_API_ID` | unset | backup | `_FILE` | <span id="telegram_api_id"></span>API id of the single account, from my.telegram.org. |
-| `TELEGRAM_DEVICE_MODEL` | `Archive-TG` | backup |  | <span id="telegram_device_model"></span>Device name this install shows in Telegram under Settings, Devices. |
+| `TELEGRAM_DEVICE_MODEL` | `Telegram Archive` | backup |  | <span id="telegram_device_model"></span>Device name this install shows in Telegram under Settings, Devices. |
 | `TELEGRAM_PHONE` | unset | backup | `_FILE` | <span id="telegram_phone"></span>Phone number of the single account, with country code. |
 | `TELEGRAM_PHONE_CODE_HASH` | unset | backup | secret, `_FILE` | <span id="telegram_phone_code_hash"></span>Login code hash between the two steps of a headless login. Prefer the auth command's flags. |
 | `TELEGRAM_PROXY_ADDR` | unset | backup |  | <span id="telegram_proxy_addr"></span>Proxy host name or IP address. Type, address and port come as a set. |

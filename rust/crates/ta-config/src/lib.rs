@@ -292,7 +292,7 @@ impl Config {
 
         let telegram_proxy = TelegramProxy::parse(env)?;
         let telegram_device_model = match env.trimmed("TELEGRAM_DEVICE_MODEL") {
-            "" => "Archive-TG",
+            "" => "Telegram Archive",
             v => v,
         }
         .to_owned();

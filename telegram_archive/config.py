@@ -257,7 +257,7 @@ def _telegram_proxy_client_kwargs(proxy: dict | None) -> dict:
 # The name this app shows under Telegram's Settings, Devices. Without it
 # Telethon reports a generic "PC 64bit", which is hard to tell apart from any
 # other client. TELEGRAM_DEVICE_MODEL overrides it per install.
-DEFAULT_TELEGRAM_DEVICE_MODEL = "Archive-TG"
+DEFAULT_TELEGRAM_DEVICE_MODEL = "Telegram Archive"
 
 
 def telegram_device_model_from_env() -> str:

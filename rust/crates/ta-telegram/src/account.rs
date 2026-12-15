@@ -35,7 +35,7 @@ impl Options {
     pub fn new(api_id: i32) -> Self {
         Self {
             api_id,
-            device_model: "Archive-TG".into(),
+            device_model: "Telegram Archive".into(),
             proxy_url: None,
             mtproxy: None,
             socks: None,

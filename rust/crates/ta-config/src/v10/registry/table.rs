@@ -782,7 +782,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     .backup(),
     row(
         "TELEGRAM_DEVICE_MODEL",
-        Some("Archive-TG"),
+        Some("Telegram Archive"),
         "Device name this install shows in Telegram under Settings, Devices.",
     )
     .backup(),
