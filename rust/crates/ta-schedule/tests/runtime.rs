@@ -103,6 +103,7 @@ struct Fake {
     dead2: bool,
     // Account 1 dies once, then its reattach waits forever on its client.
     stall1: bool,
+    stall_start1: bool,
     attach_bumps: bool,
 }
 impl Fake {
@@ -233,6 +234,9 @@ impl BackupJobs for Fake {
     }
     async fn start_listener(&self, a: Account) -> JobResult {
         self.scoped("start", a);
+        if self.stall_start1 && a.index == 1 {
+            std::future::pending::<()>().await;
+        }
         let mut s = self.state.lock().unwrap();
         s.starts[a.index] += 1;
         if a.index == 1 {
@@ -625,4 +629,18 @@ async fn attach_that_replaces_a_client_is_not_followed_by_a_reattach() {
     ordered(&e, &["attach1", "heal1", "start1", "close1", "disconnect1"]);
     assert_eq!(count(&e, "attach1"), 1, "{e:?}");
     assert_eq!(count(&e, "close1"), 1, "only teardown closes");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_blocked_first_listener_does_not_delay_the_second_or_the_initial_sweep() {
+    let fake = Fake {
+        stall_start1: true,
+        ..Default::default()
+    };
+    fake.run(2, true, false, 3).await.unwrap();
+    let events = fake.events();
+    assert_eq!(count(&events, "start1"), 1);
+    assert_eq!(count(&events, "start2"), 1, "{events:?}");
+    assert_eq!(count(&events, "backup2"), 1, "{events:?}");
+    assert_eq!(count(&events, "reload2"), 1, "{events:?}");
 }
