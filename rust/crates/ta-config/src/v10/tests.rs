@@ -468,6 +468,36 @@ fn a_native_env_only_setup_passes_strict_without_the_dotenv_hint() {
 }
 
 #[test]
+fn a_schedule_the_scheduler_rejects_fails_the_check() {
+    for (schedule, error) in [
+        (
+            "not-a-cron",
+            "SCHEDULE: Wrong number of fields; got 1, expected 5.",
+        ),
+        (" ", "SCHEDULE: Wrong number of fields; got 0, expected 5."),
+        (
+            "0 25 * * *",
+            "SCHEDULE: Invalid cron expression for field hour.",
+        ),
+    ] {
+        let loaded = read(Role::Backup, &[("SCHEDULE", schedule)]);
+        assert!(loaded.config().is_none(), "{schedule:?}");
+        assert_eq!(loaded.report.errors, [error], "{schedule:?}");
+    }
+    // An unset value uses the default, and a valid one keeps its weekday hint.
+    assert!(read(Role::Backup, &[("SCHEDULE", "")]).config().is_some());
+    let loaded = read(Role::Backup, &[("SCHEDULE", "0 3 * * 1")]);
+    assert!(loaded.config().is_some(), "{:?}", loaded.report.errors);
+    assert!(
+        loaded
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("SCHEDULE uses Monday"))
+    );
+}
+
+#[test]
 fn a_renamed_file_list_gets_one_rollback_hint() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ids");

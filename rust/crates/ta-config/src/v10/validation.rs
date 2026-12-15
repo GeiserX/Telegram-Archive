@@ -163,16 +163,20 @@ impl Report {
                     self.errors
                         .push(format!("{name} must be a nonnegative integer."))
                 }
-                "SCHEDULE"
-                    if clean
+                // Only an empty value selects the default, as in the scheduler.
+                "SCHEDULE" if !value.is_empty() => {
+                    if let Err(e) = crate::cron::Fields::parse(value) {
+                        self.errors.push(format!("SCHEDULE: {e}."));
+                    } else if clean
                         .split_whitespace()
                         .nth(4)
-                        .is_some_and(|d| d.bytes().any(|n| n.is_ascii_digit())) =>
-                {
-                    self.warnings.push(
-                        "SCHEDULE uses Monday as weekday 0. Use mon for Monday or sun for Sunday."
-                            .into(),
-                    )
+                        .is_some_and(|d| d.bytes().any(|n| n.is_ascii_digit()))
+                    {
+                        self.warnings.push(
+                            "SCHEDULE uses Monday as weekday 0. Use mon for Monday or sun for Sunday."
+                                .into(),
+                        )
+                    }
                 }
                 _ => {}
             }
