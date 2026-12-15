@@ -24,7 +24,7 @@ pub fn postgres_options(url: &str) -> Result<PgConnectOptions> {
     ) {
         return Err(Error::InvalidUrl);
     }
-    let rest = &recognized_query(rest);
+    let rest = &recognized_query(rest)?;
     // The URL crate rejects userinfo without a hostname. SQLAlchemy allows
     // this for Unix sockets. Only fill that syntactic gap if SQLx really
     // selected a socket, so a bad path cannot silently fall back to TCP.
@@ -42,18 +42,40 @@ pub fn postgres_options(url: &str) -> Result<PgConnectOptions> {
     PgConnectOptions::from_str(&format!("postgresql://{rest}")).map_err(|_| Error::InvalidUrl)
 }
 
+/// asyncpg's `ssl` values (`SSLMode` in its connect_utils.py). 9.x passed
+/// `?ssl=` to asyncpg unchanged, and asyncpg refused any other value.
+const SSL_MODES: [&str; 6] = [
+    "disable",
+    "allow",
+    "prefer",
+    "require",
+    "verify-ca",
+    "verify-full",
+];
+
 /// Keep only the query keys SQLx reads (sqlx-postgres 0.9 options/parse.rs).
 /// SQLx logs any other key at WARN with its value, so a key such as
-/// `sslpassword` would print a secret once a logger is installed.
-fn recognized_query(rest: &str) -> String {
+/// `sslpassword` would print a secret once a logger is installed. A dropped
+/// key is logged here by name only.
+///
+/// 9.x archives ask for TLS with asyncpg's `?ssl=require`, which SQLx does
+/// not read. It becomes `sslmode`, so TLS stays enforced. Like asyncpg,
+/// `ssl` wins over `sslmode`.
+fn recognized_query(rest: &str) -> Result<String> {
     let Some((base, query)) = rest.split_once('?') else {
-        return rest.to_owned();
+        return Ok(rest.to_owned());
     };
     let query = query.split_once('#').map_or(query, |(query, _)| query);
+    let pairs: Vec<_> = url::form_urlencoded::parse(query.as_bytes()).collect();
+    let ssl = match pairs.iter().find(|(key, _)| key == "ssl") {
+        Some((_, mode)) if SSL_MODES.contains(&&**mode) => Some(mode),
+        Some(_) => return Err(Error::InvalidSsl),
+        None => None,
+    };
     let mut kept = url::form_urlencoded::Serializer::new(String::new());
-    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+    for (key, value) in &pairs {
         let known = matches!(
-            &*key,
+            &**key,
             "sslmode"
                 | "ssl-mode"
                 | "sslrootcert"
@@ -73,33 +95,69 @@ fn recognized_query(rest: &str) -> String {
                 | "application_name"
                 | "options"
         ) || (key.starts_with("options[") && key.ends_with(']'));
+        let replaced = ssl.is_some() && matches!(&**key, "sslmode" | "ssl-mode");
+        if key == "ssl" || replaced {
+            continue;
+        }
         if known {
-            kept.append_pair(&key, &value);
+            kept.append_pair(key, value);
+        } else {
+            log::warn!("ignoring archive database URL option {key:?}: it has no effect here");
         }
     }
+    if let Some(mode) = ssl {
+        kept.append_pair("sslmode", mode);
+    }
     let kept = kept.finish();
-    if kept.is_empty() {
+    Ok(if kept.is_empty() {
         base.to_owned()
     } else {
         format!("{base}?{kept}")
-    }
+    })
 }
 
 #[test]
 fn unrecognized_query_keys_never_reach_sqlx() {
     let secret = &format!("pw-{}", std::process::id());
-    let query = format!("sslmode=disable&sslpassword={secret}&options%5Bx%5D=1&ssl=true");
-    let kept = recognized_query(&format!("u@db.invalid/archive?{query}"));
+    let query = format!("sslmode=disable&sslpassword={secret}&options%5Bx%5D=1");
+    let kept = recognized_query(&format!("u@db.invalid/archive?{query}")).unwrap();
     assert_eq!(
         kept,
         "u@db.invalid/archive?sslmode=disable&options%5Bx%5D=1"
     );
-    assert_eq!(
-        recognized_query("u@db.invalid/archive?ssl=true"),
-        "u@db.invalid/archive"
-    );
     let opts = postgres_options(&format!("postgresql://u@db.invalid/archive?{query}")).unwrap();
     assert!(!format!("{opts:?}").contains(secret));
+}
+
+#[test]
+fn asyncpg_ssl_values_still_choose_the_tls_mode() {
+    use sqlx::postgres::PgSslMode;
+    let mode = |query: &str| {
+        postgres_options(&format!("postgresql+asyncpg://u@db.invalid/archive?{query}"))
+            .map(|opts| opts.get_ssl_mode())
+    };
+    assert!(matches!(mode("ssl=require"), Ok(PgSslMode::Require)));
+    assert!(matches!(mode("ssl=verify-ca"), Ok(PgSslMode::VerifyCa)));
+    assert!(matches!(mode("ssl=verify-full"), Ok(PgSslMode::VerifyFull)));
+    assert!(matches!(mode("ssl=prefer"), Ok(PgSslMode::Prefer)));
+    assert!(matches!(mode("ssl=allow"), Ok(PgSslMode::Allow)));
+    assert!(matches!(mode("ssl=disable"), Ok(PgSslMode::Disable)));
+    // asyncpg reads `ssl` before `sslmode`.
+    assert!(matches!(
+        mode("sslmode=disable&ssl=require"),
+        Ok(PgSslMode::Require)
+    ));
+    assert_eq!(
+        recognized_query("u@db.invalid/archive?ssl=require").unwrap(),
+        "u@db.invalid/archive?sslmode=require"
+    );
+    // asyncpg 0.30+ refuses these, so 9.x never started with them.
+    for value in ["true", "false", "1", "0", "no", ""] {
+        assert!(
+            matches!(mode(&format!("ssl={value}")), Err(Error::InvalidSsl)),
+            "{value:?}"
+        );
+    }
 }
 
 #[test]
@@ -388,6 +446,12 @@ mod tests {
         );
         let secret = &format!("pw-{}", std::process::id());
         postgres_options(&format!("postgresql://u@db.invalid/a?sslpassword={secret}")).unwrap();
+        // The dropped key is named, so a typo or an asyncpg-only option shows.
+        assert!(
+            seen("\"sslpassword\""),
+            "{:?}",
+            RECORDS.lock().unwrap_or_else(|e| e.into_inner())
+        );
         assert!(
             !seen(secret),
             "{:?}",

@@ -58,6 +58,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("invalid archive database URL")]
     InvalidUrl,
+    #[error(
+        "unsupported ssl value in the archive database URL: use disable, allow, prefer, require, verify-ca or verify-full"
+    )]
+    InvalidSsl,
     /// `target` is the plain SQLite path, or the PostgreSQL
     /// `user@host:port/database`, never its password or query string.
     #[error("could not open archive database {target}: {cause}")]
