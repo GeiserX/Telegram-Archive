@@ -4,7 +4,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use chrono::{NaiveDateTime, Utc};
-use ta_db::{Error, Result};
+use ta_db::{Error, Result, Stamp};
 use ta_transcription::{OpenJob, OpenStatus, Outcome, Store};
 
 const CURSOR: &str = "transcription.events_cursor";
@@ -28,7 +28,7 @@ impl Runner {
              ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
             key,
             value,
-            Utc::now().naive_utc()
+            Stamp(Utc::now().naive_utc())
         );
         Ok(())
     }
@@ -135,7 +135,7 @@ impl Runner {
             status, source.as_str(), error, engine, version, answer.map(|a| &a.text),
             answer.and_then(|a| a.language.as_ref()), answer.and_then(|a| a.language_confidence),
             answer.and_then(|a| a.confidence), answer.and_then(|a| a.duration_s),
-            models, words, segments, copied_from, job, Utc::now().naive_utc(), row, hash
+            models, words, segments, copied_from, job, Stamp(Utc::now().naive_utc()), row, hash
         );
         tx.commit().await?;
         let mut ids: Vec<_> = changed.into_iter().map(|(id,)| id).collect();
@@ -191,7 +191,7 @@ impl Store for Runner {
               AND (job_id IS NULL OR job_id=$2)
               AND NOT EXISTS(SELECT 1 FROM media_transcripts s
                   WHERE s.account_id=t.account_id AND s.media_id=t.media_id AND s.id<>t.id AND s.job_id=$2)",
-            status, job, Utc::now().naive_utc(), row);
+            status, job, Stamp(Utc::now().naive_utc()), row);
         Ok(())
     }
 

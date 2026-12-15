@@ -46,7 +46,7 @@ macro_rules! audit {
         .bind(clamp($action, 100))
         .bind(clamp($endpoint, 255))
         .bind($admin.ip.clone())
-        .bind(now())
+        .bind(ta_db::Stamp(now()))
     }};
 }
 

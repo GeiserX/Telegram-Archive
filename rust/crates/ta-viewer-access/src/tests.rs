@@ -668,6 +668,44 @@ async fn offline_master_is_checked_against_its_lifetime_after_the_lookup() {
     assert!(auth.offline_master("kept", 0.0).err() == Some(Failure::DENIED));
 }
 
+// 9.x stores and compares SQLite times as text with six fractional digits.
+// A link is still valid at its exact expiry second (`expires_at >= now`),
+// and the times this exchange writes carry all six digits.
+#[tokio::test]
+async fn share_times_are_written_and_compared_as_9x_text() {
+    let db = memory().await;
+    execute!(&db,"INSERT INTO viewer_tokens(token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs,expires_at)
+        VALUES ('ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263',
+        'demo','operator','[]','[\"room\"]','2030-01-01 00:00:00.000000')");
+    let a = app(&db, config());
+    let expiry = chrono::DateTime::from_timestamp(1_893_456_000, 0).unwrap();
+    {
+        let _clock = ta_clock::fix(expiry);
+        request(&a, "/auth/token", SHARE, &[], 200).await;
+    }
+    {
+        let _clock = ta_clock::fix(expiry + chrono::Duration::microseconds(1));
+        request(&a, "/auth/token", SHARE, &[], 401).await;
+    }
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let used: String = sqlx::query_scalar("SELECT CAST(last_used_at AS TEXT) FROM viewer_tokens")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(used, "2030-01-01 00:00:00.000000");
+    let audited: Vec<String> =
+        sqlx::query_scalar("SELECT CAST(created_at AS TEXT) FROM viewer_audit_log ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        audited,
+        ["2030-01-01 00:00:00.000000", "2030-01-01 00:00:00.000001"]
+    );
+}
+
 #[tokio::test]
 async fn long_share_labels_mint_a_username_that_fits() {
     let db = memory().await;
