@@ -2,6 +2,7 @@
 //! inspection never run migrations. Call [Database::migrate] explicitly.
 
 mod connect;
+mod identity;
 mod legacy;
 mod migrate;
 mod schema;
@@ -9,7 +10,7 @@ mod settings;
 mod share;
 mod viewer;
 
-pub use connect::{connect, postgres_options};
+pub use connect::{connect, postgres_options, read_stamp};
 pub use migrate::{HEAD, migrate};
 pub use schema::Capabilities;
 pub use settings::sqlite_url;
@@ -58,6 +59,10 @@ pub enum Error {
     InvalidUrl,
     #[error("could not open archive database")]
     Open,
+    /// `target` is a plain SQLite path or `user@host:port/db`, never a
+    /// password. `cause` is the driver's own text.
+    #[error("could not open archive database {target}: {cause}")]
+    OpenAt { target: String, cause: String },
     #[error("archive database operation failed")]
     Sql,
     #[error("unsupported or ambiguous Alembic revision")]
