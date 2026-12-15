@@ -297,17 +297,18 @@ async fn bubble_uses_same_account_done_twins_until_any_own_row_and_reads_history
     assert_eq!(call(&app, "GET", CHAT, user(), 200).await, json!([queued]));
 }
 
-// A same-hash twin owned by another chat, or by no media at all,
-// is never served; a same-chat twin found only in media history still is.
 #[tokio::test]
-async fn twins_from_another_chat_or_without_an_owner_are_not_served() {
+async fn twins_require_a_same_chat_owner_or_an_exact_deleted_message_prefix() {
     let db = archive().await;
     sql(
         &db,
         r#"INSERT INTO media_transcripts
         (account_id,media_id,status,idempotency_key,text,requested_at,created_at) VALUES
         (1,'elsewhere','done','digest','other chat',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
-        (1,'vanished','done','digest','no owner',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"#,
+        (1,'vanished','done','digest','unknown owner',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+        (1,'20_7_audio','done','digest','other chat orphan',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+        (1,'10_70_audio','done','digest','other message',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+        (1,'1007_audio','done','digest','wrong delimiter',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"#,
     )
     .await;
     let app = protected(db.clone(), settings());
@@ -327,6 +328,33 @@ async fn twins_from_another_chat_or_without_an_owner_are_not_served() {
     let rows = call(&app, "GET", CHAT, reader, 200).await;
     assert_eq!(rows.as_array().unwrap().len(), 1);
     assert_eq!(rows[0]["text"], "same chat");
+}
+
+#[tokio::test]
+async fn deleted_audio_twin_lends_only_its_done_transcript_to_the_surviving_voice() {
+    let db = archive().await;
+    sql(
+        &db,
+        r#"INSERT INTO media
+        (account_id,chat_id,message_id,id,type,downloaded,file_path,content_hash) VALUES
+        (1,10,7,'10_7_voice','voice',1,'10/7.ogg','sound'),
+        (1,10,7,'10_7_audio','audio',1,'10/7.ogg','sound');
+        INSERT INTO media_transcripts
+        (account_id,media_id,status,idempotency_key,text,requested_at,created_at) VALUES
+        (1,'10_7_audio','done','sound','said once',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+        (1,'10_7_audio','failed','sound','failed',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+        (1,'10_7_audio','done','other','different audio',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+        (2,'10_7_audio','done','sound','other account',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+        DELETE FROM media WHERE account_id=1 AND id='10_7_audio';"#,
+    )
+    .await;
+    let app = protected(db, settings());
+    let path = "/api/chats/one/media/7_voice/transcripts";
+    let rows = call(&app, "GET", path, user(), 200).await;
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["text"], "said once");
+    let queued = call(&app, "POST", path, user(), 200).await;
+    assert_eq!(call(&app, "GET", path, user(), 200).await, json!([queued]));
 }
 
 #[tokio::test]

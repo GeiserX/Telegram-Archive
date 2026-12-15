@@ -181,9 +181,8 @@ pub(crate) async fn records(db: &Database, media: &Media, twins: bool) -> Result
         && own.is_empty()
         && let Some(hash) = &media.content_hash
     {
-        // Equal audio does not mean equal grants. A twin is reused only when
-        // its owner media, current or historical, is in the served chat.
-        // A twin whose owner cannot be found is never reused.
+        // A known owner must be in this chat. For a deleted twin, match the
+        // literal chat_message_ prefix of the surviving message instead.
         return Ok(fetch!(
             db,
             sqlx::query_as(concat!(
@@ -194,12 +193,18 @@ pub(crate) async fn records(db: &Database, media: &Media, twins: bool) -> Result
               AND (EXISTS (SELECT 1 FROM media o WHERE o.account_id = $1
                      AND o.id = t.media_id AND o.chat_id = $3)
                 OR EXISTS (SELECT 1 FROM media_versions v WHERE v.account_id = $1
-                     AND v.media_id = t.media_id AND v.chat_id = $3))
+                     AND v.media_id = t.media_id AND v.chat_id = $3)
+                OR (t.media_id LIKE (SELECT a.chat_id || '!_' || a.message_id || '!_%'
+                     FROM media a WHERE a.account_id = $1 AND a.chat_id = $3 AND a.id = $4) ESCAPE '!'
+                    AND NOT EXISTS (SELECT 1 FROM media o WHERE o.account_id = $1 AND o.id = t.media_id)
+                    AND NOT EXISTS (SELECT 1 FROM media_versions v WHERE v.account_id = $1
+                        AND v.media_id = t.media_id)))
               ORDER BY id DESC"
             ))
             .bind(media.account_id)
             .bind(hash)
-            .bind(media.chat_id),
+            .bind(media.chat_id)
+            .bind(&media.id),
             fetch_all
         )?);
     }
