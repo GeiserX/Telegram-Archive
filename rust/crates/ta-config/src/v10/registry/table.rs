@@ -296,7 +296,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "GLOBAL_EXCLUDE_CHAT_IDS",
         Some(""),
-        "Never archive these chats. Checked before every other rule.",
+        "Never archive these chats. Checked before every other rule, except that CHAT_IDS alone decides when it is set.",
     )
     .ids()
     .backup(),
