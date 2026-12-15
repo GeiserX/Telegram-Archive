@@ -1,7 +1,6 @@
 name: Wheels
 
-# Test each tg-archive wheel on its native runner, with the telegram-archive
-# bridge beside it. The release workflow publishes the checked set.
+# Test each wheel on its native runner. The release workflow publishes the checked set.
 on:
   # Every pull request, so stacked release branches build all five wheels too.
   pull_request:
@@ -13,6 +12,7 @@ on:
       - 'README.md'
       - 'LICENSE'
       - '.github/workflows/wheels.yml'
+      - '.github/workflows/release.yml'
   push:
     branches: [main]
     paths:
@@ -23,6 +23,7 @@ on:
       - 'README.md'
       - 'LICENSE'
       - '.github/workflows/wheels.yml'
+      - '.github/workflows/release.yml'
   workflow_dispatch:
   workflow_call:
 
@@ -47,6 +48,10 @@ jobs:
           python-version: '3.14'
       - name: Test the wheel builder and the Python shim offline
         run: python -m unittest discover -s rust/packaging/tests -v
+      - name: Dry-run PyPI publish order
+        run: |
+          python -m pip install PyYAML==6.0.5
+          python rust/packaging/test_publish.py
 
   build:
     name: Wheel ${{ matrix.target }}
@@ -128,28 +133,6 @@ jobs:
       - name: Install the wheel in a clean venv and use it
         run: python rust/packaging/wheel.py smoke dist/*.whl --real
 
-      # The bridge is pure Python; the bridge job uploads the copy that is published.
-      - name: Build the telegram-archive bridge
-        run: |
-          python rust/packaging/wheel.py bridge --out bridge
-          python rust/packaging/wheel.py check-bridge bridge/*.whl
-
-      - name: Upgrade from 9.x, install beside 9.x, remove the bridge
-        run: |
-          python rust/packaging/wheel.py legacy --out legacy
-          python rust/packaging/wheel.py disjoint dist/*.whl bridge/*.whl legacy/*.whl
-          python rust/packaging/wheel.py upgrade dist/*.whl bridge/*.whl
-
-      # The same paths with the newest 9.x wheel users have installed. Only its
-      # files are checked; its program and dependencies are never installed.
-      - name: Upgrade from the published 9.x wheel
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: |
-          python -m pip download --disable-pip-version-check --no-deps --only-binary :all: \
-            --dest published 'telegram-archive<10'
-          python rust/packaging/wheel.py disjoint dist/*.whl bridge/*.whl published/*.whl
-          python rust/packaging/wheel.py upgrade dist/*.whl bridge/*.whl --legacy published/*.whl
-
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-${{ matrix.target }}
@@ -179,7 +162,7 @@ jobs:
       - name: Check the metadata as PyPI will
         run: uvx twine@7.0.0 check --strict bridge/*.whl
 
-      # Not "wheel-*": the tg-archive publish step downloads that pattern.
+      # Not "wheel-*": the archive-tg publish step downloads that pattern.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bridge-telegram-archive

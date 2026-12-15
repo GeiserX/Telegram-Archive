@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Find and run the native ``telegram-archive`` program shipped in this wheel."""
+"""Find and run the native ``archive-tg`` program shipped in this wheel."""
 
 import asyncio
 import contextlib
@@ -17,7 +17,7 @@ def binary_path():
     path = _PACKAGE / "_bin" / name
     if not path.is_file():
         raise FileNotFoundError(
-            f"{path} is missing. This tg-archive install is incomplete; reinstall the wheel for this platform."
+            f"{path} is missing. This Archive-TG install is incomplete; reinstall the wheel for this platform."
         )
     return path
 
@@ -28,7 +28,7 @@ def web_dir():
 
 
 def main(argv=None):
-    """Console script ``tg-archive`` (and the bridge's ``telegram-archive``): run the program."""
+    """Console script ``archive-tg``: run the program with these arguments."""
     args = sys.argv[1:] if argv is None else list(argv)
     path = str(binary_path())
     env = dict(os.environ)
@@ -47,7 +47,7 @@ def main(argv=None):
 
 
 async def run_backup(config=None, client=None, *, account_id=None, env_file=None):
-    """Back up every configured account once by running ``telegram-archive backup``.
+    """Back up every configured account once by running ``archive-tg backup``.
 
     ``config`` is an optional mapping of environment variables that override the
     process environment for this run. ``env_file`` is passed as ``--env-file``.
@@ -57,7 +57,7 @@ async def run_backup(config=None, client=None, *, account_id=None, env_file=None
     A live Telegram client cannot be passed to the native program; ``client``
     and ``account_id`` raise ``TypeError`` with the upgrade link.
     """
-    from tg_archive._retired import UPGRADE_URL
+    from telegram_archive._retired import UPGRADE_URL
 
     if client is not None or account_id is not None:
         raise TypeError(
@@ -86,4 +86,4 @@ async def run_backup(config=None, client=None, *, account_id=None, env_file=None
             await asyncio.shield(child.wait())
         raise
     if code != 0:
-        raise RuntimeError(f"telegram-archive backup exited with status {code}")
+        raise RuntimeError(f"archive-tg backup exited with status {code}")

@@ -1,5 +1,5 @@
 -- Migration: Convert chat IDs from raw (positive) to marked (negative) format
--- SQLite version for TG Archive v4.0.6
+-- SQLite version for Archive-TG v4.0.6
 --
 -- This fixes the v4.0.5 inconsistency where some code used entity.id and some used get_peer_id()
 --

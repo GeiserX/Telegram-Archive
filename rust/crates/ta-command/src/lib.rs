@@ -1,4 +1,4 @@
-//! Typed Telegram Archive CLI. Call [run] with the launcher or module name,
+//! Typed Archive-TG CLI. Call [run] with the launcher or module name,
 //! arguments **after** that name, an [Environment] and the host's [Handlers].
 //! Use [parse] for side-effect-free unified argument parsing.
 #![forbid(unsafe_code)]
@@ -78,7 +78,7 @@ fn startup(
     match package {
         "src" => writeln!(err, "{DEPRECATED}")?,
         "telegram_archive" => (),
-        "telegram-archive" if module.is_empty() => (),
+        "archive-tg" | "telegram-archive" if module.is_empty() => (),
         _ => return Err(unknown()),
     }
     // These modules invoke main directly and do not parse argv.

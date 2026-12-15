@@ -19,14 +19,14 @@ jobs:
         # The old names receive the same 10.x images until v11, so their pages
         # keep the same README and say where the images moved.
         include:
-          - repository: drumsergio/tg-archive
+          - repository: drumsergio/archive-tg
             description: "Self-hosted Telegram backup: messages, media, edits and deletions to SQLite or PostgreSQL"
-          - repository: drumsergio/tg-archive-viewer
-            description: "Web viewer to read and search a TG Archive backup; it never talks to Telegram"
+          - repository: drumsergio/archive-tg-viewer
+            description: "Web viewer to read and search a Archive-TG backup; it never talks to Telegram"
           - repository: drumsergio/telegram-archive
-            description: "Old name of drumsergio/tg-archive: same 10.x images until v11, 9.x tags stay here"
+            description: "Old name of drumsergio/archive-tg: same 10.x images until v11, 9.x tags stay here"
           - repository: drumsergio/telegram-archive-viewer
-            description: "Old name of drumsergio/tg-archive-viewer: same 10.x images until v11, 9.x tags stay here"
+            description: "Old name of drumsergio/archive-tg-viewer: same 10.x images until v11, 9.x tags stay here"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
