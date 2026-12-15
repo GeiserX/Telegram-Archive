@@ -384,3 +384,57 @@ fn a_flood_stops_the_accounts_even_when_shutdown_fails() {
         Err(Failure::Failed(_))
     ));
 }
+
+#[derive(Default)]
+struct MissingChannels {
+    requests: std::cell::RefCell<Vec<usize>>,
+    fail: bool,
+}
+
+impl Directory for MissingChannels {
+    async fn peer(&self, _: PeerId) -> ta_telegram::Result<Option<ta_telegram::PeerRef>> {
+        Ok(None)
+    }
+
+    async fn dialogs(
+        &self,
+        cursor: DialogCursor,
+        remaining: usize,
+    ) -> ta_telegram::Result<(usize, Option<DialogCursor>)> {
+        let mut requests = self.requests.borrow_mut();
+        requests.push(remaining.min(100));
+        if self.fail {
+            return Err(Error::Disconnected);
+        }
+        Ok((remaining.min(100), (requests.len() < 4).then_some(cursor)))
+    }
+}
+
+#[tokio::test]
+async fn disabled_resolution_never_walks_dialogs() {
+    let reader = MediaReader::new(MissingChannels::default(), 0);
+    assert!(reader.resolve(-1_000_000_000_007).await.is_err());
+    assert!(reader.source.requests.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn pending_and_verification_share_one_bounded_refresh() {
+    let reader = MediaReader::new(MissingChannels::default(), 105);
+    for chat in [-1_000_000_000_007, -1_000_000_000_008] {
+        assert!(reader.resolve(chat).await.is_err());
+    }
+    assert_eq!(*reader.source.requests.borrow(), [100, 5]);
+}
+
+#[tokio::test]
+async fn a_failed_dialog_refresh_is_not_retried() {
+    let source = MissingChannels {
+        fail: true,
+        ..Default::default()
+    };
+    let reader = MediaReader::new(source, 100);
+    for chat in [-1_000_000_000_007, -1_000_000_000_008] {
+        assert!(reader.resolve(chat).await.is_err());
+    }
+    assert_eq!(*reader.source.requests.borrow(), [100]);
+}
