@@ -651,10 +651,13 @@ impl Tx {
         let Some((old, date, edited, hidden, stored)) = row else {
             return Ok(Edit::Missing);
         };
-        let mut previous: Value = match stored {
-            Some(s) => serde_json::from_str(&s).map_err(|_| Error::Invalid)?,
-            None => json!({}),
+        // An empty raw_data holds nothing. A stored value that is not an
+        // object is kept as it is: the edit merges nothing into it.
+        let mut previous: Value = match stored.as_deref() {
+            None | Some("") => json!({}),
+            Some(s) => serde_json::from_str(s).map_err(|_| Error::Invalid)?,
         };
+        let mergeable = previous.is_object();
         let live = matches!(origin, Origin::Live);
         let backup = matches!(origin, Origin::Backup);
         let fields = item.metadata.as_ref();
@@ -738,11 +741,12 @@ impl Tx {
             .await?;
         }
         let before = previous.clone();
-        if fields.is_some() {
+        if fields.is_some() && mergeable {
             self.merge_payloads(a, chat, m.id, receipt, &mut previous, raw)
                 .await?;
         }
-        let values = previous.as_object_mut().ok_or(Error::Invalid)?;
+        let mut unmerged = serde_json::Map::new();
+        let values = previous.as_object_mut().unwrap_or(&mut unmerged);
         if apply {
             values.insert("entities".into(), raw["entities"].clone());
             if let Some(tree) = raw.get("rich_message") {
