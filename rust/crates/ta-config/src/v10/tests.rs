@@ -1070,3 +1070,36 @@ fn the_viewer_time_zone_is_a_shared_setting() {
         Some("UTC")
     );
 }
+
+#[test]
+fn an_empty_selection_with_nothing_included_warns() {
+    const NOTHING: &str = "CHAT_TYPES selects no types and no chat or folder ids are included, so nothing is archived.";
+    for types in ["", "none"] {
+        let loaded = read(Role::Backup, &[("CHAT_TYPES", types)]);
+        assert!(
+            loaded.report.warnings.iter().any(|w| w == NOTHING),
+            "{types:?}"
+        );
+        assert_eq!(loaded.report.errors, Vec::<String>::new());
+    }
+    // Control: an include, a whitelist or the default types say nothing.
+    for items in [
+        vec![("CHAT_TYPES", ""), ("CHAT_IDS", "5")],
+        vec![("CHAT_TYPES", ""), ("GLOBAL_INCLUDE_CHAT_IDS", "5")],
+        vec![("CHAT_TYPES", ""), ("GROUPS_INCLUDE_CHAT_IDS", "5")],
+        vec![("CHAT_TYPES", ""), ("GLOBAL_INCLUDE_FOLDER_IDS", "2")],
+        vec![],
+    ] {
+        let loaded = read(Role::Backup, &items);
+        assert!(
+            !loaded
+                .report
+                .warnings
+                .iter()
+                .any(|w| w.contains("nothing is archived")),
+            "{items:?}"
+        );
+    }
+    // The parser is unchanged: the empty selection still loads.
+    assert!(read(Role::Backup, &[("CHAT_TYPES", "")]).config().is_some());
+}

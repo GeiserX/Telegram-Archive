@@ -330,6 +330,7 @@ impl Report {
         } else {
             accounts
         };
+        let mut nothing = vec![];
         for account in accounts {
             // The setting in effect for this account: its own value, unless
             // empty, or else the global one. `none` clears an inherited value.
@@ -353,6 +354,33 @@ impl Report {
                     .find(|key| self.present(key))
                     .map(str::to_owned)
             };
+            // No types and no chat or folder include: nothing is archived.
+            // Only an explicit empty selection counts; unset means the default.
+            let own = account.map(|index| format!("TG_ACCOUNT_{index}_CHAT_TYPES"));
+            let types = match own.as_ref().and_then(|key| self.values.get(key)) {
+                Some(value) if !value.trim().is_empty() => own
+                    .clone()
+                    .filter(|_| value.trim().eq_ignore_ascii_case("none")),
+                _ => self
+                    .values
+                    .get("CHAT_TYPES")
+                    .filter(|value| value.trim().is_empty())
+                    .map(|_| "CHAT_TYPES".to_owned()),
+            };
+            if let Some(types) = types
+                && !crate::filters::FILTER_NAMES
+                    .into_iter()
+                    .filter(|name| {
+                        *name == "CHAT_IDS"
+                            || name.contains("_INCLUDE_")
+                            || name.starts_with("INCLUDE_")
+                    })
+                    .any(|name| effective(name).is_some())
+            {
+                nothing.push(format!(
+                    "{types} selects no types and no chat or folder ids are included, so nothing is archived."
+                ));
+            }
             let Some(whitelist) = effective("CHAT_IDS") else {
                 continue;
             };
@@ -368,6 +396,11 @@ impl Report {
                 .collect();
             let warning = format!("{whitelist} overrides {}.", disabled.join(", "));
             if !disabled.is_empty() && !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
+        for warning in nothing {
+            if !self.warnings.contains(&warning) {
                 self.warnings.push(warning);
             }
         }
