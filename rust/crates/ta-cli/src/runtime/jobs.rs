@@ -49,11 +49,10 @@ pub(super) fn viewer(cfg: &Config, env: &Environment) -> JobResult<RealtimeConfi
     // Mirror the viewer's SQLite secret location, including --data-dir and
     // dotenv overrides from this invocation, without rereading process state.
     let config = RealtimeConfig {
-        database_url: env
-            .get("DATABASE_URL")
-            .filter(|url| !url.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("sqlite:///{}", cfg.database_path.display())),
+        database_url: match env.get("DATABASE_URL").filter(|url| !url.is_empty()) {
+            Some(url) => url.to_owned(),
+            None => ta_db::sqlite_url(&cfg.database_path).map_err(|_| JobError)?,
+        },
         viewer_host: env.get("VIEWER_HOST").unwrap_or("localhost").into(),
         viewer_port: env
             .get("VIEWER_PORT")
@@ -173,7 +172,7 @@ mod tests {
                 ("INTERNAL_PUSH_SECRET", "synthetic-push".into()),
             ]);
             let cfg = Config::from_map(env.values()).unwrap();
-            let db = Database::connect(&format!("sqlite:///{}", cfg.database_path.display()))
+            let db = Database::connect(&ta_db::sqlite_url(&cfg.database_path).unwrap())
                 .await
                 .unwrap();
             db.migrate().await.unwrap();
