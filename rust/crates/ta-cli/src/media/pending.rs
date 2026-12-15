@@ -31,6 +31,7 @@ struct Item {
     name: Option<String>,
     path: Option<String>,
     hash: Option<String>,
+    size: Option<i64>,
 }
 
 #[derive(Default)]
@@ -185,6 +186,7 @@ impl Pass<'_> {
                         name,
                         path,
                         hash,
+                        size,
                     },
                 );
                 if work.len() > LIMIT {
@@ -520,6 +522,7 @@ impl Pass<'_> {
         row.name = None;
         row.path = None;
         row.hash = None;
+        row.size = None;
         Ok(true)
     }
 }
@@ -626,7 +629,11 @@ impl Pass<'_> {
                 .as_deref()
                 .and_then(|p| resolve_stored_media_path(&root, Path::new(p)))
                 && path.parent() == Some(root.join(chat.to_string()).as_path())
-                && broken_shared_link_target(&path, &root.join(SHARED)).is_some()
+                // Keep the original basename even when Telegram now suggests
+                // another one. The publisher checks the actual shared target
+                // and requires a strict prefix before replacing either file.
+                && (broken_shared_link_target(&path, &root.join(SHARED)).is_some()
+                    || path.metadata().is_ok_and(|m| m.is_file() && m.len() < size))
                 && let Some(original) = path.file_name().and_then(|n| n.to_str())
             {
                 name = original.to_owned();
@@ -786,18 +793,22 @@ impl Pass<'_> {
             return Ok(());
         }
         let refresh = preview && stored.is_some_and(|old| old != file);
+        // Older releases sized and hashed incomplete files. Invalidate the
+        // stale hash together with the size update so an interrupted attempt
+        // cannot leave the next sweep trusting it against the new size.
+        let discard_hash = refresh || row.size != Some(live.size);
         let changed = execute!(self.db,
             "UPDATE media SET type=$5,telegram_file_id=$6,file_name=$7,mime_type=$8,file_size=$9,
              width=$10,height=$11,duration=$12,skip_reason=$13,
              file_path=CASE WHEN $14=1 THEN NULL ELSE file_path END,
-             content_hash=CASE WHEN $14=1 THEN NULL ELSE content_hash END
+             content_hash=CASE WHEN $20=1 THEN NULL ELSE content_hash END
              WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND id=$4 AND downloaded=0
              AND skip_reason IS NULL AND download_attempts=$15 AND telegram_file_id IS NOT DISTINCT FROM $16
              AND file_name IS NOT DISTINCT FROM $17 AND file_path IS NOT DISTINCT FROM $18
-             AND content_hash IS NOT DISTINCT FROM $19",
+             AND content_hash IS NOT DISTINCT FROM $19 AND file_size IS NOT DISTINCT FROM $21",
             self.account, row.chat, message, &row.id, live.file.kind, &file, &live.name, &live.mime, live.size,
             live.width, live.height, live.duration, live.reason, i32::from(refresh), row.attempts,
-            &row.file, &row.name, &row.path, &row.hash).map_err(ArchiveError::from)?;
+            &row.file, &row.name, &row.path, &row.hash, i32::from(discard_hash), row.size).map_err(ArchiveError::from)?;
         if changed == 0 || live.reason.is_some() {
             report.skipped += 1;
             return Ok(());
@@ -805,6 +816,8 @@ impl Pass<'_> {
         row.file = Some(file);
         if refresh {
             row.path = None;
+        }
+        if discard_hash {
             row.hash = None;
         }
         match self.publish(source, scope, row, &live).await {
