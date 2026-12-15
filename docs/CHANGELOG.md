@@ -12,6 +12,10 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
 The backup and viewer now run as one native program. The two Docker images keep their existing names and start the appropriate command. SQLite and PostgreSQL stay at archive revision 044.
 
+**Unraid:** to stay on 9.x, open Docker, click the container, choose Edit and set Repository to `:9` for the archiver and every viewer. To move to 10.0, set `:10`. An install on `:latest` moves to 10.0 on its next update.
+
+The Community Applications templates now pin `:9`, but Unraid keeps each installed container's saved template, so that change only affects new installs. See [Unraid](operations/upgrading.md#unraid-100).
+
 ### Changed
 
 - Run `telegram-archive config check` before starting either service. Use `config migrate` to preview the shared and backup-only environment files. The 9.x command aliases and renamed settings print a notice until v11.
