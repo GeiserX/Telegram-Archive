@@ -730,6 +730,8 @@ mod tests {
             "
             INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
                 VALUES (1,1,'a','private',1),(2,1,'b','private',1);
+            INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+                SELECT account_id,id,1,CURRENT_TIMESTAMP,0,0 FROM chats;
             INSERT INTO media(account_id,chat_id,message_id,id,file_path,downloaded)
                 VALUES (1,1,1,'old','1/old',1);
         ",
@@ -746,6 +748,8 @@ mod tests {
             "
             INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
                 VALUES (1,1,'a','private',1),(1,5,'b','private',1);
+            INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+                SELECT account_id,id,1,CURRENT_TIMESTAMP,0,0 FROM chats;
             INSERT INTO media(account_id,chat_id,message_id,id,file_path,downloaded) VALUES
                 (1,1,1,'own','1/own',1),(1,1,1,'shared','1/shared',1),
                 (1,5,1,'linked','1/shared',1);
