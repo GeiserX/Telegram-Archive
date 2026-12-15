@@ -317,6 +317,8 @@ mod tests {
         listener
             .emit(NotificationType::Edit, 7, json!({"chat_id":7}))
             .await;
-        assert!(start.elapsed() <= Duration::from_secs(5));
+        // Tokio rounds a deadline up to the next millisecond, so the bound
+        // ends just after 5 seconds. Unbounded, the push waits an hour.
+        assert!(start.elapsed() < Duration::from_secs(6));
     }
 }
