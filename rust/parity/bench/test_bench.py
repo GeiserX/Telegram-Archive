@@ -49,7 +49,9 @@ class BenchmarkTests(unittest.TestCase):
             "chats": "/api/chats?limit=50",
             "search": "/api/search/messages?q=the&limit=20",
         }
-        py_chats = b'{"chats":[{"id":1,"is_forum":0,"is_archived":1,"last_message_date":"2026-01-15T12:00:00"}],"has_more":0}'
+        py_chats = (
+            b'{"chats":[{"id":1,"is_forum":0,"is_archived":1,"last_message_date":"2026-01-15T12:00:00"}],"has_more":0}'
+        )
         rs_chats = b'{"chats":[{"id":1,"is_forum":false,"is_archived":true,"last_message_date":"2026-01-15T12:00:00Z"}],"has_more":false}'
         py_search = b'{"results":[{"id":1,"date":"2026-01-15T12:00:00","is_deleted":0,"chat":{"is_forum":1}}],"has_more":0,"indexed":1,"total_capped":0}'
         rs_search = b'{"results":[{"id":1,"date":"2026-01-15T12:00:00Z","is_deleted":false,"chat":{"is_forum":true}}],"has_more":false,"indexed":true,"total_capped":false}'
@@ -117,6 +119,17 @@ class BenchmarkTests(unittest.TestCase):
             ):
                 common.reap(child, 0)
             self.assertIsNotNone(child.returncode)
+
+    def test_reap_uses_child_vmhwm_over_inflated_wait4_rusage(self):
+        child = SimpleNamespace(pid=4242, returncode=None)
+        fake_usage = SimpleNamespace(ru_maxrss=80 * 1024)  # 80 MiB inherited from parent
+        status_text = "Name:\tviewer\nVmPeak:\t   10000 kB\nVmHWM:\t    2048 kB\n"
+        with (
+            patch.object(common.sys, "platform", "linux"),
+            patch.object(common.os, "wait4", return_value=(4242, 0, fake_usage)),
+            patch("builtins.open", return_value=io.StringIO(status_text)),
+        ):
+            self.assertEqual(common.reap(child, 10), 2048 * 1024)
 
 
 if __name__ == "__main__":
