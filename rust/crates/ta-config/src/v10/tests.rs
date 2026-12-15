@@ -1018,3 +1018,41 @@ fn settings_only_9x_scripts_read_are_retired_with_a_reason() {
         assert!(!warning.contains("synthetic-value"), "{warning}");
     }
 }
+
+#[test]
+fn settings_the_runtime_will_read_are_typed_here() {
+    let config = read(Role::Backup, &[]).config().unwrap().clone();
+    assert!(!config.db_echo && !config.log_chat_titles);
+    assert_eq!(config.checkpoint_interval, 1);
+    assert_eq!(config.flood_wait_log_threshold, 10);
+    assert_eq!(config.media_refresh_max_attempts, 3);
+    assert_eq!(config.media_refresh_timeout_seconds, 120.);
+    let set = read(
+        Role::Backup,
+        &[
+            ("DB_ECHO", "true"),
+            ("LOG_CHAT_TITLES", "true"),
+            ("CHECKPOINT_INTERVAL", "4"),
+            ("FLOOD_WAIT_LOG_THRESHOLD", "30"),
+            ("MEDIA_REFRESH_MAX_ATTEMPTS", "5"),
+            ("MEDIA_REFRESH_TIMEOUT_SECONDS", "2.5"),
+        ],
+    );
+    let config = set.config().unwrap();
+    assert!(config.db_echo && config.log_chat_titles);
+    assert_eq!(config.checkpoint_interval, 4);
+    assert_eq!(config.flood_wait_log_threshold, 30);
+    assert_eq!(config.media_refresh_max_attempts, 5);
+    assert_eq!(config.media_refresh_timeout_seconds, 2.5);
+    for name in [
+        "FLOOD_WAIT_LOG_THRESHOLD",
+        "MEDIA_REFRESH_MAX_ATTEMPTS",
+        "MEDIA_REFRESH_TIMEOUT_SECONDS",
+    ] {
+        let errors = read(Role::Backup, &[(name, "soon")]).report.errors;
+        assert!(
+            errors.iter().any(|e| e.starts_with(name)),
+            "{name}: {errors:?}"
+        );
+    }
+}

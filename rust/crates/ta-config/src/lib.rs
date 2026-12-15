@@ -99,6 +99,15 @@ pub struct Config {
     pub media: MediaConfig,
     pub batch_size: i64,
     pub checkpoint_interval: i64,
+    /// Log every SQL statement. Read by the database connection.
+    pub db_echo: bool,
+    /// A first flood wait shorter than this many seconds is not logged while
+    /// fetching history. Read by the Telegram client.
+    pub flood_wait_log_threshold: i64,
+    /// Attempts per file to refresh a file reference, the first included.
+    pub media_refresh_max_attempts: i64,
+    /// Time limit in seconds for re-fetching one message's file reference.
+    pub media_refresh_timeout_seconds: f64,
     /// Retries after a flood wait or a transient error. Read by the Telegram
     /// client's retry policy.
     pub max_flood_retries: u32,
@@ -425,6 +434,12 @@ impl Config {
             verify_media: env.flag("VERIFY_MEDIA", false)?,
             fill_gaps: env.flag("FILL_GAPS", false)?,
             gap_threshold: env.int("GAP_THRESHOLD", 50)?,
+            db_echo: env.flag("DB_ECHO", false)?,
+            flood_wait_log_threshold: env.int("FLOOD_WAIT_LOG_THRESHOLD", 10)?,
+            media_refresh_max_attempts: env.int("MEDIA_REFRESH_MAX_ATTEMPTS", 3)?.max(1),
+            media_refresh_timeout_seconds: env
+                .float("MEDIA_REFRESH_TIMEOUT_SECONDS", 120.)?
+                .max(0.),
             max_flood_retries: count(env, "MAX_FLOOD_RETRIES", 5)?,
             listener: ListenerConfig::parse(env)?,
             event_webhook: EventWebhook::parse(env, &mut warnings)?,
