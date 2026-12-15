@@ -3,7 +3,7 @@ use crate::{
     dialogs::Dialog,
     mapping::{self, Attachment, Names},
 };
-use std::{collections::HashMap, path::Path, time::Duration};
+use std::{collections::HashMap, path::Path, sync::OnceLock, time::Duration};
 use ta_config::{AccountScopedConfig, MediaConfig};
 use ta_telegram::{
     Backup, Download, Error, FileOutcome, Observation, Page, PeerId, PeerRef, Result, TopicCursor,
@@ -51,6 +51,49 @@ pub(crate) trait Source: Send + Sync + ta_assets::map::Source {
         short_wait: i64,
     ) -> impl Future<Output = Result<FileOutcome>> + Send;
     fn refresh(&self, peer: PeerRef, id: i32) -> impl Future<Output = Result<e::Message>> + Send;
+    #[allow(dead_code)] // red: the loop does not read the policy yet
+    fn refresh_policy(&self) -> &RefreshPolicy {
+        RefreshPolicy::from_env()
+    }
+}
+
+/// How often a file is tried and how long one message refresh may take.
+/// Read the way 9.x's `_get_int_env` reads them (telegram_backup.py:131-139,
+/// defaults at :176 and :178).
+#[allow(dead_code)] // red: the loop does not read the policy yet
+pub(crate) struct RefreshPolicy {
+    /// Download attempts in total, the first one included. `0` means none,
+    /// like 9.x's empty `range(MEDIA_REFRESH_MAX_ATTEMPTS)`.
+    pub max_attempts: u64,
+    /// Deadline for fetching the message again.
+    pub timeout: Duration,
+}
+
+impl RefreshPolicy {
+    pub(crate) fn from_env() -> &'static RefreshPolicy {
+        static POLICY: OnceLock<RefreshPolicy> = OnceLock::new();
+        POLICY.get_or_init(|| Self::from_lookup(|key| ta_config::environment::var(key).ok()))
+    }
+
+    pub(crate) fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let integer = |key: &str, default: u64| {
+            let Some(raw) = lookup(key) else {
+                return default;
+            };
+            match raw.trim().parse::<i64>() {
+                Ok(value) => value.max(0) as u64,
+                Err(_) => {
+                    // Never print the raw value.
+                    eprintln!("Invalid {key}, using default={default}");
+                    default
+                }
+            }
+        };
+        Self {
+            max_attempts: integer("MEDIA_REFRESH_MAX_ATTEMPTS", 3),
+            timeout: Duration::from_secs(integer("MEDIA_REFRESH_TIMEOUT_SECONDS", 120)),
+        }
+    }
 }
 
 pub(crate) fn inaccessible(error: &Error) -> bool {
