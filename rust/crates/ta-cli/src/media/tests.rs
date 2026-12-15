@@ -119,7 +119,15 @@ async fn cleanup_is_opt_in_and_account_scoped() {
             ("SKIP_MEDIA_DELETE_EXISTING", enabled),
         ])
         .unwrap();
-        cleanup(&db, 1, &cfg.for_account(1).unwrap()).await.unwrap();
+        let report = ta_capture::Report {
+            account_id: 1,
+            completed: vec![7],
+            ..Default::default()
+        };
+        let scope = cfg.for_account(1).unwrap();
+        cleanup(&db, &cfg, &report, &scope.skip_media_chat_ids)
+            .await
+            .unwrap();
         let (count,): (i64,) = rows!(&db, fetch_one, "SELECT count(*) FROM media").unwrap();
         assert_eq!(count, expected);
     }
@@ -263,7 +271,17 @@ async fn skip_cleanup_preserves_media_outside_capture() {
          VALUES (1,'w','queued',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);",
     )
     .await;
-    cleanup(&db, 1, &cfg.for_account(1).unwrap()).await.unwrap();
+    let scope = cfg.for_account(1).unwrap();
+    for completed in [vec![], vec![7]] {
+        let report = ta_capture::Report {
+            account_id: 1,
+            completed,
+            ..Default::default()
+        };
+        cleanup(&db, &cfg, &report, &scope.skip_media_chat_ids)
+            .await
+            .unwrap();
+    }
     let kept: (i64, i64, i64) = rows!(
         &db,
         fetch_one,

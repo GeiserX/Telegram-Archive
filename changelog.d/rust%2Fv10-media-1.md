@@ -1,0 +1,1 @@
+- Backups keep media, versions and transcripts for skipped chats outside the current capture selection.
