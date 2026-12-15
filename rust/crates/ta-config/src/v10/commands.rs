@@ -592,7 +592,7 @@ fn migrate_lines(name: &str, value: &str, source: &str, setting: Option<&Setting
         }
         Shown::Count(_) if !from_file(source) => {
             let joined: Vec<&str> = list_entries(value).collect();
-            let _ = writeln!(lines, "{name}={}", joined.join(","));
+            let _ = writeln!(lines, "{name}={}", env_value(&joined.join(",")));
         }
         Shown::Phone(masked) => {
             let _ = writeln!(
@@ -1137,6 +1137,28 @@ mod tests {
         assert_eq!(code, EXIT_INVALID);
         assert!(out.is_empty());
         assert!(err.contains("nothing printed"));
+    }
+
+    #[test]
+    fn migrate_quotes_a_joined_list_the_reader_would_cut() {
+        let r = report(
+            Role::Viewer,
+            &[("AUTH_PROXY_ADMIN_USERS", "Jane # Doe,\nMax", "environment")],
+        );
+        let real = |r: &Report, words: &[&str]| {
+            let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+            let code = run(&args(words), r, &mut out, &mut err);
+            (code, String::from_utf8(out).expect("utf-8 stdout"))
+        };
+        let (code, out) = real(&r, &["migrate"]);
+        assert_eq!(code, EXIT_OK);
+        let line = out
+            .lines()
+            .find(|l| l.starts_with("AUTH_PROXY_ADMIN_USERS="))
+            .expect("list line");
+        let (read, warnings) = crate::env::Env::default().dotenv(line);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(read.get("AUTH_PROXY_ADMIN_USERS"), Some("Jane # Doe,Max"));
     }
 
     #[test]
