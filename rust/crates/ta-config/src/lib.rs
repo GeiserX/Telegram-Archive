@@ -20,6 +20,8 @@ pub mod environment {
     }
 }
 mod filters;
+#[cfg(feature = "http")]
+pub mod http;
 mod listener;
 mod media;
 mod services;

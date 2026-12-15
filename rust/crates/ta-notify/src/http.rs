@@ -43,40 +43,8 @@ impl Endpoint {
         // External webhooks follow the deployment's proxy and CA settings.
         // The internal viewer request must always stay on its direct route.
         if webhook {
-            // Lowercase first, and every process value before any .env value.
-            let setting = |name: &str| {
-                ta_config::environment::first_var(&[name.to_ascii_lowercase().as_str(), name])
-            };
-            let name = if url.scheme() == "https" {
-                "HTTPS_PROXY"
-            } else {
-                "HTTP_PROXY"
-            };
-            if let Some(proxy) = setting(name).or_else(|| setting("ALL_PROXY")) {
-                let proxy = reqwest::Proxy::all(proxy)
-                    .map_err(|_| ConfigError::HttpEndpoint)?
-                    .no_proxy(
-                        // The same order as reqwest's NoProxy::from_env.
-                        ta_config::environment::first_var(&["NO_PROXY", "no_proxy"])
-                            .and_then(|s| reqwest::NoProxy::from_string(&s)),
-                    );
-                builder = builder.proxy(proxy);
-            }
-            if url.scheme() == "https"
-                && let Some(ca) =
-                    ta_config::environment::var_os("SSL_CERT_FILE").filter(|s| !s.is_empty())
-            {
-                let pem = std::fs::read(ca).map_err(|_| ConfigError::HttpEndpoint)?;
-                let certs = reqwest::Certificate::from_pem_bundle(&pem)
-                    .map_err(|_| ConfigError::HttpEndpoint)?;
-                if certs.is_empty() {
-                    return Err(ConfigError::HttpEndpoint);
-                }
-                builder = builder.tls_built_in_root_certs(false);
-                for cert in certs {
-                    builder = builder.add_root_certificate(cert);
-                }
-            }
+            builder =
+                ta_config::http::transport(builder, &url).map_err(|_| ConfigError::HttpEndpoint)?;
         }
         let client = builder.build().map_err(|_| ConfigError::HttpEndpoint)?;
         Ok(Self {

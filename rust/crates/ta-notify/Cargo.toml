@@ -7,7 +7,7 @@ publish = false
 description = "Async event webhooks and realtime archive notifications"
 
 [dependencies]
-ta-config = { path = "../ta-config" }
+ta-config = { path = "../ta-config", features = ["http"] }
 log = "0.4"
 percent-encoding = "2"
 regex = "1"

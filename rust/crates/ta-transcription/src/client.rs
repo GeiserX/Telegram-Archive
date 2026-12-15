@@ -205,7 +205,10 @@ impl TranscriptionClient {
             .default_headers(options.provider.headers(key)?)
             .connect_timeout(timing.connect)
             .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
+            .retry(reqwest::retry::never());
+        // The same proxy and certificate settings as the event webhook.
+        let http = ta_config::http::transport(http, &base)
+            .map_err(|_| ConfigError::Client)?
             .build()
             .map_err(|_| ConfigError::Client)?;
         Ok(Self {
