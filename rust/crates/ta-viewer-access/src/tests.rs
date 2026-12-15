@@ -890,6 +890,185 @@ async fn share_links_with_one_label_lose_push_and_revoking_one_clears_the_name()
     assert_eq!(channels().await, ["https://example.invalid/3"]);
 }
 
+// A stale session of a renamed share link must never delete channels now
+// owned by another principal under its old label, whether the stale session
+// logs out or the renamed link is revoked.
+#[tokio::test]
+async fn stale_renamed_share_session_never_purges_new_owners_channels() {
+    let db = memory().await;
+    execute!(
+        &db,
+        "INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids)
+         VALUES (1,'a','h1','s','operator','[]'), (2,'a','h2','s','operator','[]');
+         INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+         VALUES ('s1','token:a','token',1,unixepoch(),unixepoch()),
+                ('s1-second','token:a','token',1,unixepoch(),unixepoch());
+         UPDATE viewer_tokens SET label='b' WHERE id=1;
+         INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+         VALUES ('https://example.invalid/token2','sample','sample','token:a'),
+                ('https://example.invalid/token1','sample','sample','token:b')"
+    );
+    let remaining = || {
+        let db = &db;
+        async move {
+            let Database::Sqlite(pool) = db else {
+                unreachable!()
+            };
+            sqlx::query_scalar::<_, String>(
+                "SELECT endpoint FROM push_subscriptions ORDER BY endpoint",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap()
+        }
+    };
+    // Path (a): logging out s1 purges token 1's current name (`token:b`) and
+    // leaves token 2's channel under `token:a` intact.
+    end_session(&db, "s1").await.unwrap();
+    assert_eq!(remaining().await, ["https://example.invalid/token2"]);
+    // Path (b): revoking token 1 (with another stale `token:a` session) also
+    // leaves token 2's channel under `token:a` intact.
+    execute!(
+        &db,
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+         VALUES ('https://example.invalid/token1b','sample','sample','token:b')"
+    );
+    revoke_share(&db, 1).await.unwrap();
+    assert_eq!(remaining().await, ["https://example.invalid/token2"]);
+}
+
+// End-all with keep_current=true preserves the kept master's legacy unnamed
+// 9.x channels (username NULL or empty string).
+#[tokio::test]
+async fn end_all_keep_current_preserves_legacy_unnamed_channels() {
+    let db = memory().await;
+    let a = app(&db, config());
+    let master_cookie = request(&a, "/api/login", MASTER, &[], 200).await.cookie();
+    execute!(
+        &db,
+        "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
+         VALUES ('other-sess','reader','viewer',unixepoch(),unixepoch());
+         INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+         VALUES ('https://example.invalid/null','sample','sample',NULL),
+                ('https://example.invalid/empty','sample','sample',''),
+                ('https://example.invalid/reader','sample','sample','reader')"
+    );
+    request(
+        &a,
+        "/api/admin/sessions/end-all",
+        r#"{"keep_current":true}"#,
+        &[("cookie", &master_cookie)],
+        200,
+    )
+    .await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let left: Vec<String> =
+        sqlx::query_scalar("SELECT endpoint FROM push_subscriptions ORDER BY endpoint")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        left,
+        [
+            "https://example.invalid/empty",
+            "https://example.invalid/null"
+        ]
+    );
+}
+
+// On SQLite WAL, end_session must take the write lock up front (BEGIN
+// IMMEDIATE). A deferred BEGIN reads first and then upgrades to a write; if
+// another connection commits a write in between, the upgrade fails with
+// SQLITE_BUSY_SNAPSHOT (517).
+#[tokio::test]
+async fn end_session_uses_begin_immediate_on_sqlite() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    let path = std::env::temp_dir().join(format!(
+        "ta-access-m1-{}-{}.db",
+        std::process::id(),
+        ta_clock::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let opts = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(Duration::ZERO);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(opts.clone())
+        .await
+        .unwrap();
+    let db = Database::Sqlite(pool);
+    db.migrate().await.unwrap();
+    execute!(
+        &db,
+        "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
+         VALUES ('s1','reader','viewer',unixepoch(),unixepoch());
+         INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+         VALUES ('https://example.invalid/m1','sample','sample','reader')"
+    );
+
+    let writer_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let writer_blocked = Arc::new(AtomicBool::new(false));
+    let wp = writer_pool.clone();
+    let wb = writer_blocked.clone();
+    *store::END_SESSION_AFTER_READ.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            // Try a concurrent write on a second connection right after
+            // end_session's initial SELECT. With BEGIN IMMEDIATE, end_session
+            // already holds the write lock so this writer is blocked
+            // (SQLITE_BUSY). With a deferred BEGIN, this writer commits and
+            // advances the WAL, causing end_session's DELETE to fail with
+            // SQLITE_BUSY_SNAPSHOT (517).
+            match wp.begin_with("BEGIN IMMEDIATE").await {
+                Ok(mut tx) => {
+                    sqlx::query(
+                        "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
+                         VALUES ('other','other','viewer',unixepoch(),unixepoch())",
+                    )
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                    tx.commit().await.unwrap();
+                }
+                Err(_) => wb.store(true, Ordering::SeqCst),
+            }
+        })
+    }));
+
+    let result = end_session(&db, "s1").await;
+    writer_pool.close().await;
+    db.close().await;
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+
+    assert!(
+        result.is_ok(),
+        "end_session failed under concurrent writer: {result:?}"
+    );
+    assert_eq!(
+        result.unwrap(),
+        Some(("reader".to_owned(), "viewer".to_owned()))
+    );
+    assert!(
+        writer_blocked.load(Ordering::SeqCst),
+        "concurrent writer should have been blocked by BEGIN IMMEDIATE"
+    );
+}
+
 mod sso;
 
 #[tokio::test]

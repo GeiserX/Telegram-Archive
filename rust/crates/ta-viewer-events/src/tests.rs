@@ -1650,3 +1650,119 @@ async fn a_session_registers_only_for_an_owner_of_its_kind() {
     let app = App::new(Database::Sqlite(pool.clone()), anonymous);
     assert_eq!(subscribe_as(&app, user("anonymous"), None).await.0, 200);
 }
+
+// On PostgreSQL READ COMMITTED, subscribe must check session liveness inside
+// the locked transaction (after ta_db::lock_name), and lock_name must
+// serialize subscribe against purge_channels. This test fails deterministically
+// if either (1) session refresh runs before lock_name, or (2) lock_name is
+// removed.
+#[tokio::test]
+#[ignore = "requires an empty events_test database on a private PostgreSQL socket"]
+async fn postgres_subscribe_cannot_outlive_concurrent_session_end() {
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+
+    let socket = std::env::var("TA_EVENTS_TEST_SOCKET").unwrap();
+    let options = PgConnectOptions::new()
+        .socket(socket)
+        .port(5432)
+        .username("fixture")
+        .database("events_test")
+        .ssl_mode(PgSslMode::Disable);
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let db = Database::Postgres(pool.clone());
+    db.migrate().await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO chats(account_id,id,ref,type,title,last_synced_message_id)
+         VALUES(1,7,'one','private','Room',0);
+         INSERT INTO viewer_accounts(username,password_hash,salt,allowed_accounts,is_active)
+         VALUES('reader','x','x','[1]',1);
+         INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_chat_refs)
+         VALUES(1,'share','h','s','operator','[]','[\"one\"]');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let app = App::new(db.clone(), settings());
+    // Warm VAPID keys before the concurrent section.
+    assert!(app.keys().await.is_some());
+
+    // Exercise both a viewer session (Logout / PasswordReset / EndAll) and a
+    // share-link session (Logout / tokens::update with invalidate=true).
+    for (sess_key, owner, principal, source_id) in [
+        ("viewer-sess", "reader", user("reader"), None::<i32>),
+        ("share-sess", "token:share", share("token:share"), Some(1)),
+    ] {
+        let now = ta_clock::now().timestamp_millis() as f64 / 1000.0;
+        sqlx::query(
+            "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+             VALUES($1,$2,$3,$4,$5,$5)",
+        )
+        .bind(sess_key)
+        .bind(owner)
+        .bind(&principal.role)
+        .bind(source_id)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Begin the session-ending transaction (DELETE session + purge_channels,
+        // which acquires ta_db::lock_name), but keep it uncommitted while
+        // subscribe runs.
+        let mut ender = pool.begin().await.unwrap();
+        sqlx::query("DELETE FROM viewer_sessions WHERE token = $1")
+            .bind(sess_key)
+            .execute(&mut *ender)
+            .await
+            .unwrap();
+        ta_db::purge_channels(&mut *ender, owner).await.unwrap();
+
+        let sub_app = app.clone();
+        let cookie = format!("viewer_auth={sess_key}");
+        let sub =
+            tokio::spawn(async move { subscribe_as(&sub_app, principal, Some(&cookie)).await });
+
+        // Wait until subscribe either finishes (when lock_name is absent) or
+        // blocks on advisory lock classid 1182 (when lock_name is present).
+        for _ in 0..40 {
+            if sub.is_finished() {
+                break;
+            }
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_locks
+                 WHERE locktype = 'advisory' AND classid = 1182 AND NOT granted",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        ender.commit().await.unwrap();
+        let (status, _) = sub.await.unwrap();
+        assert_eq!(
+            status, 401,
+            "{owner}: subscribe succeeded after session end"
+        );
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            count, 0,
+            "{owner}: push_subscriptions row survived session end"
+        );
+    }
+    db.close().await;
+}

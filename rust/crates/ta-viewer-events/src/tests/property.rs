@@ -90,6 +90,8 @@ struct World {
     /// Whether the last rename changed the link's name. Saving the same
     /// label keeps the name, and its channels stay by design.
     renamed: bool,
+    /// Principal whose live session ended in the last `Op::Logout`.
+    logged_out: Option<Subscriber>,
 }
 
 fn master() -> Principal {
@@ -121,6 +123,7 @@ async fn world() -> World {
         channels: BTreeMap::new(),
         next: 0,
         renamed: false,
+        logged_out: None,
     }
 }
 
@@ -385,14 +388,18 @@ impl World {
                 }
             }
             Op::Logout(n) => {
+                self.logged_out = None;
                 let Some(i) = pick(&(0..self.sessions.len()).collect::<Vec<_>>(), n) else {
                     return Ok(());
                 };
                 let session = self.sessions.remove(i);
-                if session.principal.role != "master" {
-                    ta_viewer_access::end_session(&self.db, &session.key)
+                if session.principal.role != "master"
+                    && ta_viewer_access::end_session(&self.db, &session.key)
                         .await
-                        .unwrap();
+                        .unwrap()
+                        .is_some()
+                {
+                    self.logged_out = Some(session.subscriber);
                 }
             }
             Op::EndAll => {
@@ -554,6 +561,7 @@ async fn run(ops: &[Op]) -> Result<(), (usize, String)> {
                 .map(|&id| Subscriber::Share(id))
                 .chain(world.viewers.iter().map(|&id| Subscriber::Viewer(id)))
                 .collect(),
+            Op::Logout(_) => world.logged_out.take().into_iter().collect(),
             _ => vec![],
         };
         for principal in ended {
