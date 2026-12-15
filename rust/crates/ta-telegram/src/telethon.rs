@@ -156,7 +156,7 @@ pub async fn import_if_missing(session_path: &Path) -> Result<Option<Imported>> 
 /// exact guard against a 9.x that takes it. The other two are best effort for
 /// an older 9.x: stopping 9.x before the first start is what makes an import
 /// safe.
-const LOCK_HELD: &str = "Telethon session: 9.x holds a lock in the session folder, \
+const LOCK_HELD: &str = "Telethon session: 9.x holds .tg-archive.lock in the session folder, \
     so it is running. Stop 9.x, then try again";
 /// 9.x would follow the link to the folder it names; that folder is unknown
 /// here, so its lock cannot be checked.
@@ -175,7 +175,7 @@ fn busy(e: &Error) -> bool {
 
 /// The lock file a 9.x that knows it (9.x PR #716 and later) holds in the
 /// folder of its session for as long as it runs.
-const LOCK_FILE: &str = ".telegram-archive.lock";
+const LOCK_FILE: &str = ".tg-archive.lock";
 
 /// One import at a time in this process: a second handle on the same lock
 /// file would find it held and refuse as if 9.x were running.
@@ -192,7 +192,6 @@ struct Live {
     seen: (Stamp, Stamp),
     /// Kept open for the whole import; `None` where locking is unsupported.
     _lock: Option<fs::File>,
-    _legacy_lock: Option<fs::File>,
 }
 
 /// The real path of the live file `session`: the real file, or, while it is
@@ -218,7 +217,7 @@ fn resolve_live(session: &Path) -> Result<PathBuf> {
     }
 }
 
-/// Take the lock 9.x holds while it runs: `.telegram-archive.lock` in the folder
+/// Take the lock 9.x holds while it runs: `.tg-archive.lock` in the folder
 /// 9.x locks for `session`, the real folder of the real file. The returned
 /// [`Live`] keeps the lock for the whole import, so a 9.x that starts
 /// meanwhile refuses to run. Where the file system cannot lock files, 9.x
@@ -236,29 +235,7 @@ fn session_lock(session: &Path) -> Result<Live> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    // Some 9.x installations already use the shorter spelling. Hold that
-    // lock too when present, without creating a second file on fresh installs.
-    let legacy = folder.join(".tg-archive.lock");
-    let legacy_lock = if legacy.try_exists()? {
-        take_lock(options.open(legacy)?)?
-    } else {
-        None
-    };
-    let lock = take_lock(options.open(folder.join(LOCK_FILE))?)?;
-    // Seen only with the lock held: every candidate must find the live file
-    // as it was here, so a write or a restore between candidates stops the
-    // import instead of passing unseen.
-    let seen = (stamp(&real)?, stamp(&wal_path(&real))?);
-    Ok(Live {
-        given: session.to_owned(),
-        real,
-        seen,
-        _lock: lock,
-        _legacy_lock: legacy_lock,
-    })
-}
-
-fn take_lock(file: fs::File) -> Result<Option<fs::File>> {
+    let file = options.open(folder.join(LOCK_FILE))?;
     let lock = match file.try_lock() {
         Ok(()) => Some(file),
         Err(fs::TryLockError::WouldBlock) => return Err(Error::Invalid(LOCK_HELD)),
@@ -270,7 +247,16 @@ fn take_lock(file: fs::File) -> Result<Option<fs::File>> {
         }
         Err(fs::TryLockError::Error(e)) => return Err(e.into()),
     };
-    Ok(lock)
+    // Seen only with the lock held: every candidate must find the live file
+    // as it was here, so a write or a restore between candidates stops the
+    // import instead of passing unseen.
+    let seen = (stamp(&real)?, stamp(&wal_path(&real))?);
+    Ok(Live {
+        given: session.to_owned(),
+        real,
+        seen,
+        _lock: lock,
+    })
 }
 
 /// The errors 9.x also treats as "this file system cannot lock": then it runs

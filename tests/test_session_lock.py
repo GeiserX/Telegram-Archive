@@ -1,4 +1,4 @@
-"""The lifetime lock on the session directory (``.telegram-archive.lock``).
+"""The lifetime lock on the session directory (``.tg-archive.lock``).
 
 The holders and probes run in their own processes: a lock taken inside the test
 process would stay held by it. Synthetic paths and credentials only.
