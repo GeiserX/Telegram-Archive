@@ -308,26 +308,37 @@ pub(crate) async fn transfer(
     let policy = source.refresh_policy();
     // A refreshed reference must still identify the original attachment.
     for attempt in 1..=policy.max_attempts {
+        let more = attempt < policy.max_attempts;
         let save = source.save(
             &current.download,
             path,
             &options,
             config.media_flood_sleep_threshold,
         );
+        // None is a download that ran out of DOWNLOAD_TIMEOUT_SECONDS. The
+        // backup has that limit and 0 or less turns it off
+        // (telegram_backup.py:5006-5007); the live listener has none.
         let result = if config.download_timeout_seconds > 0 {
             tokio::time::timeout(
                 Duration::from_secs(config.download_timeout_seconds as u64),
                 save,
             )
             .await
-            .map_err(|_| Error::Disconnected)?
+            .ok()
         } else {
-            save.await
+            Some(save.await)
         };
         match result {
-            Ok(FileOutcome::Saved { bytes }) if bytes == size => return Ok(()),
-            Ok(_) => return Err(Error::Size),
-            Err(Error::RefreshFile) if attempt < policy.max_attempts => {
+            Some(Ok(FileOutcome::Saved { bytes })) if bytes == size => return Ok(()),
+            Some(Ok(_)) => return Err(Error::Size),
+            // A download that timed out or stopped short of the declared
+            // size is tried again at once with the same reference: no
+            // refresh and no wait (telegram_backup.py:5027-5038 and
+            // :5066-5082). Its staging file is already gone, so the next
+            // attempt starts clean (:5011-5013).
+            None | Some(Err(Error::Short)) if more => {}
+            None => return Err(Error::Disconnected),
+            Some(Err(Error::RefreshFile)) if more => {
                 // A refresh that misses its deadline or fails the way
                 // retry_anyway lists keeps the current reference and tries
                 // the file again, as 9.x does (telegram_backup.py:4945-4961
@@ -355,7 +366,7 @@ pub(crate) async fn transfer(
                 refreshed = file;
                 current = &refreshed;
             }
-            Err(e) => return Err(e),
+            Some(Err(e)) => return Err(e),
         }
     }
     Err(Error::RefreshFile)

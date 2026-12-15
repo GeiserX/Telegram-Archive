@@ -81,6 +81,9 @@ pub enum Error {
     Cdn,
     #[error("file empty, truncated, or larger than allowed")]
     Size,
+    /// The download ended before the size Telegram declares for the file.
+    #[error("download stopped before the declared size")]
+    Short,
     /// The destination was published or already exists. Dropping the path
     /// retries removing only the staging link.
     #[error("download staging cleanup pending")]
