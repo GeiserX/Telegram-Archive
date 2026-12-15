@@ -357,7 +357,11 @@ impl Archive {
             } else {
                 "avatars/users"
             };
-            tokio::fs::create_dir_all(self.media.join(avatars)).await?;
+            // 9.x makes the avatar folder for every chat. A folder that
+            // cannot be made costs only the avatars, never the history.
+            if let Err(e) = tokio::fs::create_dir_all(self.media.join(avatars)).await {
+                eprintln!("Could not create the avatar folder: {e}");
+            }
             if forum {
                 self.refresh_topics(client, chat, now).await?;
             }
