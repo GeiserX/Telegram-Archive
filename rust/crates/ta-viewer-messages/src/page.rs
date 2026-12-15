@@ -393,6 +393,8 @@ impl Window {
     }
 }
 
+// Match search: resolve duplicate sender identities before masking the owner.
+// The 9.x adapter kept the last row, normally the highest id on SQLite.
 const FIELDS: &str = "m.id,m.chat_id,m.sender_id,m.sender_name,m.date,m.text,m.reply_to_msg_id,
     m.reply_to_top_id,m.reply_to_text,m.forward_from_id,m.edit_date,m.edit_hide,m.raw_data,m.created_at,
     m.is_outgoing,m.is_pinned,m.is_deleted,m.deleted_at,u.first_name,u.last_name,u.username,
