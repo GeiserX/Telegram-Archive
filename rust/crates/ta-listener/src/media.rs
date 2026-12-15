@@ -2,7 +2,10 @@
 use crate::{Listener, wire::Message};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use ta_backup::{Client, Document};
 use ta_telegram::{Download, tl::enums as e};
 use tokio::fs;
@@ -137,9 +140,17 @@ impl Attachment {
         let path = dir.join(&self.name);
         let transfer = async {
             if fs::symlink_metadata(&path).await.is_ok() {
-                return tokio::task::spawn_blocking(move || inspect(path, expected))
-                    .await
-                    .ok()?;
+                let found = path.clone();
+                let (repair, file) = tokio::task::spawn_blocking(move || {
+                    (short(&found, expected), inspect(found, expected))
+                })
+                .await
+                .ok()?;
+                // The shared publisher below extends a short file, also one
+                // behind a shared link, or keeps the download beside it.
+                if !repair {
+                    return file;
+                }
             }
             // Download to a private sibling. The shared publisher checks
             // for concurrent writers and only links complete files.
@@ -199,18 +210,28 @@ impl Attachment {
     }
 }
 
+// The backup writer publishes a relative link into the shared store.
+// Resolve only a valid link to its regular file.
+fn target(path: &Path) -> Option<PathBuf> {
+    if !path.symlink_metadata().ok()?.is_symlink() {
+        return Some(path.to_owned());
+    }
+    let shared = path.parent()?.parent()?.join("_shared");
+    if !shared.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    ta_media::layout::shared_link_target(path, &shared)
+}
+
+fn short(path: &Path, expected: u64) -> bool {
+    target(path)
+        .and_then(|t| t.symlink_metadata().ok())
+        .is_some_and(|meta| meta.is_file() && meta.len() < expected)
+}
+
 fn inspect(path: PathBuf, expected: u64) -> Option<File> {
-    // The backup writer publishes a relative link into the shared store.
-    // Inspect its regular file while preserving the chat path in the DB.
-    let target = if path.symlink_metadata().ok()?.is_symlink() {
-        let shared = path.parent()?.parent()?.join("_shared");
-        if !shared.symlink_metadata().ok()?.is_dir() {
-            return None;
-        }
-        ta_media::layout::shared_link_target(&path, &shared)?
-    } else {
-        path.clone()
-    };
+    // Inspect the regular file while preserving the chat path in the DB.
+    let target = target(&path)?;
     let meta = target.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() != expected {
         return None;
