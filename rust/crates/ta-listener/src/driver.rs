@@ -110,6 +110,7 @@ impl<'a> Listener<'a> {
             let period =
                 Duration::try_from_secs_f64(cfg.reaction_debounce_seconds).unwrap_or(Duration::MAX);
             let tick = sleep(period);
+            let scope = self.scope.clone();
             tokio::pin!(shutdown, tick);
             let result: Result<()> = async {
                 loop {
@@ -126,6 +127,11 @@ impl<'a> Listener<'a> {
                                     // Failed entries remain durable for the next tick.
                                     let _ = self.drain_reactions(client, &mut window).await;
                                     tick.set(sleep(period));
+                                }
+                                () = scope.notified() => {
+                                    // A sweep changed the archived chats. Apply
+                                    // them between envelopes, keeping the windows.
+                                    self.reload_scope().await?;
                                 }
                                 batch = &mut receive => break batch?,
                             }

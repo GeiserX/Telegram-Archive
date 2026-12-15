@@ -6,7 +6,7 @@ use std::{collections::VecDeque, future::pending};
 use ta_backup::{Client, Document, Folder, Message, Result, User};
 use ta_config::Config;
 use ta_db::Database;
-use ta_listener::{Listener, Source};
+use ta_listener::{Listener, ScopeReload, Source};
 use ta_telegram::{
     PeerId, UpdateAndPeers,
     tl::{enums as e, types as t},
@@ -1261,4 +1261,74 @@ async fn a_live_download_reuses_a_shared_file_with_the_same_bytes() {
         std::path::Path::new("../_shared/03/99999_old.bin")
     );
     assert!(!shared.join("12345_test.bin").exists());
+}
+
+enum Step {
+    Envelope(UpdateAndPeers),
+    /// A sweep records a new chat and asks the running listener to reload.
+    NewChat(i64),
+}
+struct Sweep {
+    steps: VecDeque<Step>,
+    pool: SqlitePool,
+    reload: ScopeReload,
+}
+impl Source for Sweep {
+    async fn batch(&mut self) -> ta_telegram::Result<&UpdateAndPeers> {
+        if let Some(&Step::NewChat(chat)) = self.steps.front() {
+            self.steps.pop_front();
+            sqlx::query(
+                "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES(1,$1,'new','private',0)",
+            )
+            .bind(chat)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+            self.reload.request();
+            // Give the listener its turn: the reload comes before this envelope.
+            tokio::task::yield_now().await;
+        }
+        match self.steps.front() {
+            Some(Step::Envelope(b)) => Ok(b),
+            _ => Err(ta_telegram::Error::Stopped),
+        }
+    }
+    async fn ack(&mut self) -> ta_telegram::Result<()> {
+        self.steps.pop_front();
+        Ok(())
+    }
+}
+
+// A scope change reaches the running listener in place: no reconnect, and the
+// mass-deletion window keeps counting across it.
+#[tokio::test]
+async fn a_scope_change_applies_in_place_and_keeps_the_deletion_window() {
+    let config = config(&[
+        ("LISTEN_DELETIONS", "true"),
+        ("MASS_OPERATION_THRESHOLD", "1"),
+        ("INCLUDE_CHAT_IDS", "7"),
+    ]);
+    let (mut l, p) = setup(&config).await;
+    let mut sweep = Sweep {
+        steps: VecDeque::from([
+            Step::Envelope(batch(vec![new(msg(7, 1, "a")), new(msg(7, 2, "b"))])),
+            Step::Envelope(batch(vec![delete(&[1])])),
+            Step::NewChat(9),
+            Step::Envelope(batch(vec![new(msg(9, 50, "found")), delete(&[2])])),
+        ]),
+        pool: p.clone(),
+        reload: l.scope_reload(),
+    };
+    // The source ends with Stopped once every envelope is acknowledged.
+    assert!(l.drive(&mut sweep, &mut Offline, pending()).await.is_err());
+    assert!(sweep.steps.is_empty());
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE chat_id=9").await,
+        1
+    );
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE is_deleted=1").await,
+        1
+    );
+    assert_eq!(l.stats().operations_discarded, 1);
 }
