@@ -231,6 +231,9 @@ exec telegram-archive check-health "$@"
 EOF
 RUN for name in python python3 uvicorn alembic; do \
         ln -s start-archive "/usr/local/bin/$name"; \
+    done && mkdir -p /usr/local/libexec && \
+    for module in listener config; do \
+        ln -s ../bin/telegram-archive "/usr/local/libexec/telegram_archive.$module"; \
     done
 
 USER telegram

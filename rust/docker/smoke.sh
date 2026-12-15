@@ -167,8 +167,8 @@ for name in python python3; do
     for command in "" "-V" "-c secret-value" "-m" "-m telegram_archive secret-value" \
             "-m telegram_archive -- backup" "-m telegram_archive --env-file /secret/value backup" \
             "-m telegram_archive check-health" "-m telegram_archive.telegram_backup secret-value" \
-            "-m telegram_archive.scheduler secret-value" "-m telegram_archive.listener" \
-            "-m telegram_archive.export_backup backup" "scripts/auth_noninteractive.py send" \
+            "-m telegram_archive.scheduler secret-value" "-m telegram_archive.listener secret-value" \
+            "-m telegram_archive.config secret-value" "-m telegram_archive.export_backup backup" "scripts/auth_noninteractive.py send" \
             "scripts/cleanup_legacy_avatars.py --dry-run secret-value" \
             "/app/scripts/healthcheck_backup.py secret-value"; do
         # shellcheck disable=SC2086 # Split each command into its arguments.
@@ -284,6 +284,12 @@ for prefix in "" telegram-archive; do
         done
     }
 done
+# The module self-check reads the environment and reports only phone presence.
+report=$(run "${telegram[@]}" "$BACKUP" python -m telegram_archive.config 2>&1)
+[[ $report == *'Configuration test successful'* && $report == *'Phone configured: True'* ]]
+[[ $report != *15555550100* && $report != *"$hash"* ]]
+report=$(run "${telegram[@]}" --entrypoint python3 "$BACKUP" -m src.config 2>&1)
+[[ $report == *'Phone configured: True'* ]]
 # Neither probes nor config commands create a database.
 files=$(run --entrypoint find "$BACKUP" /data -name '*.db*')
 [[ -z $files ]]
@@ -311,6 +317,14 @@ for path in expected:
     with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchall() == [("044",)], path
 PY
+
+# A fresh volume has no session. Only the standalone listener reports this
+# failure. The entrypoint migrates the database before the exec alias uses it.
+new_volume
+report=$(expect_exit 1 run "${telegram[@]}" "$BACKUP" python -m telegram_archive.listener 2>&1)
+[[ $report == *'No configured listener started.'* ]]
+report=$(expect_exit 1 run "${telegram[@]}" --entrypoint python3 "$BACKUP" -m src.listener 2>&1)
+[[ $report == *'No configured listener started.'* ]]
 
 # Generators randomize chat refs. Look them up in the expected database,
 # independently of the viewer. Inventory comparisons pin them across copies.
