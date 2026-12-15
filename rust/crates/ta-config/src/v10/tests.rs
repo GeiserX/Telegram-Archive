@@ -946,3 +946,54 @@ fn tz_is_checked_and_an_explicit_utc_is_kept() {
     let out = String::from_utf8(out).unwrap();
     assert!(out.lines().any(|l| l == "TZ=UTC"), "{out}");
 }
+
+#[test]
+fn ids_ports_and_retry_counts_are_typed_once() {
+    let error = |items: &[(&str, &str)]| read(Role::Backup, items).report.errors;
+    for bad in ["2147483648", "-2147483649"] {
+        assert_eq!(
+            error(&[("TELEGRAM_API_ID", bad)]),
+            ["TELEGRAM_API_ID: expected an integer from -2147483648 to 2147483647."],
+            "{bad}"
+        );
+    }
+    let account = |id: &'static str| {
+        [
+            ("TG_ACCOUNT_1_API_ID", id),
+            ("TG_ACCOUNT_1_API_HASH", "hash-not-real"),
+            ("TG_ACCOUNT_1_PHONE_NUMBER", "+10000000001"),
+        ]
+    };
+    assert_eq!(
+        error(&account("4294967296")),
+        ["TG_ACCOUNT_1_API_ID: expected an integer from -2147483648 to 2147483647."]
+    );
+    assert_eq!(error(&account("2147483647")), Vec::<String>::new());
+    let loaded = read(Role::Backup, &[("TELEGRAM_API_ID", " 12345 ")]);
+    assert_eq!(loaded.config().unwrap().api_id, Some(12345));
+    for bad in ["1_0", "-1", "ten"] {
+        assert_eq!(
+            error(&[("MAX_FLOOD_RETRIES", bad)]),
+            ["MAX_FLOOD_RETRIES: expected a nonnegative integer."],
+            "{bad}"
+        );
+    }
+    let loaded = read(Role::Backup, &[("MAX_FLOOD_RETRIES", " 7 ")]);
+    assert_eq!(loaded.config().unwrap().max_flood_retries, 7);
+    assert_eq!(
+        read(Role::Backup, &[]).config().unwrap().max_flood_retries,
+        5
+    );
+    for role in [Role::Backup, Role::Viewer] {
+        for bad in ["0", "65536", "80_80"] {
+            assert_eq!(
+                read(role, &[("VIEWER_PORT", bad)]).report.errors,
+                ["VIEWER_PORT: expected an integer from 1 to 65535."],
+                "{bad}"
+            );
+        }
+        let loaded = read(role, &[("VIEWER_PORT", " 8080 ")]);
+        assert_eq!(loaded.config().unwrap().viewer.viewer_port, 8080);
+        assert_eq!(read(role, &[]).config().unwrap().viewer.viewer_port, 8000);
+    }
+}

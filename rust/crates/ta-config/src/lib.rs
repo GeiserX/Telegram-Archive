@@ -32,7 +32,7 @@ use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
 
 pub use accounts::{AccountConfig, AccountScopedConfig, TelegramProxy};
-use env::{Env, integer};
+use env::{Env, api_id, count};
 pub use filters::{
     AccountFilters, ChatKind, ChatType, FolderIncludeSnapshot, Scope, TopicSkips,
     normalize_chat_ids,
@@ -99,6 +99,9 @@ pub struct Config {
     pub media: MediaConfig,
     pub batch_size: i64,
     pub checkpoint_interval: i64,
+    /// Retries after a flood wait or a transient error. Read by the Telegram
+    /// client's retry policy.
+    pub max_flood_retries: u32,
     pub database_timeout: f64,
     pub filters: AccountFilters,
     pub whitelist_resolve_dialog_limit: i64,
@@ -316,7 +319,7 @@ impl Config {
     fn parse(env: &Env, create: bool, mut warnings: Vec<&'static str>) -> Result<Self> {
         let api_id = match env.trimmed("TELEGRAM_API_ID") {
             "" => None,
-            v => Some(integer("TELEGRAM_API_ID", v)?),
+            v => Some(api_id("TELEGRAM_API_ID", v)?),
         };
         let backup_path = absolute(env.get("BACKUP_PATH").unwrap_or("/data/backups"))?;
         let media = MediaConfig::parse(env, &mut warnings)?;
@@ -422,6 +425,7 @@ impl Config {
             verify_media: env.flag("VERIFY_MEDIA", false)?,
             fill_gaps: env.flag("FILL_GAPS", false)?,
             gap_threshold: env.int("GAP_THRESHOLD", 50)?,
+            max_flood_retries: count(env, "MAX_FLOOD_RETRIES", 5)?,
             listener: ListenerConfig::parse(env)?,
             event_webhook: EventWebhook::parse(env, &mut warnings)?,
             transcription: Transcription::parse(env, &mut warnings)?,

@@ -18,6 +18,8 @@ pub struct ViewerConfig {
     pub vapid_public_key: String,
     pub vapid_contact: String,
     pub stats_calculation_hour: u8,
+    /// The viewer's HTTP port, also the backup's push target without PostgreSQL.
+    pub viewer_port: u16,
     pub show_stats: bool,
 }
 
@@ -58,6 +60,15 @@ impl ViewerConfig {
                 }
             },
             show_stats: env.flag("SHOW_STATS", true)?,
+            viewer_port: match env.trimmed("VIEWER_PORT") {
+                "" => 8000,
+                v => v.parse().ok().filter(|&port| port > 0).ok_or_else(|| {
+                    crate::ConfigError::invalid(
+                        "VIEWER_PORT",
+                        "expected an integer from 1 to 65535",
+                    )
+                })?,
+            },
         })
     }
 }

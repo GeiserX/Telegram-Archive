@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::env::{Env, boolean, integer};
+use crate::env::{Env, api_id, boolean, integer};
 use crate::filters::FILTER_NAMES;
 use crate::{AccountFilters, Config, ConfigError, Ids, Result};
 
@@ -110,7 +110,7 @@ pub(crate) fn parse_accounts(
                 "missing required settings",
             ));
         }
-        let id = integer(&name("API_ID"), fields["API_ID"])?;
+        let id = api_id(&name("API_ID"), fields["API_ID"])?;
         let phone = fields["PHONE_NUMBER"];
         if let Some(owner) = phones.insert(phone, index) {
             return Err(ConfigError::invalid(

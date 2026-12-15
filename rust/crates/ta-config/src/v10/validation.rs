@@ -169,10 +169,6 @@ impl Report {
                     }
                 }
                 // A blank number means unset, as for DATABASE_TIMEOUT.
-                "VIEWER_PORT" if !clean.is_empty() && !matches!(clean.parse::<u16>(), Ok(1..)) => {
-                    self.errors
-                        .push("VIEWER_PORT must be an integer from 1 to 65535.".into())
-                }
                 "AUTH_SESSION_DAYS"
                 | "MAX_WS_CONNECTIONS"
                 | "MAX_WS_SUBSCRIPTIONS_PER_CONNECTION"

@@ -270,6 +270,30 @@ pub(crate) fn integer(key: &str, raw: &str) -> Result<i64> {
         .ok_or_else(|| ConfigError::invalid(key, "expected an integer"))
 }
 
+/// Telegram API ids are 32-bit integers. Zero and negative ids still parse:
+/// as in 9.x, `validate_credentials` decides on them when the backup starts.
+pub(crate) fn api_id(key: &str, raw: &str) -> Result<i64> {
+    let id = integer(key, raw)?;
+    if i32::try_from(id).is_err() {
+        return Err(ConfigError::invalid(
+            key,
+            "expected an integer from -2147483648 to 2147483647",
+        ));
+    }
+    Ok(id)
+}
+
+/// A count written as plain digits. The runtime parsers read no `_`
+/// separators, so check what they would read.
+pub(crate) fn count(env: &Env, key: &str, default: u32) -> Result<u32> {
+    match env.trimmed(key) {
+        "" => Ok(default),
+        v => v
+            .parse()
+            .map_err(|_| ConfigError::invalid(key, "expected a nonnegative integer")),
+    }
+}
+
 pub(crate) fn csv(raw: &str) -> impl Iterator<Item = &str> {
     raw.split(',').map(str::trim).filter(|s| !s.is_empty())
 }
