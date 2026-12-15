@@ -2,7 +2,7 @@ use crate::{Database, Error, Result, schema::Session};
 use sqlx::{
     ConnectOptions, Connection,
     postgres::{PgConnectOptions, PgPoolOptions},
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous},
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 use std::{str::FromStr, time::Duration};
 
@@ -220,7 +220,6 @@ async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
         .map_err(|_| Error::InvalidUrl)?
         .disable_statement_logging()
         .busy_timeout(busy_timeout(timeout))
-        .synchronous(SqliteSynchronous::Normal)
         .pragma("cache_size", "-64000");
     // SQLx already implements explicit modes. Never override mode=rw/ro
     // with CREATE, even when the path or parameters are percent-encoded.
@@ -248,8 +247,27 @@ async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
         }
         options = options.create_if_missing(true);
     }
-    // Do not issue a persistent journal_mode change on an existing archive.
-    let mut pool = SqlitePoolOptions::new();
+    // A new archive starts in WAL, as every archive 9.x wrote did. An
+    // existing file keeps its journal mode, so a read-only viewer and a file
+    // where WAL cannot work are never changed. synchronous=NORMAL is safe only
+    // in WAL: with a rollback journal it can corrupt the file on power loss,
+    // so such a file keeps SQLite's FULL, as it did under 9.x.
+    if !memory && create && is_empty(options.get_filename()) {
+        options = options.journal_mode(SqliteJournalMode::Wal);
+    }
+    let mut pool = SqlitePoolOptions::new().after_connect(|conn, _| {
+        Box::pin(async move {
+            let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+                .fetch_one(&mut *conn)
+                .await?;
+            if mode.eq_ignore_ascii_case("wal") {
+                sqlx::query("PRAGMA synchronous=NORMAL")
+                    .execute(&mut *conn)
+                    .await?;
+            }
+            Ok(())
+        })
+    });
     if memory {
         pool = pool
             .max_connections(1)
@@ -261,6 +279,14 @@ async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
         .await
         .map(Database::Sqlite)
         .map_err(|error| open_failed(target, sqlx_cause(&error)))
+}
+
+/// A missing file, or an empty one an installer made, has no journal mode yet.
+fn is_empty(file: &std::path::Path) -> bool {
+    match std::fs::metadata(file) {
+        Ok(meta) => meta.len() == 0,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// SQLx's own default. Tests pass a shorter one.
@@ -365,6 +391,49 @@ mod tests {
             message.contains("unable to open database file"),
             "{message}"
         );
+    }
+
+    async fn journal(url: &str) -> (String, i64) {
+        let Database::Sqlite(pool) = connect(url).await.unwrap() else {
+            panic!()
+        };
+        let mut conn = pool.acquire().await.unwrap();
+        let mode = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        let sync = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        (mode, sync)
+    }
+
+    #[tokio::test]
+    async fn a_new_sqlite_archive_starts_in_wal_and_an_old_one_keeps_its_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = |name: &str| crate::sqlite_url(&dir.path().join(name)).unwrap();
+        // 1 is NORMAL, 2 is FULL.
+        assert_eq!(journal(&url("new.db")).await, ("wal".into(), 1));
+        std::fs::write(dir.path().join("provisioned.db"), b"").unwrap();
+        assert_eq!(journal(&url("provisioned.db")).await, ("wal".into(), 1));
+        // A file in a rollback journal is left in it, and keeps FULL.
+        let old = dir.path().join("old.db");
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&old)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::raw_sql("CREATE TABLE t(x); DROP TABLE t;")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        assert_eq!(journal(&url("old.db")).await, ("delete".into(), 2));
+        // A reader of a WAL archive changes nothing and gets NORMAL.
+        let ro = format!("{}?mode=ro", url("new.db"));
+        assert_eq!(journal(&ro).await, ("wal".into(), 1));
     }
 
     fn fake_server(host: &str) -> (PgConnectOptions, String) {
