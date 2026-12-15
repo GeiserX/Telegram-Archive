@@ -2360,3 +2360,66 @@ async fn a_cut_download_recorded_as_complete_is_completed_in_place() {
         [1, 2, 3]
     );
 }
+
+// A row from before file IDs were recorded keeps its file. The sweep
+// reuses it as the row names it, with no second download or copy.
+#[tokio::test]
+async fn a_downloaded_row_without_a_file_id_keeps_its_file() {
+    let (_, pool, dir, a) = setup().await;
+    let root = dir.path();
+    // Create the chat with a first page.
+    let mut client = Transport::new(vec![message(1)]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    std::fs::create_dir_all(root.join("44")).unwrap();
+    std::fs::write(root.join("44/7_scan.bin"), [1, 2, 3]).unwrap();
+    sqlx::query(
+        "INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+         VALUES (1,44,7,'2025-01-01 00:00:00.000000','',0,0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,file_path,file_name,file_size,
+            download_date,downloaded)
+         VALUES (1,'44_7_document',44,7,'document','44/7_scan.bin','7_scan.bin',3,
+            '2025-01-01 00:00:00.000000',1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut client = Transport::new(vec![Message {
+        document: Some(Document {
+            id: 123,
+            name: "scan.bin".into(),
+            size: 3,
+            mime_type: "application/octet-stream".into(),
+        }),
+        ..message(7)
+    }]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(client.transfers, 0);
+    let row: (String, String, Option<String>, String, i32, Option<String>) = sqlx::query_as(
+        "SELECT file_path,file_name,content_hash,CAST(download_date AS TEXT),downloaded,telegram_file_id
+         FROM media WHERE message_id=7",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        (
+            "44/7_scan.bin".into(),
+            "7_scan.bin".into(),
+            None,
+            "2025-01-01 00:00:00.000000".into(),
+            1,
+            Some("123".into())
+        )
+    );
+    assert!(!root.join("44/123_scan.bin").exists());
+}
