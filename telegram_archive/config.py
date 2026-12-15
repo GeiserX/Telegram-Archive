@@ -257,7 +257,7 @@ def _telegram_proxy_client_kwargs(proxy: dict | None) -> dict:
 # The name this app shows under Telegram's Settings, Devices. Without it
 # Telethon reports a generic "PC 64bit", which is hard to tell apart from any
 # other client. TELEGRAM_DEVICE_MODEL overrides it per install.
-DEFAULT_TELEGRAM_DEVICE_MODEL = "Telegram Archive"
+DEFAULT_TELEGRAM_DEVICE_MODEL = "Archive-TG"
 
 
 def telegram_device_model_from_env() -> str:
@@ -1298,7 +1298,7 @@ class Config:
         self.stats_calculation_hour = stats_hour
 
         # Show stats in viewer UI
-        # When disabled, hides the stats dropdown next to "TG Archive" title
+        # When disabled, hides the stats dropdown next to "Archive-TG" title
         # Useful for restricted viewers where you don't want to expose total counts
         self.show_stats = _parse_bool_env("SHOW_STATS", True)
 

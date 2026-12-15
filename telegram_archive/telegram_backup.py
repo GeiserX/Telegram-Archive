@@ -1781,7 +1781,7 @@ class TelegramBackup:
             # Priority chats (PRIORITY_CHAT_IDS) are always processed first
             # Use .timestamp() to avoid comparing timezone-aware vs naive datetimes
             # (Saved Messages chat has UTC timezone, others may be naive)
-            # Fixes: https://github.com/GeiserX/TG-Archive/issues/12
+            # Fixes: https://github.com/GeiserX/Archive-TG/issues/12
             priority_ids = self.config.priority_chat_ids
 
             def dialog_sort_key(d):

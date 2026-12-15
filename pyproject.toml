@@ -4,9 +4,9 @@ requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "tg-archive"
+name = "archive-tg"
 version = "10.0.0"
-description = "TG Archive backs up Telegram messages and media on a schedule you choose."
+description = "Archive-TG backs up Telegram messages and media on a schedule you choose."
 readme = "README.md"
 requires-python = ">=3.14"
 license = "GPL-3.0-or-later"
@@ -84,13 +84,14 @@ viewer-runtime = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/GeiserX/TG-Archive"
-Repository = "https://github.com/GeiserX/TG-Archive"
-Issues = "https://github.com/GeiserX/TG-Archive/issues"
-Changelog = "https://github.com/GeiserX/TG-Archive/blob/main/docs/CHANGELOG.md"
+Homepage = "https://github.com/GeiserX/Archive-TG"
+Repository = "https://github.com/GeiserX/Archive-TG"
+Issues = "https://github.com/GeiserX/Archive-TG/issues"
+Changelog = "https://github.com/GeiserX/Archive-TG/blob/main/docs/CHANGELOG.md"
 
 [project.scripts]
-tg-archive = "telegram_archive.__main__:main"
+archive-tg = "telegram_archive.__main__:main"
+telegram-archive = "telegram_archive.__main__:main"
 
 [tool.setuptools.packages.find]
 # Only the package. src/ is the old name the Docker images keep for existing

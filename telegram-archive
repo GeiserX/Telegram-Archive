@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-TG Archive CLI entry point.
+Archive-TG CLI entry point.
 This script can be executed directly or symlinked to a location in PATH.
 """
 

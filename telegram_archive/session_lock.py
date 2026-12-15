@@ -1,8 +1,8 @@
-"""One Telegram Archive process at a time on a session folder.
+"""One Archive-TG process at a time on a session folder.
 
 Two processes that write one Telethon session can lose or corrupt the login. A
 process that opens a session first takes an exclusive, non-blocking OS lock on
-``.tg-archive.lock`` in the folder that holds the ``.session`` file, and keeps
+``.telegram-archive.lock`` in the folder that holds the ``.session`` file, and keeps
 it until it exits. That folder is ``SESSION_DIR``, or a subfolder of it when
 ``SESSION_NAME`` names one, taken as its real path: symlinks are followed before
 ``..``, as the operating system does when it opens the file (on Windows ``..``
@@ -25,7 +25,7 @@ what the lock is for.
 Limits:
 
 - A child made with a bare ``fork()`` shares the lock, and keeps it if it
-  outlives its parent. Telegram Archive starts its helpers with ``exec``, and
+  outlives its parent. Archive-TG starts its helpers with ``exec``, and
   the lock's descriptor is not inherited across ``exec``.
 - Deleting the lock file while a process holds it leaves that lock on a file
   no other process can find. Leave the file in place.
@@ -44,10 +44,10 @@ from .fs_paths import os_real_path
 
 logger = logging.getLogger(__name__)
 
-LOCK_FILE_NAME = ".tg-archive.lock"
+LOCK_FILE_NAME = ".telegram-archive.lock"
 
 HELD_MESSAGE = (
-    "Another Telegram Archive process is using the session folder {folder}. "
+    "Another Archive-TG process is using the session folder {folder}. "
     "Two processes on one Telegram session can lose the login, so this one stops. "
     "Stop the other process first. With Docker Compose: docker compose stop telegram-backup"
 )
@@ -228,7 +228,7 @@ def _warn_unavailable(key: tuple, error: OSError) -> bool:
     _warned.add(key)
     logger.warning(
         "Could not lock the session folder (%s: %s). Running without the lock: "
-        "make sure no other Telegram Archive process uses this session.",
+        "make sure no other Archive-TG process uses this session.",
         type(error).__name__,
         error.strerror or error,
     )

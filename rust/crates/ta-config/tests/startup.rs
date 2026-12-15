@@ -69,7 +69,7 @@ fn viewer_defaults_need_no_credentials_or_disk() {
     assert!(c.warnings.is_empty());
     let settings = c.telegram_client_settings("System", "1.2.3-extra", "1");
     assert_eq!(settings.system_version, "System 1.2.3");
-    assert_eq!(settings.device_model, "Telegram Archive");
+    assert_eq!(settings.device_model, "Archive-TG");
     assert_eq!(settings.flood_sleep_threshold, 0);
     assert_eq!(
         c.telegram_client_settings("", "", "1").system_version,

@@ -58,7 +58,7 @@ body:
     attributes:
       label: Checklist
       options:
-        - label: I have read the [README](https://github.com/GeiserX/TG-Archive#readme)
+        - label: I have read the [README](https://github.com/GeiserX/Archive-TG#readme)
           required: true
         - label: I have searched existing issues for similar questions
           required: true

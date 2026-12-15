@@ -90,8 +90,8 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `MEDIA_FLOOD_SLEEP_THRESHOLD` | `60` | backup |  | <span id="media_flood_sleep_threshold"></span>During a media transfer, wait out a flood wait of up to this many seconds. 0 fails at once. |
 | `MEDIA_MAX_DOWNLOAD_ATTEMPTS` | `5` | backup, viewer |  | <span id="media_max_download_attempts"></span>The retry pass gives up on a file after this many failed attempts. |
 | `MEDIA_MAX_FILENAME_BYTES` | `143` | backup |  | <span id="media_max_filename_bytes"></span>Byte budget for a stored media file name. |
-| `MEDIA_OPEN_CMD` | empty | viewer |  | <span id="media_open_cmd"></span>Shell command behind the master-only Open button. Empty hides the button. The placeholders `%PATH%`, `%DIR%` and `%FILENAME%` become references to the environment variables `TA_OPEN_PATH`, `TA_OPEN_DIR` and `TA_OPEN_FILENAME`, so a file name is never command text. The viewer refuses a command that hands a placeholder to code, for example `sh -c 'open %PATH%'`; see [Open and Show in folder](../viewer/using-the-viewer.md#open-and-show-in-folder). |
-| `MEDIA_OPEN_PATH_CMD` | empty | viewer |  | <span id="media_open_path_cmd"></span>Shell command behind the master-only Show in folder button. Empty hides the button. Same placeholders and check, any file type. |
+| `MEDIA_OPEN_CMD` | empty | viewer |  | <span id="media_open_cmd"></span>Shell command behind the master-only Open button. Empty hides the button. |
+| `MEDIA_OPEN_PATH_CMD` | empty | viewer |  | <span id="media_open_path_cmd"></span>Shell command behind the master-only Show in folder button. Empty hides the button. |
 | `MEDIA_PATH` | unset | backup |  | <span id="media_path"></span>Media folder for the media path repair command. Prefer its flag. Unset means BACKUP_PATH/media. |
 | `MEDIA_REFRESH_MAX_ATTEMPTS` | `3` | backup |  | <span id="media_refresh_max_attempts"></span>Attempts per file within one run, the first included. |
 | `MEDIA_REFRESH_TIMEOUT_SECONDS` | `120` | backup |  | <span id="media_refresh_timeout_seconds"></span>Time limit for re-fetching one message to refresh its file reference. |
@@ -138,7 +138,7 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `SYNC_DELETIONS_EDITS_OLDER_PER_RUN` | `0` | backup |  | <span id="sync_deletions_edits_older_per_run"></span>Also re-check up to this many messages older than the window per run and account. |
 | `TELEGRAM_API_HASH` | unset | backup | secret, `_FILE` | <span id="telegram_api_hash"></span>API hash of the single account, from my.telegram.org. |
 | `TELEGRAM_API_ID` | unset | backup | `_FILE` | <span id="telegram_api_id"></span>API id of the single account, from my.telegram.org. |
-| `TELEGRAM_DEVICE_MODEL` | `Telegram Archive` | backup |  | <span id="telegram_device_model"></span>Device name this install shows in Telegram under Settings, Devices. |
+| `TELEGRAM_DEVICE_MODEL` | `Archive-TG` | backup |  | <span id="telegram_device_model"></span>Device name this install shows in Telegram under Settings, Devices. |
 | `TELEGRAM_PHONE` | unset | backup | `_FILE` | <span id="telegram_phone"></span>Phone number of the single account, with country code. |
 | `TELEGRAM_PHONE_CODE_HASH` | unset | backup | secret, `_FILE` | <span id="telegram_phone_code_hash"></span>Login code hash between the two steps of a headless login. Prefer the auth command's flags. |
 | `TELEGRAM_PROXY_ADDR` | unset | backup |  | <span id="telegram_proxy_addr"></span>Proxy host name or IP address. Type, address and port come as a set. |

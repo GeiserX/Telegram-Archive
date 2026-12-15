@@ -28,7 +28,7 @@ Each owner must approve a new Telegram authorization before capture. If an owner
 
 1. Stop the archive scheduler, listener and any other archive clients using these accounts. Give the backup a fresh, private `SESSION_DIR` such as `/data/session-native`. Keep it separate from the viewer and the archive mount. Omit `--data-dir` when setting a custom `SESSION_DIR`.
 2. Choose an unused `SESSION_NAME` without path separators, or distinct `TG_ACCOUNT_<N>_SESSION_NAME` values for [multiple accounts](../configuration/multiple-accounts.md). Let the command create each account directory.
-3. In a private terminal, run `docker compose run --rm telegram-backup auth` with the [Rust services](docker.md#rust-services) or `telegram-archive auth` with the [Rust executable](../reference/cli.md#rust-binaries). Append `--qr` to scan a QR code instead. Each owner completes their own prompts. Keep codes, passwords and QR images out of logs.
+3. In a private terminal, run `docker compose run --rm telegram-backup auth` with the [Rust services](docker.md#rust-services) or `archive-tg auth` with the [Rust executable](../reference/cli.md#rust-binaries). Append `--qr` to scan a QR code instead. Each owner completes their own prompts. Keep codes, passwords and QR images out of logs.
 4. Use the same settings for `backup` and `schedule`. Each private `SESSION_DIR/SESSION_NAME/` directory holds `session.sqlite` and a store marker. Keep directories at mode `0700` and files at `0600`. Only one running client may use a store.
 
 Rust `auth` tries every configured account in order and requires a fresh directory for each. If a login stops halfway, preserve the successful stores. Configure only the affected owner with an unused name for the retry, then restore the complete mapping before capture.
@@ -96,7 +96,7 @@ A QR login needs no code. You scan a QR code from a Telegram app that is already
     telegram-archive --data-dir ./data auth --qr
     ```
 
-If you already started the normal login and no code came, do not type `qr` at the code prompt: the login sends whatever you type to Telegram as the code. Press Ctrl+C and start again with `auth --qr`.
+If you already started the normal login and no code came, type `qr` at the `Enter verification code (or qr):` prompt. It switches to the same QR login, so you do not have to start again.
 
 The command prints a QR code in the terminal and a `tg://login` link under it. On the phone or desktop app that is logged in, open Settings > Devices > Link Desktop Device and scan the code. If the terminal draws the code badly, open the link on that phone instead.
 
@@ -185,7 +185,7 @@ When authorization fails, the service restores the session from the `.authentica
 
 ### What Telegram sees
 
-The login counts as a new device on the account and appears in Telegram under Settings, Devices. The entry is named `Telegram Archive`, with the operating system and its version, and the TG Archive version as the app version. Set [`TELEGRAM_DEVICE_MODEL`](../reference/environment-variables.md#telegram_device_model) to give an install its own name, so several installs are easy to tell apart. The name is sent each time the backup connects. An existing login keeps working after a change, and you do not need to log in again. Telegram may keep showing the old name for an existing entry. A new login always shows the current one. Ending that entry in Telegram invalidates the session file. The backup then logs `Session not authorized` until you [log in again](#log-in-again). A service with one account that starts in this state exits, and the container restarts into the same error. A running service, or a service with several accounts, keeps retrying, so watch the log. The `.authenticated` and `.bak` copies hold the same key, so they do not help here. They only cover a session file that is damaged on disk.
+The login counts as a new device on the account and appears in Telegram under Settings, Devices. The entry is named `Archive-TG`, with the operating system and its version, and the Archive-TG version as the app version. Set [`TELEGRAM_DEVICE_MODEL`](../reference/environment-variables.md#telegram_device_model) to give an install its own name, so several installs are easy to tell apart. The name is sent each time the backup connects. An existing login keeps working after a change, and you do not need to log in again. Telegram may keep showing the old name for an existing entry. A new login always shows the current one. Ending that entry in Telegram invalidates the session file. The backup then logs `Session not authorized` until you [log in again](#log-in-again). A service with one account that starts in this state exits, and the container restarts into the same error. A running service, or a service with several accounts, keeps retrying, so watch the log. The `.authenticated` and `.bak` copies hold the same key, so they do not help here. They only cover a session file that is damaged on disk.
 
 ## Log in again
 
@@ -218,11 +218,11 @@ If two clients connect with one session, Telegram can invalidate the login. So o
 - `scripts/auth_noninteractive.py`
 - `scripts/restore_chat.py`
 
-`schedule` and each of these commands take an OS lock on `.tg-archive.lock` and keep it until they exit. The lock file sits in the folder that holds the `.session` file: `SESSION_DIR`, or its subfolder when `SESSION_NAME` names one. That is the real folder the system opens, after symlinks, so two paths to one folder share one lock. When another process holds the lock, the command stops at once with an error that says to stop the other process. The lock goes away when its process ends, even after a crash, so a leftover `.tg-archive.lock` file means nothing. If the filesystem cannot lock files, as with some network shares, the command logs one warning and runs without the lock. Then nothing stops a second process. Any other problem with the lock file, such as a file this user cannot open, stops the command with an error that names the folder.
+`schedule` and each of these commands take an OS lock on `.telegram-archive.lock` and keep it until they exit. The lock file sits in the folder that holds the `.session` file: `SESSION_DIR`, or its subfolder when `SESSION_NAME` names one. That is the real folder the system opens, after symlinks, so two paths to one folder share one lock. When another process holds the lock, the command stops at once with an error that says to stop the other process. The lock goes away when its process ends, even after a crash, so a leftover `.telegram-archive.lock` file means nothing. If the filesystem cannot lock files, as with some network shares, the command logs one warning and runs without the lock. Then nothing stops a second process. Any other problem with the lock file, such as a file this user cannot open, stops the command with an error that names the folder.
 
 Limits of the lock:
 
-- Do not delete `.tg-archive.lock` while a command runs. The running command keeps its lock on the deleted file, and the next command creates a new file and does not see that lock.
+- Do not delete `.telegram-archive.lock` while a command runs. The running command keeps its lock on the deleted file, and the next command creates a new file and does not see that lock.
 - On Windows, FAT drives and some network shares give no stable file ID. Two different paths to one folder may then not share one lock.
 - Volume GUID paths (`\\?\Volume{...}\`) and other `\\?\` paths are not supported as the session folder.
 

@@ -1,5 +1,5 @@
 """
-Import Telegram Desktop chat exports into TG Archive.
+Import Telegram Desktop chat exports into Archive-TG.
 
 Supports two export formats:
 - JSON format: result.json from Telegram Desktop "Export Telegram data" (full account export)
@@ -821,7 +821,7 @@ def _stream_export(fileobj):
 
 
 class TelegramImporter:
-    """Import Telegram Desktop exports into TG Archive database."""
+    """Import Telegram Desktop exports into Archive-TG database."""
 
     def __init__(self, db: DatabaseAdapter, media_path: str, max_filename_bytes: int = 143, *, account_id: int):
         self.db = db

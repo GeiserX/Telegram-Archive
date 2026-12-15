@@ -1,5 +1,5 @@
 """
-Web Push notifications for TG Archive viewer.
+Web Push notifications for Archive-TG viewer.
 
 This module handles:
 - VAPID key generation and management

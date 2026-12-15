@@ -1,14 +1,14 @@
 cff-version: 1.2.0
-message: "If you use TG Archive in your work, please cite it as below."
-title: "TG Archive"
+message: "If you use Archive-TG in your work, please cite it as below."
+title: "Archive-TG"
 abstract: "Automated, incremental backups of Telegram accounts with a local web viewer. Keeps messages, media, edits and deleted messages in SQLite or PostgreSQL."
 type: software
 authors:
   - given-names: Sergio
     family-names: Fernández Rubio
     alias: GeiserX
-repository-code: "https://github.com/GeiserX/TG-Archive"
-url: "https://geiserx.github.io/TG-Archive/"
+repository-code: "https://github.com/GeiserX/Archive-TG"
+url: "https://geiserx.github.io/Archive-TG/"
 license: GPL-3.0-or-later
 version: 10.0.0
 keywords:

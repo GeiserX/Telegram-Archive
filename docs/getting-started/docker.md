@@ -4,7 +4,7 @@ The stock Compose project starts the scheduler and the viewer. If you already ha
 
 ## Rust images
 
-Both images contain the same `telegram-archive` executable. The published tags work without a build. To build them locally from a clean release checkout, run the following at the repository root.
+Both images contain the same executable under both `archive-tg` and `telegram-archive` through 10.x. The published tags work without a build. To build them locally from a clean release checkout, run the following at the repository root.
 
 ```bash
 docker buildx build --load --target backup -t ta-backup:local .
@@ -16,8 +16,8 @@ docker run --rm --network none ta-backup:local --help
 
 | Service | Image | Default command |
 | --- | --- | --- |
-| `telegram-backup` | `drumsergio/tg-archive:10.0.0` | `telegram-archive schedule` |
-| `telegram-viewer` | `drumsergio/tg-archive-viewer:10.0.0` | `telegram-archive viewer` |
+| `telegram-backup` | `drumsergio/archive-tg:10.0.0` | `archive-tg schedule` |
+| `telegram-viewer` | `drumsergio/archive-tg-viewer:10.0.0` | `archive-tg viewer` |
 
 The images run as UID 1000. The backup checks its heartbeat, and the viewer checks the response from `/api/health`. A healthy process can still be pointed at the wrong archive, so check the accounts and chat counts after setup.
 
@@ -51,7 +51,7 @@ Download the Compose file and examples from the matching release into an empty d
 
 ```bash
 umask 077
-release=https://raw.githubusercontent.com/GeiserX/TG-Archive/v10.0.0
+release=https://raw.githubusercontent.com/GeiserX/Archive-TG/v10.0.0
 curl -fsSLO "$release/docker-compose.yml"
 curl -fsSL "$release/.env.example" -o .env
 curl -fsSL "$release/telegram.env.example" -o telegram.env
@@ -152,8 +152,8 @@ Enabling PostgreSQL also means uncommenting the `volumes: postgres_data:` block 
 Use the running backup container to check a revision or inspect the latest backup. The revision check leaves the database unchanged.
 
 ```bash
-docker compose exec telegram-backup telegram-archive migrate --status
-docker compose exec telegram-backup telegram-archive status --json
+docker compose exec telegram-backup archive-tg migrate --status
+docker compose exec telegram-backup archive-tg status --json
 ```
 
 Before running a one-off maintenance operation that writes to the archive, stop the scheduled backup. See the [command reference](../reference/cli.md).
@@ -165,13 +165,13 @@ Create private, role-specific environment files using the examples. Include the 
 ```bash
 docker network create telegram-archive
 docker run --rm --env-file .env --env-file telegram.env -v "$PWD/data:/data" \
-  drumsergio/tg-archive:10.0.0 migrate
+  drumsergio/archive-tg:10.0.0 migrate
 docker run -d --name telegram-viewer --network telegram-archive \
   --env-file viewer.env -v "$PWD/data/backups:/data/backups" -p 127.0.0.1:8000:8000 \
-  drumsergio/tg-archive-viewer:10.0.0
+  drumsergio/archive-tg-viewer:10.0.0
 docker run -d --name telegram-backup --network telegram-archive \
   --env-file .env --env-file telegram.env -v "$PWD/data:/data" \
-  -e VIEWER_HOST=telegram-viewer -e VIEWER_PORT=8000 drumsergio/tg-archive:10.0.0
+  -e VIEWER_HOST=telegram-viewer -e VIEWER_PORT=8000 drumsergio/archive-tg:10.0.0
 ```
 
 For a new installation, complete [Telegram login](telegram-login.md) before starting the scheduler. Docker’s `--env-file` passes quote marks through literally. Use plain values without inline comments.

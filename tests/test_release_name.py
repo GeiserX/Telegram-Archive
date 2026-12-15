@@ -6,9 +6,9 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PRODUCT = "TG Archive"
-REPOSITORY = "GeiserX/TG-Archive"
-SITE = "https://geiserx.github.io/TG-Archive/"
+PRODUCT = "Archive-TG"
+REPOSITORY = "GeiserX/Archive-TG"
+SITE = "https://geiserx.github.io/Archive-TG/"
 
 
 def read(path):
@@ -28,9 +28,9 @@ def test_documentation_publishing_and_package_links_agree():
     assert SITE in read("CITATION.cff")
     assert SITE in read(".github/ISSUE_TEMPLATE/config.yml")
     package = tomllib.loads(read("pyproject.toml"))["project"]
-    assert package["name"] == "tg-archive"
+    assert package["name"] == "archive-tg"
     assert package["urls"]["Repository"] == docs["repo_url"]
-    assert "tg-archive" in package["scripts"]
+    assert package["scripts"]["archive-tg"] == package["scripts"]["telegram-archive"]
 
 
 def test_installed_viewer_keeps_identity_and_uses_new_label_in_every_locale():

@@ -2803,10 +2803,10 @@ class TestTelegramDeviceIdentity(unittest.TestCase):
         """Unset TELEGRAM_DEVICE_MODEL gives the default name."""
         with patch.dict(os.environ, {"CHAT_TYPES": "private", "BACKUP_PATH": self.temp_dir}, clear=True):
             config = Config()
-            self.assertEqual(telegram_device_model_from_env(), "Telegram Archive")
+            self.assertEqual(telegram_device_model_from_env(), "Archive-TG")
 
-        self.assertEqual(config.telegram_device_model, "Telegram Archive")
-        self.assertEqual(config.get_telegram_client_kwargs()["device_model"], "Telegram Archive")
+        self.assertEqual(config.telegram_device_model, "Archive-TG")
+        self.assertEqual(config.get_telegram_client_kwargs()["device_model"], "Archive-TG")
 
     def test_blank_device_model_falls_back_to_default(self):
         """A blank value (compose files often pass VAR=) keeps the default."""
