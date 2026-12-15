@@ -180,10 +180,6 @@ pub trait Client {
     fn take_metadata(&mut self) -> Option<HistoryMetadata> {
         None
     }
-    /// Number of full history batches between sync cursor updates.
-    fn checkpoint_interval(&self) -> i64 {
-        1
-    }
     /// Cap durable progress while still committing later rows. The cap must
     /// be the last safe ID before a retryable failure, never a page offset.
     /// Message order is checked independently of this limit.
@@ -368,8 +364,6 @@ impl Archive {
             }
             client.history(chat, cursor).await?;
             let mut batch = Vec::new();
-            let mut batches = 0;
-            let mut pending = 0_i32;
             while let Some(message) = client.next_message().await? {
                 if message.id <= cursor {
                     return Err(Error::Invalid);
@@ -392,35 +386,25 @@ impl Archive {
                     .document(client, chat, &item, media::HISTORY_TRIES)
                     .await?;
                 batch.push(item);
-                pending = pending.checked_add(1).ok_or(Error::Invalid)?;
                 if batch.len() == batch_size {
-                    batches += 1;
-                    if batches >= client.checkpoint_interval() {
-                        self.checkpoint(chat, &batch, client.history_cursor_limit(), pending, now)
-                            .await?;
-                        batches = 0;
-                        pending = 0;
-                    } else {
-                        self.write_batch(chat, &batch, now, false)
-                            .await?
-                            .commit()
-                            .await?;
-                    }
+                    self.checkpoint(chat, &batch, client.history_cursor_limit(), now)
+                        .await?;
                     batch.clear();
                 }
             }
             if !batch.is_empty() {
-                self.checkpoint(chat, &batch, client.history_cursor_limit(), pending, now)
-                    .await?;
-                pending = 0;
+                self.checkpoint(chat, &batch, client.history_cursor_limit(), now)
+                    .await?
             }
             // Only after all preceding rows are durable. Never use a page offset
             // here, since it may include placeholders or unread rows.
-            let last = client.filtered_through().unwrap_or(cursor).max(cursor);
-            let last = last.min(client.history_cursor_limit().unwrap_or(last));
-            if pending > 0 || last > cursor {
+            if let Some(last) = client
+                .filtered_through()
+                .map(|id| id.min(client.history_cursor_limit().unwrap_or(id)))
+                .filter(|&last| last > cursor)
+            {
                 let mut tx = self.writer().await?;
-                tx.advance(self.account, chat, last, pending, now).await?;
+                tx.advance(self.account, chat, last, 0, now).await?;
                 tx.commit().await?;
             }
             match client.pinned(chat, 100).await {
@@ -473,7 +457,6 @@ impl Archive {
         chat: i64,
         batch: &[Prepared],
         limit: Option<i64>,
-        pending: i32,
         now: NaiveDateTime,
     ) -> Result<()> {
         let last = batch.last().ok_or(Error::Invalid)?.message.id;
@@ -483,8 +466,14 @@ impl Archive {
             return Err(Error::Invalid);
         }
         let mut tx = self.write_batch(chat, batch, now, false).await?;
-        tx.advance(self.account, chat, through, pending, now)
-            .await?;
+        tx.advance(
+            self.account,
+            chat,
+            through,
+            batch.len().try_into().map_err(|_| Error::Invalid)?,
+            now,
+        )
+        .await?;
         tx.commit().await
     }
 
