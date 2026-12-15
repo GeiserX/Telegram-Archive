@@ -106,7 +106,9 @@ pub enum Error {
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
-        sqlite_code(&error).and_then(Self::sqlite).unwrap_or(Self::Sql)
+        sqlite_code(&error)
+            .and_then(Self::sqlite)
+            .unwrap_or(Self::Sql)
     }
 }
 

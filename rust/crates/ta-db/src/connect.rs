@@ -133,8 +133,10 @@ fn unrecognized_query_keys_never_reach_sqlx() {
 fn asyncpg_ssl_values_still_choose_the_tls_mode() {
     use sqlx::postgres::PgSslMode;
     let mode = |query: &str| {
-        postgres_options(&format!("postgresql+asyncpg://u@db.invalid/archive?{query}"))
-            .map(|opts| opts.get_ssl_mode())
+        postgres_options(&format!(
+            "postgresql+asyncpg://u@db.invalid/archive?{query}"
+        ))
+        .map(|opts| opts.get_ssl_mode())
     };
     assert!(matches!(mode("ssl=require"), Ok(PgSslMode::Require)));
     assert!(matches!(mode("ssl=verify-ca"), Ok(PgSslMode::VerifyCa)));
@@ -197,10 +199,9 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
             // A lock or a read-only file often shows only here, on the first
             // read. Name the file with the advice, as an open failure does.
             let named = |error: Error| match error {
-                Error::Busy | Error::Locked | Error::ReadOnly | Error::Full => open_failed(
-                    pool.connect_options().get_filename().display(),
-                    error,
-                ),
+                Error::Busy | Error::Locked | Error::ReadOnly | Error::Full => {
+                    open_failed(pool.connect_options().get_filename().display(), error)
+                }
                 error => error,
             };
             let mut conn = pool.acquire().await.map_err(|e| named(e.into()))?;

@@ -57,7 +57,9 @@ fn literal_sqlite_name(url: String) -> String {
     if !matches!(scheme, "sqlite" | "sqlite+aiosqlite") {
         return url;
     }
-    let (name, query) = rest.split_once('?').map_or((rest, None), |(n, q)| (n, Some(q)));
+    let (name, query) = rest
+        .split_once('?')
+        .map_or((rest, None), |(n, q)| (n, Some(q)));
     let mut escaped = format!("{scheme}:{}", name.replace('%', "%25"));
     if let Some(query) = query {
         escaped.push('?');
