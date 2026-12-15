@@ -23,6 +23,25 @@ pub fn var_os(key: &str) -> Option<std::ffi::OsString> {
     })
 }
 
+/// The first non-empty value among `keys`, such as both spellings of a proxy
+/// variable. Every process value wins over every `.env` value, so a file's
+/// other spelling never replaces an explicit process setting.
+pub fn first_var(keys: &[&str]) -> Option<String> {
+    let set = |v: &String| !v.is_empty();
+    if let Some(loaded) = crate::v10::startup() {
+        return keys
+            .iter()
+            .find_map(|k| loaded.get(k).filter(|v| set(v)).cloned());
+    }
+    keys.iter()
+        .find_map(|k| env::var(k).ok().filter(set))
+        .or_else(|| {
+            let (file, _) = FILE.get()?.as_ref().ok()?;
+            keys.iter()
+                .find_map(|k| file.get(k).map(str::to_owned).filter(set))
+        })
+}
+
 pub fn var(key: &str) -> std::result::Result<String, env::VarError> {
     var_os(key)
         .ok_or(env::VarError::NotPresent)?

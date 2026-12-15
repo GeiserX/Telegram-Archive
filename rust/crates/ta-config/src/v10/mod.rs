@@ -118,6 +118,15 @@ impl Loaded {
                 viewer.errors.push(format!("{name}: {reason}."));
             }
         }
+        // The parser's own fallbacks, such as an unknown time zone, are
+        // warnings that only it reports.
+        let mut fallbacks = vec![];
+        let _ = crate::viewer::ViewerConfig::parse(&checking, &mut fallbacks);
+        for warning in fallbacks {
+            if !viewer.warnings.iter().any(|w| w == warning) {
+                viewer.warnings.push(warning.to_owned());
+            }
+        }
         self.report.errors.extend(viewer.errors);
         self.report.warnings.extend(viewer.warnings);
         self.report.values.extend(viewer.values);
@@ -197,25 +206,42 @@ impl Loaded {
         };
         let mut input = Self::inputs(vars, file, container, &mut report);
         // Private launcher controls come only from the process, never dotenv.
-        let controls = [
+        let from_process = |key: &str| report.sources.get(key).is_some_and(|s| s == "environment");
+        let mut controls = [
             "TA_CONTAINER_MIGRATE",
             "TA_CONTAINER",
             "VIEWER_WEB_DIR",
+            "PARITY_EPOCH",
+        ]
+        .into_iter()
+        .filter(|key| from_process(key))
+        .filter_map(|name| input.remove(name).map(|v| (name.to_owned(), v)))
+        .collect::<Values>();
+        // Transport settings also come from the selected .env. A process value
+        // in either spelling hides the file's values for that variable.
+        for name in [
             "HTTP_PROXY",
             "HTTPS_PROXY",
             "ALL_PROXY",
             "NO_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-            "no_proxy",
             "SSL_CERT_FILE",
-            "PARITY_EPOCH",
-        ]
-        .into_iter()
-        .filter(|key| report.sources.get(*key).is_some_and(|s| s == "environment"))
-        .filter_map(|name| input.remove(name).map(|v| (name.to_owned(), v)))
-        .collect::<Values>();
+        ] {
+            let lower = name.to_ascii_lowercase();
+            let both = [name, lower.as_str()];
+            let spellings = if name == "SSL_CERT_FILE" {
+                &both[..1]
+            } else {
+                &both[..]
+            };
+            let process = spellings.iter().any(|key| from_process(key));
+            for key in spellings {
+                if let Some(value) = input.remove(*key)
+                    && (from_process(key) || !process)
+                {
+                    controls.insert((*key).to_owned(), value);
+                }
+            }
+        }
         if database_only {
             input.retain(|name, _| {
                 name == "BACKUP_PATH"

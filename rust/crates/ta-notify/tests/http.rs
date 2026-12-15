@@ -406,6 +406,132 @@ async fn dotenv_proxy_exclusions_apply_to_webhooks() {
     }
 }
 
+/// Run the delivery child beside a `.env`, with `process` as its whole
+/// environment. `install` loads the startup snapshot, as the binaries do;
+/// otherwise the child reads the cached `.env` defaults.
+async fn deliver_with(
+    process: &[(&str, String)],
+    dotenv: String,
+    install: bool,
+    proxied: bool,
+) -> bool {
+    let server = bind().await;
+    let port = server.local_addr().unwrap().port();
+    let proxy = format!("http://127.0.0.1:{port}");
+    let root = tempfile::tempdir().unwrap();
+    let module = root.path().join("telegram_archive");
+    std::fs::create_dir(&module).unwrap();
+    std::fs::write(module.join("config.py"), "").unwrap();
+    let dotenv = dotenv.replace("PROXY_URL", &proxy);
+    // Discovery starts beside the module; the snapshot reads the working directory.
+    std::fs::write(module.join(".env"), &dotenv).unwrap();
+    std::fs::write(root.path().join(".env"), &dotenv).unwrap();
+    let executable = root.path().join("synthetic-notify-test");
+    copy_outside_this_process(&std::env::current_exe().unwrap(), &executable);
+    let mut command = std::process::Command::new(executable);
+    command
+        .current_dir(root.path())
+        .env_clear()
+        .env("TA_NOTIFY_TEST_DELIVER", if proxied { "1" } else { "0" })
+        .env(
+            if install {
+                "TA_NOTIFY_TEST_INSTALL"
+            } else {
+                "TA_NOTIFY_TEST_DOTENV"
+            },
+            "1",
+        )
+        .args(["--exact", "proxy_delivery_child"]);
+    for (key, value) in process {
+        command.env(key, value.replace("PROXY_URL", &proxy));
+    }
+    let child = tokio::task::spawn_blocking(move || command.status().unwrap());
+    let went = if proxied {
+        // A wrong route never reaches this listener: give up instead of hanging.
+        match tokio::time::timeout(Duration::from_secs(20), exchange(&server, 200)).await {
+            Ok(request) => {
+                assert_eq!(
+                    request.line,
+                    "POST http://recipient.invalid/event HTTP/1.1\r\n"
+                );
+                true
+            }
+            Err(_) => false,
+        }
+    } else {
+        tokio::time::timeout(Duration::from_millis(200), server.accept())
+            .await
+            .is_ok()
+    };
+    let ok = child.await.unwrap().success();
+    drop(root);
+    ok && went == proxied
+}
+
+#[tokio::test]
+async fn process_proxy_settings_win_over_dotenv_spellings() {
+    let dead = "http://127.0.0.1:9".to_owned();
+    // The process route wins over a lowercase spelling in the file.
+    assert!(
+        deliver_with(
+            &[("HTTP_PROXY", "PROXY_URL".into())],
+            format!("http_proxy={dead}\n"),
+            false,
+            true
+        )
+        .await
+    );
+    // The process exclusion wins over an uppercase spelling in the file.
+    assert!(
+        deliver_with(
+            &[
+                ("HTTP_PROXY", "PROXY_URL".into()),
+                ("no_proxy", "recipient.invalid".into())
+            ],
+            "NO_PROXY=other.invalid\n".into(),
+            false,
+            false
+        )
+        .await
+    );
+}
+
+#[tokio::test]
+async fn the_startup_snapshot_keeps_dotenv_transport_settings() {
+    // Control: a process proxy alone still carries the webhook.
+    assert!(
+        deliver_with(
+            &[("HTTP_PROXY", "PROXY_URL".into())],
+            String::new(),
+            true,
+            true
+        )
+        .await
+    );
+    // An exclusion from the selected .env survives installation.
+    assert!(
+        deliver_with(
+            &[("HTTP_PROXY", "PROXY_URL".into())],
+            "NO_PROXY=recipient.invalid\n".into(),
+            true,
+            false
+        )
+        .await
+    );
+    // So does a proxy set only in the .env.
+    assert!(deliver_with(&[], "HTTP_PROXY=PROXY_URL\n".into(), true, true).await);
+    // The process spelling still beats the file's other spelling.
+    assert!(
+        deliver_with(
+            &[("HTTP_PROXY", "PROXY_URL".into())],
+            "http_proxy=http://127.0.0.1:9\n".into(),
+            true,
+            true
+        )
+        .await
+    );
+}
+
 // As in ta-config's startup tests: a copy written by this process can still
 // be open for writing in a child forked meanwhile, and running it then fails.
 fn copy_outside_this_process(from: &std::path::Path, to: &std::path::Path) {
@@ -429,6 +555,11 @@ async fn proxy_delivery_child() {
     // As the program does at startup, load the .env defaults first.
     if std::env::var_os("TA_NOTIFY_TEST_DOTENV").is_some() {
         ta_config::environment::load().unwrap();
+    }
+    if std::env::var_os("TA_NOTIFY_TEST_INSTALL").is_some() {
+        let loaded = ta_config::v10::Loaded::process(ta_config::v10::Role::Backup, None, false);
+        assert_eq!(loaded.report.errors, Vec::<String>::new());
+        loaded.install().unwrap();
     }
     let mut sender = EventWebhookSender::new(WebhookConfig {
         enabled: true,

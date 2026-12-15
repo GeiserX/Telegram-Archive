@@ -1,7 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{Config, Env, Report, Role, registry};
 use crate::{ConfigError, env::boolean};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Name each moved account in `name` by the number the user wrote.
+fn written(name: &str, moved: &BTreeMap<usize, usize>) -> String {
+    name.split(", ")
+        .map(|part| {
+            part.strip_prefix("TG_ACCOUNT_")
+                .and_then(|rest| rest.split_once('_'))
+                .and_then(|(n, field)| {
+                    let index = moved.get(&n.parse::<usize>().ok()?)?;
+                    Some(format!("TG_ACCOUNT_{index}_{field}"))
+                })
+                .unwrap_or_else(|| part.to_owned())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 fn similar(a: &str, b: &str) -> bool {
     if a.len().abs_diff(b.len()) > 1 || !a.is_ascii() || !b.is_ascii() {
@@ -183,7 +199,11 @@ impl Report {
         }
     }
 
-    fn incomplete_accounts(&mut self, checking: &mut Env) {
+    /// Report numbering gaps as ranges and missing fields, and make the
+    /// private copy parseable without inventing accounts. Accounts after a
+    /// gap move down to close it. Returns the moved numbers, new to old, so
+    /// errors can name the accounts as written.
+    fn incomplete_accounts(&mut self, checking: &mut Env) -> BTreeMap<usize, usize> {
         let mut declared = BTreeSet::new();
         for (key, value) in &self.values {
             if !value.trim().is_empty()
@@ -199,24 +219,65 @@ impl Report {
                 declared.insert(index);
             }
         }
-        // Fill what is missing with placeholders in the private copy, so the
-        // typed parser still checks every complete account at its own index.
+        // Each gap is one error, however wide. Never expand it.
+        let mut moved = BTreeMap::new();
+        let mut expected = 1;
+        for (dense, &index) in (1..).zip(&declared) {
+            if index > expected {
+                let last = index - 1;
+                self.errors.push(if last == expected {
+                    format!("TG_ACCOUNT_{expected}_API_ID: missing account, indexes must start at 1 with no gaps.")
+                } else {
+                    format!("TG_ACCOUNT_{expected}_API_ID to TG_ACCOUNT_{last}_API_ID: missing accounts, indexes must start at 1 with no gaps.")
+                });
+            }
+            expected = index.saturating_add(1);
+            if dense != index {
+                moved.insert(dense, index);
+            }
+        }
+        fn index_of(key: &str) -> Option<(usize, &str)> {
+            let (n, field) = key.strip_prefix("TG_ACCOUNT_")?.split_once('_')?;
+            Some((n.parse().ok()?, field))
+        }
+        if !moved.is_empty() {
+            let back: BTreeMap<usize, usize> = moved.iter().map(|(&d, &i)| (i, d)).collect();
+            let keys: Vec<String> = checking.0.keys().cloned().collect();
+            let mut renamed = vec![];
+            for key in keys {
+                let Some((index, field)) = index_of(&key) else {
+                    continue;
+                };
+                if let Some(dense) = back.get(&index) {
+                    let value = checking.0.remove(&key).unwrap_or_default();
+                    renamed.push((format!("TG_ACCOUNT_{dense}_{field}"), value));
+                } else if !declared.contains(&index) && index <= declared.len() {
+                    // An override for a missing account would land on a moved one.
+                    checking.0.remove(&key);
+                }
+            }
+            checking.0.extend(renamed);
+            // Keep the defaults that depend on the number as written.
+            for (dense, index) in &moved {
+                for (field, default) in [
+                    ("SESSION_NAME", format!("telegram_backup_account{index}")),
+                    ("LABEL", format!("account{index}")),
+                ] {
+                    let key = format!("TG_ACCOUNT_{dense}_{field}");
+                    if checking.0.get(&key).is_none_or(|v| v.trim().is_empty()) {
+                        checking.0.insert(key, default);
+                    }
+                }
+            }
+        }
+        // Fill missing fields with placeholders in the private copy, so the
+        // typed parser still checks every complete account.
         let placeholder = |field: &str, index: usize| match field {
             "API_ID" => index.to_string(),
             "API_HASH" => "placeholder".to_owned(),
             _ => format!("tg-archive-check-{index}"),
         };
-        let mut expected = 1;
-        for index in declared {
-            for gap in expected..index {
-                self.errors.push(format!("TG_ACCOUNT_{gap}_API_ID: missing account, indexes must start at 1 with no gaps."));
-                for field in ["API_ID", "API_HASH", "PHONE_NUMBER", "SESSION_NAME"] {
-                    checking
-                        .0
-                        .insert(format!("TG_ACCOUNT_{gap}_{field}"), placeholder(field, gap));
-                }
-            }
-            expected = index.saturating_add(1);
+        for (dense, &index) in (1..).zip(&declared) {
             for field in ["API_ID", "API_HASH", "PHONE_NUMBER"] {
                 let key = format!("TG_ACCOUNT_{index}_{field}");
                 let value = self.values.get(&key).map_or("", |v| v.trim());
@@ -228,9 +289,13 @@ impl Report {
                     continue;
                 };
                 self.errors.push(format!("{key}: {problem}."));
-                checking.0.insert(key, placeholder(field, index));
+                checking.0.insert(
+                    format!("TG_ACCOUNT_{dense}_{field}"),
+                    placeholder(field, index),
+                );
             }
         }
+        moved
     }
 
     fn relationships(&mut self) {
@@ -383,7 +448,7 @@ impl Report {
         // Reuse the typed parsers. Remove invalid inputs from a private
         // diagnostic copy only. A partial configuration is never returned.
         let mut checking = Env(self.values.clone());
-        self.incomplete_accounts(&mut checking);
+        let moved = self.incomplete_accounts(&mut checking);
         let mut seen = BTreeSet::new();
         loop {
             match Config::parse(&checking, false, vec![]) {
@@ -413,7 +478,8 @@ impl Report {
                     if !seen.insert(name.clone()) {
                         return None;
                     }
-                    self.errors.push(format!("{name}: {reason}."));
+                    self.errors
+                        .push(format!("{}: {reason}.", written(&name, &moved)));
                     let old = checking.0.len();
                     for key in name.split(", ") {
                         checking.0.remove(key);

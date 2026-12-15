@@ -13,11 +13,20 @@ use std::{
 const MARKER: &str = ".telegram-archive-database.json";
 
 fn postgres(opts: &PgConnectOptions, name: &str, revision: &str) -> Value {
-    let host = opts
-        .get_socket()
-        .and_then(|s| s.to_str())
-        .unwrap_or_else(|| opts.get_host());
-    json!({"kind":"postgres","host":host,"port":opts.get_port(),"database":name,"revision":revision})
+    let socket = opts.get_socket().and_then(|s| s.to_str());
+    let host = socket.unwrap_or_else(|| opts.get_host());
+    let mut value = json!({"kind":"postgres","host":host,"port":opts.get_port(),"database":name,"revision":revision});
+    // Over TCP, `hostaddr` picks the address instead of resolving `host`.
+    // Add it only when set, so earlier markers stay comparable. The lossy
+    // URL is read for this one parameter and never stored.
+    if socket.is_none()
+        && let Some((_, addr)) = sqlx::ConnectOptions::to_url_lossy(opts)
+            .query_pairs()
+            .find(|(key, _)| key == "hostaddr")
+    {
+        value["hostaddr"] = Value::String(addr.into_owned());
+    }
+    value
 }
 
 fn sqlite(file: &Path, revision: &str) -> Result<Value> {
@@ -182,6 +191,10 @@ impl Database {
                 .strip_prefix("///")
                 .or_else(|| rest.strip_prefix("//"))
                 .unwrap_or(rest);
+            // A memory database is not the file it names: nothing to compare.
+            if crate::connect::sqlite_in_memory(target) {
+                return Ok(None);
+            }
             let opts = target
                 .parse::<SqliteConnectOptions>()
                 .map_err(|_| Error::InvalidUrl)?;
@@ -327,5 +340,56 @@ mod tests {
             Some(false)
         );
         assert_eq!(fs::read_to_string(file).unwrap(), identity.to_string());
+    }
+
+    #[test]
+    fn identity_tells_addresses_and_memory_targets_apart() {
+        let id = |url: &str| {
+            let opts = crate::postgres_options(url).unwrap();
+            postgres(&opts, "demo", HEAD)
+        };
+        let base = "postgresql://synthetic:private@db.invalid:5432/demo";
+        let first = id(&format!("{base}?hostaddr=192.0.2.1"));
+        assert_ne!(first, id(&format!("{base}?hostaddr=192.0.2.2")));
+        assert_ne!(first, id(base));
+        assert!(!first.to_string().contains("private"));
+        // Control: without hostaddr the identity keeps its earlier shape, so
+        // markers written before stay comparable.
+        assert_eq!(
+            id(base),
+            json!({"kind":"postgres","host":"db.invalid","port":5432,"database":"demo","revision":HEAD})
+        );
+        // A Unix socket still decides the route when it is set.
+        let socket = id("postgresql://synthetic@/demo?host=%2Ftmp%2Fpg&hostaddr=192.0.2.1");
+        assert_eq!(socket["host"], "/tmp/pg");
+        assert!(socket.get("hostaddr").is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("archive.db");
+        fs::write(&file, b"archive").unwrap();
+        fs::write(
+            dir.path().join(MARKER),
+            sqlite(&file, HEAD).unwrap().to_string(),
+        )
+        .unwrap();
+        let cfg = |url: String| {
+            ta_config::Config::from_map([
+                ("BACKUP_PATH", dir.path().to_str().unwrap().to_owned()),
+                ("DATABASE_URL", url),
+            ])
+            .unwrap()
+        };
+        let disk = format!("sqlite:///{}", file.display());
+        assert_eq!(
+            Database::configured_backup_matches(&cfg(disk.clone())).unwrap(),
+            cfg!(unix).then_some(true)
+        );
+        for memory in ["?mode=memory", "?mode=memory&cache=private"] {
+            assert_eq!(
+                Database::configured_backup_matches(&cfg(format!("{disk}{memory}"))).unwrap(),
+                None,
+                "{memory}"
+            );
+        }
     }
 }

@@ -101,7 +101,7 @@ impl Field {
     }
 
     pub fn next(self, from: u32) -> Option<u32> {
-        let bits = self.bits >> from;
+        let bits = self.bits.checked_shr(from)?;
         (bits != 0).then(|| from + bits.trailing_zeros())
     }
 }
@@ -149,4 +149,21 @@ fn decimal(c: char) -> Option<u32> {
         start -= 1;
     }
     Some((c as u32 - start) % 10)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Field;
+
+    #[test]
+    fn next_past_the_last_bit_is_none() {
+        let minute = Field::parse("*", "minute", 0, 59, &[]).unwrap();
+        assert_eq!(minute.next(59), Some(59));
+        assert_eq!(minute.next(63), None);
+        assert_eq!(minute.next(64), None);
+        assert_eq!(minute.next(u32::MAX), None);
+        let one = Field::parse("5", "minute", 0, 59, &[]).unwrap();
+        assert_eq!(one.next(0), Some(5));
+        assert_eq!(one.next(6), None);
+    }
 }
