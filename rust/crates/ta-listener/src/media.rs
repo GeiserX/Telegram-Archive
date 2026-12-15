@@ -2,10 +2,7 @@
 use crate::{Listener, wire::Message};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::path::{Path, PathBuf};
 use ta_backup::{Client, Document};
 use ta_telegram::{Download, tl::enums as e};
 use tokio::fs;
@@ -201,12 +198,9 @@ impl Attachment {
             .await
             .ok()?
         };
-        tokio::time::timeout(
-            Duration::from_secs(cfg.download_timeout_seconds.max(1) as u64),
-            transfer,
-        )
-        .await
-        .ok()?
+        // A live download has no time limit. DOWNLOAD_TIMEOUT_SECONDS applies
+        // to the backup only, as in 9.x, whose listener downloads without one.
+        transfer.await
     }
 }
 

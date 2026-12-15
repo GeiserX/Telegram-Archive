@@ -1301,3 +1301,65 @@ async fn short_cached_file_is_downloaded_again_and_repaired() {
         assert_eq!(std::fs::read(&short).unwrap(), [1, 2, 3], "linked {linked}");
     }
 }
+
+// A client whose download outlasts a one-second DOWNLOAD_TIMEOUT_SECONDS.
+struct SlowDownload;
+impl Client for SlowDownload {
+    async fn dialogs(&mut self, _: bool) -> Result<Vec<User>> {
+        panic!()
+    }
+    async fn history(&mut self, _: i64, _: i64) -> Result<()> {
+        panic!()
+    }
+    fn history_observed_at(&self) -> chrono::NaiveDateTime {
+        unreachable!("a listener never returns history rows")
+    }
+    async fn next_message(&mut self) -> Result<Option<Message>> {
+        panic!()
+    }
+    async fn pinned(&mut self, _: i64, _: usize) -> Result<Vec<i64>> {
+        panic!()
+    }
+    async fn folders(&mut self) -> Result<Vec<Folder>> {
+        panic!()
+    }
+    async fn download(&mut self, _: i64, _: i64, doc: &Document) -> Result<Vec<u8>> {
+        assert_eq!(doc.id, 12345);
+        // Move the clock past the configured limit while the transfer runs.
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        tokio::time::resume();
+        Ok(vec![1, 2, 3])
+    }
+}
+
+// DOWNLOAD_TIMEOUT_SECONDS limits the backup only. A live download has no
+// time limit, as in 9.x.
+#[tokio::test]
+async fn a_live_download_has_no_time_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(&[
+        ("BACKUP_PATH", root.path().to_str().unwrap()),
+        ("DOWNLOAD_TIMEOUT_SECONDS", "1"),
+    ]);
+    let (mut listener, pool) = setup(&cfg).await;
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![new(doc(12345))])]),
+        acks: 0,
+        fail_ack: false,
+    };
+    assert!(
+        listener
+            .drive(&mut feed, &mut SlowDownload, pending())
+            .await
+            .is_err()
+    );
+    let paths: Vec<String> = sqlx::query_scalar(
+        "SELECT file_path FROM media WHERE chat_id=7 AND downloaded=1 AND file_size=3",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), [1, 2, 3]);
+}
