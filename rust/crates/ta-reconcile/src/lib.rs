@@ -213,6 +213,7 @@ async fn sync_batch(
             return Ok(BatchStatus::Continue);
         }
     };
+    let observed = now();
     let mut batch = wire::batch(peer, ids, &reply);
     if !batch.deleted.is_empty() {
         match source.confirm(peer, &batch.deleted).await {
@@ -234,6 +235,7 @@ async fn sync_batch(
                 peer.id.bot_api_dialog_id_unchecked(),
                 batch,
                 cfg.listener.deletion_mode,
+                observed,
                 changes,
             )
             .await?;

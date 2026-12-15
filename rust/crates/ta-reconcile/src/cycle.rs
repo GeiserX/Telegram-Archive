@@ -120,8 +120,9 @@ impl<'a> Cycle<'a> {
                     })
                 }
             };
+            let observed = now();
             match response {
-                Ok(updates) => store.refresh(chat, updates).await?,
+                Ok(updates) => store.refresh(chat, updates, observed).await?,
                 Err(Error::Flood { seconds, .. }) => {
                     self.progress.partial.insert(chat, skip + index * 100);
                     self.floods += 1;
