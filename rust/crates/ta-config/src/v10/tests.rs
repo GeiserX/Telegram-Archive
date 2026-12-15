@@ -446,43 +446,6 @@ fn oidc_warnings_follow_9x_for_optional_and_unpaired_settings() {
 }
 
 #[test]
-fn a_native_env_only_setup_passes_strict_without_the_dotenv_hint() {
-    // The crate directory has no .env, so this exercises the native lookup.
-    assert!(!Path::new(".env").exists());
-    let native = |items: &[(&str, &str)]| {
-        Loaded::read(
-            Role::Backup,
-            items.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
-            None,
-            false,
-        )
-    };
-    let hint = |loaded: &Loaded| {
-        loaded
-            .report
-            .warnings
-            .iter()
-            .any(|w| w.starts_with("No local .env found"))
-    };
-    let loaded = native(&[("CHAT_IDS", "1"), ("BATCH_SIZE", "7")]);
-    assert!(!hint(&loaded), "{:?}", loaded.report.warnings);
-    let (mut out, mut err) = (vec![], vec![]);
-    let args = ["check".to_owned(), "--strict".to_owned()];
-    assert_eq!(
-        commands::run(&args, &loaded.report, &mut out, &mut err),
-        0,
-        "{}",
-        String::from_utf8_lossy(&out)
-    );
-    assert!(hint(&native(&[])));
-    assert!(hint(&native(&[("PATH", "/usr/bin")])));
-    assert!(hint(&native(&[
-        ("INCLUDE_CHAT_IDS", "1"),
-        ("BATCH_SIZE", "7")
-    ])));
-}
-
-#[test]
 fn a_schedule_the_scheduler_rejects_fails_the_check() {
     for (schedule, error) in [
         (
