@@ -373,7 +373,7 @@ impl Tx {
         };
         let message = item.message.id;
         let (file, missing, observed) = match &item.download {
-            Download::Stored(file) => (Some(file), None, 1_i32),
+            Download::Stored(file) | Download::Kept(file) => (Some(file), None, 1_i32),
             Download::Pending(path) => (None, path.as_ref().and_then(|p| p.still_missing()), 1),
             Download::Deferred => (None, None, 0),
         };
@@ -433,7 +433,11 @@ impl Tx {
                 }
             }
         };
-        let path = file
+        // A kept file stays as its row names it: path, name, hash and the
+        // download date are not rewritten.
+        let kept = matches!(item.download, Download::Kept(_));
+        let written = file.filter(|_| !kept);
+        let path = written
             .map(|f| f.path.to_str().ok_or(Error::Storage))
             .transpose()?;
         // Initial capture does not spend a pending-pass attempt. A failed
@@ -463,9 +467,9 @@ impl Tx {
             WHERE media.chat_id=excluded.chat_id AND media.message_id=excluded.message_id
             AND (media.telegram_file_id=excluded.telegram_file_id OR NULLIF(media.telegram_file_id,'') IS NULL
                  OR (media.type='webpage' AND excluded.type='webpage'))",
-            a,id,chat,message,kind,path,file.map(|f|f.name.as_str()).or(media.name.as_deref()),
-            file.map(|f|f.size).or(media.size),&media.mime,file.map(|f|&f.hash),i32::from(file.is_some()),
-            file.map(|_|Stamp(now)),Stamp(now),file_id,media.width,media.height,media.duration,media.skip_reason,missing,observed);
+            a,id,chat,message,kind,path,written.map(|f|f.name.as_str()).or(media.name.as_deref().filter(|_|!kept)),
+            file.map(|f|f.size).or(media.size),&media.mime,written.map(|f|&f.hash),i32::from(file.is_some()),
+            written.map(|_|Stamp(now)),Stamp(now),file_id,media.width,media.height,media.duration,media.skip_reason,missing,observed);
         if affected != 1 {
             return Err(Error::Database);
         }
@@ -1118,19 +1122,30 @@ impl Archive {
         message: i64,
         file: i64,
         size: u64,
-    ) -> Result<Option<(String, Option<String>)>> {
-        type Row = (Option<String>, Option<String>, Option<String>, Option<i64>);
+    ) -> Result<Option<(String, Option<String>, bool)>> {
+        type Row = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            i32,
+        );
         let mut tx = Tx::begin(&self.db).await?;
         let row: Option<Row> = rows!(&mut tx, fetch_optional,
-            "SELECT telegram_file_id,file_path,content_hash,file_size FROM media
+            "SELECT telegram_file_id,file_path,content_hash,file_size,COALESCE(downloaded,0) FROM media
              WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 ORDER BY downloaded DESC,id LIMIT 1",
             self.account,chat,message);
         tx.commit().await?;
-        Ok(match row {
-            Some((Some(id), Some(path), hash, recorded)) if id == file.to_string() => {
-                let whole = recorded.and_then(|r| u64::try_from(r).ok()) == Some(size);
-                Some((path, hash.filter(|_| whole)))
-            }
+        let Some((id, Some(path), hash, recorded, downloaded)) = row else {
+            return Ok(None);
+        };
+        let whole = recorded.and_then(|r| u64::try_from(r).ok()) == Some(size);
+        let hash = hash.filter(|_| whole);
+        Ok(match id.filter(|id| !id.is_empty()) {
+            Some(id) if id == file.to_string() => Some((path, hash, true)),
+            // A row from before file IDs were recorded names no file to
+            // compare. Its downloaded file can still be this one.
+            None if downloaded != 0 => Some((path, hash, false)),
             _ => None,
         })
     }

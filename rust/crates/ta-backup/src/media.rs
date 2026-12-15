@@ -14,6 +14,9 @@ pub(super) enum Download {
     Deferred,
     Pending(Option<Missing>),
     Stored(FileRecord),
+    // The file of a row from before file IDs were recorded, kept as the
+    // row names it.
+    Kept(FileRecord),
 }
 
 pub(super) struct Missing {
@@ -345,6 +348,7 @@ struct Destination {
     name: String,
     shared: PathBuf,
     expected_hash: Option<String>,
+    adopted: bool,
 }
 
 impl Destination {
@@ -362,6 +366,7 @@ impl Destination {
         let mut path = folder.join(&name);
         let mut missing = None;
         let mut expected_hash = None;
+        let mut adopted = false;
         if let Some((stored, hash)) = prior {
             expected_hash = hash.filter(|h| !h.is_empty());
             let old = root.join(&stored);
@@ -383,6 +388,7 @@ impl Destination {
                             });
                         }
                         path = old;
+                        adopted = true;
                     }
                     Err(e) => return Err(e.into()),
                 }
@@ -400,6 +406,7 @@ impl Destination {
                 name,
                 shared,
                 expected_hash,
+                adopted,
             },
             missing,
         ))
@@ -409,17 +416,21 @@ impl Destination {
         self.expected_hash.as_deref().is_none_or(|h| h == hash)
     }
 
-    fn existing(&self, size: u64) -> Result<Option<FileRecord>> {
+    fn whole(&self, size: u64) -> Result<Option<FileRecord>> {
         let root = self.shared.parent().ok_or(Error::Storage)?;
-        if let Some((hash, size)) = inspect(&self.path, root, size)?
-            && self.accepts(&hash)
-        {
-            return Ok(Some(FileRecord {
+        Ok(inspect(&self.path, root, size)?
+            .filter(|(hash, _)| self.accepts(hash))
+            .map(|(hash, size)| FileRecord {
                 path: self.path.clone(),
                 name: self.name.clone(),
                 size,
                 hash,
-            }));
+            }))
+    }
+
+    fn existing(&self, size: u64) -> Result<Option<FileRecord>> {
+        if let Some(file) = self.whole(size)? {
+            return Ok(Some(file));
         }
         let mut folders = Vec::new();
         for entry in fs::read_dir(&self.shared)? {
@@ -513,17 +524,33 @@ impl Archive {
         let root = self.media.clone();
         let size = doc.size;
         let setup = tokio::task::spawn_blocking(move || {
-            let (dest, missing) = Destination::prepare(&root, chat, name, prior)?;
+            let (dest, missing) = match prior {
+                // A row from before file IDs were recorded is reused only
+                // as it stands: its own file, present and whole.
+                Some((stored, hash, false)) => {
+                    let legacy =
+                        Destination::prepare(&root, chat, name.clone(), Some((stored, hash)))?;
+                    if let (dest, None) = &legacy
+                        && dest.adopted
+                        && let Some(file) = dest.whole(size)?
+                    {
+                        return Ok((legacy.0, Ok(Some(file)), None, true));
+                    }
+                    Destination::prepare(&root, chat, name, None)?
+                }
+                prior => Destination::prepare(&root, chat, name, prior.map(|(p, h, _)| (p, h)))?,
+            };
             // A failed reuse must keep the evidence that the old file is gone.
             let existing = dest.existing(size);
-            Ok::<_, Error>((dest, existing, missing))
+            Ok::<_, Error>((dest, existing, missing, false))
         })
         .await
         .map_err(|_| Error::Storage)?;
-        let Ok((dest, existing, missing)) = setup else {
+        let Ok((dest, existing, missing, kept)) = setup else {
             return Ok(Download::Pending(None));
         };
         match existing {
+            Ok(Some(file)) if kept => return Ok(Download::Kept(file)),
             Ok(Some(file)) => return Ok(Download::Stored(file)),
             Ok(None) => {}
             Err(_) => return Ok(Download::Pending(missing)),
