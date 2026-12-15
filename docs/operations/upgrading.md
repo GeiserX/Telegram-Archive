@@ -84,7 +84,9 @@ Check that links resolve inside the copy and compare sample file hashes. A messa
 
 Use the 10.0.0 Compose file in the new project directory. Keep a separate project name, a separate data directory and a separate PostgreSQL database. Pin both image names to `10.0.0`. A project name alone cannot isolate absolute bind mounts or an explicitly named volume.
 
-Generate a preview from the old settings in a private terminal. With a native install, use `telegram-archive --env-file PATH config migrate`. With Compose, place the old settings in the new project’s `.env` and run the following before starting any service.
+Generate a preview from the old settings in a private terminal. With a native install, use `telegram-archive --env-file PATH config migrate`. With Compose, place the old settings in the new project’s `.env`. If you set a custom `SESSION_NAME` in `telegram.env`, move that line to `.env` before running `config migrate` or starting the backup. Otherwise Compose overrides it with `telegram_backup`, so the preview cannot recover the old name and the backup looks for the wrong login.
+
+Run the preview before starting any service.
 
 ```bash
 docker compose run --rm --no-deps telegram-backup config migrate
@@ -155,7 +157,7 @@ Confirm that the next scheduled backup succeeds for every account. The heartbeat
 1. Disable the 10.0 restarts. Stop capture, maintenance jobs and the viewer. Set the changed copy aside. Writes made since the snapshot need separate reconciliation.
 2. Return to the stopped 9.x installation, or restore the recovery point into clean paths. Restore the recorded images, startup commands, settings, permissions and mounts. Mount the Telethon session files on the backup only. In the restored 9.14.2 Compose file, replace the viewer’s `./data:/data` mount with `./data/backups:/data/backups`. Keep SQLite writable and preserve any separate media and database mounts. Set `SESSION_DIR: /tmp/session` in the viewer service only and keep its `/tmp` tmpfs. Check that no viewer mount includes the backup’s session directory before starting either service. Never put the 10.0 database, sidecar files, media or session stores over the recovery point.
 3. Before starting either service, update the restored environment with the current credentials, including `VIEWER_PASSWORD`, and any other settings you want to keep. Use the 9.x names and formats. Leave revoked credentials disabled. `config check --for 9` reports differences without editing files.
-4. From the restored Compose directory, run the rollback script from your 10.0 checkout. Keep all other viewer instances and backup jobs stopped. For PostgreSQL, keep the database server running.
+4. From the restored Compose directory, run the rollback script from your 10.0 checkout. The script needs `python3` on the host to read the viewer image from the Compose configuration. Keep all other viewer instances and backup jobs stopped. For PostgreSQL, keep the database server running.
 
     ```sh
     # For custom Compose names, append --viewer-service NAME or --backup-service NAME, or both.
