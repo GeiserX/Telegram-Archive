@@ -44,7 +44,7 @@ Start on [9.14.2](#python-releases-before-100). Until you are ready, pin both im
 
 #### 1. Stop 9.x and verify a backup { #record-100 }
 
-**Stop 9.x by hand.** No released 9.x, up to 9.14.2, takes a session lock, so 10.0 cannot detect a running 9.x. For one release, 10.0 also refuses to start while another process holds the old `.tg-archive.lock`. Never run 9.x on the original and 10.0 on a copy at the same time, because Telegram can invalidate the shared login.
+**Stop 9.x by hand.** No released 9.x, up to 9.14.2, takes a session lock, so 10.0 cannot detect a running 9.x. 10.0 also refuses to start while another process holds `.tg-archive.lock`, the same lock file 9.x development builds take. Never run 9.x on the original and 10.0 on a copy at the same time, because Telegram can invalidate the shared login.
 
 10.0 takes a session lock. If the file system cannot lock files, 10.0 prints a warning and runs without the lock. Then nothing stops a second client, so make sure only one runs.
 
