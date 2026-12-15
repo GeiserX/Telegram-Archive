@@ -98,6 +98,9 @@ class TestOpsWiring:
         # an explicit pass-through entry.
         viewer = "\n".join(line for line in viewer.splitlines() if not line.lstrip().startswith("#"))
         assert "env_file:" not in viewer
+        assert "      <<: *viewer-defaults" in viewer.splitlines()
+        shared = compose.split("x-viewer-defaults: &viewer-defaults", 1)[1].split("\n\n", 1)[0]
+        viewer_keys = {line.strip().partition(":")[0] for line in (shared + "\n" + viewer).splitlines()}
         for var in (
             "DISPLAY_CHAT_IDS",
             "CORS_ORIGINS",
@@ -110,7 +113,7 @@ class TestOpsWiring:
             "AUTH_PROXY_ADMIN_USERS",
             "AUTH_PROXY_DEFAULT_ACCESS",
         ):
-            assert f"      {var}:" in viewer.splitlines(), f"viewer allowlist missing {var}"
+            assert var in viewer_keys, f"viewer allowlist missing {var}"
 
     def test_compose_points_realtime_pushes_at_the_viewer_service(self):
         """The in-container localhost:8080 default only fits bare metal; on

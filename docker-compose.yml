@@ -15,28 +15,38 @@
 # Read database settings from the same Compose project environment for both
 # services, including shell overrides, --env-file and legacy SQLite aliases.
 x-database: &database
+  # Leave absent legacy aliases unset. Even an empty value triggers a migration warning.
   DATABASE_DIR:
   DATABASE_PATH:
   DATABASE_TIMEOUT:
   DATABASE_URL: ${DATABASE_URL:-}
-  DATABASE_URL_FILE:
+  DATABASE_URL_FILE: ${DATABASE_URL_FILE:-}
   DB_ECHO:
   DB_PATH: ${DB_PATH:-/data/backups/telegram_backup.db}
   DB_TYPE: ${DB_TYPE:-sqlite}
   POSTGRES_DB: ${POSTGRES_DB:-telegram_backup}
   POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
-  POSTGRES_PASSWORD_FILE:
+  POSTGRES_PASSWORD_FILE: ${POSTGRES_PASSWORD_FILE:-}
   POSTGRES_PORT: ${POSTGRES_PORT:-5432}
   POSTGRES_USER: ${POSTGRES_USER:-telegram}
 
-# The optional viewer shares the archive and limits, but has its own login
+# The optional viewer shares the archive and viewer defaults, but has its own login
 # and chat list. Keep the main viewer's authentication settings out of here.
 x-viewer-defaults: &viewer-defaults
   <<: *database
   AUTH_SESSION_DAYS: ${AUTH_SESSION_DAYS:-30}
+  CORS_ORIGINS: ${CORS_ORIGINS:-*}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
   MAX_WS_CONNECTIONS: ${MAX_WS_CONNECTIONS:-200}
   MAX_WS_SUBSCRIPTIONS_PER_CONNECTION: ${MAX_WS_SUBSCRIPTIONS_PER_CONNECTION:-16}
+  PUSH_NOTIFICATIONS: ${PUSH_NOTIFICATIONS:-basic}
+  SECURE_COOKIES:
+  SHOW_STATS: ${SHOW_STATS:-true}
+  STATS_CALCULATION_HOUR: ${STATS_CALCULATION_HOUR:-3}
+  TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
+  VAPID_CONTACT: ${VAPID_CONTACT:-mailto:admin@example.com}
+  VIEWER_TIMEZONE: ${VIEWER_TIMEZONE:-Europe/Madrid}
 
 x-hardening: &hardening
   restart: unless-stopped
@@ -103,7 +113,7 @@ services:
       SYNC_DELETIONS_EDITS_OLDER_PER_RUN: ${SYNC_DELETIONS_EDITS_OLDER_PER_RUN:-0}
       VERIFY_MEDIA: ${VERIFY_MEDIA:-false}
       INTERNAL_PUSH_SECRET: ${INTERNAL_PUSH_SECRET:-}
-      INTERNAL_PUSH_SECRET_FILE:
+      INTERNAL_PUSH_SECRET_FILE: ${INTERNAL_PUSH_SECRET_FILE:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       LOG_CHAT_TITLES: ${LOG_CHAT_TITLES:-false}
       VIEWER_HOST: ${VIEWER_HOST:-telegram-viewer}
@@ -147,19 +157,17 @@ services:
       VIEWER_PORT: "8000"
       SESSION_DIR: /tmp/session
       # Generated from the viewer rows in telegram-archive config docs.
-      ALLOW_ANONYMOUS_VIEWER:
+      ALLOW_ANONYMOUS_VIEWER: ${ALLOW_ANONYMOUS_VIEWER:-false}
       AUTH_PROXY_ADMIN_USERS:
-      AUTH_PROXY_DEFAULT_ACCESS:
+      AUTH_PROXY_DEFAULT_ACCESS: ${AUTH_PROXY_DEFAULT_ACCESS:-none}
       AUTH_PROXY_HEADER:
-      CORS_ORIGINS:
       DISPLAY_CHAT_IDS:
       DISPLAY_CHAT_IDS_FILE:
       ENABLE_NOTIFICATIONS:
       HEALTHCHECK_URL:
       INTERNAL_PUSH_SECRET:
-      INTERNAL_PUSH_SECRET_FILE:
+      INTERNAL_PUSH_SECRET_FILE: ${INTERNAL_PUSH_SECRET_FILE:-}
       LOG_FORMAT:
-      LOG_LEVEL:
       MEDIA_MAX_DOWNLOAD_ATTEMPTS:
       MEDIA_OPEN_CMD:
       MEDIA_OPEN_PATH_CMD:
@@ -167,26 +175,20 @@ services:
       OIDC_CLIENT_ID:
       OIDC_CLIENT_SECRET:
       OIDC_CLIENT_SECRET_FILE:
-      OIDC_DEFAULT_ACCESS:
+      OIDC_DEFAULT_ACCESS: ${OIDC_DEFAULT_ACCESS:-none}
       OIDC_ISSUER:
       OIDC_REDIRECT_URI:
-      OIDC_SCOPES:
-      OIDC_USERNAME_CLAIM:
+      OIDC_SCOPES: ${OIDC_SCOPES:-openid email profile}
+      OIDC_USERNAME_CLAIM: ${OIDC_USERNAME_CLAIM:-email}
       OIDC_USER_MAP:
-      PUSH_NOTIFICATIONS:
-      SECURE_COOKIES:
-      SHOW_STATS:
-      STATS_CALCULATION_HOUR:
       THUMBNAIL_CACHE_DIR:
-      TRANSCRIPTION_ASK_MAX_OPEN:
-      TRANSCRIPTION_ASK_RATE_LIMIT:
-      TRANSCRIPTION_ENABLED:
+      TRANSCRIPTION_ASK_MAX_OPEN: ${TRANSCRIPTION_ASK_MAX_OPEN:-50}
+      TRANSCRIPTION_ASK_RATE_LIMIT: ${TRANSCRIPTION_ASK_RATE_LIMIT:-30}
+      TRANSCRIPTION_ENABLED: ${TRANSCRIPTION_ENABLED:-true}
       TRANSCRIPTION_URL:
       TRANSCRIPTION_WEBHOOK_SECRET:
       TRANSCRIPTION_WEBHOOK_SECRET_FILE:
-      TRUST_PROXY_HEADERS:
       TZ:
-      VAPID_CONTACT:
       VAPID_PRIVATE_KEY:
       VAPID_PRIVATE_KEY_FILE:
       VAPID_PUBLIC_KEY:
@@ -194,7 +196,6 @@ services:
       VIEWER_DEFAULT_THEME:
       VIEWER_PASSWORD:
       VIEWER_PASSWORD_FILE:
-      VIEWER_TIMEZONE:
       VIEWER_USERNAME:
     tmpfs:
       - /tmp
@@ -241,9 +242,6 @@ services:
   #     - "127.0.0.1:8001:8000"
   #   environment:
   #     <<: *viewer-defaults
-  #     CORS_ORIGINS:
-  #     SECURE_COOKIES:
-  #     TRUST_PROXY_HEADERS:
   #     BACKUP_PATH: /data/backups
   #     VIEWER_HOST: 0.0.0.0
   #     VIEWER_PORT: "8000"
@@ -295,8 +293,7 @@ services:
   #   DB_TYPE=postgresql
   #   POSTGRES_HOST=postgres
   #   POSTGRES_PASSWORD=...   (or POSTGRES_PASSWORD_FILE, see secrets below)
-  # The postgres_data volume is the one 9.x used, so an existing database
-  # stays where it is.
+  # Reuse the 9.x postgres_data volume by keeping the same project directory or -p name.
   #
   # postgres:
   #   image: postgres:18-alpine
