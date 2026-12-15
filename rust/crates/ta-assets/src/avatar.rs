@@ -81,6 +81,18 @@ impl Avatar {
         }
     }
 
+    // A failed avatar never stops the capture. Report it, as 9.x does.
+    async fn save<F: Future<Output = Rpc<FileOutcome>>>(
+        &self,
+        root: &Path,
+        chat: i64,
+        save: impl Fn(Download, PathBuf) -> F,
+    ) {
+        if let Err(e) = self.download(root, chat, save).await {
+            eprintln!("Could not download an avatar: {e}");
+        }
+    }
+
     async fn download<F: Future<Output = Rpc<FileOutcome>>>(
         &self,
         root: &Path,
@@ -149,9 +161,7 @@ impl Capture<'_> {
         if self.scope.should_backup_chat(chat, avatar.kind)
             && self.record(chat, avatar.photo, None).await?
         {
-            let _ = avatar
-                .download(&self.scope.base.media_path, chat, save)
-                .await;
+            avatar.save(&self.scope.base.media_path, chat, save).await;
         }
         Ok(())
     }
@@ -255,9 +265,7 @@ impl Capture<'_> {
                 && self.record(chat, avatar.photo, Some(meta)).await?
                 && download
             {
-                let _ = avatar
-                    .download(&self.scope.base.media_path, chat, save)
-                    .await;
+                avatar.save(&self.scope.base.media_path, chat, save).await;
             }
             break;
         }
