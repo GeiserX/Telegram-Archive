@@ -114,7 +114,7 @@ flowchart TB
     WEB <--> BR
 ```
 
-- The two native images, `drumsergio/archive-tg` for the backup and `drumsergio/archive-tg-viewer`, share one version number, run on amd64 and arm64, and run as user id 1000. The old names `drumsergio/telegram-archive` and `drumsergio/telegram-archive-viewer` receive the same digests through 10.x.
+- The two native images, `drumsergio/archive-tg` for the backup and `drumsergio/archive-tg-viewer`, share one version number, run on amd64 and arm64, and run as user id 1000.
 - The [listener](configuration/listener.md) saves new messages, edits and reactions as they happen. A full backup runs when the container starts, then on a cron [schedule](configuration/schedule.md), once a day by default, to fetch what the listener could not see.
 - The archive is [SQLite by default, or PostgreSQL](configuration/database.md). Keep a [recovery copy](operations/backup-and-restore.md) before [upgrading](operations/upgrading.md).
 

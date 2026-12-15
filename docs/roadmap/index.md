@@ -1,6 +1,6 @@
 # Roadmap
 
-This page lists what TG Archive does not do yet, written as what you will get once it lands. Entries have no dates and no target versions, and none is promised for a particular release. Some entries are partly built; those say what works today. The last section lists roadmap items that shipped in recent releases, and the [changelog](https://github.com/GeiserX/TG-Archive/blob/main/docs/CHANGELOG.md) has everything else.
+This page lists what Archive-TG does not do yet, written as what you will get once it lands. Entries have no dates and no target versions, and none is promised for a particular release. Some entries are partly built; those say what works today. The last section lists roadmap items that shipped in recent releases, and the [changelog](https://github.com/GeiserX/Archive-TG/blob/main/docs/CHANGELOG.md) has everything else.
 
 ## Security
 
@@ -42,7 +42,7 @@ This page lists what TG Archive does not do yet, written as what you will get on
 - **Webhooks for new messages.** The [event webhook](../configuration/event-webhook.md) can fire on new messages, not only on edits and deletions. Today new messages reach only Web Push and open viewer pages.
 - **API tokens for scripts.** Scripts call the viewer's HTTP API with an API token, and the `/docs` page renders. Today a script logs in the way the browser does and sends the session cookie, as the [HTTP API](../reference/api.md) page shows, and the `/docs` and `/redoc` pages render blank.
 - **PDF export.** Export a chat as a PDF. Today [export](../viewer/using-the-viewer.md#export-a-chat) writes JSON, or HTML pages that open offline with their media.
-- **Import from other tools.** Import backups made by other Telegram backup tools. Today `telegram-archive import` reads Telegram Desktop exports, and two archives can be [merged](../operations/maintenance.md#merge-two-archives).
+- **Import from other tools.** Import backups made by other Telegram backup tools. Today `archive-tg import` reads Telegram Desktop exports, and two archives can be [merged](../operations/maintenance.md#merge-two-archives).
 - **Object storage for media.** Media is stored in S3-compatible object storage. Today it is stored on the local file system.
 
 ## Sign-in
@@ -56,7 +56,7 @@ This page lists what TG Archive does not do yet, written as what you will get on
 
 ## Suggest a feature
 
-Search the [open issues](https://github.com/GeiserX/TG-Archive/issues) first, then open a feature request if yours is not there. To build something yourself, read [Development](../development.md).
+Search the [open issues](https://github.com/GeiserX/Archive-TG/issues) first, then open a feature request if yours is not there. To build something yourself, read [Development](../development.md).
 
 ## Recently shipped
 

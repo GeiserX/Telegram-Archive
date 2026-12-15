@@ -1,6 +1,6 @@
 # ta-telegram
 
-Telegram Archive's account-scoped client for grammers 0.12. The caller provides a Tokio runtime with I/O and time enabled, interactive prompts, archive persistence and download paths. All archive reads use the ordinary account API. The crate does not use takeout.
+Archive-TG's account-scoped client for grammers 0.12. The caller provides a Tokio runtime with I/O and time enabled, interactive prompts, archive persistence and download paths. All archive reads use the ordinary account API. The crate does not use takeout.
 
 ## Account lifecycle
 
