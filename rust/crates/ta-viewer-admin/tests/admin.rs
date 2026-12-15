@@ -549,7 +549,7 @@ async fn end_all_reads_the_session_cookie_like_the_access_layer() {
             "{cookie}"
         );
         assert!(!set.contains_key("set-cookie"));
-        assert_eq!(sessions(&pool).await, ["current"], "{cookie}");
+        assert_eq!(sessions(&pool).await, stored(&["current"]), "{cookie}");
         let (set, response) = send(&app, "POST", END, "", &headers, 200).await;
         assert_eq!(
             response,
@@ -746,7 +746,7 @@ async fn account_changes_and_their_push_cleanup_commit_together() {
     call(&app, "DELETE", "viewers/1", Value::Null, 500).await;
     // Neither change committed without its push cleanup.
     assert_eq!(hash().await, Some(Some("fixture".into())));
-    assert_eq!(sessions(&pool).await, ["current"]);
+    assert_eq!(sessions(&pool).await, stored(&["current"]));
     assert_eq!(owners(&pool).await, ["reader"]);
     sqlx::query("DROP TRIGGER refuse_purge")
         .execute(&pool)
@@ -946,7 +946,7 @@ async fn revoking_or_deleting_a_renamed_link_removes_its_sessions_older_names() 
         .await;
         run(&pool, REFUSE_PURGE).await;
         call(&app, method, "tokens/1", body.clone(), 500).await;
-        assert_eq!(sessions(&pool).await, ["redeemed"]);
+        assert_eq!(sessions(&pool).await, stored(&["redeemed"]));
         assert_eq!(owners(&pool).await, ["token:old"]);
         run(&pool, "DROP TRIGGER refuse_purge").await;
         call(&app, method, "tokens/1", body, 200).await;
