@@ -1056,3 +1056,17 @@ fn settings_the_runtime_will_read_are_typed_here() {
         );
     }
 }
+
+#[test]
+fn the_viewer_time_zone_is_a_shared_setting() {
+    assert!(!registry::lookup("VIEWER_TIMEZONE").unwrap().viewer_only);
+    let loaded = read(Role::Backup, &[("VIEWER_TIMEZONE", "UTC")]);
+    assert_eq!(
+        loaded
+            .report
+            .values
+            .get("VIEWER_TIMEZONE")
+            .map(String::as_str),
+        Some("UTC")
+    );
+}

@@ -1030,8 +1030,7 @@ pub(super) static SETTINGS: &[Setting] = &[
         "VIEWER_TIMEZONE",
         Some("Europe/Madrid"),
         "Time zone for displayed times and the daily statistics run.",
-    )
-    .viewer(),
+    ),
     row(
         "VIEWER_USERNAME",
         Some(""),
