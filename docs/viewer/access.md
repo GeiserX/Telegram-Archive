@@ -188,41 +188,19 @@ You can run more than one viewer container against the same archive, for example
 - Ending sessions reaches every viewer, the other one within 60 seconds. Editing or deleting an account, revoking a token or [ending every session](#end-every-session) removes the sessions from the database and from the memory of the viewer you use. The other viewer checks each session it holds against the database again once that check is 60 seconds old. The next request after that fails, and the browser returns to the login. A browser there that only keeps a live connection open, with no requests, is closed by the sweep that runs every 900 seconds. If the database cannot be read, the viewer keeps the session and checks again 10 seconds later.
 - On SQLite the backup sends live events to one address, `VIEWER_HOST` and `VIEWER_PORT`. The second viewer gets none. An open chat there picks up new messages through its 3-second poll only, and it sends no notifications. On PostgreSQL both viewers receive every event.
 
-The shipped example publishes port 8001 on every interface. It has no database variables, no time zone and none of the hardening of the stock services. Use this service block under `services:` instead:
+Upgrade every viewer that shares the database together. A 9.x viewer cannot use the 10.0 session format.
 
-```yaml
-services:
-  telegram-channel-viewer:
-    image: drumsergio/telegram-archive-viewer:9.14.2
-    container_name: telegram-channel-viewer
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:8001:8000"
-    environment:
-      BACKUP_PATH: /data/backups
-      DATABASE_URL: ${DATABASE_URL:-}
-      DB_TYPE: ${DB_TYPE:-sqlite}
-      DATABASE_PATH: ${DATABASE_PATH:-}
-      DATABASE_DIR: ${DATABASE_DIR:-}
-      DB_PATH: ${DB_PATH:-/data/backups/telegram_backup.db}
-      DISPLAY_CHAT_IDS: "-1001234567890,-1009876543210"
-      VIEWER_USERNAME: public_viewer
-      VIEWER_PASSWORD: choose-another-long-password
-      VIEWER_TIMEZONE: ${VIEWER_TIMEZONE:-Europe/Madrid}
-    volumes:
-      - ./data/backups:/data/backups
-    networks:
-      - telegram-network
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-```
+1. In the 10.0 Compose file, uncomment `telegram-channel-viewer` under `services`. Keep `drumsergio/telegram-archive-viewer:10.0.0`, the same tag as the main viewer. The example binds `127.0.0.1:8001:8000` and shares only `./data/backups`.
+2. Set `DISPLAY_CHAT_IDS` and `VIEWER_USERNAME`. Create a separate password file at `./secrets/channel_viewer_password` readable by UID 1000. Enable the top-level `secrets` block and its `channel_viewer_password` entry. Keep `VIEWER_PASSWORD_FILE` in the service.
+3. The example reads `.env`. Keep Telegram credentials in `telegram.env`. Remove any inherited `VIEWER_PASSWORD` before using the password file. For example, add `VIEWER_PASSWORD: ""` to the second viewer’s `environment` block. Keep its database settings identical to the main viewer’s. Copy any [extra database mount](../getting-started/docker.md#shared-settings) and grant access to any database secret it needs.
+4. After migration, check the settings and start the second viewer.
 
-For custom SQLite paths, copy the [extra database mount](../getting-started/docker.md#shared-settings) from the main viewer. With PostgreSQL, add the `POSTGRES_*` variables as well, the same as on `telegram-viewer`. Put a reverse proxy in front before you open the port to other machines. See [Exposing the viewer safely](exposing.md).
+    ```bash
+    docker compose run --rm --no-deps telegram-channel-viewer config check
+    docker compose up -d telegram-channel-viewer
+    ```
+
+Use a [reverse proxy](exposing.md) before exposing the second viewer to other machines.
 
 ## How visibility combines
 
