@@ -126,7 +126,11 @@ For an account without a usable login, configure only that account with an unuse
 
 #### 6. Start capture { #start-capture-100 }
 
-Review the cleanup settings first. Both `backup` and `schedule` can reorganize shared media. Run one backup.
+Review the cleanup settings first. Both `backup` and `schedule` can reorganize shared media.
+
+If your archive started before v4.0.5, you can run once with `VERIFY_MEDIA=true` to move old media files into their current folder.
+
+For the first backup, run the following command.
 
 ```bash
 docker compose run --rm telegram-backup backup
