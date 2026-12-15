@@ -526,15 +526,42 @@ async fn sender_badge_ignores_display_chat_ids() {
 #[tokio::test]
 async fn sender_badge_uses_account_grants_before_chat_refs() {
     let db = sqlite().await;
-    let viewer = router(&db).layer(Extension(Principal {
-        username: "viewer".into(),
-        role: "viewer".into(),
-        no_download: false,
-        scope: ChatScope::from_columns([], Some("[1,2]"), Some(r#"["sample-room"]"#), false),
-    }));
-    let page = read(&viewer, "?before_id=3&limit=1").await;
-    assert_eq!(page[0]["sender_account_id"], 2);
-    get(&viewer, "other-room/messages", 404).await;
+    for (accounts, refs, expected) in [
+        ("[1,2]", r#"["sample-room"]"#, json!(2)),
+        ("[1]", r#"["sample-room","other-room"]"#, Value::Null),
+    ] {
+        let viewer = router(&db).layer(Extension(Principal {
+            username: "viewer".into(),
+            role: "viewer".into(),
+            no_download: false,
+            scope: ChatScope::from_columns([], Some(accounts), Some(refs), false),
+        }));
+        let page = read(&viewer, "?before_id=3&limit=1").await;
+        assert_eq!(page[0]["sender_account_id"], expected);
+        get(&viewer, "other-room/messages", 404).await;
+    }
+}
+
+#[tokio::test]
+async fn sender_badge_resolves_duplicate_owners_before_masking() {
+    let db = sqlite().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::query("INSERT INTO accounts(id,telegram_user_id) VALUES(3,70)")
+        .execute(pool)
+        .await
+        .unwrap();
+    for (accounts, expected) in [("[1,2,3]", json!(3)), ("[1,2]", Value::Null)] {
+        let viewer = router(&db).layer(Extension(Principal {
+            username: "viewer".into(),
+            role: "viewer".into(),
+            no_download: false,
+            scope: ChatScope::from_columns([], Some(accounts), None, false),
+        }));
+        let page = read(&viewer, "?before_id=3&limit=1").await;
+        assert_eq!(page[0]["sender_account_id"], expected);
+    }
 }
 
 #[tokio::test]

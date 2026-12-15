@@ -50,8 +50,8 @@ pub(super) fn access(postgres: bool) -> String {
     };
     // Sender badges follow the account picker. A direct account grant wins,
     // otherwise only ref holders are visible. Display preferences do not apply.
-    // The archive has no uniqueness constraint on telegram_user_id. Follow
-    // account resolution's oldest-row rule before applying badge visibility.
+    // Match the timeline: 9.x kept the last owner (normally the highest id
+    // on SQLite), then masked it without falling back to another account.
     format!(
         "WITH {sets},
         entitled AS NOT MATERIALIZED (
@@ -61,7 +61,7 @@ pub(super) fn access(postgres: bool) -> String {
               AND ($4 IS NULL OR ref IN (SELECT * FROM refs_allowed))
         ),
         owners AS (
-            SELECT MIN(id) AS id, telegram_user_id FROM accounts
+            SELECT MAX(id) AS id, telegram_user_id FROM accounts
             WHERE telegram_user_id IS NOT NULL GROUP BY telegram_user_id
         ),
         senders AS (
