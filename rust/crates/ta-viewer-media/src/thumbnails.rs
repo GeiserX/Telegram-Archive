@@ -55,12 +55,7 @@ fn open_cache(
     media: &Path,
     configured: Option<&Path>,
 ) -> Option<(PathBuf, Option<tempfile::TempDir>)> {
-    let dir = configured
-        .map(|base| {
-            let scope = format!("{:x}", Sha256::digest(media.as_os_str().as_encoded_bytes()));
-            base.join(scope)
-        })
-        .unwrap_or_else(|| media.join(".thumbs"));
+    let dir = ta_export::media::thumbnail_cache_dir(media, configured);
     if std::fs::create_dir_all(&dir).is_ok()
         && let Ok(path) = dir.canonicalize()
         && (configured.is_some() || path.starts_with(media))
