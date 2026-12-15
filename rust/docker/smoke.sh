@@ -126,6 +126,27 @@ notice=$(expect_exit 2 run "$BACKUP" python -m scripts.detect_albums secret-valu
 [[ $notice == 'Unsupported Python command.'* && $notice != *secret-value* ]]
 notice=$(expect_exit 2 run "$VIEWER" uvicorn src.web.main:app --ssl-keyfile=/secret/value 2>&1)
 [[ $notice == *--ssl-keyfile* && $notice != */secret/value* ]]
+# A TLS request must never start a plain HTTP listener. Bound the run so an
+# accidental server start fails the check instead of hanging the job.
+refuse_transport() {
+    local option=$1 notice stdout
+    shift
+    stdout=$(mktemp)
+    notice=$(expect_exit 2 timeout 20s docker run --rm --network none --read-only --tmpfs /tmp \
+        -v "$data:/data" -e ALLOW_ANONYMOUS_VIEWER=true "$@" 2>&1 >"$stdout")
+    [[ ! -s $stdout ]]
+    rm -f "$stdout"
+    [[ $notice == *"$option"* && $notice != */secret/value* && $notice != *'Viewer listening'* ]]
+}
+for option in UVICORN_SSL_KEYFILE UVICORN_SSL_CERTFILE UVICORN_UDS; do
+    refuse_transport "$option" -e "$option=/secret/value" "$VIEWER" uvicorn src.web.main:app
+done
+refuse_transport UVICORN_SSL_CERTFILE -e UVICORN_SSL_KEYFILE=/secret/value -e UVICORN_SSL_CERTFILE=/secret/value \
+    "$VIEWER" uvicorn src.web.main:app
+refuse_transport --ssl-keyfile "$VIEWER" uvicorn src.web.main:app --ssl-keyfile /secret/value --ssl-certfile /secret/value
+# Empty settings are unused. A second line in a value is never a variable.
+refuse_transport UVICORN_UDS -e UVICORN_FD= -e $'UVICORN_UDS=/secret/value\nUVICORN_APP_DIR=/secret/value' \
+    "$VIEWER" uvicorn src.web.main:app
 for flag in --proxy-headers --no-proxy-headers --forwarded-allow-ips --workers --root-path; do
     notice=$(expect_exit 2 run "$VIEWER" uvicorn src.web.main:app "$flag" secret-value 2>&1)
     [[ $notice == *"$flag"* && $notice != *secret-value* && $notice != *$'\n'* ]]
