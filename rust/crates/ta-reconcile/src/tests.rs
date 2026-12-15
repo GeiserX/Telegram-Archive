@@ -806,3 +806,69 @@ async fn a_rejected_pin_write_does_not_block_later_chats() {
     .unwrap();
     assert_eq!(pinned, [(42, 2), (43, 1)]);
 }
+
+#[tokio::test]
+async fn reconciliation_keeps_a_newer_committed_reaction_receipt() {
+    let (db, p) = fixture().await;
+    let s = Synthetic::default();
+    // Live receipts newer than these reads: one in history, one as a stamp.
+    sqlx::raw_sql(
+        "INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,previous_count,observed_at,source)
+            VALUES(1,42,1,'paid',2,NULL,'2999-01-01 00:00:00.000000','listener');
+        INSERT INTO metadata(key,value) VALUES('reaction_observed_us:1:43:1','32503680000000000.500');
+        UPDATE messages SET date=CURRENT_TIMESTAMP WHERE chat_id=43;",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let mut stale = message(1, "before");
+    stale.reactions = Some(reactions(false, &[1]));
+    s.reply(vec![stale.into()]);
+    run(&store, &s, &config(), vec![42], false).await.unwrap();
+    s.updates.borrow_mut().push_back(Ok(t::Updates {
+        updates: vec![
+            t::UpdateMessageReactions {
+                peer: PeerId::user(43).unwrap().into(),
+                msg_id: 1,
+                top_msg_id: None,
+                saved_peer_id: None,
+                reactions: reactions(false, &[9]),
+            }
+            .into(),
+        ],
+        users: vec![],
+        chats: vec![],
+        date: 0,
+        seq: 0,
+    }
+    .into()));
+    let mut cfg = config();
+    cfg.sync_deletions_edits = false;
+    cfg.listener.reaction_resweep_days = 1.;
+    cfg.listener.reaction_resweep_batch_delay_seconds = 0.;
+    run(&store, &s, &cfg, vec![43], false).await.unwrap();
+    let kept: Vec<(i64, i32, i64)> = sqlx::query_as(
+        "SELECT chat_id,count,(SELECT COUNT(*) FROM reaction_history h WHERE h.account_id=1
+            AND h.chat_id=r.chat_id AND h.message_id=1)
+         FROM reactions r WHERE account_id=1 AND message_id=1 ORDER BY chat_id",
+    )
+    .fetch_all(&p)
+    .await
+    .unwrap();
+    assert_eq!(kept, [(42, 2, 1), (43, 2, 0)]);
+    // A read that changes nothing leaves its receipt for later live writes.
+    let other = Store::new(&db, 2, 20).await.unwrap();
+    for _ in 0..2 {
+        let mut same = message(1, "before");
+        same.reactions = Some(reactions(false, &[2]));
+        s.reply(vec![same.into()]);
+        run(&other, &s, &config(), vec![42], false).await.unwrap();
+    }
+    let stamp: String =
+        sqlx::query_scalar("SELECT value FROM metadata WHERE key='reaction_observed_us:2:42:1'")
+            .fetch_one(&p)
+            .await
+            .unwrap();
+    assert!(stamp.parse::<i64>().unwrap() > 1_700_000_000_000_000);
+}
