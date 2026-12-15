@@ -213,13 +213,18 @@ pub(crate) fn store_name_problem(joined: &str, windows: bool) -> Option<&'static
     if matches!(last, "" | "." | "..") {
         return Some(FILE_NAME);
     }
+    // Windows drops trailing dots and spaces from a name when it resolves a
+    // path, except in a verbatim `\\?\` path. A name that is all dots and
+    // spaces then resolves to the folder itself.
+    let trimmed = windows && !joined.starts_with(r"\\?\");
+    if trimmed && last.trim_end_matches(['.', ' ']).is_empty() {
+        return Some(FILE_NAME);
+    }
     // The process lock is `.tg-archive.lock` in the session folder. The store
     // of `x` and of `x.session` is `x`, so either spelling would put the store
     // on the lock file. Compare without case for case-insensitive file systems.
     let store = last.strip_suffix(".session").unwrap_or(last);
-    // Windows drops trailing dots and spaces from a name when it resolves a
-    // path, except in a verbatim `\\?\` path.
-    let store = if windows && !joined.starts_with(r"\\?\") {
+    let store = if trimmed {
         store.trim_end_matches(['.', ' '])
     } else {
         store
@@ -284,7 +289,7 @@ impl Config {
     /// Read the process environment on every call. Discover the nearest .env
     /// from the working directory once and create storage directories.
     pub fn from_env() -> Result<Self> {
-        if let Some(config) = v10::startup().and_then(v10::Loaded::config) {
+        if let Some(config) = Self::installed(v10::Role::Backup)? {
             config.ensure_directories()?;
             return Ok(config.clone());
         }
@@ -295,11 +300,23 @@ impl Config {
     /// Resolve process and dotenv settings without preparing capture directories.
     /// The viewer initializes only the storage its selected database needs.
     pub fn viewer_from_env() -> Result<Self> {
-        if let Some(config) = v10::startup().and_then(v10::Loaded::config) {
+        if let Some(config) = Self::installed(v10::Role::Viewer)? {
             return Ok(config.clone());
         }
         let (env, warnings) = Env::process()?;
         Self::parse(&env, false, warnings)
+    }
+
+    /// The installed snapshot. It holds one program's typed settings only,
+    /// so the other program gets an error instead of the wrong values.
+    fn installed(role: v10::Role) -> Result<Option<&'static Self>> {
+        match v10::startup() {
+            Some(loaded) if loaded.report.role != role => Err(ConfigError::invalid(
+                "configuration",
+                "the installed settings were loaded for the other program",
+            )),
+            loaded => Ok(loaded.and_then(v10::Loaded::config)),
+        }
     }
 
     /// Parse only the supplied values. Does not read dotenv or create directories.
@@ -820,6 +837,23 @@ mod store_name_tests {
         }
         let joined = super::join_same_drive(dir, "C:work").unwrap();
         assert_eq!(store_name_problem(&joined, true), None);
+    }
+
+    #[test]
+    fn a_name_windows_trims_to_nothing_is_refused() {
+        for (joined, problem) in [
+            (r"C:\data\session\...", Some(FILE_NAME)),
+            (r"C:\data\session\. .", Some(FILE_NAME)),
+            ("C:...", Some(FILE_NAME)),
+            // Control: these keep a name, and their store is `.store`.
+            (r"C:\data\session\.session", None),
+            (r"C:\data\session\..session", None),
+            // A verbatim path keeps trailing dots.
+            (r"\\?\C:\data\session\...", None),
+        ] {
+            assert_eq!(store_name_problem(joined, true), problem, "{joined}");
+        }
+        assert_eq!(store_name_problem("/data/session/...", false), None);
     }
 
     #[test]
