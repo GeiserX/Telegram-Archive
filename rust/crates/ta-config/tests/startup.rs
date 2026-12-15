@@ -202,8 +202,8 @@ fn an_installed_capture_snapshot_still_prepares_storage() {
         ta_config::v10::Loaded::read(ta_config::v10::Role::Backup, values.into(), None, true)
             .install()
             .unwrap();
-        // The viewer prepares only the storage its database needs.
-        Config::viewer_from_env().unwrap();
+        // A backup snapshot is never handed to the viewer.
+        assert!(Config::viewer_from_env().is_err());
         assert!(!archive.exists());
         let c = Config::from_env().unwrap();
         assert!(c.backup_path.is_dir() && c.session_dir.is_dir());
@@ -217,6 +217,39 @@ fn an_installed_capture_snapshot_still_prepares_storage() {
         .args([
             "--exact",
             "an_installed_capture_snapshot_still_prepares_storage",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn an_installed_viewer_snapshot_is_never_handed_to_the_backup() {
+    // A subprocess, because the snapshot is installed once per process.
+    if let Some(root) = std::env::var_os("TA_CONFIG_VIEWER_CHILD") {
+        let values = [(
+            "BACKUP_PATH".to_owned(),
+            Path::new(&root)
+                .join("archive")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        )];
+        ta_config::v10::Loaded::read(ta_config::v10::Role::Viewer, values.into(), None, true)
+            .install()
+            .unwrap();
+        assert!(Config::from_env().is_err());
+        // Control: the viewer gets its own snapshot.
+        Config::viewer_from_env().unwrap();
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env("TA_CONFIG_VIEWER_CHILD", root.path())
+        .args([
+            "--exact",
+            "an_installed_viewer_snapshot_is_never_handed_to_the_backup",
         ])
         .status()
         .unwrap();

@@ -309,11 +309,20 @@ mod tests {
                 Err(Error::InvalidUrl)
             ));
         }
-        // SQLx decodes the name first, so an encoded `:memory:` is memory too.
-        assert!(matches!(
-            read_stamp("sqlite:///%3Amemory%3A").await,
-            Err(Error::InvalidUrl)
-        ));
+        // SQLx reads only a raw `:memory:` as memory. An encoded one, or a
+        // name that only starts with it, is a file in the working folder,
+        // which the live connection opens: read that file.
+        for (name, file) in [
+            ("%3Amemory%3A", ":memory:"),
+            (":memory:&x.db", ":memory:&x.db"),
+        ] {
+            let result = read_stamp(&format!("sqlite:///{name}")).await;
+            assert!(
+                matches!(&result, Err(Error::OpenAt { target, .. })
+                    if std::path::Path::new(target).is_absolute() && target.ends_with(file)),
+                "{name}: {result:?}"
+            );
+        }
         // Control: a file that only ends in `:memory:` is still a file.
         if cfg!(unix) {
             let named = dir.path().join(":memory:");

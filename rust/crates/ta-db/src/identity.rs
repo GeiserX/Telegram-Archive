@@ -74,6 +74,10 @@ fn same(saved: &Value, actual: &Value) -> Option<bool> {
     Some(id(saved)? == id(actual)?)
 }
 
+fn marker_bytes(value: &Value) -> Result<Vec<u8>> {
+    Ok(value.to_string().into_bytes())
+}
+
 fn read(root: &Path) -> Option<Value> {
     let path = root.join(MARKER);
     if !path.symlink_metadata().ok()?.is_file() {
@@ -346,6 +350,17 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_the_reader_would_refuse_is_never_written() {
+        let marker = |host: &str| json!({"kind":"postgres","host":host,"port":5432,"database":"demo","revision":"044","hostaddr":"192.0.2.1"});
+        assert!(marker_bytes(&marker(&"h".repeat(17000))).is_err());
+        // Control: an ordinary host fits, and the reader takes back the bytes.
+        let dir = tempfile::tempdir().unwrap();
+        let ordinary = marker(&"h".repeat(128));
+        fs::write(dir.path().join(MARKER), marker_bytes(&ordinary).unwrap()).unwrap();
+        assert_eq!(read(dir.path()), Some(ordinary));
+    }
+
+    #[test]
     fn identity_tells_addresses_and_memory_targets_apart() {
         let id = |url: &str| {
             let opts = crate::postgres_options(url).unwrap();
@@ -372,6 +387,11 @@ mod tests {
                 .get("hostaddr")
                 .is_none()
         );
+        // A host with URL syntax in it must not break the lookup either.
+        let host =
+            id("postgresql://db.invalid/demo?host=bad%3Ahost&hostaddr=192.0.2.1&sslmode=disable");
+        assert_eq!(host["host"], "bad:host");
+        assert_eq!(host["hostaddr"], "192.0.2.1");
         // A Unix socket still decides the route when it is set.
         let socket = id("postgresql://synthetic@/demo?host=%2Ftmp%2Fpg&hostaddr=192.0.2.1");
         assert_eq!(socket["host"], "/tmp/pg");
@@ -404,5 +424,11 @@ mod tests {
                 "{memory}"
             );
         }
+        // An encoded `:memory:` is the file the live connection opens in the
+        // working folder, so it is compared: it is not this archive.
+        assert_eq!(
+            Database::configured_backup_matches(&cfg("sqlite:///%3Amemory%3A".into())).unwrap(),
+            Some(false)
+        );
     }
 }

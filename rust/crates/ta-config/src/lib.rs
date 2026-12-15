@@ -823,6 +823,23 @@ mod store_name_tests {
     }
 
     #[test]
+    fn a_name_windows_trims_to_nothing_is_refused() {
+        for (joined, problem) in [
+            (r"C:\data\session\...", Some(FILE_NAME)),
+            (r"C:\data\session\. .", Some(FILE_NAME)),
+            ("C:...", Some(FILE_NAME)),
+            // Control: these keep a name, and their store is `.store`.
+            (r"C:\data\session\.session", None),
+            (r"C:\data\session\..session", None),
+            // A verbatim path keeps trailing dots.
+            (r"\\?\C:\data\session\...", None),
+        ] {
+            assert_eq!(store_name_problem(joined, true), problem, "{joined}");
+        }
+        assert_eq!(store_name_problem("/data/session/...", false), None);
+    }
+
+    #[test]
     fn the_name_as_written_must_end_in_a_file_name() {
         for (name, windows, problem) in [
             (".", true, Some(FILE_NAME)),

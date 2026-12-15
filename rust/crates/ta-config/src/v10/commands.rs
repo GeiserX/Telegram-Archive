@@ -1052,6 +1052,11 @@ mod tests {
             out.contains("run `telegram-archive config check` again"),
             "{out}"
         );
+        // The hint cannot know the selected file, so it names the option.
+        assert!(
+            out.contains("again with the same `--env-file PATH` if you gave one"),
+            "{out}"
+        );
         // A passing check prints no retry hint.
         let (code, out, _) = call(&report(Role::Viewer, &[]), &["check", "--strict"]);
         assert_eq!(code, EXIT_OK);
