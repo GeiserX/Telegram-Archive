@@ -189,6 +189,11 @@ pub(crate) fn names_lock_file(name: &str) -> bool {
         .eq_ignore_ascii_case(".tg-archive.lock")
 }
 
+/// Resolve the archive root even for commands that run before full validation.
+pub fn backup_path(value: Option<&str>) -> Result<PathBuf> {
+    absolute(value.unwrap_or("/data/backups"))
+}
+
 fn absolute(path: impl AsRef<Path>) -> Result<PathBuf> {
     let mut out = PathBuf::new();
     for part in std::env::current_dir()?.join(path).components() {
@@ -276,7 +281,7 @@ impl Config {
             "" => None,
             v => Some(integer("TELEGRAM_API_ID", v)?),
         };
-        let backup_path = absolute(env.get("BACKUP_PATH").unwrap_or("/data/backups"))?;
+        let backup_path = backup_path(env.get("BACKUP_PATH"))?;
         let media = MediaConfig::parse(env, &mut warnings)?;
         let batch_size = env.int("BATCH_SIZE", 100)?;
         let checkpoint_interval = env.int("CHECKPOINT_INTERVAL", 1)?.max(1);
