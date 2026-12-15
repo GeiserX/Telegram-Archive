@@ -220,7 +220,7 @@ impl App {
                      AND is_revoked=0 AND (expires_at IS NULL OR expires_at>$2)"
                     ),
                     name,
-                    ta_clock::now().naive_utc()
+                    ta_db::Stamp(ta_clock::now().naive_utc())
                 )?,
             };
             if rows.is_empty() {

@@ -1,39 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{Changes, Time, now, wire};
-use sqlx::{Encode, Postgres, Sqlite, Transaction, Type, encode::IsNull, error::BoxDynError};
+use sqlx::{Postgres, Sqlite, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 use ta_backup::{Error, Result};
 use ta_config::DeletionMode;
-use ta_db::Database;
+use ta_db::{Database, Stamp};
 use ta_telegram::tl::enums as e;
-
-/// SQLAlchemy's SQLite DATETIME codec always includes six fractional digits.
-/// Keep native timestamp binds on PostgreSQL.
-struct Stamp(Time);
-impl<DB: sqlx::Database> Type<DB> for Stamp
-where
-    Time: Type<DB>,
-{
-    fn type_info() -> DB::TypeInfo {
-        <Time as Type<DB>>::type_info()
-    }
-}
-impl Encode<'_, Sqlite> for Stamp {
-    fn encode_by_ref(
-        &self,
-        buf: &mut sqlx::sqlite::SqliteArgumentsBuffer,
-    ) -> std::result::Result<IsNull, BoxDynError> {
-        Encode::<Sqlite>::encode(self.0.format("%F %T%.6f").to_string(), buf)
-    }
-}
-impl Encode<'_, Postgres> for Stamp {
-    fn encode_by_ref(
-        &self,
-        buf: &mut sqlx::postgres::PgArgumentBuffer,
-    ) -> std::result::Result<IsNull, BoxDynError> {
-        Encode::<Postgres>::encode(self.0, buf)
-    }
-}
 
 pub(super) enum Tx {
     Lite(Transaction<'static, Sqlite>),

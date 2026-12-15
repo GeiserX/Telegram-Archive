@@ -108,7 +108,7 @@ impl Previews {
         let Some(path) = image.path.to_str() else {
             return Ok(None);
         };
-        let now = ta_backup::Stamp(ta_backup::now());
+        let now = ta_db::Stamp(ta_backup::now());
         let written = with_pool!(db,p,sqlx::query(
             "INSERT INTO media(account_id,chat_id,message_id,id,type,file_name,file_path,file_size,mime_type,width,height,downloaded,download_date,created_at)
              SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1,$12,$12
@@ -120,7 +120,7 @@ impl Previews {
              WHERE media.chat_id=$2 AND media.message_id=$3 AND media.type=$5 AND media.id=$14
                AND NULLIF(media.telegram_file_id,'') IS NULL AND COALESCE(media.file_name,'')=COALESCE($15,'')")
             .bind(account).bind(chat).bind(id).bind(&key).bind(kind).bind(&image.name).bind(path).bind(image.size).bind(image.mime)
-            .bind(WIDTH*SCALE).bind(HEIGHT*SCALE).bind(&now).bind(&raw).bind(&storage).bind(&name)
+            .bind(WIDTH*SCALE).bind(HEIGHT*SCALE).bind(now).bind(&raw).bind(&storage).bind(&name)
             .execute(p).await?.rows_affected());
         Ok((written==1).then(||json!({"id":key,"type":kind,"file_name":image.name,"file_path":path,"file_size":image.size,
             "mime_type":image.mime,"width":WIDTH*SCALE,"height":HEIGHT*SCALE,"downloaded":true})))

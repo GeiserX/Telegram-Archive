@@ -8,8 +8,9 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{NaiveDateTime as Time, Timelike};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Encode, Postgres, Sqlite, Transaction, Type, encode::IsNull, error::BoxDynError};
+use sqlx::{Postgres, Sqlite, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
+use ta_db::Stamp;
 
 // Only test builds carry a fixed clock: the `test-clock` feature is enabled
 // from [dev-dependencies] alone, so production `now` is the wall clock.
@@ -47,33 +48,6 @@ impl Drop for FixedClock {
     }
 }
 
-/// SQLAlchemy's SQLite DATETIME codec always includes six fractional digits.
-/// Keep native timestamp binds on PostgreSQL.
-pub struct Stamp(pub Time);
-impl<DB: sqlx::Database> Type<DB> for Stamp
-where
-    Time: Type<DB>,
-{
-    fn type_info() -> DB::TypeInfo {
-        <Time as Type<DB>>::type_info()
-    }
-}
-impl Encode<'_, Sqlite> for Stamp {
-    fn encode_by_ref(
-        &self,
-        buf: &mut sqlx::sqlite::SqliteArgumentsBuffer,
-    ) -> std::result::Result<IsNull, BoxDynError> {
-        Encode::<Sqlite>::encode(self.0.format("%F %T%.6f").to_string(), buf)
-    }
-}
-impl Encode<'_, Postgres> for Stamp {
-    fn encode_by_ref(
-        &self,
-        buf: &mut sqlx::postgres::PgArgumentBuffer,
-    ) -> std::result::Result<IsNull, BoxDynError> {
-        Encode::<Postgres>::encode(self.0, buf)
-    }
-}
 fn iso(t: Time) -> String {
     t.format(if t.nanosecond() == 0 {
         "%FT%T"
