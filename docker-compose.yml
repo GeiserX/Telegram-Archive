@@ -30,6 +30,14 @@ x-database: &database
   POSTGRES_PORT: ${POSTGRES_PORT:-5432}
   POSTGRES_USER: ${POSTGRES_USER:-telegram}
 
+# The optional viewer shares the archive and limits, but has its own login
+# and chat list. Keep the main viewer's authentication settings out of here.
+x-viewer-defaults: &viewer-defaults
+  <<: *database
+  AUTH_SESSION_DAYS: ${AUTH_SESSION_DAYS:-30}
+  MAX_WS_CONNECTIONS: ${MAX_WS_CONNECTIONS:-200}
+  MAX_WS_SUBSCRIPTIONS_PER_CONNECTION: ${MAX_WS_SUBSCRIPTIONS_PER_CONNECTION:-16}
+
 x-hardening: &hardening
   restart: unless-stopped
   # A stop during a long sweep needs time to finish in-flight writes and
@@ -133,7 +141,7 @@ services:
     # Only viewer and shared settings pass through from the project environment.
     # A 9.x .env may still contain backup credentials.
     environment:
-      <<: *database
+      <<: *viewer-defaults
       BACKUP_PATH: /data/backups
       VIEWER_HOST: 0.0.0.0
       VIEWER_PORT: "8000"
@@ -143,7 +151,6 @@ services:
       AUTH_PROXY_ADMIN_USERS:
       AUTH_PROXY_DEFAULT_ACCESS:
       AUTH_PROXY_HEADER:
-      AUTH_SESSION_DAYS: ${AUTH_SESSION_DAYS:-30}
       CORS_ORIGINS:
       DISPLAY_CHAT_IDS:
       DISPLAY_CHAT_IDS_FILE:
@@ -153,8 +160,6 @@ services:
       INTERNAL_PUSH_SECRET_FILE:
       LOG_FORMAT:
       LOG_LEVEL:
-      MAX_WS_CONNECTIONS: ${MAX_WS_CONNECTIONS:-200}
-      MAX_WS_SUBSCRIPTIONS_PER_CONNECTION: ${MAX_WS_SUBSCRIPTIONS_PER_CONNECTION:-16}
       MEDIA_MAX_DOWNLOAD_ATTEMPTS:
       MEDIA_OPEN_CMD:
       MEDIA_OPEN_PATH_CMD:
@@ -226,18 +231,19 @@ services:
     # secrets: [pg_password, viewer_password]
 
   # Example: Restricted Channel Viewer (optional)
-  # Share specific chats with their own login. Values under environment:
-  # win over the same names in .env.
+  # Share specific chats with their own login. Enable channel_viewer_password
+  # under secrets below. Keep this allowlist even with an unsplit 9.x .env.
   # telegram-channel-viewer:
   #   <<: *hardening
   #   image: drumsergio/telegram-archive-viewer:10.0.0
   #   container_name: telegram-channel-viewer
   #   ports:
   #     - "127.0.0.1:8001:8000"
-  #   env_file:
-  #     - path: .env
-  #       required: false
   #   environment:
+  #     <<: *viewer-defaults
+  #     CORS_ORIGINS:
+  #     SECURE_COOKIES:
+  #     TRUST_PROXY_HEADERS:
   #     BACKUP_PATH: /data/backups
   #     VIEWER_HOST: 0.0.0.0
   #     VIEWER_PORT: "8000"
