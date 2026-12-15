@@ -11,7 +11,7 @@ mod reactions;
 mod store;
 mod wire;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use indexmap::IndexMap;
 use reactions::{Pending, Snapshot};
 use serde_json::{Value, json};
@@ -134,6 +134,8 @@ pub struct Listener<'a> {
     stats: Stats,
     delivery: Option<delivery::Delivery>,
     notify: Option<tokio::sync::broadcast::Sender<Value>>,
+    // The receipt time of an envelope the source still holds after a failure.
+    receipt: Option<NaiveDateTime>,
 }
 
 impl<'a> Listener<'a> {
@@ -170,6 +172,7 @@ impl<'a> Listener<'a> {
             stats: Stats::default(),
             delivery: None,
             notify: None,
+            receipt: None,
         };
         this.reload_scope().await?;
         Ok(this)
@@ -325,6 +328,7 @@ impl<'a> Listener<'a> {
         edit: bool,
         peers: &Peers<'_>,
         pending: &mut Pending,
+        at: NaiveDateTime,
     ) -> Result<()> {
         let cfg = &self.config.base.listener;
         let chat = msg.chat();
@@ -359,7 +363,7 @@ impl<'a> Listener<'a> {
             && let Some(counts) = msg.reactions()
         {
             self.stats.reactions_received += 1;
-            let snapshot = Snapshot::new(counts, edit);
+            let snapshot = Snapshot::new(counts, edit, at);
             if edit {
                 pending.insert((chat, id), snapshot);
             } else {
@@ -494,23 +498,29 @@ impl<'a> Listener<'a> {
     /// Apply one whole envelope in wire order. Coalesce reactions within it,
     /// then commit them before allowing the caller to checkpoint the envelope.
     pub async fn apply(&mut self, client: &mut impl Client, batch: &UpdateAndPeers) -> Result<()> {
-        self.apply_envelope(client, batch, None).await
+        self.apply_envelope(client, batch, Utc::now().naive_utc(), None)
+            .await
+    }
+
+    // A failed write or checkpoint must not spend the retry's deletion budget.
+    fn budget(&self, batch: &UpdateAndPeers) -> Option<HashMap<i64, Window>> {
+        batch
+            .0
+            .iter()
+            .any(|(update, _)| matches!(classify(update), Event::Delete { .. }))
+            .then(|| self.windows.clone())
     }
 
     async fn apply_envelope(
         &mut self,
         client: &mut impl Client,
         batch: &UpdateAndPeers,
+        at: NaiveDateTime,
         window: Option<&mut Pending>,
     ) -> Result<()> {
-        // A failed write must not spend the retry's deletion budget.
-        let saved = batch
-            .0
-            .iter()
-            .any(|(update, _)| matches!(classify(update), Event::Delete { .. }))
-            .then(|| self.windows.clone());
+        let saved = self.budget(batch);
         let before = self.stats.clone();
-        if let Err(e) = self.dispatch(client, batch, window).await {
+        if let Err(e) = self.dispatch(client, batch, at, window).await {
             if let Some(windows) = saved {
                 self.windows = windows;
             }
@@ -531,6 +541,7 @@ impl<'a> Listener<'a> {
         &mut self,
         client: &mut impl Client,
         batch: &UpdateAndPeers,
+        at: NaiveDateTime,
         window: Option<&mut Pending>,
     ) -> Result<()> {
         let peers = Peers::new(&batch.1, &batch.2);
@@ -540,15 +551,15 @@ impl<'a> Listener<'a> {
             let cfg = &self.config.base.listener;
             match classify(update) {
                 Event::New(tl::Message::Message(m)) => {
-                    self.message(client, Message::Regular(m), false, &peers, &mut pending)
+                    self.message(client, Message::Regular(m), false, &peers, &mut pending, at)
                         .await?
                 }
                 Event::Edit(tl::Message::Message(m)) => {
-                    self.message(client, Message::Regular(m), true, &peers, &mut pending)
+                    self.message(client, Message::Regular(m), true, &peers, &mut pending, at)
                         .await?
                 }
                 Event::Service(m) => {
-                    self.message(client, Message::Service(m), false, &peers, &mut pending)
+                    self.message(client, Message::Service(m), false, &peers, &mut pending, at)
                         .await?
                 }
                 Event::Delete { channel, ids } => {
@@ -583,7 +594,7 @@ impl<'a> Listener<'a> {
                         && let Some(counts) = wire::counts(&r.reactions)
                     {
                         self.stats.reactions_received += 1;
-                        pending.insert((chat, r.msg_id.into()), Snapshot::new(counts, true));
+                        pending.insert((chat, r.msg_id.into()), Snapshot::new(counts, true, at));
                     }
                 }
                 Event::Poll(p) if cfg.listen_edits => self.poll(p).await?,

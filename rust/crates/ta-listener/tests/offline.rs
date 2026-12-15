@@ -1147,3 +1147,57 @@ async fn listener_times_keep_six_fractional_digits() {
         assert_eq!(text, "2025-01-01 00:00:00.123456", "{q}");
     }
 }
+
+#[tokio::test]
+async fn failed_checkpoint_does_not_spend_the_deletion_budget_twice() {
+    let cfg = config(&[
+        ("LISTEN_DELETIONS", "true"),
+        ("MASS_OPERATION_THRESHOLD", "2"),
+    ]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(
+        &mut Offline,
+        &batch(vec![new(msg(7, 2, "one")), new(msg(7, 3, "two"))]),
+    )
+    .await
+    .unwrap();
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![delete(&[2])]), batch(vec![delete(&[3])])]),
+        acks: 0,
+        fail_ack: true,
+    };
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    feed.fail_ack = false;
+    // The source stops once both envelopes are checkpointed.
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 2);
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE is_deleted=1").await,
+        2
+    );
+    assert_eq!(l.stats().operations_discarded, 0);
+}
+
+#[tokio::test]
+async fn retried_envelope_keeps_its_reaction_receipt_time() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "one"))]))
+        .await
+        .unwrap();
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![react(4, false)])]),
+        acks: 0,
+        fail_ack: true,
+    };
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 4);
+    // A newer observation commits while the source still holds the envelope.
+    l.apply(&mut Offline, &batch(vec![react(6, false)]))
+        .await
+        .unwrap();
+    feed.fail_ack = false;
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 1);
+    assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 6);
+}
