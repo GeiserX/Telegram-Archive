@@ -69,7 +69,7 @@ class Peer:
             self.socket.close()
         self.client.close()
 
-    def headers(self, response):
+    def headers(self, response, case=None):
         result = {}
         for name, value in response.headers.multi_items():
             if name in {"date", "server", "connection", "transfer-encoding"}:
