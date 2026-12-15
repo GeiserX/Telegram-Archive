@@ -116,7 +116,7 @@ async fn valid_cookie(state: &Shared, headers: &HeaderMap) -> bool {
              OR (role='token' AND EXISTS
                (SELECT 1 FROM viewer_tokens t WHERE t.id=s.source_token_id AND t.is_revoked=0)))",
         )
-        .bind(token)
+        .bind(ta_scope::viewer_session_id(token))
         .fetch_optional(pool)
         .await
     });
