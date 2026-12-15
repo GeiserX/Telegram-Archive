@@ -243,7 +243,7 @@ LISTEN_NEW_MESSAGES_MEDIA=false
 LISTEN_REACTIONS=false
 ```
 
-**A preview in 9.x.** The last 9.x minor includes `config migrate` and `config check --for 10`. Compare its migration report with the Rust command on the same settings before publishing that minor. Both commands run on request and leave the archive untouched.
+**Check 9.x settings with 10.0.** Run `config check` in each 10.0 container and `config migrate` in the backup container. Both commands leave the archive untouched.
 
 ### Rust implementation
 
@@ -495,7 +495,7 @@ The viewer mounts only its own and shared secrets. Its generated environment lis
 
 ## Migration
 
-**Before changing the two image tags**, run `config check --for 10` in the final 9.x minor. Write an explicit `true` or `false` for any flag whose meaning would change. For example, `ALLOW_ANONYMOUS_VIEWER=1` stops startup until you choose. Keep a backup and the old Compose and environment files. **Narrow the viewer mount before upgrading, even if you keep your 9.x Compose file.** Replace the viewer’s `./data:/data` with `./data/backups:/data/backups`. Mount any separate database and media directories at the same paths in both containers. For example, if `BACKUP_PATH=/data` and the database lives under `/data/backups`, also mount `./data/media:/data/media` in the viewer. Keep the account directory outside every viewer mount. Both containers use UID 1000, so filesystem modes alone cannot separate them. Check the resolved mounts with `docker compose config` locally and keep its output private.
+**Before changing the two image tags**, [test the upgrade on a copy](../operations/upgrading.md#upgrading-to-100) with the 10.0 images. Write an explicit `true` or `false` for any flag whose meaning would change. For example, `ALLOW_ANONYMOUS_VIEWER=1` stops startup until you choose. Keep a backup and the old Compose and environment files. **Narrow the viewer mount before upgrading, even if you keep your 9.x Compose file.** Replace the viewer’s `./data:/data` with `./data/backups:/data/backups`. Mount any separate database and media directories at the same paths in both containers. For example, if `BACKUP_PATH=/data` and the database lives under `/data/backups`, also mount `./data/media:/data/media` in the viewer. Keep the account directory outside every viewer mount. Both containers use UID 1000, so filesystem modes alone cannot separate them. Check the resolved mounts with `docker compose config` locally and keep its output private.
 
 Keep a custom `VIEWER_HOST` and `VIEWER_PORT` as the backup’s push destination. The viewer binds independently to `0.0.0.0:8000` in the stock stack. When the checks pass, change both image tags to `10.0.0` and run `docker compose up -d`.
 
@@ -541,7 +541,7 @@ For native installs starting outside the old checkout, use `--env-file /path/to/
 | Global `CHAT_TYPES=none` | Write `CHAT_TYPES=` to keep the selection empty |
 | IDs separated by line breaks alone | Separate the IDs with commas |
 
-**Unraid.** The Community Applications templates are forms of environment variables, so they keep working. Before the release they move from `latest` to a `9` tag (item 1). When a user moves to `10`, the templates gain optional `_FILE` fields and the narrower viewer mount. The upgrade and rollback are rehearsed as two separate containers before release: UID 1000 folders, the backup alone holding sessions, one-off `auth`, no command set, and both `config check` runs. On Unraid the backup reaches the viewer through the configured `VIEWER_HOST`, not compose service names.
+**Unraid.** The Community Applications templates are forms of environment variables, so they keep working. They use the `9` tag (item 1). When a user moves to `10`, the templates gain optional `_FILE` fields and the narrower viewer mount. The upgrade and rollback are rehearsed as two separate containers before release: UID 1000 folders, the backup alone holding sessions, one-off `auth`, no command set, and both `config check` runs. On Unraid the backup reaches the viewer through the configured `VIEWER_HOST`, not compose service names.
 
 ## Breaking-change candidates
 
@@ -569,9 +569,9 @@ Ranked by value against risk. Each item is something an existing install depends
 
 ### 1. Keep Unraid on 9.x until users choose v10
 
-- Today: `latest` is rebuilt from every push to `main` (`.github/workflows/docker-publish.yml:170`), and the Unraid templates install `latest` (`docs/getting-started/unraid.md:43-47`). Merging the switch would ship unreleased v10 to every Unraid install that auto-updates. No tag means "stay on 9".
-- Change: publish `edge` from `main`. The highest stable release owns `latest`. Each major and minor tag follows the highest stable version in that line. A later 9.x patch can update `9` while `latest` stays on 10.x. Publish the last 9.x minor first. Verify that both images under `9` include linux/amd64 and linux/arm64, then move the Unraid templates to `9` before the switch lands.
-- Impact and migration: automatic through Community Applications. Compose users already pin versions.
+- Today: The `:9` and `:9.14` tags point to 9.14.2 for both images. The [Unraid templates](../getting-started/unraid.md) use `9`. Existing installations can still use `latest`.
+- Change: publish `edge` from `main`. The highest stable release owns `latest`. Each major and minor tag follows the highest stable version in that line. A later 9.x patch can update `9` while `latest` stays on 10.x. Verify that both images under `9` include linux/amd64 and linux/arm64 before the switch lands.
+- Impact and migration: To stay on 9.x, pin both images to `9` before updating an installation that uses `latest`.
 
 ### 2. Add no schema revision in 10.0
 
@@ -703,7 +703,7 @@ These are not design choices. Fix them before either branch becomes 10.0.0:
 6. Keep an empty `CHAT_TYPES` selection empty and warn about it.
 7. Stop startup if a boolean such as `ALLOW_ANONYMOUS_VIEWER=1` would change meaning. Require an explicit choice.
 8. Translate 9.x names and commands with a notice throughout v10. Remove the aliases in v11.
-9. Ship a final 9.x minor that previews the same migration report as the Rust command.
+9. Use the 10.0 commands to check and migrate 9.x settings. No further 9.x release is required.
 10. Distribute the Rust binary on PyPI. Python library callers must stay on 9.x or switch to the CLI.
 11. Store viewer session tokens as `sha256:` followed by the unpadded base64url SHA-256 digest in 10.0. A rollback requires a fresh viewer login.
 12. Use timestamps with explicit UTC offsets and JSON booleans in 10.0. Document each difference from 9.x and verify the iOS client.
