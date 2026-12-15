@@ -331,6 +331,32 @@ async fn twins_require_a_same_chat_owner_or_an_exact_deleted_message_prefix() {
 }
 
 #[tokio::test]
+async fn live_twin_owner_overrides_a_matching_deleted_message_prefix() {
+    let db = archive().await;
+    sql(
+        &db,
+        "INSERT INTO media
+         (account_id,chat_id,message_id,id,type,downloaded,mime_type,content_hash)
+         VALUES (1,20,9,'10_7_audio_v9','voice',1,NULL,'digest');
+         INSERT INTO media_transcripts
+         (account_id,media_id,status,idempotency_key,requested_at,created_at)
+         VALUES (1,'10_7_audio_v9','done','digest',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);",
+    )
+    .await;
+    let media = db::chat_media(&db, 1, 10, "7_video_note", false)
+        .await
+        .unwrap();
+    assert!(db::records(&db, &media, true).await.unwrap().is_empty());
+
+    sql(
+        &db,
+        "DELETE FROM media WHERE account_id=1 AND id='10_7_audio_v9'",
+    )
+    .await;
+    assert_eq!(db::records(&db, &media, true).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn deleted_audio_twin_lends_only_its_done_transcript_to_the_surviving_voice() {
     let db = archive().await;
     sql(
