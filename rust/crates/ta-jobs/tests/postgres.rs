@@ -84,10 +84,12 @@ async fn seed(
     hash: Option<&str>,
     day: u32,
 ) {
-    let date = NaiveDate::from_ymd_opt(2026, 11, day)
-        .unwrap()
-        .and_hms_opt(9, 30, 0)
-        .unwrap();
+    let date = ta_db::Stamp(
+        NaiveDate::from_ymd_opt(2026, 11, day)
+            .unwrap()
+            .and_hms_opt(9, 30, 0)
+            .unwrap(),
+    );
     exec!(
         db,
         "INSERT INTO accounts(id) VALUES ($1) ON CONFLICT DO NOTHING",
