@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Account-scoped discovery, profile enrichment and gap recovery.
 use crate::{dialogs::Dialog, mapping::Extra, migrations};
-use ta_backup::{Result, Stamp};
+use ta_backup::Result;
 use ta_config::Ids;
 use ta_db::Database;
+use ta_db::Stamp;
 
 pub(crate) struct Store {
     pub db: Database,
