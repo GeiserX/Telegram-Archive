@@ -389,7 +389,7 @@ async fn exercise(root: &Path, url: &str) {
 async fn failed_read_preserves_existing_destination() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
-    let url = format!("sqlite:///{}/test.db", dir.display());
+    let url = ta_db::sqlite_url(&dir.join("test.db")).unwrap();
     let db = Database::connect(&url).await.unwrap();
     db.migrate().await.unwrap();
     let Database::Sqlite(pool) = db else {
@@ -435,7 +435,7 @@ async fn sqlite_commands() {
     let root = tempfile::tempdir().unwrap();
     exercise(
         root.path(),
-        &format!("sqlite:///{}/test.db", root.path().display()),
+        &ta_db::sqlite_url(&root.path().join("test.db")).unwrap(),
     )
     .await;
 }
