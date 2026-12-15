@@ -214,30 +214,37 @@ fn missing_target(path: &Path, shared: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-fn link(path: &Path, shared: &Path, target: &Path) -> Result<()> {
-    if path.canonicalize().is_ok_and(|p| p == target) {
-        return Ok(());
-    }
-    let suffix = target.strip_prefix(shared).map_err(|_| Error::Storage)?;
-    // Older downloads can stop with a short file at the chat path, or with
-    // a chat link to a short shared file. Only complete that file if the
-    // verified blob starts with every byte of it, so every link to it heals.
-    // The shared publisher rechecks under its lock.
-    let short = match path.symlink_metadata() {
+// Older downloads can stop with a short file at the chat path, or with a
+// chat link to a short shared file. Only complete that file if the verified
+// file starts with every byte of it, so every link to it heals. The
+// publisher rechecks under its lock.
+fn short_file(path: &Path, shared: &Path) -> Option<PathBuf> {
+    match path.symlink_metadata() {
         Ok(entry) if entry.is_file() => Some(path.to_owned()),
         Ok(entry) if entry.is_symlink() => path
             .canonicalize()
             .ok()
             .filter(|old| old.starts_with(shared) && old.is_file()),
         _ => None,
-    };
-    if let Some(old) = short {
-        let size = target.metadata()?.len();
-        if old.metadata()?.len() >= size {
-            return Err(Error::Storage);
-        }
-        ta_media::atomic::replace_prefix(&old, target, size)?;
+    }
+}
+
+fn complete(old: &Path, verified: &Path) -> Result<()> {
+    let size = verified.metadata()?.len();
+    if old.metadata()?.len() >= size {
+        return Err(Error::Storage);
+    }
+    ta_media::atomic::replace_prefix(old, verified, size)?;
+    Ok(())
+}
+
+fn link(path: &Path, shared: &Path, target: &Path) -> Result<()> {
+    if path.canonicalize().is_ok_and(|p| p == target) {
         return Ok(());
+    }
+    let suffix = target.strip_prefix(shared).map_err(|_| Error::Storage)?;
+    if let Some(old) = short_file(path, shared) {
+        return complete(&old, target);
     }
     let relative = Path::new("../_shared").join(suffix);
     // Restore the old name without touching any chat's link. Other chats
@@ -349,6 +356,7 @@ struct Destination {
     shared: PathBuf,
     expected_hash: Option<String>,
     adopted: bool,
+    deduplicate: bool,
 }
 
 impl Destination {
@@ -357,12 +365,15 @@ impl Destination {
         chat: i64,
         name: String,
         prior: Option<(String, Option<String>)>,
+        deduplicate: bool,
     ) -> Result<(Self, Option<Missing>)> {
         directory(root)?;
         let root = root.canonicalize()?;
         let folder = root.join(chat.to_string());
         let shared = root.join("_shared");
-        directory(&shared)?;
+        if deduplicate {
+            directory(&shared)?;
+        }
         let mut path = folder.join(&name);
         let mut missing = None;
         let mut expected_hash = None;
@@ -407,9 +418,19 @@ impl Destination {
                 shared,
                 expected_hash,
                 adopted,
+                deduplicate,
             },
             missing,
         ))
+    }
+
+    // Stage next to the final file, so publishing it never copies.
+    fn staging(&self) -> Result<&Path> {
+        if self.deduplicate {
+            Ok(&self.shared)
+        } else {
+            self.path.parent().ok_or(Error::Storage)
+        }
     }
 
     fn accepts(&self, hash: &str) -> bool {
@@ -431,6 +452,10 @@ impl Destination {
     fn existing(&self, size: u64) -> Result<Option<FileRecord>> {
         if let Some(file) = self.whole(size)? {
             return Ok(Some(file));
+        }
+        // Without deduplication a file is only ever at its chat path.
+        if !self.deduplicate {
+            return Ok(None);
         }
         let mut folders = Vec::new();
         for entry in fs::read_dir(&self.shared)? {
@@ -465,6 +490,20 @@ impl Destination {
         hash: String,
         duplicate: Option<String>,
     ) -> Result<FileRecord> {
+        // DEDUPLICATE_MEDIA=false keeps each file at its chat path, with no
+        // shared copy, as 9.x writes it.
+        if !self.deduplicate {
+            match short_file(&self.path, &self.shared) {
+                Some(old) => complete(&old, &stage.path())?,
+                None => stage.publish(&self.path)?,
+            }
+            return Ok(FileRecord {
+                path: self.path,
+                name: self.name,
+                size,
+                hash,
+            });
+        }
         let reuse = duplicate
             .and_then(|p| fs::canonicalize(p).ok())
             .filter(|p| p.starts_with(&self.shared))
@@ -523,22 +562,30 @@ impl Archive {
             .await?;
         let root = self.media.clone();
         let size = doc.size;
+        let dedup = self.deduplicate;
         let setup = tokio::task::spawn_blocking(move || {
             let (dest, missing) = match prior {
                 // A row from before file IDs were recorded is reused only
                 // as it stands: its own file, present and whole.
                 Some((stored, hash, false)) => {
-                    let legacy =
-                        Destination::prepare(&root, chat, name.clone(), Some((stored, hash)))?;
+                    let legacy = Destination::prepare(
+                        &root,
+                        chat,
+                        name.clone(),
+                        Some((stored, hash)),
+                        dedup,
+                    )?;
                     if let (dest, None) = &legacy
                         && dest.adopted
                         && let Some(file) = dest.whole(size)?
                     {
                         return Ok((legacy.0, Ok(Some(file)), None, true));
                     }
-                    Destination::prepare(&root, chat, name, None)?
+                    Destination::prepare(&root, chat, name, None, dedup)?
                 }
-                prior => Destination::prepare(&root, chat, name, prior.map(|(p, h, _)| (p, h)))?,
+                prior => {
+                    Destination::prepare(&root, chat, name, prior.map(|(p, h, _)| (p, h)), dedup)?
+                }
             };
             // A failed reuse must keep the evidence that the old file is gone.
             let existing = dest.existing(size);
@@ -559,7 +606,7 @@ impl Archive {
             // The transport owns reference refresh and RPC retries. Retry
             // incomplete reads here without multiplying its network budget.
             let (stage, hash, length) =
-                match Stage::receive(&dest.shared, client, chat, item.message.id, doc).await {
+                match Stage::receive(dest.staging()?, client, chat, item.message.id, doc).await {
                     Ok(verified) => verified,
                     Err(Error::ShortDownload) => continue,
                     Err(Error::Client | Error::Storage) => break,
@@ -568,7 +615,11 @@ impl Archive {
             if !dest.accepts(&hash) {
                 break;
             }
-            let duplicate = self.duplicate(&hash).await?;
+            let duplicate = if dest.deduplicate {
+                self.duplicate(&hash).await?
+            } else {
+                None
+            };
             let published =
                 tokio::task::spawn_blocking(move || dest.publish(stage, length, hash, duplicate))
                     .await
@@ -597,7 +648,7 @@ mod tests {
         ] {
             let root = tempfile::tempdir().unwrap();
             let (mut dest, _) =
-                Destination::prepare(root.path(), 7, "12.bin".into(), None).unwrap();
+                Destination::prepare(root.path(), 7, "12.bin".into(), None, true).unwrap();
             dest.expected_hash = Some(hex::encode(Sha256::digest(b"abc")));
             fs::write(&dest.path, before).unwrap();
             let blob = dest.shared.join("12.bin");
@@ -621,7 +672,8 @@ mod tests {
     fn concurrent_shared_file_must_match_the_download_hash() {
         for winner in [b"bad", b"abc"] {
             let root = tempfile::tempdir().unwrap();
-            let (dest, _) = Destination::prepare(root.path(), 7, "12.bin".into(), None).unwrap();
+            let (dest, _) =
+                Destination::prepare(root.path(), 7, "12.bin".into(), None, true).unwrap();
             let stage = Stage::new(&dest.shared).unwrap();
             let dir = stage.0.path().to_owned();
             fs::write(stage.path(), b"abc").unwrap();
