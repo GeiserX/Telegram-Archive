@@ -108,7 +108,7 @@ impl Previews {
         let Some(path) = image.path.to_str() else {
             return Ok(None);
         };
-        let now = ta_db::Stamp(ta_backup::now());
+        let now = ta_db::Stamp(ta_clock::now().naive_utc());
         let written = with_pool!(db,p,sqlx::query(
             "INSERT INTO media(account_id,chat_id,message_id,id,type,file_name,file_path,file_size,mime_type,width,height,downloaded,download_date,created_at)
              SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1,$12,$12
