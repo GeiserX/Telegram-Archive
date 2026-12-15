@@ -255,7 +255,9 @@ async fn late_failure_rolls_back_version_edit_reaction_and_deletion() {
     let s = Synthetic::default();
     s.reply(vec![empty(2), message(1, "after").into()]);
     s.access.borrow_mut().push_back(Ok(true));
-    assert!(run(&store, &s, &config(), vec![42], false).await.is_err());
+    // The whole batch rolls back and counts as failed. The scan goes on.
+    let r = run(&store, &s, &config(), vec![42], false).await.unwrap();
+    assert_eq!((r.failed_batches, r.edited, r.deleted), (1, 0, 0));
     let stats:(i64,i64,i64,i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM message_versions),
        (SELECT COUNT(*) FROM reactions WHERE removed_at IS NULL),(SELECT COUNT(*) FROM messages WHERE is_deleted=0),
        (SELECT COUNT(*) FROM messages WHERE text='before')").fetch_one(&p).await.unwrap();
@@ -751,4 +753,31 @@ async fn legacy_photo_replaced_with_caption_does_not_keep_the_old_file_current()
     .await
     .unwrap();
     assert_eq!(kept, ["kept.jpg"]);
+}
+
+#[tokio::test]
+async fn a_failed_batch_write_does_not_end_the_recent_scan() {
+    let (db, p) = fixture().await;
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let s = Synthetic::default();
+    sqlx::raw_sql(
+        "WITH RECURSIVE ids(i) AS (SELECT 3 UNION ALL SELECT i+1 FROM ids WHERE i<101)
+        INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+            SELECT 1,42,i,CURRENT_TIMESTAMP,0,0 FROM ids;
+        CREATE TRIGGER reject BEFORE UPDATE OF text ON messages WHEN NEW.id=101
+            BEGIN SELECT RAISE(ABORT,'constraint'); END;",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    s.reply(vec![message(101, "rejected").into()]);
+    s.reply(vec![message(1, "after").into()]);
+    let r = run(&store, &s, &config(), vec![42], false).await.unwrap();
+    assert_eq!((r.checked, r.edited, r.failed_batches), (101, 1, 1));
+    let text: String =
+        sqlx::query_scalar("SELECT text FROM messages WHERE account_id=1 AND chat_id=42 AND id=1")
+            .fetch_one(&p)
+            .await
+            .unwrap();
+    assert_eq!(text, "after");
 }
