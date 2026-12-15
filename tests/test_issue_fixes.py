@@ -361,7 +361,7 @@ class TestDockerDefaultCommand(unittest.TestCase):
         return json.loads(cmd_lines[0].removeprefix("CMD "))
 
     def test_default_command_runs_the_scheduler(self):
-        self.assertEqual(self._default_cmd(), ["telegram-archive", "schedule"])
+        self.assertEqual(self._default_cmd(), ["archive-tg", "schedule"])
         self.assertEqual(self._default_cmd("python-rollback"), ["python", "-m", "telegram_archive", "schedule"])
 
     def test_default_command_is_a_subcommand_the_cli_still_has(self):
