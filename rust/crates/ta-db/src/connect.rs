@@ -177,12 +177,6 @@ pub(crate) fn sqlite_target(rest: &str) -> &str {
         .unwrap_or(rest)
 }
 
-fn sqlite_target(rest: &str) -> &str {
-    rest.strip_prefix("///")
-        .or_else(|| rest.strip_prefix("//"))
-        .unwrap_or(rest)
-}
-
 /// Report the Alembic stamp without creating a database or running the
 /// startup migration. Never infer a stamp from an unstamped schema.
 pub async fn read_stamp(url: &str) -> Result<Option<String>> {
