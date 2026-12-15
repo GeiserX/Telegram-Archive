@@ -76,7 +76,7 @@ impl Listener<'_> {
         }
         if incoming.len() > MAX_PENDING {
             // An exceptional envelope still commits in full before ack.
-            return self.flush(client, incoming.iter(), false).await;
+            return self.flush(client, incoming.iter()).await;
         }
         self.journal_reactions(&incoming).await?;
         window.extend(incoming);
@@ -93,7 +93,7 @@ impl Listener<'_> {
             // Isolate failures by message. A crash after commit but before
             // deletion replays at the original observation time, idempotently.
             let result = async {
-                self.flush(client, std::iter::once((&key, &snapshot)), true)
+                self.flush(client, std::iter::once((&key, &snapshot)))
                     .await?;
                 self.forget_reaction(key, &snapshot).await
             }

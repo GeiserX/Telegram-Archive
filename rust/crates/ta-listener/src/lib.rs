@@ -604,7 +604,7 @@ impl<'a> Listener<'a> {
         if let Some(window) = window {
             self.stage_reactions(client, window, pending).await
         } else {
-            self.flush(client, pending.iter(), false).await
+            self.flush(client, pending.iter()).await
         }
     }
 
@@ -612,13 +612,12 @@ impl<'a> Listener<'a> {
         &mut self,
         client: &mut impl Client,
         pending: impl Iterator<Item = (&'s (i64, i64), &'s Snapshot)>,
-        journaled: bool,
     ) -> Result<()> {
         let mut writer = self.archive.listener();
         let mut changes = IndexMap::new();
         for (&(chat, id), snapshot) in pending {
             let counts = &snapshot.counts;
-            if self.reaction_changed(chat, id, counts).await? {
+            if self.reaction_changed(chat, id, counts).await? == Some(true) {
                 for (emoji, _) in counts {
                     if let Some(doc) = ta_messages::custom_emoji_reaction_id(emoji) {
                         self.note_emoji(doc).await?
@@ -637,9 +636,11 @@ impl<'a> Listener<'a> {
         }
         writer.flush(ta_backup::now()).await?;
         for ((chat, id), counts) in changes {
-            // A newer backup observation can supersede a queued snapshot.
-            // The writer skips it under the account lock. Don't publish it.
-            if journaled && self.reaction_changed(chat, id, counts).await? {
+            // A newer backup observation can supersede a snapshot, and the
+            // writer skips it under the account lock. A message deleted
+            // meanwhile has nothing to show. Publish neither. A failed read
+            // cannot tell, so publish the committed write rather than lose it.
+            if let Ok(None | Some(true)) = self.reaction_changed(chat, id, counts).await {
                 continue;
             }
             let mut reactions = Vec::new();

@@ -1201,3 +1201,31 @@ async fn retried_envelope_keeps_its_reaction_receipt_time() {
     assert_eq!(feed.acks, 1);
     assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 6);
 }
+
+#[tokio::test]
+async fn immediate_reaction_frame_follows_the_committed_aggregate() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(
+        &mut Offline,
+        &batch(vec![new(msg(7, 2, "one")), react(2, false)]),
+    )
+    .await
+    .unwrap();
+    // A backup page received after this listener's next receipt holds 2.
+    sqlx::query(
+        "INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,previous_count,observed_at,source)
+         SELECT account_id,chat_id,message_id,emoji,2,2,'2999-01-01 00:00:00.000000','backup' FROM reactions",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let mut rx = l.subscribe();
+    l.apply(&mut Offline, &batch(vec![react(1, false)]))
+        .await
+        .unwrap();
+    assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 2);
+    while let Ok(frame) = rx.try_recv() {
+        assert_ne!(frame["type"], "reaction");
+    }
+}

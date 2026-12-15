@@ -353,3 +353,73 @@ async fn failed_checkpoint_error_survives_a_failed_final_drain() {
     );
     assert_eq!(staged(&pool).await, 1);
 }
+
+// A trigger on the drain's own history row runs inside its commit, after the
+// listener compared the counts and before it reads them back.
+async fn drain_once(pool: &SqlitePool, trigger: &'static str) -> (bool, Vec<Value>) {
+    let cfg = config(&[("REACTION_DEBOUNCE_SECONDS", "3600")]);
+    let mut listener = Listener::open(
+        Database::Sqlite(pool.clone()),
+        cfg.for_account(1).unwrap(),
+        100,
+    )
+    .await
+    .unwrap();
+    listener
+        .apply(&mut Offline, &batch(vec![new(msg(7, 2, "same"))]))
+        .await
+        .unwrap();
+    let mut rx = listener.subscribe();
+    let idle = Notify::new();
+    let mut live = Live::new(&idle, [batch(vec![react(4, false)])]);
+    let (finish, stop) = tokio::sync::oneshot::channel();
+    let observe = async {
+        idle.notified().await;
+        assert_eq!(staged(pool).await, 1);
+        sqlx::query(trigger).execute(pool).await.unwrap();
+        finish.send(()).unwrap();
+    };
+    let mut client = Offline;
+    let drive = listener.drive(&mut live, &mut client, async { stop.await.unwrap() });
+    let (_, result) = tokio::join!(observe, drive);
+    let mut frames = vec![];
+    while let Ok(frame) = rx.try_recv() {
+        if frame["type"] == "reaction" {
+            frames.push(frame);
+        }
+    }
+    (result.is_ok(), frames)
+}
+
+#[tokio::test]
+async fn drained_snapshot_of_a_message_deleted_during_the_write_sends_no_frame() {
+    let cfg = config(&[]);
+    let (_, pool) = setup(&cfg).await;
+    let (ok, frames) = drain_once(
+        &pool,
+        "CREATE TRIGGER vanish AFTER INSERT ON reaction_history WHEN NEW.source='listener' BEGIN
+            DELETE FROM reactions WHERE message_id=NEW.message_id;
+            DELETE FROM messages WHERE id=NEW.message_id; END",
+    )
+    .await;
+    assert!(ok);
+    assert_eq!(scalar(&pool, "SELECT count(*) FROM messages").await, 0);
+    assert_eq!(frames, Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn committed_snapshot_is_published_even_if_its_readback_fails() {
+    let cfg = config(&[]);
+    let (_, pool) = setup(&cfg).await;
+    let (ok, frames) = drain_once(
+        &pool,
+        "CREATE TRIGGER unreadable AFTER INSERT ON reaction_history WHEN NEW.source='listener' BEGIN
+            INSERT INTO reactions(account_id,chat_id,message_id,emoji,count,created_at)
+            VALUES(NEW.account_id,NEW.chat_id,NEW.message_id,'unreadable','x',NEW.observed_at); END",
+    )
+    .await;
+    assert!(ok);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["data"]["reactions"][0]["count"], 4);
+    assert_eq!(staged(&pool).await, 0);
+}
