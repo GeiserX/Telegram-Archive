@@ -380,9 +380,24 @@ The master login also sees each file's **Archive path** with a copy button. Othe
 
 ### Open and Show in folder
 
-Two more buttons, **Open** and **Show in folder**, appear for the master login when the viewer host sets `MEDIA_OPEN_CMD` or `MEDIA_OPEN_PATH_CMD`. Use them only when the viewer runs directly on your own computer, outside Docker.
+Both buttons are optional and only appear for the master login. Use them only when the viewer runs directly on your own computer, outside Docker. Pass each command explicitly to the viewer in its environment. The stock Compose file does not pass these settings through.
 
-Each variable holds a shell command. The viewer replaces `%PATH%`, `%DIR%` and `%FILENAME%` with the shell-quoted file path, its folder and its name. A placeholder can stand on its own, inside double quotes or inside single quotes: the viewer quotes the value for that place, so a file name never runs as a command. The viewer refuses a command that puts a placeholder after `$(`, `${`, a backtick, a `#` comment or a here-document, or right after `$` or `\`. **Open** only accepts images, videos, audio and PDF files.
+- `MEDIA_OPEN_CMD` enables **Open** for images, videos, audio and PDF files.
+- `MEDIA_OPEN_PATH_CMD` enables **Show in folder** for any file type.
+
+The viewer runs the command with `/bin/sh -c` on Unix or `cmd /d /v:on /c` on Windows. It passes file names through environment variables. Each placeholder becomes a reference to the corresponding variable in the command.
+
+| Placeholder | Environment variable | Value |
+| --- | --- | --- |
+| `%PATH%` | `TA_OPEN_PATH` | Full file path |
+| `%DIR%` | `TA_OPEN_DIR` | Folder that contains the file |
+| `%FILENAME%` | `TA_OPEN_FILENAME` | File name without the folder |
+
+Pass each placeholder as a file argument, as in `xdg-open %PATH%` or `explorer.exe /select,"%PATH%"`. Only path characters and quotes can share a word with a placeholder. The viewer rejects pipes in commands with placeholders and redirects that use a placeholder as the target.
+
+At startup, the viewer checks for commands that could run a file name as code. It rejects a placeholder as the program name, as code for an option such as `-c` or `/c`, or as an argument to `eval`. The viewer logs the reason at startup and the button returns an error.
+
+The check cannot catch every way a program might treat a file name as code. For more complex commands, call your own script and have it read the environment variables directly.
 
 ```bash
 # macOS example for a native run
