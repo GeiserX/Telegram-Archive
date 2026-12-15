@@ -286,9 +286,13 @@ async fn exercise(root: &Path, url: &str) {
     assert_eq!(unfiltered["messages"][261]["id"], 260);
 
     fs::create_dir_all(root.join("media/-7")).unwrap();
-    fs::create_dir_all(root.join("thumbs/320/-7")).unwrap();
     fs::write(root.join("media/-7/clip.mp4"), b"fixture-video").unwrap();
-    fs::write(root.join("thumbs/320/-7/clip.mp4.webp"), b"fixture-poster").unwrap();
+    // The viewer scopes a configured cache by the media root it serves.
+    let posters =
+        ta_export::media::thumbnail_cache_dir(&root.join("media"), Some(&root.join("thumbs")))
+            .join("320/-7");
+    fs::create_dir_all(&posters).unwrap();
+    fs::write(posters.join("clip.mp4.webp"), b"fixture-poster").unwrap();
     fs::write(root.join("outside.jpg"), b"private").unwrap();
     let zip = root.join("export.zip");
     let path = zip.to_str().unwrap();
