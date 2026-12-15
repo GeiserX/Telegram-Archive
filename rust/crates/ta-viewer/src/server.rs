@@ -97,12 +97,7 @@ async fn start() -> Result<(TcpListener, axum::Router), String> {
     ta_viewer_access::protect_sessions(&db)
         .await
         .map_err(|_| "Could not protect viewer sessions. Check database write permissions.")?;
-    if ta_viewer_stats::initialize(&db, settings.backup_path.clone())
-        .await
-        .is_err()
-    {
-        eprintln!("Initial statistics unavailable");
-    }
+    start_statistics(&db, &settings).await;
     config.database = Some(match &db {
         ta_db::Database::Sqlite(pool) => crate::DatabaseProbe::Sqlite(pool.clone()),
         ta_db::Database::Postgres(pool) => crate::DatabaseProbe::Postgres(pool.clone()),
@@ -159,4 +154,68 @@ async fn start() -> Result<(TcpListener, axum::Router), String> {
         .await
         .map_err(|_| "Cannot bind viewer address")?;
     Ok((listener, app))
+}
+
+async fn start_statistics(db: &ta_db::Database, settings: &ta_config::Config) {
+    if ta_viewer_stats::initialize(db, settings.backup_path.clone())
+        .await
+        .is_err()
+    {
+        eprintln!("Initial statistics unavailable");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn daily_statistics_refresh_at_the_configured_local_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = ta_config::Config::from_map([
+            ("BACKUP_PATH", dir.path().to_str().unwrap()),
+            ("VIEWER_TIMEZONE", "Europe/Madrid"),
+            ("STATS_CALCULATION_HOUR", "7"),
+        ])
+        .unwrap();
+        let db = ta_db::Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let ta_db::Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let _before = ta_clock::fix("2026-07-01T04:59:00Z".parse().unwrap());
+        start_statistics(&db, &settings).await;
+        sqlx::query(
+            "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+             VALUES (1,41,'a','private',0)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let chats = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT json_extract(value,'$.chats') FROM metadata WHERE key='cached_stats'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        };
+        tokio::time::pause();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(59)).await;
+        tokio::time::resume();
+        assert_eq!(chats().await, 0);
+        let _at = ta_clock::fix("2026-07-01T05:00:00Z".parse().unwrap());
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        // The calculation uses the database worker and a blocking file walk.
+        for _ in 0..100 {
+            if chats().await == 1 {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(chats().await, 1);
+    }
 }
