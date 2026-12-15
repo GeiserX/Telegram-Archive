@@ -289,42 +289,70 @@ pub(super) async fn remove(db: &Database, key: &str) -> Result<Option<(String, S
 
 /// End one session and remove its owner's push channels in one transaction.
 /// On an error nothing changes, so the same cookie can retry the logout.
+#[cfg(test)]
+pub(super) static END_SESSION_AFTER_READ: std::sync::Mutex<
+    Option<
+        Box<
+            dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                + Send
+                + Sync,
+        >,
+    >,
+> = std::sync::Mutex::new(None);
+
 pub async fn end_session(db: &Database, key: &str) -> Result<Option<(String, String)>, Error> {
-    on_pool!(db, pool, {
-        let mut tx = pool.begin().await?;
-        // Lock the share link before deleting the session row so concurrent
-        // token updates/deletes take locks in the same order, and so a stale
-        // pre-rename session purges only the link's current name, never a
-        // name now owned by another principal.
-        let meta: Option<(String, Option<i32>)> =
-            sqlx::query_as("SELECT role, source_token_id FROM viewer_sessions WHERE token=$1")
-                .bind(key)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let current_link = match meta {
-            Some((ref role, Some(source_id))) if role == "token" => {
-                ta_db::share_link_name(&mut *tx, source_id.into()).await?
+    macro_rules! run {
+        ($tx:expr) => {{
+            let mut tx = $tx;
+            // Lock the share link before deleting the session row so concurrent
+            // token updates/deletes take locks in the same order, and so a stale
+            // pre-rename session purges only the link's current name, never a
+            // name now owned by another principal.
+            let meta: Option<(String, Option<i32>)> =
+                sqlx::query_as("SELECT role, source_token_id FROM viewer_sessions WHERE token=$1")
+                    .bind(key)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            #[cfg(test)]
+            {
+                let hook = END_SESSION_AFTER_READ.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook().await;
+                }
             }
-            _ => None,
-        };
-        let row: Option<(String, String)> =
-            sqlx::query_as("DELETE FROM viewer_sessions WHERE token=$1 RETURNING username,role")
-                .bind(key)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if let Some((name, role)) = &row {
-            let target = if role == "token" {
-                current_link.as_deref()
-            } else {
-                Some(name.as_str())
+            let current_link = match meta {
+                Some((ref role, Some(source_id))) if role == "token" => {
+                    ta_db::share_link_name(&mut *tx, source_id.into()).await?
+                }
+                _ => None,
             };
-            if let Some(owner) = target {
-                ta_db::purge_channels(&mut *tx, owner).await?;
+            let row: Option<(String, String)> = sqlx::query_as(
+                "DELETE FROM viewer_sessions WHERE token=$1 RETURNING username,role",
+            )
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((name, role)) = &row {
+                let target = if role == "token" {
+                    current_link.as_deref()
+                } else {
+                    Some(name.as_str())
+                };
+                if let Some(owner) = target {
+                    ta_db::purge_channels(&mut *tx, owner).await?;
+                }
             }
-        }
-        tx.commit().await?;
-        Ok(row)
-    })
+            tx.commit().await?;
+            Ok(row)
+        }};
+    }
+    // On SQLite, take the write lock up front so the initial SELECT cannot
+    // open a deferred read snapshot whose upgrade to DELETE fails with
+    // SQLITE_BUSY_SNAPSHOT under a concurrent writer.
+    match db {
+        Database::Sqlite(pool) => run!(pool.begin_with("BEGIN IMMEDIATE").await?),
+        Database::Postgres(pool) => run!(pool.begin().await?),
+    }
 }
 
 /// End every session except `keep`, and remove the push channels of every
