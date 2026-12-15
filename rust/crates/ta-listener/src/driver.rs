@@ -305,7 +305,11 @@ impl Listener<'_> {
                     self.message(client, Message::Regular(m), true, &peers, &mut pending, at)
                         .await?
                 }
-                Observation::Deleted => self.delete(Some(chat), &[id]).await?,
+                Observation::Deleted => {
+                    for key in self.delete(Some(chat), &[id]).await? {
+                        pending.shift_remove(&key);
+                    }
+                }
                 _ => {}
             }
         }
