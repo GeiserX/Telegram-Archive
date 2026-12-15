@@ -1,4 +1,4 @@
-use crate::db::{Sql, Stamp, Tx, checked, civil, execute, rows};
+use crate::db::{Sql, Tx, checked, civil, execute, from_civil, rows};
 use chrono::NaiveDateTime;
 use ta_import::{ChatKey, media::Media};
 
@@ -127,7 +127,7 @@ pub(super) async fn save(tx: &mut Tx, key: ChatKey, row: &Media, mode: Write) ->
         row.height.map(checked::<_, i32>).transpose()?,
         row.duration.map(checked::<_, i32>).transpose()?,
         i32::from(row.downloaded),
-        row.download_date.map(Stamp::from_civil).transpose()?,
+        row.download_date.map(from_civil).transpose()?,
         matches!(mode, Write::Replacement)
     );
     Ok(())

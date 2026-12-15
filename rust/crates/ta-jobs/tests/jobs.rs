@@ -115,8 +115,9 @@ impl Archive {
     }
 }
 
-fn stamp(at: i64) -> chrono::NaiveDateTime {
-    DateTime::from_timestamp(at, 0).unwrap().naive_utc()
+// Archive times are stored as 9.x writes them: six fractional digits on SQLite.
+fn stamp(at: i64) -> ta_db::Stamp {
+    ta_db::Stamp(DateTime::from_timestamp(at, 0).unwrap().naive_utc())
 }
 fn identity() -> RequestIdentity {
     RequestIdentity {

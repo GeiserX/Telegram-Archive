@@ -4,9 +4,9 @@
 mod formatting;
 mod media;
 pub use formatting::{Formatting, archive_json};
+pub use store::now;
 #[cfg(any(test, feature = "test-clock"))]
 pub use store::{FixedClock, fix_clock};
-pub use store::{Stamp, now};
 mod store;
 
 use chrono::NaiveDateTime;
