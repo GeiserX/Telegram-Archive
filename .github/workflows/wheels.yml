@@ -31,7 +31,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: wheels-${{ github.ref }}
+  # Preserve manual comparisons across commits even when the branch advances.
+  group: wheels-${{ github.event_name == 'workflow_dispatch' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -173,6 +174,8 @@ jobs:
   upgrade:
     name: Install ${{ matrix.package }} over telegram-archive 9.14.2
     needs: [build, bridge]
+    # A failure on another platform must not hide the Linux upgrade result.
+    if: ${{ !cancelled() && needs.bridge.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
