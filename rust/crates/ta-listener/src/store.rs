@@ -13,8 +13,8 @@ use chrono::NaiveDateTime as Time;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Sqlite, Transaction};
-use ta_backup::{Client, Stamp, Update, User, archive_json};
-use ta_db::Database;
+use ta_backup::{Client, Update, User, archive_json};
+use ta_db::{Database, Stamp};
 
 pub(super) enum Outcome {
     Missing,
