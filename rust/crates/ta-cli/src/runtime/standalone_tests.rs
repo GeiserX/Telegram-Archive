@@ -4,10 +4,14 @@ use std::sync::Mutex;
 
 /// Records the teardown calls. Account 2 fails to start, and the listener of
 /// account `dies`, if any, reports Dead so the wait ends without a signal.
+/// The listener of account `hangs` never finishes starting, and account
+/// `sticks` fails to disconnect.
 #[derive(Default)]
 struct Recorder {
     calls: Mutex<Vec<String>>,
     dies: Option<usize>,
+    hangs: Option<usize>,
+    sticks: Option<usize>,
 }
 
 impl Recorder {
@@ -54,7 +58,10 @@ impl BackupJobs for Recorder {
     async fn attach(&self, _: Account) -> JobResult {
         Ok(())
     }
-    async fn start_listener(&self, _: Account) -> JobResult {
+    async fn start_listener(&self, account: Account) -> JobResult {
+        if self.hangs == Some(account.index) {
+            std::future::pending::<()>().await;
+        }
         Ok(())
     }
     async fn reload_tracked_chats(&self, _: Account) -> JobResult {
@@ -75,7 +82,11 @@ impl BackupJobs for Recorder {
     }
     async fn disconnect(&self, index: usize) -> JobResult {
         self.log("disconnect", index);
-        Ok(())
+        if self.sticks == Some(index) {
+            Err(JobError)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -91,7 +102,9 @@ const TORN_DOWN: [&str; 6] = [
 #[tokio::test]
 async fn a_stop_signal_shuts_down_every_started_client() {
     let jobs = Recorder::default();
-    listen(&jobs, [1, 2, 3], async {}).await.unwrap();
+    listen(&jobs, [1, 2, 3], async {}, &mut Vec::new())
+        .await
+        .unwrap();
     assert_eq!(jobs.calls(), TORN_DOWN);
 }
 
@@ -101,8 +114,95 @@ async fn a_listener_exit_shuts_down_every_started_client() {
         dies: Some(3),
         ..Default::default()
     };
-    listen(&jobs, [1, 2, 3], std::future::pending())
+    listen(&jobs, [1, 2, 3], std::future::pending(), &mut Vec::new())
         .await
         .unwrap();
     assert_eq!(jobs.calls(), TORN_DOWN);
+}
+
+/// The signal is ready before the run starts and the third start never ends,
+/// so only a stop that is watched during startup can return at all.
+#[tokio::test]
+async fn a_stop_during_startup_shuts_down_every_started_client() {
+    let jobs = Recorder {
+        hangs: Some(3),
+        ..Default::default()
+    };
+    let mut err = Vec::new();
+    let run = listen(&jobs, [1, 2, 3], async {}, &mut err);
+    tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("the stop signal ends a start in progress")
+        .unwrap();
+    assert_eq!(
+        jobs.calls(),
+        [
+            "close_listener 2",
+            "disconnect 2",
+            "close_listener 3",
+            "disconnect 3",
+            "close_listener 1",
+            "disconnect 1",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_shutdown_after_a_failed_start_fails_the_run() {
+    let jobs = Recorder {
+        sticks: Some(2),
+        ..Default::default()
+    };
+    let mut err = Vec::new();
+    let result = listen(&jobs, [1, 2, 3], async {}, &mut err).await;
+    assert!(matches!(result, Err(Failure::Reported)), "{result:?}");
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Account 2: listener failed to start.\nAccount 2: shutdown failed.\n"
+    );
+    assert_eq!(jobs.calls(), TORN_DOWN);
+}
+
+const CHILD: &str = "TA_STANDALONE_CLOSED_STDERR_CHILD";
+
+/// A closed stderr makes printing panic. The run reports to stderr after a
+/// failed start, and must still shut down every client it started. The child
+/// waits until its stderr has no reader before it runs.
+#[cfg(unix)]
+#[test]
+fn a_closed_stderr_still_shuts_down_every_started_client() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    if std::env::var_os(CHILD).is_some() {
+        std::io::stdin().read_exact(&mut [0]).unwrap();
+        let jobs = Recorder::default();
+        let run = std::panic::AssertUnwindSafe(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(listen(&jobs, [1, 2, 3], async {}, &mut std::io::stderr()))
+        });
+        let _ = std::panic::catch_unwind(run);
+        println!("calls {:?}", jobs.calls());
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "runtime::standalone_tests::a_closed_stderr_still_shuts_down_every_started_client",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    child.stdin.take().unwrap().write_all(&[1]).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(&format!("calls {TORN_DOWN:?}")), "{stdout}");
 }

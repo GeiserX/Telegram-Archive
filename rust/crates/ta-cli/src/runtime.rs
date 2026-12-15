@@ -741,19 +741,25 @@ pub async fn standalone(ctx: Context<'_>) -> HandlerResult {
                 .collect(),
         };
         let indexes = ctx.config.accounts.iter().map(|cfg| cfg.index);
-        listen(&jobs, indexes, stop).await
+        listen(&jobs, indexes, stop, ctx.err).await
     })
     .await
 }
 
 /// Start a listener on every account, wait for a stop signal or for any
-/// listener to end, then tear down every account that started.
+/// listener to end, then tear down every account that started. The signal
+/// also ends a start in progress, as it does for the schedule. Reporting is
+/// best effort and always comes after the teardown it reports, so a closed
+/// stderr can never skip a shutdown.
 async fn listen<J: BackupJobs>(
     jobs: &J,
     indexes: impl IntoIterator<Item = usize>,
     stop: impl std::future::Future<Output = ()>,
+    err: &mut dyn std::io::Write,
 ) -> HandlerResult {
+    let mut stop = std::pin::pin!(stop);
     let mut running = Vec::new();
+    let mut unclean = false;
     for index in indexes {
         let opened = async {
             jobs.connect(index).await?;
@@ -763,13 +769,21 @@ async fn listen<J: BackupJobs>(
             };
             jobs.attach(account).await?;
             jobs.start_listener(account).await
-        }
-        .await;
+        };
+        // A start that is already done wins over the signal; either way every
+        // started account is torn down below.
+        let opened = tokio::select! {
+            biased;
+            opened = opened => opened,
+            () = &mut stop => {
+                unclean |= !shut(jobs, index, None, err).await;
+                return finish(jobs, running, unclean).await;
+            }
+        };
         if opened.is_ok() {
             running.push(index);
         } else {
-            eprintln!("Account {index}: listener failed to start.");
-            teardown(jobs, index).await;
+            unclean |= !shut(jobs, index, Some("listener failed to start"), err).await;
         }
     }
     if running.is_empty() {
@@ -783,16 +797,42 @@ async fn listen<J: BackupJobs>(
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
     };
-    tokio::select! {_=stop=>(),_=ended=>()}
+    tokio::select! {() = stop => (), () = ended => ()}
+    finish(jobs, running, unclean).await
+}
+
+/// Tear down every running account. A listener that ended or failed to close
+/// fails the run, and so does an earlier shutdown that failed.
+async fn finish<J: BackupJobs>(jobs: &J, running: Vec<usize>, unclean: bool) -> HandlerResult {
     let mut failed = false;
     for index in running {
         failed |= !teardown(jobs, index).await;
     }
     if failed {
         Err(Failure::failed("A listener stopped unexpectedly."))
+    } else if unclean {
+        Err(Failure::Reported)
     } else {
         Ok(())
     }
+}
+
+/// Tear down an account that is not running, then report why it stopped and
+/// whether the teardown failed.
+async fn shut<J: BackupJobs>(
+    jobs: &J,
+    index: usize,
+    why: Option<&str>,
+    err: &mut dyn std::io::Write,
+) -> bool {
+    let clean = teardown(jobs, index).await;
+    if let Some(why) = why {
+        let _ = writeln!(err, "Account {index}: {why}.");
+    }
+    if !clean {
+        let _ = writeln!(err, "Account {index}: shutdown failed.");
+    }
+    clean
 }
 
 /// Join the listener, then shut the client down so its update relay drains,
