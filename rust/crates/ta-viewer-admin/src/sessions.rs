@@ -205,7 +205,7 @@ pub async fn end_all(
             }
             ta_db::purge_channels_many(&mut *tx, &owners).await?;
             tx.commit().await?;
-            let deleted = deleted
+            let deleted: Vec<(String, String)> = deleted
                 .into_iter()
                 .map(|(token, name, _, _)| (token, name))
                 .collect();
