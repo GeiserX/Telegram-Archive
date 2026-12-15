@@ -5,7 +5,7 @@ Thank you for considering contributing to Archive-TG!
 ## Quick Start
 
 1. Fork the repository
-2. Clone your fork. Use your fork's own URL and folder name: a fork made before the rename may still be called `Archive-TG`.
+2. Clone your fork. Use your fork's own URL and folder name: a fork made before the rename may still be called `Telegram-Archive`.
 
    ```bash
    git clone https://github.com/YOUR_USERNAME/Archive-TG.git

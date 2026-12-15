@@ -607,7 +607,7 @@ Ranked by value against risk. Each item is something an existing install depends
 ### 7. PyPI ships the binary, and the Python import API retires
 
 - Today: PyPI has shipped `telegram-archive` since 8.17.0 (#492). `run_backup(config, client=…)` takes a live Telethon client, which cannot cross into a Rust engine without keeping Telethon, and Python, in the process. One downstream user is known (#492).
-- Change: publish 10.x as a binary wheel, so `pip install telegram-archive` still puts `telegram-archive` on the path, `viewer` included. A small Python package keeps `__version__` and `run_backup()` as a wrapper around the binary. Importing `Config`, `TelegramBackup` or `telegram_archive.web.main` raises `ImportError` with a link to the upgrade notes. Static binaries go on each GitHub release for people who run the viewer without Docker (#75).
+- Change: publish the same native wheels under `archive-tg` and `telegram-archive` throughout 10.x, so `pip install telegram-archive` still puts `telegram-archive` on the path, `viewer` included. A small Python package keeps `__version__` and `run_backup()` as a wrapper around the binary. Importing `Config`, `TelegramBackup` or `telegram_archive.web.main` raises `ImportError` with a link to the upgrade notes. Static binaries go on each GitHub release for people who run the viewer without Docker (#75).
 - Impact: command-line users see no change. Library users pin `<10` or switch to the command line.
 
 ### 8. Port `copy-db` and retire the one-time scripts
@@ -853,7 +853,7 @@ One row per name or pattern on `main` (9.14.2). "First read at" is the first pla
 | SYNC_DELETIONS_EDITS_OLDER_PER_RUN | int | `0` | backup | telegram_archive/config.py:1018 | env reference | CONFLICT |
 | TELEGRAM_API_HASH | str | unset | backup | scripts/auth_noninteractive.py:49 | env reference | SECRET, CONFLICT |
 | TELEGRAM_API_ID | int | unset | backup | scripts/auth_noninteractive.py:48 | env reference | CONFLICT |
-| TELEGRAM_DEVICE_MODEL | str | `Archive-TG` | backup | telegram_archive/config.py:265 | env reference | — |
+| TELEGRAM_DEVICE_MODEL | str | `Telegram Archive` | backup | telegram_archive/config.py:265 | env reference | — |
 | TELEGRAM_PHONE | str | unset | backup | scripts/auth_noninteractive.py:50 | env reference | NAMING, CONFLICT |
 | TELEGRAM_PHONE_CODE_HASH | str | unset | script | scripts/auth_noninteractive.py:83 | env reference | SECRET |
 | TELEGRAM_PROXY_ADDR | str | unset | backup | telegram_archive/config.py:156 | env reference | CONFLICT |

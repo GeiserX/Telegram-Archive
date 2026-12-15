@@ -91,7 +91,7 @@ In the pictures, "That first one looks like a postcard" had its edit time moved 
 
 ## 4. Reaction history is overwritten
 
-**Today.** `reconcile_reactions` keeps one row per emoji. When a count drops without reaching zero, say from 7 to 5, it writes the new count over the old one. When a taken-back emoji comes back, it clears `removed_at` on the same row. Both earlier states are lost, against the archive principle. Bead `Archive-TG-50y` tracks it. The viewer's list of reactions taken back shows only emojis that went to zero and stayed there.
+**Today.** `reconcile_reactions` keeps one row per emoji. When a count drops without reaching zero, say from 7 to 5, it writes the new count over the old one. When a taken-back emoji comes back, it clears `removed_at` on the same row. Both earlier states are lost, against the archive principle. Bead `Telegram-Archive-50y` tracks it. The viewer's list of reactions taken back shows only emojis that went to zero and stayed there.
 
 In the pictures, seven hearts dropped to five, and the surprised face was taken back and given again.
 
