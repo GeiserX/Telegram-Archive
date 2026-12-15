@@ -869,3 +869,20 @@ async fn a_read_from_before_a_refresh_does_not_refill_the_byte_cache() {
     assert!(reader.await.unwrap().is_some());
     assert!(state.bytes.lock().await.entries.is_empty());
 }
+
+#[test]
+fn statistics_follow_local_calendar_days_across_clock_changes() {
+    let config = ta_config::Config::from_map([
+        ("STATS_CALCULATION_HOUR", "7"),
+        ("VIEWER_TIMEZONE", "Europe/Madrid"),
+    ])
+    .unwrap();
+    for (at, hours) in [
+        ("2026-03-28T06:00:00Z", 23),
+        ("2026-10-24T05:00:00Z", 25),
+        ("2026-07-01T05:00:00Z", 24),
+    ] {
+        let wait = until_next_calculation(&config.viewer, at.parse().unwrap());
+        assert_eq!(wait.as_secs(), hours * 3600);
+    }
+}
