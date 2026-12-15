@@ -63,7 +63,20 @@ Install `Telegram Archive Viewer` and point **Backups** at the same `/mnt/user/a
 
 1. On 9.14.2, disable automatic starts and stop both containers. Save the templates, settings and [a verified backup](../operations/backup-and-restore.md) of the session and backups folders and any external database.
 2. Keep the paths and account names. Set both repositories to `:10`. Start the archiver first. It imports the login automatically. Check the migration and accounts before starting the viewer.
-3. To roll back, stop both containers. Restore the saved folders, database and templates with the 9.14.2 images. Start the archiver and then the viewer. To keep a database written by 10.0, [revoke viewer sessions first](../operations/upgrading.md#rollback-100).
+3. To roll back, stop both containers and restore the saved 9.14.2 templates and Telegram login files. If you restore the untouched database and matching media, start the archiver and then the viewer. If you keep a database written by 10.0, revoke all viewer logins first.
+
+### Revoke viewer logins without Compose
+
+Keep the archiver and every viewer stopped. Run the following commands in the Unraid terminal for the default SQLite layout. For another layout, match the viewer template’s database mounts, network and settings. Pass custom database variables in a private file with `--env-file PATH` before the image name. For PostgreSQL, keep the database server running.
+
+```sh
+curl -fsSLo prepare_viewer_rollback.py https://raw.githubusercontent.com/GeiserX/Telegram-Archive/v10.0.0/scripts/prepare_viewer_rollback.py
+docker run --rm -i --entrypoint python \
+  -v /mnt/user/appdata/telegram-archive/backups:/data/backups \
+  drumsergio/telegram-archive-viewer:9.14.2 - --revoke-all < prepare_viewer_rollback.py
+```
+
+If either command fails, leave both containers stopped. After a successful check, start the 9.14.2 viewer, verify access and resume the archiver. Everyone must sign in to the viewer again.
 
 ## When something goes wrong
 

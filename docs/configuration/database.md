@@ -31,7 +31,7 @@ The backup, viewer and `migrate` use the same order. The first rule that matches
 | `DB_PATH` | `$BACKUP_PATH/telegram_backup.db` | SQLite file. Both services default to `/data/backups/telegram_backup.db`. |
 | `DATABASE_PATH` | unset | Older full-path variable for SQLite. |
 | `DATABASE_DIR` | unset | Older directory variable for SQLite. |
-| `POSTGRES_HOST` | `localhost` | Set `POSTGRES_HOST=postgres` for the bundled service. |
+| `POSTGRES_HOST` | `postgres` in Compose, `localhost` outside Compose | Host of the PostgreSQL server. |
 | `POSTGRES_PORT` | `5432` | Server port. |
 | `POSTGRES_USER` | `telegram` | Database user. |
 | `POSTGRES_PASSWORD` | empty | Database password. |
@@ -90,7 +90,7 @@ The shipped `docker-compose.yml` carries a PostgreSQL service in comments. To tu
     docker compose up -d --wait postgres
     ```
 
-6. For a new installation, run the migration below before starting the applications. For a [rehearsal](../operations/upgrading.md#rehearse-100), restore the dump first.
+6. For a new installation, run `docker compose up -d`. The backup migrates the database on startup. For a [rehearsal](../operations/upgrading.md#rehearse-100), restore the dump before starting either application.
 
 ### An external PostgreSQL server
 
