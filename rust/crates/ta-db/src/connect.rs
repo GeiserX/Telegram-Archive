@@ -544,6 +544,45 @@ mod tests {
         holder.close().await.unwrap();
     }
 
+    /// SQLite must create a WAL archive's -shm file before its first read, so
+    /// a WAL archive in a folder it cannot write does not open at all, in
+    /// 9.14.2 too. The open names the file and gives the read-only advice.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_wal_archive_in_a_read_only_folder_fails_at_open_with_the_advice() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("archive");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("archive.db");
+        let url = crate::sqlite_url(&path).unwrap();
+        let db = connect(&url).await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            panic!()
+        };
+        let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(journal, "wal");
+        // The last connection to close removes the -wal and -shm files.
+        db.close().await;
+        assert!(!folder.join("archive.db-shm").exists());
+        let mode = |bits| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(bits));
+        mode(0o555).unwrap();
+        let opened = connect(&url).await.err();
+        mode(0o755).unwrap();
+        let Some(Error::Open { target, cause }) = opened else {
+            panic!("{opened:?}")
+        };
+        assert_eq!(
+            target,
+            std::path::absolute(&path).unwrap().display().to_string()
+        );
+        assert!(cause.ends_with(&Error::ReadOnly.to_string()), "{cause}");
+        assert!(cause.contains("its -wal and -shm files"), "{cause}");
+    }
+
     fn fake_server(host: &str) -> (PgConnectOptions, String) {
         let (user, secret) = ("archive", format!("pw-{}", std::process::id()));
         let url = format!("postgresql://{user}:{secret}@{host}/archive?password={secret}");
