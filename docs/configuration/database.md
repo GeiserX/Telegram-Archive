@@ -18,6 +18,8 @@ The archive uses SQLite by default. The database is one file, `/data/backups/tel
 
 ## How the database location is resolved
 
+Run `telegram-archive config show` for the backup and `telegram-archive viewer config show` for the viewer. Each reports which setting selected the database. If `DATABASE_URL` is empty, an unknown `DB_TYPE` triggers a warning and falls back to SQLite. Check both services before starting them.
+
 The backup, viewer and `migrate` use the same order. The first rule that matches wins.
 
 1. `DATABASE_URL`, if set.

@@ -22,6 +22,19 @@ A few results differ on unusual archives.
 - A merge of overlapping HTML exports reports the number of distinct messages it stored.
 - When two account rows share one Telegram owner, search labels the sender with the oldest account.
 
+### Settings that changed in 10.0
+
+- [Chat types](../configuration/choosing-chats.md#what-is-captured-by-default). `config check` and `config migrate` warn that a blank `CHAT_TYPES=` selects no types. Write `CHAT_TYPES=private,groups,channels` for the 9.x Compose default or `CHAT_TYPES=none` for no types. Add `,bots` to the default to include bots.
+- [Chat selection by account](../configuration/choosing-chats.md#check-each-account). `config check` and `config show` now report counts after applying each account's filters. Keep your existing `TG_ACCOUNT_<N>_*` overrides and check the counts before capture.
+- [Deletion settings](../configuration/schedule.md#settings-that-can-delete-data). One startup warning lists the settings that can remove data. To keep the 9.x defaults, use `DELETION_MODE=soft` and leave all three `*_DELETE_EXISTING` switches off.
+- [Media retries](../configuration/media.md#within-a-run). The native backup honours `MEDIA_REFRESH_MAX_ATTEMPTS` and `MEDIA_REFRESH_TIMEOUT_SECONDS`. Keep your values or use the 9.x defaults of three attempts and 120 seconds per refresh.
+- [Saved progress](../configuration/schedule.md#where-a-run-picks-up). Through 10.x, `CHECKPOINT_INTERVAL` triggers a warning and has no effect. Remove it. The backup always saves after every batch, as it did with `CHECKPOINT_INTERVAL=1`.
+- [Database selection](../configuration/database.md#how-the-database-location-is-resolved). If `DATABASE_URL` is empty and `DB_TYPE` is unknown, the program warns and uses SQLite. Set `DB_TYPE=sqlite` or `DB_TYPE=postgresql` explicitly. Run `config show` in both services to see which setting selected the database.
+- [Viewer login](../viewer/access.md#the-viewer-starts-closed). `viewer config show` now lists active login methods without secrets. Keep your login settings and verify that only the intended methods appear.
+- [Viewer health check](troubleshooting.md#viewer-container). The default URL now follows the viewer's `VIEWER_PORT`. Keep an explicit `HEALTHCHECK_URL` to check a fixed address, such as `http://127.0.0.1:8000/api/health`.
+- [Notifications](../viewer/live-updates.md#notification-modes). The viewer warns about `ENABLE_NOTIFICATIONS` and flags conflicts with `PUSH_NOTIFICATIONS`. Remove the old switch and set `PUSH_NOTIFICATIONS` to `off`, `basic` or `full` to keep your preferred mode.
+- [Secrets in diagnostics](troubleshooting.md#secrets-in-diagnostics). `config show` and diagnostics now hide secrets in webhook templates, shell commands and transcription URLs. Keep the original values in your private settings file.
+
 ### Check for blockers { #blockers-100 }
 
 Stay on 9.14.2 when one of the following applies.
@@ -102,7 +115,8 @@ docker compose run --rm --no-deps telegram-backup config migrate
 | `DATABASE_DIR` | `DB_PATH` with `/telegram_backup.db` appended to the directory |
 
 - Keep only one name per setting. A non-empty global filter wins over its old alias. For SQLite the old order is `DATABASE_PATH`, `DATABASE_DIR` and then `DB_PATH`. An explicit `DATABASE_URL` takes precedence over the other database settings. Check both services select the intended archive. For bundled PostgreSQL, keep the Compose default `POSTGRES_HOST=postgres`.
-- The 9.x Compose file replaced an empty `CHAT_TYPES=` with `private,groups,channels`. In the 10.0 file an empty value selects no types. Remove the line for the default, or set `CHAT_TYPES=private,groups,channels,bots` for all types. Replace an ambiguous `ALLOW_ANONYMOUS_VIEWER=1` with an explicit `false` to keep access restricted. Choose `true` only if you intend public read access.
+- Review the [settings that changed in 10.0](#settings-that-changed-in-100).
+- Replace an ambiguous `ALLOW_ANONYMOUS_VIEWER=1` with an explicit `false` to keep access restricted. Choose `true` only if you intend public read access.
 - Leave `command` and `entrypoint` unset in the 10.0 Compose file. The standard 9.x Python and Uvicorn commands still translate with a notice. Replace custom scripts with native commands. The backup sends SQLite updates to `telegram-viewer:8000` by default. If you set a custom destination, keep `VIEWER_HOST` and `VIEWER_PORT` in the project’s `.env`. The viewer listens on `0.0.0.0:8000` inside its container. Publish only the address you intend to expose.
 - Both services need the archive under `/data/backups`. Mount any separate database and media directories at the same paths in both containers. For example, if `BACKUP_PATH=/data` and the database lives under `/data/backups`, also mount `./data/media:/data/media` in the viewer. Give UID 1000 write access to the database directory, and keep `/tmp` writable. With PostgreSQL, the viewer can read a read-only media mount.
 - To limit viewer access in an older Compose file, replace the viewer’s `./data:/data` mount with `./data/backups:/data/backups`. Both services run as UID 1000. Keep private account storage exclusive to the backup. Check account names before startup.

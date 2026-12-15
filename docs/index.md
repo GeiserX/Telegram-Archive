@@ -3,7 +3,7 @@ hide:
   - navigation
 ---
 
-# Telegram Archive { .ta-visually-hidden }
+# Telegram-Archive { .ta-visually-hidden }
 
 <p align="center">
   <img src="images/banner.svg" alt="Telegram Archive" width="100%">
@@ -18,9 +18,11 @@ hide:
 
 ---
 
-**Telegram Archive** backs up one or more Telegram accounts to a machine you host, in Docker or from the [Python package](getting-started/pip.md). Telegram Desktop's one-time export omits earlier versions and deleted messages. Telegram Archive runs on a schedule, fetches new messages and keeps the edits and deletions it sees. Start with [Run with Docker](getting-started/docker.md), then [Using the viewer](viewer/using-the-viewer.md). Only the backup talks to Telegram. The viewer reads the archive and can write viewer state.
+**Telegram-Archive** backs up one or more Telegram accounts to a machine you host. Telegram Desktop's one-time export omits earlier versions and deleted messages. Telegram-Archive runs on a schedule and keeps the edits and deletions it sees. Only the backup talks to Telegram. The [viewer](viewer/using-the-viewer.md) reads the archive and can write viewer state.
 
-To run the Rust backup and viewer, [build the Docker images](getting-started/docker.md#rust-images) or [install both executables](reference/cli.md#rust-binaries). If you already have a Python archive, [rehearse the move](operations/upgrading.md#moving-to-rust) before you change any mounts.
+In 10.0 the backup and viewer share one native Rust program. [Run with Docker](getting-started/docker.md) or [install the native program from PyPI](getting-started/pip.md). See the [command reference](reference/cli.md#rust-binaries) for both services.
+
+To stay on Python 9.x, pin both images to `:9`. Read [Upgrading to 10.0](operations/upgrading.md#moving-to-rust) before switching.
 
 <div class="grid cards" markdown>
 
@@ -146,4 +148,4 @@ Looking for a server to run the backup and the viewer (up to 20% off a Hostinger
 
 ## License
 
-Telegram Archive is released under the [GPL-3.0-or-later](https://github.com/GeiserX/Telegram-Archive/blob/main/LICENSE) license. The Rust backup uses grammers. The Python backup uses [Telethon](https://github.com/LonamiWebs/Telethon).
+Telegram-Archive is released under the [GPL-3.0-or-later](https://github.com/GeiserX/Telegram-Archive/blob/main/LICENSE) license. The Rust backup uses grammers.
