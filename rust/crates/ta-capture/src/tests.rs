@@ -6,7 +6,7 @@ use ta_telegram::{
     Download, Error as RpcError, FileOutcome, Page, PeerId, Result as Rpc, TopicCursor,
     tl::{Deserializable, Serializable, types as t},
 };
-use transport::{HistoryPage, Topics};
+use transport::{HistoryPage, RefreshPolicy, Topics};
 
 mod failure;
 mod migration;
@@ -136,6 +136,11 @@ struct Fake {
     check_options: bool,
     flood: bool,
     refresh: Option<i64>,
+    /// This many first saves fail with an expired reference.
+    expired: usize,
+    /// The refresh never answers.
+    stall: bool,
+    policy: Option<RefreshPolicy>,
     saves: Mutex<usize>,
     probe: Option<staging::Probe>,
     gate: Option<std::sync::Arc<receipt::Gate>>,
@@ -287,16 +292,22 @@ impl Source for Fake {
                 .await;
         }
         assert_eq!(file.expected_bytes, Some(3));
-        if self.refresh.is_some() && attempt == 1 {
+        if (self.refresh.is_some() && attempt == 1) || attempt <= self.expired {
             return Err(RpcError::RefreshFile);
         }
         tokio::fs::write(path, b"abc").await?;
         Ok(FileOutcome::Saved { bytes: 3 })
     }
     async fn refresh(&self, _: PeerRef, id: i32) -> Rpc<e::Message> {
+        if self.stall {
+            std::future::pending::<()>().await;
+        }
         let mut m = raw(id);
         m.media = Some(media(self.refresh.unwrap()));
         Ok(m.into())
+    }
+    fn refresh_policy(&self) -> &RefreshPolicy {
+        self.policy.as_ref().unwrap_or_else(RefreshPolicy::from_env)
     }
 }
 
@@ -466,6 +477,71 @@ async fn changed_reference_and_filtered_files_are_not_published() {
         let config = Config::from_map([(key, value)]).unwrap();
         assert!(mapping::attachment(Some(&media(12)), &config.media).is_none());
     }
+}
+
+fn policy(key: &'static str, value: Option<&'static str>) -> RefreshPolicy {
+    RefreshPolicy::from_lookup(|name| (name == key).then_some(value).flatten().map(Into::into))
+}
+
+#[tokio::test]
+async fn the_attempt_count_comes_from_media_refresh_max_attempts() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let defaults = RefreshPolicy::from_lookup(|_| None);
+    assert_eq!(
+        (defaults.max_attempts, defaults.timeout),
+        (3, Duration::from_secs(120))
+    );
+    // The count includes the first download. A bad value warns and keeps
+    // the default; a negative one means no attempt (telegram_backup.py:131-139, :5010).
+    for (value, saves) in [
+        (None, 3),
+        (Some("5"), 5),
+        (Some(" 1 "), 1),
+        (Some("-2"), 0),
+        (Some("many"), 3),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let source = Fake {
+            refresh: Some(12),
+            expired: usize::MAX,
+            policy: Some(policy("MEDIA_REFRESH_MAX_ATTEMPTS", value)),
+            ..Default::default()
+        };
+        assert!(matches!(
+            transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await,
+            Err(RpcError::RefreshFile)
+        ));
+        assert_eq!(*source.saves.lock().unwrap(), saves, "{value:?}");
+        assert!(!path.exists());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_refresh_stops_at_its_deadline_and_the_file_is_tried_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let source = Fake {
+        expired: 1,
+        stall: true,
+        policy: Some(policy("MEDIA_REFRESH_TIMEOUT_SECONDS", Some("30"))),
+        ..Default::default()
+    };
+    let start = tokio::time::Instant::now();
+    // The outer bound only turns a hang into a failure.
+    let done = tokio::time::timeout(
+        Duration::from_secs(3600),
+        transport::transfer(&source, peer(), 4, &file, &path, &config.media, None),
+    )
+    .await;
+    assert!(matches!(done, Ok(Ok(()))));
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_secs(30) && waited < Duration::from_secs(31));
+    assert_eq!(*source.saves.lock().unwrap(), 2);
+    assert_eq!(std::fs::read(&path).unwrap(), b"abc");
 }
 
 #[test]
