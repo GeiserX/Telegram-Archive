@@ -199,30 +199,37 @@ impl Report {
                 declared.insert(index);
             }
         }
-        let mut incomplete = false;
+        // Fill what is missing with placeholders in the private copy, so the
+        // typed parser still checks every complete account at its own index.
+        let placeholder = |field: &str, index: usize| match field {
+            "API_ID" => index.to_string(),
+            "API_HASH" => "placeholder".to_owned(),
+            _ => format!("tg-archive-check-{index}"),
+        };
         let mut expected = 1;
         for index in declared {
-            if expected != index {
-                self.errors.push(format!("TG_ACCOUNT_{expected}_API_ID: missing account, indexes must start at 1 with no gaps."));
-                incomplete = true;
+            for gap in expected..index {
+                self.errors.push(format!("TG_ACCOUNT_{gap}_API_ID: missing account, indexes must start at 1 with no gaps."));
+                for field in ["API_ID", "API_HASH", "PHONE_NUMBER", "SESSION_NAME"] {
+                    checking
+                        .0
+                        .insert(format!("TG_ACCOUNT_{gap}_{field}"), placeholder(field, gap));
+                }
             }
             expected = index.saturating_add(1);
             for field in ["API_ID", "API_HASH", "PHONE_NUMBER"] {
                 let key = format!("TG_ACCOUNT_{index}_{field}");
-                if self.values.get(&key).is_none_or(|v| v.trim().is_empty()) {
-                    self.errors
-                        .push(format!("{key}: missing required setting."));
-                    incomplete = true;
-                } else if field == "API_ID"
-                    && crate::env::integer(&key, self.values[&key].trim()).is_err()
-                {
-                    self.errors.push(format!("{key}: expected an integer."));
-                    incomplete = true;
-                }
+                let value = self.values.get(&key).map_or("", |v| v.trim());
+                let problem = if value.is_empty() {
+                    "missing required setting"
+                } else if field == "API_ID" && crate::env::integer(&key, value).is_err() {
+                    "expected an integer"
+                } else {
+                    continue;
+                };
+                self.errors.push(format!("{key}: {problem}."));
+                checking.0.insert(key, placeholder(field, index));
             }
-        }
-        if incomplete {
-            checking.0.retain(|k, _| !k.starts_with("TG_ACCOUNT_"));
         }
     }
 

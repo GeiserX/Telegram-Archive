@@ -539,6 +539,49 @@ fn a_bad_postgres_port_fails_only_when_the_options_choose_the_database() {
 }
 
 #[test]
+fn an_incomplete_account_does_not_hide_the_errors_of_complete_ones() {
+    let account = |n: &'static str, hash: &'static str, session: &'static str| {
+        [
+            (["TG_ACCOUNT_", n, "_API_ID"].concat(), n.to_owned()),
+            (["TG_ACCOUNT_", n, "_API_HASH"].concat(), hash.to_owned()),
+            (
+                ["TG_ACCOUNT_", n, "_PHONE_NUMBER"].concat(),
+                ["+1000000000", n].concat(),
+            ),
+            (
+                ["TG_ACCOUNT_", n, "_SESSION_NAME"].concat(),
+                session.to_owned(),
+            ),
+        ]
+    };
+    let mut items: Vec<(String, String)> = vec![];
+    items.extend(account("1", "", "first"));
+    items.extend(account("2", "example", ".."));
+    items.extend(account("4", "example", "fourth"));
+    let refs: Vec<(&str, &str)> = items
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let errors = read(Role::Backup, &refs).report.errors;
+    for expected in [
+        "TG_ACCOUNT_1_API_HASH: missing required setting.",
+        "TG_ACCOUNT_3_API_ID: missing account, indexes must start at 1 with no gaps.",
+    ] {
+        assert!(
+            errors.iter().any(|e| e == expected),
+            "{expected}: {errors:?}"
+        );
+    }
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("TG_ACCOUNT_2_SESSION_NAME: ")),
+        "{errors:?}"
+    );
+    assert_eq!(errors.len(), 3, "{errors:?}");
+}
+
+#[test]
 fn a_renamed_file_list_gets_one_rollback_hint() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ids");
