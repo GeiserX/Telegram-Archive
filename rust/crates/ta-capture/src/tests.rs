@@ -143,6 +143,10 @@ struct Fake {
     /// Errors the next refreshes return, in order.
     refresh_errors: Mutex<Vec<RpcError>>,
     refreshes: Mutex<usize>,
+    /// This many first saves stop short of the declared size.
+    short: usize,
+    /// This many first saves never finish.
+    slow: usize,
     policy: Option<RefreshPolicy>,
     saves: Mutex<usize>,
     probe: Option<staging::Probe>,
@@ -295,8 +299,14 @@ impl Source for Fake {
                 .await;
         }
         assert_eq!(file.expected_bytes, Some(3));
+        if attempt <= self.slow {
+            std::future::pending::<()>().await;
+        }
         if (self.refresh.is_some() && attempt == 1) || attempt <= self.expired {
             return Err(RpcError::RefreshFile);
+        }
+        if attempt <= self.short {
+            return Err(RpcError::Short);
         }
         tokio::fs::write(path, b"abc").await?;
         Ok(FileOutcome::Saved { bytes: 3 })
@@ -617,6 +627,108 @@ async fn a_failed_refresh_tries_the_file_again_where_9x_does() {
         );
         assert_eq!(*source.saves.lock().unwrap(), 1, "{shown}");
         assert!(!path.exists());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_and_timed_out_downloads_use_the_same_attempts() {
+    let config = Config::from_map([
+        ("DOWNLOAD_MEDIA_TYPES", "document"),
+        ("DOWNLOAD_TIMEOUT_SECONDS", "10"),
+    ])
+    .unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let short = || Err(RpcError::Short.to_string());
+    // (source, MEDIA_REFRESH_MAX_ATTEMPTS, result, saves, refreshes, seconds)
+    let cases = [
+        // A short download is tried again at once, with no refresh and no
+        // wait (telegram_backup.py:5027-5038).
+        (
+            Fake {
+                short: 2,
+                ..Default::default()
+            },
+            "3",
+            Ok(()),
+            3,
+            0,
+            0,
+        ),
+        (
+            Fake {
+                short: usize::MAX,
+                ..Default::default()
+            },
+            "3",
+            short(),
+            3,
+            0,
+            0,
+        ),
+        // So is a download that hit DOWNLOAD_TIMEOUT_SECONDS (:5066-5082).
+        (
+            Fake {
+                slow: 1,
+                ..Default::default()
+            },
+            "3",
+            Ok(()),
+            2,
+            0,
+            10,
+        ),
+        (
+            Fake {
+                slow: usize::MAX,
+                ..Default::default()
+            },
+            "2",
+            Err(RpcError::Disconnected.to_string()),
+            2,
+            0,
+            20,
+        ),
+        // An expired reference and a short download draw on one budget.
+        (
+            Fake {
+                refresh: Some(12),
+                short: 2,
+                ..Default::default()
+            },
+            "3",
+            Ok(()),
+            3,
+            1,
+            0,
+        ),
+        (
+            Fake {
+                refresh: Some(12),
+                short: 2,
+                ..Default::default()
+            },
+            "2",
+            short(),
+            2,
+            1,
+            0,
+        ),
+    ];
+    for (case, (mut source, attempts, result, saves, refreshes, seconds)) in
+        cases.into_iter().enumerate()
+    {
+        source.policy = Some(policy("MEDIA_REFRESH_MAX_ATTEMPTS", Some(attempts)));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let start = tokio::time::Instant::now();
+        let got = transport::transfer(&source, peer(), 4, &file, &path, &config.media, None)
+            .await
+            .map_err(|e| e.to_string());
+        assert_eq!(got, result, "case {case}");
+        assert_eq!(*source.saves.lock().unwrap(), saves, "case {case}");
+        assert_eq!(*source.refreshes.lock().unwrap(), refreshes, "case {case}");
+        assert_eq!(start.elapsed().as_secs(), seconds, "case {case}");
+        assert_eq!(path.exists(), result.is_ok(), "case {case}");
     }
 }
 
