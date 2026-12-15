@@ -120,12 +120,13 @@ pub fn router(config: ViewerConfig, routes: Router) -> Router {
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed);
     // Preflight must run before method dispatch so Axum does not add an Allow header.
-    // The v10 shape layer sits inside CORS so it sees the handler's own response.
+    // The v10 shape layer and CatchPanicLayer sit inside CORS so caught panics still
+    // receive CORS and security headers.
     ta_viewer_shape::wrap(application)
-        .layer(middleware::from_fn_with_state(cors, policy::apply))
         .layer(CatchPanicLayer::custom(|_| {
             ViewerError::Internal.into_response()
         }))
+        .layer(middleware::from_fn_with_state(cors, policy::apply))
 }
 
 async fn redirect(uri: Uri) -> Response {

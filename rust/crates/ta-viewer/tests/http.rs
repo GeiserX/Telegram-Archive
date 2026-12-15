@@ -439,13 +439,20 @@ async fn integrated_handlers_get_common_errors() {
         "/database",
         get(|| async { ViewerError::DatabaseUnavailable }),
     );
-    let app = router(ViewerConfig::new(WEB), routes);
+    let mut config = ViewerConfig::new(WEB);
+    config.cors_origins = "https://allowed.example".into();
+    let app = router(config, routes);
     for (path, status, detail) in [
         ("/failure", 500, "Internal server error"),
         ("/database", 503, "Database temporarily unavailable"),
     ] {
-        let (parts, body) = request(&app, "GET", path, &[]).await;
+        let (parts, body) =
+            request(&app, "GET", path, &[("origin", "https://allowed.example")]).await;
         assert_eq!(parts.status, status);
+        assert_eq!(
+            parts.headers["access-control-allow-origin"],
+            "https://allowed.example"
+        );
         assert_eq!(json_body(&body), json!({"detail":detail}));
     }
 }
