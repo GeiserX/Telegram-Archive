@@ -7,10 +7,28 @@
 #   docker compose run --rm telegram-backup auth
 #   docker compose up -d
 #
-# Settings live in the env files, not here. This file only wires the two
-# containers together. `docker compose run --rm --no-deps telegram-backup
+# telegram.env holds the Telegram credentials only. Put SESSION_NAME and other settings in .env.
+# `docker compose run --rm --no-deps telegram-backup
 # config check` (and the same for telegram-viewer) validates them, and
 # `config show` prints what each container will use.
+
+# Read database settings from the same Compose project environment for both
+# services, including shell overrides, --env-file and legacy SQLite aliases.
+x-database: &database
+  DATABASE_DIR:
+  DATABASE_PATH:
+  DATABASE_TIMEOUT:
+  DATABASE_URL: ${DATABASE_URL:-}
+  DATABASE_URL_FILE:
+  DB_ECHO:
+  DB_PATH: ${DB_PATH:-/data/backups/telegram_backup.db}
+  DB_TYPE: ${DB_TYPE:-sqlite}
+  POSTGRES_DB: ${POSTGRES_DB:-telegram_backup}
+  POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+  POSTGRES_PASSWORD_FILE:
+  POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+  POSTGRES_USER: ${POSTGRES_USER:-telegram}
 
 x-hardening: &hardening
   restart: unless-stopped
@@ -41,14 +59,45 @@ services:
     env_file:
       - path: .env
         required: false
-      # Telegram credentials, sessions, proxy and per-account settings.
-      # Only this container reads it.
+      # Keep the login in env_file so telegram.env wins over legacy credentials.
       - path: telegram.env
         required: false
     environment:
-      # Wiring, not settings: the archive lives where the volume below puts
-      # it, and realtime pushes go to the viewer service on its port.
+      <<: *database
       BACKUP_PATH: /data/backups
+      # Preserve 9.x overrides from the shell and --env-file. In particular,
+      # CHAT_IDS must reach the backup even when exclusion cleanup is enabled.
+      SESSION_NAME: ${SESSION_NAME:-telegram_backup}
+      SCHEDULE: ${SCHEDULE:-}
+      DOWNLOAD_MEDIA: ${DOWNLOAD_MEDIA:-true}
+      MAX_MEDIA_SIZE_MB: ${MAX_MEDIA_SIZE_MB:-100}
+      DOWNLOAD_CHAT_DESCRIPTION: ${DOWNLOAD_CHAT_DESCRIPTION:-false}
+      BATCH_SIZE: ${BATCH_SIZE:-100}
+      CHECKPOINT_INTERVAL: ${CHECKPOINT_INTERVAL:-1}
+      SKIP_TOPIC_IDS: ${SKIP_TOPIC_IDS:-}
+      CHAT_IDS: ${CHAT_IDS:-}
+      GLOBAL_INCLUDE_CHAT_IDS: ${GLOBAL_INCLUDE_CHAT_IDS:-}
+      GLOBAL_EXCLUDE_CHAT_IDS: ${GLOBAL_EXCLUDE_CHAT_IDS:-}
+      PRIVATE_INCLUDE_CHAT_IDS: ${PRIVATE_INCLUDE_CHAT_IDS:-}
+      PRIVATE_EXCLUDE_CHAT_IDS: ${PRIVATE_EXCLUDE_CHAT_IDS:-}
+      GROUPS_INCLUDE_CHAT_IDS: ${GROUPS_INCLUDE_CHAT_IDS:-}
+      GROUPS_EXCLUDE_CHAT_IDS: ${GROUPS_EXCLUDE_CHAT_IDS:-}
+      CHANNELS_INCLUDE_CHAT_IDS: ${CHANNELS_INCLUDE_CHAT_IDS:-}
+      CHANNELS_EXCLUDE_CHAT_IDS: ${CHANNELS_EXCLUDE_CHAT_IDS:-}
+      EXCLUDE_DELETE_EXISTING: ${EXCLUDE_DELETE_EXISTING:-false}
+      ENABLE_LISTENER: ${ENABLE_LISTENER:-true}
+      DELETION_MODE: ${DELETION_MODE:-soft}
+      EVENT_WEBHOOK_ENABLED: ${EVENT_WEBHOOK_ENABLED:-false}
+      TRANSCRIPTION_ENABLED: ${TRANSCRIPTION_ENABLED:-true}
+      TRANSCRIPTION_URL: ${TRANSCRIPTION_URL:-}
+      SYNC_DELETIONS_EDITS: ${SYNC_DELETIONS_EDITS:-false}
+      SYNC_DELETIONS_EDITS_DAYS: ${SYNC_DELETIONS_EDITS_DAYS:-0}
+      SYNC_DELETIONS_EDITS_OLDER_PER_RUN: ${SYNC_DELETIONS_EDITS_OLDER_PER_RUN:-0}
+      VERIFY_MEDIA: ${VERIFY_MEDIA:-false}
+      INTERNAL_PUSH_SECRET: ${INTERNAL_PUSH_SECRET:-}
+      INTERNAL_PUSH_SECRET_FILE:
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_CHAT_TITLES: ${LOG_CHAT_TITLES:-false}
       VIEWER_HOST: ${VIEWER_HOST:-telegram-viewer}
       VIEWER_PORT: ${VIEWER_PORT:-8000}
     tmpfs:
@@ -84,6 +133,7 @@ services:
     # Only viewer and shared settings pass through from the project environment.
     # A 9.x .env may still contain backup credentials.
     environment:
+      <<: *database
       BACKUP_PATH: /data/backups
       VIEWER_HOST: 0.0.0.0
       VIEWER_PORT: "8000"
@@ -93,16 +143,8 @@ services:
       AUTH_PROXY_ADMIN_USERS:
       AUTH_PROXY_DEFAULT_ACCESS:
       AUTH_PROXY_HEADER:
-      AUTH_SESSION_DAYS:
+      AUTH_SESSION_DAYS: ${AUTH_SESSION_DAYS:-30}
       CORS_ORIGINS:
-      DATABASE_DIR:
-      DATABASE_PATH:
-      DATABASE_TIMEOUT:
-      DATABASE_URL:
-      DATABASE_URL_FILE:
-      DB_ECHO:
-      DB_PATH:
-      DB_TYPE:
       DISPLAY_CHAT_IDS:
       DISPLAY_CHAT_IDS_FILE:
       ENABLE_NOTIFICATIONS:
@@ -111,8 +153,8 @@ services:
       INTERNAL_PUSH_SECRET_FILE:
       LOG_FORMAT:
       LOG_LEVEL:
-      MAX_WS_CONNECTIONS:
-      MAX_WS_SUBSCRIPTIONS_PER_CONNECTION:
+      MAX_WS_CONNECTIONS: ${MAX_WS_CONNECTIONS:-200}
+      MAX_WS_SUBSCRIPTIONS_PER_CONNECTION: ${MAX_WS_SUBSCRIPTIONS_PER_CONNECTION:-16}
       MEDIA_MAX_DOWNLOAD_ATTEMPTS:
       MEDIA_OPEN_CMD:
       MEDIA_OPEN_PATH_CMD:
@@ -126,12 +168,6 @@ services:
       OIDC_SCOPES:
       OIDC_USERNAME_CLAIM:
       OIDC_USER_MAP:
-      POSTGRES_DB:
-      POSTGRES_HOST:
-      POSTGRES_PASSWORD:
-      POSTGRES_PASSWORD_FILE:
-      POSTGRES_PORT:
-      POSTGRES_USER:
       PUSH_NOTIFICATIONS:
       SECURE_COOKIES:
       SHOW_STATS:
