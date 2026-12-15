@@ -212,6 +212,21 @@ fn migration_keeps_viewer_settings_without_reading_its_files() {
 }
 
 #[test]
+fn migration_checks_the_viewer_values_it_prints() {
+    let loaded = read(Role::Backup, &[("DISPLAY_CHAT_IDS", "abc")]);
+    assert!(loaded.config().is_some());
+    let report = loaded.migration_report();
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert!(
+        report.errors[0].starts_with("DISPLAY_CHAT_IDS: "),
+        "{:?}",
+        report.errors
+    );
+    let report = read(Role::Backup, &[("DISPLAY_CHAT_IDS", "1,2")]).migration_report();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+}
+
+#[test]
 fn native_upgrade_finds_a_skipped_checkout_without_loading_it() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

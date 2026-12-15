@@ -101,6 +101,23 @@ impl Loaded {
             }
         }
         viewer.individual();
+        // The typed parser also checks what the per-name checks cannot, such as
+        // chat ids. Report each name once, and keep going after an error.
+        let mut checking = Env(viewer.values.clone());
+        while let Err(crate::ConfigError::Invalid { name, reason }) =
+            crate::viewer::ViewerConfig::parse(&checking, &mut vec![])
+        {
+            if checking.0.remove(&name).is_none() {
+                break;
+            }
+            let named = |e: &String| {
+                e.strip_prefix(name.as_str())
+                    .is_some_and(|rest| rest.starts_with([':', '=', ' ']))
+            };
+            if !viewer.errors.iter().any(named) {
+                viewer.errors.push(format!("{name}: {reason}."));
+            }
+        }
         self.report.errors.extend(viewer.errors);
         self.report.warnings.extend(viewer.warnings);
         self.report.values.extend(viewer.values);
