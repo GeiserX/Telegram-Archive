@@ -728,3 +728,79 @@ fn transport_settings_from_the_env_file_reach_the_snapshot() {
     // Launcher controls still come only from the process.
     assert_eq!(loaded.get("TA_CONTAINER"), None);
 }
+
+#[test]
+fn migrate_names_the_transport_settings_it_cannot_print() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.env");
+    fs::write(
+        &file,
+        "HTTP_PROXY=http://proxy.invalid:3128\nno_proxy=skip.invalid\nSSL_CERT_FILE=/certs/ca.pem\n",
+    )
+    .unwrap();
+    let process: Values = [(
+        "HTTPS_PROXY".to_owned(),
+        "http://env.invalid:3128".to_owned(),
+    )]
+    .into();
+    let loaded = Loaded::read(Role::Backup, process, Some(&file), true);
+    let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+    commands::run(
+        &["migrate".to_owned()],
+        &loaded.migration_report(),
+        &mut out,
+        &mut err,
+    );
+    let out = String::from_utf8(out).unwrap();
+    for name in ["HTTP_PROXY", "no_proxy", "SSL_CERT_FILE"] {
+        assert!(out.contains(&format!("# {name}=\n")), "{name}: {out}");
+    }
+    assert!(out.contains("# set in --env-file, not printed"), "{out}");
+    // The values may hold credentials, so none is printed.
+    for value in ["proxy.invalid", "skip.invalid", "ca.pem", "env.invalid"] {
+        assert!(!out.contains(value), "{value}: {out}");
+    }
+    // Control: a process setting stays in the environment that sets it.
+    assert!(!out.contains("HTTPS_PROXY"), "{out}");
+}
+
+#[test]
+fn a_huge_account_number_does_not_stop_the_other_checks() {
+    let errors = read(
+        Role::Backup,
+        &[
+            ("TG_ACCOUNT_18446744073709551615_LABEL", "example"),
+            ("SYNC_DELETIONS_EDITS_DAYS", "bad"),
+        ],
+    )
+    .report
+    .errors;
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("SYNC_DELETIONS_EDITS_DAYS")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn an_orphan_account_override_does_not_hide_the_other_accounts_errors() {
+    let errors = read(
+        Role::Backup,
+        &[
+            ("TG_ACCOUNT_1_API_ID", "12345"),
+            ("TG_ACCOUNT_1_API_HASH", "hash-not-real"),
+            ("TG_ACCOUNT_1_PHONE_NUMBER", "+10000000001"),
+            ("TG_ACCOUNT_1_CHAT_IDS", "abc"),
+            ("TG_ACCOUNT_2_CHAT_IDS", "2"),
+        ],
+    )
+    .report
+    .errors;
+    for prefix in ["TG_ACCOUNT_1_CHAT_IDS", "TG_ACCOUNT_2_"] {
+        assert!(
+            errors.iter().any(|e| e.starts_with(prefix)),
+            "{prefix}: {errors:?}"
+        );
+    }
+}

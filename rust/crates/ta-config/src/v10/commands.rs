@@ -562,15 +562,16 @@ fn group_of(name: &str) -> String {
     name.split('_').next().unwrap_or(name).to_owned()
 }
 
-/// Quote a value so compose `env_file` reads it back unchanged.
-fn env_value(value: &str) -> String {
+/// One assignment that both Compose and the native reader read back as
+/// `value`, or `None` when no such line exists and the value must be copied.
+fn env_value(value: &str) -> Option<String> {
     let plain = !value.is_empty()
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_.,:/+@=*%~^[]{}()".contains(c));
-    if value.is_empty() || plain {
+    let quoted = if value.is_empty() || plain {
         value.to_owned()
-    } else if !value.contains(['\'', '\n', '\\']) {
+    } else if !value.contains(['\'', '\n', '\r', '\\']) {
         // A backslash takes the double-quoted form below, where compose and
         // the dotenv reader both decode `\\` to one backslash.
         // Single quotes are literal in compose: no escapes, no interpolation.
@@ -582,17 +583,36 @@ fn env_value(value: &str) -> String {
                 '\\' => quoted.push_str("\\\\"),
                 '"' => quoted.push_str("\\\""),
                 '\n' => quoted.push_str("\\n"),
-                '$' => quoted.push_str("$$"),
+                '\r' => quoted.push_str("\\r"),
                 other => quoted.push(other),
             }
         }
         quoted.push('"');
         quoted
-    }
+    };
+    // The native reader expands `${...}` in every form. Compose expands `$`
+    // inside double quotes, where the native reader keeps `$$` as written.
+    let dollar = value.contains("${") || (value.contains('$') && quoted.starts_with('"'));
+    (!dollar).then_some(quoted)
 }
 
 fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or("").trim()
+}
+
+fn assignment(lines: &mut String, name: &str, value: &str) {
+    match env_value(value) {
+        Some(written) => {
+            let _ = writeln!(lines, "{name}={written}");
+        }
+        None => {
+            let _ = writeln!(
+                lines,
+                "# no single line keeps this value for both Compose and native commands; copy your current line:"
+            );
+            let _ = writeln!(lines, "# {name}=");
+        }
+    }
 }
 
 fn migrate_lines(name: &str, value: &str, source: &str, setting: Option<&Setting>) -> String {
@@ -607,12 +627,10 @@ fn migrate_lines(name: &str, value: &str, source: &str, setting: Option<&Setting
         let _ = writeln!(lines, "# was {source}");
     }
     match classify(setting, name, value, source) {
-        Shown::Plain(value) => {
-            let _ = writeln!(lines, "{name}={}", env_value(&value));
-        }
+        Shown::Plain(value) => assignment(&mut lines, name, &value),
         Shown::Count(_) if !from_file(source) => {
             let joined: Vec<&str> = list_entries(value).collect();
-            let _ = writeln!(lines, "{name}={}", env_value(&joined.join(",")));
+            assignment(&mut lines, name, &joined.join(","));
         }
         Shown::Phone(masked) => {
             let _ = writeln!(
@@ -628,6 +646,14 @@ fn migrate_lines(name: &str, value: &str, source: &str, setting: Option<&Setting
                     "# read from a file; copy your current {source} line, the path is not shown here:"
                 );
                 let _ = writeln!(lines, "# {name}_FILE=");
+            } else if setting.is_none()
+                && (name.to_ascii_uppercase().ends_with("_PROXY") || name == "SSL_CERT_FILE")
+            {
+                let _ = writeln!(
+                    lines,
+                    "# set in {source}, not printed; copy your current line:"
+                );
+                let _ = writeln!(lines, "# {name}=");
             } else {
                 let _ = writeln!(lines, "# secret, not printed; copy your current line:");
                 let _ = writeln!(lines, "# {name}=");
@@ -636,6 +662,15 @@ fn migrate_lines(name: &str, value: &str, source: &str, setting: Option<&Setting
     }
     lines
 }
+
+/// The 9.x docker-compose.yml gives the backup only `.env`, and its
+/// `environment:` block sets the Telegram credentials from that file.
+const TELEGRAM_ENV_USE: &str = "\
+# The docker-compose.yml shipped with 9.x reads only .env. To use this file,
+# add it to the backup's env_file list and delete the backup's TELEGRAM_*
+# entries under environment:, which would replace these values with empty
+# ones. Until then, keep these lines in .env. Never give this file to the viewer.
+";
 
 fn migrate(reg: &Registry, report: &Report) -> Output {
     let mut err = String::new();
@@ -673,6 +708,8 @@ fn migrate(reg: &Registry, report: &Report) -> Output {
             .get(name)
             .is_some_and(|source| from_file(source))
             && equals_default(setting.as_ref(), value)
+            // Compose's fallback for this one differs from the default.
+            && name != "POSTGRES_HOST"
         {
             defaults += 1;
             continue;
@@ -711,6 +748,9 @@ fn migrate(reg: &Registry, report: &Report) -> Output {
         ("telegram.env (read only by the backup)", &telegram_file),
     ] {
         let _ = writeln!(out, "\n# ===== {title} =====");
+        if title.starts_with("telegram.env") {
+            out.push_str(TELEGRAM_ENV_USE);
+        }
         if groups.is_empty() {
             out.push_str("# (nothing to set)\n");
         }
@@ -1329,10 +1369,10 @@ mod tests {
 
     #[test]
     fn env_values_round_trip_shapes() {
+        let env_value = |value: &str| env_value(value).unwrap_or_else(|| panic!("{value:?}"));
         assert_eq!(env_value("plain-1.0"), "plain-1.0");
         assert_eq!(env_value(""), "");
         assert_eq!(env_value("0 3 * * *"), "'0 3 * * *'");
-        assert_eq!(env_value("it's $HOME"), "\"it's $$HOME\"");
         assert_eq!(env_value("a\nb"), "\"a\\nb\"");
         // Read the emitted line back with the same dotenv reader.
         for value in [
@@ -1346,6 +1386,10 @@ mod tests {
             "plain",
             "",
             "tab\tand \"quote\"\\",
+            "a$b",
+            "$HOME/archive",
+            "a\rb",
+            "end\r",
         ] {
             let line = format!("NAME={}\n", env_value(value));
             let (read, warnings) = crate::env::Env::default().dotenv(&line);
@@ -1375,5 +1419,62 @@ mod tests {
         }
         assert_eq!(group_of("TG_ACCOUNT_12_PHONE_NUMBER"), "TG_ACCOUNT_12");
         assert_eq!(group_of("VIEWER_PORT"), "VIEWER");
+    }
+
+    /// Run a command with the real registry.
+    fn real(r: &Report, words: &[&str]) -> String {
+        let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+        assert_eq!(run(&args(words), r, &mut out, &mut err), EXIT_OK);
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn migrate_never_writes_a_dollar_sign_that_reads_back_differently() {
+        for value in ["/tmp/a'$b.db", "/tmp/${HOME}.db", "/tmp/a$b.db"] {
+            let out = real(
+                &report(Role::Backup, &[("DB_PATH", value, ".env")]),
+                &["migrate"],
+            );
+            // Reload the output as the native reader does.
+            let (read, _) = crate::env::Env::default().dotenv(&out);
+            match read.get("DB_PATH") {
+                Some(back) => assert_eq!(back, value, "{out}"),
+                None => assert!(
+                    out.contains("copy your current line:\n# DB_PATH=\n"),
+                    "{out}"
+                ),
+            }
+        }
+        // Control: a dollar sign without braces or quotes is written as is.
+        let out = real(
+            &report(Role::Backup, &[("DB_PATH", "/tmp/a$b.db", ".env")]),
+            &["migrate"],
+        );
+        assert!(out.contains("DB_PATH='/tmp/a$b.db'\n"), "{out}");
+    }
+
+    #[test]
+    fn migrate_says_how_the_shipped_compose_file_reads_telegram_env() {
+        let out = real(&backup(), &["migrate"]);
+        let (_, telegram) = out.split_once("# ===== telegram.env").unwrap();
+        let header: String = telegram
+            .lines()
+            .skip(1)
+            .take_while(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for words in ["env_file", "environment:", "TELEGRAM_", ".env", "viewer"] {
+            assert!(header.contains(words), "{words}: {header}");
+        }
+    }
+
+    #[test]
+    fn migrate_keeps_an_explicit_postgres_host() {
+        // Compose falls back to the postgres service, not to localhost.
+        let r = report(Role::Backup, &[("POSTGRES_HOST", "localhost", ".env")]);
+        assert!(real(&r, &["migrate"]).contains("\nPOSTGRES_HOST=localhost\n"));
+        // Control: another default value is still left out.
+        let r = report(Role::Backup, &[("POSTGRES_PORT", "5432", ".env")]);
+        assert!(!real(&r, &["migrate"]).contains("POSTGRES_PORT="));
     }
 }

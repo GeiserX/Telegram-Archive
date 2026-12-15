@@ -273,7 +273,8 @@ impl Report {
         // Fill missing fields with placeholders in the private copy, so the
         // typed parser still checks every complete account.
         let placeholder = |field: &str, index: usize| match field {
-            "API_ID" => index.to_string(),
+            // Any valid id: the account number may not fit one.
+            "API_ID" => "1".to_owned(),
             "API_HASH" => "placeholder".to_owned(),
             _ => format!("tg-archive-check-{index}"),
         };
@@ -485,10 +486,19 @@ impl Report {
                         checking.0.remove(key);
                     }
                     if old == checking.0.len() {
-                        if name.starts_with("TG_ACCOUNT_") {
-                            // Missing fields or a numbering gap have no bad value
-                            // to remove. Continue checking the global settings.
-                            checking.0.retain(|k, _| !k.starts_with("TG_ACCOUNT_"));
+                        if let Some(rest) = name.strip_prefix("TG_ACCOUNT_") {
+                            // Missing fields or an undeclared account have no bad
+                            // value to remove. Drop that account and keep checking
+                            // the others, or every account if none is named.
+                            let number: String =
+                                rest.chars().take_while(char::is_ascii_digit).collect();
+                            let prefix = format!("TG_ACCOUNT_{number}_");
+                            checking
+                                .0
+                                .retain(|k, _| number.is_empty() || !k.starts_with(&prefix));
+                            if old == checking.0.len() {
+                                checking.0.retain(|k, _| !k.starts_with("TG_ACCOUNT_"));
+                            }
                         } else if name.starts_with("TELEGRAM_PROXY_") {
                             // A missing companion setting has no value to remove.
                             checking.0.retain(|k, _| !k.starts_with("TELEGRAM_PROXY_"));
