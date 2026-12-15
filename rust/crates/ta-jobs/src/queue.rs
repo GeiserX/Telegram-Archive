@@ -146,7 +146,7 @@ impl Queue for Runner {
             reason,
             hash,
             media.duration,
-            now,
+            ta_db::Stamp(now),
             row
         );
         tx.commit().await?;

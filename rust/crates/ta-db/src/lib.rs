@@ -8,6 +8,7 @@ mod migrate;
 mod schema;
 mod settings;
 mod share;
+mod stamp;
 mod viewer;
 
 pub use connect::{connect, postgres_options, read_stamp};
@@ -19,6 +20,7 @@ pub use share::{
     push_owner, share_link_name, share_username,
 };
 use sqlx::{PgPool, SqlitePool};
+pub use stamp::Stamp;
 pub use viewer::AvatarPhotos;
 
 #[derive(Clone, Debug)]
