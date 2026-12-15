@@ -1073,6 +1073,35 @@ async fn pending_media_notice_ignores_orphan_media_rows() {
     );
 }
 
+#[tokio::test]
+async fn deleted_audio_twin_must_match_the_served_chat_and_message() {
+    let db = sqlite().await;
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    filter_message(&db, 1, None).await;
+    sqlx::raw_sql(
+        "INSERT INTO media(account_id,chat_id,message_id,id,type,downloaded,file_path,content_hash)
+         VALUES (1,8,1,'8_1_voice','voice',1,'8/1.ogg','sound'),
+                (1,7,1,'8_1_audio_v3','voice',1,'7/1.ogg','sound');
+         INSERT INTO media_versions(account_id,chat_id,message_id,media_id,date,captured_at,type,downloaded)
+         VALUES (1,7,1,'8_1_audio_v4',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'audio',1);
+         INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at,text,idempotency_key)
+         VALUES (1,'8_1_audio_v2','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Deleted twin','sound'),
+                (1,'7_1_audio','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Other chat','sound'),
+                (1,'8_10_audio','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Other message','sound'),
+                (1,'801_audio','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Wrong delimiter','sound'),
+                (1,'8_1_audio_v3','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Other owner','sound'),
+                (1,'8_1_audio_v4','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'Other history','sound');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let page = get(&app(&db, false), "empty/messages", 200).await;
+    assert_eq!(page[0]["media"]["transcript"]["text"], "Deleted twin");
+    assert_eq!(page[0]["media"]["transcripts"].as_array().unwrap().len(), 1);
+}
+
 // F060: identical audio in another chat never lends its transcript.
 #[tokio::test]
 async fn transcript_twins_stay_inside_the_served_chat() {
