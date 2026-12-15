@@ -1269,3 +1269,35 @@ async fn edit_reaches_delivery_even_when_its_media_row_needs_a_retry() {
     }
     assert_eq!(edits, 1);
 }
+
+#[tokio::test]
+async fn short_cached_file_is_downloaded_again_and_repaired() {
+    use std::os::unix::fs::symlink;
+    for linked in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
+        let (mut l, p) = setup(&cfg).await;
+        let chat = cfg.media_path.join("7");
+        std::fs::create_dir_all(&chat).unwrap();
+        let short = if linked {
+            let shared = cfg.media_path.join("_shared/03");
+            std::fs::create_dir_all(&shared).unwrap();
+            symlink("../_shared/03/12345_test.bin", chat.join("12345_test.bin")).unwrap();
+            shared.join("12345_test.bin")
+        } else {
+            chat.join("12345_test.bin")
+        };
+        std::fs::write(&short, [1, 2]).unwrap();
+        l.apply(&mut Offline, &batch(vec![new(doc(12345))]))
+            .await
+            .unwrap();
+        let path: String = sqlx::query_scalar(
+            "SELECT file_path FROM media WHERE telegram_file_id='12345' AND downloaded=1 AND file_size=3",
+        )
+        .fetch_one(&p)
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), [1, 2, 3], "linked {linked}");
+        assert_eq!(std::fs::read(&short).unwrap(), [1, 2, 3], "linked {linked}");
+    }
+}
