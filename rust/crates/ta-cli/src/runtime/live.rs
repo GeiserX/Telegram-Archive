@@ -35,7 +35,7 @@ pub(super) async fn run(
         let listener = listener.with_delivery(viewer).map_err(|_| Failure::Other)?;
         // Optional delivery never blocks capture. Name only the settings.
         for part in listener.disabled_delivery() {
-            eprintln!("{part}. Archive capture continues.");
+            ta_say::err!("{part}. Archive capture continues.");
         }
         let mut channels = Vec::new();
         for folder in [TelegramFolder::Main, TelegramFolder::Archived] {

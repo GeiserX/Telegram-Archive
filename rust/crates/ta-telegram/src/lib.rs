@@ -1,6 +1,8 @@
 //! Account-scoped Telegram reads and update batches for Telegram Archive.
 //! See the crate README for store ownership and checkpoint rules.
 #![forbid(unsafe_code)]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+#![cfg_attr(test, allow(clippy::print_stdout, clippy::print_stderr))]
 
 mod account;
 mod download;

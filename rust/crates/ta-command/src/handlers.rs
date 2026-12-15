@@ -19,6 +19,9 @@ pub enum Failure {
     Refused(String),
     /// The handler already reported the problem.
     Reported,
+    /// A write failed because its reader went away, as with `| head`. The
+    /// command ends quietly with `ta_say::CLOSED`.
+    Closed,
 }
 
 impl Failure {

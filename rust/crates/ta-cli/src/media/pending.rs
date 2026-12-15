@@ -831,9 +831,10 @@ impl Pass<'_> {
                 .push(row);
         }
         if report.capped != 0 {
-            eprintln!(
+            ta_say::err!(
                 "{} media file(s) reached MEDIA_MAX_DOWNLOAD_ATTEMPTS ({}).",
-                report.capped, self.cfg.media.max_media_download_attempts
+                report.capped,
+                self.cfg.media.max_media_download_attempts
             );
         }
         if chats.is_empty() {
@@ -914,15 +915,20 @@ pub(super) async fn run(
     };
     let r = pass.drain(&reader, index).await?;
     if r.oversize + r.filtered + r.cleared > 0 {
-        eprintln!(
+        ta_say::err!(
             "Media skip reasons changed: {} oversize, {} filtered, {} cleared.",
-            r.oversize, r.filtered, r.cleared
+            r.oversize,
+            r.filtered,
+            r.cleared
         );
     }
     if r.downloaded + r.failed + r.skipped > 0 || r.twins > 0 {
-        eprintln!(
+        ta_say::err!(
             "Pending media retry: {} downloaded, {} skipped, {} failed, {} duplicate row(s) removed.",
-            r.downloaded, r.skipped, r.failed, r.twins
+            r.downloaded,
+            r.skipped,
+            r.failed,
+            r.twins
         );
     }
     Ok(r.downloaded)
