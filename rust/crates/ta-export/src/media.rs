@@ -51,7 +51,7 @@ impl MediaSource for LocalMedia<'_> {
         _may_generate: bool,
     ) -> io::Result<Option<Vec<u8>>> {
         let Some(root) = self.0 else { return Ok(None) };
-        Ok(cached_poster(media, source, root, &root.join(".thumbs")))
+        Ok(cached_poster(media, source, root, None))
     }
 }
 
@@ -87,24 +87,23 @@ pub fn thumbnail_cache_dir(root: &Path, configured: Option<&Path>) -> PathBuf {
 }
 
 /// Consult the viewer's current cache and unambiguous legacy stills.
-/// Call this from a MediaSource with a custom cache or thumbnail generator.
-pub fn cached_poster(media: &Value, source: &Path, root: &Path, cache: &Path) -> Option<Vec<u8>> {
+/// Pass `configured_cache` from `THUMBNAIL_CACHE_DIR` (`None` for `<root>/.thumbs`).
+pub fn cached_poster(
+    media: &Value,
+    source: &Path,
+    root: &Path,
+    configured_cache: Option<&Path>,
+) -> Option<Vec<u8>> {
     let relative = relative_path(media["file_path"].as_str()?, root)?;
-    let canonical_root = root.canonicalize().ok();
-    let default_thumbs = root.join(".thumbs");
-    let is_default = cache == default_thumbs
-        || default_thumbs
-            .canonicalize()
-            .ok()
-            .zip(cache.canonicalize().ok())
-            .is_some_and(|(a, b)| a == b);
-    let cache = if is_default {
-        cache.to_path_buf()
-    } else {
-        thumbnail_cache_dir(root, Some(cache))
-    };
-    let cache = cache.canonicalize().ok()?;
-    cached_in(&relative, source, canonical_root.as_deref(), &cache)
+    let cache = thumbnail_cache_dir(root, configured_cache)
+        .canonicalize()
+        .ok()?;
+    cached_in(
+        &relative,
+        source,
+        root.canonicalize().ok().as_deref(),
+        &cache,
+    )
 }
 
 /// `root` and `cache` are canonical. Every read stays inside `cache`.
@@ -1093,7 +1092,7 @@ mod tests {
         fs::write(&warmed, POSTER).unwrap();
 
         assert_eq!(
-            cached_poster(&media, &file, &root, &cache).as_deref(),
+            cached_poster(&media, &file, &root, Some(&cache)).as_deref(),
             Some(POSTER),
             "cached_poster must hit the viewer's root-scoped cache"
         );
@@ -1103,5 +1102,37 @@ mod tests {
             Some(POSTER),
             "ArchiveMedia must hit the viewer's root-scoped cache without generating"
         );
+    }
+
+    #[test]
+    fn configured_cache_matching_default_thumbs_path_still_uses_root_scope() {
+        let base = tempfile::tempdir().unwrap();
+        let (root, file, media) = archive(base.path(), "clip.mp4");
+        let default_thumbs = root.join(".thumbs");
+        let canonical = root.canonicalize().unwrap();
+        let scope = format!(
+            "{:x}",
+            Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+        );
+        let warmed = default_thumbs.join(&scope).join("320/-7/clip.mp4.webp");
+        fs::create_dir_all(warmed.parent().unwrap()).unwrap();
+        fs::write(&warmed, POSTER).unwrap();
+
+        let normalized = PathBuf::from(format!("{}/./.thumbs/", root.display()));
+        for configured in [default_thumbs.as_path(), normalized.as_path()] {
+            assert_eq!(
+                cached_poster(&media, &file, &root, Some(configured)).as_deref(),
+                Some(POSTER),
+                "cached_poster must keep root scoping for configured {}",
+                configured.display()
+            );
+            let mut source = ArchiveMedia::new(&root, Some(configured), no_generator);
+            assert_eq!(
+                source.poster(&media, &file, false).unwrap().as_deref(),
+                Some(POSTER),
+                "ArchiveMedia must keep root scoping for configured {}",
+                configured.display()
+            );
+        }
     }
 }
