@@ -64,10 +64,10 @@ reader() {
 
 new_volume
 docker image inspect "$BACKUP" | jq -e '.[0].Config |
-    (.Entrypoint[0] | split("/")[-1]) == "start-archive" and .Cmd == ["telegram-archive","schedule"]
-    and .Healthcheck.Test == ["CMD","telegram-archive","check-health"]'
+    (.Entrypoint[0] | split("/")[-1]) == "start-archive" and .Cmd == ["archive-tg","schedule"]
+    and .Healthcheck.Test == ["CMD","archive-tg","check-health"]'
 docker image inspect "$VIEWER" | jq -e '.[0].Config |
-    (.Entrypoint[0] | split("/")[-1]) == "start-viewer" and .Cmd == ["telegram-archive","viewer"]
+    (.Entrypoint[0] | split("/")[-1]) == "start-viewer" and .Cmd == ["archive-tg","viewer"]
     and .Healthcheck.Test == ["CMD","/usr/local/bin/check-viewer"]
     and .StopSignal == "SIGINT" and (.ExposedPorts | keys) == ["8000/tcp"]'
 [[ $(run --entrypoint id "$BACKUP" -u) == 1000 ]]
@@ -80,8 +80,16 @@ binary=$(run --entrypoint sha256sum "$BACKUP" /usr/local/bin/telegram-archive)
 # Command substitution inside [[ ]] hides a failed command, so read each
 # version first: two identical error exits must not count as a match.
 version=$(run "$BACKUP" --version)
-[[ $version =~ ^telegram-archive\ [0-9] ]]
+[[ $version =~ ^Archive-TG\ [0-9] ]]
 [[ $(run "$VIEWER" --version) == "$version" ]]
+for image in "$BACKUP" "$VIEWER"; do
+    for command in archive-tg telegram-archive; do
+        reported=$(run "$image" "$command" --version)
+        [[ $reported == "$version" ]]
+        reported=$(run --entrypoint "$command" "$image" --version)
+        [[ $reported == "$version" ]]
+    done
+done
 # The 9.x program names link to each image's wrapper. Neither image has Python.
 docker run --rm --network none --entrypoint sh "$VIEWER" -ec '
 for name in generate-dummy-db telegram-archive-viewer; do
@@ -115,9 +123,9 @@ done
 run "$BACKUP" --help
 run "$BACKUP" backup --help
 for module in telegram_archive src; do
-    run "$BACKUP" python -m "$module" auth --help | grep -F 'telegram-archive auth'
-    run "$BACKUP" python3 -m "$module.setup_auth" --help | grep -F 'telegram-archive auth'
-    run "$BACKUP" python -m "$module" schedule --help | grep -F 'telegram-archive schedule'
+    run "$BACKUP" python -m "$module" auth --help | grep -F 'archive-tg auth'
+    run "$BACKUP" python3 -m "$module.setup_auth" --help | grep -F 'archive-tg auth'
+    run "$BACKUP" python -m "$module" schedule --help | grep -F 'archive-tg schedule'
 done
 # Legacy commands print one notice on stderr and never repeat their arguments.
 notice=$(run "$BACKUP" python -m telegram_archive --help 2>&1 >/dev/null)
@@ -155,8 +163,8 @@ exec_alias() {
 for name in python python3; do
     notice=$(exec_alias "$BACKUP" "$name" -m src --data-dir /data/alias list-chats --help 2>&1 >/dev/null)
     [[ $notice == 'Running the legacy Python command as telegram-archive.'* ]]
-    exec_alias "$BACKUP" "$name" -m telegram_archive --help | grep -F 'telegram-archive'
-    exec_alias "$BACKUP" "$name" -m telegram_archive.export_backup stats --help | grep -F 'telegram-archive stats'
+    exec_alias "$BACKUP" "$name" -m telegram_archive --help | grep -F 'archive-tg'
+    exec_alias "$BACKUP" "$name" -m telegram_archive.export_backup stats --help | grep -F 'archive-tg stats'
     for command in "-m telegram_archive auth" "-m src --data-dir /data/alias auth --qr" \
             "-m telegram_archive --data=/data/alias auth" "-m telegram_archive.setup_auth" \
             "-m src.setup_auth"; do
@@ -267,7 +275,7 @@ done
 hash=0123456789abcdef0123456789abcdef
 telegram=(-e TELEGRAM_API_ID=12345 -e "TELEGRAM_API_HASH=$hash" -e TELEGRAM_PHONE=+15555550100)
 viewer_env=(-e ALLOW_ANONYMOUS_VIEWER=true)
-for prefix in "" telegram-archive; do
+for prefix in "" archive-tg telegram-archive; do
     # shellcheck disable=SC2086 # An empty prefix adds no argument.
     {
         report=$(run "${telegram[@]}" "$BACKUP" $prefix config check 2>&1)

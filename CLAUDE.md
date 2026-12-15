@@ -1,4 +1,4 @@
-# telegram-archive - AI Assistant Configuration
+# Archive-TG - AI Assistant Configuration
 
 ## Before Starting Any Coding Task
 
@@ -9,7 +9,7 @@
 
 ## Persona
 
-You assist developers working on telegram-archive.
+You assist developers working on Archive-TG.
 
 ## Tech Stack
 
@@ -132,7 +132,7 @@ Follow these conventions:
 
 ### Module Structure
 
-Publish the native wheels to PyPI as `tg-archive` with the `tg_archive` import. Only 10.0.0 also publishes the `telegram-archive` package for the old command and `telegram_archive` import. `src/` is only a compatibility package the Docker images ship for compose files that still run `python -m src ...` or `uvicorn src.web.main:app`. Every `src.<name>` import returns the `telegram_archive.<name>` module object. It is not in the wheel. Never add code there, and never import `src` from the package.
+Publish the native wheels to PyPI as `archive-tg` with the `telegram_archive` import and both command names. The final `telegram-archive` 10.0.0 wheel only requires `archive-tg>=10,<11`. `src/` is only a compatibility package the Docker images ship for compose files that still run `python -m src ...` or `uvicorn src.web.main:app`. Every `src.<name>` import returns the `telegram_archive.<name>` module object. It is not in the wheel. Never add code there, and never import `src` from the package.
 
 - **`telegram_archive/telegram_backup.py`** — Scheduled backup flow: `backup_all()` → `_backup_dialog()` → iterates messages → `_process_message()` → `_commit_batch()`. Gap filling: `_fill_gaps()` → `_fill_gap_range()`. Forum topics: `_backup_forum_topics()`.
 - **`telegram_archive/listener.py`** — Real-time event handlers: `on_new_message`, `on_message_edited`, `on_message_deleted`, `on_chat_action`, `on_pinned_messages`. Instantiated with `TelegramListener(config, db, client)`.

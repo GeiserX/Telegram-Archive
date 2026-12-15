@@ -1,8 +1,10 @@
 # Install from PyPI
 
-The `tg-archive` wheel installs the `tg-archive` command, the `tg_archive` Python package and the viewer assets. The program prints `telegram-archive` in usage examples. When following Docker or native examples in this guide, run `tg-archive` instead. For an existing installation, start with [Upgrading to 10.0](../operations/upgrading.md#upgrading-to-100).
+The `archive-tg` wheel installs the native program, viewer assets and the `telegram_archive` Python package. Both `archive-tg` and `telegram-archive` run the same program through 10.x.
 
-If you still use `telegram-archive` or `import telegram_archive`, install `telegram-archive==10.0.0`. This final compatibility package provides those names and depends on `tg-archive>=10.0.0,<11`. Upgrade `tg-archive` to receive later 10.x fixes. Remove the compatibility package before moving to v11.
+The final `telegram-archive==10.0.0` package only depends on `archive-tg>=10,<11`. Use `python -m pip install --upgrade "archive-tg<11"` for later 10.x fixes. Remove the compatibility package before moving to v11.
+
+Use a fresh virtual environment for 10.x. Removing 9.x after installing the new wheel can delete files they share. See [Upgrading a pip install](../operations/upgrading.md#upgrading-a-pip-install).
 
 ## Availability
 
@@ -24,8 +26,8 @@ Without them, no command fails. Videos get no thumbnail, and transcription sends
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install "tg-archive==10.0.0"
-tg-archive --version
+python -m pip install "archive-tg==10.0.0"
+archive-tg --version
 ```
 
 On Windows use `.venv\Scripts\Activate.ps1` in PowerShell. The version must be `10.0.0`.
@@ -43,21 +45,21 @@ Set `BACKUP_PATH` to a writable, absolute archive path in both files. The backup
 For a new archive, run the following in the activated environment.
 
 ```bash
-tg-archive --env-file backup.env config check
-tg-archive --env-file backup.env migrate
-tg-archive --env-file backup.env auth
-tg-archive --env-file backup.env backup
+archive-tg --env-file backup.env config check
+archive-tg --env-file backup.env migrate
+archive-tg --env-file backup.env auth
+archive-tg --env-file backup.env backup
 ```
 
-Check the first backup before you run `tg-archive --env-file backup.env schedule`. Stop the one-off backup before running the scheduler.
+Check the first backup before you run `archive-tg --env-file backup.env schedule`. Stop the one-off backup before running the scheduler.
 
 ## The viewer
 
 Set `VIEWER_USERNAME` and `VIEWER_PASSWORD` in the viewer file and use the same archive location. Start the viewer in a second terminal with the environment activated.
 
 ```bash
-tg-archive --env-file viewer.env viewer config check
-tg-archive --env-file viewer.env viewer
+archive-tg --env-file viewer.env viewer config check
+archive-tg --env-file viewer.env viewer
 ```
 
 Open <http://127.0.0.1:8000>. For SQLite live updates, set the backup’s `VIEWER_HOST=127.0.0.1` and `VIEWER_PORT=8000`.

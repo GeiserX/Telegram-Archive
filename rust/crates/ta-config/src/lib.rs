@@ -177,16 +177,16 @@ pub(crate) fn join_same_drive(dir: &str, name: &str) -> Option<String> {
     Some(joined)
 }
 
-pub(crate) const LOCK_NAME: &str = "must not name the session lock file .tg-archive.lock";
+pub(crate) const LOCK_NAME: &str = "must not name the session lock file .telegram-archive.lock";
 
-// The process lock is `.tg-archive.lock` in the session folder. The store of
+// The process lock is `.telegram-archive.lock` in the session folder. The store of
 // `x` and of `x.session` is `x`, so either spelling would put the store on
 // the lock file. Compare without case for case-insensitive file systems.
 pub(crate) fn names_lock_file(name: &str) -> bool {
     let last = name.rsplit(std::path::is_separator).next().unwrap_or("");
-    last.strip_suffix(".session")
-        .unwrap_or(last)
-        .eq_ignore_ascii_case(".tg-archive.lock")
+    let name = last.strip_suffix(".session").unwrap_or(last);
+    name.eq_ignore_ascii_case(".telegram-archive.lock")
+        || name.eq_ignore_ascii_case(".tg-archive.lock")
 }
 
 fn absolute(path: impl AsRef<Path>) -> Result<PathBuf> {

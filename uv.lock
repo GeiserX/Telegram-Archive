@@ -1535,7 +1535,7 @@ wheels = [
 ]
 
 [[package]]
-name = "tg-archive"
+name = "archive-tg"
 version = "10.0.0"
 source = { editable = "." }
 dependencies = [

@@ -1,7 +1,7 @@
 # Docker images
 
-One Dockerfile builds `drumsergio/tg-archive` and
-`drumsergio/tg-archive-viewer`. Releases publish both as `10.0.0`.
+One Dockerfile builds `drumsergio/archive-tg` and
+`drumsergio/archive-tg-viewer`. Releases publish both as `10.0.0`.
 To move a 9.x archive, follow [Upgrading to 10.0](../../docs/operations/upgrading.md#upgrading-to-100).
 [REHEARSAL.md](REHEARSAL.md) is the synthetic test recipe for that move.
 
@@ -74,7 +74,8 @@ child mount can cause `EXDEV`. The default `/app/demo-data` is unwritable.
 For `export-chat`, specify `-o /data/backups/chat.json` or stream JSON with
 `-o -`. The default output directory is also under `/app`.
 
-Backup runs `telegram-archive schedule` by default. Arguments replace
+Both images support `archive-tg` and its `telegram-archive` alias through 10.x.
+Backup runs `archive-tg schedule` by default. Arguments replace
 `schedule`. The wrapper sets `TA_CONTAINER_MIGRATE=1` and the CLI resolves
 the target **after** parsing flags. Commands including `stats` can migrate
 it. Help, parse errors, `auth` and `check-health` skip migration. Explicit
@@ -112,7 +113,7 @@ Use **Rust candidate images** in GitHub Actions with a version such as
 `v10.0.0-rc.1`. Only `vX.Y.Z-rc.N` is accepted, with a positive candidate
 number and no leading zeroes. Choose a fresh number for each publication.
 The workflow sets the version in its temporary checkout. For example,
-both images tagged `v10.0.0-rc.1` must print `telegram-archive 10.0.0-rc.1`
+both images tagged `v10.0.0-rc.1` must print `Archive-TG 10.0.0-rc.1`
 when started with `--version`. The shipped Python version stays unchanged.
 Do not create a Git tag. Version tags trigger the release workflows.
 
@@ -126,7 +127,7 @@ a live scheduler or establish full archive parity.
 Select `main` and enable **publish** to transfer the tested images to the publish
 job. The run title records the candidate version and source branch. That job uses the existing `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`
 secrets to push and read back both multi-platform manifests. The only
-registry destinations are `drumsergio/tg-archive:vX.Y.Z-rc.N` and
-`drumsergio/tg-archive-viewer:vX.Y.Z-rc.N`. The two pushes are separate.
+registry destinations are `drumsergio/archive-tg:vX.Y.Z-rc.N` and
+`drumsergio/archive-tg-viewer:vX.Y.Z-rc.N`. The two pushes are separate.
 If one fails, verify both repositories before using either image. The
 workflow leaves stable, `latest` and `dev` tags alone.

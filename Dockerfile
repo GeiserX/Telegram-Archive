@@ -159,8 +159,8 @@ EXPOSE 8000
 CMD ["uvicorn", "telegram_archive.web.main:app", "--host", "0.0.0.0", "--port", "8000"]
 
 # One build, two images, one binary. Build from the repository root:
-#   --target backup  for drumsergio/tg-archive (also the default)
-#   --target viewer  for drumsergio/tg-archive-viewer
+#   --target backup  for drumsergio/archive-tg (also the default)
+#   --target viewer  for drumsergio/archive-tg-viewer
 # Both copy the same telegram-archive executable from the builder stage. The
 # viewer image never gets a session folder, generate-dummy-db or Python.
 # python, python3, uvicorn and alembic link to each image's wrapper, so 9.x
@@ -182,6 +182,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates ffmpeg media-types tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 1000 telegram \
+    && ln -s telegram-archive /usr/local/bin/archive-tg \
     && mkdir -p /data/backups \
     && chown -R telegram:telegram /data
 ENV TA_CONTAINER=1 BACKUP_PATH=/data/backups LOG_LEVEL=INFO
@@ -216,7 +217,7 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
 # The viewer drains requests on Ctrl+C.
 STOPSIGNAL SIGINT
 ENTRYPOINT ["/usr/local/bin/start-viewer"]
-CMD ["telegram-archive", "viewer"]
+CMD ["archive-tg", "viewer"]
 
 # Last stage, so a build without --target produces the backup image.
 FROM runtime AS backup
@@ -236,6 +237,6 @@ RUN for name in python python3 uvicorn alembic; do \
 USER telegram
 VOLUME ["/data"]
 HEALTHCHECK --interval=60s --timeout=10s --start-period=300s --retries=3 \
-    CMD ["telegram-archive", "check-health"]
+    CMD ["archive-tg", "check-health"]
 ENTRYPOINT ["/usr/local/bin/start-archive"]
-CMD ["telegram-archive", "schedule"]
+CMD ["archive-tg", "schedule"]
