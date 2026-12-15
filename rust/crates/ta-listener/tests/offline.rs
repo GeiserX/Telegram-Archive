@@ -1149,3 +1149,116 @@ async fn listener_times_keep_six_fractional_digits() {
         assert_eq!(text, "2025-01-01 00:00:00.123456", "{q}");
     }
 }
+
+// A client whose download must not be reached.
+struct NoDownload;
+impl Client for NoDownload {
+    async fn dialogs(&mut self, _: bool) -> Result<Vec<User>> {
+        panic!()
+    }
+    async fn history(&mut self, _: i64, _: i64) -> Result<()> {
+        panic!()
+    }
+    fn history_observed_at(&self) -> chrono::NaiveDateTime {
+        unreachable!("a listener never returns history rows")
+    }
+    async fn next_message(&mut self) -> Result<Option<Message>> {
+        panic!()
+    }
+    async fn pinned(&mut self, _: i64, _: usize) -> Result<Vec<i64>> {
+        panic!()
+    }
+    async fn folders(&mut self) -> Result<Vec<Folder>> {
+        panic!()
+    }
+    async fn download(&mut self, _: i64, _: i64, _: &Document) -> Result<Vec<u8>> {
+        panic!("the file was downloaded again")
+    }
+}
+
+// A whole file already in _shared under the same name is linked, not
+// downloaded again, as 9.x does.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_file_already_in_shared_is_linked_without_a_download() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
+    let (mut listener, pool) = setup(&cfg).await;
+    let shared = cfg.media_path.join("_shared/03");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("12345_test.bin"), [1, 2, 3]).unwrap();
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![new(doc(12345))])]),
+        acks: 0,
+        fail_ack: false,
+    };
+    assert!(
+        listener
+            .drive(&mut feed, &mut NoDownload, pending())
+            .await
+            .is_err()
+    );
+    let link = cfg.media_path.join("7/12345_test.bin");
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        std::path::Path::new("../_shared/03/12345_test.bin")
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT count(*) FROM media WHERE chat_id=7 AND downloaded=1 AND file_size=3"
+        )
+        .await,
+        1
+    );
+}
+
+// A live download whose bytes this account already archived under another
+// name links that shared file and publishes no second copy.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_download_reuses_a_shared_file_with_the_same_bytes() {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
+    let (mut listener, pool) = setup(&cfg).await;
+    let shared = cfg.media_path.join("_shared/03");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("99999_old.bin"), [1, 2, 3]).unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+             VALUES(1,8,'other','private',0);
+         INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+             VALUES(1,8,1,'1970-01-01 00:00:51.000000','old',0,0);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,file_path,
+            file_name,file_size,content_hash,downloaded)
+         VALUES (1,'8_1_document',8,1,'document','99999','8/99999_old.bin','99999_old.bin',3,$1,1)",
+    )
+    .bind(hex::encode(Sha256::digest([1, 2, 3])))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![new(doc(12345))])]),
+        acks: 0,
+        fail_ack: false,
+    };
+    assert!(
+        listener
+            .drive(&mut feed, &mut Offline, pending())
+            .await
+            .is_err()
+    );
+    let link = cfg.media_path.join("7/12345_test.bin");
+    assert_eq!(std::fs::read(&link).unwrap(), [1, 2, 3]);
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        std::path::Path::new("../_shared/03/99999_old.bin")
+    );
+    assert!(!shared.join("12345_test.bin").exists());
+}

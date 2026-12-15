@@ -4,7 +4,7 @@ use crate::{
     atomic::{Staged, compute_file_hash, link_relative, place_copy, replace_prefix, sync_parents},
     layout::{
         SHARED, basename, entry, find_shared_blob, get_shared_file_path, parent,
-        read_shared_target, require_inside,
+        read_shared_target, require_inside, resolve_shared_file_path,
     },
 };
 use std::{
@@ -104,6 +104,27 @@ pub fn deduplicate_shared_file(
         return None;
     }
     find_shared_blob(shared, row.file_name.as_deref()?, digest)
+}
+
+/// Link the absent chat entry `chat` to a whole shared file named `name`,
+/// instead of downloading it again, as 9.x does. False when there is no
+/// such file, or it is not `size` bytes.
+pub fn link_shared(shared: &Path, name: &str, size: u64, chat: &Path) -> io::Result<bool> {
+    let Some(blob) = resolve_shared_file_path(shared, name, None) else {
+        return Ok(false);
+    };
+    let root = shared.canonicalize()?;
+    let whole = blob.canonicalize().is_ok_and(|real| {
+        real.starts_with(&root)
+            && real
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == size)
+    });
+    if !whole {
+        return Ok(false);
+    }
+    link_relative(&blob, chat, true)?;
+    Ok(true)
 }
 
 fn stored(
