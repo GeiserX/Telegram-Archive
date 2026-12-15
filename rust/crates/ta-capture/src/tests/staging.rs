@@ -158,3 +158,17 @@ async fn dropping_history_during_save_removes_the_partial_file() {
         0
     );
 }
+
+#[tokio::test]
+async fn media_refresh_limit_also_bounds_short_history_downloads() {
+    let root = tempfile::tempdir().unwrap();
+    let (db, archive, _) = setup(root.path()).await;
+    let config = Config::from_map([("MEDIA_REFRESH_MAX_ATTEMPTS", "1")]).unwrap();
+    let fake = source(Probe {
+        short: 1,
+        ..Default::default()
+    });
+    let mut c = client(fake, &db, archive.account_id(), &config);
+    assert_eq!(c.run(&archive).await.unwrap().downloads, 0);
+    assert_eq!(*c.source.saves.lock().unwrap(), 1);
+}
