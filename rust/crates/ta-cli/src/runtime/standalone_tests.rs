@@ -163,6 +163,7 @@ async fn a_failed_shutdown_after_a_failed_start_fails_the_run() {
     assert_eq!(jobs.calls(), TORN_DOWN);
 }
 
+#[cfg(unix)]
 const CHILD: &str = "TA_STANDALONE_CLOSED_STDERR_CHILD";
 
 /// A closed stderr makes printing panic. The run reports to stderr after a

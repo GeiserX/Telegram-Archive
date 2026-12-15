@@ -122,7 +122,9 @@ async fn a_closed_stdout_after_the_first_sweep_shuts_down_every_held_client() {
     assert_eq!(sweeps.log(), ["shutdown 1", "shutdown 2", "shutdown 3"]);
 }
 
+#[cfg(unix)]
 const CHILD: &str = "TA_SWEEP_CLOSED_STDERR_CHILD";
+#[cfg(unix)]
 const NAME: &str =
     "runtime::sweep_tests::a_sweep_that_reports_to_a_closed_stderr_shuts_down_every_held_client";
 
