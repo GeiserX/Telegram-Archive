@@ -7,7 +7,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
 };
-use ta_config::{AccountScopedConfig, ChatKind};
+use ta_config::AccountScopedConfig;
 use ta_db::Database;
 use ta_telegram::{
     Backup, Download, FileOutcome, PeerId, PeerRef, Result as Rpc,
@@ -25,7 +25,6 @@ struct Photo {
 #[derive(Clone, Copy)]
 pub struct Avatar {
     peer: PeerRef,
-    kind: ChatKind,
     photo: Option<Photo>,
 }
 
@@ -44,33 +43,23 @@ impl Avatar {
         };
         Some(Self {
             peer: u.into(),
-            kind: ChatKind {
-                is_user: !u.bot,
-                is_bot: u.bot,
-                ..Default::default()
-            },
             photo,
         })
     }
 
     pub fn chat(c: &t::Chat) -> Option<Self> {
         PeerId::chat(c.id)?;
-        Some(Self::group(c.into(), true, &c.photo))
+        Some(Self::group(c.into(), &c.photo))
     }
 
     pub fn channel(c: &t::Channel) -> Option<Self> {
         PeerId::channel(c.id)?;
-        (!c.min).then(|| Self::group(c.into(), c.megagroup, &c.photo))
+        (!c.min).then(|| Self::group(c.into(), &c.photo))
     }
 
-    fn group(peer: PeerRef, group: bool, photo: &e::ChatPhoto) -> Self {
+    fn group(peer: PeerRef, photo: &e::ChatPhoto) -> Self {
         Self {
             peer,
-            kind: ChatKind {
-                is_group: group,
-                is_channel: !group,
-                ..Default::default()
-            },
             photo: match photo {
                 e::ChatPhoto::Photo(p) => Some(Photo {
                     id: p.photo_id,
@@ -136,8 +125,10 @@ struct Metadata<'a> {
 }
 
 impl Capture<'_> {
-    /// Call after the filtered dialog's chat upsert. A failed file transfer
-    /// never rolls back a sighting. An unchanged pointer still retries a file.
+    /// Call after the admitted dialog's chat upsert. The caller owns
+    /// admission: a followed or whitelisted chat counts even when the chat
+    /// filters alone would skip it. A failed file transfer never rolls back a
+    /// sighting. An unchanged pointer still retries a file.
     pub async fn dialog<F: Future<Output = Rpc<FileOutcome>>>(
         &self,
         avatar: Avatar,
@@ -146,9 +137,7 @@ impl Capture<'_> {
         let Some(chat) = avatar.peer.id.bot_api_dialog_id() else {
             return Ok(());
         };
-        if self.scope.should_backup_chat(chat, avatar.kind)
-            && self.record(chat, avatar.photo, None).await?
-        {
+        if self.record(chat, avatar.photo, None).await? {
             let _ = avatar
                 .download(&self.scope.base.media_path, chat, save)
                 .await;
