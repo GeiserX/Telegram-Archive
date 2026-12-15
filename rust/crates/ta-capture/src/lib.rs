@@ -417,7 +417,12 @@ fn failed(slot: &mut Option<CaptureError>, err: ta_telegram::Error) -> Error {
 impl<S: Source> Client for TelegramClient<'_, S> {
     async fn dialogs(&mut self, archived: bool) -> Result<Vec<User>> {
         let list = self.catalog.list(archived, &self.config);
-        if !archived {
+        // The backup captures an archived-only selection too, so its
+        // migrations are reconciled like any other. 9.x reconciles both
+        // lists it backed up (telegram_backup.py:1913).
+        if archived {
+            self.has_primary |= !list.is_empty();
+        } else {
             self.has_primary = !list.is_empty();
         }
         Ok(list)
