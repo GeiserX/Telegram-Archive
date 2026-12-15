@@ -33,13 +33,13 @@ pub fn first_var(keys: &[&str]) -> Option<String> {
             .iter()
             .find_map(|k| loaded.get(k).filter(|v| set(v)).cloned());
     }
+    // As in the snapshot: any process spelling, even empty, hides the file's.
+    if keys.iter().any(|k| env::var_os(k).is_some()) {
+        return keys.iter().find_map(|k| env::var(k).ok().filter(set));
+    }
+    let (file, _) = FILE.get()?.as_ref().ok()?;
     keys.iter()
-        .find_map(|k| env::var(k).ok().filter(set))
-        .or_else(|| {
-            let (file, _) = FILE.get()?.as_ref().ok()?;
-            keys.iter()
-                .find_map(|k| file.get(k).map(str::to_owned).filter(set))
-        })
+        .find_map(|k| file.get(k).map(str::to_owned).filter(set))
 }
 
 pub fn var(key: &str) -> std::result::Result<String, env::VarError> {

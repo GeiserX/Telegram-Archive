@@ -47,6 +47,9 @@ pub struct Loaded {
     // Retain only enough to render the other role's migration lines. Never
     // open that role's files or expose these values to running services.
     migration: Values,
+    // Transport names read from the settings file, with that source. The
+    // report drops sources without a value, so keep them for migrate.
+    transport_files: Values,
 }
 
 static STARTUP: OnceLock<Loaded> = OnceLock::new();
@@ -76,6 +79,12 @@ impl Loaded {
             rollback: vec![],
             from_file: Default::default(),
         };
+        // Transport settings from the settings file are not part of the
+        // report. Name them so the operator copies them; never print them.
+        for (key, source) in std::mem::take(&mut self.transport_files) {
+            self.report.values.insert(key.clone(), String::new());
+            self.report.sources.insert(key, source);
+        }
         if let Some(selection) = self.migration.remove("CHAT_TYPES") {
             // The typed parser uses the empty 9.x spelling internally.
             self.report.values.insert("CHAT_TYPES".into(), selection);
@@ -217,6 +226,7 @@ impl Loaded {
         .filter(|key| from_process(key))
         .filter_map(|name| input.remove(name).map(|v| (name.to_owned(), v)))
         .collect::<Values>();
+        let mut transport_files = Values::new();
         // Transport settings also come from the selected .env. A process value
         // in either spelling hides the file's values for that variable.
         for name in [
@@ -238,6 +248,11 @@ impl Loaded {
                 if let Some(value) = input.remove(*key)
                     && (from_process(key) || !process)
                 {
+                    if !from_process(key)
+                        && let Some(source) = report.sources.get(*key)
+                    {
+                        transport_files.insert((*key).to_owned(), source.clone());
+                    }
                     controls.insert((*key).to_owned(), value);
                 }
             }
@@ -282,6 +297,7 @@ impl Loaded {
             config,
             controls,
             migration,
+            transport_files,
         }
     }
 

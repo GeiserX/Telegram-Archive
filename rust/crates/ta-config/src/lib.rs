@@ -173,13 +173,29 @@ pub(crate) fn join_same_drive(dir: &str, name: &str) -> Option<String> {
     Some(joined)
 }
 
+/// The name as written must end in a file name too: under a verbatim
+/// `\\?\` folder, `Path::join` drops a final `.` and resolves `..`.
+pub(crate) fn name_shape_problem(name: &str, windows: bool) -> Option<&'static str> {
+    let name = if windows {
+        &name[windows_drive_len(name)..]
+    } else {
+        name
+    };
+    let last = name
+        .rsplit(|c| c == '/' || (windows && c == '\\'))
+        .next()
+        .unwrap_or("");
+    matches!(last, "" | "." | "..").then_some(FILE_NAME)
+}
+
 pub(crate) const LOCK_NAME: &str = "must not name the session lock file .tg-archive.lock";
 
 /// Why `name` cannot name a session store in `dir`, if it cannot. Judge the
 /// joined path, not the name, so a drive prefix or separator in the name
 /// cannot hide what the store path really ends in.
 pub(crate) fn session_name_problem(dir: &Path, name: &str) -> Option<&'static str> {
-    store_name_problem(&session_join(dir, name).to_string_lossy(), cfg!(windows))
+    name_shape_problem(name, cfg!(windows))
+        .or_else(|| store_name_problem(&session_join(dir, name).to_string_lossy(), cfg!(windows)))
 }
 
 /// The rule on a joined store path, read with Windows rules when `windows`
@@ -804,5 +820,39 @@ mod store_name_tests {
         }
         let joined = super::join_same_drive(dir, "C:work").unwrap();
         assert_eq!(store_name_problem(&joined, true), None);
+    }
+
+    #[test]
+    fn the_name_as_written_must_end_in_a_file_name() {
+        for (name, windows, problem) in [
+            (".", true, Some(FILE_NAME)),
+            ("..", true, Some(FILE_NAME)),
+            (r"sub\.", true, Some(FILE_NAME)),
+            ("C:..", true, Some(FILE_NAME)),
+            ("telegram_backup", true, None),
+            // Trailing dots stay for the joined check, which knows the folder.
+            (".tg-archive.lock.", true, None),
+            (r"sub\.", false, None),
+            ("sub/.", false, Some(FILE_NAME)),
+            ("telegram_backup", false, None),
+        ] {
+            assert_eq!(super::name_shape_problem(name, windows), problem, "{name}");
+        }
+    }
+
+    // A verbatim folder makes `Path::join` drop `.` and resolve `..`, so the
+    // joined path alone would end in the folder's own name.
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_folder_still_refuses_dot_names() {
+        let dir = std::path::Path::new(r"\\?\C:\data\session");
+        for name in [".", ".."] {
+            assert_eq!(
+                super::session_name_problem(dir, name),
+                Some(FILE_NAME),
+                "{name}"
+            );
+        }
+        assert_eq!(super::session_name_problem(dir, "telegram_backup"), None);
     }
 }

@@ -459,9 +459,13 @@ async fn deliver_with(
             Err(_) => false,
         }
     } else {
-        tokio::time::timeout(Duration::from_millis(200), server.accept())
+        // Wait for the child first, so a late proxied request is still seen.
+        let ok = child.await.unwrap().success();
+        let went = tokio::time::timeout(Duration::from_millis(200), server.accept())
             .await
-            .is_ok()
+            .is_ok();
+        drop(root);
+        return ok && !went;
     };
     let ok = child.await.unwrap().success();
     drop(root);
@@ -481,6 +485,23 @@ async fn process_proxy_settings_win_over_dotenv_spellings() {
         )
         .await
     );
+    // An empty process exclusion still hides the file's other spelling,
+    // with or without the startup snapshot.
+    for install in [false, true] {
+        assert!(
+            deliver_with(
+                &[
+                    ("HTTP_PROXY", "PROXY_URL".into()),
+                    ("NO_PROXY", String::new())
+                ],
+                "no_proxy=recipient.invalid\n".into(),
+                install,
+                true
+            )
+            .await,
+            "install: {install}"
+        );
+    }
     // The process exclusion wins over an uppercase spelling in the file.
     assert!(
         deliver_with(

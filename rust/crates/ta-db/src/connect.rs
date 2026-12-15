@@ -160,12 +160,18 @@ pub(crate) fn sqlite_target(rest: &str) -> &str {
 }
 
 /// SQLx opens these targets as a new, empty in-memory database, even when
-/// they also name a file: `:memory:`, or `mode=memory` in the query.
+/// they also name a file: `:memory:` after percent-decoding, `mode=memory`
+/// or the `memdb` VFS in the query.
 pub(crate) fn sqlite_in_memory(target: &str) -> bool {
     let (database, params) = target.split_once('?').unwrap_or((target, ""));
-    database == ":memory:"
-        || url::form_urlencoded::parse(params.as_bytes())
-            .any(|(key, value)| key == "mode" && value == "memory")
+    // Decoding also turns `+` into a space, which `:memory:` never contains.
+    let decoded: String = url::form_urlencoded::parse(format!("x={database}").as_bytes())
+        .map(|(_, value)| value.into_owned())
+        .collect();
+    decoded == ":memory:"
+        || url::form_urlencoded::parse(params.as_bytes()).any(|(key, value)| {
+            (key == "mode" && value == "memory") || (key == "vfs" && value == "memdb")
+        })
 }
 
 /// Report the Alembic stamp without creating a database or running the
@@ -297,10 +303,23 @@ mod tests {
             Some("001")
         );
         // A memory database would read as unstamped, whatever file it names.
-        for memory in ["?mode=memory", "?cache=private&mode=memory"] {
+        for memory in ["?mode=memory", "?cache=private&mode=memory", "?vfs=memdb"] {
             assert!(matches!(
                 read_stamp(&format!("{url}{memory}")).await,
                 Err(Error::InvalidUrl)
+            ));
+        }
+        // SQLx decodes the name first, so an encoded `:memory:` is memory too.
+        assert!(matches!(
+            read_stamp("sqlite:///%3Amemory%3A").await,
+            Err(Error::InvalidUrl)
+        ));
+        // Control: a file that only ends in `:memory:` is still a file.
+        if cfg!(unix) {
+            let named = dir.path().join(":memory:");
+            assert!(matches!(
+                read_stamp(&format!("sqlite:///{}", named.display())).await,
+                Err(Error::OpenAt { .. })
             ));
         }
         // Control: an ordinary read-only file URL still reads the stamp.

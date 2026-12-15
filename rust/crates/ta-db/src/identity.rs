@@ -20,8 +20,11 @@ fn postgres(opts: &PgConnectOptions, name: &str, revision: &str) -> Value {
     // Add it only when set, so earlier markers stay comparable. The lossy
     // URL is read for this one parameter and never stored.
     if socket.is_none()
-        && let Some((_, addr)) = sqlx::ConnectOptions::to_url_lossy(opts)
-            .query_pairs()
+        // Render a copy with a plain role: SQLx writes the role into the URL
+        // without escaping it, and a `:` or `/` there makes the URL invalid.
+        && let Some((_, addr)) =
+            sqlx::ConnectOptions::to_url_lossy(&opts.clone().username("archive").password(""))
+                .query_pairs()
             .find(|(key, _)| key == "hostaddr")
     {
         value["hostaddr"] = Value::String(addr.into_owned());
@@ -359,6 +362,16 @@ mod tests {
             id(base),
             json!({"kind":"postgres","host":"db.invalid","port":5432,"database":"demo","revision":HEAD})
         );
+        // A role name with URL syntax in it must not break the lookup.
+        let odd =
+            id("postgresql://test%3Arole%2Fname:p%40ss@db.invalid:5432/demo?hostaddr=192.0.2.1");
+        assert_eq!(odd["hostaddr"], "192.0.2.1");
+        assert_eq!(odd["host"], "db.invalid");
+        assert!(
+            id("postgresql://test%3Arole%2Fname@db.invalid:5432/demo")
+                .get("hostaddr")
+                .is_none()
+        );
         // A Unix socket still decides the route when it is set.
         let socket = id("postgresql://synthetic@/demo?host=%2Ftmp%2Fpg&hostaddr=192.0.2.1");
         assert_eq!(socket["host"], "/tmp/pg");
@@ -384,7 +397,7 @@ mod tests {
             Database::configured_backup_matches(&cfg(disk.clone())).unwrap(),
             cfg!(unix).then_some(true)
         );
-        for memory in ["?mode=memory", "?mode=memory&cache=private"] {
+        for memory in ["?mode=memory", "?mode=memory&cache=private", "?vfs=memdb"] {
             assert_eq!(
                 Database::configured_backup_matches(&cfg(format!("{disk}{memory}"))).unwrap(),
                 None,
