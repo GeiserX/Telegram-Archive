@@ -572,6 +572,25 @@ async fn transcript_twins_stay_inside_the_served_chat() {
     let item = &data(&app, "/api/chats/room/media").await["items"][0];
     assert_eq!(item["transcript"]["text"], "same chat");
     assert_eq!(item["transcripts"].as_array().unwrap().len(), 1);
+
+    // Only the deleted twin matches the exact prefix without a conflicting owner.
+    run(
+        &db,
+        "INSERT INTO media (account_id,chat_id,message_id,id,type,downloaded,content_hash)
+         VALUES (1,9,1,'7_1_audio_v3','audio',1,'h');
+         INSERT INTO media_versions (account_id,chat_id,message_id,media_id,downloaded,date,captured_at)
+         VALUES (1,9,1,'7_1_audio_v4',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+         INSERT INTO media_transcripts(id,account_id,media_id,status,requested_at,created_at,idempotency_key)
+         VALUES (101,1,'7_1_audio_v2','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'h'),
+                (102,1,'7_1_audio_v3','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'h'),
+                (103,1,'7_1_audio_v4','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'h'),
+                (104,1,'7_10_audio','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'h'),
+                (105,1,'701_audio','done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'h');",
+    )
+    .await;
+    let item = &data(&app, "/api/chats/room/media?types=voice").await["items"][0];
+    assert_eq!(item["transcripts"].as_array().unwrap().len(), 2);
+    assert_eq!(item["transcript"]["id"], 101);
 }
 
 #[tokio::test]
