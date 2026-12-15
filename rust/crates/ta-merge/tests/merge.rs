@@ -850,6 +850,25 @@ async fn cli_prints_only_counts_and_safe_failures() {
     );
 }
 
+#[cfg(unix)]
+fn copy_executable(from: &Path, to: &Path) {
+    // The copy is written by `cp`, never by this process. A sibling test's fork
+    // therefore can't inherit a write handle to it, and exec can't fail with
+    // ETXTBSY.
+    let status = Command::new("cp").arg(from).arg(to).status().unwrap();
+    assert!(
+        status.success(),
+        "cp {} -> {} failed",
+        from.display(),
+        to.display()
+    );
+}
+
+#[cfg(not(unix))]
+fn copy_executable(from: &Path, to: &Path) {
+    fs::copy(from, to).unwrap();
+}
+
 #[tokio::test]
 async fn cli_reads_the_install_dotenv_and_exported_values_win() {
     let f = Fixture::new().await;
@@ -864,7 +883,7 @@ async fn cli_reads_the_install_dotenv_and_exported_values_win() {
     )
     .unwrap();
     let exe = root.path().join("ta-merge");
-    fs::copy(env!("CARGO_BIN_EXE_ta-merge"), &exe).unwrap();
+    copy_executable(Path::new(env!("CARGO_BIN_EXE_ta-merge")), &exe);
     let run = |database: Option<PathBuf>| {
         let mut cmd = Command::new(&exe);
         cmd.env_clear()

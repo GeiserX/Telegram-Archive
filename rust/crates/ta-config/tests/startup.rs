@@ -103,6 +103,25 @@ fn paths_preserve_empty_and_alias_precedence() {
     assert_eq!(c.database_path, cwd.join("other"));
 }
 
+#[cfg(unix)]
+fn copy_executable(from: &Path, to: &Path) {
+    // The copy is written by `cp`, never by this process. A sibling test's fork
+    // therefore can't inherit a write handle to it, and exec can't fail with
+    // ETXTBSY.
+    let status = Command::new("cp").arg(from).arg(to).status().unwrap();
+    assert!(
+        status.success(),
+        "cp {} -> {} failed",
+        from.display(),
+        to.display()
+    );
+}
+
+#[cfg(not(unix))]
+fn copy_executable(from: &Path, to: &Path) {
+    fs::copy(from, to).unwrap();
+}
+
 #[test]
 fn dotenv_discovery_precedence_and_directory_creation() {
     // A subprocess gives each scenario a clean environment without unsafe
@@ -162,7 +181,7 @@ ignored invalid line
         // cannot read the developer's dotenv file. Exercise module discovery
         // from an unrelated working directory and the standalone fallback.
         let executable = root.path().join("synthetic-config-test");
-        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        copy_executable(&std::env::current_exe().unwrap(), &executable);
         if scenario == "valid" {
             let module = root.path().join("telegram_archive");
             fs::create_dir(&module).unwrap();
