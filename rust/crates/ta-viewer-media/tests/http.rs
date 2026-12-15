@@ -960,3 +960,49 @@ async fn thumbnail_cache_follows_switched_media_root_symlink() {
         );
     }
 }
+
+#[tokio::test]
+async fn media_ignores_unknown_range_unit_and_range_on_head() {
+    let db = sqlite(
+        "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+         VALUES (1,7,'room','private',0);
+        INSERT INTO messages (account_id,chat_id,id,sender_id,date,text,is_outgoing,is_pinned)
+         VALUES (1,7,1,1,'2024-01-01 12:00:00','audio',0,0);
+        INSERT INTO media (account_id,chat_id,message_id,id,type,file_path,downloaded)
+         VALUES (1,7,1,'m1','voice','7/sound.ogg',1);",
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("media");
+    fs::create_dir_all(root.join("7")).unwrap();
+    fs::write(root.join("7/sound.ogg"), "0123456789").unwrap();
+    let router = router_with_options(
+        db,
+        Options {
+            media_root: root,
+            ..Options::default()
+        },
+    );
+    let app = client(&router, "master", false, r#"["room"]"#);
+
+    // Unknown range unit is ignored per RFC 9110 §14.2 -> 200 with full 10-byte file.
+    let (headers, body) =
+        request(&app, "/media/room/1_voice", &[("range", "items=0-1")], 200).await;
+    assert_eq!(headers["content-length"], "10");
+    assert_eq!(&body[..], b"0123456789");
+
+    // HEAD ignores Range per RFC 9110 §14.2 -> 200 with full Content-Length: 10.
+    let req = Request::builder()
+        .method("HEAD")
+        .uri("/media/room/1_voice")
+        .header("range", "bytes=0-1")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(response.headers()["content-length"], "10");
+    let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    assert!(body.is_empty());
+}

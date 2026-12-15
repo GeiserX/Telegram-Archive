@@ -261,6 +261,7 @@ pub(super) async fn thumbnail(
     State(app): State<Shared>,
     Extension(user): Extension<Principal>,
     Params((size, reference, key)): Params<(String, String, String)>,
+    method: Method,
     headers: HeaderMap,
 ) -> Result<Response> {
     let chat = app.chat(&user, &reference).await?;
@@ -295,7 +296,15 @@ pub(super) async fn thumbnail(
         is_video,
     };
     let path = app.thumbs.get(job).await.ok_or_else(unavailable)?;
-    files::serve(&path, &headers, "image/webp", None, files::PRIVATE).await
+    files::serve(
+        &path,
+        &headers,
+        method == Method::HEAD,
+        "image/webp",
+        None,
+        files::PRIVATE,
+    )
+    .await
 }
 
 #[cfg(test)]

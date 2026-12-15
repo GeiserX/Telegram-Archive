@@ -35,6 +35,7 @@ async fn layer_with_head(State(inner): State<Router>, request: Request, next: Ne
         .body(Body::empty())
         .expect("HEAD request metadata builds a valid GET request");
     *get_request.headers_mut() = request.headers().clone();
+    get_request.headers_mut().remove(header::RANGE);
 
     let response = next.run(request).await;
     let headers = response.headers();

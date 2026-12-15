@@ -71,6 +71,7 @@ async fn avatar_file(
     app: &App,
     chat: Chat,
     explicit: Option<i64>,
+    head: bool,
     headers: &HeaderMap,
 ) -> Result<Response> {
     let root = app.root()?;
@@ -100,7 +101,7 @@ async fn avatar_file(
     let photo = |p: i64| dir.join(format!("{}_{p}.jpg", chat.id));
     if let Some(p) = explicit.or(recorded) {
         if let Some(path) = files::contained(&root, &photo(p)).await {
-            return files::serve(&path, headers, "image/jpeg", None, files::PRIVATE).await;
+            return files::serve(&path, headers, head, "image/jpeg", None, files::PRIVATE).await;
         }
         if explicit.is_some() {
             return Err(no_file());
@@ -122,7 +123,7 @@ async fn avatar_file(
         found
     };
     let path = path.ok_or_else(no_file)?;
-    files::serve(&path, headers, "image/jpeg", None, files::PRIVATE).await
+    files::serve(&path, headers, head, "image/jpeg", None, files::PRIVATE).await
 }
 
 pub(super) async fn avatar(
@@ -130,6 +131,7 @@ pub(super) async fn avatar(
     Extension(user): Extension<Principal>,
     Params(reference): Params<String>,
     Query(args): Query<Args>,
+    method: Method,
     headers: HeaderMap,
 ) -> Result<Response> {
     let chat = app.chat(&user, &reference).await?;
@@ -137,12 +139,13 @@ pub(super) async fn avatar(
         .get("photo_id")
         .map(|v| integer("query", "photo_id", v))
         .transpose()?;
-    avatar_file(&app, chat, explicit, &headers).await
+    avatar_file(&app, chat, explicit, method == Method::HEAD, &headers).await
 }
 pub(super) async fn sender(
     State(app): State<Shared>,
     Extension(user): Extension<Principal>,
     Params((reference, message)): Params<(String, String)>,
+    method: Method,
     headers: HeaderMap,
 ) -> Result<Response> {
     let chat = app.chat(&user, &reference).await?;
@@ -162,6 +165,7 @@ pub(super) async fn sender(
             kind: "private".into(),
         },
         None,
+        method == Method::HEAD,
         &headers,
     )
     .await
@@ -278,6 +282,7 @@ pub(super) async fn emoji(
     State(app): State<Shared>,
     Extension(user): Extension<Principal>,
     Params(raw): Params<String>,
+    method: Method,
     headers: HeaderMap,
 ) -> Result<Response> {
     let root = app.root()?;
@@ -292,6 +297,7 @@ pub(super) async fn emoji(
     files::serve(
         &path,
         &headers,
+        method == Method::HEAD,
         mime,
         None,
         "private, max-age=31536000, immutable",

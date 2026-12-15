@@ -710,3 +710,49 @@ async fn head_matches_shaped_get_headers_and_preserves_explicit_405() {
     let denied = call(router, "HEAD", "/api/chats").await;
     assert_eq!(denied.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
+
+#[tokio::test]
+async fn head_wrapper_drops_range_header_when_synthesizing_get() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let raw = r#"[{"id":1,"date":"2026-01-02T03:04:05","is_pinned":1}]"#;
+    let saw_get = Arc::new(AtomicBool::new(false));
+    let seen = saw_get.clone();
+    let inner = Router::new().route(
+        "/api/chats/{chat_ref}/pinned",
+        get(
+            move |method: axum::http::Method, headers: axum::http::HeaderMap| {
+                let seen = seen.clone();
+                async move {
+                    if method == axum::http::Method::GET {
+                        seen.store(true, Ordering::SeqCst);
+                        assert!(
+                            !headers.contains_key(header::RANGE),
+                            "synthesized GET for HEAD must not forward Range"
+                        );
+                    }
+                    (
+                        [
+                            (header::CONTENT_TYPE, "application/json".to_owned()),
+                            (header::CONTENT_LENGTH, raw.len().to_string()),
+                        ],
+                        raw,
+                    )
+                }
+            },
+        ),
+    );
+    let router = crate::wrap(inner);
+    let req = Request::builder()
+        .method("HEAD")
+        .uri("/api/chats/room/pinned")
+        .header(header::RANGE, "bytes=0-1")
+        .body(Body::empty())
+        .unwrap();
+    let resp = router.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(saw_get.load(Ordering::SeqCst));
+    assert!(bytes(resp).await.is_empty());
+}

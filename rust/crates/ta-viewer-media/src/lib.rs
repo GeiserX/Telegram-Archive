@@ -2,7 +2,7 @@
 use axum::{
     Extension, Json, Router,
     extract::{Path as Params, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -26,6 +26,7 @@ macro_rules! with_pool {
     };
 }
 mod files;
+pub use files::{ByteRanges, parse_byte_ranges};
 mod gallery;
 mod images;
 mod open;
@@ -277,6 +278,7 @@ async fn media(
     Extension(user): Extension<Principal>,
     Params((reference, key)): Params<(String, String)>,
     Query(args): Query<Args>,
+    method: Method,
     headers: HeaderMap,
 ) -> Result<Response> {
     let chat = app.chat(&user, &reference).await?;
@@ -307,6 +309,7 @@ async fn media(
     files::serve(
         &path,
         &headers,
+        method == Method::HEAD,
         mime.unwrap_or("application/octet-stream"),
         disposition,
         files::PRIVATE,

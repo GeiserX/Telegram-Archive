@@ -147,51 +147,6 @@ fn not_modified(headers: &HeaderMap, tag: &str, date: &str) -> bool {
         })
 }
 
-fn parse_ranges(value: &str, size: u64) -> Result<Option<Vec<Range<u64>>>, &'static str> {
-    let (unit, value) = value.split_once('=').ok_or("Malformed range header.")?;
-    if !unit.trim().eq_ignore_ascii_case("bytes") {
-        // RFC 9110 §14.2: ignore Range headers with unknown units.
-        return Ok(None);
-    }
-    if value.matches(',').count() >= 100 {
-        return Ok(Some(Vec::new()));
-    }
-    let mut ranges = value
-        .split(',')
-        .filter_map(|part| {
-            let (start, end) = part.split_once('-')?;
-            let (start, end) = (start.trim(), end.trim());
-            if start.is_empty() {
-                return Some(size.saturating_sub(end.parse().ok()?)..size);
-            }
-            let start = start.parse().ok()?;
-            let end = if end.is_empty() {
-                size
-            } else {
-                end.parse::<u64>().ok()?.saturating_add(1).min(size)
-            };
-            Some(start..end)
-        })
-        .collect::<Vec<_>>();
-    if ranges.is_empty() {
-        return Err("Range header: range must be requested");
-    }
-    ranges.sort_unstable_by_key(|r| r.start);
-    let mut merged: Vec<Range<u64>> = Vec::new();
-    for range in ranges {
-        if let Some(last) = merged.last_mut()
-            && range.start <= last.end
-            && !range.is_empty()
-            && !last.is_empty()
-        {
-            last.end = last.end.max(range.end);
-        } else {
-            merged.push(range);
-        }
-    }
-    Ok(Some(merged))
-}
-
 fn ranged(
     file: File,
     headers: &HeaderMap,
@@ -202,39 +157,21 @@ fn ranged(
     date: &str,
 ) -> Response {
     let mut builder = Response::builder().header(CONTENT_TYPE, mime);
-    let mut ranges = Vec::new();
-    // RFC 9110 §14.2: Range applies only to GET, never to HEAD.
-    if !head
-        && let Some(value) = headers.get(RANGE)
-        && headers.get(IF_RANGE).is_none_or(|v| v == tag || v == date)
-        && let Some(parsed) = match parse_ranges(value.to_str().unwrap_or_default(), size) {
-            Ok(ranges) => ranges,
-            Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+    let ranges = match ta_viewer_media::parse_byte_ranges(headers, head, size, tag, date) {
+        ta_viewer_media::ByteRanges::Ignore => Vec::new(),
+        ta_viewer_media::ByteRanges::Partial(spans) => spans,
+        ta_viewer_media::ByteRanges::Malformed(message) => {
+            return (StatusCode::BAD_REQUEST, message).into_response();
         }
-    {
-        if parsed.iter().any(|r| r.start < size && r.is_empty()) {
+        ta_viewer_media::ByteRanges::Unsatisfiable => {
             return (
-                StatusCode::BAD_REQUEST,
-                "Range header: start must be less than end",
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(CONTENT_RANGE, format!("bytes */{size}"))],
+                "",
             )
                 .into_response();
         }
-        if !parsed.is_empty() {
-            let satisfiable: Vec<_> = parsed
-                .into_iter()
-                .filter(|r| r.start < size && !r.is_empty())
-                .collect();
-            if satisfiable.is_empty() {
-                return (
-                    StatusCode::RANGE_NOT_SATISFIABLE,
-                    [(CONTENT_RANGE, format!("bytes */{size}"))],
-                    "",
-                )
-                    .into_response();
-            }
-            ranges = satisfiable;
-        }
-    }
+    };
     let mut closing = String::new();
     let parts = match ranges.as_slice() {
         [] => vec![(String::new(), 0..size)],
