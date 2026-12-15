@@ -1,0 +1,1 @@
+- `ta-merge` reads a PostgreSQL URL the way the archive does. `?ssl=require` and the other asyncpg `ssl` values keep TLS enforced, and options it does not use are dropped before they can be logged with their values.
