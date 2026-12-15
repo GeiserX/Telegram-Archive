@@ -562,3 +562,154 @@ fn postgres_viewer_startup_does_not_create_session_or_backup_dirs() {
         "viewer must not fail on unwritable session/backup dirs; stderr: {stderr}"
     );
 }
+
+#[tokio::test]
+async fn openapi_declares_request_body_for_every_body_consuming_route() {
+    // Discover every handler that reads a request body directly from the
+    // ta-viewer* crate sources, rather than maintaining a manual list.
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut body_fns: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut routes: Vec<(String, String, String)> = Vec::new();
+    let mut stack = vec![crates_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if dir == crates_dir && !name.starts_with("ta-viewer") {
+                    continue;
+                }
+                if name == "tests" {
+                    continue;
+                }
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs")
+                && path.file_name().and_then(|n| n.to_str()) != Some("tests.rs")
+            {
+                let src = fs::read_to_string(&path).unwrap();
+                let stem = path.file_stem().unwrap().to_str().unwrap().to_owned();
+                let crate_name = path
+                    .strip_prefix(crates_dir)
+                    .unwrap()
+                    .components()
+                    .next()
+                    .unwrap()
+                    .as_os_str()
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                // Find async fn declarations whose parameter list has `body: Bytes` or
+                // whose body calls `payload(req)` (ta-viewer-access).
+                for chunk in src.split("async fn ").skip(1) {
+                    let Some(name_end) = chunk.find('(') else {
+                        continue;
+                    };
+                    let fn_name = chunk[..name_end].trim();
+                    let Some(sig_end) = chunk.find('{') else {
+                        continue;
+                    };
+                    let sig = &chunk[name_end..sig_end];
+                    let body_preview = &chunk[sig_end..chunk.len().min(sig_end + 800)];
+                    if sig.contains("body: Bytes") || body_preview.contains("payload(req)") {
+                        body_fns.insert(format!("{crate_name}::{stem}::{fn_name}"));
+                        body_fns.insert(format!("{crate_name}::{fn_name}"));
+                    }
+                }
+                // Find .route("/...", ... post(handler) / put(handler) / patch(handler))
+                let mut rest = src.as_str();
+                while let Some(idx) = rest.find(".route(") {
+                    rest = &rest[idx + 7..];
+                    let snippet = &rest[..rest.len().min(220)];
+                    let Some(q1) = snippet.find('"') else {
+                        continue;
+                    };
+                    let after_q1 = &snippet[q1 + 1..];
+                    let Some(q2) = after_q1.find('"') else {
+                        continue;
+                    };
+                    let route_path = after_q1[..q2].to_owned();
+                    let tail = &after_q1[q2 + 1..];
+                    for method in ["post", "put", "patch"] {
+                        let needle = format!("{method}(");
+                        if let Some(m) = tail.find(&needle) {
+                            let h_start = &tail[m + needle.len()..];
+                            if let Some(h_end) = h_start.find(')') {
+                                let handler = h_start[..h_end].trim();
+                                let key = if handler.contains("::") {
+                                    format!("{crate_name}::{handler}")
+                                } else {
+                                    format!("{crate_name}::{stem}::{handler}")
+                                };
+                                routes.push((method.to_owned(), route_path.clone(), key));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (_, raw) = request(&app(ViewerConfig::new(WEB)), "GET", "/openapi.json", &[]).await;
+    let spec = json_body(&raw);
+    let paths = spec["paths"].as_object().unwrap();
+
+    let mut checked = 0usize;
+    let mut missing = Vec::new();
+    for (method, path, key) in routes {
+        if !body_fns.contains(&key) {
+            continue;
+        }
+        let Some(op) = paths.get(&path).and_then(|p| p.get(&method)) else {
+            continue;
+        };
+        checked += 1;
+        if !op["requestBody"]["content"]["application/json"]["schema"].is_object() {
+            missing.push(format!("{} {}", method.to_uppercase(), path));
+        }
+    }
+    assert!(
+        checked >= 10,
+        "expected at least 10 body-consuming routes discovered from handlers, found {checked}"
+    );
+    assert!(
+        missing.is_empty(),
+        "OpenAPI operations missing requestBody: {missing:?}"
+    );
+}
+
+#[tokio::test]
+async fn docs_pages_load_only_csp_allowed_assets() {
+    let router = app(ViewerConfig::new(WEB));
+    for page in ["/docs", "/redoc"] {
+        let (parts, body) = request(&router, "GET", page, &[]).await;
+        assert_eq!(parts.status, 200, "{page}");
+        security(&parts);
+        let html = std::str::from_utf8(&body).unwrap();
+        let mut urls = Vec::new();
+        for attr in ["src=\"", "href=\""] {
+            let mut rest = html;
+            while let Some(idx) = rest.find(attr) {
+                rest = &rest[idx + attr.len()..];
+                if let Some(end) = rest.find('"') {
+                    urls.push(&rest[..end]);
+                }
+            }
+        }
+        assert!(
+            !urls.is_empty(),
+            "{page} must reference script/style assets"
+        );
+        for url in urls {
+            assert!(
+                url.starts_with('/'),
+                "{page} references external URL {url} blocked by self-only CSP"
+            );
+            let (asset_parts, asset_body) = request(&router, "GET", url, &[]).await;
+            assert_eq!(asset_parts.status, 200, "{page} asset {url} must serve 200");
+            assert!(
+                !asset_body.is_empty(),
+                "{page} asset {url} must be non-empty"
+            );
+        }
+    }
+}
