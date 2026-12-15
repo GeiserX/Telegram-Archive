@@ -10,12 +10,27 @@ fn index_of(key: &str) -> Option<(usize, &str)> {
 }
 
 /// A valid stand-in for an account field in the private diagnostic copy.
-fn placeholder(field: &str, index: usize) -> String {
+/// A phone or session stand-in never matches a value another setting
+/// supplies, so it cannot raise a false duplicate.
+fn placeholder(field: &str, index: usize, key: &str, values: &Env) -> String {
     match field {
         // Any valid id: the account number may not fit one.
         "API_ID" => "1".to_owned(),
         "API_HASH" => "placeholder".to_owned(),
-        _ => format!("tg-archive-check-{index}"),
+        _ => {
+            let taken = |name: &str| {
+                values.0.iter().any(|(k, v)| {
+                    let last = v.trim().rsplit(['/', '\\']).next().unwrap_or("");
+                    let last = last.to_ascii_lowercase();
+                    k != key && last.strip_suffix(".session").unwrap_or(&last) == name
+                })
+            };
+            let mut name = format!("tg-archive-check-{index}");
+            while taken(&name) {
+                name.push('x');
+            }
+            name
+        }
     }
 }
 
@@ -295,10 +310,9 @@ impl Report {
                     continue;
                 };
                 self.errors.push(format!("{key}: {problem}."));
-                checking.0.insert(
-                    format!("TG_ACCOUNT_{dense}_{field}"),
-                    placeholder(field, index),
-                );
+                let key = format!("TG_ACCOUNT_{dense}_{field}");
+                let value = placeholder(field, index, &key, &checking);
+                checking.0.insert(key, value);
             }
         }
         moved
@@ -502,7 +516,7 @@ impl Report {
                                 index,
                                 field @ ("API_ID" | "API_HASH" | "PHONE_NUMBER" | "SESSION_NAME"),
                             )) => {
-                                let value = placeholder(field, index);
+                                let value = placeholder(field, index, key, &checking);
                                 checking.0.insert(key.to_owned(), value.clone()) != Some(value)
                             }
                             _ => checking.0.remove(key).is_some(),
