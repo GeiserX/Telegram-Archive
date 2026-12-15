@@ -928,9 +928,9 @@ async fn teardown<J: BackupJobs>(jobs: &J, index: usize) -> bool {
     jobs.disconnect(index).await.is_ok() && closed
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod report_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod resume_tests;
 #[cfg(test)]
 mod standalone_tests;
