@@ -28,7 +28,7 @@ To back up several accounts, declare them with the `TG_ACCOUNT_<N>_*` variables 
 
 ### Keep a 9.x login
 
-Keep `SESSION_DIR` and each `SESSION_NAME`, including any `TG_ACCOUNT_<N>_SESSION_NAME`. With Compose, keep `./data/session` mounted privately on the backup. On first start, `backup` or `schedule` automatically imports each `<SESSION_NAME>.session` that has no native store yet. Keep the original Telethon files for rollback. Skip `auth`.
+Keep `SESSION_DIR` and the existing names for every account, including any `TG_ACCOUNT_<N>_SESSION_NAME`. Set `SESSION_NAME` in `.env`. Compose overrides any value in `telegram.env`. Keep `./data/session` mounted privately on the backup. On first start, `backup` or `schedule` automatically imports each `<SESSION_NAME>.session` that has no native store yet. Keep the original Telethon files for rollback. Skip `auth`.
 
 For a file in a custom location, pass its path **inside the backup container**. For example, place a private copy at `./data/session/old.session` while both versions are stopped.
 
@@ -41,6 +41,8 @@ With several accounts, append `--account N` for the matching `TG_ACCOUNT_<N>_*` 
 ### Create a login
 
 Use `auth` only for accounts without a usable login. Stop other clients first. In a private terminal, run `docker compose run --rm telegram-backup auth` or `telegram-archive auth`. Choose `--qr` before starting if you want to scan a QR code. Keep codes, passwords and QR images out of logs.
+
+At the 10.0 `Login code:` prompt, typing `qr` sends it as a code. To switch to QR, press Ctrl+C and start again with `auth --qr`. Use an unused session name if the first attempt created a store.
 
 `auth` tries every configured account and needs a fresh directory for each. If a login stops halfway, keep the completed stores. Configure only the affected account with an unused session name for the retry. Restore the full account list with the working names before running `backup` or `schedule`.
 
@@ -227,7 +229,7 @@ For 10.0, follow [Create a login](#create-a-login) with an unused name. On 9.x, 
 
 Two clients using the same login can cause Telegram to invalidate it. Stop the scheduler before running any command that connects to Telegram. This includes `auth`, `backup`, `fill-gaps`, `backfill-topics`, `reclassify-round-videos` and `backfill-details`.
 
-10.0 uses `.telegram-archive.lock` in the session folder. Keep the folder on a local filesystem that supports locks. Leave the file in place. The operating system releases the lock when the process ends.
+10.0 takes a session lock on `.telegram-archive.lock` in the session folder. If the file system cannot lock files, 10.0 prints a warning and runs without the lock. Then nothing stops a second client, so make sure only one runs.
 
 No released 9.x version through 9.14.2 takes a session lock. Stop the scheduler, standalone listeners and Python scripts yourself. Separate copies of a session can share the same Telegram login even when they have different paths.
 

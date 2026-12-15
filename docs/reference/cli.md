@@ -28,7 +28,7 @@ mkdir -p "$BACKUP_PATH" "$SESSION_DIR"
 "$prefix/bin/telegram-archive" migrate
 ```
 
-After [owner approval](../getting-started/telegram-login.md#rust-login), run `"$prefix/bin/telegram-archive" auth`, then `"$prefix/bin/telegram-archive" backup`. Check each account before starting `"$prefix/bin/telegram-archive" schedule`. For an existing archive, follow [Moving to Rust](../operations/upgrading.md#moving-to-rust) first.
+After [owner approval](../getting-started/telegram-login.md#rust-login), run `"$prefix/bin/telegram-archive" auth`, then `"$prefix/bin/telegram-archive" backup`. Check each account before starting `"$prefix/bin/telegram-archive" schedule`. For an existing archive, follow [Upgrade in place](../operations/upgrading.md#moving-to-rust) first.
 
 Start the viewer separately in a clean shell. Supply `VIEWER_USERNAME` and `VIEWER_PASSWORD` privately. Give it the same database and media path. Leave out Telegram settings. A separate shell alone does not isolate files, so use service permissions or [separate mounts](../getting-started/docker.md#rust-services) to keep the login store private.
 
