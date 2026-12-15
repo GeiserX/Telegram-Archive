@@ -418,6 +418,7 @@ fn hold_default_store(root: &Path) -> fs::File {
 }
 
 /// Every file under `root` with its bytes, in path order.
+#[cfg(unix)]
 fn tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut files = Vec::new();
     let mut dirs = vec![root.to_owned()];
@@ -436,6 +437,7 @@ fn tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     files
 }
 
+#[cfg(unix)]
 async fn media_paths(pool: &sqlx::SqlitePool) -> Vec<Option<String>> {
     sqlx::query_scalar("SELECT file_path FROM media ORDER BY id")
         .fetch_all(pool)
