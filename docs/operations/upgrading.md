@@ -10,7 +10,7 @@ Archive-TG (formerly Telegram Archive) keeps your existing archive folders, data
 
 The 10.x images also ship to `drumsergio/telegram-archive` and `drumsergio/telegram-archive-viewer` with the same digests. You can change just the tags on an existing installation. Switch to the new Docker Hub repositories before v11, when the old image names and 9.x command aliases retire.
 
-Install `archive-tg` in a clean virtual environment. It provides both command names and the `telegram_archive` import. The final `telegram-archive==10.0.0` package only requires `archive-tg>=10,<11`. Remove it before upgrading to v11.
+Both PyPI projects ship the same native program, both command names and the `telegram_archive` import throughout 10.x. [Upgrade under the installed name](#upgrading-a-pip-install) or use a fresh environment.
 
 - The two images contain the same native program. `drumsergio/archive-tg:10.0.0` starts `archive-tg schedule`. `drumsergio/archive-tg-viewer:10.0.0` starts `archive-tg viewer`. Both run as UID 1000 on AMD64 and ARM64 Linux, with a read-only application directory and their own health checks.
 - SQLite and PostgreSQL remain at revision 044 throughout 10.0.x. A 9.14.2 archive already has that revision. Older archives need an upgrade on a copy. An unknown newer revision stops startup.
@@ -37,7 +37,7 @@ Stay on 9.14.2 when one of the following applies.
 - The archive connects through a FakeTLS proxy, or through SOCKS5 with credentials that need URL escaping.
 - A script depends on a Python interpreter, a Python import or a custom Uvicorn invocation inside an image.
 - A workflow you depend on fails or stays unchecked in the rehearsal.
-- The session folder is on a file system that does not support file locks, such as some network shares. 10.0 takes a lock on `.telegram-archive.lock` in the session folder before it uses a session, and it refuses to start when the file system cannot lock. Move the session folder to a local disk first.
+- The session folder is on a file system that does not support file locks, such as some network shares. 10.0 takes a lock on `.tg-archive.lock` in the session folder before it uses a session, and it refuses to start when the file system cannot lock. Move the session folder to a local disk first.
 
 ### Rehearse first { #rehearse-100 }
 
@@ -240,7 +240,9 @@ docker compose exec telegram-backup alembic current
 
 Use a clean virtual environment and keep the 9.x environment for rollback. Run `python -m pip install "archive-tg==10.0.0"` and check `archive-tg --version`. A missing wheel for your platform should stop this installation. An unpinned install may select an older compatible release.
 
-Follow [the copy and verification steps](#moving-to-rust) using the native commands. Pass `--env-file PATH` before the command if the settings live outside the working directory. Run `archive-tg migrate` on the copy before starting `archive-tg viewer`. The native wheel also installs the `telegram-archive` alias through 10.x. Avoid an in-place upgrade because pip can delete shared files when removing 9.x. See [Install from PyPI](../getting-started/pip.md).
+Follow [the copy and verification steps](#moving-to-rust) using the native commands. Pass `--env-file PATH` before the command if the settings live outside the working directory. Run `archive-tg migrate` on the copy before starting `archive-tg viewer`. The native wheel also installs the `telegram-archive` alias through 10.x. To upgrade 9.x in place, run `python -m pip install -U "telegram-archive<11"` and verify that `telegram-archive --version` reports 10.x.
+
+To switch to `archive-tg`, uninstall `telegram-archive` first. If both packages are installed, run `python -m pip uninstall telegram-archive archive-tg`, then reinstall just `archive-tg`. Removing either package deletes files they share. See [Install from PyPI](../getting-started/pip.md).
 
 ## The module rename { #module-rename }
 
