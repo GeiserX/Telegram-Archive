@@ -11,7 +11,7 @@ mod stamp;
 mod viewer;
 
 pub use connect::{connect, postgres_options};
-pub use migrate::{HEAD, migrate};
+pub use migrate::{HEAD, Migrated, OPTIONAL_INDEXES, migrate, migrate_report};
 pub use schema::Capabilities;
 pub use settings::sqlite_url;
 pub use share::{
@@ -40,6 +40,11 @@ impl Database {
 
     pub async fn migrate(&self) -> Result<()> {
         migrate(self).await
+    }
+
+    /// [Database::migrate], and report what it had to leave undone.
+    pub async fn migrate_report(&self) -> Result<Migrated> {
+        migrate_report(self).await
     }
 
     pub async fn close(&self) {
@@ -72,6 +77,12 @@ pub enum Error {
     RebuildSpace,
     #[error("database does not have the expected archive schema")]
     Incompatible,
+    /// A PostgreSQL archive below the head, with tables from other schemas
+    /// on its search_path. v10 never spreads an upgrade over two schemas.
+    #[error(
+        "this archive needs an upgrade, but its PostgreSQL search_path also shows tables in other schemas: {0}. Upgrade it with Telegram Archive 9.14.2 first, then start v10"
+    )]
+    OtherSchemas(String),
 }
 
 impl From<sqlx::Error> for Error {

@@ -209,7 +209,9 @@ async fn dispatch(
 ) -> HandlerResult {
     match cmd {
         Command::Migrate => {
-            handlers.migrate(env).await?;
+            for warning in handlers.migrate(env).await? {
+                writeln!(err, "{warning}")?;
+            }
             writeln!(out, "Database schema is up to date.")?;
             return Ok(());
         }
