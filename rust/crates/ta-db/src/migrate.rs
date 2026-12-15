@@ -190,6 +190,10 @@ async fn upgrade_sqlite(
                     retried = true;
                     close_idle_readers(pool).await?;
                 }
+                // busy_timeout=0 above: another program holds the file.
+                Err(error) if crate::sqlite_code(&error).is_some_and(|c| c & 0xff == 5) => {
+                    return Err(Error::UpgradeBusy);
+                }
                 Err(error) => return Err(error.into()),
             }
         }

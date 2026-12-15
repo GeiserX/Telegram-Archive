@@ -194,8 +194,20 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
     }?;
     match &db {
         Database::Sqlite(pool) => {
-            let mut conn = pool.acquire().await?;
-            Session::Sqlite(&mut conn).check_revision().await?;
+            // A lock or a read-only file often shows only here, on the first
+            // read. Name the file with the advice, as an open failure does.
+            let named = |error: Error| match error {
+                Error::Busy | Error::Locked | Error::ReadOnly | Error::Full => open_failed(
+                    pool.connect_options().get_filename().display(),
+                    error,
+                ),
+                error => error,
+            };
+            let mut conn = pool.acquire().await.map_err(|e| named(e.into()))?;
+            Session::Sqlite(&mut conn)
+                .check_revision()
+                .await
+                .map_err(named)?;
             // SQLx normally returns a dropped connection in a background task.
             // An immediate legacy upgrade could open a second connection and
             // contend with the revision reader for the exclusive WAL lock.
@@ -343,10 +355,15 @@ fn open_failed(target: impl ToString, cause: impl ToString) -> Error {
 
 /// The driver's own words. A database error keeps only its message, so no
 /// error wrapper can echo connection details.
+/// A SQLite code with known advice adds that advice.
 fn sqlx_cause(error: &sqlx::Error) -> String {
-    match error {
+    let cause = match error {
         sqlx::Error::Database(e) => e.message().to_owned(),
         e => e.to_string(),
+    };
+    match crate::sqlite_code(error).and_then(Error::sqlite) {
+        Some(advice) => format!("{cause}; {advice}"),
+        None => cause,
     }
 }
 
@@ -434,6 +451,94 @@ mod tests {
         // A reader of a WAL archive changes nothing and gets NORMAL.
         let ro = format!("{}?mode=ro", url("new.db"));
         assert_eq!(journal(&ro).await, ("wal".into(), 1));
+    }
+
+    #[tokio::test]
+    async fn sqlite_failures_carry_their_own_advice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("advice.db");
+        let url = crate::sqlite_url(&path).unwrap();
+        let Database::Sqlite(pool) = connect(&url).await.unwrap() else {
+            panic!()
+        };
+        sqlx::raw_sql("CREATE TABLE t(x)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // 5: another connection holds the write lock past the busy timeout.
+        let Database::Sqlite(quick) = with_timeout(&url, 0.001).await.unwrap() else {
+            panic!()
+        };
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO t VALUES(1)")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let busy = sqlx::query("INSERT INTO t VALUES(2)")
+            .execute(&quick)
+            .await
+            .unwrap_err();
+        assert_eq!(Error::from(busy), Error::Busy);
+        holder.rollback().await.unwrap();
+        // 8: a read-only open refuses writes.
+        let Database::Sqlite(ro) = connect(&format!("{url}?mode=ro")).await.unwrap() else {
+            panic!()
+        };
+        let readonly = sqlx::query("INSERT INTO t VALUES(3)")
+            .execute(&ro)
+            .await
+            .unwrap_err();
+        assert_eq!(Error::from(readonly), Error::ReadOnly);
+        // 13: the file may not grow.
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&path)
+            .connect()
+            .await
+            .unwrap();
+        let pages: i64 = sqlx::query_scalar("PRAGMA page_count")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query(&format!("PRAGMA max_page_count={pages}"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let full = sqlx::query("INSERT INTO t VALUES(zeroblob(1000000))")
+            .execute(&mut conn)
+            .await
+            .unwrap_err();
+        assert_eq!(Error::from(full), Error::Full);
+        conn.close().await.unwrap();
+        // Other failures keep the plain message.
+        let other = sqlx::query("INSERT INTO missing VALUES(1)")
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert_eq!(Error::from(other), Error::Sql);
+    }
+
+    #[tokio::test]
+    async fn a_locked_archive_names_the_file_and_the_advice_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held.db");
+        // A rollback journal, where an exclusive lock also stops readers.
+        let mut holder = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::raw_sql("CREATE TABLE t(x); BEGIN EXCLUSIVE; INSERT INTO t VALUES(1);")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        let url = crate::sqlite_url(&path).unwrap();
+        let message = with_timeout(&url, 0.001).await.unwrap_err().to_string();
+        let shown = std::path::absolute(&path).unwrap();
+        let prefix = format!("could not open archive database {}: ", shown.display());
+        assert!(message.starts_with(&prefix), "{message}");
+        assert!(message.contains(&Error::Busy.to_string()), "{message}");
+        holder.close().await.unwrap();
     }
 
     fn fake_server(host: &str) -> (PgConnectOptions, String) {

@@ -68,6 +68,30 @@ pub enum Error {
     Open { target: String, cause: String },
     #[error("archive database operation failed")]
     Sql,
+    /// SQLite 5, after waiting DATABASE_TIMEOUT.
+    #[error(
+        "the archive database is busy: another program held its lock longer than DATABASE_TIMEOUT; stop that program or raise DATABASE_TIMEOUT"
+    )]
+    Busy,
+    /// SQLite 6: two statements of this program met on one table.
+    #[error(
+        "an archive database table is locked by another statement in this program; try again, and report it if it repeats"
+    )]
+    Locked,
+    /// SQLite 8.
+    #[error(
+        "the archive database is read-only: let this program write the database file and its folder, and check that the volume is not mounted read-only"
+    )]
+    ReadOnly,
+    /// SQLite 13.
+    #[error("the disk that holds the archive database is full: free some space and try again")]
+    Full,
+    /// SQLite 5 when the legacy rebuild asks for its exclusive lock. The
+    /// rebuild sets busy_timeout=0, so it fails at once instead of waiting.
+    #[error(
+        "the archive upgrade needs the database to itself: stop the viewer and every other program that uses it, then run the upgrade again"
+    )]
+    UpgradeBusy,
     #[error("unsupported or ambiguous Alembic revision")]
     UnknownRevision,
     #[error("archive upgrade committed, but SQLite connection cleanup failed")]
@@ -81,7 +105,52 @@ pub enum Error {
 }
 
 impl From<sqlx::Error> for Error {
-    fn from(_: sqlx::Error) -> Self {
-        Self::Sql
+    fn from(error: sqlx::Error) -> Self {
+        sqlite_code(&error).and_then(Self::sqlite).unwrap_or(Self::Sql)
+    }
+}
+
+impl Error {
+    /// The advice for a SQLite result code, extended or primary.
+    fn sqlite(code: i32) -> Option<Self> {
+        match code & 0xff {
+            5 => Some(Self::Busy),
+            6 => Some(Self::Locked),
+            8 => Some(Self::ReadOnly),
+            13 => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
+/// The SQLite result code of a SQLite error. A PostgreSQL SQLSTATE is not one.
+pub(crate) fn sqlite_code(error: &sqlx::Error) -> Option<i32> {
+    let sqlx::Error::Database(error) = error else {
+        return None;
+    };
+    error.try_downcast_ref::<sqlx::sqlite::SqliteError>()?;
+    error.code()?.parse().ok()
+}
+
+#[cfg(test)]
+mod sqlite_codes {
+    use super::Error;
+
+    #[test]
+    fn each_sqlite_code_gets_its_own_advice() {
+        for (code, error) in [
+            (5, Error::Busy),
+            (517, Error::Busy),
+            (6, Error::Locked),
+            (262, Error::Locked),
+            (8, Error::ReadOnly),
+            (1032, Error::ReadOnly),
+            (13, Error::Full),
+        ] {
+            assert_eq!(Error::sqlite(code), Some(error), "{code}");
+        }
+        for code in [1, 14, 19, 2067] {
+            assert_eq!(Error::sqlite(code), None, "{code}");
+        }
     }
 }
