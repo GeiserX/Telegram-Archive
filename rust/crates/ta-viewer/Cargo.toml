@@ -1,0 +1,44 @@
+[package]
+name = "ta-viewer"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "telegram-archive-viewer"
+path = "src/main.rs"
+
+[features]
+parity-clock = ["ta-clock/fixture"]
+
+[dependencies]
+ta-viewer-export = { path = "../ta-viewer-export" }
+ta-clock = { path = "../ta-clock" }
+async-stream = "0.3"
+axum = "0.8"
+futures-core = "0.3"
+httpdate = "1"
+md5 = "0.8"
+mime_guess = "2"
+rand = "0.10"
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "tls-rustls-ring"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
+tower-http = { version = "0.6", features = ["catch-panic"] }
+
+ta-db = { path = "../ta-db" }
+ta-config = { path = "../ta-config" }
+ta-viewer-access = { path = "../ta-viewer-access" }
+ta-viewer-chats = { path = "../ta-viewer-chats" }
+ta-viewer-messages = { path = "../ta-viewer-messages" }
+ta-viewer-media = { path = "../ta-viewer-media" }
+ta-viewer-admin = { path = "../ta-viewer-admin" }
+ta-viewer-search = { path = "../ta-viewer-search" }
+ta-viewer-events = { path = "../ta-viewer-events" }
+ta-viewer-transcripts = { path = "../ta-viewer-transcripts" }
+ta-viewer-stats = { path = "../ta-viewer-stats" }
+ta-viewer-shape = { path = "../ta-viewer-shape" }
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

@@ -1,17 +1,13 @@
 use super::*;
-use image::{ImageFormat, ImageReader, imageops::FilterType};
 use sha2::{Digest, Sha256};
 use std::{
     future::Future,
-    io::Cursor,
-    process::Stdio,
+    io::Write,
     time::{Duration, Instant},
 };
 use tokio::{
     fs,
-    process::Command,
     sync::{Mutex, Semaphore, watch},
-    time::timeout,
 };
 
 fn kind(extension: &str) -> Option<bool> {
@@ -28,6 +24,7 @@ pub(super) fn video(path: &Path) -> Option<bool> {
 /// One thumbnail to make: the file to decode, the entry naming it in its chat
 /// folder (the same file unless it links into `_shared`), and the cache file.
 pub(super) struct Job {
+    media: PathBuf,
     source: PathBuf,
     entry: PathBuf,
     dest: PathBuf,
@@ -37,9 +34,8 @@ pub(super) struct Job {
 type Pending = watch::Receiver<Option<Option<PathBuf>>>;
 
 pub(super) struct Cache {
-    media: Option<PathBuf>,
-    root: Option<PathBuf>,
-    _temporary: Option<tempfile::TempDir>,
+    configured: Option<PathBuf>,
+    state: std::sync::Mutex<HashMap<PathBuf, (PathBuf, Option<tempfile::TempDir>)>>,
     images: Semaphore,
     videos: Semaphore,
     // One shared generation per destination, as in 9.x. Waiters only watch it,
@@ -55,36 +51,52 @@ impl Drop for Done {
         self.0.pending().remove(&self.1);
     }
 }
+fn open_cache(
+    media: &Path,
+    configured: Option<&Path>,
+) -> Option<(PathBuf, Option<tempfile::TempDir>)> {
+    let dir = ta_export::media::thumbnail_cache_dir(media, configured);
+    if std::fs::create_dir_all(&dir).is_ok()
+        && let Ok(path) = dir.canonicalize()
+        && (configured.is_some() || path.starts_with(media))
+        && tempfile::tempfile_in(&path).is_ok()
+    {
+        return Some((path, None));
+    }
+    let temporary = tempfile::tempdir().ok()?;
+    let path = temporary.path().canonicalize().ok()?;
+    Some((path, Some(temporary)))
+}
 impl Cache {
     pub(super) fn new(media: Option<&Path>, configured: Option<&Path>) -> Self {
-        let mut temporary = None;
-        let root = media.and_then(|media| {
-            let dir = configured
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| media.join(".thumbs"));
-            if std::fs::create_dir_all(&dir).is_ok()
-                && let Ok(path) = dir.canonicalize()
-                && (configured.is_some() || path.starts_with(media))
-                && tempfile::tempfile_in(&path).is_ok()
-            {
-                return Some(path);
-            }
-            temporary = tempfile::tempdir().ok();
-            temporary.as_ref()?.path().canonicalize().ok()
-        });
+        let mut initial = HashMap::new();
+        if let Some(media) = media
+            && let Some(entry) = open_cache(media, configured)
+        {
+            initial.insert(media.to_path_buf(), entry);
+        }
         Self {
-            media: media.map(Path::to_path_buf),
-            root,
-            _temporary: temporary,
+            configured: configured.map(Path::to_path_buf),
+            state: std::sync::Mutex::new(initial),
             images: Semaphore::new(8),
             videos: Semaphore::new(2),
             inflight: std::sync::Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
         }
     }
-    async fn destination(&self, rel: &Path) -> Option<PathBuf> {
-        let root = self.root.as_ref()?;
-        let mut dir = root.to_owned();
+    fn cache_root(&self, media: &Path) -> Option<PathBuf> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((path, _)) = guard.get(media) {
+            return Some(path.clone());
+        }
+        let created = open_cache(media, self.configured.as_deref())?;
+        let path = created.0.clone();
+        guard.insert(media.to_path_buf(), created);
+        Some(path)
+    }
+    async fn destination(&self, media: &Path, rel: &Path) -> Option<PathBuf> {
+        let root = self.cache_root(media)?;
+        let mut dir = root;
         for segment in Path::new("320").iter().chain(rel.parent()?.iter()) {
             dir.push(segment);
             if let Err(err) = fs::create_dir(&dir).await
@@ -103,9 +115,6 @@ impl Cache {
             file.to_owned()
         };
         Some(dir.join(format!("{name}.webp")))
-    }
-    fn media_root(&self) -> Option<&Path> {
-        self.media.as_deref()
     }
     fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Pending>> {
         self.inflight.lock().unwrap_or_else(|e| e.into_inner())
@@ -144,6 +153,7 @@ impl Cache {
     }
     async fn generate(&self, job: Job) -> Option<PathBuf> {
         let Job {
+            media,
             source,
             entry,
             dest,
@@ -167,18 +177,16 @@ impl Cache {
             .ok()?;
         let success = if is_video {
             // Old 400px stills used only the stem. Only reuse an unambiguous one.
-            let legacy = self.legacy_still(&entry, &dest).await;
+            let legacy = self.legacy_still(&media, &entry, &dest).await;
             if let Some(still) = legacy
-                && resize(still, dest.clone(), None).await.is_some()
+                && save(still, dest.clone(), false).await.is_some()
             {
                 Some(())
-            } else if let Some(frame) = extract(&source).await {
-                resize(source.clone(), dest.clone(), Some(frame)).await
             } else {
-                None
+                save(source.clone(), dest.clone(), true).await
             }
         } else {
-            resize(source.clone(), dest.clone(), None).await
+            save(source.clone(), dest.clone(), false).await
         };
         if success.is_none() {
             let mut failed = self.failed.lock().await;
@@ -192,16 +200,15 @@ impl Cache {
     }
     /// The old 400px still for `entry`, unless another image or video in its
     /// chat folder shares the stem it was keyed by (9.x thumbnails.py:244-256).
-    async fn legacy_still(&self, entry: &Path, dest: &Path) -> Option<PathBuf> {
-        let root = self.root.as_deref()?;
+    async fn legacy_still(&self, media: &Path, entry: &Path, dest: &Path) -> Option<PathBuf> {
+        let root = self.cache_root(media)?;
         let rel = dest.strip_prefix(root.join("320")).ok()?;
         let still = root
             .join("400")
             .join(rel.with_extension("").with_extension("webp"));
-        let still = files::contained(root, &still).await?;
+        let still = files::contained(&root, &still).await?;
         let name = entry.file_name()?.to_str()?;
         let prefix = format!("{}.", Path::new(name).file_stem()?.to_str()?);
-        let media = self.media_root()?;
         let folder = fs::canonicalize(entry.parent()?).await.ok()?;
         if !folder.starts_with(media) {
             return None;
@@ -224,82 +231,22 @@ impl Cache {
     }
 }
 
-async fn resize(path: PathBuf, output: PathBuf, frame: Option<Vec<u8>>) -> Option<()> {
+async fn save(path: PathBuf, output: PathBuf, video: bool) -> Option<()> {
+    let bytes = if video {
+        ta_thumbnails::video(&path).await?
+    } else {
+        tokio::task::spawn_blocking(move || ta_thumbnails::image(&path))
+            .await
+            .ok()??
+    };
     tokio::task::spawn_blocking(move || {
-        let bytes = if let Some(frame) = frame {
-            frame
-        } else {
-            if path.metadata().ok()?.len() > 50 * 1024 * 1024 {
-                return None;
-            }
-            std::fs::read(path).ok()?
-        };
-        let reader = ImageReader::new(Cursor::new(bytes))
-            .with_guessed_format()
-            .ok()?;
-        let decoder = reader.into_decoder().ok()?;
-        let (w, h) = image::ImageDecoder::dimensions(&decoder);
-        if u64::from(w) * u64::from(h) > 25_000_000 {
-            return None;
-        }
-        let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
-        if w > 320 || h > 320 {
-            image = image.resize(320, 320, FilterType::Lanczos3)
-        }
         let mut temp = tempfile::NamedTempFile::new_in(output.parent()?).ok()?;
-        image
-            .to_rgba8()
-            .write_to(&mut temp, ImageFormat::WebP)
-            .ok()?;
+        temp.write_all(&bytes).ok()?;
         temp.persist(output).ok()?;
         Some(())
     })
     .await
-    .ok()
-    .flatten()
-}
-
-async fn extract(source: &Path) -> Option<Vec<u8>> {
-    for time in ["1", "0"] {
-        let output = Command::new("ffmpeg")
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .args([
-                "-nostdin",
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-format_whitelist",
-                "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi",
-                "-max_pixels",
-                "25000000",
-                "-ss",
-                time,
-                "-i",
-            ])
-            .arg(source)
-            .args([
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=trunc(iw*sar):ih,setsar=1,scale=320:320:force_original_aspect_ratio=decrease",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "png",
-                "pipe:1",
-            ])
-            .output();
-        if let Ok(Ok(out)) = timeout(Duration::from_secs(15), output).await
-            && out.status.success()
-            && !out.stdout.is_empty()
-        {
-            return Some(out.stdout);
-        }
-    }
-    None
+    .ok()?
 }
 
 fn unavailable() -> Error {
@@ -309,6 +256,7 @@ pub(super) async fn thumbnail(
     State(app): State<Shared>,
     Extension(user): Extension<Principal>,
     Params((size, reference, key)): Params<(String, String, String)>,
+    method: Method,
     headers: HeaderMap,
 ) -> Result<Response> {
     let chat = app.chat(&user, &reference).await?;
@@ -318,30 +266,40 @@ pub(super) async fn thumbnail(
     if !matches!(size, 200 | 320 | 400) {
         return Err(unavailable());
     }
-    let relative = files::relative(root, row.path.as_deref().ok_or_else(unavailable)?)
+    let relative = files::relative(&root, row.path.as_deref().ok_or_else(unavailable)?)
         .ok_or_else(unavailable)?;
     if relative.components().count() < 2 {
         return Err(unavailable());
     }
     let is_video = video(&relative).ok_or_else(unavailable)?;
-    let (source, entry) = files::locate(root, row.path.as_deref(), chat.id, async |path: &Path| {
-        app.owns(&chat, root, path).await
-    })
-    .await
-    .ok_or_else(unavailable)?;
+    let (source, entry) =
+        files::locate(&root, row.path.as_deref(), chat.id, async |path: &Path| {
+            app.owns(&chat, &root, path).await
+        })
+        .await
+        .ok_or_else(unavailable)?;
     let dest = app
         .thumbs
-        .destination(&relative)
+        .destination(&root, &relative)
         .await
         .ok_or_else(unavailable)?;
     let job = Job {
+        media: root,
         source,
         entry,
         dest,
         is_video,
     };
     let path = app.thumbs.get(job).await.ok_or_else(unavailable)?;
-    files::serve(&path, &headers, "image/webp", None, files::PRIVATE).await
+    files::serve(
+        &path,
+        &headers,
+        method == Method::HEAD,
+        "image/webp",
+        None,
+        files::PRIVATE,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -368,22 +326,32 @@ mod tests {
             std::fs::write(media.join("7").join(name), "sibling").unwrap();
         }
         let cache = Arc::new(Cache::new(Some(&media), None));
-        let dest = cache.destination(Path::new("7/clip.mp4")).await.unwrap();
-        (tmp, cache, media.join("7/clip.mp4"), dest)
+        let dest = cache
+            .destination(&media, Path::new("7/clip.mp4"))
+            .await
+            .unwrap();
+        (tmp, cache, media, dest)
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn legacy_still_checks_the_chat_folder_not_the_shared_target() {
-        let (_tmp, cache, entry, dest) = deduplicated(None).await;
-        assert!(cache.legacy_still(&entry, &dest).await.is_some());
+        let (_tmp, cache, media, dest) = deduplicated(None).await;
+        let entry = media.join("7/clip.mp4");
+        assert!(cache.legacy_still(&media, &entry, &dest).await.is_some());
         for sibling in ["clip.webm", "clip.JPG"] {
-            let (_tmp, cache, entry, dest) = deduplicated(Some(sibling)).await;
-            assert_eq!(cache.legacy_still(&entry, &dest).await, None, "{sibling}");
+            let (_tmp, cache, media, dest) = deduplicated(Some(sibling)).await;
+            let entry = media.join("7/clip.mp4");
+            assert_eq!(
+                cache.legacy_still(&media, &entry, &dest).await,
+                None,
+                "{sibling}"
+            );
         }
         // A sibling that only shares a longer stem is a different file.
-        let (_tmp, cache, entry, dest) = deduplicated(Some("clip.old.webm")).await;
-        assert!(cache.legacy_still(&entry, &dest).await.is_some());
+        let (_tmp, cache, media, dest) = deduplicated(Some("clip.old.webm")).await;
+        let entry = media.join("7/clip.mp4");
+        assert!(cache.legacy_still(&media, &entry, &dest).await.is_some());
     }
 
     #[tokio::test]
@@ -444,66 +412,9 @@ mod tests {
             tokio::task::yield_now().await;
         }
         let quick = cache.shared("b.webp".into(), async { Some(PathBuf::from("quick")) });
-        let quick = timeout(Duration::from_secs(5), quick).await;
+        let quick = tokio::time::timeout(Duration::from_secs(5), quick).await;
         assert_eq!(quick.ok().flatten(), Some(PathBuf::from("quick")));
         release.add_permits(1);
         assert_eq!(slow.await.unwrap(), Some(PathBuf::from("slow")));
-    }
-
-    #[tokio::test]
-    #[ignore = "requires local ffmpeg binary"]
-    async fn short_video_first_frame() {
-        let tmp = tempfile::tempdir().unwrap();
-        let source = tmp.path().join("sample.mp4");
-        let status = Command::new("ffmpeg")
-            .args([
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=blue:s=128x64:d=0.2",
-                "-c:v",
-                "mpeg4",
-            ])
-            .arg(&source)
-            .status()
-            .await
-            .unwrap();
-        assert!(status.success());
-        let frame = extract(&source).await.unwrap();
-        let img = image::load_from_memory(&frame).unwrap();
-        assert_eq!((img.width(), img.height()), (320, 160));
-    }
-
-    #[tokio::test]
-    #[ignore = "requires local ffmpeg binary"]
-    async fn anamorphic_video_keeps_display_aspect() {
-        let tmp = tempfile::tempdir().unwrap();
-        let source = tmp.path().join("anamorphic.mp4");
-        let status = Command::new("ffmpeg")
-            .args([
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=blue:s=720x576:d=0.2",
-                "-vf",
-                "setsar=64/45",
-                "-c:v",
-                "mpeg4",
-            ])
-            .arg(&source)
-            .status()
-            .await
-            .unwrap();
-        assert!(status.success());
-        let frame = extract(&source).await.unwrap();
-        let img = image::load_from_memory(&frame).unwrap();
-        // 720x576 at 64:45 displays as 1024x576 (16:9), so it fits as 320x180.
-        assert_eq!((img.width(), img.height()), (320, 180));
     }
 }

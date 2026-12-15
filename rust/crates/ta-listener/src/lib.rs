@@ -11,7 +11,7 @@ mod reactions;
 mod store;
 mod wire;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use indexmap::IndexMap;
 use reactions::{Pending, Snapshot};
 use serde_json::{Value, json};
@@ -150,6 +150,8 @@ pub struct Listener<'a> {
     delivery: Option<delivery::Delivery>,
     notify: Option<tokio::sync::broadcast::Sender<Value>>,
     scope: Arc<tokio::sync::Notify>,
+    // The receipt time of an envelope the source still holds after a failure.
+    receipt: Option<NaiveDateTime>,
 }
 
 impl<'a> Listener<'a> {
@@ -188,6 +190,7 @@ impl<'a> Listener<'a> {
             delivery: None,
             notify: None,
             scope: Arc::default(),
+            receipt: None,
         };
         this.reload_scope().await?;
         Ok(this)
@@ -286,14 +289,16 @@ impl<'a> Listener<'a> {
         Ok(())
     }
 
-    async fn delete(&mut self, known: Option<i64>, ids: &[i32]) -> Result<()> {
+    /// The messages that a hard delete removed.
+    async fn delete(&mut self, known: Option<i64>, ids: &[i32]) -> Result<Vec<(i64, i64)>> {
         let cfg = &self.config.base.listener;
+        let mut removed = Vec::new();
         if !cfg.listen_deletions {
             self.stats.deletions_skipped += ids.len() as u64;
-            return Ok(());
+            return Ok(removed);
         }
         if known.is_some_and(|c| !self.allows(c, None)) {
-            return Ok(());
+            return Ok(removed);
         }
         for &id in ids {
             self.stats.deletions_received += 1;
@@ -327,6 +332,7 @@ impl<'a> Listener<'a> {
                     date
                 }
                 DeletionMode::Hard => {
+                    removed.push((chat, id));
                     data["deletion_mode"] = "hard".into();
                     ta_clock::now().naive_utc().format("%FT%T%.6f").to_string()
                 }
@@ -338,7 +344,7 @@ impl<'a> Listener<'a> {
                     .await;
             }
         }
-        Ok(())
+        Ok(removed)
     }
 
     async fn message(
@@ -348,6 +354,7 @@ impl<'a> Listener<'a> {
         edit: bool,
         peers: &Peers<'_>,
         pending: &mut Pending,
+        at: NaiveDateTime,
     ) -> Result<()> {
         let cfg = &self.config.base.listener;
         let chat = msg.chat();
@@ -382,7 +389,7 @@ impl<'a> Listener<'a> {
             && let Some(counts) = msg.reactions()
         {
             self.stats.reactions_received += 1;
-            let snapshot = Snapshot::new(counts, edit);
+            let snapshot = Snapshot::new(counts, edit, at);
             if edit {
                 pending.insert((chat, id), snapshot);
             } else {
@@ -408,17 +415,25 @@ impl<'a> Listener<'a> {
         let (outcome, storage) = self
             .save(client, &msg, peers, &row, edit, file.as_ref())
             .await?;
-        if let (Some(file), Some(storage)) = (file, storage)
-            && let Some(media) = self.capture(client, msg, file, &storage).await?
-        {
-            if let Some(delivery) = &mut self.delivery {
-                delivery.download(storage, &media);
+        let mut failure = None;
+        if let (Some(file), Some(storage)) = (file, storage) {
+            match self.capture(client, msg, file, &storage).await {
+                Ok(Some(media)) => {
+                    if let Some(delivery) = &mut self.delivery {
+                        delivery.download(storage, &media);
+                    }
+                    row["media"] = media;
+                }
+                Ok(None) => {}
+                // The edit is committed. Deliver it now: the retry for the
+                // media row finds the text unchanged and would deliver nothing.
+                Err(e) if edit => failure = Some(e),
+                Err(e) => return Err(e),
             }
-            row["media"] = media;
         }
         if matches!(outcome, store::Outcome::Missing) {
             self.stats.edits_skipped += 1;
-            return Ok(());
+            return failure.map_or(Ok(()), Err);
         }
         if (!edit || matches!(outcome, store::Outcome::Inserted))
             && let Message::Regular(m) = msg
@@ -513,29 +528,35 @@ impl<'a> Listener<'a> {
             }
             _ => self.stats.edits_skipped += 1,
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     /// Apply one whole envelope in wire order. Coalesce reactions within it,
     /// then commit them before allowing the caller to checkpoint the envelope.
     pub async fn apply(&mut self, client: &mut impl Client, batch: &UpdateAndPeers) -> Result<()> {
-        self.apply_envelope(client, batch, None).await
+        self.apply_envelope(client, batch, Utc::now().naive_utc(), None)
+            .await
+    }
+
+    // A failed write or checkpoint must not spend the retry's deletion budget.
+    fn budget(&self, batch: &UpdateAndPeers) -> Option<HashMap<i64, Window>> {
+        batch
+            .0
+            .iter()
+            .any(|(update, _)| matches!(classify(update), Event::Delete { .. }))
+            .then(|| self.windows.clone())
     }
 
     async fn apply_envelope(
         &mut self,
         client: &mut impl Client,
         batch: &UpdateAndPeers,
+        at: NaiveDateTime,
         window: Option<&mut Pending>,
     ) -> Result<()> {
-        // A failed write must not spend the retry's deletion budget.
-        let saved = batch
-            .0
-            .iter()
-            .any(|(update, _)| matches!(classify(update), Event::Delete { .. }))
-            .then(|| self.windows.clone());
+        let saved = self.budget(batch);
         let before = self.stats.clone();
-        if let Err(e) = self.dispatch(client, batch, window).await {
+        if let Err(e) = self.dispatch(client, batch, at, window).await {
             if let Some(windows) = saved {
                 self.windows = windows;
             }
@@ -556,7 +577,8 @@ impl<'a> Listener<'a> {
         &mut self,
         client: &mut impl Client,
         batch: &UpdateAndPeers,
-        window: Option<&mut Pending>,
+        at: NaiveDateTime,
+        mut window: Option<&mut Pending>,
     ) -> Result<()> {
         let peers = Peers::new(&batch.1, &batch.2);
         let mut pending = IndexMap::new();
@@ -565,15 +587,15 @@ impl<'a> Listener<'a> {
             let cfg = &self.config.base.listener;
             match classify(update) {
                 Event::New(tl::Message::Message(m)) => {
-                    self.message(client, Message::Regular(m), false, &peers, &mut pending)
+                    self.message(client, Message::Regular(m), false, &peers, &mut pending, at)
                         .await?
                 }
                 Event::Edit(tl::Message::Message(m)) => {
-                    self.message(client, Message::Regular(m), true, &peers, &mut pending)
+                    self.message(client, Message::Regular(m), true, &peers, &mut pending, at)
                         .await?
                 }
                 Event::Service(m) => {
-                    self.message(client, Message::Service(m), false, &peers, &mut pending)
+                    self.message(client, Message::Service(m), false, &peers, &mut pending, at)
                         .await?
                 }
                 Event::Delete { channel, ids } => {
@@ -584,7 +606,13 @@ impl<'a> Listener<'a> {
                                 .ok_or(Error::Invalid)
                         })
                         .transpose()?;
-                    self.delete(chat, ids).await?;
+                    // A hard delete also removed the message's journaled snapshot.
+                    for key in self.delete(chat, ids).await? {
+                        pending.shift_remove(&key);
+                        if let Some(window) = window.as_deref_mut() {
+                            window.shift_remove(&key);
+                        }
+                    }
                 }
                 Event::Pins { peer, pinned, ids } => {
                     let chat = peer.bot_api_dialog_id().ok_or(Error::Invalid)?;
@@ -608,7 +636,7 @@ impl<'a> Listener<'a> {
                         && let Some(counts) = wire::counts(&r.reactions)
                     {
                         self.stats.reactions_received += 1;
-                        pending.insert((chat, r.msg_id.into()), Snapshot::new(counts, true));
+                        pending.insert((chat, r.msg_id.into()), Snapshot::new(counts, true, at));
                     }
                 }
                 Event::Poll(p) if cfg.listen_edits => self.poll(p).await?,
@@ -618,7 +646,7 @@ impl<'a> Listener<'a> {
         if let Some(window) = window {
             self.stage_reactions(client, window, pending).await
         } else {
-            self.flush(client, pending.iter(), false).await
+            self.flush(client, pending.iter()).await
         }
     }
 
@@ -626,13 +654,12 @@ impl<'a> Listener<'a> {
         &mut self,
         client: &mut impl Client,
         pending: impl Iterator<Item = (&'s (i64, i64), &'s Snapshot)>,
-        journaled: bool,
     ) -> Result<()> {
         let mut writer = self.archive.listener();
         let mut changes = IndexMap::new();
         for (&(chat, id), snapshot) in pending {
             let counts = &snapshot.counts;
-            if self.reaction_changed(chat, id, counts).await? {
+            if self.reaction_changed(chat, id, counts).await? == Some(true) {
                 for (emoji, _) in counts {
                     if let Some(doc) = ta_messages::custom_emoji_reaction_id(emoji) {
                         self.note_emoji(doc).await?
@@ -651,9 +678,11 @@ impl<'a> Listener<'a> {
         }
         writer.flush(ta_clock::now().naive_utc()).await?;
         for ((chat, id), counts) in changes {
-            // A newer backup observation can supersede a queued snapshot.
-            // The writer skips it under the account lock. Don't publish it.
-            if journaled && self.reaction_changed(chat, id, counts).await? {
+            // A newer backup observation can supersede a snapshot, and the
+            // writer skips it under the account lock. A message deleted
+            // meanwhile has nothing to show. Publish neither. A failed read
+            // cannot tell, so publish the committed write rather than lose it.
+            if let Ok(None | Some(true)) = self.reaction_changed(chat, id, counts).await {
                 continue;
             }
             let mut reactions = Vec::new();

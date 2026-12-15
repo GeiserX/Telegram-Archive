@@ -94,7 +94,13 @@ async fn hard_delete_waits_for_the_chat_lock_on_postgres() {
         unknown: 0,
     };
     {
-        let removal = store.apply(42, batch, ta_config::DeletionMode::Hard, &mut report);
+        let removal = store.apply(
+            42,
+            batch,
+            ta_config::DeletionMode::Hard,
+            crate::now(),
+            &mut report,
+        );
         tokio::pin!(removal);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {

@@ -225,7 +225,7 @@ class TestTheMarkInTheMetaRow(unittest.TestCase):
         self.assertNotIn("edit_date || Number(", HTML)
         self.assertNotIn("msg.edit_date || versions", HTML)
         self.assertIn('<component v-if="isEditedMessage(infoPanelMessage)"', HTML)
-        self.assertIn("editMsg.edit_hide = data.edit_hide ? 1 : 0", HTML)
+        self.assertIn("editMsg.edit_hide = data.edit_hide ?? null", HTML)
 
     def test_a_long_press_does_not_select_or_open_the_system_menu(self) -> None:
         rule = HTML[HTML.index("        .message-meta .meta-edited {") :]

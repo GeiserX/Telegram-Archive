@@ -128,18 +128,19 @@ impl Listener<'_> {
     }
     // The writer also repairs missing history baselines on unchanged reads.
     // Only visible aggregate changes should reach viewer subscribers.
+    // None means that the archive has no such message.
     pub(super) async fn reaction_changed(
         &self,
         chat: i64,
         id: i64,
         counts: &crate::Counts,
-    ) -> Result<bool> {
+    ) -> Result<Option<bool>> {
         let prior:Vec<(Option<String>,Option<i32>)>=read!(self.db,fetch_all,
             "SELECT r.emoji,r.count FROM messages m LEFT JOIN reactions r
              ON r.account_id=m.account_id AND r.chat_id=m.chat_id AND r.message_id=m.id AND r.removed_at IS NULL
              WHERE m.account_id=$1 AND m.chat_id=$2 AND m.id=$3",self.account_id(),chat,id);
         if prior.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let mut diff = std::collections::HashMap::<&str, i64>::new();
         for (emoji, n) in &prior {
@@ -150,7 +151,7 @@ impl Listener<'_> {
         for (emoji, n) in counts {
             *diff.entry(emoji).or_default() -= i64::from(*n)
         }
-        Ok(diff.values().any(|v| *v != 0))
+        Ok(Some(diff.values().any(|v| *v != 0)))
     }
 
     pub(super) async fn resolve(&self, id: i64) -> Result<Option<i64>> {
@@ -258,6 +259,12 @@ impl Listener<'_> {
                     &mut tx,
                     "DELETE FROM metadata WHERE key=$1",
                     format!("{}{id}", ta_backup::reaction_prefix(a, c))
+                );
+                // The listener's own journaled snapshot holds counts too.
+                write!(
+                    &mut tx,
+                    "DELETE FROM metadata WHERE key=$1",
+                    format!("{}{c}:{id}", self.reaction_prefix())
                 );
                 write!(&mut tx,"DELETE FROM media_transcripts WHERE account_id=$1 AND media_id IN
             (SELECT id FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3

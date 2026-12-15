@@ -205,6 +205,7 @@ impl<'a> Store<'a> {
         chat: i64,
         mut batch: wire::Batch<'_>,
         mode: DeletionMode,
+        observed: Time,
         report: &mut Changes,
     ) -> Result<()> {
         let mut tx = self.writer().await?;
@@ -244,7 +245,8 @@ impl<'a> Store<'a> {
                 );
             }
             if let Some(counts) = wire::reactions(m) {
-                tx.reactions(key, counts, false, &mut emoji).await?;
+                tx.reactions(key, counts, false, observed, &mut emoji)
+                    .await?;
             }
         }
         tx.emoji(emoji).await?;
@@ -255,7 +257,12 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
-    pub async fn refresh(&self, chat: i64, updates: BTreeMap<i32, wire::Counts>) -> Result<()> {
+    pub async fn refresh(
+        &self,
+        chat: i64,
+        updates: BTreeMap<i32, wire::Counts>,
+        observed: Time,
+    ) -> Result<()> {
         if updates.is_empty() {
             return Ok(());
         }
@@ -270,6 +277,7 @@ impl<'a> Store<'a> {
                 },
                 counts,
                 true,
+                observed,
                 &mut emoji,
             )
             .await?;

@@ -125,11 +125,11 @@ async fn run(
                     break;
                 }
                 below = ids.last().copied();
-                if matches!(
-                    sync_batch(store, source, peer, &ids, cfg, &mut changes, &mut rich).await?,
-                    BatchStatus::Flood
-                ) {
-                    changes.failed_batches += 1;
+                // A failed write rolls back its own batch only. As in 9.x the
+                // scan goes on, and the next read stops it if the database is gone.
+                match sync_batch(store, source, peer, &ids, cfg, &mut changes, &mut rich).await {
+                    Ok(BatchStatus::Continue) => {}
+                    Ok(BatchStatus::Flood) | Err(_) => changes.failed_batches += 1,
                 }
                 if ids.len() < 100 {
                     break;
@@ -143,7 +143,12 @@ async fn run(
                 .ok()
                 .and_then(|r| wire::pins(peer, &r))
             {
-                Some(ids) => store.pins(chat, ids).await?,
+                // A rejected replacement leaves this chat's pins and goes on.
+                Some(ids) => {
+                    if store.pins(chat, ids).await.is_err() {
+                        changes.failed_batches += 1;
+                    }
+                }
                 None => changes.failed_batches += 1,
             }
         }
@@ -208,6 +213,7 @@ async fn sync_batch(
             return Ok(BatchStatus::Continue);
         }
     };
+    let observed = now();
     let mut batch = wire::batch(peer, ids, &reply);
     if !batch.deleted.is_empty() {
         match source.confirm(peer, &batch.deleted).await {
@@ -229,6 +235,7 @@ async fn sync_batch(
                 peer.id.bot_api_dialog_id_unchecked(),
                 batch,
                 cfg.listener.deletion_mode,
+                observed,
                 changes,
             )
             .await?;
