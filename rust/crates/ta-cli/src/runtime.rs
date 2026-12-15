@@ -73,8 +73,7 @@ async fn resume_until(
         // Best effort: a closed stderr must not panic a run that still holds
         // other accounts' clients.
         if matches!(e, ta_telegram::Error::StoreHeld(_)) {
-            use std::io::Write as _;
-            let _ = writeln!(std::io::stderr(), "Account {index}: {STORE_HELD}");
+            ta_say::err!("Account {index}: {STORE_HELD}");
         }
         JobError
     })

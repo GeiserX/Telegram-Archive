@@ -77,10 +77,12 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
         files.mode(0o600);
     }
     let lock = files.open(&marker)?;
-    match lock.try_lock() {
+    match try_lock(&lock) {
         Ok(()) => {}
         // Name the database itself: that is the file operators know.
         Err(fs::TryLockError::WouldBlock) => return Err(Error::StoreHeld(db)),
+        // As 9.x does: run without the lock, and say so once per folder.
+        Err(fs::TryLockError::Error(e)) if locking_unsupported(&e) => warn_unlocked(dir),
         Err(fs::TryLockError::Error(_)) => return Err(Error::Store),
     }
     still_at(&lock, &marker)?;
@@ -89,6 +91,61 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
     }
     // SQLite interprets relative names starting with "file:" as URIs.
     Ok((fs::canonicalize(dir)?.join(DATABASE), lock))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// An OS error code `try_lock` returns instead of locking, on this thread.
+    static LOCK_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+fn try_lock(file: &File) -> std::result::Result<(), fs::TryLockError> {
+    #[cfg(test)]
+    if let Some(code) = LOCK_ERROR.with(std::cell::Cell::get) {
+        return Err(fs::TryLockError::Error(std::io::Error::from_raw_os_error(
+            code,
+        )));
+    }
+    file.try_lock()
+}
+
+/// Folders already reported as unable to lock, so each is reported once.
+static UNLOCKED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn warn_unlocked(dir: &Path) {
+    let mut seen = UNLOCKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !seen.iter().any(|d| d == dir) {
+        seen.push(dir.to_owned());
+        ta_say::err!(
+            "The account folder {} cannot lock files, so nothing stops a second process from using this session. Make sure only one Telegram Archive process uses it.",
+            dir.display()
+        );
+    }
+}
+
+/// The errors 9.x also treats as "this file system cannot lock": then it runs
+/// without the lock. Any other error refuses. The Telethon import and the
+/// store lock both use it.
+pub(crate) fn locking_unsupported(e: &std::io::Error) -> bool {
+    let Some(code) = e.raw_os_error() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        [libc::ENOLCK, libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS].contains(&code)
+    }
+    // ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED.
+    #[cfg(windows)]
+    {
+        code == 1 || code == 50
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = code;
+        false
+    }
 }
 
 // The store may have been moved away between the open and the lock. Only a
@@ -652,6 +709,74 @@ impl Session for Store {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    fn unlocked(dir: &Path) -> bool {
+        UNLOCKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|d| d == dir)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_lock_opens_with_one_warning() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("nolock");
+        drop(prepare(&dir, true).unwrap());
+        assert!(!unlocked(&dir));
+        LOCK_ERROR.with(|e| e.set(Some(libc::ENOLCK)));
+        let opened = prepare(&dir, false);
+        let again = prepare(&dir, false);
+        LOCK_ERROR.with(|e| e.set(None));
+        assert!(opened.is_ok(), "{:?}", opened.err());
+        assert!(again.is_ok(), "{:?}", again.err());
+        assert!(unlocked(&dir));
+        assert_eq!(
+            UNLOCKED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|d| **d == dir)
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn any_other_lock_error_still_refuses() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("denied");
+        drop(prepare(&dir, true).unwrap());
+        LOCK_ERROR.with(|e| e.set(Some(libc::EACCES)));
+        let opened = prepare(&dir, false);
+        LOCK_ERROR.with(|e| e.set(None));
+        assert!(matches!(opened, Err(Error::Store)), "{:?}", opened.err());
+        assert!(!unlocked(&dir));
+    }
+
+    /// Control: a lock another handle holds still refuses.
+    #[test]
+    fn a_held_lock_still_refuses() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("held");
+        let (_, held) = prepare(&dir, true).unwrap();
+        let opened = prepare(&dir, false);
+        assert!(
+            matches!(&opened, Err(Error::StoreHeld(db)) if db.ends_with(DATABASE)),
+            "{:?}",
+            opened.err()
+        );
+        drop(held);
+        assert!(prepare(&dir, false).is_ok());
+        assert!(!unlocked(&dir));
+    }
+}
 
 #[cfg(test)]
 mod startup_tests {

@@ -7,7 +7,7 @@
 //! running 9.x. Neither is copied. The native store is built in that staging
 //! directory and renamed into place once complete, so a crash leaves either
 //! no store or a whole one. Rolling back to 9.x keeps using the old file.
-use crate::{Error, Result, store};
+use crate::{Error, Result, store, store::locking_unsupported};
 use grammers_session::{
     Session,
     types::{ChannelState, DcOption, PeerAuth, PeerId, PeerInfo, UpdatesState},
@@ -280,28 +280,6 @@ fn session_lock(session: &Path) -> Result<Live> {
         seen,
         _lock: lock,
     })
-}
-
-/// The errors 9.x also treats as "this file system cannot lock": then it runs
-/// without the lock. Any other error refuses.
-fn locking_unsupported(e: &std::io::Error) -> bool {
-    let Some(code) = e.raw_os_error() else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        [libc::ENOLCK, libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS].contains(&code)
-    }
-    // ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED.
-    #[cfg(windows)]
-    {
-        code == 1 || code == 50
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = code;
-        false
-    }
 }
 
 /// Build a new native store for the configured `session_path` (at
