@@ -80,17 +80,30 @@ unsupported_option() {
             hint="serve the viewer at / on VIEWER_HOST and VIEWER_PORT because v10 has no path prefix setting" ;;
         --workers|UVICORN_WORKERS|WEB_CONCURRENCY)
             hint="run one viewer process per VIEWER_PORT because v10 has no worker count setting" ;;
-        *) hint="remove the Uvicorn override and configure the native viewer with VIEWER_HOST and VIEWER_PORT" ;;
+        *)
+            if [ -n "$exec_alias" ]; then
+                hint="use telegram-archive viewer with VIEWER_HOST and VIEWER_PORT"
+            else
+                hint="remove the command override and set VIEWER_HOST and VIEWER_PORT"
+            fi ;;
     esac
     printf 'To replace unsupported Uvicorn option %s, %s.\n' "$1" "$hint" >&2
     exit 2
 }
 
-[ -z "${UVICORN_PROXY_HEADERS:-}" ] || unsupported_option UVICORN_PROXY_HEADERS
-[ -z "${UVICORN_FORWARDED_ALLOW_IPS:-}" ] || unsupported_option UVICORN_FORWARDED_ALLOW_IPS
+# Read names directly from ENVIRON so a newline in a value cannot introduce
+# another option. Pick the first name in C order regardless of iteration order.
+option=$(LC_ALL=C awk 'BEGIN {
+    for (key in ENVIRON) {
+        if (key !~ /^UVICORN_/ || key ~ /^UVICORN_(APP|HOST|PORT)$/ || ENVIRON[key] == "")
+            continue
+        if (first == "" || key < first)
+            first = key
+    }
+    if (first != "") print first
+}')
+[ -z "$option" ] || unsupported_option "$option"
 [ -z "${FORWARDED_ALLOW_IPS:-}" ] || unsupported_option FORWARDED_ALLOW_IPS
-[ -z "${UVICORN_ROOT_PATH:-}" ] || unsupported_option UVICORN_ROOT_PATH
-[ -z "${UVICORN_WORKERS:-}" ] || unsupported_option UVICORN_WORKERS
 [ -z "${WEB_CONCURRENCY:-}" ] || unsupported_option WEB_CONCURRENCY
 app=
 while [ $# -gt 0 ]; do
