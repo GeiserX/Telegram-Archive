@@ -357,10 +357,17 @@ async fn a_renamed_share_link_subscribes_again_under_its_new_name() {
     let (app, pool) = fixture().await;
     let chat = app.resolve("one").await.unwrap().unwrap();
     sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
-       VALUES (1,'y','a','x','operator','[]','[1]');
-       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
-       VALUES ('before','token:x','token',1,unixepoch(),unixepoch()),
-              ('after','token:y','token',1,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+       VALUES (1,'y','a','x','operator','[]','[1]');").execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ($1,'token:x','token',1,unixepoch(),unixepoch()),
+              ($2,'token:y','token',1,unixepoch(),unixepoch());",
+    )
+    .bind(ta_scope::viewer_session_id("before"))
+    .bind(ta_scope::viewer_session_id("after"))
+    .execute(&pool)
+    .await
+    .unwrap();
     let owners = || async {
         sqlx::query_scalar::<_, String>("SELECT username FROM push_subscriptions")
             .fetch_all(&pool)
@@ -372,9 +379,15 @@ async fn a_renamed_share_link_subscribes_again_under_its_new_name() {
     let before = Some("viewer_auth=before");
     assert_eq!(subscribe_as(&app, share("token:x"), before).await.0, 403);
     sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
-       VALUES (2,'x','b','x','operator','[]','[1]');
-       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
-       VALUES ('other','token:x','token',2,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+       VALUES (2,'x','b','x','operator','[]','[1]');").execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ($1,'token:x','token',2,unixepoch(),unixepoch());",
+    )
+    .bind(ta_scope::viewer_session_id("other"))
+    .execute(&pool)
+    .await
+    .unwrap();
     assert_eq!(subscribe_as(&app, share("token:x"), before).await.0, 403);
     assert!(owners().await.is_empty());
     // Link 2 registers its own device under x.
@@ -402,9 +415,15 @@ async fn share_push_needs_exactly_one_live_link_for_its_name() {
     let (app, pool) = fixture().await;
     let chat = app.resolve("one").await.unwrap().unwrap();
     sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
-       VALUES (1,'shared','a','x','operator','[]','[1]'),(2,'shared','b','x','operator','[]','[1]');
-       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
-       VALUES ('mock','token:shared','token',1,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+       VALUES (1,'shared','a','x','operator','[]','[1]'),(2,'shared','b','x','operator','[]','[1]');").execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ($1,'token:shared','token',1,unixepoch(),unixepoch());",
+    )
+    .bind(ta_scope::viewer_session_id("mock"))
+    .execute(&pool)
+    .await
+    .unwrap();
     let cookie = Some("viewer_auth=mock");
     // Two live links share the label: refused, nothing stored.
     let (status, reply) = subscribe_as(&app, share("token:shared"), cookie).await;
@@ -482,8 +501,9 @@ async fn a_long_share_label_keeps_its_push_channel() {
        VALUES (3,$1,'a','x','operator','[]','[1]')").bind(&label).execute(&pool).await.unwrap();
     sqlx::query(
         "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
-       VALUES ('long',$1,'token',3,unixepoch(),unixepoch())",
+       VALUES ($1,$2,'token',3,unixepoch(),unixepoch())",
     )
+    .bind(ta_scope::viewer_session_id("long"))
     .bind(&name)
     .execute(&pool)
     .await
@@ -552,9 +572,15 @@ async fn a_viewer_named_like_a_share_link_loses_push_until_the_link_is_gone() {
 async fn exact_token_and_session_revocation() {
     let (app, pool) = fixture().await;
     sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
-       VALUES (1,'shared','a','x','operator','[]','[1]'),(2,'shared','b','x','operator','[]','[2]');
-       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
-       VALUES ('mock','token:shared','token',1,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+       VALUES (1,'shared','a','x','operator','[]','[1]'),(2,'shared','b','x','operator','[]','[2]');").execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ($1,'token:shared','token',1,unixepoch(),unixepoch());",
+    )
+    .bind(ta_scope::viewer_session_id("mock"))
+    .execute(&pool)
+    .await
+    .unwrap();
     let mut headers = HeaderMap::new();
     headers.insert("cookie", "x=1; viewer_auth=mock".parse().unwrap());
     let identity = access::Identity::new(
@@ -588,9 +614,15 @@ async fn exact_token_and_session_revocation() {
 async fn exact_token_session_survives_label_edit_and_link_expiry() {
     let (app, pool) = fixture().await;
     sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
-       VALUES (1,'shared','a','x','operator','[]','[1]');
-       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
-       VALUES ('mock','token:shared','token',1,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+       VALUES (1,'shared','a','x','operator','[]','[1]');").execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ($1,'token:shared','token',1,unixepoch(),unixepoch());",
+    )
+    .bind(ta_scope::viewer_session_id("mock"))
+    .execute(&pool)
+    .await
+    .unwrap();
     let mut headers = HeaderMap::new();
     headers.insert("cookie", "viewer_auth=mock".parse().unwrap());
     let identity = access::Identity::new(
@@ -1003,6 +1035,9 @@ async fn socket_protocol_origin_limits_and_live_revocation() {
         serde_json::from_str(receive(&mut ws).await.into_text().unwrap().as_str()).unwrap();
     assert_eq!(event["type"], "new_message");
     assert_eq!(event["message"]["media"]["no_download"], true);
+    // v10 shape: a flag is a boolean and the SQLite timestamp gains a Z.
+    assert_eq!(event["message"]["is_outgoing"], false);
+    assert!(event["message"]["date"].as_str().unwrap().ends_with('Z'));
     sqlx::raw_sql("UPDATE viewer_accounts SET is_active=0; UPDATE messages SET text='withheld';")
         .execute(&pool)
         .await
@@ -1560,10 +1595,11 @@ fn a_stored_private_key_may_carry_surrounding_whitespace() {
 #[tokio::test]
 async fn session_cookie_uses_the_access_layer_rule() {
     let (app, pool) = fixture().await;
-    sqlx::raw_sql(
+    sqlx::query(
         "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
-       VALUES ('mock','reader','viewer',unixepoch(),unixepoch());",
+       VALUES ($1,'reader','viewer',unixepoch(),unixepoch());",
     )
+    .bind(ta_scope::viewer_session_id("mock"))
     .execute(&pool)
     .await
     .unwrap();
@@ -1585,9 +1621,15 @@ async fn a_configured_name_counts_and_never_admits_a_share_session() {
     let app = App::new(Database::Sqlite(pool.clone()), configured);
     let chat = app.resolve("one").await.unwrap().unwrap();
     sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
-       VALUES (1,'ops','a','x','operator','[]','[1]');
-       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
-       VALUES ('link','token:ops','token',1,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+       VALUES (1,'ops','a','x','operator','[]','[1]');").execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ($1,'token:ops','token',1,unixepoch(),unixepoch());",
+    )
+    .bind(ta_scope::viewer_session_id("link"))
+    .execute(&pool)
+    .await
+    .unwrap();
     let operator = Principal {
         role: "master".into(),
         ..user("token:ops")
@@ -1705,7 +1747,7 @@ async fn postgres_subscribe_cannot_outlive_concurrent_session_end() {
             "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
              VALUES($1,$2,$3,$4,$5,$5)",
         )
-        .bind(sess_key)
+        .bind(ta_scope::viewer_session_id(sess_key))
         .bind(owner)
         .bind(&principal.role)
         .bind(source_id)
@@ -1719,7 +1761,7 @@ async fn postgres_subscribe_cannot_outlive_concurrent_session_end() {
         // subscribe runs.
         let mut ender = pool.begin().await.unwrap();
         sqlx::query("DELETE FROM viewer_sessions WHERE token = $1")
-            .bind(sess_key)
+            .bind(ta_scope::viewer_session_id(sess_key))
             .execute(&mut *ender)
             .await
             .unwrap();

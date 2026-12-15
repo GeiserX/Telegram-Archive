@@ -193,7 +193,7 @@ impl World {
             "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
              VALUES ($1,$2,$3,$4,unixepoch(),unixepoch())",
         )
-        .bind(key)
+        .bind(ta_scope::viewer_session_id(key))
         .bind(name)
         .bind(role)
         .bind(source)

@@ -395,8 +395,8 @@ async fn launch(
         .ok_or_else(|| missing("Not configured"))?;
     let root = app.download_root(user)?;
     let row = app.row(&chat, key).await?;
-    let path = files::resolve(root, row.path.as_deref(), chat.id, async |path: &Path| {
-        app.owns(&chat, root, path).await
+    let path = files::resolve(&root, row.path.as_deref(), chat.id, async |path: &Path| {
+        app.owns(&chat, &root, path).await
     })
     .await
     .ok_or_else(no_file)?;
@@ -1040,25 +1040,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn common_templates_get_the_file_through_the_environment() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let log = dir.path().join("args");
+        let stub = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/stub.sh");
         for program in [
             "code", "open", "qlmanage", "mpv", "vlc", "feh", "gio", "xdg-open", "viewer", "filer",
             "run",
         ] {
-            let stub = bin.join(program);
-            std::fs::write(
-                &stub,
-                format!(
-                    "#!/bin/sh\nprintf '%s\\0' {program} \"$@\" >> '{}'\n",
-                    log.display()
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(&stub, bin.join(program)).unwrap();
         }
         let parent = dir.path().join("d $(touch MARK)");
         std::fs::create_dir(&parent).unwrap();
@@ -1107,6 +1098,7 @@ mod tests {
             let _ = std::fs::remove_file(&log);
             let mut command = prepare(Shell::Posix, template, &path).unwrap();
             command.env("PATH", &search_path);
+            command.env("TA_STUB_LOG", &log);
             wait(command, dir.path(), template);
             let args = args
                 .replace("%PATH%", path.to_str().unwrap())
@@ -1296,13 +1288,15 @@ mod tests {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::tempdir().unwrap();
             let bin = dir.path().join("bin");
             std::fs::create_dir(&bin).unwrap();
-            let stub = bin.join("open");
-            std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let true_bin = ["/usr/bin/true", "/bin/true"]
+                .into_iter()
+                .map(Path::new)
+                .find(|p| p.exists())
+                .expect("POSIX true binary");
+            std::os::unix::fs::symlink(true_bin, bin.join("open")).unwrap();
             let search_path = format!("{}:/bin:/usr/bin", bin.display());
             let parent = dir.path().join("p;$(touch MARK)`touch MARK`'\"");
             std::fs::create_dir_all(&parent).unwrap();

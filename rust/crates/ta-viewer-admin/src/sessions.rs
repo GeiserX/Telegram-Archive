@@ -50,7 +50,12 @@ impl Admin {
     pub(super) fn cached(&self, target: Revocation<'_>) -> HashMap<String, String> {
         self.live
             .as_ref()
-            .map(|live| live.matching(target).into_iter().collect())
+            .map(|live| {
+                live.matching(target)
+                    .into_iter()
+                    .map(|(key, username)| (ta_scope::viewer_session_id(&key), username))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -65,7 +70,9 @@ impl Admin {
     ) -> HashMap<String, String> {
         if let Some(live) = &self.live {
             for (key, username) in live.revoke(target) {
-                ended.entry(key).or_insert(username);
+                ended
+                    .entry(ta_scope::viewer_session_id(&key))
+                    .or_insert(username);
             }
         }
         ended
@@ -125,6 +132,9 @@ pub async fn end_all(
         keep: candidate.map(|key| (key, admin.username.as_str())),
     };
     let mut ended = admin.cached(target);
+    // viewer_sessions stores the hashed session id; the live cache keeps
+    // the cookie.
+    let candidate_id = candidate.map(ta_scope::viewer_session_id);
     macro_rules! run_end_all {
         ($tx:expr) => {{
             let mut tx = $tx;
@@ -138,7 +148,7 @@ pub async fn end_all(
                    AND role = 'token' AND source_token_id IS NOT NULL
                  ORDER BY source_token_id",
             )
-            .bind(candidate)
+            .bind(candidate_id.as_deref())
             .bind(&admin.username)
             .fetch_all(&mut *tx)
             .await?;
@@ -152,7 +162,7 @@ pub async fn end_all(
                 WHERE $1 IS NULL OR token <> $1 OR username <> $2
                 RETURNING token, username, role, source_token_id",
             )
-            .bind(candidate)
+            .bind(candidate_id.as_deref())
             .bind(&admin.username)
             .fetch_all(&mut *tx)
             .await?;
@@ -166,7 +176,7 @@ pub async fn end_all(
                             "SELECT EXISTS(SELECT 1 FROM viewer_sessions
                              WHERE token = $1 AND username = $2)",
                         )
-                        .bind(key)
+                        .bind(candidate_id.as_deref())
                         .bind(&admin.username)
                         .fetch_one(&mut *tx)
                         .await?
@@ -217,10 +227,16 @@ pub async fn end_all(
         Database::Postgres(pool) => run_end_all!(pool.begin().await?),
     };
     ended.extend(deleted);
-    let revoked_cache = admin
+    // Keyed by the stored id, like `ended` and `deleted_keys`.
+    let revoked_cache: Vec<(String, String)> = admin
         .live
         .as_ref()
-        .map(|live| live.revoke(target))
+        .map(|live| {
+            live.revoke(target)
+                .into_iter()
+                .map(|(key, username)| (ta_scope::viewer_session_id(&key), username))
+                .collect()
+        })
         .unwrap_or_default();
     // A session that lived only in memory and began after the snapshot was
     // ended too, but its owner's channels were not in the transaction.
@@ -241,7 +257,8 @@ pub async fn end_all(
             tx.commit().await?;
         });
     }
-    let current_ended = caller.is_some_and(|key| ended.get(key) == Some(&admin.username));
+    let current_ended = caller
+        .is_some_and(|key| ended.get(&ta_scope::viewer_session_id(key)) == Some(&admin.username));
     let action = if kept {
         "sessions_ended_all:kept_current"
     } else {
