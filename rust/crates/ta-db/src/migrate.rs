@@ -379,15 +379,23 @@ impl Session<'_> {
                     && revision.is_none()
             }
             Self::Postgres(c) => {
-                sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_class t
+                let schemas: Vec<String> = sqlx::query_scalar(
+                    "SELECT DISTINCT t.relnamespace::regnamespace::text FROM pg_class t
                  WHERE t.relkind IN ('r','p','v','m','f') AND pg_table_is_visible(t.oid)
                    AND t.relnamespace <> 'pg_catalog'::regnamespace
-                   AND (t.relnamespace <> current_schema()::regnamespace OR $1))",
+                   AND (t.relnamespace <> current_schema()::regnamespace OR $1)
+                 ORDER BY 1",
                 )
                 .bind(revision.is_none())
-                .fetch_one(&mut **c)
-                .await?
+                .fetch_all(&mut **c)
+                .await?;
+                // 9.x upgraded such an archive in place. Name what is in the
+                // way and send the user through 9.14.2, which reaches the
+                // head, where v10 never runs this check.
+                if revision.is_some() && !schemas.is_empty() {
+                    return Err(Error::OtherSchemas(schemas.join(", ")));
+                }
+                !schemas.is_empty()
             }
         };
         if unsafe_target {

@@ -77,6 +77,12 @@ pub enum Error {
     RebuildSpace,
     #[error("database does not have the expected archive schema")]
     Incompatible,
+    /// A PostgreSQL archive below the head, with tables from other schemas
+    /// on its search_path. v10 never spreads an upgrade over two schemas.
+    #[error(
+        "this archive needs an upgrade, but its PostgreSQL search_path also shows tables in other schemas: {0}. Upgrade it with Telegram Archive 9.14.2 first, then start v10"
+    )]
+    OtherSchemas(String),
 }
 
 impl From<sqlx::Error> for Error {
