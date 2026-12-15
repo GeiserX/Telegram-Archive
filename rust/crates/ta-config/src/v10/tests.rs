@@ -889,3 +889,41 @@ fn a_duplicate_phone_does_not_hide_a_later_accounts_errors() {
     // The recovery itself must not invent missing settings or accounts.
     assert!(!errors.iter().any(|e| e.contains("missing")), "{errors:?}");
 }
+
+#[test]
+fn a_session_placeholder_never_takes_another_accounts_name() {
+    let errors = read(
+        Role::Backup,
+        &[
+            ("TG_ACCOUNT_1_API_ID", "1"),
+            ("TG_ACCOUNT_1_API_HASH", "example"),
+            ("TG_ACCOUNT_1_PHONE_NUMBER", "+10000000001"),
+            ("TG_ACCOUNT_1_SESSION_NAME", ".."),
+            ("TG_ACCOUNT_2_API_ID", "2"),
+            ("TG_ACCOUNT_2_API_HASH", "example"),
+            ("TG_ACCOUNT_2_PHONE_NUMBER", "+10000000002"),
+            ("TG_ACCOUNT_2_SESSION_NAME", "tg-archive-check-1"),
+            ("TG_ACCOUNT_2_CHAT_IDS", "abc"),
+        ],
+    )
+    .report
+    .errors;
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("TG_ACCOUNT_1_SESSION_NAME:")),
+        "{errors:?}"
+    );
+    assert!(
+        !errors.iter().any(|e| e.contains("same session file")),
+        "{errors:?}"
+    );
+    // Account 2 stays complete, so its own errors are still reported.
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("TG_ACCOUNT_2_CHAT_IDS")),
+        "{errors:?}"
+    );
+    assert!(!errors.iter().any(|e| e.contains("missing")), "{errors:?}");
+}
