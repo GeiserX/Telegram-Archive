@@ -212,12 +212,7 @@ pub async fn end_all(
             (deleted, deleted_keys, owners, kept)
         }};
     }
-    let (deleted, deleted_keys, purged, kept): (
-        Vec<(String, String)>,
-        HashSet<String>,
-        HashSet<String>,
-        bool,
-    ) = match &admin.db {
+    let (deleted, deleted_keys, purged, kept) = match &admin.db {
         Database::Sqlite(pool) => run_end_all!(pool.begin_with("BEGIN IMMEDIATE").await?),
         Database::Postgres(pool) => run_end_all!(pool.begin().await?),
     };
