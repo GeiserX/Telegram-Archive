@@ -258,10 +258,7 @@ impl Listener<'_> {
             let enums::Message::Message(m) = m else {
                 return None;
             };
-            (i64::from(m.id) == msg.id()
-                && marked(&m.peer_id) == msg.chat()
-                && matches!(&m.rich_message,Some(enums::RichMessage::Message(r)) if !r.part))
-            .then_some(m)
+            whole(&m, msg).then_some(m)
         })
     }
 
@@ -301,5 +298,49 @@ impl Listener<'_> {
             }
         }
         self.flush(client, pending.iter(), false).await
+    }
+}
+
+/// The complete tree of the same message at the same edit, as 9.x requires.
+/// A later edit's text must not take this event's edit date.
+fn whole(m: &types::Message, event: Message<'_>) -> bool {
+    i64::from(m.id) == event.id()
+        && marked(&m.peer_id) == event.chat()
+        && matches!(&m.rich_message, Some(enums::RichMessage::Message(r)) if !r.part)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ta_telegram::tl::{Deserializable, Serializable};
+
+    fn message(edit: i32, part: bool) -> types::Message {
+        let mut raw = vec![0; 8];
+        raw.extend(2_i32.to_bytes());
+        raw.extend(enums::Peer::from(PeerId::user(7).unwrap()).to_bytes());
+        raw.extend(10_i32.to_bytes());
+        raw.extend(String::new().to_bytes());
+        let mut m = types::Message::from_bytes(&raw).unwrap();
+        m.edit_date = Some(edit);
+        m.rich_message = Some(
+            types::RichMessage {
+                rtl: false,
+                part,
+                photos: vec![],
+                documents: vec![],
+                blocks: vec![],
+            }
+            .into(),
+        );
+        m
+    }
+
+    #[test]
+    fn partial_edit_expands_only_from_the_same_edit() {
+        let queued = message(50, true);
+        let event = Message::Regular(&queued);
+        assert!(whole(&message(50, false), event));
+        assert!(!whole(&message(51, false), event));
+        assert!(!whole(&message(50, true), event));
     }
 }

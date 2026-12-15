@@ -275,3 +275,46 @@ impl Listener<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+    use tokio::time::Instant;
+
+    #[tokio::test]
+    async fn stalled_viewer_push_cannot_hold_the_checkpoint() {
+        let cfg = ta_config::Config::from_map([("LISTEN_EDITS", "true")]).unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let mut listener = Listener::open(db, cfg.for_account(1).unwrap(), 100)
+            .await
+            .unwrap();
+        // A server that accepts the connection and never answers stalls
+        // pg_notify until the pool's acquire timeout, an hour here.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let options = PgConnectOptions::new()
+            .host("127.0.0.1")
+            .port(silent.local_addr().unwrap().port())
+            .username("archive")
+            .database("archive")
+            .ssl_mode(PgSslMode::Disable);
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(3600))
+            .connect_lazy_with(options);
+        listener.delivery = Some(Delivery {
+            realtime: Arc::new(RealtimeNotifier::postgres(pool)),
+            hooks: EventWebhookSender::new(WebhookConfig::default()).unwrap(),
+            audio: None,
+            tasks: JoinSet::new(),
+            disabled: vec![],
+        });
+        tokio::time::pause();
+        let start = Instant::now();
+        listener
+            .emit(NotificationType::Edit, 7, json!({"chat_id":7}))
+            .await;
+        assert!(start.elapsed() <= Duration::from_secs(5));
+    }
+}
