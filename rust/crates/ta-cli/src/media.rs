@@ -177,7 +177,7 @@ pub async fn sweep(
                 .map_err(|_| ta_backup::Error::Storage)?
                 .failed;
         if failed > 0 {
-            eprintln!("Media cleanup could not remove {failed} item(s).");
+            ta_say::err!("Media cleanup could not remove {failed} item(s).");
         }
     }
     let index = scope.account.index;
