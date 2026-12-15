@@ -135,18 +135,43 @@ impl Attachment {
             return None;
         }
         let path = dir.join(&self.name);
+        let deduplicate = listener.config.base.deduplicate_media;
         let transfer = async {
             if fs::symlink_metadata(&path).await.is_ok() {
                 return tokio::task::spawn_blocking(move || inspect(path, expected))
                     .await
                     .ok()?;
             }
+            // A whole file already in _shared under this name is linked,
+            // not downloaded again, as 9.x does.
+            if deduplicate {
+                let shared = listener
+                    .config
+                    .base
+                    .media_path
+                    .join(ta_media::layout::SHARED);
+                let (name, chat) = (self.name.clone(), path.clone());
+                let linked = tokio::task::spawn_blocking(move || {
+                    ta_media::download::link_shared(&shared, &name, expected, &chat)
+                })
+                .await
+                .ok()?
+                .ok()?;
+                if linked {
+                    return tokio::task::spawn_blocking(move || inspect(path, expected))
+                        .await
+                        .ok()?;
+                }
+            }
             // Download to a private sibling. The shared publisher checks
             // for concurrent writers and only links complete files.
             let root = listener.config.base.media_path.clone();
             let account_id = i64::from(listener.account_id());
             let name = self.name.clone();
-            let deduplicate = listener.config.base.deduplicate_media;
+            // Reuse a shared file with the same bytes that this account
+            // already archived. The publisher asks from a blocking thread.
+            let db = listener.db.clone();
+            let runtime = tokio::runtime::Handle::current();
             let temp = tempfile::tempdir_in(&dir).ok()?;
             let stage = temp.path().join("incoming");
             if let Some(tg) = listener.telegram {
@@ -179,7 +204,14 @@ impl Attachment {
                         std::fs::rename(stage, to)?;
                         Ok(None)
                     },
-                    |_, _| None,
+                    |account, digest| {
+                        runtime
+                            .block_on(ta_media_db::find_media_by_content_hash(
+                                &db, account, digest,
+                            ))
+                            .ok()
+                            .flatten()
+                    },
                 )
                 .ok()?
                 else {
