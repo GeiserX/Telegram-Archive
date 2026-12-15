@@ -17,6 +17,36 @@ permissions:
   contents: read
 
 jobs:
+  windows:
+    name: Windows paths and settings
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: Clippy for the crates with Windows-specific code
+        run: cargo clippy --locked -p ta-config -p ta-db -p ta-notify -p ta-telegram -p ta-command --all-targets -- -D warnings
+      - name: Settings and session path tests
+        run: |
+          set -o pipefail
+          cargo test --locked -p ta-config --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/config.log"
+          # A filter or a cfg that matches nothing still reports success.
+          grep -F 'test viewer_defaults_need_no_credentials_or_disk ... ok' "$RUNNER_TEMP/config.log"
+          grep -F 'test store_name_tests::a_verbatim_folder_still_refuses_dot_names ... ok' "$RUNNER_TEMP/config.log"
+
   workspace:
     name: Rust workspace
     runs-on: ubuntu-latest
@@ -42,7 +72,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ffmpeg
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      # Run every test binary, so one failure cannot hide the others.
+      - run: cargo test --locked --workspace --no-fail-fast
       - name: Exercise isolated PostgreSQL and FFmpeg integrations
         run: |
           pg_bin=$(pg_config --bindir)
