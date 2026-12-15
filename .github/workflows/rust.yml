@@ -74,6 +74,11 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       # Run every test binary, so one failure cannot hide the others.
       - run: cargo test --locked --workspace --no-fail-fast
+      - name: Print the generated settings page (scratch)
+        if: always()
+        run: |
+          TA_BLESS_DOCS=1 cargo test --locked -p ta-config --lib the_reference_page_is_the_generated_one || true
+          sed 's/^/DOCLINE|/' ../docs/reference/environment-variables.md
       - name: Exercise isolated PostgreSQL and FFmpeg integrations
         run: |
           pg_bin=$(pg_config --bindir)
