@@ -1,2 +1,1 @@
 - Archive-TG is the new name in the documentation site, issue templates, citation and security policy. The site moves to the Archive-TG project path.
-- The upgrade guide uses the 10.0 configuration checks to prepare a direct upgrade from Python 9.14.2.
