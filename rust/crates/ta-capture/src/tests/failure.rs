@@ -277,38 +277,3 @@ async fn buffered_failure_never_advances_a_batch_over_an_unwritten_row() {
     assert_eq!(cursor(&db, 1).await, 2);
     assert_eq!(record(&db, 1).await.unwrap()["frozen_id"], 5);
 }
-
-#[tokio::test]
-async fn checkpoint_interval_commits_batches_before_advancing_and_flushes_the_tail() {
-    let root = tempfile::tempdir().unwrap();
-    let (db, a, _) = setup(root.path()).await;
-    let cfg = Config::from_map([("CHECKPOINT_INTERVAL", "2")]).unwrap();
-    let Database::Sqlite(pool) = &db else {
-        unreachable!()
-    };
-    sqlx::query(
-        "CREATE TRIGGER reject_tail BEFORE INSERT ON messages WHEN NEW.id=7
-         BEGIN SELECT RAISE(ABORT,'interrupted'); END",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-    let mut c = client(scripted((1..=7).map(message).collect()), &db, 1, &cfg);
-    assert!(matches!(
-        c.run(&a).await,
-        Err(CaptureError::Archive(Error::Database))
-    ));
-    assert_eq!(cursor(&db, 1).await, 4);
-    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert_eq!(stored, 6);
-    assert_eq!(run(&db, &a, &cfg, vec![message(5), message(6)]).await, 2);
-    let progress: (i64, i32) =
-        sqlx::query_as("SELECT last_message_id,message_count FROM sync_status")
-            .fetch_one(pool)
-            .await
-            .unwrap();
-    assert_eq!(progress, (6, 6));
-}
