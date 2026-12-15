@@ -143,9 +143,9 @@ class TestImageWiring:
         assert "healthcheck_backup.py" in target("python-rollback")
         assert "COPY scripts/healthcheck_viewer.py" in target("python-viewer-rollback")
         assert 'CMD ["python3", "/app/scripts/healthcheck_viewer.py"]' in target("python-viewer-rollback")
-        assert 'CMD ["telegram-archive", "check-health"]' in target("backup")
+        assert 'CMD ["archive-tg", "check-health"]' in target("backup")
         assert 'CMD ["/usr/local/bin/check-viewer"]' in target("viewer")
-        assert 'CMD ["telegram-archive", "viewer"]' in target("viewer")
+        assert 'CMD ["archive-tg", "viewer"]' in target("viewer")
 
     def test_scheduler_starts_the_heartbeat_before_connecting(self):
         src = (REPO / "telegram_archive" / "scheduler.py").read_text()
