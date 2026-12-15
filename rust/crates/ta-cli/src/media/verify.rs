@@ -76,9 +76,9 @@ async fn transfer(
         return Ok(Err(Fetch::Unavailable));
     };
     let policy = &cfg.media;
-    for _ in 0..policy.refresh_max_attempts {
+    for _ in 0..3 {
         let mut replies =
-            match tokio::time::timeout(policy.refresh_timeout, reader.lookup(row.chat_id, &[id]))
+            match tokio::time::timeout(Duration::from_secs(120), reader.lookup(row.chat_id, &[id]))
                 .await
             {
                 Ok(result) => result?,

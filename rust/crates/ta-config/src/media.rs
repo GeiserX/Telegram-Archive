@@ -13,8 +13,6 @@ pub struct MediaConfig {
     pub media_open_cmd: String,
     pub media_open_path_cmd: String,
     pub download_timeout_seconds: i64,
-    pub refresh_max_attempts: i64,
-    pub refresh_timeout: std::time::Duration,
     pub media_flood_sleep_threshold: i64,
     pub dialog_flood_sleep_threshold: i64,
     pub max_filename_bytes: i64,
@@ -94,12 +92,6 @@ impl MediaConfig {
             .int("PARALLEL_DOWNLOAD_PART_SIZE_KB", 512)
             .unwrap_or(512)
             .clamp(4, 512);
-        let mut refresh_limit = |key, default, warning| {
-            env.int(key, default).unwrap_or_else(|_| {
-                warnings.push(warning);
-                default
-            })
-        };
         Ok(Self {
             download_media,
             max_media_size_mb,
@@ -110,19 +102,6 @@ impl MediaConfig {
             media_open_cmd: env.trimmed("MEDIA_OPEN_CMD").into(),
             media_open_path_cmd: env.trimmed("MEDIA_OPEN_PATH_CMD").into(),
             download_timeout_seconds: env.int("DOWNLOAD_TIMEOUT_SECONDS", 3600)?,
-            refresh_max_attempts: refresh_limit(
-                "MEDIA_REFRESH_MAX_ATTEMPTS",
-                3,
-                "Invalid MEDIA_REFRESH_MAX_ATTEMPTS, using 3",
-            ),
-            refresh_timeout: std::time::Duration::from_secs(
-                refresh_limit(
-                    "MEDIA_REFRESH_TIMEOUT_SECONDS",
-                    120,
-                    "Invalid MEDIA_REFRESH_TIMEOUT_SECONDS, using 120",
-                )
-                .max(0) as u64,
-            ),
             media_flood_sleep_threshold: env.int("MEDIA_FLOOD_SLEEP_THRESHOLD", 60)?,
             dialog_flood_sleep_threshold: env.int("DIALOG_FLOOD_SLEEP_THRESHOLD", 60)?,
             max_filename_bytes: env.int("MEDIA_MAX_FILENAME_BYTES", 143)?,

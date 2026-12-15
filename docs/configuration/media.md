@@ -162,12 +162,12 @@ Before 7.11.3, a download could keep a temporary suffix, so a file was saved as 
 
 ### Within a run
 
-History downloads, pending downloads and media verification use the same limits. `MEDIA_REFRESH_MAX_ATTEMPTS` sets the number of attempts per file (default `3`, including the first). `MEDIA_REFRESH_TIMEOUT_SECONDS` limits each request for a fresh file reference (default `120` seconds).
+The 10.0 backup uses both refresh limits from 9.x. `MEDIA_REFRESH_MAX_ATTEMPTS` limits attempts per file in one run (default `3`, including the first). `MEDIA_REFRESH_TIMEOUT_SECONDS` limits each request for a fresh file reference (default `120` seconds).
 
-The following retries count towards the limit.
+Each of these retries counts towards the limit.
 
 - When Telegram's download link for the file has expired, the backup fetches the message again and retries at once.
-- When a download ends before the expected number of bytes arrives, the backup retries it.
+- When Telegram reports that the file is stored elsewhere, the backup fetches the message again and retries after a wait that grows with each try.
 - When a download times out, the backup retries it.
 
 Three settings limit the time spent on one file:
