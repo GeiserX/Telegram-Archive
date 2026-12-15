@@ -190,14 +190,16 @@ async fn other_schemas_on_search_path(dir: &str) {
     let (setup, pool) = copy(dir, "legacy021", name, "021").await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         r#"CREATE SCHEMA aux; CREATE TABLE aux.notes (id INT);
-           CREATE SCHEMA extra; CREATE TABLE extra.notes (id INT);
+           CREATE SCHEMA extra; CREATE TABLE extra.drafts (id INT);
            ALTER DATABASE "{name}" SET search_path = public, aux, extra"#
     )))
     .execute(&pool)
     .await
     .unwrap();
     setup.close().await;
-    // A new session sees the database's search_path.
+    // A new session sees the database's search_path. The two tables have
+    // different names: a table hidden by a same-named one earlier on the
+    // search_path is not visible, so it would not be listed.
     let db = Database::connect(&url(dir, name)).await.unwrap();
     let error = db.migrate().await.unwrap_err();
     assert_eq!(error, Error::OtherSchemas("aux, extra".into()));
