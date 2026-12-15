@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Render the stock Compose project with synthetic upgrade settings. No containers."""
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+COMPOSE = (Path(__file__).resolve().parents[3] / "docker-compose.yml").read_text(encoding="utf-8")
+POSTGRES = {
+    "POSTGRES_HOST": "postgres",
+    "POSTGRES_PORT": "5432",
+    "POSTGRES_DB": "telegram_backup",
+    "POSTGRES_USER": "telegram",
+}
+DB = {"DB_TYPE": "sqlite", "DB_PATH": "/data/backups/telegram_backup.db", **POSTGRES}
+VIEWER = {"AUTH_SESSION_DAYS": "30", "MAX_WS_CONNECTIONS": "200", "MAX_WS_SUBSCRIPTIONS_PER_CONNECTION": "16"}
+
+
+def render(
+    dotenv: str = "", *, shell: dict[str, str] | None = None, alternate: str | None = None, telegram: str = ""
+) -> dict[str, dict[str, str | None]]:
+    # Keep the caller's project, settings and credentials out of the render.
+    keep = ("PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "PROGRAMFILES", "PROGRAMDATA", "TEMP", "TMPDIR")
+    env = {k: os.environ[k] for k in keep if k in os.environ}
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "docker-compose.yml").write_text(COMPOSE, encoding="utf-8")
+        (root / ".env").write_text(dotenv, encoding="utf-8")
+        if telegram:
+            (root / "telegram.env").write_text(telegram, encoding="utf-8")
+        args = ["docker", "compose", "-p", "upgrade"]
+        if alternate is not None:
+            (root / "alternate.env").write_text(alternate, encoding="utf-8")
+            args.extend(["--env-file", "alternate.env"])
+        output = subprocess.check_output([*args, "config", "--format", "json"], cwd=root, env=env | (shell or {}))
+        return {name: service["environment"] for name, service in json.loads(output)["services"].items()}
+
+
+class ComposeUpgradeTest(unittest.TestCase):
+    def assert_database(self, services, expected):
+        backup = services["telegram-backup"]
+        viewer = services["telegram-viewer"]
+        db_keys = {k for k in backup.keys() | viewer.keys() if k.startswith(("DATABASE_", "DB_", "POSTGRES_"))}
+        keys = set(DB) | set(expected) | db_keys
+        for key in sorted(keys):
+            with self.subTest(setting=key):
+                self.assertEqual(backup.get(key), viewer.get(key), key)
+                if key in expected:
+                    self.assertEqual(backup.get(key), expected[key], key)
+
+    def test_unsplit_legacy_file(self):
+        settings = dict(DB, DB_TYPE="postgresql", POSTGRES_HOST="db", POSTGRES_PORT="5433", POSTGRES_PASSWORD="example")
+        services = render("TELEGRAM_API_HASH=legacy\n" + "".join(f"{k}={v}\n" for k, v in settings.items()))
+        self.assert_database(services, settings)
+        self.assertEqual(services["telegram-backup"]["TELEGRAM_API_HASH"], "legacy")
+        self.assertNotIn("TELEGRAM_API_HASH", services["telegram-viewer"])
+
+    def test_shell_overrides(self):
+        overrides = {"DB_PATH": "/data/backups/alternate.db", "DATABASE_URL": "sqlite:////data/backups/other.db"}
+        services = render(
+            "DB_PATH=/data/backups/original.db\nDATABASE_URL=sqlite:////data/backups/old.db\n", shell=overrides
+        )
+        self.assert_database(services, overrides)
+
+    def test_alternate_env_file(self):
+        settings = dict(DB, DB_TYPE="postgresql", POSTGRES_HOST="other", POSTGRES_PASSWORD_FILE="/run/secrets/db")
+        services = render(
+            "DATABASE_URL=sqlite:////data/backups/old.db\nPOSTGRES_HOST=old\n",
+            alternate="CHAT_IDS=17\n" + "".join(f"{k}={v}\n" for k, v in settings.items()),
+        )
+        self.assert_database(services, settings)
+        self.assertFalse(services["telegram-backup"].get("DATABASE_URL"))
+        self.assertEqual(services["telegram-backup"].get("CHAT_IDS"), "17")
+
+    def test_shell_whitelist_survives_exclusion_cleanup_settings(self):
+        services = render("GLOBAL_EXCLUDE_CHAT_IDS=42\nEXCLUDE_DELETE_EXISTING=true\n", shell={"CHAT_IDS": "42"})
+        backup = services["telegram-backup"]
+        self.assertEqual(backup.get("CHAT_IDS"), "42")
+        self.assertEqual(backup["GLOBAL_EXCLUDE_CHAT_IDS"], "42")
+        self.assertEqual(backup["EXCLUDE_DELETE_EXISTING"], "true")
+
+    def test_capture_overrides(self):
+        settings = {"SESSION_NAME": "alt", "GLOBAL_EXCLUDE_CHAT_IDS": "7", "ENABLE_LISTENER": "false", "BATCH_SIZE": "32"}
+        backup = render("GLOBAL_EXCLUDE_CHAT_IDS=12\n", shell=settings)["telegram-backup"]
+        for key, value in settings.items():
+            with self.subTest(setting=key):
+                self.assertEqual(backup.get(key), value, key)
+
+    def test_blank_values(self):
+        services = render("SESSION_NAME=\n" + "".join(f"{k}=\n" for k in DB | VIEWER))
+        self.assert_database(services, DB)
+        for key, default in VIEWER.items():
+            with self.subTest(setting=key):
+                self.assertEqual(services["telegram-viewer"].get(key), default, key)
+        self.assertEqual(services["telegram-backup"].get("SESSION_NAME"), "telegram_backup")
+
+    def test_postgres_service(self):
+        self.assert_database(render("DB_TYPE=postgresql\n"), dict(POSTGRES, DB_TYPE="postgresql"))
+
+    def test_split_login_wins_only_in_backup(self):
+        services = render(
+            "TELEGRAM_API_HASH=legacy\nSESSION_NAME=archive\n",
+            telegram="TELEGRAM_API_HASH=split\nTELEGRAM_API_ID=123\nTELEGRAM_PHONE=example\n",
+        )
+        backup = services["telegram-backup"]
+        self.assertEqual(backup.get("SESSION_NAME"), "archive")
+        self.assertEqual(backup.get("TELEGRAM_API_HASH"), "split")
+        for key in ("TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TELEGRAM_PHONE"):
+            self.assertTrue(backup.get(key))
+            self.assertNotIn(key, services["telegram-viewer"])
+
+    def test_blank_chat_types_stays_blank(self):
+        self.assertEqual(render("CHAT_TYPES=\n")["telegram-backup"].get("CHAT_TYPES"), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,7 +1,7 @@
 """Check the shipped defaults against the Python rollback implementation.
 
-Compose supplies service addresses and mount paths. The other defaults
-come from the application, so copying the example cannot change them.
+Compose keeps selected 9.x defaults for blank settings. Check that these
+match the application and that the example leaves them unset.
 The reference page is generated from the Rust settings registry.
 """
 
@@ -37,6 +37,10 @@ def _config(**env: str) -> Config:
         return Config()
 
 
+def _compose_default(name: str, value: str):
+    assert f"      {name}: ${{{name}:-{value}}}" in COMPOSE.splitlines()
+
+
 def _no_compose_override(name: str):
     """The shipped stack leaves the setting unset, so the program picks its default."""
     assert not re.search(rf"^\s*{name}:", COMPOSE, re.MULTILINE), name
@@ -65,7 +69,7 @@ class TestShippedDefaults(unittest.TestCase):
     def test_the_listener_is_on_everywhere(self):
         default = _config().enable_listener
         self.assertIs(default, True)
-        _no_compose_override("ENABLE_LISTENER")
+        _compose_default("ENABLE_LISTENER", "true")
         self.assertIs(_bool(_env_example_value("ENABLE_LISTENER")), default)
         self.assertEqual(_reference_default("ENABLE_LISTENER"), f"`{str(default).lower()}`")
 
@@ -80,7 +84,7 @@ class TestShippedDefaults(unittest.TestCase):
 
     def test_compose_leaves_the_schedule_to_the_code(self):
         """The code picks daily or six-hourly based on ENABLE_LISTENER."""
-        _no_compose_override("SCHEDULE")
+        _compose_default("SCHEDULE", "")
         self.assertEqual(_config(SCHEDULE="").schedule, "0 3 * * *")
         self.assertEqual(_config(SCHEDULE="", ENABLE_LISTENER="false").schedule, "0 */6 * * *")
 
@@ -107,7 +111,7 @@ class TestShippedDefaults(unittest.TestCase):
         """SYNC_DELETIONS_EDITS_DAYS (#608): 0, every stored message, in all four places."""
         default = _config().sync_deletions_edits_days
         self.assertEqual(default, 0.0)
-        _no_compose_override("SYNC_DELETIONS_EDITS_DAYS")
+        _compose_default("SYNC_DELETIONS_EDITS_DAYS", "0")
         self.assertEqual(float(_env_example_value("SYNC_DELETIONS_EDITS_DAYS")), default)
         self.assertEqual(_reference_default("SYNC_DELETIONS_EDITS_DAYS"), "`0`")
 
@@ -115,6 +119,6 @@ class TestShippedDefaults(unittest.TestCase):
         """SYNC_DELETIONS_EDITS_OLDER_PER_RUN (#641): 0, off, in all four places."""
         default = _config().sync_deletions_edits_older_per_run
         self.assertEqual(default, 0)
-        _no_compose_override("SYNC_DELETIONS_EDITS_OLDER_PER_RUN")
+        _compose_default("SYNC_DELETIONS_EDITS_OLDER_PER_RUN", "0")
         self.assertEqual(int(_env_example_value("SYNC_DELETIONS_EDITS_OLDER_PER_RUN")), default)
         self.assertEqual(_reference_default("SYNC_DELETIONS_EDITS_OLDER_PER_RUN"), "`0`")
