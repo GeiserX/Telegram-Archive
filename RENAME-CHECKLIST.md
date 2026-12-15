@@ -32,7 +32,9 @@ the database, the Python import or `.telegram-archive.lock`.
 - [ ] **Lead** deploys the docs at `https://geiserx.github.io/Archive-TG/`.
   GitHub Pages does not redirect after a rename. Publish `site/legacy-pages/index.html` as the redirect
   separately at `https://geiserx.github.io/Telegram-Archive/` from the account
-  Pages site. Open the old URL and verify the final URL and page title.
+  Pages site. Configure its 404 handler to serve the same file for old
+  documentation paths. Open the old URL and a bookmarked guide with a query
+  and fragment. Verify the destination, page title, query and fragment.
 - [ ] **Lead** updates the Unraid Overview link in docker-templates from
   `https://geiserx.github.io/Telegram-Archive/` to
   `https://geiserx.github.io/Archive-TG/` including any page suffix. Open the

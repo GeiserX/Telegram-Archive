@@ -80,7 +80,7 @@ def fake_program(path, version=VERSION):
             #!/bin/sh
             case "$1" in
               --version) echo "Archive-TG {version}"; exit 0 ;;
-              --help) echo "Usage: archive-tg [COMMAND]"; exit 0 ;;
+              --help) echo "usage: archive-tg [COMMAND] - Archive-TG"; exit 0 ;;
               viewer) echo "Usage: archive-tg viewer [config <check|show|migrate|docs>]"; exit 0 ;;
             esac
             printf '%s\\n' "$@" > "$TA_SYNTH_LOG"
