@@ -352,12 +352,6 @@ impl Archive {
                 .await?;
             let mut cursor = tx.cursor(self.account, chat).await?;
             tx.commit().await?;
-            let avatars = if shared.is_some() {
-                "avatars/chats"
-            } else {
-                "avatars/users"
-            };
-            tokio::fs::create_dir_all(self.media.join(avatars)).await?;
             if forum {
                 self.refresh_topics(client, chat, now).await?;
             }

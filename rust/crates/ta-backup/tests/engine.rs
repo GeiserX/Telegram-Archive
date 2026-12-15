@@ -2462,3 +2462,20 @@ async fn a_downloaded_row_without_a_file_id_keeps_its_file() {
     );
     assert!(!root.join("44/123_scan.bin").exists());
 }
+
+// The avatar writer makes its own folders. A media root where they cannot
+// be made costs only the avatars, never the history.
+#[tokio::test]
+async fn an_unwritable_avatar_folder_does_not_stop_the_history() {
+    let (_, pool, dir, a) = setup().await;
+    std::fs::write(dir.path().join("avatars"), b"").unwrap();
+    let mut client = Transport::new(vec![message(1)]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
