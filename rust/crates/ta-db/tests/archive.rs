@@ -446,6 +446,26 @@ async fn indexes(url: &str) -> Vec<String> {
     names
 }
 
+/// Put the archive in SQLite's rollback journal. A WAL archive, which is what
+/// 9.14.2 and v10 write, needs its -shm file: SQLite cannot read one in a
+/// folder it cannot write, and opening one while the file is read-only leaves
+/// read-only -wal and -shm files behind. The tests that need a rollback
+/// archive call this.
+async fn use_rollback_journal(path: &std::path::Path) {
+    use sqlx::{ConnectOptions, Connection};
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .connect()
+        .await
+        .unwrap();
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode=DELETE")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(mode, "delete");
+    conn.close().await.unwrap();
+}
+
 fn set_read_only(path: &std::path::Path, read_only: bool) {
     let mut permissions = std::fs::metadata(path).unwrap().permissions();
     permissions.set_readonly(read_only);
@@ -483,6 +503,9 @@ async fn read_only_archive_at_head_skips_only_the_optional_indexes() {
     assert_eq!(indexes(&url).await, expected);
 }
 
+/// A rollback-journal archive only: SQLite reads it without writing to the
+/// folder. A WAL archive in a read-only folder fails at open, with the
+/// read-only advice (ta-db's connect tests).
 #[cfg(unix)]
 #[tokio::test]
 async fn read_only_folder_at_head_skips_the_optional_indexes() {
@@ -491,6 +514,7 @@ async fn read_only_folder_at_head_skips_the_optional_indexes() {
     std::fs::create_dir(&folder).unwrap();
     let path = folder.join("archive.db");
     let url = head_archive_without_indexes(&path).await;
+    use_rollback_journal(&path).await;
     let before = std::fs::read(&path).unwrap();
     // The file is writable, but its folder cannot hold a journal.
     set_read_only(&folder, true);
@@ -518,11 +542,15 @@ async fn a_failure_other_than_read_only_still_fails() {
     assert!(warnings(&url).await.is_err());
 }
 
+/// A rollback-journal archive, so that making the file writable again is
+/// enough for the upgrade. A WAL archive opened while its file is read-only
+/// keeps read-only -wal and -shm files after the chmod, in 9.14.2 too.
 #[tokio::test]
 async fn read_only_archive_behind_head_still_fails() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("archive.db");
     let url = head_archive_without_indexes(&path).await;
+    use_rollback_journal(&path).await;
     // One required migration is missing: the archive is stamped one revision
     // behind the head.
     let db = connect(&url).await.unwrap();
