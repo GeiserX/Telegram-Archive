@@ -1,4 +1,4 @@
-"""The lifetime lock on the session directory (``.tg-archive.lock``).
+"""The lifetime lock on the session directory (``.telegram-archive.lock``).
 
 The holders and probes run in their own processes: a lock taken inside the test
 process would stay held by it. Synthetic paths and credentials only.
@@ -170,7 +170,7 @@ def test_a_second_instance_refuses_to_start(tmp_path, command):
         )
         output = second.stdout + second.stderr
         assert second.returncode == 1
-        assert "Another Telegram Archive process is using the session folder" in output
+        assert "Another Archive-TG process is using the session folder" in output
         assert "docker compose stop telegram-backup" in output
         # It stopped before any work: no startup summary, no scheduler or login
         # banner, and backfill-topics did not reach its cursor reset (an empty
@@ -466,7 +466,7 @@ def test_a_nested_session_name_gives_the_script_and_the_scheduler_one_lock(tmp_p
             timeout=90,
         )
         assert second.returncode == 1
-        assert "Another Telegram Archive process is using the session folder" in second.stdout + second.stderr
+        assert "Another Archive-TG process is using the session folder" in second.stdout + second.stderr
     finally:
         _stop(script)
 
@@ -530,7 +530,7 @@ def test_the_lock_resolves_a_symlink_and_dotdot_the_way_the_os_does(tmp_path):
         )
         output = second.stdout + second.stderr
         assert second.returncode == 1, output[-2000:]
-        assert "Another Telegram Archive process is using the session folder" in output
+        assert "Another Archive-TG process is using the session folder" in output
     finally:
         _stop(holder)
 

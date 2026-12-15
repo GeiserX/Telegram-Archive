@@ -3,7 +3,7 @@
 !!! warning "Existing installations"
     Before the next update, replace `latest` with `drumsergio/telegram-archive:9` and `drumsergio/telegram-archive-viewer:9` in **Repository**. Switch both to `:10` only when you are ready to [upgrade](#upgrade-and-rollback). Skip the new login below if you have a working 9.x session.
 
-Unraid installs both images from **Community Applications**: `TG Archive` is the archiver, `TG Archive Viewer` is the web interface. They are separate containers that share one folder on disk.
+Unraid installs both images from **Community Applications**: `Archive-TG` is the archiver, `Archive-TG Viewer` is the web interface. They are separate containers that share one folder on disk.
 
 The templates live in [GeiserX/docker-templates](https://github.com/GeiserX/docker-templates); [the archiver's](https://github.com/GeiserX/docker-templates/blob/main/drumsergio/telegram-archive.xml) and [the viewer's](https://github.com/GeiserX/docker-templates/blob/main/drumsergio/telegram-archive-viewer.xml) are the exact XML that Community Applications shows you.
 
@@ -20,7 +20,7 @@ Run that from the Unraid terminal, the one in the top-right of the web interface
 
 ## 2. Install the archiver
 
-In **Apps**, search for `TG Archive` and install it. Fill in:
+In **Apps**, search for `Archive-TG` and install it. Fill in:
 
 | Field | Value |
 |-------|-------|
@@ -47,7 +47,7 @@ docker run -it --rm \
   python -m telegram_archive auth
 ```
 
-Use the same version for login and capture. The example uses the 9.x templates. For a new 10.0 install, use `drumsergio/tg-archive:10 auth` on the last two lines in place of the 9.x image and Python command. Choose `auth --qr` before starting if you prefer a QR code.
+Use the same version for login and capture. The example uses the 9.x templates. For a new 10.0 install, use `drumsergio/archive-tg:10 auth` on the last two lines in place of the 9.x image and Python command. Choose `auth --qr` before starting if you prefer a QR code.
 
 Enter the code and any two-step verification password. Keep the same session folder in the template. After an interrupted 10.0 login, keep existing stores and retry only the affected account with an unused `SESSION_NAME` in both the command and template. See [Telegram login](telegram-login.md#rust-login).
 
@@ -57,7 +57,7 @@ Start the container from the Docker tab. Its log should show the migrations runn
 
 ## 5. Install the viewer
 
-Install `TG Archive Viewer` and point **Backups** at the same `/mnt/user/appdata/telegram-archive/backups` folder. The database file sits there, and SQLite writes a journal beside it, so the viewer needs that mount read-write even though it never changes a message. Open it on the port you chose. Set **Username** and **Password**. Without credentials or another login provider, the viewer returns HTTP 503 unless you explicitly enable `ALLOW_ANONYMOUS_VIEWER`.
+Install `Archive-TG Viewer` and point **Backups** at the same `/mnt/user/appdata/telegram-archive/backups` folder. The database file sits there, and SQLite writes a journal beside it, so the viewer needs that mount read-write even though it never changes a message. Open it on the port you chose. Set **Username** and **Password**. Without credentials or another login provider, the viewer returns HTTP 503 unless you explicitly enable `ALLOW_ANONYMOUS_VIEWER`.
 
 ## Upgrade and rollback
 
@@ -70,7 +70,7 @@ Install `TG Archive Viewer` and point **Backups** at the same `/mnt/user/appdata
 Keep the archiver and every viewer stopped. Run the following commands in the Unraid terminal for the default SQLite layout. For another layout, match the viewer template’s database mounts, network and settings. Pass custom database variables in a private file with `--env-file PATH` before the image name. For PostgreSQL, keep the database server running.
 
 ```sh
-curl -fsSLo prepare_viewer_rollback.py https://raw.githubusercontent.com/GeiserX/TG-Archive/v10.0.0/scripts/prepare_viewer_rollback.py
+curl -fsSLo prepare_viewer_rollback.py https://raw.githubusercontent.com/GeiserX/Archive-TG/v10.0.0/scripts/prepare_viewer_rollback.py
 docker run --rm -i --entrypoint python \
   -v /mnt/user/appdata/telegram-archive/backups:/data/backups \
   drumsergio/telegram-archive-viewer:9.14.2 - --revoke-all < prepare_viewer_rollback.py

@@ -1,4 +1,4 @@
-# TG Archive v10 stack: the backup and the viewer, from one .env.
+# Archive-TG v10 stack: the backup and the viewer, from one .env.
 #
 # Upgrading from 9.x: skip `auth`; the first start imports the existing login.
 # First run:
@@ -71,7 +71,7 @@ x-hardening: &hardening
 services:
   telegram-backup:
     <<: *hardening
-    image: drumsergio/tg-archive:10.0.0
+    image: drumsergio/archive-tg:10.0.0
     container_name: telegram-backup
     # No command: the image runs the scheduler. The 9.x command lines
     # (python -m telegram_archive schedule, …) still work if you keep one.
@@ -143,7 +143,7 @@ services:
 
   telegram-viewer:
     <<: *hardening
-    image: drumsergio/tg-archive-viewer:10.0.0
+    image: drumsergio/archive-tg-viewer:10.0.0
     container_name: telegram-viewer
     ports:
       # Bind to localhost by default. Put this behind a reverse proxy with auth
@@ -236,7 +236,7 @@ services:
   # under secrets below. Keep this allowlist even with an unsplit 9.x .env.
   # telegram-channel-viewer:
   #   <<: *hardening
-  #   image: drumsergio/tg-archive-viewer:10.0.0
+  #   image: drumsergio/archive-tg-viewer:10.0.0
   #   container_name: telegram-channel-viewer
   #   ports:
   #     - "127.0.0.1:8001:8000"

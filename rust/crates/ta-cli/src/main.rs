@@ -7,7 +7,7 @@ use ta_config::v10::{Loaded, Role, commands};
 fn main() -> ExitCode {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
     if args == ["--version"] {
-        println!("telegram-archive {}", ta_export::APP_VERSION);
+        println!("Archive-TG {}", ta_export::APP_VERSION);
         return ExitCode::SUCCESS;
     }
     let mut file = None;
@@ -89,10 +89,10 @@ fn main() -> ExitCode {
     }
     if role == Role::Viewer && !args.is_empty() {
         if args == ["--help"] || args == ["-h"] {
-            println!("Usage: telegram-archive viewer [config <check|show|migrate|docs>]");
+            println!("Usage: archive-tg viewer [config <check|show|migrate|docs>]");
             return ExitCode::SUCCESS;
         }
-        eprintln!("Unexpected viewer arguments. Use telegram-archive viewer --help.");
+        eprintln!("Unexpected viewer arguments. Use archive-tg viewer --help.");
         return ExitCode::from(2);
     }
     // Keep help and liveness probes independent of archive and credential settings.

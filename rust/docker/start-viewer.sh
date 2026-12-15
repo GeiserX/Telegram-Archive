@@ -6,7 +6,7 @@ set -eu
 #   (no command), viewer      -> telegram-archive viewer
 #   config <args>             -> telegram-archive viewer config <args>
 #   --version                 -> telegram-archive --version
-# A leading telegram-archive is optional. Other programs in the image, such as
+# A leading archive-tg or telegram-archive is optional. Other programs in the image, such as
 # sh or check-viewer, run unchanged. Anything else exits 2, so a backup command
 # never runs here. Notices go to stderr and never repeat argument values.
 #
@@ -28,12 +28,14 @@ fail() {
 }
 
 unsupported() {
-    echo "Unsupported viewer command. This image runs telegram-archive viewer and telegram-archive viewer config <command>. Run backup commands from the tg-archive image." >&2
+    echo "Unsupported viewer command. This image runs telegram-archive viewer and telegram-archive viewer config <command>. Run backup commands from the archive-tg image." >&2
     exit 2
 }
 
 native=
-if [ "${1:-}" = telegram-archive ]; then shift; native=1; fi
+case "${1:-}" in
+    archive-tg|telegram-archive) shift; native=1 ;;
+esac
 case "${1:-}" in
     ""|viewer) [ $# -eq 0 ] || shift; exec telegram-archive viewer "$@" ;;
     config) exec telegram-archive viewer "$@" ;;
@@ -56,7 +58,7 @@ case "${1:-}" in
         shift 3 ;;
     alembic)
         [ -z "$native" ] || unsupported
-        echo "The viewer never changes the database schema. Run telegram-archive migrate from the tg-archive image." >&2
+        echo "The viewer never changes the database schema. Run telegram-archive migrate from the archive-tg image." >&2
         exit 2 ;;
     *)
         if [ -z "$native" ] && command -v "$1" >/dev/null 2>&1; then exec "$@"; fi

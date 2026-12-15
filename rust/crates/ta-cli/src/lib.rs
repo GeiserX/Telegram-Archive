@@ -218,11 +218,11 @@ fn heartbeat(env: &Environment) -> &str {
 // Like the container probe, use only process settings and the file's mtime.
 fn check_health(env: &Environment, args: &[OsString]) -> u8 {
     if matches!(args, [opt] if opt == "-h" || opt == "--help") {
-        println!("usage: telegram-archive check-health\nCheck the scheduler heartbeat file.");
+        println!("usage: archive-tg check-health\nCheck the scheduler heartbeat file.");
         return 0;
     }
     if !args.is_empty() {
-        eprintln!("usage: telegram-archive check-health");
+        eprintln!("usage: archive-tg check-health");
         return 2;
     }
     let Some(age) = env
@@ -271,7 +271,7 @@ pub async fn run(mut env: Environment, mut args: Vec<OsString>) -> ExitCode {
         .file_name()
         .and_then(|v| v.to_str())
         .filter(|v| v.starts_with("telegram_archive.") || v.starts_with("src."))
-        .unwrap_or("telegram-archive");
+        .unwrap_or("archive-tg");
     let code = ta_command::run(
         entry,
         args,

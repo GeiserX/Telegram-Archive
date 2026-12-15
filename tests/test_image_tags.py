@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Which image names a build publishes to, and when a floating image tag can move.
 
-From 10.0.0 the images are drumsergio/tg-archive and drumsergio/tg-archive-viewer.
+From 10.0.0 the images are drumsergio/archive-tg and drumsergio/archive-tg-viewer.
 Every 10.x build also goes to the old drumsergio/telegram-archive[-viewer] names
 with the same digest; 9.x stays on the old names only and v11 drops them.
 """
@@ -23,8 +23,8 @@ CHECK = ROOT / ".github" / "scripts" / "check_manifest_arches.py"
 ALIASES = ROOT / ".github" / "scripts" / "release_aliases.py"
 
 PUBLISH = {
-    "docker-publish": ("drumsergio/tg-archive", "drumsergio/telegram-archive"),
-    "docker-publish-viewer": ("drumsergio/tg-archive-viewer", "drumsergio/telegram-archive-viewer"),
+    "docker-publish": ("drumsergio/archive-tg", "drumsergio/telegram-archive"),
+    "docker-publish-viewer": ("drumsergio/archive-tg-viewer", "drumsergio/telegram-archive-viewer"),
 }
 DIGEST = "sha256:" + "a" * 64
 PLATFORMS = [
@@ -404,7 +404,7 @@ def test_the_verify_gate_refuses_an_empty_digest(workflow, tmp_path):
         cwd=ROOT,
         env={
             "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
-            "TAGS": "drumsergio/tg-archive:10.0.0",
+            "TAGS": "drumsergio/archive-tg:10.0.0",
             "DIGEST": "",
             "CALLS": str(calls),
             "GOOD": DIGEST,
@@ -532,10 +532,10 @@ DEV = (WORKFLOWS / "docker-publish-dev.yml").read_text(encoding="utf-8")
         ("9.14.2", ["drumsergio/telegram-archive:dev"], ["drumsergio/telegram-archive-viewer:dev"]),
         (
             "10.0.0",
-            ["drumsergio/tg-archive:dev", "drumsergio/telegram-archive:dev"],
-            ["drumsergio/tg-archive-viewer:dev", "drumsergio/telegram-archive-viewer:dev"],
+            ["drumsergio/archive-tg:dev", "drumsergio/telegram-archive:dev"],
+            ["drumsergio/archive-tg-viewer:dev", "drumsergio/telegram-archive-viewer:dev"],
         ),
-        ("11.0.0", ["drumsergio/tg-archive:dev"], ["drumsergio/tg-archive-viewer:dev"]),
+        ("11.0.0", ["drumsergio/archive-tg:dev"], ["drumsergio/archive-tg-viewer:dev"]),
     ],
 )
 def test_dev_images_follow_the_same_names_rule(version, backup, viewer, tmp_path):
@@ -626,7 +626,7 @@ def test_candidate_images_publish_one_digest_under_every_name(version, roles, tm
     expected = []
     for image in ("telegram-archive", "telegram-archive-viewer"):
         suffix = image.removeprefix("telegram-archive")
-        names = [{"new": "tg-archive", "legacy": "telegram-archive"}[role] + suffix for role in roles]
+        names = [{"new": "archive-tg", "legacy": "telegram-archive"}[role] + suffix for role in roles]
         primary = f"docker://docker.io/drumsergio/{names[0]}"
         expected.append(
             f"podman manifest push --all --digestfile {image}.digest localhost/{image}:{version} {primary}:{version}"
@@ -643,7 +643,7 @@ def test_candidate_images_publish_one_digest_under_every_name(version, roles, tm
     ("version", "bad"),
     [
         ("v10.0.0-rc.1", "drumsergio/telegram-archive:"),
-        ("v10.0.0-rc.1", "drumsergio/tg-archive-viewer:"),
+        ("v10.0.0-rc.1", "drumsergio/archive-tg-viewer:"),
         ("v10.0.0", NEVER),
         ("10.0.0-rc.1", NEVER),
     ],
