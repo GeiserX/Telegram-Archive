@@ -1756,6 +1756,7 @@ async fn fs81_relay(
 }
 
 /// Private staging directories an import left beside its store.
+#[cfg(unix)]
 fn fs81_staging_left(parent: &Path) -> Vec<PathBuf> {
     fs::read_dir(parent)
         .unwrap()
