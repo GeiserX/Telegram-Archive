@@ -128,8 +128,8 @@ pub(crate) fn parse_accounts(
                     format!("telegram_backup_account{index}")
                 }
             });
-        if !crate::ends_in_file_name(&session_name) {
-            return Err(ConfigError::invalid(name("SESSION_NAME"), crate::FILE_NAME));
+        if let Some(problem) = crate::session_name_problem(dir, &session_name) {
+            return Err(ConfigError::invalid(name("SESSION_NAME"), problem));
         }
         // Telethon reads `x` and `x.session` as one file, and the native
         // store drops the suffix the same way, so they are one session.
@@ -205,8 +205,8 @@ pub(crate) fn parse_accounts(
         });
     }
     if !indexed {
-        if !crate::ends_in_file_name(&legacy.session_name) {
-            return Err(ConfigError::invalid("SESSION_NAME", crate::FILE_NAME));
+        if let Some(problem) = crate::session_name_problem(dir, &legacy.session_name) {
+            return Err(ConfigError::invalid("SESSION_NAME", problem));
         }
         accounts.push(legacy.clone());
     }
