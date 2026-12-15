@@ -191,6 +191,8 @@ Each item is fixed or answered before the cut-over. The numbers are stable: revi
 | 26 | An unknown `DB_TYPE` value falls back to SQLite. `config check` warns: `DB_TYPE=<v> is not sqlite or postgresql; using SQLite at <path>`. | `telegram_archive/db/base.py:79-81` (any value other than postgres/postgresql falls through to the SQLite default) | same as 9.14.2 |
 | 27 | `config check` rejects an unparseable `DATABASE_URL` offline, with the same parser the runtime uses (no connection). At runtime an unparseable URL is refused at startup. | `telegram_archive/db/base.py:73-76` (any value accepted), `:135`, `:147` (a bad URL fails only at engine creation) | pending (#775, commands train) |
 | 28 | A WAL archive in a read-only folder fails at open with a named error and read-only advice. SQLite must create the `-shm` file before the first read, so read-only folders work only for rollback-journal archives. After a database file goes from read-only back to writable, its `-wal` and `-shm` files can stay read-only, so the advice names them too. | `telegram_archive/db/base.py:257` (WAL on every connect), `:260-264` (a failed PRAGMA is logged and ignored; the first read then fails) | same as 9.14.2 (#782/#784, T-fix tip #822) |
+| 29 | Standalone backup omits `DELETION_MODE`. Schedule and listener report it when both listener and deletion handling are enabled. | `telegram_archive/config.py:1429-1447`, `telegram_archive/telegram_backup.py:6562` | same as 9.14.2 |
+| 30 | `ENABLE_NOTIFICATIONS=true` makes the viewer report notifications as enabled even when `PUSH_NOTIFICATIONS=off`. | `telegram_archive/web/main.py:4626-4630`, `:5850-5857` | same as 9.14.2 |
 
 ## Decisions (2026-12-13)
 
