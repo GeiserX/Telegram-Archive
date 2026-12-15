@@ -500,10 +500,12 @@ mod tests {
             .fetch_one(&mut conn)
             .await
             .unwrap();
-        sqlx::query(&format!("PRAGMA max_page_count={pages}"))
-            .execute(&mut conn)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA max_page_count={pages}"
+        )))
+        .execute(&mut conn)
+        .await
+        .unwrap();
         let full = sqlx::query("INSERT INTO t VALUES(zeroblob(1000000))")
             .execute(&mut conn)
             .await
