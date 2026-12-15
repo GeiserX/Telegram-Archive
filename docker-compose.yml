@@ -31,6 +31,23 @@ x-database: &database
   POSTGRES_PORT: ${POSTGRES_PORT:-5432}
   POSTGRES_USER: ${POSTGRES_USER:-telegram}
 
+# The optional viewer shares the archive and viewer defaults, but has its own login
+# and chat list. Keep the main viewer's authentication settings out of here.
+x-viewer-defaults: &viewer-defaults
+  <<: *database
+  AUTH_SESSION_DAYS: ${AUTH_SESSION_DAYS:-30}
+  CORS_ORIGINS: ${CORS_ORIGINS:-*}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  MAX_WS_CONNECTIONS: ${MAX_WS_CONNECTIONS:-200}
+  MAX_WS_SUBSCRIPTIONS_PER_CONNECTION: ${MAX_WS_SUBSCRIPTIONS_PER_CONNECTION:-16}
+  PUSH_NOTIFICATIONS: ${PUSH_NOTIFICATIONS:-basic}
+  SECURE_COOKIES:
+  SHOW_STATS: ${SHOW_STATS:-true}
+  STATS_CALCULATION_HOUR: ${STATS_CALCULATION_HOUR:-3}
+  TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
+  VAPID_CONTACT: ${VAPID_CONTACT:-mailto:admin@example.com}
+  VIEWER_TIMEZONE: ${VIEWER_TIMEZONE:-Europe/Madrid}
+
 x-hardening: &hardening
   restart: unless-stopped
   # A stop during a long sweep needs time to finish in-flight writes and
@@ -134,7 +151,7 @@ services:
     # Only viewer and shared settings pass through from the project environment.
     # A 9.x .env may still contain backup credentials.
     environment:
-      <<: *database
+      <<: *viewer-defaults
       BACKUP_PATH: /data/backups
       VIEWER_HOST: 0.0.0.0
       VIEWER_PORT: "8000"
@@ -144,8 +161,6 @@ services:
       AUTH_PROXY_ADMIN_USERS:
       AUTH_PROXY_DEFAULT_ACCESS: ${AUTH_PROXY_DEFAULT_ACCESS:-none}
       AUTH_PROXY_HEADER:
-      AUTH_SESSION_DAYS: ${AUTH_SESSION_DAYS:-30}
-      CORS_ORIGINS: ${CORS_ORIGINS:-*}
       DISPLAY_CHAT_IDS:
       DISPLAY_CHAT_IDS_FILE:
       ENABLE_NOTIFICATIONS:
@@ -153,9 +168,6 @@ services:
       INTERNAL_PUSH_SECRET:
       INTERNAL_PUSH_SECRET_FILE: ${INTERNAL_PUSH_SECRET_FILE:-}
       LOG_FORMAT:
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      MAX_WS_CONNECTIONS: ${MAX_WS_CONNECTIONS:-200}
-      MAX_WS_SUBSCRIPTIONS_PER_CONNECTION: ${MAX_WS_SUBSCRIPTIONS_PER_CONNECTION:-16}
       MEDIA_MAX_DOWNLOAD_ATTEMPTS:
       MEDIA_OPEN_CMD:
       MEDIA_OPEN_PATH_CMD:
@@ -169,10 +181,6 @@ services:
       OIDC_SCOPES: ${OIDC_SCOPES:-openid email profile}
       OIDC_USERNAME_CLAIM: ${OIDC_USERNAME_CLAIM:-email}
       OIDC_USER_MAP:
-      PUSH_NOTIFICATIONS: ${PUSH_NOTIFICATIONS:-basic}
-      SECURE_COOKIES:
-      SHOW_STATS: ${SHOW_STATS:-true}
-      STATS_CALCULATION_HOUR: ${STATS_CALCULATION_HOUR:-3}
       THUMBNAIL_CACHE_DIR:
       TRANSCRIPTION_ASK_MAX_OPEN: ${TRANSCRIPTION_ASK_MAX_OPEN:-50}
       TRANSCRIPTION_ASK_RATE_LIMIT: ${TRANSCRIPTION_ASK_RATE_LIMIT:-30}
@@ -180,9 +188,7 @@ services:
       TRANSCRIPTION_URL:
       TRANSCRIPTION_WEBHOOK_SECRET:
       TRANSCRIPTION_WEBHOOK_SECRET_FILE:
-      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
       TZ:
-      VAPID_CONTACT: ${VAPID_CONTACT:-mailto:admin@example.com}
       VAPID_PRIVATE_KEY:
       VAPID_PRIVATE_KEY_FILE:
       VAPID_PUBLIC_KEY:
@@ -190,7 +196,6 @@ services:
       VIEWER_DEFAULT_THEME:
       VIEWER_PASSWORD:
       VIEWER_PASSWORD_FILE:
-      VIEWER_TIMEZONE: ${VIEWER_TIMEZONE:-Europe/Madrid}
       VIEWER_USERNAME:
     tmpfs:
       - /tmp
@@ -227,18 +232,16 @@ services:
     # secrets: [pg_password, viewer_password]
 
   # Example: Restricted Channel Viewer (optional)
-  # Share specific chats with their own login. Values under environment:
-  # win over the same names in .env.
+  # Share specific chats with their own login. Enable channel_viewer_password
+  # under secrets below. Keep this allowlist even with an unsplit 9.x .env.
   # telegram-channel-viewer:
   #   <<: *hardening
   #   image: drumsergio/telegram-archive-viewer:10.0.0
   #   container_name: telegram-channel-viewer
   #   ports:
   #     - "127.0.0.1:8001:8000"
-  #   env_file:
-  #     - path: .env
-  #       required: false
   #   environment:
+  #     <<: *viewer-defaults
   #     BACKUP_PATH: /data/backups
   #     VIEWER_HOST: 0.0.0.0
   #     VIEWER_PORT: "8000"

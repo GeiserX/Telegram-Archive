@@ -98,7 +98,9 @@ class TestOpsWiring:
         # an explicit pass-through entry.
         viewer = "\n".join(line for line in viewer.splitlines() if not line.lstrip().startswith("#"))
         assert "env_file:" not in viewer
-        viewer_keys = {line.strip().partition(":")[0] for line in viewer.splitlines()}
+        assert "      <<: *viewer-defaults" in viewer.splitlines()
+        shared = compose.split("x-viewer-defaults: &viewer-defaults", 1)[1].split("\n\n", 1)[0]
+        viewer_keys = {line.strip().partition(":")[0] for line in (shared + "\n" + viewer).splitlines()}
         for var in (
             "DISPLAY_CHAT_IDS",
             "CORS_ORIGINS",
