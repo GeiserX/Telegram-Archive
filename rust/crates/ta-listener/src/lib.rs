@@ -155,7 +155,8 @@ impl<'a> Listener<'a> {
             index,
             &config.account.label,
         )
-        .await?;
+        .await?
+        .deduplicate_media(config.base.deduplicate_media);
         let mut this = Self {
             config,
             archive,

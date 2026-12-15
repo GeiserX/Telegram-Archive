@@ -2479,3 +2479,40 @@ async fn an_unwritable_avatar_folder_does_not_stop_the_history() {
         .unwrap();
     assert_eq!(count, 1);
 }
+
+// DEDUPLICATE_MEDIA=false keeps each file at its chat path, with no shared
+// copy and no link, as 9.x writes it.
+#[tokio::test]
+async fn without_deduplication_a_file_stays_at_its_chat_path() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = db.clone() else {
+        unreachable!()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let a = Archive::open(db, dir.path().into(), 33, 1, "Synthetic")
+        .await
+        .unwrap()
+        .deduplicate_media(false);
+    let mut client = Transport::new(vec![attachment(1, 123)]);
+    client.downloads = [Ok(vec![1, 2, 3])].into();
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let (path, downloaded): (String, i32) =
+        sqlx::query_as("SELECT file_path,downloaded FROM media WHERE message_id=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(downloaded, 1);
+    let path = dir.path().join(path);
+    assert!(path.symlink_metadata().unwrap().is_file(), "{path:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3]);
+    assert!(!dir.path().join("_shared").exists());
+    // Nothing is left of the download's staging folder.
+    let left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [path.file_name().unwrap().to_os_string()]);
+}

@@ -234,6 +234,7 @@ pub struct Archive {
     media: PathBuf,
     account: i32,
     owner: i64,
+    deduplicate: bool,
 }
 
 /// Bound to the account and chat that prepared its file.
@@ -304,7 +305,15 @@ impl Archive {
             media,
             owner,
             account,
+            deduplicate: true,
         })
+    }
+
+    /// DEDUPLICATE_MEDIA: share identical files through `_shared`, or keep
+    /// each file at its chat path. On by default.
+    pub fn deduplicate_media(mut self, on: bool) -> Self {
+        self.deduplicate = on;
+        self
     }
 
     pub fn account_id(&self) -> i32 {
