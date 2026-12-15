@@ -704,12 +704,13 @@ async fn empty_truncated_oversized_expired_and_cdn_leave_no_files() {
         Ok(redirect.to_bytes()),
     ]);
     let backup = mock.backup();
-    for size in [None, Some(2), Some(2)] {
-        assert!(matches!(
-            backup.download(&source(size), &dest).await,
-            Err(Error::Size)
-        ));
-    }
+    // Empty, stopped short of the declared size, and over it.
+    let empty = backup.download(&source(None), &dest).await;
+    assert!(matches!(empty, Err(Error::Size)));
+    let short = backup.download(&source(Some(2)), &dest).await;
+    assert!(matches!(short, Err(Error::Short)));
+    let over = backup.download(&source(Some(2)), &dest).await;
+    assert!(matches!(over, Err(Error::Size)));
     assert!(matches!(
         backup.download(&source(None), &dest).await,
         Err(Error::RefreshFile)
