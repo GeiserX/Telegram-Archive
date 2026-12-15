@@ -118,79 +118,173 @@ pub async fn backfill_topics(ctx: Context<'_>, chat_id: i64) -> HandlerResult<bo
 async fn sweep_accounts(ctx: Context<'_>, topic: Option<i64>) -> HandlerResult<bool> {
     with_db(ctx.env, async |db| {
         check_schema(db).await?;
-        let mut held = Vec::new();
-        if let Some(chat_id) = topic {
-            for account in &ctx.config.accounts {
-                let i = account.index;
-                match resume(ctx.config, i).await {
-                    Ok(client) => held.push(Some(client)),
-                    Err(_) => {
-                        writeln!(ctx.err, "Account {i}: could not resume an authorized Telegram account.")?;
-                        shutdown_all(held).await;
-                        return Err(Failure::Reported);
-                    }
-                }
-            }
-            let reset = ta_import_store::reset_chat_sync_cursor(db, chat_id).await;
-            if !matches!(reset, Ok(rows) if rows > 0) {
-                shutdown_all(held).await;
-                return match reset {
-                    Ok(_) => Ok(false),
-                    Err(_) => Err(Failure::failed("Could not reset the chat cursor.")),
-                };
-            }
-            // As 9.x does inside its backup: only now that every store is held
-            // and the chat is known may the run move media files.
-            if let Err(failure) = crate::media::maintain(db, &ctx.config.media_path, ctx.err).await {
-                shutdown_all(held).await;
-                return Err(failure);
-            }
-        }
-        let mut failed = false;
-        for (n, account) in ctx.config.accounts.iter().enumerate() {
-            let i = account.index;
-            let client = match held.get_mut(n).and_then(Option::take) {
-                Some(client) => client,
-                None => match resume(ctx.config, i).await {
-                    Ok(client) => client,
-                    Err(_) => {
-                        writeln!(ctx.err, "Account {i}: could not resume an authorized Telegram account.")?;
-                        failed = true;
-                        continue;
-                    }
-                },
-            };
-            let scope = ctx.config.for_account(i).expect("configured index");
-            let result = crate::media::sweep(db.clone(), &client, scope).await;
-            if client.shutdown().await.is_err() {
-                writeln!(ctx.err, "Account {i}: shutdown failed.")?;
-                failed = true;
-            }
-            match result {
-                Ok(r) => {
-                    if jobs::after_backup(db, ctx.config, ctx.env, i64::from(r.account_id)).await.is_err() {
-                        writeln!(ctx.err, "Account {i}: transcription drain failed.")?;
-                    }
-                    writeln!(
-                        ctx.out,
-                        "Account {i}: {} dialogs, {} messages, {} downloads, {} topics, {} unresolved, {} inaccessible.",
-                        r.dialogs, r.messages, r.downloads, r.topics, r.unresolved, r.inaccessible
-                    )?;
-                }
-                Err(e) => {
-                    writeln!(ctx.err, "Account {i}: backup failed: {e}.")?;
-                    failed = true;
-                }
-            }
-        }
-        if failed { Err(Failure::Reported) } else { Ok(true) }
+        let live = Live {
+            db,
+            cfg: ctx.config,
+            env: ctx.env,
+        };
+        let indexes: Vec<usize> = ctx.config.accounts.iter().map(|a| a.index).collect();
+        sweep_with(&live, &indexes, topic, ctx.out, ctx.err).await
     })
     .await
 }
 
-async fn shutdown_all(clients: Vec<Option<Client>>) {
-    for client in clients.into_iter().flatten() {
-        let _ = client.shutdown().await;
+/// What a sweep over the configured accounts needs from Telegram, the
+/// archive and the media folder.
+#[async_trait(?Send)]
+trait Sweeps {
+    type Client;
+    async fn resume(&self, index: usize) -> JobResult<Self::Client>;
+    async fn reset(&self, chat_id: i64) -> Result<u64, ()>;
+    async fn maintain(&self, err: &mut dyn std::io::Write) -> HandlerResult;
+    async fn sweep(
+        &self,
+        client: &Self::Client,
+        index: usize,
+    ) -> Result<ta_capture::Report, ta_capture::CaptureError>;
+    async fn after_backup(&self, account_id: i64) -> JobResult;
+    async fn shutdown(&self, client: Self::Client) -> JobResult;
+}
+
+struct Live<'a> {
+    db: &'a Database,
+    cfg: &'a Config,
+    env: &'a Environment,
+}
+
+#[async_trait(?Send)]
+impl Sweeps for Live<'_> {
+    type Client = Client;
+
+    async fn resume(&self, index: usize) -> JobResult<Client> {
+        resume(self.cfg, index).await
+    }
+
+    async fn reset(&self, chat_id: i64) -> Result<u64, ()> {
+        ta_import_store::reset_chat_sync_cursor(self.db, chat_id)
+            .await
+            .map_err(drop)
+    }
+
+    async fn maintain(&self, err: &mut dyn std::io::Write) -> HandlerResult {
+        crate::media::maintain(self.db, &self.cfg.media_path, err).await
+    }
+
+    async fn sweep(
+        &self,
+        client: &Client,
+        index: usize,
+    ) -> Result<ta_capture::Report, ta_capture::CaptureError> {
+        let scope = self.cfg.for_account(index).expect("configured index");
+        crate::media::sweep(self.db.clone(), client, scope).await
+    }
+
+    async fn after_backup(&self, account_id: i64) -> JobResult {
+        jobs::after_backup(self.db, self.cfg, self.env, account_id).await
+    }
+
+    async fn shutdown(&self, client: Client) -> JobResult {
+        client.shutdown().await.map_err(|_| JobError)
+    }
+}
+
+/// Run the sweep, then shut down every client still held, whichever way the
+/// sweep ended. A client that is only dropped neither waits for its runner
+/// nor drains its update relay.
+async fn sweep_with<S: Sweeps>(
+    sweeps: &S,
+    indexes: &[usize],
+    topic: Option<i64>,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> HandlerResult<bool> {
+    let mut held = Vec::new();
+    let result = sweep_held(sweeps, indexes, topic, &mut held, out, err).await;
+    shutdown_all(sweeps, &mut held).await;
+    result
+}
+
+/// The sweep itself. Clients left in `held` are the caller's to shut down.
+async fn sweep_held<S: Sweeps>(
+    sweeps: &S,
+    indexes: &[usize],
+    topic: Option<i64>,
+    held: &mut Vec<Option<S::Client>>,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> HandlerResult<bool> {
+    if let Some(chat_id) = topic {
+        for &i in indexes {
+            match sweeps.resume(i).await {
+                Ok(client) => held.push(Some(client)),
+                Err(_) => {
+                    // Shut the held clients down before reporting.
+                    shutdown_all(sweeps, held).await;
+                    writeln!(
+                        err,
+                        "Account {i}: could not resume an authorized Telegram account."
+                    )?;
+                    return Err(Failure::Reported);
+                }
+            }
+        }
+        match sweeps.reset(chat_id).await {
+            Ok(rows) if rows > 0 => {}
+            Ok(_) => return Ok(false),
+            Err(()) => return Err(Failure::failed("Could not reset the chat cursor.")),
+        }
+        // As 9.x does inside its backup: only now that every store is held
+        // and the chat is known may the run move media files.
+        sweeps.maintain(err).await?;
+    }
+    let mut failed = false;
+    for (n, &i) in indexes.iter().enumerate() {
+        let client = match held.get_mut(n).and_then(Option::take) {
+            Some(client) => client,
+            None => match sweeps.resume(i).await {
+                Ok(client) => client,
+                Err(_) => {
+                    writeln!(
+                        err,
+                        "Account {i}: could not resume an authorized Telegram account."
+                    )?;
+                    failed = true;
+                    continue;
+                }
+            },
+        };
+        let result = sweeps.sweep(&client, i).await;
+        if sweeps.shutdown(client).await.is_err() {
+            writeln!(err, "Account {i}: shutdown failed.")?;
+            failed = true;
+        }
+        match result {
+            Ok(r) => {
+                if sweeps.after_backup(i64::from(r.account_id)).await.is_err() {
+                    writeln!(err, "Account {i}: transcription drain failed.")?;
+                }
+                writeln!(
+                    out,
+                    "Account {i}: {} dialogs, {} messages, {} downloads, {} topics, {} unresolved, {} inaccessible.",
+                    r.dialogs, r.messages, r.downloads, r.topics, r.unresolved, r.inaccessible
+                )?;
+            }
+            Err(e) => {
+                writeln!(err, "Account {i}: backup failed: {e}.")?;
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        Err(Failure::Reported)
+    } else {
+        Ok(true)
+    }
+}
+
+async fn shutdown_all<S: Sweeps>(sweeps: &S, clients: &mut Vec<Option<S::Client>>) {
+    for client in clients.drain(..).flatten() {
+        let _ = sweeps.shutdown(client).await;
     }
 }
 
@@ -661,19 +755,25 @@ pub async fn standalone(ctx: Context<'_>) -> HandlerResult {
                 .collect(),
         };
         let indexes = ctx.config.accounts.iter().map(|cfg| cfg.index);
-        listen(&jobs, indexes, stop).await
+        listen(&jobs, indexes, stop, ctx.err).await
     })
     .await
 }
 
 /// Start a listener on every account, wait for a stop signal or for any
-/// listener to end, then tear down every account that started.
+/// listener to end, then tear down every account that started. The signal
+/// also ends a start in progress, as it does for the schedule. Reporting is
+/// best effort and always comes after the teardown it reports, so a closed
+/// stderr can never skip a shutdown.
 async fn listen<J: BackupJobs>(
     jobs: &J,
     indexes: impl IntoIterator<Item = usize>,
     stop: impl std::future::Future<Output = ()>,
+    err: &mut dyn std::io::Write,
 ) -> HandlerResult {
+    let mut stop = std::pin::pin!(stop);
     let mut running = Vec::new();
+    let mut unclean = false;
     for index in indexes {
         let opened = async {
             jobs.connect(index).await?;
@@ -683,13 +783,21 @@ async fn listen<J: BackupJobs>(
             };
             jobs.attach(account).await?;
             jobs.start_listener(account).await
-        }
-        .await;
+        };
+        // A start that is already done wins over the signal; either way every
+        // started account is torn down below.
+        let opened = tokio::select! {
+            biased;
+            opened = opened => opened,
+            () = &mut stop => {
+                unclean |= !shut(jobs, index, None, err).await;
+                return finish(jobs, running, unclean).await;
+            }
+        };
         if opened.is_ok() {
             running.push(index);
         } else {
-            eprintln!("Account {index}: listener failed to start.");
-            teardown(jobs, index).await;
+            unclean |= !shut(jobs, index, Some("listener failed to start"), err).await;
         }
     }
     if running.is_empty() {
@@ -703,16 +811,42 @@ async fn listen<J: BackupJobs>(
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
     };
-    tokio::select! {_=stop=>(),_=ended=>()}
+    tokio::select! {() = stop => (), () = ended => ()}
+    finish(jobs, running, unclean).await
+}
+
+/// Tear down every running account. A listener that ended or failed to close
+/// fails the run, and so does an earlier shutdown that failed.
+async fn finish<J: BackupJobs>(jobs: &J, running: Vec<usize>, unclean: bool) -> HandlerResult {
     let mut failed = false;
     for index in running {
         failed |= !teardown(jobs, index).await;
     }
     if failed {
         Err(Failure::failed("A listener stopped unexpectedly."))
+    } else if unclean {
+        Err(Failure::Reported)
     } else {
         Ok(())
     }
+}
+
+/// Tear down an account that is not running, then report why it stopped and
+/// whether the teardown failed.
+async fn shut<J: BackupJobs>(
+    jobs: &J,
+    index: usize,
+    why: Option<&str>,
+    err: &mut dyn std::io::Write,
+) -> bool {
+    let clean = teardown(jobs, index).await;
+    if let Some(why) = why {
+        let _ = writeln!(err, "Account {index}: {why}.");
+    }
+    if !clean {
+        let _ = writeln!(err, "Account {index}: shutdown failed.");
+    }
+    clean
 }
 
 /// Join the listener, then shut the client down so its update relay drains,
@@ -724,3 +858,5 @@ async fn teardown<J: BackupJobs>(jobs: &J, index: usize) -> bool {
 
 #[cfg(test)]
 mod standalone_tests;
+#[cfg(test)]
+mod sweep_tests;

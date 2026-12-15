@@ -68,8 +68,8 @@ fn document_filter_folds_case_like_sqlite() {
         (None, Some("FILM.MKV"), false),
         (None, Some("FILM.M\u{212A}V"), true),
         (Some("VIDEO/X-MATROSKA"), None, false),
-        (Some("VIDEO/X-MATRO\u{212A}A"), None, true),
-        (Some("VIDEO/X-MATRO\u{212A}A; codecs=x"), None, true),
+        (Some("VIDEO/X-MATROS\u{212A}A"), None, true),
+        (Some("VIDEO/X-MATROS\u{212A}A; codecs=x"), None, true),
     ] {
         assert_eq!(
             filtered(&cfg.media, "document", mime, name),
