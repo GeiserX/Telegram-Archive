@@ -126,6 +126,17 @@ notice=$(expect_exit 2 run "$BACKUP" python -m scripts.detect_albums secret-valu
 [[ $notice == 'Unsupported Python command.'* && $notice != *secret-value* ]]
 notice=$(expect_exit 2 run "$VIEWER" uvicorn src.web.main:app --ssl-keyfile=/secret/value 2>&1)
 [[ $notice == *--ssl-keyfile* && $notice != */secret/value* ]]
+for flag in --proxy-headers --no-proxy-headers --forwarded-allow-ips --workers --root-path; do
+    notice=$(expect_exit 2 run "$VIEWER" uvicorn src.web.main:app "$flag" secret-value 2>&1)
+    [[ $notice == *"$flag"* && $notice != *secret-value* && $notice != *$'\n'* ]]
+    case $flag in
+        --workers) [[ $notice == *VIEWER_PORT* ]] ;;
+        --root-path) [[ $notice == *VIEWER_HOST* ]] ;;
+        *) [[ $notice == *TRUST_PROXY_HEADERS* ]] ;;
+    esac
+done
+notice=$(expect_exit 2 run -e UVICORN_WORKERS=secret-value "$VIEWER" uvicorn src.web.main:app 2>&1)
+[[ $notice == *UVICORN_WORKERS* && $notice == *VIEWER_PORT* && $notice != *secret-value* ]]
 expect_exit 2 run "$VIEWER" uvicorn other.web.main:app --host 0.0.0.0
 expect_exit 2 run "$VIEWER" uvicorn telegram_archive.web.main:app --port
 expect_exit 2 run "$VIEWER" uvicorn telegram_archive.web.main:app --host --port 8000
@@ -423,14 +434,25 @@ compare_inventory() {
 # Optional arguments after the mode replace the image command.
 check_viewer() {
     local image=$1 mode=$2
-    local extra=() logs
+    local extra=() logs bind=0.0.0.0:8000
     shift 2
-    if [[ $mode == wrong ]]; then extra=(-e DATABASE_PATH=/data/backups/wrong.db); fi
+    case $mode in
+        wrong) extra=(-e DATABASE_PATH=/data/backups/wrong.db) ;;
+        loopback) bind=127.0.0.1:8000 ;;
+        uvicorn-env)
+            extra=(-e UVICORN_APP=telegram_archive.web.main:app -e UVICORN_HOST=0.0.0.0
+                -e VIEWER_HOST=127.0.0.1 -e VIEWER_PORT=9001
+                -e UVICORN_PORT=8000 -e HEALTHCHECK_URL=http://127.0.0.1:8000/api/health) ;;
+        uvicorn-flags) extra=(-e UVICORN_HOST=127.0.0.1 -e UVICORN_PORT=9001) ;;
+    esac
     viewer=$(docker run -d --network none --read-only --tmpfs /tmp -v "$data:/data" \
         -e ALLOW_ANONYMOUS_VIEWER=true --health-interval 2s --health-start-interval 2s \
         "${extra[@]}" "$image" "$@")
     [[ $(wait_health "$viewer") == healthy ]]
     logs=$(docker logs "$viewer" 2>&1)
+    if [[ $image == "$VIEWER" ]]; then
+        [[ $logs == *"Viewer listening on $bind"* ]]
+    fi
     if [[ ${1:-} == uvicorn || ${1:-} == python ]]; then
         [[ $logs == *'Running the legacy Uvicorn command'* ]]
     else
@@ -480,9 +502,11 @@ run "$BACKUP" export-chat --chat="$chat" -o - |
         any(.[0].messages[]; .text == "Trail report from Saturday is up. The ridge loop was muddy but worth it.")'
 check_viewer "$VIEWER" normal
 check_viewer "$VIEWER" normal telegram-archive viewer
-# Both 9.x viewer commands, with each flag spelling.
+# Check the 9.x defaults and the precedence of flags over environment settings.
+check_viewer "$VIEWER" loopback uvicorn src.web.main:app
+check_viewer "$VIEWER" uvicorn-env uvicorn
 check_viewer "$VIEWER" normal uvicorn telegram_archive.web.main:app --host 0.0.0.0 --port 8000
-check_viewer "$VIEWER" normal python -m uvicorn src.web.main:app --host=0.0.0.0 --port=8000
+check_viewer "$VIEWER" uvicorn-flags python -m uvicorn src.web.main:app --host=0.0.0.0 --port=8000
 check_viewer "$VIEWER" wrong
 compare_inventory "$native_before"
 

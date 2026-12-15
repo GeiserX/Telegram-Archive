@@ -63,7 +63,35 @@ case "${1:-}" in
         unsupported ;;
 esac
 
+# Only legacy commands reach here. The stock 9.x image passed --host
+# 0.0.0.0 explicitly, but a bare Uvicorn override listened on loopback.
 configured=${VIEWER_PORT:-8000}
+VIEWER_HOST=${UVICORN_HOST:-127.0.0.1}
+VIEWER_PORT=${UVICORN_PORT:-8000}
+
+unsupported_option() {
+    case $1 in
+        --no-proxy-headers) hint="set TRUST_PROXY_HEADERS=false" ;;
+        --proxy-headers|UVICORN_PROXY_HEADERS)
+            hint="enable TRUST_PROXY_HEADERS only behind a proxy that overwrites forwarded headers" ;;
+        --forwarded-allow-ips|UVICORN_FORWARDED_ALLOW_IPS|FORWARDED_ALLOW_IPS)
+            hint="restrict access to trusted proxies before enabling TRUST_PROXY_HEADERS because the viewer has no proxy IP allowlist" ;;
+        --root-path|UVICORN_ROOT_PATH)
+            hint="serve the viewer at / on VIEWER_HOST and VIEWER_PORT because v10 has no path prefix setting" ;;
+        --workers|UVICORN_WORKERS|WEB_CONCURRENCY)
+            hint="run one viewer process per VIEWER_PORT because v10 has no worker count setting" ;;
+        *) hint="remove the Uvicorn override and configure the native viewer with VIEWER_HOST and VIEWER_PORT" ;;
+    esac
+    printf 'To replace unsupported Uvicorn option %s, %s.\n' "$1" "$hint" >&2
+    exit 2
+}
+
+[ -z "${UVICORN_PROXY_HEADERS:-}" ] || unsupported_option UVICORN_PROXY_HEADERS
+[ -z "${UVICORN_FORWARDED_ALLOW_IPS:-}" ] || unsupported_option UVICORN_FORWARDED_ALLOW_IPS
+[ -z "${FORWARDED_ALLOW_IPS:-}" ] || unsupported_option FORWARDED_ALLOW_IPS
+[ -z "${UVICORN_ROOT_PATH:-}" ] || unsupported_option UVICORN_ROOT_PATH
+[ -z "${UVICORN_WORKERS:-}" ] || unsupported_option UVICORN_WORKERS
+[ -z "${WEB_CONCURRENCY:-}" ] || unsupported_option WEB_CONCURRENCY
 app=
 while [ $# -gt 0 ]; do
     case $1 in
@@ -76,16 +104,21 @@ while [ $# -gt 0 ]; do
         --host=|--port=) fail "Empty Uvicorn option." ;;
         --host=*) VIEWER_HOST=${1#*=} ;;
         --port=*) VIEWER_PORT=${1#*=} ;;
-        -*) fail "Unsupported Uvicorn option ${1%%=*}." ;;
+        -*) unsupported_option "${1%%=*}" ;;
         *) fail "Unsupported Uvicorn argument." ;;
     esac
     shift
 done
-[ -n "$app" ] || fail "Unsupported Uvicorn application."
+if [ -z "$app" ]; then
+    case ${UVICORN_APP:-} in
+        telegram_archive.web.main:app|src.web.main:app) ;;
+        *) fail "Unsupported Uvicorn application." ;;
+    esac
+fi
 export VIEWER_HOST VIEWER_PORT
 
 echo "Running the legacy Uvicorn command as telegram-archive viewer. Replace it with VIEWER_HOST and VIEWER_PORT." >&2
 if [ "${VIEWER_PORT:-}" != "$configured" ] && [ -z "${HEALTHCHECK_URL:-}" ]; then
-    echo "The health check probes VIEWER_PORT. Set it to the --port value." >&2
+    echo "The health check probes VIEWER_PORT. Set it to the Uvicorn port." >&2
 fi
 exec telegram-archive viewer
