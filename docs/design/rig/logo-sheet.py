@@ -168,7 +168,7 @@ def sheet(key: str, body: str) -> None:
         page.text(862, top + 60, "Archive-TG", size=17, fill=TEXT, weight=800)
         page.rect(810, top + 90, 350, 50, PANEL, rx=8)
         page.mark(body, colourway, 822, top + 100, 30)
-        page.text(862, top + 122, "Archive-TG", size=17, fill=TEXT, weight=800)
+        page.text(862, top + 122, "Archive TG", size=17, fill=TEXT, weight=800)
     page.write(LOGO_DIR / key / "sheet.webp")
 
 
