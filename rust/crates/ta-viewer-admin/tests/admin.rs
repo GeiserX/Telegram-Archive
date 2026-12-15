@@ -1176,6 +1176,34 @@ async fn end_all_does_not_purge_stale_renamed_share_name() {
     assert_eq!(owners(&pool).await, ["token:old"]);
 }
 
+// End-all through the session cache. The cache keeps each session under its
+// cookie, while viewer_sessions stores the hashed id. A session in both is
+// one session: it is counted once, leaves the cache, so its cookie no longer
+// signs in there, and its owner's channel goes. A session only in the cache
+// is ended too.
+#[tokio::test]
+async fn end_all_through_the_cache_counts_each_session_once() {
+    let (pool, app) = setup().await;
+    let memory = Arc::new(Memory(std::sync::Mutex::new(vec![
+        ("both".into(), "reader".into()),
+        ("cache-only".into(), "visitor".into()),
+    ])));
+    let cache: Arc<dyn LiveSessions> = memory.clone();
+    let app = app.layer(Extension(cache));
+    session(&pool, "both", "reader", None).await;
+    for name in ["reader", "visitor", "other"] {
+        channel(&pool, Some(name)).await;
+    }
+    let (_, response) = send(&app, "POST", END, "", &[], 200).await;
+    assert_eq!(
+        response,
+        json!({"success":true,"ended":2,"current_session_ended":false})
+    );
+    assert!(memory.0.lock().unwrap().is_empty());
+    assert!(sessions(&pool).await.is_empty());
+    assert_eq!(owners(&pool).await, ["other"]);
+}
+
 // Creating an inactive viewer claims nothing in push_owner, so existing
 // channels owned by another principal under that name must survive.
 #[tokio::test]

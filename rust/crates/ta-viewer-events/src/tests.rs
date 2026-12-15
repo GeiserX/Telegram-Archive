@@ -1756,6 +1756,20 @@ async fn postgres_subscribe_cannot_outlive_concurrent_session_end() {
         .await
         .unwrap();
 
+        // The seeded session signs in. Without this, the 401 below could come
+        // from a session the access layer never found, and prove no race.
+        let cookie = format!("viewer_auth={sess_key}");
+        let before = if source_id.is_some() {
+            share(owner)
+        } else {
+            user(owner)
+        };
+        assert_eq!(
+            subscribe_as(&app, before, Some(&cookie)).await.0,
+            200,
+            "{owner}: the seeded session must sign in"
+        );
+
         // Begin the session-ending transaction (DELETE session + purge_channels,
         // which acquires ta_db::lock_name), but keep it uncommitted while
         // subscribe runs.
@@ -1768,7 +1782,6 @@ async fn postgres_subscribe_cannot_outlive_concurrent_session_end() {
         ta_db::purge_channels(&mut *ender, owner).await.unwrap();
 
         let sub_app = app.clone();
-        let cookie = format!("viewer_auth={sess_key}");
         let sub =
             tokio::spawn(async move { subscribe_as(&sub_app, principal, Some(&cookie)).await });
 
