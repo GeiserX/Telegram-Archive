@@ -364,9 +364,71 @@ async fn external_webhook_uses_deployment_proxy() {
 }
 
 #[tokio::test]
+async fn dotenv_proxy_exclusions_apply_to_webhooks() {
+    // The cached .env, not the process, holds both proxy settings here.
+    for excluded in [false, true] {
+        let server = bind().await;
+        let port = server.local_addr().unwrap().port();
+        let root = tempfile::tempdir().unwrap();
+        let module = root.path().join("telegram_archive");
+        std::fs::create_dir(&module).unwrap();
+        std::fs::write(module.join("config.py"), "").unwrap();
+        let mut dotenv = format!("HTTP_PROXY=http://127.0.0.1:{port}\n");
+        if excluded {
+            dotenv.push_str("NO_PROXY=recipient.invalid\n");
+        }
+        std::fs::write(module.join(".env"), dotenv).unwrap();
+        // Copy the test binary beside the module so discovery finds this .env.
+        let executable = root.path().join("synthetic-notify-test");
+        copy_outside_this_process(&std::env::current_exe().unwrap(), &executable);
+        let child = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(executable)
+                .current_dir(root.path())
+                .env_clear()
+                .env("TA_NOTIFY_TEST_DELIVER", if excluded { "0" } else { "1" })
+                .env("TA_NOTIFY_TEST_DOTENV", "1")
+                .args(["--exact", "proxy_delivery_child"])
+                .status()
+                .unwrap()
+        });
+        if excluded {
+            assert!(child.await.unwrap().success());
+            let reached = tokio::time::timeout(Duration::from_millis(200), server.accept()).await;
+            assert!(reached.is_err(), "the webhook went through the proxy");
+        } else {
+            let request = exchange(&server, 200).await;
+            assert!(child.await.unwrap().success());
+            assert_eq!(
+                request.line,
+                "POST http://recipient.invalid/event HTTP/1.1\r\n"
+            );
+        }
+    }
+}
+
+// As in ta-config's startup tests: a copy written by this process can still
+// be open for writing in a child forked meanwhile, and running it then fails.
+fn copy_outside_this_process(from: &std::path::Path, to: &std::path::Path) {
+    if cfg!(unix) {
+        let status = std::process::Command::new("cp")
+            .arg(from)
+            .arg(to)
+            .status()
+            .unwrap();
+        assert!(status.success(), "cp exited with {status}");
+    } else {
+        std::fs::copy(from, to).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn proxy_delivery_child() {
-    if std::env::var_os("TA_NOTIFY_TEST_DELIVER").is_none() {
+    let Some(expected) = std::env::var_os("TA_NOTIFY_TEST_DELIVER") else {
         return;
+    };
+    // As the program does at startup, load the .env defaults first.
+    if std::env::var_os("TA_NOTIFY_TEST_DOTENV").is_some() {
+        ta_config::environment::load().unwrap();
     }
     let mut sender = EventWebhookSender::new(WebhookConfig {
         enabled: true,
@@ -376,5 +438,6 @@ async fn proxy_delivery_child() {
     .unwrap();
     sender.fire(&event());
     sender.drain().await;
-    assert_eq!(sender.stats().webhook_sent, 1);
+    let expected = if expected == "0" { 0 } else { 1 };
+    assert_eq!(sender.stats().webhook_sent, expected);
 }
