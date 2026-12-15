@@ -5,9 +5,9 @@ Install `archive-tg` in a fresh environment. The native wheel provides
 commands invoke `telegram_archive._binary:main`. The Python project at
 the repository root is for comparison and rollback tests.
 
-The final `telegram-archive` 10.0.0 wheel contains only metadata. Its one
-dependency is `archive-tg>=10,<11`. Keep 9.x in a separate environment.
-Removing it after installing Archive-TG could delete files they share.
+Every 10.x release also ships the full wheel as `telegram-archive`. Upgrade
+9.x under that name or uninstall it first. Installing both projects together
+leaves two pip records for the same files, so the launcher refuses to start.
 
 ## What the wheel holds
 
@@ -60,9 +60,8 @@ minimum version is newer than its tag.
 python rust/packaging/wheel.py build --target aarch64-apple-darwin \
     --binary rust/target/aarch64-apple-darwin/release/telegram-archive --out dist
 python rust/packaging/wheel.py check dist/*.whl
-python rust/packaging/wheel.py smoke dist/*.whl --real
-python rust/packaging/wheel.py bridge --out bridge
-python rust/packaging/wheel.py check-bridge bridge/*.whl
+python rust/packaging/test_publish.py dist/*.whl
+for wheel in dist/*.whl; do python rust/packaging/wheel.py smoke "$wheel" --real; done
 python -m unittest discover -s rust/packaging/tests -v
 ```
 
@@ -73,7 +72,8 @@ Two builds from the same inputs give byte-identical wheels.
 `.github/workflows/wheels.yml` runs these steps on a native runner for each
 target. It uploads the wheels as run artifacts and publishes nothing.
 
-The stable release workflow publishes the native wheels first. Only for
-v10.0.0, a second job downloads the exact version from PyPI before publishing
-the compatibility package. Run `python rust/packaging/test_publish.py` with
-PyYAML installed to exercise the upload order and both failure paths offline.
+On each platform, `test_publish.py` compares the contents of the two 10.x
+wheels. The Linux upgrade job installs the published 9.14.2 package in a fresh
+environment, then checks the in-place upgrade and the mixed-install recovery.
+The stable release workflow requires those jobs before publishing both projects
+through Trusted Publishing. From v11 only `archive-tg` receives new wheels.

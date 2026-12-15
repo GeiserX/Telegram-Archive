@@ -218,20 +218,17 @@ class BuildAndCheck(Fixture):
         with self.assertRaisesRegex(W.PackagingError, "differs from the release source"):
             W.check(wheel, self.repo, unchecked=True)
 
-    def test_bridge_is_metadata_only(self):
-        bridge = W.build_bridge(self.repo, self.tmp)
-        W.check_bridge(bridge, self.repo)
-        info = "telegram_archive-10.0.0.dist-info"
-        with zipfile.ZipFile(bridge) as z:
-            self.assertTrue(all(name.startswith(info + "/") for name in z.namelist()))
-            self.assertNotIn(f"{info}/entry_points.txt", z.namelist())
-            headers = z.read(f"{info}/METADATA").decode().split("\n\n", 1)[0].splitlines()
-            self.assertIn("Name: telegram-archive", headers)
-            self.assertIn("Version: 10.0.0", headers)
-            self.assertEqual(
-                [line for line in headers if line.startswith("Requires-Dist:")],
-                ["Requires-Dist: archive-tg>=10,<11"],
-            )
+    def test_both_projects_ship_the_same_program_and_assets(self):
+        self.assertEqual(W.distributions("10.8.1"), ("archive-tg", "telegram-archive"))
+        self.assertEqual(W.distributions("11.0.0"), ("archive-tg",))
+        for target in W.TARGETS:
+            with self.subTest(target=target):
+                wheels = [self.build(target, name=name) for name in W.distributions(VERSION)]
+                W.check_set(wheels, self.repo, unchecked=True)
+                with zipfile.ZipFile(wheels[0]) as new, zipfile.ZipFile(wheels[1]) as old:
+                    for path in new.namelist():
+                        if path.startswith("telegram_archive/"):
+                            self.assertEqual(new.read(path), old.read(path))
 
     def test_contents(self):
         wheel = self.build()
@@ -305,10 +302,12 @@ class BuildAndCheck(Fixture):
 
     def test_all_targets_flag(self):
         wheel = self.build("x86_64-unknown-linux-musl")
-        self.assertEqual(W.main(["check", str(wheel), "--repo-root", str(self.repo), "--unchecked-binary"]), 0)
-        self.assertEqual(
-            W.main(["check", str(wheel), "--repo-root", str(self.repo), "--unchecked-binary", "--all-targets"]), 1
-        )
+        other = self.build("x86_64-unknown-linux-musl", name="telegram-archive")
+        with self.assertRaises(W.PackagingError):
+            W.check_set([wheel], self.repo, unchecked=True)
+        args = ["check", str(wheel), str(other), "--repo-root", str(self.repo), "--unchecked-binary"]
+        self.assertEqual(W.main(args), 0)
+        self.assertEqual(W.main([*args, "--all-targets"]), 1)
 
 
 @unittest.skipUnless(os.name == "posix" and host_target(), "the synthetic program is a POSIX shell script")
