@@ -114,7 +114,7 @@ With `off`, a browser that already granted permission for this origin still show
 
 Use only `PUSH_NOTIFICATIONS` in 10.0. The viewer ignores case. Unrecognised values, including a mode with a stray space, fall back to `basic`.
 
-The viewer still accepts `ENABLE_NOTIFICATIONS` with a warning. If the two settings conflict, the viewer warns and uses `PUSH_NOTIFICATIONS`. For example, if you used `ENABLE_NOTIFICATIONS=true` to override `PUSH_NOTIFICATIONS=off` in 9.x, keep only `PUSH_NOTIFICATIONS=basic`.
+The legacy `ENABLE_NOTIFICATIONS=true` still makes the viewer report notifications as enabled even when the mode is `off`. Remove the legacy setting and keep only `PUSH_NOTIFICATIONS=off` to disable notifications. If you relied on that combination for browser notifications in 9.x, keep only `PUSH_NOTIFICATIONS=basic`.
 
 When notifications are on and the browser has not decided yet, the top of the chat list shows a row, **Turn on notifications**. Click it and allow notifications when the browser asks, or dismiss it with its cross; the browser remembers either.
 

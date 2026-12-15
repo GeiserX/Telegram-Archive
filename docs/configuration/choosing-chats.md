@@ -47,7 +47,7 @@ The 9.x Compose file substituted the default for a blank value. To keep that sel
 
 ## Check each account
 
-Run `telegram-archive config check` or `telegram-archive config show` with the backup settings. Both report counts for each account after applying [per-account filters](multiple-accounts.md#per-account-filters). These counts describe the selection rules. They cannot tell you how many chats Telegram will return.
+Run `telegram-archive config check` with the backup settings to see validation errors, warnings and their totals. Then run `telegram-archive config show` and compare the `TG_ACCOUNT_<N>_*` rows with the global settings. Each row shows the value and its source. For ID lists, the count tells you how many entries you supplied. Neither command counts chats after applying [per-account filters](multiple-accounts.md#per-account-filters).
 
 ## Two filter modes
 

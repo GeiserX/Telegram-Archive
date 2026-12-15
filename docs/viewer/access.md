@@ -4,7 +4,7 @@ Each login to the viewer has a role and a set of granted chats. TLS, proxy setup
 
 ## The viewer starts closed
 
-Run `telegram-archive viewer config show` to check which login methods are active. The summary lists password, proxy, anonymous and OIDC access when enabled. It hides secrets such as passwords and the OIDC client secret.
+Run `telegram-archive viewer config show` to review settings that differ from their defaults. Each row shows the value and its source. Passwords and the OIDC client secret appear as `<set>`. The rows show configured values. For example, `ALLOW_ANONYMOUS_VIEWER=true` grants anonymous access only when neither password nor proxy login is configured.
 
 The viewer serves no archive data until you choose how people log in. You have three options:
 
