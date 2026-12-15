@@ -163,16 +163,20 @@ impl Report {
                     self.errors
                         .push(format!("{name} must be a nonnegative integer."))
                 }
-                "SCHEDULE"
-                    if clean
+                // Only an empty value selects the default, as in the scheduler.
+                "SCHEDULE" if !value.is_empty() => {
+                    if let Err(e) = crate::cron::Fields::parse(value) {
+                        self.errors.push(format!("SCHEDULE: {e}."));
+                    } else if clean
                         .split_whitespace()
                         .nth(4)
-                        .is_some_and(|d| d.bytes().any(|n| n.is_ascii_digit())) =>
-                {
-                    self.warnings.push(
-                        "SCHEDULE uses Monday as weekday 0. Use mon for Monday or sun for Sunday."
-                            .into(),
-                    )
+                        .is_some_and(|d| d.bytes().any(|n| n.is_ascii_digit()))
+                    {
+                        self.warnings.push(
+                            "SCHEDULE uses Monday as weekday 0. Use mon for Monday or sun for Sunday."
+                                .into(),
+                        )
+                    }
                 }
                 _ => {}
             }
@@ -195,50 +199,100 @@ impl Report {
                 declared.insert(index);
             }
         }
-        let mut incomplete = false;
+        // Fill what is missing with placeholders in the private copy, so the
+        // typed parser still checks every complete account at its own index.
+        let placeholder = |field: &str, index: usize| match field {
+            "API_ID" => index.to_string(),
+            "API_HASH" => "placeholder".to_owned(),
+            _ => format!("tg-archive-check-{index}"),
+        };
         let mut expected = 1;
         for index in declared {
-            if expected != index {
-                self.errors.push(format!("TG_ACCOUNT_{expected}_API_ID: missing account, indexes must start at 1 with no gaps."));
-                incomplete = true;
+            for gap in expected..index {
+                self.errors.push(format!("TG_ACCOUNT_{gap}_API_ID: missing account, indexes must start at 1 with no gaps."));
+                for field in ["API_ID", "API_HASH", "PHONE_NUMBER", "SESSION_NAME"] {
+                    checking
+                        .0
+                        .insert(format!("TG_ACCOUNT_{gap}_{field}"), placeholder(field, gap));
+                }
             }
             expected = index.saturating_add(1);
             for field in ["API_ID", "API_HASH", "PHONE_NUMBER"] {
                 let key = format!("TG_ACCOUNT_{index}_{field}");
-                if self.values.get(&key).is_none_or(|v| v.trim().is_empty()) {
-                    self.errors
-                        .push(format!("{key}: missing required setting."));
-                    incomplete = true;
-                } else if field == "API_ID"
-                    && crate::env::integer(&key, self.values[&key].trim()).is_err()
-                {
-                    self.errors.push(format!("{key}: expected an integer."));
-                    incomplete = true;
-                }
+                let value = self.values.get(&key).map_or("", |v| v.trim());
+                let problem = if value.is_empty() {
+                    "missing required setting"
+                } else if field == "API_ID" && crate::env::integer(&key, value).is_err() {
+                    "expected an integer"
+                } else {
+                    continue;
+                };
+                self.errors.push(format!("{key}: {problem}."));
+                checking.0.insert(key, placeholder(field, index));
             }
-        }
-        if incomplete {
-            checking.0.retain(|k, _| !k.starts_with("TG_ACCOUNT_"));
         }
     }
 
     fn relationships(&mut self) {
-        if self.present("CHAT_IDS") {
-            let disabled = self
-                .values
-                .keys()
-                .filter(|k| {
-                    matches!(k.as_str(), "CHAT_TYPES")
-                        || k.ends_with("_INCLUDE_CHAT_IDS")
-                        || k.ends_with("_EXCLUDE_CHAT_IDS")
-                        || k.ends_with("_INCLUDE_FOLDER_IDS")
+        // CHAT_IDS turns off the other filters of each account that uses it.
+        let accounts: BTreeSet<Option<usize>> = self
+            .values
+            .iter()
+            .filter(|(_, v)| !v.trim().is_empty())
+            .filter_map(|(k, _)| {
+                let (index, field) = k.strip_prefix("TG_ACCOUNT_")?.split_once('_')?;
+                matches!(
+                    field,
+                    "API_ID" | "API_HASH" | "PHONE_NUMBER" | "SESSION_NAME" | "LABEL"
+                )
+                .then(|| index.parse().ok())?
+            })
+            .map(Some)
+            .collect();
+        let accounts = if accounts.is_empty() {
+            [None].into()
+        } else {
+            accounts
+        };
+        for account in accounts {
+            // The setting in effect for this account: its own value, unless
+            // empty, or else the global one. `none` clears an inherited value.
+            let effective = |name: &str| -> Option<String> {
+                if let Some(index) = account {
+                    let own = format!("TG_ACCOUNT_{index}_{name}");
+                    if let Some(value) = self.values.get(&own).map(|v| v.trim())
+                        && !value.is_empty()
+                    {
+                        return (!value.eq_ignore_ascii_case("none")).then_some(own);
+                    }
+                }
+                let global = match name {
+                    "INCLUDE_CHAT_IDS" => "GLOBAL_INCLUDE_CHAT_IDS",
+                    "EXCLUDE_CHAT_IDS" => "GLOBAL_EXCLUDE_CHAT_IDS",
+                    "INCLUDE_FOLDER_IDS" => "GLOBAL_INCLUDE_FOLDER_IDS",
+                    _ => name,
+                };
+                [global, name]
+                    .into_iter()
+                    .find(|key| self.present(key))
+                    .map(str::to_owned)
+            };
+            let Some(whitelist) = effective("CHAT_IDS") else {
+                continue;
+            };
+            let disabled: Vec<String> = crate::filters::FILTER_NAMES
+                .into_iter()
+                .filter(|name| {
+                    *name == "CHAT_TYPES"
+                        || name.ends_with("INCLUDE_CHAT_IDS")
+                        || name.ends_with("EXCLUDE_CHAT_IDS")
+                        || name.ends_with("INCLUDE_FOLDER_IDS")
                 })
-                .filter(|k| self.present(k))
-                .cloned()
-                .collect::<Vec<_>>();
-            if !disabled.is_empty() {
-                self.warnings
-                    .push(format!("CHAT_IDS overrides {}.", disabled.join(", ")));
+                .filter_map(effective)
+                .collect();
+            let warning = format!("{whitelist} overrides {}.", disabled.join(", "));
+            if !disabled.is_empty() && !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
             }
         }
         let url = self.values.get("DATABASE_URL").filter(|v| !v.is_empty());
@@ -250,6 +304,17 @@ impl Report {
             Some("postgres" | "postgresql")
         );
         let actual_pg = url.map_or(pg, |v| v.starts_with("postgres"));
+        // The connection reads the port only from these options.
+        if pg
+            && url.is_none()
+            && self
+                .values
+                .get("POSTGRES_PORT")
+                .is_some_and(|v| !matches!(v.parse::<u16>(), Ok(1..)))
+        {
+            self.errors
+                .push("POSTGRES_PORT must be an integer from 1 to 65535.".into());
+        }
         if self.present("DB_TYPE") && actual_pg != pg {
             self.warnings.push("DATABASE_URL overrides the conflicting DB_TYPE. Check that both containers use the same database.".into());
         }
@@ -292,17 +357,13 @@ impl Report {
             ];
             let set = |key: &str| self.values.get(key).is_some_and(|v| !v.trim().is_empty());
             let missing: Vec<&str> = oidc.into_iter().filter(|key| !set(key)).collect();
-            if oidc.iter().any(|key| set(key)) {
-                for name in &missing {
-                    self.errors
-                        .push(format!("Set {name} to complete the OIDC configuration."));
-                }
-            } else if self
-                .values
-                .iter()
-                .any(|(k, v)| k.starts_with("OIDC_") && !v.trim().is_empty())
+            // As in 9.x, an incomplete OIDC setup leaves SSO off and password login on.
+            if !missing.is_empty()
+                && self
+                    .values
+                    .iter()
+                    .any(|(k, v)| k.starts_with("OIDC_") && !v.trim().is_empty())
             {
-                // As in 9.x, optional OIDC_* settings alone leave SSO off.
                 self.warnings.push(format!(
                     "OIDC_* is set but incomplete, single sign-on is OFF; missing: {}",
                     missing.join(", ")

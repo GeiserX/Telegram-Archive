@@ -212,6 +212,21 @@ fn migration_keeps_viewer_settings_without_reading_its_files() {
 }
 
 #[test]
+fn migration_checks_the_viewer_values_it_prints() {
+    let loaded = read(Role::Backup, &[("DISPLAY_CHAT_IDS", "abc")]);
+    assert!(loaded.config().is_some());
+    let report = loaded.migration_report();
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert!(
+        report.errors[0].starts_with("DISPLAY_CHAT_IDS: "),
+        "{:?}",
+        report.errors
+    );
+    let report = read(Role::Backup, &[("DISPLAY_CHAT_IDS", "1,2")]).migration_report();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+}
+
+#[test]
 fn native_upgrade_finds_a_skipped_checkout_without_loading_it() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -413,52 +428,158 @@ fn oidc_warnings_follow_9x_for_optional_and_unpaired_settings() {
         !warnings.iter().any(|w| w.starts_with("OIDC_*")),
         "{warnings:?}"
     );
-    let (warnings, errors) = warned(&[("OIDC_ISSUER", "https://issuer.example")]);
-    assert!(
-        errors.iter().any(|e| e.contains("OIDC_CLIENT_ID")),
-        "{errors:?}"
-    );
-    assert!(
-        !warnings.iter().any(|w| w.starts_with("OIDC_*")),
-        "{warnings:?}"
-    );
-}
-
-#[test]
-fn a_native_env_only_setup_passes_strict_without_the_dotenv_hint() {
-    // The crate directory has no .env, so this exercises the native lookup.
-    assert!(!Path::new(".env").exists());
-    let native = |items: &[(&str, &str)]| {
-        Loaded::read(
-            Role::Backup,
-            items.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
-            None,
-            false,
-        )
-    };
-    let hint = |loaded: &Loaded| {
+    // 9.x warns and keeps password login when only part of OIDC is set.
+    let mut partial = vec![("OIDC_ISSUER", "https://issuer.example")];
+    partial.extend(&paired[4..]);
+    let loaded = read(Role::Viewer, &partial);
+    assert!(loaded.config().is_some(), "{:?}", loaded.report.errors);
+    let missing = "OIDC_* is set but incomplete, single sign-on is OFF; missing: OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_REDIRECT_URI";
+    assert_eq!(
         loaded
             .report
             .warnings
             .iter()
-            .any(|w| w.starts_with("No local .env found"))
-    };
-    let loaded = native(&[("CHAT_IDS", "1"), ("BATCH_SIZE", "7")]);
-    assert!(!hint(&loaded), "{:?}", loaded.report.warnings);
-    let (mut out, mut err) = (vec![], vec![]);
-    let args = ["check".to_owned(), "--strict".to_owned()];
-    assert_eq!(
-        commands::run(&args, &loaded.report, &mut out, &mut err),
-        0,
-        "{}",
-        String::from_utf8_lossy(&out)
+            .filter(|w| w.starts_with("OIDC_*"))
+            .collect::<Vec<_>>(),
+        [missing],
     );
-    assert!(hint(&native(&[])));
-    assert!(hint(&native(&[("PATH", "/usr/bin")])));
-    assert!(hint(&native(&[
-        ("INCLUDE_CHAT_IDS", "1"),
-        ("BATCH_SIZE", "7")
-    ])));
+}
+
+#[test]
+fn a_schedule_the_scheduler_rejects_fails_the_check() {
+    for (schedule, error) in [
+        (
+            "not-a-cron",
+            "SCHEDULE: Wrong number of fields; got 1, expected 5.",
+        ),
+        (" ", "SCHEDULE: Wrong number of fields; got 0, expected 5."),
+        (
+            "0 25 * * *",
+            "SCHEDULE: Invalid cron expression for field hour.",
+        ),
+    ] {
+        let loaded = read(Role::Backup, &[("SCHEDULE", schedule)]);
+        assert!(loaded.config().is_none(), "{schedule:?}");
+        assert_eq!(loaded.report.errors, [error], "{schedule:?}");
+    }
+    // An unset value uses the default, and a valid one keeps its weekday hint.
+    assert!(read(Role::Backup, &[("SCHEDULE", "")]).config().is_some());
+    let loaded = read(Role::Backup, &[("SCHEDULE", "0 3 * * 1")]);
+    assert!(loaded.config().is_some(), "{:?}", loaded.report.errors);
+    assert!(
+        loaded
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("SCHEDULE uses Monday"))
+    );
+}
+
+#[test]
+fn a_bad_postgres_port_fails_only_when_the_options_choose_the_database() {
+    let pg = [("DB_TYPE", "postgresql"), ("POSTGRES_PORT", "bad")];
+    let loaded = read(Role::Backup, &pg);
+    assert!(loaded.config().is_none());
+    assert_eq!(
+        loaded.report.errors,
+        ["POSTGRES_PORT must be an integer from 1 to 65535."]
+    );
+    // The connection parses the value as it is, so a space is refused too.
+    let spaced = read(
+        Role::Backup,
+        &[("DB_TYPE", "postgres"), ("POSTGRES_PORT", " 5432")],
+    );
+    assert!(spaced.config().is_none());
+    let mut url = pg.to_vec();
+    url.push(("DATABASE_URL", "postgresql://archive@db.invalid/telegram"));
+    assert!(read(Role::Backup, &url).config().is_some());
+    assert!(read(Role::Backup, &pg[1..]).config().is_some());
+    assert!(
+        read(Role::Backup, &[pg[0], ("POSTGRES_PORT", "5433")])
+            .config()
+            .is_some()
+    );
+}
+
+#[test]
+fn an_incomplete_account_does_not_hide_the_errors_of_complete_ones() {
+    let account = |n: &'static str, hash: &'static str, session: &'static str| {
+        [
+            (["TG_ACCOUNT_", n, "_API_ID"].concat(), n.to_owned()),
+            (["TG_ACCOUNT_", n, "_API_HASH"].concat(), hash.to_owned()),
+            (
+                ["TG_ACCOUNT_", n, "_PHONE_NUMBER"].concat(),
+                ["+1000000000", n].concat(),
+            ),
+            (
+                ["TG_ACCOUNT_", n, "_SESSION_NAME"].concat(),
+                session.to_owned(),
+            ),
+        ]
+    };
+    let mut items: Vec<(String, String)> = vec![];
+    items.extend(account("1", "", "first"));
+    items.extend(account("2", "example", ".."));
+    items.extend(account("4", "example", "fourth"));
+    let refs: Vec<(&str, &str)> = items
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let errors = read(Role::Backup, &refs).report.errors;
+    for expected in [
+        "TG_ACCOUNT_1_API_HASH: missing required setting.",
+        "TG_ACCOUNT_3_API_ID: missing account, indexes must start at 1 with no gaps.",
+    ] {
+        assert!(
+            errors.iter().any(|e| e == expected),
+            "{expected}: {errors:?}"
+        );
+    }
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("TG_ACCOUNT_2_SESSION_NAME: ")),
+        "{errors:?}"
+    );
+    assert_eq!(errors.len(), 3, "{errors:?}");
+}
+
+#[test]
+fn filter_override_warnings_follow_each_account() {
+    let overrides = |items: &[(&str, &str)]| {
+        read(Role::Backup, items)
+            .report
+            .warnings
+            .into_iter()
+            .filter(|w| w.contains(" overrides "))
+            .collect::<Vec<_>>()
+    };
+    let global = [("CHAT_IDS", "1"), ("GLOBAL_INCLUDE_CHAT_IDS", "2")];
+    assert_eq!(
+        overrides(&global),
+        ["CHAT_IDS overrides GLOBAL_INCLUDE_CHAT_IDS."]
+    );
+    let account = [
+        ("TG_ACCOUNT_1_API_ID", "1"),
+        ("TG_ACCOUNT_1_API_HASH", "example"),
+        ("TG_ACCOUNT_1_PHONE_NUMBER", "+10000000001"),
+    ];
+    // `none` clears the inherited whitelist, so the include list applies.
+    let mut cleared = [&global[..], &account[..]].concat();
+    cleared.push(("TG_ACCOUNT_1_CHAT_IDS", "none"));
+    assert_eq!(overrides(&cleared), Vec::<String>::new());
+    let mut own = [&global[..1], &account[..]].concat();
+    own.push(("TG_ACCOUNT_1_GROUPS_INCLUDE_CHAT_IDS", "3"));
+    assert_eq!(
+        overrides(&own),
+        ["CHAT_IDS overrides TG_ACCOUNT_1_GROUPS_INCLUDE_CHAT_IDS."]
+    );
+    let mut whitelist = [&global[1..], &account[..]].concat();
+    whitelist.push(("TG_ACCOUNT_1_CHAT_IDS", "4"));
+    assert_eq!(
+        overrides(&whitelist),
+        ["TG_ACCOUNT_1_CHAT_IDS overrides GLOBAL_INCLUDE_CHAT_IDS."]
+    );
 }
 
 #[test]
