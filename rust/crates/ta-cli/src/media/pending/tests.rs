@@ -630,3 +630,106 @@ async fn changed_attachment_on_reference_refresh_is_not_published_or_charged() {
     let work = p.queue(&mut Report::default()).await.unwrap();
     assert_eq!((work[0].file.as_deref(), work[0].attempts), (Some("41"), 0));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn repair_completes_cut_files_and_preserves_unrelated_bytes() {
+    use std::{fs, os::unix::fs::symlink};
+    use ta_media_db::{CheckOptions, check_media};
+
+    struct Movie(Vec<u8>);
+    impl Source for Movie {
+        async fn lookup(&self, chat: i64, ids: &[i32]) -> ta_telegram::Result<Replies> {
+            assert_eq!((chat, ids), (7, &[1][..]));
+            Ok([(1, Some(document(41, self.0.len() as i64)))].into())
+        }
+    }
+    impl Transfer for Movie {
+        async fn save(
+            &self,
+            _: &Download,
+            path: &Path,
+            _: &DownloadOptions<'_>,
+        ) -> ta_telegram::Result<FileOutcome> {
+            fs::write(path, &self.0)?;
+            Ok(FileOutcome::Saved {
+                bytes: self.0.len() as u64,
+            })
+        }
+    }
+
+    let mut cut = vec![0; 128 * 1024];
+    cut[..4].copy_from_slice(&131072_u32.to_be_bytes());
+    cut[4..8].copy_from_slice(b"ftyp");
+    let mut full = cut.clone();
+    full.extend_from_slice(b"\0\0\0\x08moov");
+    let movie = Movie(full);
+    for (shared, matches) in [(true, true), (false, true), (true, false)] {
+        let (dir, db) = fixture().await;
+        let cfg = config(&dir);
+        let root = &cfg.media_path;
+        let chat = root.join("7/41_old.mp4");
+        let blob = root.join("_shared/ab/41_old.mp4");
+        let alias = root.join("8/alias.mp4");
+        for folder in ["7", "8", "_shared/ab"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        if !matches {
+            cut[12] = 1;
+        }
+        if shared {
+            fs::write(&blob, &cut).unwrap();
+            for link in [&chat, &alias] {
+                symlink("../_shared/ab/41_old.mp4", link).unwrap();
+            }
+        } else {
+            fs::write(&chat, &cut).unwrap();
+        }
+        sql(&db, "DELETE FROM media WHERE account_id<>1 OR id<>'v'").await;
+        let hash = format!("{:x}", Sha256::digest(&cut));
+        execute!(
+            &db,
+            "UPDATE media SET file_name='41_old.mp4',file_path='7/41_old.mp4',
+             file_size=$1,content_hash=$2",
+            cut.len() as i64,
+            &hash
+        )
+        .unwrap();
+        let options = |repair| CheckOptions {
+            repair,
+            chat_id: None,
+        };
+        let first = check_media(&db, root, options(true)).await.unwrap();
+        assert_eq!((first.truncated, first.refetch), (1, 1));
+        let report = pass(&db, &cfg).drain(&movie, 1).await.unwrap();
+        if !matches {
+            assert_eq!(fs::read(&chat).unwrap(), cut);
+            assert_eq!(fs::read(&alias).unwrap(), cut);
+            continue;
+        }
+        assert_eq!(report.downloaded, 1);
+        let state: (i32, i64, String, i32) = rows!(
+            &db,
+            fetch_one,
+            "SELECT downloaded,file_size,content_hash,download_attempts FROM media"
+        )
+        .unwrap();
+        assert_eq!(
+            state,
+            (
+                1,
+                movie.0.len() as i64,
+                format!("{:x}", Sha256::digest(&movie.0)),
+                0
+            )
+        );
+        assert_eq!(fs::read(&chat).unwrap(), movie.0);
+        if shared {
+            assert!(chat.is_symlink());
+            assert_eq!(fs::read(&alias).unwrap(), movie.0);
+            assert_eq!(fs::read(&blob).unwrap(), movie.0);
+        }
+        let second = check_media(&db, root, options(false)).await.unwrap();
+        assert_eq!((second.exit_code(false), second.present), (0, 1));
+    }
+}
