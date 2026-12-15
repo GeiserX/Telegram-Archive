@@ -125,11 +125,11 @@ async fn run(
                     break;
                 }
                 below = ids.last().copied();
-                if matches!(
-                    sync_batch(store, source, peer, &ids, cfg, &mut changes, &mut rich).await?,
-                    BatchStatus::Flood
-                ) {
-                    changes.failed_batches += 1;
+                // A failed write rolls back its own batch only. As in 9.x the
+                // scan goes on, and the next read stops it if the database is gone.
+                match sync_batch(store, source, peer, &ids, cfg, &mut changes, &mut rich).await {
+                    Ok(BatchStatus::Continue) => {}
+                    Ok(BatchStatus::Flood) | Err(_) => changes.failed_batches += 1,
                 }
                 if ids.len() < 100 {
                     break;
