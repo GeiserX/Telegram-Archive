@@ -107,6 +107,12 @@ async fn delete_rows(store: &Store, chat: i64) -> Result<bool> {
                 .bind(ta_backup::reaction_prefix(store.account, chat))
                 .execute(&mut *tx)
                 .await?;
+            // A chat included again starts a new failure record. Old
+            // give-ups must not let its first failure pass.
+            sqlx::query("DELETE FROM metadata WHERE key=$1")
+                .bind(store.failure_key(chat))
+                .execute(&mut *tx)
+                .await?;
             sqlx::query(
                 "DELETE FROM push_subscriptions WHERE chat_id=$1
                  AND NOT EXISTS (SELECT 1 FROM chats WHERE id=$1)",
@@ -660,6 +666,57 @@ mod tests {
         );
         assert!(root.path().join("1/data").is_file());
         assert!(!root.path().join("2").exists());
+    }
+
+    #[tokio::test]
+    async fn a_purged_chat_starts_a_new_failure_record() {
+        let root = tempfile::tempdir().unwrap();
+        let db = sqlite().await;
+        execute(
+            &db,
+            r#"
+            INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+                VALUES (1,1,'a','private',1),(2,1,'b','private',1),(2,2,'c','private',1);
+            INSERT INTO metadata(key,value) VALUES
+                ('message_failures_1','{"frozen_id":0,"runs":0,"given_up_total":1,"given_up_ids":[5]}'),
+                ('message_failures_1_account_2','{"given_up_total":1,"given_up_ids":[5]}'),
+                ('message_failures_2_account_2','{"given_up_total":1,"given_up_ids":[5]}');
+        "#,
+        )
+        .await;
+        let mut cfg = Config::from_map([
+            ("EXCLUDE_DELETE_EXISTING", "true"),
+            ("EXCLUDE_CHAT_IDS", "1"),
+        ])
+        .unwrap();
+        cfg.media_path = root.path().into();
+        let scope = cfg.for_account(1).unwrap();
+        let store = Store {
+            db: db.clone(),
+            account: 2,
+        };
+        catalog(&scope).apply_exclusions(&store, &scope).await;
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM metadata WHERE key='message_failures_1_account_2'"
+            )
+            .await,
+            0
+        );
+        // The other account's record and this account's other chats stay.
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM metadata WHERE key IN
+                    ('message_failures_1','message_failures_2_account_2')"
+            )
+            .await,
+            2
+        );
+        // Included again, ID 5 only freezes the cursor on its first failure.
+        assert!(!store.record_failure(1, 5).await.unwrap());
+        assert!(store.record_failure(1, 5).await.unwrap());
     }
 
     #[tokio::test]
