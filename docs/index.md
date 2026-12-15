@@ -116,7 +116,7 @@ flowchart TB
     WEB <--> BR
 ```
 
-- The Python images, `drumsergio/telegram-archive` for the backup and `drumsergio/telegram-archive-viewer`, share one version number, run on amd64 and arm64, and run as user id 1000.
+- The two native images, `drumsergio/telegram-archive` for the backup and `drumsergio/telegram-archive-viewer`, share one version number, run on amd64 and arm64, and run as user id 1000.
 - The [listener](configuration/listener.md) saves new messages, edits and reactions as they happen. A full backup runs when the container starts, then on a cron [schedule](configuration/schedule.md), once a day by default, to fetch what the listener could not see.
 - The archive is [SQLite by default, or PostgreSQL](configuration/database.md). Keep a [recovery copy](operations/backup-and-restore.md) before [upgrading](operations/upgrading.md).
 
