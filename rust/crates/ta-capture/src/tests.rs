@@ -140,6 +140,9 @@ struct Fake {
     expired: usize,
     /// The refresh never answers.
     stall: bool,
+    /// Errors the next refreshes return, in order.
+    refresh_errors: Mutex<Vec<RpcError>>,
+    refreshes: Mutex<usize>,
     policy: Option<RefreshPolicy>,
     saves: Mutex<usize>,
     probe: Option<staging::Probe>,
@@ -299,8 +302,12 @@ impl Source for Fake {
         Ok(FileOutcome::Saved { bytes: 3 })
     }
     async fn refresh(&self, _: PeerRef, id: i32) -> Rpc<e::Message> {
+        *self.refreshes.lock().unwrap() += 1;
         if self.stall {
             std::future::pending::<()>().await;
+        }
+        if let Some(error) = self.refresh_errors.lock().unwrap().pop() {
+            return Err(error);
         }
         let mut m = raw(id);
         m.media = Some(media(self.refresh.unwrap()));
@@ -545,6 +552,72 @@ async fn a_stalled_refresh_stops_at_its_deadline_and_the_file_is_tried_again() {
     assert!(waited >= Duration::from_secs(30) && waited < Duration::from_secs(31));
     assert_eq!(*source.saves.lock().unwrap(), 2);
     assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+}
+
+#[tokio::test]
+async fn a_failed_refresh_tries_the_file_again_where_9x_does() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let rpc = || RpcError::Rpc {
+        code: 400,
+        name: "MSG_ID_INVALID".into(),
+        value: None,
+    };
+    // RPCError, ConnectionError and OSError keep the old reference and use
+    // one more attempt (telegram_backup.py:4959-4961, :5058-5063).
+    let caught: [fn() -> RpcError; 7] = [
+        rpc,
+        || RpcError::Flood {
+            seconds: 4000,
+            premium: false,
+        },
+        || RpcError::Unauthorized,
+        || RpcError::RefreshFile,
+        || RpcError::Disconnected,
+        || RpcError::Stopped,
+        || RpcError::File(std::io::ErrorKind::Other.into()),
+    ];
+    for error in caught {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let shown = error().to_string();
+        let source = Fake {
+            expired: 1,
+            refresh_errors: Mutex::new(vec![error()]),
+            ..Default::default()
+        };
+        let result =
+            transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await;
+        assert!(result.is_ok(), "{shown}: {result:?}");
+        assert_eq!(*source.saves.lock().unwrap(), 2, "{shown}");
+        assert_eq!(*source.refreshes.lock().unwrap(), 1, "{shown}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+    }
+    // 9.x lets everything else through.
+    let passed: [fn() -> RpcError; 3] = [
+        || RpcError::Protocol,
+        || RpcError::Store,
+        || RpcError::Reply("message"),
+    ];
+    for error in passed {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let shown = error().to_string();
+        let source = Fake {
+            expired: 1,
+            refresh_errors: Mutex::new(vec![error()]),
+            ..Default::default()
+        };
+        let result =
+            transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await;
+        assert_eq!(
+            result.map_err(|e| e.to_string()),
+            Err(shown.clone()),
+            "{shown}"
+        );
+        assert_eq!(*source.saves.lock().unwrap(), 1, "{shown}");
+        assert!(!path.exists());
+    }
 }
 
 #[test]
