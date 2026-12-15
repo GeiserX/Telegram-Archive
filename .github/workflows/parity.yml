@@ -54,3 +54,18 @@ jobs:
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked -p ta-listener --example listener-replay
           uv run --no-sync python -m rust.parity.listener --candidate rust/target/debug/examples/listener-replay --backend both
+      - name: Install media encoders
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ffmpeg
+      - name: Compare rendered thumbnails and exports
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked --bin generate-dummy-db
+          cargo build --manifest-path rust/Cargo.toml --locked -p ta-viewer --features parity-clock --bin telegram-archive-viewer
+          work=$(mktemp -d)
+          trap 'rm -r -- "$work"' EXIT
+          rust/target/debug/generate-dummy-db --data-dir "$work/sample"
+          uv run --no-sync python scripts/generate_dummy_db.py --data-dir "$work/reference"
+          uv run --no-sync python -m rust.parity.rendered --binary rust/target/debug/telegram-archive-viewer --demo "$work/reference" --demo "$work/sample"
+          uv run --no-sync python -m rust.parity.rendered.planted --demo "$work/reference"
+          uv run --no-sync python -m rust.parity.rendered.planted --demo "$work/sample"

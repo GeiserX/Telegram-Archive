@@ -1149,3 +1149,219 @@ async fn listener_times_keep_six_fractional_digits() {
         assert_eq!(text, "2025-01-01 00:00:00.123456", "{q}");
     }
 }
+
+#[tokio::test]
+async fn failed_checkpoint_does_not_spend_the_deletion_budget_twice() {
+    let cfg = config(&[
+        ("LISTEN_DELETIONS", "true"),
+        ("MASS_OPERATION_THRESHOLD", "2"),
+    ]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(
+        &mut Offline,
+        &batch(vec![new(msg(7, 2, "one")), new(msg(7, 3, "two"))]),
+    )
+    .await
+    .unwrap();
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![delete(&[2])]), batch(vec![delete(&[3])])]),
+        acks: 0,
+        fail_ack: true,
+    };
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    feed.fail_ack = false;
+    // The source stops once both envelopes are checkpointed.
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 2);
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE is_deleted=1").await,
+        2
+    );
+    assert_eq!(l.stats().operations_discarded, 0);
+}
+
+#[tokio::test]
+async fn retried_envelope_keeps_its_reaction_receipt_time() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "one"))]))
+        .await
+        .unwrap();
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![react(4, false)])]),
+        acks: 0,
+        fail_ack: true,
+    };
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 4);
+    // A newer observation commits while the source still holds the envelope.
+    l.apply(&mut Offline, &batch(vec![react(6, false)]))
+        .await
+        .unwrap();
+    feed.fail_ack = false;
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 1);
+    assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 6);
+}
+
+#[tokio::test]
+async fn immediate_reaction_frame_follows_the_committed_aggregate() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(
+        &mut Offline,
+        &batch(vec![new(msg(7, 2, "one")), react(2, false)]),
+    )
+    .await
+    .unwrap();
+    // A backup page received after this listener's next receipt holds 2.
+    sqlx::query(
+        "INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,previous_count,observed_at,source)
+         SELECT account_id,chat_id,message_id,emoji,2,2,'2999-01-01 00:00:00.000000','backup' FROM reactions",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let mut rx = l.subscribe();
+    l.apply(&mut Offline, &batch(vec![react(1, false)]))
+        .await
+        .unwrap();
+    assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 2);
+    while let Ok(frame) = rx.try_recv() {
+        assert_ne!(frame["type"], "reaction");
+    }
+}
+
+#[tokio::test]
+async fn edit_reaches_delivery_even_when_its_media_row_needs_a_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "file"))]))
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,downloaded)
+            VALUES(1,'7_2_document',7,2,'document','777',1);
+        CREATE TRIGGER fail_capture BEFORE UPDATE ON media WHEN NEW.downloaded=1
+            BEGIN SELECT RAISE(ABORT,'retry'); END;",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let mut rx = l.subscribe();
+    let update = batch(vec![edit(doc(12345), 55)]);
+    assert!(l.apply(&mut Offline, &update).await.is_err());
+    sqlx::query("DROP TRIGGER fail_capture")
+        .execute(&p)
+        .await
+        .unwrap();
+    l.apply(&mut Offline, &update).await.unwrap();
+    assert_eq!(
+        scalar(
+            &p,
+            "SELECT count(*) FROM media WHERE telegram_file_id='12345' AND downloaded=1"
+        )
+        .await,
+        1
+    );
+    let mut edits = 0;
+    while let Ok(frame) = rx.try_recv() {
+        edits += usize::from(frame["type"] == "edit");
+    }
+    assert_eq!(edits, 1);
+}
+
+#[tokio::test]
+async fn short_cached_file_is_downloaded_again_and_repaired() {
+    use std::os::unix::fs::symlink;
+    for linked in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
+        let (mut l, p) = setup(&cfg).await;
+        let chat = cfg.media_path.join("7");
+        std::fs::create_dir_all(&chat).unwrap();
+        let short = if linked {
+            let shared = cfg.media_path.join("_shared/03");
+            std::fs::create_dir_all(&shared).unwrap();
+            symlink("../_shared/03/12345_test.bin", chat.join("12345_test.bin")).unwrap();
+            shared.join("12345_test.bin")
+        } else {
+            chat.join("12345_test.bin")
+        };
+        std::fs::write(&short, [1, 2]).unwrap();
+        l.apply(&mut Offline, &batch(vec![new(doc(12345))]))
+            .await
+            .unwrap();
+        let path: String = sqlx::query_scalar(
+            "SELECT file_path FROM media WHERE telegram_file_id='12345' AND downloaded=1 AND file_size=3",
+        )
+        .fetch_one(&p)
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), [1, 2, 3], "linked {linked}");
+        assert_eq!(std::fs::read(&short).unwrap(), [1, 2, 3], "linked {linked}");
+    }
+}
+
+// A client whose download outlasts a one-second DOWNLOAD_TIMEOUT_SECONDS.
+struct SlowDownload;
+impl Client for SlowDownload {
+    async fn dialogs(&mut self, _: bool) -> Result<Vec<User>> {
+        panic!()
+    }
+    async fn history(&mut self, _: i64, _: i64) -> Result<()> {
+        panic!()
+    }
+    fn history_observed_at(&self) -> chrono::NaiveDateTime {
+        unreachable!("a listener never returns history rows")
+    }
+    async fn next_message(&mut self) -> Result<Option<Message>> {
+        panic!()
+    }
+    async fn pinned(&mut self, _: i64, _: usize) -> Result<Vec<i64>> {
+        panic!()
+    }
+    async fn folders(&mut self) -> Result<Vec<Folder>> {
+        panic!()
+    }
+    async fn download(&mut self, _: i64, _: i64, doc: &Document) -> Result<Vec<u8>> {
+        assert_eq!(doc.id, 12345);
+        // Move the clock past the configured limit while the transfer runs.
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        tokio::time::resume();
+        Ok(vec![1, 2, 3])
+    }
+}
+
+// DOWNLOAD_TIMEOUT_SECONDS limits the backup only. A live download has no
+// time limit, as in 9.x.
+#[tokio::test]
+async fn a_live_download_has_no_time_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(&[
+        ("BACKUP_PATH", root.path().to_str().unwrap()),
+        ("DOWNLOAD_TIMEOUT_SECONDS", "1"),
+    ]);
+    let (mut listener, pool) = setup(&cfg).await;
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![new(doc(12345))])]),
+        acks: 0,
+        fail_ack: false,
+    };
+    assert!(
+        listener
+            .drive(&mut feed, &mut SlowDownload, pending())
+            .await
+            .is_err()
+    );
+    let paths: Vec<String> = sqlx::query_scalar(
+        "SELECT file_path FROM media WHERE chat_id=7 AND downloaded=1 AND file_size=3",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), [1, 2, 3]);
+}

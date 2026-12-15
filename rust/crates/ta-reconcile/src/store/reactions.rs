@@ -4,6 +4,20 @@ use super::*;
 type StoredReaction = (String, i32, i32, Time, Option<Time>, Option<i64>);
 type Prior = (i32, i32, Time, Option<Time>, Option<i64>);
 
+// A receipt stamp in microseconds, with three more digits when needed, as
+// the listener writes it. 9.x ignores a stamp of any other shape.
+fn newer(stamp: &str, micros: i64) -> bool {
+    let (whole, fraction) = stamp.split_once('.').unwrap_or((stamp, "000"));
+    if fraction.len() != 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let (Ok(whole), Ok(fraction)) = (whole.parse::<i64>(), fraction.parse::<i128>()) else {
+        return false;
+    };
+    let sign = if stamp.starts_with('-') { -1 } else { 1 };
+    i128::from(whole) * 1000 + sign * fraction > i128::from(micros) * 1000
+}
+
 fn total(mut counts: impl Iterator<Item = i32>) -> Result<i32> {
     counts
         .try_fold(0i32, i32::checked_add)
@@ -16,6 +30,7 @@ impl Tx {
         key: Key,
         counts: wire::Counts,
         include_deleted: bool,
+        observed: Time,
         emoji: &mut BTreeSet<i64>,
     ) -> Result<()> {
         let Key {
@@ -47,6 +62,34 @@ impl Tx {
         if parent.is_none() {
             return Ok(());
         }
+        // The account lock orders this write after any live one, but not the
+        // observations. Keep a newer committed receipt, as 9.x does.
+        let stamp = format!("{}{i}", ta_backup::reaction_prefix(a, c));
+        let micros = observed.and_utc().timestamp_micros();
+        let receipt: Option<(Option<String>,)> = rows!(
+            self,
+            fetch_optional,
+            "SELECT value FROM metadata WHERE key=$1",
+            &stamp
+        );
+        let later: Option<(i32,)> = rows!(
+            self,
+            fetch_optional,
+            "SELECT 1 FROM reaction_history WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
+             AND observed_at>$4 LIMIT 1",
+            a,
+            c,
+            i,
+            Stamp(observed)
+        );
+        if later.is_some()
+            || receipt
+                .as_ref()
+                .and_then(|r| r.0.as_deref())
+                .is_some_and(|v| newer(v, micros))
+        {
+            return Ok(());
+        }
         let mut groups = BTreeMap::<String, (Vec<Prior>, i32)>::new();
         for (name, row, n, created, removed, user) in prior {
             groups
@@ -62,7 +105,8 @@ impl Tx {
             let count = &mut groups.entry(name).or_default().1;
             *count = count.checked_add(n).ok_or(Error::Invalid)?;
         }
-        let time = now();
+        let time = observed;
+        let mut history = false;
         for (name, (rows, n)) in groups {
             let last: Option<(i32,)> = rows!(self,fetch_optional,
                 "SELECT count FROM reaction_history WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND emoji=$4
@@ -78,6 +122,7 @@ impl Tx {
                     };
                     self.history(key, &name, baseline, None, created, "baseline")
                         .await?;
+                    history = true;
                     previous = Some(baseline);
                     if !live && let Some(at) = rows.iter().filter_map(|r| r.3).max() {
                         self.history(key, &name, 0, previous, at, "baseline")
@@ -130,7 +175,20 @@ impl Tx {
             if previous != Some(n) {
                 self.history(key, &name, n, previous, time, "backup")
                     .await?;
+                history = true;
             }
+        }
+        // History carries the observation time. Without a row, the stamp does.
+        if history {
+            run!(self, "DELETE FROM metadata WHERE key=$1", &stamp);
+        } else {
+            run!(
+                self,
+                "INSERT INTO metadata(key,value) VALUES($1,$2)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                &stamp,
+                micros.to_string()
+            );
         }
         Ok(())
     }

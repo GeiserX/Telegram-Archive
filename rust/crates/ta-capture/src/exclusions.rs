@@ -44,12 +44,15 @@ impl Catalog {
         for &chat in &self.excluded {
             // One failed transaction must not abort capture or remove any files.
             match delete_rows(store, chat).await {
-                Ok(true) => {
-                    if cleanup(store, &config.base.media_path, chat).await.is_err() {
+                Ok(Some(files)) => {
+                    if cleanup(store, &config.base.media_path, chat, &files)
+                        .await
+                        .is_err()
+                    {
                         eprintln!("Could not finish excluded chat file cleanup.");
                     }
                 }
-                Ok(false) => (),
+                Ok(None) => (),
                 Err(_) => eprintln!("Could not delete an excluded chat."),
             }
         }
@@ -58,7 +61,9 @@ impl Catalog {
 
 // The archive account key comes from Archive::open, never from a config index.
 // Explicit child deletes also cover SQLite archives with cascades disabled.
-async fn delete_rows(store: &Store, chat: i64) -> Result<bool> {
+// Returns the file paths of the deleted media rows, or None if this account
+// does not hold the chat.
+async fn delete_rows(store: &Store, chat: i64) -> Result<Option<Vec<String>>> {
     macro_rules! purge {
         ($begin:expr, $lock:literal) => {{
             let mut tx = $begin;
@@ -73,8 +78,18 @@ async fn delete_rows(store: &Store, chat: i64) -> Result<bool> {
             .await?;
             if !owners.contains(&store.account) {
                 tx.rollback().await?;
-                return Ok(false);
+                return Ok(None);
             }
+            let files: Vec<String> = sqlx::query_scalar(
+                "SELECT file_path FROM media WHERE account_id=$1 AND chat_id=$2
+                    AND file_path IS NOT NULL
+                 UNION SELECT file_path FROM media_versions WHERE account_id=$1
+                    AND chat_id=$2 AND file_path IS NOT NULL",
+            )
+            .bind(store.account)
+            .bind(chat)
+            .fetch_all(&mut *tx)
+            .await?;
             for statement in [
                 "DELETE FROM message_versions WHERE account_id=$1 AND chat_id=$2",
                 "DELETE FROM message_snapshots WHERE account_id=$1 AND chat_id=$2",
@@ -107,6 +122,12 @@ async fn delete_rows(store: &Store, chat: i64) -> Result<bool> {
                 .bind(ta_backup::reaction_prefix(store.account, chat))
                 .execute(&mut *tx)
                 .await?;
+            // A chat included again starts a new failure record. Old
+            // give-ups must not let its first failure pass.
+            sqlx::query("DELETE FROM metadata WHERE key=$1")
+                .bind(store.failure_key(chat))
+                .execute(&mut *tx)
+                .await?;
             sqlx::query(
                 "DELETE FROM push_subscriptions WHERE chat_id=$1
                  AND NOT EXISTS (SELECT 1 FROM chats WHERE id=$1)",
@@ -115,7 +136,7 @@ async fn delete_rows(store: &Store, chat: i64) -> Result<bool> {
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
-            Ok(true)
+            Ok(Some(files))
         }};
     }
     match &store.db {
@@ -134,7 +155,10 @@ async fn directory(path: &Path) -> io::Result<bool> {
     }
 }
 
-async fn cleanup(store: &Store, root: &Path, chat: i64) -> Result<()> {
+// Placement takes no lock and a row commits after its file, so only the
+// files of the deleted rows may go. A file another row still names stays,
+// and so does the folder while anything is left in it.
+async fn cleanup(store: &Store, root: &Path, chat: i64, files: &[String]) -> Result<()> {
     if root.as_os_str().is_empty() || !directory(root).await? {
         return Ok(());
     }
@@ -144,43 +168,55 @@ async fn cleanup(store: &Store, root: &Path, chat: i64) -> Result<()> {
         // can still serve a marked path from the bare folder or vice versa.
         const OFFSET: u64 = 1_000_000_000_000;
         let raw = chat.unsigned_abs();
-        let (first, second) = if chat > 0 {
-            (
-                format!("%/-{raw}/%"),
-                Some(format!("%/-{}/%", OFFSET + raw)),
-            )
+        let aliases = if chat > 0 {
+            vec![
+                chat.to_string(),
+                format!("-{raw}"),
+                format!("-{}", OFFSET + raw),
+            ]
         } else {
             let bare = if raw > OFFSET { raw - OFFSET } else { raw };
-            (format!("%/{bare}/%"), None)
+            vec![chat.to_string(), bare.to_string()]
         };
-        macro_rules! in_use {
-            ($pool:expr) => {
-                sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM (
-                            SELECT chat_id, file_path FROM media
-                            UNION ALL SELECT chat_id, file_path FROM media_versions
-                        ) AS files WHERE chat_id=$1
-                            OR ('/' || replace(file_path, $2, '/')) LIKE $3
-                            OR ('/' || replace(file_path, $2, '/')) LIKE $4
-                            OR ('/' || replace(file_path, $2, '/')) LIKE $5
-                    )",
-                )
-                .bind(chat)
-                .bind("\\")
-                .bind(format!("%/{chat}/%"))
-                .bind(first)
-                .bind(second)
-                .fetch_one($pool)
-                .await?
+        for stored in files {
+            let normal = stored.replace('\\', "/");
+            let Some(name) = Path::new(&normal).file_name().and_then(|n| n.to_str()) else {
+                continue;
             };
+            let mut patterns = aliases.iter().map(|a| format!("%/{a}/{name}"));
+            // LIKE wildcards in a name can only keep more files, never fewer.
+            macro_rules! in_use {
+                ($pool:expr) => {
+                    sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM (
+                                SELECT file_path FROM media
+                                UNION ALL SELECT file_path FROM media_versions
+                            ) AS files WHERE ('/' || replace(file_path, $1, '/')) LIKE $2
+                                OR ('/' || replace(file_path, $1, '/')) LIKE $3
+                                OR ('/' || replace(file_path, $1, '/')) LIKE $4
+                        )",
+                    )
+                    .bind("\\")
+                    .bind(patterns.next())
+                    .bind(patterns.next())
+                    .bind(patterns.next())
+                    .fetch_one($pool)
+                    .await?
+                };
+            }
+            let used = match &store.db {
+                Database::Sqlite(p) => in_use!(p),
+                Database::Postgres(p) => in_use!(p),
+            };
+            let path = folder.join(name);
+            if !used && fs::symlink_metadata(&path).await.is_ok_and(|m| !m.is_dir()) {
+                fs::remove_file(path).await?;
+            }
         }
-        let used = match &store.db {
-            Database::Sqlite(p) => in_use!(p),
-            Database::Postgres(p) => in_use!(p),
-        };
-        if !used {
-            fs::remove_dir_all(folder).await?;
+        match fs::remove_dir(&folder).await {
+            Err(e) if e.kind() != io::ErrorKind::DirectoryNotEmpty => return Err(e.into()),
+            _ => {}
         }
     }
 
@@ -462,6 +498,9 @@ mod tests {
             INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at)
                 SELECT account_id,id,'done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP FROM media
                 UNION ALL SELECT account_id,media_id,'done',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP FROM media_versions;
+            INSERT INTO media(account_id,chat_id,message_id,id,file_path,downloaded) VALUES
+                (1,1,1,'d1','1/data',1),(2,1,1,'d1','1/data',1),
+                (2,2,1,'d2','2/data',1),(2,2,1,'l2','2/link',1);
             INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,observed_at)
                 SELECT account_id,id,1,'x',1,CURRENT_TIMESTAMP FROM chats;
             INSERT INTO reactions(account_id,chat_id,message_id,emoji,count)
@@ -524,7 +563,7 @@ mod tests {
             UNION ALL SELECT account_id FROM reactions UNION ALL SELECT account_id FROM sync_status
             UNION ALL SELECT account_id FROM forum_topics UNION ALL SELECT account_id FROM chat_folder_members
         ) AS remaining";
-        assert_eq!(count(&db, ROWS).await, 22);
+        assert_eq!(count(&db, ROWS).await, 23);
         assert_eq!(
             count(
                 &db,
@@ -634,6 +673,8 @@ mod tests {
                 VALUES (1,1,'a','private',1),(1,2,'b','private',1);
             INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
                 SELECT account_id,id,1,CURRENT_TIMESTAMP,0,0 FROM chats;
+            INSERT INTO media(account_id,chat_id,message_id,id,file_path,downloaded)
+                VALUES (1,1,1,'a','1/data',1),(1,2,1,'b','2/data',1);
             CREATE TRIGGER stop_delete BEFORE DELETE ON chats WHEN OLD.id=1
             BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;
         ",
@@ -660,6 +701,115 @@ mod tests {
         );
         assert!(root.path().join("1/data").is_file());
         assert!(!root.path().join("2").exists());
+    }
+
+    async fn purge_chat_one(rows: &'static str, files: &[&str]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let db = sqlite().await;
+        execute(&db, rows).await;
+        for name in files {
+            file(root.path(), name).await;
+        }
+        let mut cfg = Config::from_map([
+            ("EXCLUDE_DELETE_EXISTING", "true"),
+            ("EXCLUDE_CHAT_IDS", "1"),
+        ])
+        .unwrap();
+        cfg.media_path = root.path().into();
+        let scope = cfg.for_account(1).unwrap();
+        let store = Store { db, account: 1 };
+        catalog(&scope).apply_exclusions(&store, &scope).await;
+        root
+    }
+
+    #[tokio::test]
+    async fn a_file_placed_before_its_row_commits_survives_the_purge() {
+        // Another account's download placed 1/fresh and has not committed
+        // its row yet. Only the purged row's own file may go.
+        let root = purge_chat_one(
+            "
+            INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+                VALUES (1,1,'a','private',1),(2,1,'b','private',1);
+            INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+                SELECT account_id,id,1,CURRENT_TIMESTAMP,0,0 FROM chats;
+            INSERT INTO media(account_id,chat_id,message_id,id,file_path,downloaded)
+                VALUES (1,1,1,'old','1/old',1);
+        ",
+            &["1/old", "1/fresh"],
+        )
+        .await;
+        assert!(!root.path().join("1/old").exists());
+        assert!(root.path().join("1/fresh").is_file());
+    }
+
+    #[tokio::test]
+    async fn a_file_another_chat_still_names_survives_the_purge() {
+        let root = purge_chat_one(
+            "
+            INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+                VALUES (1,1,'a','private',1),(1,5,'b','private',1);
+            INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+                SELECT account_id,id,1,CURRENT_TIMESTAMP,0,0 FROM chats;
+            INSERT INTO media(account_id,chat_id,message_id,id,file_path,downloaded) VALUES
+                (1,1,1,'own','1/own',1),(1,1,1,'shared','1/shared',1),
+                (1,5,1,'linked','1/shared',1);
+        ",
+            &["1/own", "1/shared"],
+        )
+        .await;
+        assert!(!root.path().join("1/own").exists());
+        assert!(root.path().join("1/shared").is_file());
+    }
+
+    #[tokio::test]
+    async fn a_purged_chat_starts_a_new_failure_record() {
+        let root = tempfile::tempdir().unwrap();
+        let db = sqlite().await;
+        execute(
+            &db,
+            r#"
+            INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+                VALUES (1,1,'a','private',1),(2,1,'b','private',1),(2,2,'c','private',1);
+            INSERT INTO metadata(key,value) VALUES
+                ('message_failures_1','{"frozen_id":0,"runs":0,"given_up_total":1,"given_up_ids":[5]}'),
+                ('message_failures_1_account_2','{"given_up_total":1,"given_up_ids":[5]}'),
+                ('message_failures_2_account_2','{"given_up_total":1,"given_up_ids":[5]}');
+        "#,
+        )
+        .await;
+        let mut cfg = Config::from_map([
+            ("EXCLUDE_DELETE_EXISTING", "true"),
+            ("EXCLUDE_CHAT_IDS", "1"),
+        ])
+        .unwrap();
+        cfg.media_path = root.path().into();
+        let scope = cfg.for_account(1).unwrap();
+        let store = Store {
+            db: db.clone(),
+            account: 2,
+        };
+        catalog(&scope).apply_exclusions(&store, &scope).await;
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM metadata WHERE key='message_failures_1_account_2'"
+            )
+            .await,
+            0
+        );
+        // The other account's record and this account's other chats stay.
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM metadata WHERE key IN
+                    ('message_failures_1','message_failures_2_account_2')"
+            )
+            .await,
+            2
+        );
+        // Included again, ID 5 only freezes the cursor on its first failure.
+        assert!(!store.record_failure(1, 5).await.unwrap());
+        assert!(store.record_failure(1, 5).await.unwrap());
     }
 
     #[tokio::test]
@@ -689,12 +839,14 @@ mod tests {
             file(&root, path).await;
         }
         for id in [1, 2, -4, -1_000_000_000_004] {
-            cleanup(&store, &root, id).await.unwrap();
+            cleanup(&store, &root, id, &[format!("{id}/file")])
+                .await
+                .unwrap();
             assert!(root.join(format!("{id}/file")).is_file());
         }
         assert!(root.join("avatars/users/1.jpg").is_file());
         store.db.close().await;
-        assert!(cleanup(&store, &root, 1).await.is_err());
+        assert!(cleanup(&store, &root, 1, &["1/file".into()]).await.is_err());
         assert!(root.join("1/file").is_file());
     }
 
@@ -712,7 +864,7 @@ mod tests {
             db: sqlite().await,
             account: 1,
         };
-        cleanup(&store, root, 1).await.unwrap();
+        cleanup(&store, root, 1, &["1.jpg".into()]).await.unwrap();
         assert!(root.join("_shared/1.jpg").is_file());
     }
 

@@ -74,7 +74,7 @@ async fn get(app: &Router, path: &str) -> Value {
 async fn session(pool: &SqlitePool, key: &str, name: &str, source: Option<i32>) {
     sqlx::query("INSERT INTO viewer_sessions (token, username, role, source_token_id, created_at, last_accessed)
         VALUES ($1, $2, $3, $4, 1, 1)")
-        .bind(key).bind(name).bind(if source.is_some() {"token"} else if name=="operator" {"master"} else {"viewer"})
+        .bind(ta_scope::viewer_session_id(key)).bind(name).bind(if source.is_some() {"token"} else if name=="operator" {"master"} else {"viewer"})
         .bind(source).execute(pool).await.unwrap();
     sqlx::query(
         "INSERT INTO push_subscriptions (endpoint, username, p256dh, auth)
@@ -85,6 +85,15 @@ async fn session(pool: &SqlitePool, key: &str, name: &str, source: Option<i32>) 
     .execute(pool)
     .await
     .unwrap();
+}
+
+fn stored(keys: &[&str]) -> Vec<String> {
+    let mut ids: Vec<_> = keys
+        .iter()
+        .map(|key| ta_scope::viewer_session_id(key))
+        .collect();
+    ids.sort();
+    ids
 }
 
 async fn sessions(pool: &SqlitePool) -> Vec<String> {
@@ -214,7 +223,7 @@ async fn viewer_grants_round_trip_and_revoke_on_partial_updates_or_delete() {
         updated,
         json!({"id":1,"username":"reader","allowed_accounts":null,"allowed_chat_refs":["a","z"],"is_active":1})
     );
-    assert_eq!(sessions(&pool).await, ["other-1"]);
+    assert_eq!(sessions(&pool).await, stored(&["other-1"]));
     assert_eq!(owners(&pool).await, ["other"]);
     let legacy = "SELECT allowed_chat_ids FROM viewer_accounts";
     assert_eq!(
@@ -285,11 +294,11 @@ async fn viewer_grants_round_trip_and_revoke_on_partial_updates_or_delete() {
             .unwrap();
     assert_ne!(salt, next_salt);
     verify("new-fixture-password", next_salt.as_bytes(), &next_digest);
-    assert_eq!(sessions(&pool).await, ["other-1"]);
+    assert_eq!(sessions(&pool).await, stored(&["other-1"]));
 
     session(&pool, "reader-2", "reader", None).await;
     call(&app, "DELETE", "viewers/1", Value::Null, 200).await;
-    assert_eq!(sessions(&pool).await, ["other-1"]);
+    assert_eq!(sessions(&pool).await, stored(&["other-1"]));
     assert_eq!(owners(&pool).await, ["other"]);
     call(&app, "DELETE", "viewers/1", Value::Null, 404).await;
     call(&app, "PUT", "viewers/1", json!({}), 404).await;
@@ -331,19 +340,19 @@ async fn token_is_returned_once_and_access_edits_revoke_only_its_sessions() {
     session(&pool, "second", "token:other", Some(2)).await;
     let updated = call(&app, "PUT", "tokens/1", json!({"label":"  "}), 200).await;
     assert!(updated["label"].is_null());
-    assert_eq!(sessions(&pool).await, ["first", "second"]);
+    assert_eq!(sessions(&pool).await, stored(&["first", "second"]));
     for field in [
         json!({"no_download":true}),
         json!({"allowed_chat_refs":["other"]}),
         json!({"is_revoked":true}),
     ] {
         call(&app, "PUT", "tokens/1", field, 200).await;
-        assert_eq!(sessions(&pool).await, ["second"]);
+        assert_eq!(sessions(&pool).await, stored(&["second"]));
         assert_eq!(owners(&pool).await, ["token:other"]);
         session(&pool, "first", "token:shared", Some(1)).await;
     }
     call(&app, "DELETE", "tokens/1", Value::Null, 200).await;
-    assert_eq!(sessions(&pool).await, ["second"]);
+    assert_eq!(sessions(&pool).await, stored(&["second"]));
     assert_eq!(owners(&pool).await, ["token:other"]);
     call(&app, "DELETE", "tokens/1", Value::Null, 404).await;
     call(&app, "PUT", "tokens/1", json!({"label":"x"}), 404).await;
@@ -495,7 +504,7 @@ async fn end_all_validates_first_and_clears_cookie_even_if_audit_fails() {
         json!({"success":true,"ended":2,"current_session_ended":false})
     );
     assert!(!headers.contains_key("set-cookie"));
-    assert_eq!(sessions(&pool).await, ["current"]);
+    assert_eq!(sessions(&pool).await, stored(&["current"]));
     assert_eq!(owners(&pool).await, ["operator"]);
     assert_eq!(
         get(&app, "audit").await["logs"][0]["action"],
@@ -540,7 +549,7 @@ async fn end_all_reads_the_session_cookie_like_the_access_layer() {
             "{cookie}"
         );
         assert!(!set.contains_key("set-cookie"));
-        assert_eq!(sessions(&pool).await, ["current"], "{cookie}");
+        assert_eq!(sessions(&pool).await, stored(&["current"]), "{cookie}");
         let (set, response) = send(&app, "POST", END, "", &headers, 200).await;
         assert_eq!(
             response,
@@ -737,7 +746,7 @@ async fn account_changes_and_their_push_cleanup_commit_together() {
     call(&app, "DELETE", "viewers/1", Value::Null, 500).await;
     // Neither change committed without its push cleanup.
     assert_eq!(hash().await, Some(Some("fixture".into())));
-    assert_eq!(sessions(&pool).await, ["current"]);
+    assert_eq!(sessions(&pool).await, stored(&["current"]));
     assert_eq!(owners(&pool).await, ["reader"]);
     sqlx::query("DROP TRIGGER refuse_purge")
         .execute(&pool)
@@ -849,7 +858,7 @@ async fn cached_and_persistent_sessions_are_counted_once_per_key() {
         response,
         json!({"success":true,"ended":2,"current_session_ended":false})
     );
-    assert_eq!(sessions(&pool).await, ["current"]);
+    assert_eq!(sessions(&pool).await, stored(&["current"]));
     assert!(owners(&pool).await.is_empty());
 }
 
@@ -885,7 +894,7 @@ async fn failed_revocation_rolls_back_access_changes_without_exposing_driver_err
     let result = call(&app, "PUT", "viewers/1", json!({"is_active":false}), 500).await;
     assert_eq!(result, json!({"detail":"Internal server error"}));
     assert_eq!(get(&app, "viewers").await["viewers"][0]["is_active"], 1);
-    assert_eq!(sessions(&pool).await, ["current"]);
+    assert_eq!(sessions(&pool).await, stored(&["current"]));
     assert_eq!(owners(&pool).await, ["reader"]);
     assert!(
         get(&app, "audit").await["logs"]
@@ -937,7 +946,7 @@ async fn revoking_or_deleting_a_renamed_link_removes_its_sessions_older_names() 
         .await;
         run(&pool, REFUSE_PURGE).await;
         call(&app, method, "tokens/1", body.clone(), 500).await;
-        assert_eq!(sessions(&pool).await, ["redeemed"]);
+        assert_eq!(sessions(&pool).await, stored(&["redeemed"]));
         assert_eq!(owners(&pool).await, ["token:old"]);
         run(&pool, "DROP TRIGGER refuse_purge").await;
         call(&app, method, "tokens/1", body, 200).await;

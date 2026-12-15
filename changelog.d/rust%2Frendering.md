@@ -1,0 +1,1 @@
+- Generate the same thumbnail and video poster bytes for the viewer and HTML exports on the shared generation path and warmed 320px cache (pre-existing legacy 400px posters remain unchanged in HTML exports).

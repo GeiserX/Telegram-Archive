@@ -14,6 +14,9 @@ use ta_notify::{
 };
 use tokio::{sync::Mutex, task::JoinSet, time::timeout};
 
+// The same bound as an HTTP viewer push, which 9.x also gives 5 seconds.
+const VIEWER_PUSH: Duration = Duration::from_secs(5);
+
 pub(super) struct Before {
     pub sender_id: Option<i64>,
     pub sender_name: Option<String>,
@@ -202,10 +205,9 @@ impl Listener<'_> {
             let _ = tx.send(json!({"type":kind,"account_id":account,"data":data}));
         }
         if let Some(delivery) = &self.delivery {
-            delivery
-                .realtime
-                .notify(kind, chat, Some(account), data)
-                .await;
+            // A stalled pg_notify must not hold the envelope's checkpoint.
+            let notify = delivery.realtime.notify(kind, chat, Some(account), data);
+            let _ = timeout(VIEWER_PUSH, notify).await;
         }
     }
 
@@ -273,5 +275,50 @@ impl Listener<'_> {
             d.hooks.close().await;
             d.tasks.shutdown().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+    use tokio::time::Instant;
+
+    #[tokio::test]
+    async fn stalled_viewer_push_cannot_hold_the_checkpoint() {
+        let cfg = ta_config::Config::from_map([("LISTEN_EDITS", "true")]).unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let mut listener = Listener::open(db, cfg.for_account(1).unwrap(), 100)
+            .await
+            .unwrap();
+        // A server that accepts the connection and never answers stalls
+        // pg_notify until the pool's acquire timeout, an hour here.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let options = PgConnectOptions::new()
+            .host("127.0.0.1")
+            .port(silent.local_addr().unwrap().port())
+            .username("archive")
+            .database("archive")
+            .ssl_mode(PgSslMode::Disable);
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(3600))
+            .connect_lazy_with(options);
+        listener.delivery = Some(Delivery {
+            realtime: Arc::new(RealtimeNotifier::postgres(pool)),
+            hooks: EventWebhookSender::new(WebhookConfig::default()).unwrap(),
+            audio: None,
+            tasks: JoinSet::new(),
+            disabled: vec![],
+        });
+        tokio::time::pause();
+        let start = Instant::now();
+        listener
+            .emit(NotificationType::Edit, 7, json!({"chat_id":7}))
+            .await;
+        // Tokio rounds a deadline up to the next millisecond, so the bound
+        // ends just after 5 seconds. Unbounded, the push waits an hour.
+        assert!(start.elapsed() < Duration::from_secs(6));
     }
 }

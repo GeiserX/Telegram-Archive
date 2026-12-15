@@ -51,7 +51,7 @@ impl MediaSource for LocalMedia<'_> {
         _may_generate: bool,
     ) -> io::Result<Option<Vec<u8>>> {
         let Some(root) = self.0 else { return Ok(None) };
-        Ok(cached_poster(media, source, root, &root.join(".thumbs")))
+        Ok(cached_poster(media, source, root, None))
     }
 }
 
@@ -71,11 +71,33 @@ fn poster_key(name: &str) -> String {
     }
 }
 
+/// Thumbnail cache directory for `root`: `<configured>/<SHA256(canonical_root)>`
+/// when `THUMBNAIL_CACHE_DIR` is set, else `<root>/.thumbs`.
+pub fn thumbnail_cache_dir(root: &Path, configured: Option<&Path>) -> PathBuf {
+    configured
+        .map(|base| {
+            let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            let scope = format!(
+                "{:x}",
+                Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+            );
+            base.join(scope)
+        })
+        .unwrap_or_else(|| root.join(".thumbs"))
+}
+
 /// Consult the viewer's current cache and unambiguous legacy stills.
-/// Call this from a MediaSource with a custom cache or thumbnail generator.
-pub fn cached_poster(media: &Value, source: &Path, root: &Path, cache: &Path) -> Option<Vec<u8>> {
+/// Pass `configured_cache` from `THUMBNAIL_CACHE_DIR` (`None` for `<root>/.thumbs`).
+pub fn cached_poster(
+    media: &Value,
+    source: &Path,
+    root: &Path,
+    configured_cache: Option<&Path>,
+) -> Option<Vec<u8>> {
     let relative = relative_path(media["file_path"].as_str()?, root)?;
-    let cache = cache.canonicalize().ok()?;
+    let cache = thumbnail_cache_dir(root, configured_cache)
+        .canonicalize()
+        .ok()?;
     cached_in(
         &relative,
         source,
@@ -165,7 +187,7 @@ pub struct ArchiveMedia<G> {
 
 impl<G: FnMut(&Path) -> Option<Vec<u8>>> ArchiveMedia<G> {
     pub fn new(root: &Path, configured_cache: Option<&Path>, generate: G) -> Self {
-        let cache = configured_cache.map_or_else(|| root.join(".thumbs"), Path::to_owned);
+        let cache = thumbnail_cache_dir(root, configured_cache);
         Self {
             root: root.to_owned(),
             canonical: root.canonicalize().ok(),
@@ -905,8 +927,9 @@ mod tests {
             Some(POSTER.to_vec())
         });
         assert!(source.poster(&media, &file, true).unwrap().is_some());
+        let scoped = thumbnail_cache_dir(&root, Some(cache.as_path()));
         assert_eq!(
-            fs::read(cache.join("320/-7/clip.webm.webp")).unwrap(),
+            fs::read(scoped.join("320/-7/clip.webm.webp")).unwrap(),
             POSTER
         );
         assert!(!root.join(".thumbs").exists());
@@ -938,17 +961,18 @@ mod tests {
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
         // A linked segment below a configured cache is not followed.
         let cache = base.path().join("cache");
-        fs::create_dir_all(cache.join("320")).unwrap();
-        symlink(&outside, cache.join("320/-7")).unwrap();
+        let scoped = thumbnail_cache_dir(&root, Some(cache.as_path()));
+        fs::create_dir_all(scoped.join("320")).unwrap();
+        symlink(&outside, scoped.join("320/-7")).unwrap();
         let mut source = ArchiveMedia::new(&root, Some(cache.as_path()), |_: &Path| {
             Some(POSTER.to_vec())
         });
         assert!(source.poster(&media, &file, true).unwrap().is_some());
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
         // An existing entry, even a dangling link, is never replaced.
-        fs::remove_file(cache.join("320/-7")).unwrap();
-        fs::create_dir(cache.join("320/-7")).unwrap();
-        let dest = cache.join("320/-7/clip.mp4.webp");
+        fs::remove_file(scoped.join("320/-7")).unwrap();
+        fs::create_dir(scoped.join("320/-7")).unwrap();
+        let dest = scoped.join("320/-7/clip.mp4.webp");
         symlink(outside.join("target"), &dest).unwrap();
         let mut source = ArchiveMedia::new(&root, Some(cache.as_path()), |_: &Path| {
             Some(POSTER.to_vec())
@@ -1051,5 +1075,64 @@ mod tests {
             .unwrap();
         assert_eq!(skips[&Skip::Missing], 2);
         assert!(!card.contains("href="));
+    }
+
+    #[test]
+    fn configured_cache_hits_viewer_warmed_root_scoped_poster() {
+        let base = tempfile::tempdir().unwrap();
+        let (root, file, media) = archive(base.path(), "clip.mp4");
+        let cache = base.path().join("shared-cache");
+        let canonical = root.canonicalize().unwrap();
+        let scope = format!(
+            "{:x}",
+            Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+        );
+        let warmed = cache.join(&scope).join("320/-7/clip.mp4.webp");
+        fs::create_dir_all(warmed.parent().unwrap()).unwrap();
+        fs::write(&warmed, POSTER).unwrap();
+
+        assert_eq!(
+            cached_poster(&media, &file, &root, Some(&cache)).as_deref(),
+            Some(POSTER),
+            "cached_poster must hit the viewer's root-scoped cache"
+        );
+        let mut source = ArchiveMedia::new(&root, Some(cache.as_path()), no_generator);
+        assert_eq!(
+            source.poster(&media, &file, false).unwrap().as_deref(),
+            Some(POSTER),
+            "ArchiveMedia must hit the viewer's root-scoped cache without generating"
+        );
+    }
+
+    #[test]
+    fn configured_cache_matching_default_thumbs_path_still_uses_root_scope() {
+        let base = tempfile::tempdir().unwrap();
+        let (root, file, media) = archive(base.path(), "clip.mp4");
+        let default_thumbs = root.join(".thumbs");
+        let canonical = root.canonicalize().unwrap();
+        let scope = format!(
+            "{:x}",
+            Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+        );
+        let warmed = default_thumbs.join(&scope).join("320/-7/clip.mp4.webp");
+        fs::create_dir_all(warmed.parent().unwrap()).unwrap();
+        fs::write(&warmed, POSTER).unwrap();
+
+        let normalized = PathBuf::from(format!("{}/./.thumbs/", root.display()));
+        for configured in [default_thumbs.as_path(), normalized.as_path()] {
+            assert_eq!(
+                cached_poster(&media, &file, &root, Some(configured)).as_deref(),
+                Some(POSTER),
+                "cached_poster must keep root scoping for configured {}",
+                configured.display()
+            );
+            let mut source = ArchiveMedia::new(&root, Some(configured), no_generator);
+            assert_eq!(
+                source.poster(&media, &file, false).unwrap().as_deref(),
+                Some(POSTER),
+                "ArchiveMedia must keep root scoping for configured {}",
+                configured.display()
+            );
+        }
     }
 }

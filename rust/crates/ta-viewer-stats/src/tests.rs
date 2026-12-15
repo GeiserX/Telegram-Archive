@@ -666,12 +666,24 @@ async fn notifications_require_a_current_cookie_when_password_auth_is_on() {
         UPDATE viewer_accounts SET is_active=0 WHERE username='disabled';
         INSERT INTO viewer_tokens (id,token_hash,token_salt,created_by,allowed_chat_ids,is_revoked) VALUES (1,'x','x','sample','[]',0),(2,'y','x','sample','[]',1);")
         .execute(pool(&db)).await.unwrap();
-    sqlx::query("INSERT INTO viewer_sessions (token,username,role,source_token_id,created_at,last_accessed) VALUES
-        ('fresh','sample','viewer',NULL,$1,$1),('stale','sample','viewer',NULL,0,$1),('old','past','master',NULL,$1,$1),
-        ('off','disabled','viewer',NULL,$1,$1),('live','token:a','token',1,$1,$1),('revoked','token:b','token',2,$1,$1),
-        ('future','sample','viewer',NULL,$2,$1)")
-        .bind(Utc::now().timestamp() as f64).bind(Utc::now().timestamp() as f64 + 3600.0)
-        .execute(pool(&db)).await.unwrap();
+    sqlx::query(
+        "INSERT INTO viewer_sessions (token,username,role,source_token_id,created_at,last_accessed) VALUES
+        ($3,'sample','viewer',NULL,$1,$1),($4,'sample','viewer',NULL,0,$1),($5,'past','master',NULL,$1,$1),
+        ($6,'disabled','viewer',NULL,$1,$1),($7,'token:a','token',1,$1,$1),($8,'token:b','token',2,$1,$1),
+        ($9,'sample','viewer',NULL,$2,$1)",
+    )
+    .bind(Utc::now().timestamp() as f64)
+    .bind(Utc::now().timestamp() as f64 + 3600.0)
+    .bind(ta_scope::viewer_session_id("fresh"))
+    .bind(ta_scope::viewer_session_id("stale"))
+    .bind(ta_scope::viewer_session_id("old"))
+    .bind(ta_scope::viewer_session_id("off"))
+    .bind(ta_scope::viewer_session_id("live"))
+    .bind(ta_scope::viewer_session_id("revoked"))
+    .bind(ta_scope::viewer_session_id("future"))
+    .execute(pool(&db))
+    .await
+    .unwrap();
     // a disabled account, a revoked token and a future timestamp
     // are not a current session, as in the access middleware.
     for cookie in [

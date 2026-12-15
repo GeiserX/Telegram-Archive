@@ -135,16 +135,27 @@ impl<'a> Listener<'a> {
                         self.stats.last_update = Some(Utc::now());
                         tx.send_replace(self.stats.clone());
                     }
-                    self.apply_envelope(client, batch, timed.then_some(&mut window))
+                    // The source repeats an envelope until its checkpoint. A
+                    // retry keeps the first receipt time and deletion budget.
+                    let at = *self.receipt.get_or_insert_with(|| Utc::now().naive_utc());
+                    let budget = self.budget(batch);
+                    self.apply_envelope(client, batch, at, timed.then_some(&mut window))
                         .await?;
                     tx.send_replace(self.stats.clone());
-                    source.ack().await?;
+                    if let Err(e) = source.ack().await {
+                        if let Some(windows) = budget {
+                            self.windows = windows;
+                        }
+                        return Err(e.into());
+                    }
+                    self.receipt = None;
                 }
             }
             .await;
             // Shutdown, failed checkpoint, transport stop or dispatch error.
-            self.drain_reactions(client, &mut window).await?;
-            result
+            // Keep that first error. The drain counts its own failures.
+            let drained = self.drain_reactions(client, &mut window).await;
+            result.and(drained)
         };
         // This future runs concurrently even while the transport is waiting
         // for differences or a file. Dropping it cannot orphan a timer task.
@@ -258,10 +269,7 @@ impl Listener<'_> {
             let enums::Message::Message(m) = m else {
                 return None;
             };
-            (i64::from(m.id) == msg.id()
-                && marked(&m.peer_id) == msg.chat()
-                && matches!(&m.rich_message,Some(enums::RichMessage::Message(r)) if !r.part))
-            .then_some(m)
+            whole(&m, msg).then_some(m)
         })
     }
 
@@ -293,13 +301,63 @@ impl Listener<'_> {
         for (id, observation) in lookup.observations() {
             match observation {
                 Observation::Present(enums::Message::Message(m)) => {
-                    self.message(client, Message::Regular(m), true, &peers, &mut pending)
+                    let at = Utc::now().naive_utc();
+                    self.message(client, Message::Regular(m), true, &peers, &mut pending, at)
                         .await?
                 }
-                Observation::Deleted => self.delete(Some(chat), &[id]).await?,
+                Observation::Deleted => {
+                    for key in self.delete(Some(chat), &[id]).await? {
+                        pending.shift_remove(&key);
+                    }
+                }
                 _ => {}
             }
         }
-        self.flush(client, pending.iter(), false).await
+        self.flush(client, pending.iter()).await
+    }
+}
+
+/// The complete tree of the same message at the same edit, as 9.x requires.
+/// A later edit's text must not take this event's edit date.
+fn whole(m: &types::Message, event: Message<'_>) -> bool {
+    i64::from(m.id) == event.id()
+        && marked(&m.peer_id) == event.chat()
+        && Message::Regular(m).edit_date() == event.edit_date()
+        && matches!(&m.rich_message, Some(enums::RichMessage::Message(r)) if !r.part)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ta_telegram::tl::{Deserializable, Serializable};
+
+    fn message(edit: i32, part: bool) -> types::Message {
+        let mut raw = vec![0; 8];
+        raw.extend(2_i32.to_bytes());
+        raw.extend(enums::Peer::from(PeerId::user(7).unwrap()).to_bytes());
+        raw.extend(10_i32.to_bytes());
+        raw.extend(String::new().to_bytes());
+        let mut m = types::Message::from_bytes(&raw).unwrap();
+        m.edit_date = Some(edit);
+        m.rich_message = Some(
+            types::RichMessage {
+                rtl: false,
+                part,
+                photos: vec![],
+                documents: vec![],
+                blocks: vec![],
+            }
+            .into(),
+        );
+        m
+    }
+
+    #[test]
+    fn partial_edit_expands_only_from_the_same_edit() {
+        let queued = message(50, true);
+        let event = Message::Regular(&queued);
+        assert!(whole(&message(50, false), event));
+        assert!(!whole(&message(51, false), event));
+        assert!(!whole(&message(50, true), event));
     }
 }
