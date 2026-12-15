@@ -531,7 +531,10 @@ pub(super) async fn run(
         requested: false,
         report,
     }
-    .scan(chat, &super::Reader::new(source))
+    .scan(
+        chat,
+        &super::Reader::new(source, cfg.whitelist_resolve_dialog_limit),
+    )
     .await?;
     let mut counts = emoji::prepare(db, account, chat, apply)
         .await

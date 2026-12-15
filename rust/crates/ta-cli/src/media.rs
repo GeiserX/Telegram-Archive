@@ -229,13 +229,44 @@ trait Source {
     async fn lookup(&self, chat: i64, ids: &[i32]) -> ta_telegram::Result<Replies>;
 }
 
-struct Reader<'a> {
-    source: Backup<'a>,
+trait Directory {
+    async fn peer(&self, id: PeerId) -> ta_telegram::Result<Option<ta_telegram::PeerRef>>;
+    async fn dialogs(
+        &self,
+        cursor: DialogCursor,
+        remaining: usize,
+    ) -> ta_telegram::Result<(usize, Option<DialogCursor>)>;
+}
+
+impl Directory for Backup<'_> {
+    async fn peer(&self, id: PeerId) -> ta_telegram::Result<Option<ta_telegram::PeerRef>> {
+        Backup::peer(self, id).await
+    }
+
+    async fn dialogs(
+        &self,
+        cursor: DialogCursor,
+        remaining: usize,
+    ) -> ta_telegram::Result<(usize, Option<DialogCursor>)> {
+        let page = Backup::dialogs(self, cursor.with_limit(remaining)).await?;
+        let count = match page.raw {
+            e::messages::Dialogs::Dialogs(page) => page.dialogs.len(),
+            e::messages::Dialogs::Slice(page) => page.dialogs.len(),
+            e::messages::Dialogs::NotModified(_) => return Err(Error::Reply("uncached dialogs")),
+        };
+        Ok((count, page.next))
+    }
+}
+
+type Reader<'a> = MediaReader<Backup<'a>>;
+
+struct MediaReader<S> {
+    source: S,
     refreshed: tokio::sync::OnceCell<()>,
 }
 
-impl<'a> Reader<'a> {
-    fn new(source: Backup<'a>) -> Self {
+impl<S: Directory> MediaReader<S> {
+    fn new(source: S, _limit: i64) -> Self {
         Self {
             source,
             refreshed: tokio::sync::OnceCell::new(),
@@ -259,7 +290,7 @@ impl<'a> Reader<'a> {
                 for folder in [Folder::Main, Folder::Archived] {
                     let mut next = Some(DialogCursor::first(folder));
                     while let Some(cursor) = next {
-                        next = self.source.dialogs(cursor).await?.next;
+                        next = self.source.dialogs(cursor, usize::MAX).await?.1;
                     }
                 }
                 Ok::<_, Error>(())
@@ -397,7 +428,8 @@ async fn each_account(
                 let source = client.backup();
                 match op {
                     Operation::Round { dry, report } => {
-                        rounds(db, &Reader::new(source), account, chat, *dry, report).await?
+                        let reader = Reader::new(source, ctx.config.whitelist_resolve_dialog_limit);
+                        rounds(db, &reader, account, chat, *dry, report).await?
                     }
                     Operation::Details { apply, report } => {
                         let scope = ctx.config.for_account(cfg.index).expect("configured index");

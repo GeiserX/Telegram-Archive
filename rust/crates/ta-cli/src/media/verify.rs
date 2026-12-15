@@ -223,7 +223,7 @@ pub(super) async fn run(
     let mut fetcher = Telegram {
         db,
         cfg,
-        reader: Reader::new(source),
+        reader: Reader::new(source, cfg.whitelist_resolve_dialog_limit),
         failure: None,
     };
     let report = scan(db, cfg, account, skip, &mut fetcher)
