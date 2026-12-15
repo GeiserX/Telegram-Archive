@@ -997,3 +997,24 @@ fn ids_ports_and_retry_counts_are_typed_once() {
         assert_eq!(read(role, &[]).config().unwrap().viewer.viewer_port, 8000);
     }
 }
+
+#[test]
+fn settings_only_9x_scripts_read_are_retired_with_a_reason() {
+    for (name, instead) in [
+        ("MEDIA_PATH", "BACKUP_PATH/media"),
+        ("SESSION_PATH", "SESSION_DIR and SESSION_NAME"),
+        ("SQLITE_PATH", "DB_PATH"),
+        ("TELEGRAM_PHONE_CODE_HASH", "never reads it"),
+    ] {
+        let loaded = read(Role::Backup, &[(name, "synthetic-value")]);
+        assert_eq!(loaded.report.errors, Vec::<String>::new(), "{name}");
+        let warning = loaded
+            .report
+            .warnings
+            .iter()
+            .find(|w| w.starts_with(&format!("{name} is ignored in v10. Read only by the 9.x")))
+            .unwrap_or_else(|| panic!("{name}: {:?}", loaded.report.warnings));
+        assert!(warning.contains(instead), "{warning}");
+        assert!(!warning.contains("synthetic-value"), "{warning}");
+    }
+}

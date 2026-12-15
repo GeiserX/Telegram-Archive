@@ -455,8 +455,10 @@ impl Report {
                 continue;
             };
             if setting.ignored {
-                self.warnings
-                    .push(format!("{key} is ignored in v10. Remove it."));
+                self.warnings.push(format!(
+                    "{key} is ignored in v10. {} Remove it.",
+                    setting.description
+                ));
                 continue;
             }
             if self.role == Role::Viewer && setting.backup_only {

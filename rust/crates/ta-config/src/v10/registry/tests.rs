@@ -199,7 +199,6 @@ fn secrets_are_exactly_the_proposal_list() {
         "OIDC_CLIENT_SECRET",
         "POSTGRES_PASSWORD",
         "TELEGRAM_API_HASH",
-        "TELEGRAM_PHONE_CODE_HASH",
         "TELEGRAM_PROXY_PASSWORD",
         "TELEGRAM_PROXY_SECRET",
         "TG_ACCOUNT_<N>_API_HASH",
@@ -366,6 +365,10 @@ fn ignored_names_are_reported_only() {
         "HASH_ALGORITHM",
         "LISTEN_ALBUMS",
         "MASS_OPERATION_BUFFER_DELAY",
+        "MEDIA_PATH",
+        "SESSION_PATH",
+        "SQLITE_PATH",
+        "TELEGRAM_PHONE_CODE_HASH",
     ]
     .into_iter()
     .collect();

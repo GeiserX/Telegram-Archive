@@ -499,9 +499,9 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "MEDIA_PATH",
         None,
-        "Media folder for the media path repair command. Prefer its flag. Unset means BACKUP_PATH/media.",
+        "Read only by the 9.x media path repair script. v10 keeps media in BACKUP_PATH/media.",
     )
-    .backup(),
+    .unused(),
     row(
         "MEDIA_REFRESH_MAX_ATTEMPTS",
         Some("3"),
@@ -707,9 +707,9 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "SESSION_PATH",
         None,
-        "Login file for the chat restore command. Prefer its flag.",
+        "Read only by the 9.x chat restore script. v10 finds the login file from SESSION_DIR and SESSION_NAME.",
     )
-    .backup(),
+    .unused(),
     row(
         "SHOW_STATS",
         Some("true"),
@@ -739,9 +739,9 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "SQLITE_PATH",
         None,
-        "SQLite source file for the database copy command. Prefer its flag.",
+        "Read only by the 9.x SQLite to PostgreSQL copy script. v10 reads the SQLite file from DB_PATH.",
     )
-    .backup(),
+    .unused(),
     row(
         "STATS_CALCULATION_HOUR",
         Some("3"),
@@ -796,10 +796,9 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "TELEGRAM_PHONE_CODE_HASH",
         None,
-        "Login code hash between the two steps of a headless login. Prefer the auth command's flags.",
+        "Read only by the 9.x headless login script. v10 never reads it.",
     )
-    .hidden()
-    .backup(),
+    .unused(),
     row(
         "TELEGRAM_PROXY_ADDR",
         None,
