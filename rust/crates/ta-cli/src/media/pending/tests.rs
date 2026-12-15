@@ -670,3 +670,66 @@ async fn pending_still_checks_a_hash_recorded_at_the_declared_size() {
         .unwrap();
     assert_eq!((report.downloaded, report.failed), (0, 1));
 }
+
+#[tokio::test]
+async fn native_refresh_uses_configured_attempts_and_timeout() {
+    const CHILD: &str = "TA_TEST_MEDIA_REFRESH";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "media::pending::tests::native_refresh_uses_configured_attempts_and_timeout",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("MEDIA_REFRESH_MAX_ATTEMPTS", "2")
+            .env("MEDIA_REFRESH_TIMEOUT_SECONDS", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+
+    struct Expired {
+        saves: AtomicUsize,
+        stall: bool,
+    }
+    impl Source for Expired {
+        async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+            if self.stall && self.saves.load(Ordering::Relaxed) > 0 {
+                std::future::pending::<()>().await;
+            }
+            Ok([(1, Some(document(41, 3)))].into())
+        }
+    }
+    impl Transfer for Expired {
+        async fn save(
+            &self,
+            _: &Download,
+            _: &Path,
+            _: &DownloadOptions<'_>,
+        ) -> ta_telegram::Result<FileOutcome> {
+            self.saves.fetch_add(1, Ordering::Relaxed);
+            Err(Error::RefreshFile)
+        }
+    }
+
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    let mut source = Expired {
+        saves: AtomicUsize::new(0),
+        stall: false,
+    };
+    p.drain(&source, 1).await.unwrap();
+    let attempts = source.saves.swap(0, Ordering::Relaxed);
+    source.stall = true;
+    let result = tokio::time::timeout(Duration::from_secs(5), p.drain(&source, 1)).await;
+    assert_eq!((attempts, result.is_ok()), (2, true));
+    assert_eq!(result.unwrap().unwrap().skipped, 1);
+    assert_eq!(source.saves.load(Ordering::Relaxed), 1);
+}
