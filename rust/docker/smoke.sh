@@ -129,7 +129,7 @@ for module in telegram_archive src; do
 done
 # Legacy commands print one notice on stderr and never repeat their arguments.
 notice=$(run "$BACKUP" python -m telegram_archive --help 2>&1 >/dev/null)
-[[ $notice == 'Running the legacy Python command as telegram-archive.'* ]]
+[[ $notice == 'Running the legacy Python command as archive-tg.'* ]]
 notice=$(expect_exit 2 run "$BACKUP" python -m scripts.detect_albums secret-value 2>&1)
 [[ $notice == 'Unsupported Python command.'* && $notice != *secret-value* ]]
 notice=$(expect_exit 2 run "$VIEWER" uvicorn src.web.main:app --ssl-keyfile=/secret/value 2>&1)
@@ -194,7 +194,7 @@ exec_alias() {
 }
 for name in python python3; do
     notice=$(exec_alias "$BACKUP" "$name" -m src --data-dir /data/alias list-chats --help 2>&1 >/dev/null)
-    [[ $notice == 'Running the legacy Python command as telegram-archive.'* ]]
+    [[ $notice == 'Running the legacy Python command as archive-tg.'* ]]
     exec_alias "$BACKUP" "$name" -m telegram_archive --help | grep -F 'archive-tg'
     exec_alias "$BACKUP" "$name" -m telegram_archive.export_backup stats --help | grep -F 'archive-tg stats'
     for command in "-m telegram_archive auth" "-m src --data-dir /data/alias auth --qr" \
@@ -239,7 +239,7 @@ notice=$(expect_exit 2 run "$BACKUP" uvicorn telegram_archive.web.main:app 2>&1)
 # No archive exists yet. Even the entrypoint must leave it that way.
 for method in exec_alias run; do
     notice=$(expect_exit 1 "$method" "$BACKUP" alembic current 2>&1)
-    [[ $notice == *'telegram-archive migrate --status'* ]]
+    [[ $notice == *'archive-tg migrate --status'* ]]
 done
 for command in "" upgrade "current extra" "upgrade head secret-value" "downgrade 043" "stamp head" \
         "-c /secret/value upgrade head" "upgrade heads"; do

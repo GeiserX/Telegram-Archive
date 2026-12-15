@@ -6,7 +6,13 @@ Start with the newest section that applies to you. Save a recovery point before 
 
 ### What changed { #changes-100 }
 
-- The two images contain the same native program. `drumsergio/archive-tg:10.0.0` starts `telegram-archive schedule`. `drumsergio/archive-tg-viewer:10.0.0` starts `telegram-archive viewer`. Both run as UID 1000 on AMD64 and ARM64 Linux, with a read-only application directory and their own health checks.
+Archive-TG (formerly Telegram Archive) keeps your existing archive folders, database schema and Telegram API settings. Keep the same mounts when you change the image tags.
+
+The 10.x images also ship to `drumsergio/telegram-archive` and `drumsergio/telegram-archive-viewer` with the same digests. You can change just the tags on an existing installation. Switch to the new Docker Hub repositories before v11, when the old image names and 9.x command aliases retire.
+
+Both PyPI projects ship the same native program, both command names and the `telegram_archive` import throughout 10.x. [Upgrade under the installed name](#upgrading-a-pip-install) or use a fresh environment.
+
+- The two images contain the same native program. `drumsergio/archive-tg:10.0.0` starts `archive-tg schedule`. `drumsergio/archive-tg-viewer:10.0.0` starts `archive-tg viewer`. Both run as UID 1000 on AMD64 and ARM64 Linux, with a read-only application directory and their own health checks.
 - SQLite and PostgreSQL remain at revision 044 throughout 10.0.x. A 9.14.2 archive already has that revision. Upgrade older archives to 9.14.2 first. An unknown newer revision stops startup.
 - The backup imports existing Telegram logins on first start. Keep a verified 9.x snapshot for rollback. Owners can still approve a new sign-in by QR or phone.
 - Viewer logins use a SHA-256 digest in the existing session table. The first viewer start needs database write access. Rolling back signs everyone out of the viewer when you keep the 10.0 database.
@@ -288,7 +294,11 @@ docker compose exec telegram-backup alembic current
 
 Use a clean virtual environment and keep the 9.x environment for rollback. Run `python -m pip install "archive-tg==10.0.0"` and check `archive-tg --version`. A missing wheel for your platform should stop this installation. An unpinned install may select an older compatible release.
 
-Follow [the backup and verification steps](#moving-to-rust) using the native commands. Pass `--env-file PATH` before the command if the settings live outside the working directory. Run `archive-tg migrate` before starting `archive-tg viewer`. The native wheel also installs the `telegram-archive` alias through 10.x. Avoid an in-place upgrade because pip can delete shared files when removing 9.x. See [Install from PyPI](../getting-started/pip.md).
+Follow [the backup and verification steps](#moving-to-rust) using the native commands. Pass `--env-file PATH` before the command if the settings live outside the working directory. Run `archive-tg migrate` before starting `archive-tg viewer`. See [Install from PyPI](../getting-started/pip.md).
+
+The native wheel also installs the `telegram-archive` alias through 10.x. To upgrade 9.x in place, run `python -m pip install -U "telegram-archive<11"` and verify that `telegram-archive --version` reports 10.x.
+
+To switch to `archive-tg`, uninstall `telegram-archive` first. If both packages are installed, run `python -m pip uninstall telegram-archive archive-tg`, then reinstall just `archive-tg`. Removing either package deletes files they share.
 
 ## The module rename { #module-rename }
 

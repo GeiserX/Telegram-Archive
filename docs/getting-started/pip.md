@@ -1,10 +1,8 @@
 # Install from PyPI
 
-The `archive-tg` wheel installs the native program, viewer assets and the `telegram_archive` Python package. Both `archive-tg` and `telegram-archive` run the same program through 10.x.
+The `archive-tg` wheel installs the native program, viewer assets and the `telegram_archive` Python package. Both `archive-tg` and `telegram-archive` run the same program through 10.x. For an existing installation, start with [Upgrading to 10.0](../operations/upgrading.md#upgrading-to-100).
 
-The final `telegram-archive==10.0.0` package only depends on `archive-tg>=10,<11`. Use `python -m pip install --upgrade "archive-tg<11"` for later 10.x fixes. Remove the compatibility package before moving to v11.
-
-Use a fresh virtual environment for 10.x. Removing 9.x after installing the new wheel can delete files they share. See [Upgrading a pip install](../operations/upgrading.md#upgrading-a-pip-install).
+Both PyPI projects ship the same files and commands throughout 10.x. Install just one. To upgrade 9.x in place, use `python -m pip install -U "telegram-archive<11"`. To switch to `archive-tg`, uninstall `telegram-archive` first. See [Upgrading a pip install](../operations/upgrading.md#upgrading-a-pip-install).
 
 ## Availability
 
