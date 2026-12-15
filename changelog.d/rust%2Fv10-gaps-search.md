@@ -1,0 +1,1 @@
+- Hashtag search finds case variants outside ASCII (such as `#café` for `#CAFÉ`) on SQLite, and reports a cut-short scan only when one more candidate exists. Search results advertise only avatars the avatar route serves.

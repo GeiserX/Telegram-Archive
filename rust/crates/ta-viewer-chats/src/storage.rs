@@ -128,6 +128,22 @@ where
             SELECT c.id, MIN(c.account_id) AS account_id FROM chats c WHERE 1=1",
     );
     restrict(&mut q, scope);
+    // A folder tab lists the folder's own copies. Its membership applies
+    // before a shared chat's copy is chosen, so the list shows the chats the
+    // folder's count names (`folders`), not another account's copy of them.
+    if let Some(folder) = filter.folder_id {
+        q.push(
+            " AND EXISTS (SELECT 1 FROM chat_folder_members fm
+                 WHERE fm.account_id=c.account_id AND fm.chat_id=c.id AND fm.folder_id=",
+        )
+        .push_bind(folder);
+        // Without the account, folder_id keeps matching every visible
+        // account's folder with that id, as older viewers expect.
+        if let Some(account) = filter.folder_account_id {
+            q.push(" AND fm.account_id=").push_bind(account);
+        }
+        q.push(")");
+    }
     q.push(
         " GROUP BY c.id, CASE WHEN c.type='private' THEN c.account_id END
         ), matching AS (
@@ -142,19 +158,6 @@ where
             q.push(" AND COALESCE(c.is_archived,0)=0");
         }
         None => {}
-    }
-    if let Some(folder) = filter.folder_id {
-        q.push(
-            " AND EXISTS (SELECT 1 FROM chat_folder_members fm
-                 WHERE fm.account_id=c.account_id AND fm.chat_id=c.id AND fm.folder_id=",
-        )
-        .push_bind(folder);
-        // Without the account, folder_id keeps matching every visible
-        // account's folder with that id, as older viewers expect.
-        if let Some(account) = filter.folder_account_id {
-            q.push(" AND fm.account_id=").push_bind(account);
-        }
-        q.push(")");
     }
     if let Some(search) = &filter.search {
         let handle = search
@@ -172,22 +175,88 @@ where
 
 pub(crate) async fn count(db: &Database, scope: &ChatScope, filter: &Filter) -> Result<i64, Error> {
     Ok(with_pool!(db, pool, {
-        matching(scope, filter)
-            .push("SELECT COUNT(*) FROM matching")
+        count_query(scope, filter)
             .build_query_scalar()
             .fetch_one(pool)
             .await?
     }))
 }
 
-pub(crate) async fn page(
+/// The page and the total of one listing, read in one transaction so both
+/// describe the same snapshot: a chat deleted between two separate reads
+/// could otherwise end `has_more` while a chat is still unread. PostgreSQL
+/// needs REPEATABLE READ for that; a SQLite read transaction already reads
+/// one snapshot. The total stands even when the offset is past the end.
+pub(crate) async fn page_and_total(
     db: &Database,
     scope: &ChatScope,
     filter: &Filter,
-) -> Result<Vec<PageRow>, Error> {
-    // A deleted message still orders its chat, but is never a preview.
-    // Only page rows need the preview, sender and media probes.
-    Ok(with_pool!(db, pool, {
+) -> Result<(Vec<PageRow>, i64), Error> {
+    listing(db, scope, filter, async || {}).await
+}
+
+// `between` runs between the two reads; tests use it to commit a change there.
+async fn listing(
+    db: &Database,
+    scope: &ChatScope,
+    filter: &Filter,
+    between: impl AsyncFnOnce(),
+) -> Result<(Vec<PageRow>, i64), Error> {
+    Ok(match db {
+        Database::Sqlite(pool) => {
+            let mut tx = pool.begin().await?;
+            let page = page_query(scope, filter)
+                .build_query_as::<PageRow>()
+                .fetch_all(&mut *tx)
+                .await?;
+            between().await;
+            let total = count_query(scope, filter)
+                .build_query_scalar()
+                .fetch_one(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            (page, total)
+        }
+        Database::Postgres(pool) => {
+            let mut tx = pool.begin().await?;
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                .execute(&mut *tx)
+                .await?;
+            let page = page_query(scope, filter)
+                .build_query_as::<PageRow>()
+                .fetch_all(&mut *tx)
+                .await?;
+            between().await;
+            let total = count_query(scope, filter)
+                .build_query_scalar()
+                .fetch_one(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            (page, total)
+        }
+    })
+}
+
+fn count_query<D: sqlx::Database>(scope: &ChatScope, filter: &Filter) -> QueryBuilder<D>
+where
+    String: Encode<'static, D> + Type<D>,
+    i64: Encode<'static, D> + Type<D>,
+    D::Arguments: Default,
+{
+    let mut q = matching(scope, filter);
+    q.push("SELECT COUNT(*) FROM matching");
+    q
+}
+
+// A deleted message still orders its chat, but is never a preview.
+// Only page rows need the preview, sender and media probes.
+fn page_query<D: sqlx::Database>(scope: &ChatScope, filter: &Filter) -> QueryBuilder<D>
+where
+    String: Encode<'static, D> + Type<D>,
+    i64: Encode<'static, D> + Type<D>,
+    D::Arguments: Default,
+{
+    {
         let mut q = matching(scope, filter);
         q.push(
             ", page AS (
@@ -215,8 +284,8 @@ pub(crate) async fn page(
                     ORDER BY latest.date DESC,latest.id DESC LIMIT 1)
             ORDER BY p.last_message_date DESC NULLS LAST,p.id DESC,p.account_id DESC",
         );
-        q.build_query_as::<PageRow>().fetch_all(pool).await?
-    }))
+        q
+    }
 }
 
 pub(crate) async fn resolve(
@@ -349,4 +418,57 @@ pub(crate) async fn stats(db: &Database, c: &Chat) -> Result<Value, Error> {
         "total_size_mb":mb,"first_message_date":iso(first),"last_message_date":iso(last),
         "deleted_messages":deleted,"edited_messages":edited}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    // F012: a chat deleted between the page read and the count read must not
+    // change the total the page is reported with.
+    #[tokio::test]
+    async fn page_and_total_read_one_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let url = format!("sqlite:///{}?mode=rwc", path.display());
+        let db = Database::connect(&url).await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        sqlx::raw_sql(
+            "PRAGMA journal_mode=WAL;
+            INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+            VALUES (1,7,'newer','private',0),(1,8,'older','private',0);
+            INSERT INTO messages (account_id,chat_id,id,date,is_outgoing,is_pinned)
+            VALUES (1,7,1,'2024-02-01 00:00:00',0,0),(1,8,1,'2024-01-01 00:00:00',0,0);",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let writer = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        let filter = Filter::parse(HashMap::from([("limit".into(), "1".into())]))
+            .ok()
+            .unwrap();
+        let scope = ChatScope::from_columns([], None, None, false);
+        let (page, total) = listing(&db, &scope, &filter, async || {
+            sqlx::raw_sql("DELETE FROM messages WHERE chat_id=7; DELETE FROM chats WHERE id=7")
+                .execute(&writer)
+                .await
+                .unwrap();
+        })
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].chat.chat_ref, "newer");
+        // Two chats existed when the page was read, so one more is still to
+        // load: has_more stays true for this response.
+        assert_eq!(total, 2);
+        let (page, total) = page_and_total(&db, &scope, &filter).await.ok().unwrap();
+        assert_eq!((page[0].chat.chat_ref.as_str(), total), ("older", 1));
+    }
 }

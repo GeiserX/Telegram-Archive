@@ -4,6 +4,7 @@ use crate::{dialogs::Dialog, mapping::Extra, migrations};
 use ta_backup::Result;
 use ta_config::Ids;
 use ta_db::Database;
+use ta_db::Stamp;
 
 pub(crate) struct Store {
     pub db: Database,
@@ -144,7 +145,7 @@ impl Store {
         let private = d.category() == "private";
         let known = details.is_some();
         let (description, count) = details.unwrap_or_default();
-        let deleted = d.deleted.then(|| chrono::Utc::now().naive_utc());
+        let deleted = d.deleted.then(ta_backup::now);
         let preserve = private
             && (d.deleted
                 || (d.name.is_empty()
@@ -164,7 +165,7 @@ impl Store {
                     is_bot=excluded.is_bot,account_deleted_at=COALESCE(users.account_deleted_at,excluded.account_deleted_at),
                     updated_at=CURRENT_TIMESTAMP")
                     .bind(chat).bind(&d.name).bind(&d.last).bind(&d.username).bind(&d.phone)
-                    .bind(i32::from(d.kind.is_bot)).bind(deleted).bind(i32::from(preserve)).execute(&mut *tx).await?;
+                    .bind(i32::from(d.kind.is_bot)).bind(deleted.map(Stamp)).bind(i32::from(preserve)).execute(&mut *tx).await?;
             }
             sqlx::query(
                 "UPDATE chats SET
@@ -182,7 +183,7 @@ impl Store {
             .bind(&d.username)
             .bind(&d.last)
             .bind(&d.phone)
-            .bind(deleted)
+            .bind(deleted.map(Stamp))
             .bind(count)
             .bind(i32::from(d.archived))
             .bind(i32::from(known))

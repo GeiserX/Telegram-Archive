@@ -1356,6 +1356,63 @@ async fn restore_broken_managed_link_from_another_shard() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_reuse_still_demotes_a_missing_file() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let (_, pool, dir, a) = setup().await;
+    let root = dir.path();
+    // Create the chat with a first page.
+    let mut client = Transport::new(vec![message(1)]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    // A downloaded row whose chat link points at a missing shard, while an
+    // identical blob sits in another shard that cannot be linked back.
+    for folder in ["44", "_shared/01", "_shared/02"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    std::os::unix::fs::symlink("../_shared/01/123_scan.bin", root.join("44/123_scan.bin")).unwrap();
+    std::fs::write(root.join("_shared/02/123_scan.bin"), [1, 2, 3]).unwrap();
+    let hash = hex::encode(Sha256::digest([1, 2, 3]));
+    sqlx::query(
+        "INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+         VALUES (1,44,7,'2025-01-01 00:00:00.000000','',0,0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,file_path,
+            file_name,file_size,content_hash,downloaded)
+         VALUES (1,'44_7_document',44,7,'document','123','44/123_scan.bin','123_scan.bin',3,$1,1)",
+    )
+    .bind(&hash)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let locked = root.join("_shared/01");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let mut seven = message(7);
+    seven.document = Some(Document {
+        id: 123,
+        name: "scan.bin".into(),
+        size: 3,
+        mime_type: "application/octet-stream".into(),
+    });
+    let mut client = Transport::new(vec![seven]);
+    let result = a.sweep(&mut client, time(), 1.try_into().unwrap()).await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    result.unwrap();
+    // The file is still gone, so the pending pass must see the row again.
+    let downloaded: i32 = sqlx::query_scalar("SELECT downloaded FROM media WHERE message_id=7")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(downloaded, 0);
+}
+
 fn attachment(message_id: i64, file: i64) -> Message {
     Message {
         document: Some(Document {
@@ -1487,19 +1544,25 @@ async fn delayed_download_fills_only_its_own_version_after_a_filtered_edit() {
     client
         .downloads
         .extend([Err(Error::Client), Ok(vec![1, 2, 3])]);
-    listener
-        .dispatch(
-            &mut client,
-            &user(44),
-            Update::New(original.clone()),
-            time(),
-        )
+    // A failed gap recovery leaves file 71 pending with a spent budget.
+    let mut first = Transport::new(vec![message(1)]);
+    archive
+        .sweep(&mut first, time(), 1.try_into().unwrap())
         .await
         .unwrap();
-    sqlx::query("UPDATE media SET download_attempts=5")
-        .execute(&pool)
+    let seed = archive
+        .prepare_recovery(44, original.clone(), &mut client)
         .await
         .unwrap();
+    archive.recover(44, &[seed], time()).await.unwrap();
+    let spent = sqlx::query(
+        "UPDATE media SET download_attempts=5 WHERE telegram_file_id='71' AND downloaded=0",
+    )
+    .execute(&pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(spent, 1);
     let late = archive
         .prepare_recovery(44, original, &mut client)
         .await
@@ -1512,7 +1575,18 @@ async fn delayed_download_fills_only_its_own_version_after_a_filtered_edit() {
         .dispatch(&mut client, &user(44), Update::Edit(edit), later)
         .await
         .unwrap();
+    let versions = "SELECT COUNT(*) FROM media_versions WHERE telegram_file_id='71'";
+    let kept: (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*),SUM(downloaded) FROM media_versions WHERE telegram_file_id='71'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(kept, (1, 0));
     archive.recover(44, &[late], later).await.unwrap();
+    // The late completion filled that same version.
+    let count: i64 = sqlx::query_scalar(versions).fetch_one(&pool).await.unwrap();
+    assert_eq!(count, 1);
     let row: (String, String, String, i32, i32) = sqlx::query_as(
         "SELECT telegram_file_id,type,skip_reason,downloaded,download_attempts FROM media",
     )

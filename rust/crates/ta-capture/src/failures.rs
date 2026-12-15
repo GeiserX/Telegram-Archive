@@ -80,7 +80,7 @@ impl Record {
 }
 
 impl Store {
-    fn failure_key(&self, chat: i64) -> String {
+    pub(crate) fn failure_key(&self, chat: i64) -> String {
         let key = format!("message_failures_{chat}");
         if self.account == 1 {
             key
@@ -89,7 +89,7 @@ impl Store {
         }
     }
 
-    async fn record_failure(&self, chat: i64, id: i64) -> Result<bool> {
+    pub(crate) async fn record_failure(&self, chat: i64, id: i64) -> Result<bool> {
         let key = self.failure_key(chat);
         with_pool!(self.db, pool, {
             // Serialize the read/modify/write. No lock spans a Telegram call.

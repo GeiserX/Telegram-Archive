@@ -1042,3 +1042,108 @@ async fn marked_inline_text_survives_live_capture() {
         "B"
     );
 }
+
+// A message deleted while its file downloads must not get a media row, and
+// its envelope must still apply instead of failing on the missing parent.
+struct Vanishing(SqlitePool);
+impl Client for Vanishing {
+    async fn dialogs(&mut self, _: bool) -> Result<Vec<User>> {
+        panic!()
+    }
+    async fn history(&mut self, _: i64, _: i64) -> Result<()> {
+        panic!()
+    }
+    fn history_observed_at(&self) -> chrono::NaiveDateTime {
+        unreachable!("a listener never returns history rows")
+    }
+    async fn next_message(&mut self) -> Result<Option<Message>> {
+        panic!()
+    }
+    async fn pinned(&mut self, _: i64, _: usize) -> Result<Vec<i64>> {
+        panic!()
+    }
+    async fn folders(&mut self) -> Result<Vec<Folder>> {
+        panic!()
+    }
+    async fn download(&mut self, _: i64, _: i64, doc: &Document) -> Result<Vec<u8>> {
+        assert_eq!(doc.id, 12345);
+        for table in ["message_versions", "messages"] {
+            let id = if table == "messages" {
+                "id"
+            } else {
+                "message_id"
+            };
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE account_id=1 AND chat_id=7 AND {id}=2"
+            )))
+            .execute(&self.0)
+            .await
+            .unwrap();
+        }
+        Ok(vec![1, 2, 3])
+    }
+}
+
+#[tokio::test]
+async fn message_deleted_during_download_gets_no_media_row() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
+    let (mut listener, pool) = setup(&cfg).await;
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![new(doc(12345))])]),
+        acks: 0,
+        fail_ack: false,
+    };
+    let mut client = Vanishing(pool.clone());
+    // The offline source stops immediately after its only batch.
+    let stopped = listener.drive(&mut feed, &mut client, pending()).await;
+    assert!(stopped.is_err());
+    assert_eq!(feed.acks, 1, "{stopped:?}");
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT COUNT(*) FROM messages WHERE chat_id=7 AND id=2"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT COUNT(*) FROM media WHERE chat_id=7 AND message_id=2"
+        )
+        .await,
+        0
+    );
+}
+
+// 9.x writes SQLite times with exactly six fractional digits, and SQLite
+// compares them as text, so a sub-microsecond clock must not leak through.
+#[tokio::test]
+async fn listener_times_keep_six_fractional_digits() {
+    let at = chrono::DateTime::from_timestamp(1_735_689_600, 123_456_789)
+        .unwrap()
+        .naive_utc();
+    let _clock = ta_backup::fix_clock(at);
+    let cfg = config(&[("LISTEN_DELETIONS", "true")]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(
+        &mut Offline,
+        &batch(vec![
+            new(msg(7, 2, "body")),
+            edit(msg(7, 2, "edited"), 55),
+            delete(&[2]),
+        ]),
+    )
+    .await
+    .unwrap();
+    for q in [
+        "SELECT created_at FROM messages WHERE chat_id=7 AND id=2",
+        "SELECT deleted_at FROM messages WHERE chat_id=7 AND id=2",
+        "SELECT created_at FROM chats WHERE id=7",
+        "SELECT MIN(captured_at) FROM message_versions WHERE chat_id=7 AND message_id=2",
+    ] {
+        let text: String = sqlx::query_scalar(q).fetch_one(&p).await.unwrap();
+        assert_eq!(text, "2025-01-01 00:00:00.123456", "{q}");
+    }
+}

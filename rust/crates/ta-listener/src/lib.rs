@@ -285,7 +285,7 @@ impl<'a> Listener<'a> {
             if !self.allows(chat, None) {
                 continue;
             }
-            let now = Utc::now();
+            let now = ta_backup::now().and_utc();
             if !self.windows.entry(chat).or_default().allow(
                 now,
                 cfg.mass_operation_window_seconds,
@@ -305,7 +305,7 @@ impl<'a> Listener<'a> {
                 }
                 DeletionMode::Hard => {
                     data["deletion_mode"] = "hard".into();
-                    Utc::now().naive_utc().format("%FT%T%.6f").to_string()
+                    ta_backup::now().format("%FT%T%.6f").to_string()
                 }
             };
             self.stats.deletions_applied += 1;
@@ -624,7 +624,7 @@ impl<'a> Listener<'a> {
                 )
                 .await?;
         }
-        writer.flush(Utc::now().naive_utc()).await?;
+        writer.flush(ta_backup::now()).await?;
         for ((chat, id), counts) in changes {
             // A newer backup observation can supersede a queued snapshot.
             // The writer skips it under the account lock. Don't publish it.

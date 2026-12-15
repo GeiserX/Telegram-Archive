@@ -144,6 +144,11 @@ pub async fn subscribe(
     if !data["chat_id"].is_null() {
         return Err(bad("chat_id is no longer accepted; send chat_ref"));
     }
+    // Keys the encoder would refuse can never receive a push: refuse them now
+    // instead of storing a registration that answers "subscribed" and is dead.
+    if !vapid::valid_keys(p256dh, auth) {
+        return Err(bad("Invalid subscription keys"));
+    }
     endpoint(raw)
         .await
         .ok_or_else(|| bad("Invalid subscription endpoint"))?;
@@ -298,17 +303,19 @@ pub async fn unsubscribe(
     }
     let data: Value = serde_json::from_slice(&body).map_err(|_| bad("Invalid JSON"))?;
     let raw = field(&data, "endpoint").ok_or_else(|| bad("Missing endpoint"))?;
-    let result = query!(
+    // The browser has already left the push service. A failed delete must say
+    // so, so the browser keeps the endpoint and retries; a missing row is
+    // still a success.
+    query!(
         &app.db,
         fetch_optional,
         (i32,),
         "DELETE FROM push_subscriptions WHERE endpoint=$1 AND username=$2 RETURNING id",
         raw,
         &user.username
-    );
-    Ok(Json(
-        json!({"status":if result.is_ok() {"unsubscribed"} else {"not_found"}}),
-    ))
+    )
+    .map_err(unavailable)?;
+    Ok(Json(json!({"status":"unsubscribed"})))
 }
 
 #[derive(FromRow)]
@@ -375,8 +382,11 @@ impl Subscription {
             && app.resolve(&chat.chat_ref).await?.as_ref() == Some(chat))
     }
 
+    // Only 404 and 410 say the subscription is gone. A 403 answers a request
+    // the push service refused, often for our own VAPID or clock state, and
+    // deleting on it would silently drop every device of that service.
     pub async fn prune(&self, app: &App, status: u16) {
-        if matches!(status, 403 | 404 | 410) {
+        if matches!(status, 404 | 410) {
             let _ = query!(&app.db,fetch_optional,(i32,),
                 "DELETE FROM push_subscriptions WHERE id=$1 AND endpoint=$2 AND p256dh=$3 AND auth=$4
                  AND username IS NOT DISTINCT FROM $5 RETURNING id",self.id,&self.endpoint,&self.p256dh,&self.auth,&self.username);

@@ -28,6 +28,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 url = "2"
 
 [dev-dependencies]
+ta-clock = { path = "../ta-clock", features = ["test-clock"] }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 tokio-tungstenite = "0.29"

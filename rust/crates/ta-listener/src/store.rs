@@ -9,12 +9,12 @@ use crate::{
     wire::{Message, Peers},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{NaiveDateTime as Time, Utc};
+use chrono::NaiveDateTime as Time;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Sqlite, Transaction};
-use ta_backup::{Client, Stamp, Update, User, archive_json};
-use ta_db::Database;
+use ta_backup::{Client, Update, User, archive_json};
+use ta_db::{Database, Stamp};
 
 pub(super) enum Outcome {
     Missing,
@@ -247,7 +247,10 @@ impl Listener<'_> {
                     &mut tx,
                     "UPDATE messages SET is_deleted=1,deleted_at=COALESCE(deleted_at,$4)
                       WHERE account_id=$1 AND chat_id=$2 AND id=$3",
-                    a, c, id, now
+                    a,
+                    c,
+                    id,
+                    Stamp(now)
                 );
             }
             ta_config::DeletionMode::Hard => {
@@ -351,7 +354,7 @@ impl Listener<'_> {
         }
         for (kind, state) in &plan.rows {
             write!(&mut tx,"INSERT INTO message_snapshots(account_id,chat_id,message_id,kind,payload,observed_at,source)
-                     VALUES($1,$2,$3,$4,$5,$6,'listener')",a,c,id,*kind,state.to_string(),Utc::now().naive_utc());
+                     VALUES($1,$2,$3,$4,$5,$6,'listener')",a,c,id,*kind,state.to_string(),Stamp(ta_backup::now()));
         }
         tx.commit().await?;
         Ok(plan.rows.len() as u64)
@@ -381,7 +384,7 @@ impl Listener<'_> {
         let a = self.account_id();
         let c = msg.chat();
         let id = msg.id();
-        let now = Utc::now().naive_utc();
+        let now = ta_backup::now();
         let mut tx = self.writer().await?;
         let prior: Option<Prior> = rows!(
             &mut tx,
@@ -480,7 +483,7 @@ impl Listener<'_> {
                     last_name=COALESCE($8,chats.last_name),is_forum=COALESCE($9,chats.is_forum),
                     updated_at=$10,account_deleted_at=COALESCE(chats.account_deleted_at,$11)",
                 a,c,token,kind,title,name(&identity,"username"),name(&identity,"first_name"),name(&identity,"last_name"),
-                identity["forum"].as_bool().map(i32::from),now,deleted);
+                identity["forum"].as_bool().map(i32::from),Stamp(now),deleted.map(Stamp));
             if !service
                 && let Some(uid) = sender.filter(|s| *s > 0)
                 && !user.is_null()
@@ -490,7 +493,7 @@ impl Listener<'_> {
                     first_name=COALESCE($3,users.first_name),last_name=COALESCE($4,users.last_name),
                     phone=COALESCE($5,users.phone),is_bot=$6,updated_at=$7,account_deleted_at=COALESCE(users.account_deleted_at,$8)",
                     uid,name(&user,"username"),name(&user,"first_name"),name(&user,"last_name"),name(&user,"phone"),
-                    i32::from(user["bot"]==true),now,(user["deleted"]==true).then_some(now));
+                    i32::from(user["bot"]==true),Stamp(now),(user["deleted"]==true).then_some(Stamp(now)));
             }
         }
         let (storage, replaced) = if let Some(file) = file {
@@ -619,7 +622,7 @@ impl Listener<'_> {
         }
         write!(tx,"INSERT INTO message_versions(account_id,chat_id,message_id,text,date,change_hash,captured_at,entities,rich_message,source)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'listener') ON CONFLICT(account_id,change_hash) DO NOTHING",
-            a,c,id,old.as_deref(),Stamp(since),hash,Stamp(Utc::now().naive_utc()),entities,rich);
+            a,c,id,old.as_deref(),Stamp(since),hash,Stamp(ta_backup::now()),entities,rich);
         write!(
             tx,
             "UPDATE messages SET text=$4,edit_date=$5,edit_hide=$6 WHERE account_id=$1 AND chat_id=$2 AND id=$3",
@@ -694,7 +697,7 @@ impl Listener<'_> {
                 } else {
                     stamp.unwrap_or(date)
                 };
-                let now = Utc::now().naive_utc();
+                let now = ta_backup::now();
                 write!(tx,"INSERT INTO media_versions(account_id,chat_id,message_id,media_id,type,telegram_file_id,
                     file_path,file_name,file_size,mime_type,width,height,duration,content_hash,downloaded,download_date,
                     skip_reason,first_seen,date,captured_at,source)
@@ -718,7 +721,7 @@ impl Listener<'_> {
                 storage.push_str(&format!("_v{next}"));
                 write!(tx,"UPDATE media SET id=$3,type=$4,telegram_file_id=$5,file_path=NULL,file_name=NULL,file_size=NULL,
                     mime_type=NULL,width=NULL,height=NULL,duration=NULL,content_hash=NULL,downloaded=0,download_attempts=0,
-                    skip_reason=NULL,download_date=NULL,created_at=$6 WHERE account_id=$1 AND id=$2",a,old,&storage,file.kind,&file.id,now);
+                    skip_reason=NULL,download_date=NULL,created_at=$6 WHERE account_id=$1 AND id=$2",a,old,&storage,file.kind,&file.id,Stamp(now));
             } else {
                 if kind.as_deref() != Some(file.kind) {
                     write!(
@@ -761,13 +764,16 @@ impl Listener<'_> {
             return Ok(None);
         }
         let attr = |k: &str| file.attrs[k].as_i64().and_then(|v| i32::try_from(v).ok());
+        // The message can be deleted while its file downloads. Selecting from
+        // messages then writes nothing, instead of an orphan or a foreign-key error.
         let saved_id: Option<(String,)> = rows!(&mut tx,fetch_optional,"INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,file_path,file_name,
             file_size,mime_type,width,height,duration,content_hash,downloaded,download_date,created_at)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,1,$15,$15)
+            SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,1,$15,$15
+            FROM messages WHERE account_id=$1 AND chat_id=$3 AND id=$4
             ON CONFLICT(account_id,id) DO UPDATE SET type=$5,telegram_file_id=$6,file_path=$7,file_name=$8,file_size=$9,
             mime_type=$10,width=$11,height=$12,duration=$13,content_hash=$14,downloaded=1,download_date=$15,skip_reason=NULL
             WHERE media.chat_id=$3 AND media.message_id=$4 AND (media.telegram_file_id IS NULL OR media.telegram_file_id=$6) AND media.downloaded=0 RETURNING id",
-            a,storage,c,id,file.kind,&file.id,&saved.path,&file.name,saved.bytes,file.attrs["mime_type"].as_str(),attr("width"),attr("height"),attr("duration"),&saved.hash,Stamp(Utc::now().naive_utc()));
+            a,storage,c,id,file.kind,&file.id,&saved.path,&file.name,saved.bytes,file.attrs["mime_type"].as_str(),attr("width"),attr("height"),attr("duration"),&saved.hash,Stamp(ta_backup::now()));
         tx.commit().await?;
         if saved_id.is_none() {
             return Ok(None);

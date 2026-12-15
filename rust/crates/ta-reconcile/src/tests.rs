@@ -348,6 +348,21 @@ async fn replacement_keeps_media_then_hard_delete_cleans_only_target_dependencie
     .unwrap();
     sqlx::query("INSERT INTO metadata(key,value) VALUES ('reaction_observed_us:1:42:1','4'),('reaction_observed_us:2:42:1','5')")
         .execute(&p).await.unwrap();
+    // Message 2's current media reuses message 1's earlier ID and owns the
+    // same transcript key, so deleting message 1 must keep that transcript.
+    sqlx::raw_sql(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,downloaded)
+        VALUES (1,'original',42,2,'photo',0)",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let owned: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM media_transcripts WHERE media_id='original'")
+            .fetch_one(&p)
+            .await
+            .unwrap();
+    assert!(owned > 0);
     s.reply(vec![message(2, "second").into(), empty(1)]);
     s.access.borrow_mut().push_back(Ok(true));
     assert_eq!(
@@ -363,7 +378,13 @@ async fn replacement_keeps_media_then_hard_delete_cleans_only_target_dependencie
         (SELECT COUNT(*) FROM reactions),(SELECT COUNT(*) FROM message_snapshots),(SELECT COUNT(*) FROM media_transcripts),
         (SELECT COUNT(*) FROM media),(SELECT COUNT(*) FROM media_versions),(SELECT COUNT(*) FROM message_versions),
         (SELECT COUNT(*) FROM reaction_history)").fetch_one(&p).await.unwrap();
-    assert_eq!(rows, (5, 2, 1, 1, 1, 0, 0, 0));
+    assert_eq!(rows, (5, 2, 1, 2, 2, 0, 0, 0));
+    let kept: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM media_transcripts WHERE media_id='original'")
+            .fetch_one(&p)
+            .await
+            .unwrap();
+    assert_eq!(kept, owned);
 }
 
 #[tokio::test]

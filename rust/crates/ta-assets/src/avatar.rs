@@ -2,7 +2,6 @@
 //! Small profile photos are shared files. Only the observing account owns the
 //! pointer and history. Absence on a partial or inaccessible peer is unknown.
 use crate::{directory, receive};
-use chrono::Utc;
 use sqlx::Acquire;
 use std::{
     fs, io,
@@ -313,10 +312,14 @@ impl Capture<'_> {
             Database::Sqlite(p) => record!(
                 p.begin_with("BEGIN IMMEDIATE").await?,
                 "",
-                Utc::now().format("%F %T%.6f").to_string()
+                ta_db::Stamp(ta_backup::now())
             ),
             Database::Postgres(p) => {
-                record!(p.begin().await?, " FOR UPDATE", Utc::now().naive_utc())
+                record!(
+                    p.begin().await?,
+                    " FOR UPDATE",
+                    ta_db::Stamp(ta_backup::now())
+                )
             }
         }
     }
