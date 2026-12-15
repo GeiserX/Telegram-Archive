@@ -188,6 +188,8 @@ Each item is fixed or answered before the cut-over. The numbers are stable: revi
 | 23 | When the chat or media lookup or the broadcast fails, the live transcript notification is dropped and not retried. | `telegram_archive/web/main.py:4966-4969` | same as 9.14.2 |
 | 24 | The transcript callback looks up notification targets after the transcript row commits, outside its transaction. If that lookup fails, a retry sends no notification. | `telegram_archive/web/main.py:4948-4952` | same as 9.14.2 |
 | 25 | When the listener completes a cut-off message, it uses the fetched copy only when the edit date matches. 9.14.2 also requires the fetched text to start with the text that arrived. | `telegram_archive/telegram_backup.py:821-824` | **GAP** (after #749) |
+| 26 | An unknown `DB_TYPE` value falls back to SQLite. `config check` warns: `DB_TYPE=<v> is not sqlite or postgresql; using SQLite at <path>`. | `telegram_archive/db/base.py:79-81` (any value other than postgres/postgresql falls through to the SQLite default) | same as 9.14.2 |
+| 27 | `config check` rejects an unparseable `DATABASE_URL` offline, with the same parser the runtime uses (no connection). At runtime an unparseable URL is refused at startup. | `telegram_archive/db/base.py:73-76` (any value accepted), `:135`, `:147` (a bad URL fails only at engine creation) | pending (#775, commands train) |
 
 ## Decisions (2026-12-13)
 
