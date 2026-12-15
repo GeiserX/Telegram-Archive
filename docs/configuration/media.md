@@ -162,20 +162,16 @@ Before 7.11.3, a download could keep a temporary suffix, so a file was saved as 
 
 ### Within a run
 
-The 10.0 backup uses both refresh limits from 9.x. `MEDIA_REFRESH_MAX_ATTEMPTS` limits attempts per file in one run (default `3`, including the first). `MEDIA_REFRESH_TIMEOUT_SECONDS` limits each request for a fresh file reference (default `120` seconds).
-
-Each of these retries counts towards the limit.
+The 10.0 backup makes up to 3 download attempts per file in one run, including the first. It accepts `MEDIA_REFRESH_MAX_ATTEMPTS` and `MEDIA_REFRESH_TIMEOUT_SECONDS` from 9.x but does not use their values yet.
 
 - When Telegram's download link for the file has expired, the backup fetches the message again and retries at once.
-- When Telegram reports that the file is stored elsewhere, the backup fetches the message again and retries after a wait that grows with each try.
-- When a download times out, the backup retries it.
+- Any other failure, such as a timeout or a short file, ends the attempts for that file in this run. The file stays pending for the next run.
 
-Three settings limit the time spent on one file:
+Two settings limit the time spent on one file:
 
 | Variable | Default | Effect |
 |----------|---------|--------|
 | `DOWNLOAD_TIMEOUT_SECONDS` | `3600` | Limit for one download attempt. `0` disables it. |
-| `MEDIA_REFRESH_TIMEOUT_SECONDS` | `120` | Limit for fetching the message again. |
 | `MEDIA_FLOOD_SLEEP_THRESHOLD` | `60` | The backup waits out a FloodWait of up to this many seconds without stopping the transfer. |
 
 Time spent waiting out a FloodWait during a download counts toward `DOWNLOAD_TIMEOUT_SECONDS`. If your account hits FloodWaits often, raise both together.

@@ -30,7 +30,7 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `CHANNELS_INCLUDE_FOLDER_IDS` | empty | backup | list, `_FILE` | <span id="channels_include_folder_ids"></span>Folder-based allow-list for channels. |
 | `CHAT_IDS` | empty | backup | list, `_FILE` | <span id="chat_ids"></span>Whitelist mode: archive only these chats and ignore every other filter, folder filters included. |
 | `CHAT_TYPES` | `private,groups,channels` | backup |  | <span id="chat_types"></span>Types archived: private, groups, channels, bots. An empty value means no types, as in 9.x. |
-| `CHECKPOINT_INTERVAL` | `1` | backup |  | <span id="checkpoint_interval"></span>Save a chat's progress every N batches. |
+| `CHECKPOINT_INTERVAL` | `1` | backup |  | <span id="checkpoint_interval"></span>Accepted for 9.x compatibility. 10.0 ignores it and saves a chat's progress after every batch. |
 | `CORS_ORIGINS` | `*` | viewer |  | <span id="cors_origins"></span>Allowed cross-origin origins. With *, credentials are not allowed. |
 | `DATABASE_TIMEOUT` | `60.0` | backup, viewer |  | <span id="database_timeout"></span>Seconds to wait for SQLite locks or for a schema status check on either database. |
 | `DATABASE_URL` | unset | backup, viewer | secret, `_FILE` | <span id="database_url"></span>Full database connection URL. Overrides DB_TYPE and the POSTGRES_* settings. |
@@ -93,8 +93,8 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `MEDIA_OPEN_CMD` | empty | viewer |  | <span id="media_open_cmd"></span>Shell command behind the master-only Open button. Empty hides the button. |
 | `MEDIA_OPEN_PATH_CMD` | empty | viewer |  | <span id="media_open_path_cmd"></span>Shell command behind the master-only Show in folder button. Empty hides the button. |
 | `MEDIA_PATH` | unset | backup |  | <span id="media_path"></span>Media folder for the media path repair command. Prefer its flag. Unset means BACKUP_PATH/media. |
-| `MEDIA_REFRESH_MAX_ATTEMPTS` | `3` | backup |  | <span id="media_refresh_max_attempts"></span>Attempts per file within one run, the first included. |
-| `MEDIA_REFRESH_TIMEOUT_SECONDS` | `120` | backup |  | <span id="media_refresh_timeout_seconds"></span>Time limit for re-fetching one message to refresh its file reference. |
+| `MEDIA_REFRESH_MAX_ATTEMPTS` | `3` | backup |  | <span id="media_refresh_max_attempts"></span>Accepted for 9.x compatibility. 10.0 ignores it and makes up to 3 download attempts per file within one run. |
+| `MEDIA_REFRESH_TIMEOUT_SECONDS` | `120` | backup |  | <span id="media_refresh_timeout_seconds"></span>Accepted for 9.x compatibility. 10.0 ignores it. |
 | `OIDC_ADMIN_USERS` | empty | viewer | list | <span id="oidc_admin_users"></span>Claim values that get the master role. |
 | `OIDC_CLIENT_ID` | empty | viewer |  | <span id="oidc_client_id"></span>Client id registered for the viewer at the provider. |
 | `OIDC_CLIENT_SECRET` | empty | viewer | secret, `_FILE` | <span id="oidc_client_secret"></span>OIDC client secret. |
