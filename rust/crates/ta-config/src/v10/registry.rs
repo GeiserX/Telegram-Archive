@@ -180,7 +180,7 @@ pub fn docs() -> String {
     );
     section(
         &mut out,
-        "Ignored names",
+        "Ignored names {#removed-settings}",
         "These names are accepted and reported at startup, then ignored. Delete them.",
         SETTINGS.iter().filter(|s| s.ignored),
     );
@@ -202,19 +202,13 @@ fn section<'a>(
     for s in rows {
         // Preserve incoming links to the old settings table and topic headings.
         let name = s.name.replace("<N>", "n").to_ascii_lowercase();
-        let extra = match s.name {
-            "GLOBAL_INCLUDE_CHAT_IDS" => "include_chat_ids",
-            "GLOBAL_INCLUDE_FOLDER_IDS" => "include_folder_ids",
-            "GLOBAL_EXCLUDE_CHAT_IDS" => "exclude_chat_ids",
-            "TELEGRAM_PROXY_TYPE" => "proxy",
-            "DOWNLOAD_MEDIA" => "media",
-            "TRANSCRIPTION_ENABLED" => "transcription",
-            _ => "",
-        };
         let anchor = |id: &str| format!("<span id=\"{id}\"></span>");
         let mut anchors = anchor(&name);
-        if !extra.is_empty() {
-            anchors.push_str(&anchor(extra));
+        for id in old_ids(s.name) {
+            anchors.push_str(&anchor(id));
+        }
+        if Some(s.name) == first_account_filter() {
+            anchors.push_str(&anchor("tg_account_n_filter"));
         }
         let _ = writeln!(
             out,
@@ -226,6 +220,45 @@ fn section<'a>(
             cell(s.description),
         );
     }
+}
+
+/// Ids of the 9.x page that now live on this row: the renamed settings and
+/// the topic sections, each on the first row its section had.
+fn old_ids(name: &str) -> &'static [&'static str] {
+    match name {
+        "GLOBAL_INCLUDE_CHAT_IDS" => &["include_chat_ids"],
+        "GLOBAL_INCLUDE_FOLDER_IDS" => &["include_folder_ids"],
+        "GLOBAL_EXCLUDE_CHAT_IDS" => &["exclude_chat_ids"],
+        "DB_PATH" => &["database_path", "database_dir"],
+        "TELEGRAM_API_ID" => &["telegram-credentials"],
+        "TG_ACCOUNT_<N>_API_ID" => &["multiple-accounts"],
+        "TELEGRAM_PROXY_TYPE" => &["proxy"],
+        "SCHEDULE" => &["schedule-and-paths"],
+        "CHAT_IDS" => &["chat-filters"],
+        "DOWNLOAD_MEDIA" => &["media"],
+        "BATCH_SIZE" => &["backup-tuning"],
+        "ENABLE_LISTENER" => &["listener"],
+        "EVENT_WEBHOOK_ENABLED" => &["event-webhook"],
+        "TRANSCRIPTION_ENABLED" => &["transcription"],
+        "DATABASE_URL" => &["database"],
+        "INTERNAL_PUSH_SECRET" => &["realtime"],
+        "VIEWER_USERNAME" => &["viewer-access"],
+        "VIEWER_TIMEZONE" => &["viewer-display"],
+        "PUSH_NOTIFICATIONS" => &["notifications"],
+        "LOG_LEVEL" => &["logging"],
+        "HEARTBEAT_FILE" => &["health-and-image"],
+        "TELEGRAM_PHONE_CODE_HASH" => &["scripts-only"],
+        _ => &[],
+    }
+}
+
+/// The 9.x page linked all per-account filters to one id. It sits on the
+/// first per-account filter row.
+fn first_account_filter() -> Option<&'static str> {
+    ACCOUNT_SETTINGS.iter().map(|s| s.name).find(|name| {
+        name.strip_prefix(ACCOUNT_TEMPLATE)
+            .is_some_and(|field| crate::filters::FILTER_NAMES.contains(&field))
+    })
 }
 
 fn default_text(s: &Setting) -> String {

@@ -474,3 +474,59 @@ fn docs_never_print_secret_values() {
         assert!(matches!(default, "unset" | "empty"), "{line}");
     }
 }
+
+#[test]
+fn docs_keep_the_ids_the_9x_page_had() {
+    let page = docs();
+    let ids = [
+        "telegram-credentials",
+        "multiple-accounts",
+        "proxy",
+        "schedule-and-paths",
+        "chat-filters",
+        "media",
+        "backup-tuning",
+        "listener",
+        "event-webhook",
+        "transcription",
+        "database",
+        "realtime",
+        "viewer-access",
+        "viewer-display",
+        "notifications",
+        "logging",
+        "health-and-image",
+        "scripts-only",
+        "database_path",
+        "database_dir",
+        "tg_account_n_filter",
+        "include_chat_ids",
+        "include_folder_ids",
+        "exclude_chat_ids",
+    ];
+    for id in ids {
+        assert_eq!(
+            page.matches(&format!("<span id=\"{id}\"></span>")).count(),
+            1,
+            "{id}"
+        );
+    }
+    assert!(page.contains("\n## Ignored names {#removed-settings}\n"));
+    assert!(page.contains("\n## How settings are read\n"));
+}
+
+#[test]
+fn the_reference_page_is_the_generated_one() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../docs/reference/environment-variables.md");
+    if std::env::var_os("TA_BLESS_DOCS").is_some() {
+        std::fs::write(&path, docs()).unwrap();
+    }
+    let page = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(
+        page == docs(),
+        "docs/reference/environment-variables.md is stale. Run: TA_BLESS_DOCS=1 cargo test -p ta-config --lib the_reference_page_is_the_generated_one"
+    );
+}
