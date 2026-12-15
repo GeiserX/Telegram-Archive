@@ -109,19 +109,49 @@ impl Previews {
             return Ok(None);
         };
         let now = ta_db::Stamp(ta_backup::now());
-        let written = with_pool!(db,p,sqlx::query(
-            "INSERT INTO media(account_id,chat_id,message_id,id,type,file_name,file_path,file_size,mime_type,width,height,downloaded,download_date,created_at)
+        // PostgreSQL checks the payload against the statement's snapshot.
+        // Lock the message so an edit committed meanwhile is seen first.
+        macro_rules! publish {
+            ($lock:literal) => {
+                concat!("INSERT INTO media(account_id,chat_id,message_id,id,type,file_name,file_path,file_size,mime_type,width,height,downloaded,download_date,created_at)
              SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1,$12,$12
              FROM messages m WHERE account_id=$1 AND chat_id=$2 AND id=$3 AND raw_data=$13
              AND (EXISTS (SELECT 1 FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND id=$14)
-                  OR ($14 IS NULL AND NOT EXISTS (SELECT 1 FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3)))
+                  OR ($14 IS NULL AND NOT EXISTS (SELECT 1 FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3)))",
+             $lock, "
              ON CONFLICT(account_id,id) DO UPDATE SET file_name=$6,file_path=$7,file_size=$8,mime_type=$9,width=$10,height=$11,
                 downloaded=1,download_date=$12,skip_reason=NULL,content_hash=NULL
              WHERE media.chat_id=$2 AND media.message_id=$3 AND media.type=$5 AND media.id=$14
                AND NULLIF(media.telegram_file_id,'') IS NULL AND COALESCE(media.file_name,'')=COALESCE($15,'')")
-            .bind(account).bind(chat).bind(id).bind(&key).bind(kind).bind(&image.name).bind(path).bind(image.size).bind(image.mime)
-            .bind(WIDTH*SCALE).bind(HEIGHT*SCALE).bind(now).bind(&raw).bind(&storage).bind(&name)
-            .execute(p).await?.rows_affected());
+            };
+        }
+        let sql = match db {
+            Database::Sqlite(_) => publish!(""),
+            Database::Postgres(_) => publish!(" FOR UPDATE OF m"),
+        };
+        let written = with_pool!(
+            db,
+            p,
+            sqlx::query(sql)
+                .bind(account)
+                .bind(chat)
+                .bind(id)
+                .bind(&key)
+                .bind(kind)
+                .bind(&image.name)
+                .bind(path)
+                .bind(image.size)
+                .bind(image.mime)
+                .bind(WIDTH * SCALE)
+                .bind(HEIGHT * SCALE)
+                .bind(now)
+                .bind(&raw)
+                .bind(&storage)
+                .bind(&name)
+                .execute(p)
+                .await?
+                .rows_affected()
+        );
         Ok((written==1).then(||json!({"id":key,"type":kind,"file_name":image.name,"file_path":path,"file_size":image.size,
             "mime_type":image.mime,"width":WIDTH*SCALE,"height":HEIGHT*SCALE,"downloaded":true})))
     }
