@@ -15,6 +15,15 @@
   `drumsergio/telegram-archive:9` and `drumsergio/telegram-archive-viewer:9`.
   Verify the new Overview links when Pages goes live in step 3.
 
+- [ ] **Lead** checks that every row of `docs/rust-rewrite/9x-port-ledger.md`
+  (rows 1-25 today) is carried or fixed on the release head. A row that is
+  neither blocks the release.
+- [ ] **Lead** checks, once `rust/v10-switch` and `rust/batch-5-next` have
+  joined, that the upgrading link from #790 resolves. It points to the
+  `upgrading-to-100` anchor on the upgrade page from #798, which lands in #821.
+  #790 reaches `rust/batch-5-next` only after #821 reaches `rust/v10-switch`,
+  so the link works only after the two branches join.
+
 ## Release day
 
 Complete these steps in order. **Stop if the previous step or any check failed.**
