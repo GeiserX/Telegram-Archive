@@ -2,8 +2,7 @@
 //! The retry queue is the archive itself. No transaction spans an RPC, and
 //! nothing is charged until a lookup is definitive or a transfer has failed.
 use super::{
-    Account, AccountScopedConfig, BTreeMap, Database, Error, Ids, PeerId, Reader, Source, e, rows,
-    t,
+    AccountScopedConfig, BTreeMap, Database, Error, Ids, PeerId, Reader, Source, e, rows, t,
 };
 use chrono::{DateTime, NaiveDateTime};
 use serde_json::{Value, json};
@@ -13,7 +12,7 @@ use ta_backup::Error as ArchiveError;
 use ta_capture::{Attachment, CaptureError};
 use ta_config::{Config, MediaConfig};
 use ta_media::download::{self, DeclaredSize, DownloadOutcome, StoredFile};
-use ta_telegram::{Download, DownloadOptions, FileOutcome, Options, Parallel, Retry};
+use ta_telegram::{Download, DownloadOptions, FileOutcome, Options, Parallel};
 use tokio::sync::oneshot;
 
 #[cfg(test)]
@@ -939,25 +938,19 @@ impl Pass<'_> {
 
 pub(super) async fn run(
     db: &Database,
-    client: &Account,
+    reader: &Reader<'_>,
     cfg: &Config,
     index: usize,
     account: i32,
     skip: &Ids,
 ) -> Result<usize, CaptureError> {
-    let source = client.backup().with_retry(Retry {
-        retries: 3,
-        max_wait: Duration::from_secs(cfg.media.media_flood_sleep_threshold.max(0) as u64),
-        ..Retry::from_env()
-    });
-    let reader = Reader::new(source, cfg.whitelist_resolve_dialog_limit);
     let pass = Pass {
         db,
         account,
         cfg,
         skip,
     };
-    let r = pass.drain(&reader, index).await?;
+    let r = pass.drain(reader, index).await?;
     if r.oversize + r.filtered + r.cleared > 0 {
         ta_say::err!(
             "Media skip reasons changed: {} oversize, {} filtered, {} cleared.",
