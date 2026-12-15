@@ -168,13 +168,15 @@ impl Report {
                         ));
                     }
                 }
-                "VIEWER_PORT" if !matches!(clean.parse::<u16>(), Ok(1..)) => self
-                    .errors
-                    .push("VIEWER_PORT must be an integer from 1 to 65535.".into()),
+                // A blank number means unset, as for DATABASE_TIMEOUT.
+                "VIEWER_PORT" if !clean.is_empty() && !matches!(clean.parse::<u16>(), Ok(1..)) => {
+                    self.errors
+                        .push("VIEWER_PORT must be an integer from 1 to 65535.".into())
+                }
                 "AUTH_SESSION_DAYS"
                 | "MAX_WS_CONNECTIONS"
                 | "MAX_WS_SUBSCRIPTIONS_PER_CONNECTION"
-                    if clean.parse::<u32>().is_err() =>
+                    if !clean.is_empty() && clean.parse::<u32>().is_err() =>
                 {
                     self.errors
                         .push(format!("{name} must be a nonnegative integer."))
@@ -376,7 +378,7 @@ impl Report {
             && self
                 .values
                 .get("POSTGRES_PORT")
-                .is_some_and(|v| !matches!(v.parse::<u16>(), Ok(1..)))
+                .is_some_and(|v| !v.trim().is_empty() && !matches!(v.parse::<u16>(), Ok(1..)))
         {
             self.errors
                 .push("POSTGRES_PORT must be an integer from 1 to 65535.".into());

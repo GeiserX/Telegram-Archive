@@ -30,7 +30,10 @@ pub(crate) fn archive_url(file: &Path, get: impl Fn(&str) -> Option<String>) -> 
         } else {
             url.set_host(Some(&host)).map_err(|_| Error::InvalidUrl)?;
         }
-        let port = setting("POSTGRES_PORT", "5432")
+        // A blank port means unset, as everywhere else in the configuration.
+        let port = get("POSTGRES_PORT")
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "5432".to_owned())
             .parse()
             .map_err(|_| Error::InvalidUrl)?;
         url.set_port(Some(port)).map_err(|_| Error::InvalidUrl)?;
@@ -107,6 +110,19 @@ mod tests {
         assert_eq!(parsed.path(), "/notes%2F2020");
         assert_eq!(parsed.username(), "a%40b");
         assert_eq!(parsed.password(), Some("a%2Fb%23c%3F"));
+    }
+
+    #[test]
+    fn a_blank_postgres_port_means_the_default() {
+        for blank in ["", " "] {
+            let url = archive_url(Path::new("unused"), |key| match key {
+                "DB_TYPE" => Some("postgresql".to_owned()),
+                "POSTGRES_PORT" => Some(blank.to_owned()),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(Url::parse(&url).unwrap().port(), Some(5432), "{blank:?}");
+        }
     }
 
     /// Windows paths only mean what they say on Windows; elsewhere they are

@@ -47,7 +47,9 @@ impl ViewerConfig {
                 .into(),
             stats_calculation_hour: match integer(
                 "STATS_CALCULATION_HOUR",
-                env.get("STATS_CALCULATION_HOUR").unwrap_or("3"),
+                env.get("STATS_CALCULATION_HOUR")
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or("3"),
             ) {
                 Ok(v @ 0..=23) => v as u8,
                 _ => {

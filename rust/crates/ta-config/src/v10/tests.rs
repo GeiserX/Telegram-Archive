@@ -804,3 +804,38 @@ fn an_orphan_account_override_does_not_hide_the_other_accounts_errors() {
         );
     }
 }
+
+#[test]
+fn a_blank_number_means_unset() {
+    let names = [
+        "VIEWER_PORT",
+        "AUTH_SESSION_DAYS",
+        "MAX_WS_CONNECTIONS",
+        "MAX_WS_SUBSCRIPTIONS_PER_CONNECTION",
+        "STATS_CALCULATION_HOUR",
+        "POSTGRES_PORT",
+    ];
+    for blank in ["", " "] {
+        let mut items: Vec<(&str, &str)> = names.iter().map(|&n| (n, blank)).collect();
+        items.push(("DB_TYPE", "postgresql"));
+        for role in [Role::Backup, Role::Viewer] {
+            let loaded = read(role, &items);
+            assert_eq!(loaded.report.errors, Vec::<String>::new(), "{blank:?}");
+            let named: Vec<&String> = loaded
+                .report
+                .warnings
+                .iter()
+                .filter(|w| names.iter().any(|n| w.contains(n)))
+                .collect();
+            assert!(named.is_empty(), "{blank:?}: {named:?}");
+            let config = loaded.config().unwrap();
+            assert_eq!(config.viewer.stats_calculation_hour, 3);
+        }
+    }
+    // Control: a non-blank bad value is still refused.
+    let loaded = read(Role::Viewer, &[("MAX_WS_CONNECTIONS", "x")]);
+    assert_eq!(
+        loaded.report.errors,
+        ["MAX_WS_CONNECTIONS must be a nonnegative integer."]
+    );
+}
