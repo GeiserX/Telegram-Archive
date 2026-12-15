@@ -92,7 +92,8 @@ pub async fn sweep(
         index,
         &config.account.label,
     )
-    .await?;
+    .await?
+    .deduplicate_media(config.base.deduplicate_media);
     let store = Store {
         db,
         account: archive.account_id(),
