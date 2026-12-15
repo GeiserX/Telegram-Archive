@@ -327,3 +327,29 @@ async fn failed_checkpoint_drains_and_replay_does_not_duplicate_history_or_frame
     assert_eq!(staged(&pool).await, 0);
     assert!(rx.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn failed_checkpoint_error_survives_a_failed_final_drain() {
+    let cfg = config(&[("REACTION_DEBOUNCE_SECONDS", "3600")]);
+    let (mut listener, pool) = setup(&cfg).await;
+    listener
+        .apply(&mut Offline, &batch(vec![new(msg(7, 2, "same"))]))
+        .await
+        .unwrap();
+    let idle = Notify::new();
+    let mut live = Live::new(&idle, [batch(vec![react(4, false)])]);
+    live.feed.fail_ack = true;
+    sqlx::query("CREATE TRIGGER fail_history BEFORE INSERT ON reaction_history BEGIN SELECT RAISE(ABORT,'drain'); END")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let error = listener
+        .drive(&mut live, &mut Offline, pending())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ta_listener::Error::Telegram(_)),
+        "{error:?}"
+    );
+    assert_eq!(staged(&pool).await, 1);
+}
