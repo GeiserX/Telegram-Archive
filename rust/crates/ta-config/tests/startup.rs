@@ -191,6 +191,96 @@ ignored invalid line
 }
 
 #[test]
+fn an_installed_capture_snapshot_still_prepares_storage() {
+    // A subprocess, because the snapshot is installed once per process.
+    if let Some(root) = std::env::var_os("TA_CONFIG_INSTALL_CHILD") {
+        let archive = Path::new(&root).join("data/archive");
+        let values = [(
+            "BACKUP_PATH".to_owned(),
+            archive.to_str().unwrap().to_owned(),
+        )];
+        ta_config::v10::Loaded::read(ta_config::v10::Role::Backup, values.into(), None, true)
+            .install()
+            .unwrap();
+        // The viewer prepares only the storage its database needs.
+        Config::viewer_from_env().unwrap();
+        assert!(!archive.exists());
+        let c = Config::from_env().unwrap();
+        assert!(c.backup_path.is_dir() && c.session_dir.is_dir());
+        assert!(c.database_path.parent().unwrap().is_dir());
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env("TA_CONFIG_INSTALL_CHILD", root.path())
+        .args([
+            "--exact",
+            "an_installed_capture_snapshot_still_prepares_storage",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn a_native_env_only_setup_passes_strict_without_the_dotenv_hint() {
+    // A child in an empty directory, with the binary outside any checkout, so
+    // neither a developer's .env nor a 9.x checkout around it is found.
+    if std::env::var_os("TA_CONFIG_NATIVE_CHILD").is_some() {
+        assert!(!Path::new(".env").exists());
+        let native = |items: &[(&str, &str)]| {
+            ta_config::v10::Loaded::read(
+                ta_config::v10::Role::Backup,
+                items.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+                None,
+                false,
+            )
+        };
+        let hint = |loaded: &ta_config::v10::Loaded| {
+            loaded
+                .report
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("No local .env found"))
+        };
+        let loaded = native(&[("CHAT_IDS", "1"), ("BATCH_SIZE", "7")]);
+        assert!(!hint(&loaded), "{:?}", loaded.report.warnings);
+        let (mut out, mut err) = (vec![], vec![]);
+        let args = ["check".to_owned(), "--strict".to_owned()];
+        assert_eq!(
+            ta_config::v10::commands::run(&args, &loaded.report, &mut out, &mut err),
+            0,
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(hint(&native(&[])));
+        assert!(hint(&native(&[("PATH", "/usr/bin")])));
+        assert!(hint(&native(&[
+            ("INCLUDE_CHAT_IDS", "1"),
+            ("BATCH_SIZE", "7")
+        ])));
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let executable = root.path().join("synthetic-native-test");
+    copy_outside_this_process(&std::env::current_exe().unwrap(), &executable);
+    let status = Command::new(executable)
+        .current_dir(&work)
+        .env_clear()
+        .env("TA_CONFIG_NATIVE_CHILD", "1")
+        .args([
+            "--exact",
+            "a_native_env_only_setup_passes_strict_without_the_dotenv_hint",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
 fn strict_bool_vocabulary_and_bounded_numeric_parsing() {
     for (value, expected) in [
         ("1", true),

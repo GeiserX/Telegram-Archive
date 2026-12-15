@@ -57,7 +57,13 @@ impl Endpoint {
             if let Some(proxy) = setting(name).or_else(|| setting("ALL_PROXY")) {
                 let proxy = reqwest::Proxy::all(proxy)
                     .map_err(|_| ConfigError::HttpEndpoint)?
-                    .no_proxy(reqwest::NoProxy::from_env());
+                    .no_proxy(
+                        // The same order as reqwest's NoProxy::from_env.
+                        ta_config::environment::var("NO_PROXY")
+                            .or_else(|_| ta_config::environment::var("no_proxy"))
+                            .ok()
+                            .and_then(|s| reqwest::NoProxy::from_string(&s)),
+                    );
                 builder = builder.proxy(proxy);
             }
             if url.scheme() == "https"

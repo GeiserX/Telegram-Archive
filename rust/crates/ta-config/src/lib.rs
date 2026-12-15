@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod accounts;
+pub mod cron;
 /// Numeric syntax shared with the command line.
 pub mod decimal;
 mod env;
@@ -264,6 +265,7 @@ impl Config {
     /// from the working directory once and create storage directories.
     pub fn from_env() -> Result<Self> {
         if let Some(config) = v10::startup().and_then(v10::Loaded::config) {
+            config.ensure_directories()?;
             return Ok(config.clone());
         }
         let (env, warnings) = Env::process()?;
