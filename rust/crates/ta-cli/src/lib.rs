@@ -38,7 +38,7 @@ impl Handlers for Commands {
         // migrate runs with the backup's settings against the same database,
         // so it publishes the identity marker as the backup does. Otherwise a
         // viewer started before the first backup cannot verify the database.
-        let root = std::path::absolute(env.get("BACKUP_PATH").unwrap_or("/data/backups"))
+        let root = ta_config::backup_path(env.get("BACKUP_PATH"))
             .map_err(|_| Failure::failed("Invalid BACKUP_PATH."))?;
         with_db(env, async |db| {
             let migrated = db.migrate_report().await.map_err(db_error)?;

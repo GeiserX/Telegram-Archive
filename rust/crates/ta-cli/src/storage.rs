@@ -50,13 +50,15 @@ impl Target {
             return Ok(Self::Url(url.into()));
         }
         const FILE: &str = "telegram_backup.db";
-        let file = value("DATABASE_PATH")
+        let Some(file) = value("DATABASE_PATH")
             .map(PathBuf::from)
             .or_else(|| value("DATABASE_DIR").map(|d| PathBuf::from(d).join(FILE)))
             .or_else(|| value("DB_PATH").map(PathBuf::from))
-            .unwrap_or_else(|| {
-                PathBuf::from(env.get("BACKUP_PATH").unwrap_or("/data/backups")).join(FILE)
-            });
+        else {
+            let root = ta_config::backup_path(env.get("BACKUP_PATH"))
+                .map_err(|_| Failure::failed("Invalid BACKUP_PATH."))?;
+            return Ok(Self::File(root.join(FILE)));
+        };
         Ok(Self::File(std::path::absolute(file)?))
     }
 

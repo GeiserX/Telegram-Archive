@@ -235,17 +235,13 @@ pub(crate) fn store_name_problem(joined: &str, windows: bool) -> Option<&'static
     None
 }
 
-fn backup_path(env: &Env) -> Result<PathBuf> {
-    absolute(env.get("BACKUP_PATH").unwrap_or("/data/backups"))
-}
-
 /// The session folder and the single-account SESSION_NAME, as [`Config`]
 /// reads them.
 pub(crate) fn session_location(env: &Env) -> Result<(PathBuf, String)> {
     let dir = match env.get("SESSION_DIR") {
         Some(v) => absolute(v)?,
         None => absolute(
-            backup_path(env)?
+            backup_path(env.get("BACKUP_PATH"))?
                 .parent()
                 .unwrap_or(Path::new(""))
                 .join("session"),
@@ -406,7 +402,7 @@ impl Config {
             "" => None,
             v => Some(integer("TELEGRAM_API_ID", v)?),
         };
-        let backup_path = backup_path(env)?;
+        let backup_path = backup_path(env.get("BACKUP_PATH"))?;
         let media = MediaConfig::parse(env, &mut warnings)?;
         let batch_size = env.int("BATCH_SIZE", 100)?;
         let checkpoint_interval = env.int("CHECKPOINT_INTERVAL", 1)?.max(1);

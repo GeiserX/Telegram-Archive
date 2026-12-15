@@ -80,6 +80,28 @@ async fn a_migrated_archive_is_verified_before_the_first_backup() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn migration_normalizes_the_marker_root_like_the_viewer() {
+    let f = Fixture::new();
+    let root = f.0.path();
+    fs::create_dir_all(root.join("target/child")).unwrap();
+    std::os::unix::fs::symlink("target/child", root.join("link")).unwrap();
+    invoke(
+        f.base_command()
+            .env("BACKUP_PATH", "link/../backups")
+            .arg("migrate"),
+        0,
+    );
+    let backups = root.join("backups");
+    assert_eq!(
+        viewer_check(&[("BACKUP_PATH", backups.to_str().unwrap())]),
+        Some(true)
+    );
+    assert!(backups.join("telegram_backup.db").is_file());
+    assert!(!root.join("target/backups").exists());
+}
+
 #[tokio::test]
 #[ignore = "requires the PostgreSQL cluster from ci/integration.sh"]
 async fn a_migrated_postgres_archive_is_verified_before_the_first_backup() {
