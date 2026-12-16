@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import importlib.util
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,6 +45,17 @@ class ReleaseNotes(unittest.TestCase):
         for tag in ("v10.0.0", "v10.0.0-rc.1"):
             self.assertEqual(
                 release_notes.notes(tag, self.root), self.entry.split("\n\n", 1)[1].replace("v10.0.0", tag)
+            )
+
+    def test_committed_upgrade_link_is_pinned_to_the_release_tag(self):
+        docs = ROOT / "docs"
+        shutil.copyfile(docs / "CHANGELOG.md", self.log)
+        shutil.copyfile(docs / "operations/upgrading.md", self.guide)
+        for tag in ("v10.0.0", "v10.0.0-rc.1"):
+            self.assertEqual(
+                release_notes.notes(tag, self.root).splitlines()[0],
+                f"[Upgrade to 10.0](https://github.com/GeiserX/Archive-TG/blob/{tag}/"
+                "docs/operations/upgrading.md#upgrading-to-100)",
             )
 
     def test_refuse_mismatches(self):
