@@ -126,8 +126,12 @@ a live scheduler or establish full archive parity.
 
 Select `main` and enable **publish** to transfer the tested images to the publish
 job. The run title records the candidate version and source branch. That job uses the existing `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`
-secrets to push and read back both multi-platform manifests. The only
-registry destinations are `drumsergio/archive-tg:vX.Y.Z-rc.N` and
-`drumsergio/archive-tg-viewer:vX.Y.Z-rc.N`. The two pushes are separate.
-If one fails, verify both repositories before using either image. The
-workflow leaves stable, `latest` and `dev` tags alone.
+secrets to push and read back both multi-platform manifests. For a 10.x
+candidate, it pushes each image with the `vX.Y.Z-rc.N` tag and copies the
+same digest to its old name.
+
+- Backup: `drumsergio/archive-tg` and `drumsergio/telegram-archive`
+- Viewer: `drumsergio/archive-tg-viewer` and `drumsergio/telegram-archive-viewer`
+
+If any push or copy fails, verify all four repositories before using either
+image. The workflow leaves stable, `latest` and `dev` tags alone.
