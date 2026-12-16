@@ -63,8 +63,10 @@ pub trait Handlers {
     async fn migration_status(&mut self, _env: &Environment) -> Result<String> {
         unavailable()
     }
-    /// Upgrade the database selected by the supplied environment.
-    async fn migrate(&mut self, _env: &Environment) -> Result {
+    /// Upgrade the database selected by the supplied environment. Returns
+    /// warnings for the operator, such as optional work a read-only archive
+    /// could not take.
+    async fn migrate(&mut self, _env: &Environment) -> Result<Vec<String>> {
         unavailable()
     }
     /// Commit the cursor reset and return the number of matching chat rows.

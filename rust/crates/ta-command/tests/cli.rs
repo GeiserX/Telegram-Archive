@@ -10,6 +10,7 @@ struct Recorder {
     calls: Vec<String>,
     unhealthy: bool,
     rows: u64,
+    migrate_warnings: Vec<String>,
     flood: Option<u64>,
 }
 
@@ -28,11 +29,12 @@ impl Handlers for Recorder {
         ))?;
         Ok("Database schema revision: 001".into())
     }
-    async fn migrate(&mut self, env: &Environment) -> HandlerResult {
+    async fn migrate(&mut self, env: &Environment) -> HandlerResult<Vec<String>> {
         self.record(format!(
             "migrate {}",
             env.get("DATABASE_PATH").unwrap_or("default")
-        ))
+        ))?;
+        Ok(self.migrate_warnings.clone())
     }
     async fn reset_chat_sync_cursor(&mut self, env: &Environment, id: i64) -> HandlerResult<u64> {
         for key in ["DOWNLOAD_MEDIA", "SYNC_DELETIONS_EDITS", "VERIFY_MEDIA"] {
@@ -889,6 +891,21 @@ fn failed_dotenv_discovery_is_retried() {
             "migrate /synthetic/one.sqlite"
         ]
     );
+}
+
+// A read-only archive at the head migrates without its optional indexes and
+// says so on stderr, while stdout keeps its one line.
+#[test]
+fn migrate_writes_its_warnings_to_stderr() {
+    let mut f = Fixture::new(&[]);
+    let warning = "read-only archive: skipping 4 optional indexes; queries on the change feed will be slower (a, b, c, d)";
+    f.handler.migrate_warnings = vec![warning.into()];
+    let (out, err) = f.expect(BIN, &["migrate"], 0);
+    assert_eq!(out, "Database schema is up to date.\n");
+    assert_eq!(err.matches(warning).count(), 1, "{err}");
+    f.handler.migrate_warnings.clear();
+    let (_, err) = f.expect(BIN, &["migrate"], 0);
+    assert!(!err.contains("read-only archive"), "{err}");
 }
 
 // Review 4898419348 and 6312756210 (environment.rs:117): an `=` in a comment
