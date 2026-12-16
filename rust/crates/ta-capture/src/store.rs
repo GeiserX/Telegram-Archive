@@ -131,7 +131,7 @@ impl Store {
         let private = d.category() == "private";
         let known = details.is_some();
         let (description, count) = details.unwrap_or_default();
-        let deleted = d.deleted.then(ta_backup::now);
+        let deleted = d.deleted.then(|| ta_clock::now().naive_utc());
         let preserve = private
             && (d.deleted
                 || (d.name.is_empty()

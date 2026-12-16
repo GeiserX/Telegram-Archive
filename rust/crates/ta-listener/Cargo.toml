@@ -19,6 +19,7 @@ serde_json = "1"
 sha2 = "0.10"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "chrono"] }
 ta-backup = { path = "../ta-backup" }
+ta-clock = { path = "../ta-clock" }
 ta-config = { path = "../ta-config" }
 ta-db = { path = "../ta-db" }
 ta-jobs = { path = "../ta-jobs" }
@@ -30,7 +31,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time", "fs"] }
 
 [dev-dependencies]
-ta-backup = { path = "../ta-backup", features = ["test-clock"] }
+ta-clock = { path = "../ta-clock", features = ["test-clock"] }
 grammers-session = { version = "0.12", default-features = false }
 tokio = { version = "1", features = ["test-util"] }
 wiremock = "0.6"
