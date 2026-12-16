@@ -28,6 +28,10 @@ touch "$socket/media-fixture"
 export TA_MEDIA_TEST_SOCKET="$socket"
 createdb jobs_test
 export TA_JOBS_TEST_SOCKET="$socket"
+createdb events_test
+export TA_EVENTS_TEST_SOCKET="$socket"
+createdb admin_test
+export TA_ADMIN_TEST_SOCKET="$socket"
 createdb listener_restart
 createdb listener_charges
 createdb listener_concurrent

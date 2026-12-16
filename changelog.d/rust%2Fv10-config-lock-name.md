@@ -1,0 +1,1 @@
+- Refuse a `SESSION_NAME` that would put the login store on the session lock file `.tg-archive.lock`.

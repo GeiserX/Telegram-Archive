@@ -133,7 +133,7 @@ pub trait PushStore: Send {
 }
 
 macro_rules! push_store {
-    ($connection:ty, $lock:expr) => {
+    ($connection:ty, $lock:expr, $row_lock:literal) => {
         impl PushStore for $connection {
             fn claims<'a>(
                 &'a mut self,
@@ -215,7 +215,8 @@ macro_rules! push_store {
                     sqlx::query_scalar(concat!(
                         "SELECT ",
                         share_name!(),
-                        " FROM viewer_tokens WHERE id = $1"
+                        " FROM viewer_tokens WHERE id = $1",
+                        $row_lock
                     ))
                     .bind(id)
                     .fetch_optional(&mut *self)
@@ -228,11 +229,14 @@ macro_rules! push_store {
 
 // SQLite has one writer, and a transaction that read before another
 // committed cannot write after it. PostgreSQL serializes the changes of one
-// name with a transaction-scoped lock instead.
-push_store!(SqliteConnection, None::<&'static str>);
+// name with a transaction-scoped lock instead, and locks the token row when
+// reading its current name so a concurrent rename cannot slip between read
+// and update or delete.
+push_store!(SqliteConnection, None::<&'static str>, "");
 push_store!(
     PgConnection,
-    Some("SELECT pg_advisory_xact_lock(1182, hashtext($1))")
+    Some("SELECT pg_advisory_xact_lock(1182, hashtext($1))"),
+    " FOR UPDATE"
 );
 
 /// Decide who owns the push channels stored under `name`. `configured` holds
