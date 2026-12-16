@@ -173,7 +173,13 @@ async fn gap_transfer(
 ) -> Result<()> {
     transport::transfer(source, peer, message, file, path, config, None)
         .await
-        .map_err(|_| Error::Client)
+        .map_err(|err| match err {
+            // As in the sweep: the session is rejected, so the fill ends.
+            ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
+                Error::Unauthorized
+            }
+            _ => Error::Client,
+        })
 }
 
 struct History {
@@ -283,9 +289,7 @@ impl<'a, S: Source> TelegramClient<'a, S> {
         {
             return Err(error);
         }
-        if let Err(Error::Interrupted) = result
-            && matches!(self.failure, Some(CaptureError::Unauthorized))
-        {
+        if let Err(Error::Unauthorized) = result {
             return Err(CaptureError::Unauthorized);
         }
         result?;
@@ -705,11 +709,10 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             // attempts, as 9.x retries it in one loop, so it fails here like
             // any other transfer.
             ta_telegram::Error::Stopped => Error::Interrupted,
-            // An auth failure cannot be fixed by another file attempt. End the
-            // sweep before the batch commits and report it from capture().
-            err @ (ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired) => {
-                self.failure = Some(err.into());
-                Error::Interrupted
+            // An auth failure cannot be fixed by another file attempt. It ends
+            // the sweep before the batch commits.
+            ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
+                Error::Unauthorized
             }
             err => failed(&mut self.failure, err),
         })?;
