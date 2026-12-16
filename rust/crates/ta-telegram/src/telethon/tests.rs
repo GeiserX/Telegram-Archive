@@ -2980,6 +2980,10 @@ async fn firststart81_the_lock_is_held_across_the_live_file_and_its_backups() {
     );
 }
 
+// Unix limits each name to 255 bytes. On Windows the 260-character path
+// limit comes first, so the fixture cannot create its own file. 9.14.2 on
+// Windows meets the same path limit.
+#[cfg(unix)]
 #[tokio::test]
 async fn firststart81_a_name_too_long_only_for_the_backups_still_imports_the_live_file() {
     let root = tempfile::tempdir().unwrap();
