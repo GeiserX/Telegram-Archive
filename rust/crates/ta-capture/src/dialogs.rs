@@ -698,7 +698,7 @@ async fn direct(
     let mut budget = usize::MAX;
     for chunk in refs.chunks(100) {
         for e::messages::PeerDialogs::Dialogs(r) in
-            split(chunk, async |c| source.peer_dialogs(c).await).await?
+            split(chunk, |c| async move { source.peer_dialogs(c).await }).await?
         {
             catalog.collect(
                 DialogPage {
@@ -718,10 +718,15 @@ async fn direct(
 
 // One inaccessible peer fails its whole chunk. Ask for each peer alone then,
 // as `retry` does, so only the failing peer is skipped.
-async fn split<T, R>(
-    chunk: &[T],
-    mut fetch: impl AsyncFnMut(&[T]) -> ta_telegram::Result<R>,
-) -> ta_telegram::Result<Vec<R>> {
+// `fetch` is a plain closure over one lifetime, not `AsyncFnMut`: the
+// scheduler needs this future to be `Send`, which `AsyncFnMut` cannot show.
+async fn split<'a, T, R, F>(
+    chunk: &'a [T],
+    mut fetch: impl FnMut(&'a [T]) -> F,
+) -> ta_telegram::Result<Vec<R>>
+where
+    F: Future<Output = ta_telegram::Result<R>>,
+{
     match fetch(chunk).await {
         Ok(r) => return Ok(vec![r]),
         Err(e) if !inaccessible(&e) => return Err(e),
@@ -961,21 +966,22 @@ mod tests {
             value: None,
         };
         let mut calls = vec![];
-        let found = split(&[1, 2, 3], async |c: &[i32]| {
+        let found = split(&[1, 2, 3], |c: &[i32]| {
             calls.push(c.to_vec());
-            if c.contains(&2) {
+            let r = if c.contains(&2) {
                 Err(private())
             } else {
                 Ok(c[0])
-            }
+            };
+            async move { r }
         })
         .await
         .unwrap();
         assert_eq!(found, [1, 3]);
         assert_eq!(calls, [vec![1, 2, 3], vec![1], vec![2], vec![3]]);
         // Any other failure still stops discovery.
-        let stopped = split(&[1, 2], async |_: &[i32]| -> ta_telegram::Result<i32> {
-            Err(ta_telegram::Error::Disconnected)
+        let stopped = split(&[1, 2], |_: &[i32]| async {
+            ta_telegram::Result::<i32>::Err(ta_telegram::Error::Disconnected)
         })
         .await;
         assert!(matches!(stopped, Err(ta_telegram::Error::Disconnected)));
