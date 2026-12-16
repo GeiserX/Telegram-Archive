@@ -56,6 +56,7 @@ jobs:
           uv run --no-sync python -m rust.parity.listener --candidate rust/target/debug/examples/listener-replay --backend both
       - name: Install media encoders
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ffmpeg
       - name: Compare rendered thumbnails and exports
