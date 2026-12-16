@@ -1,0 +1,1 @@
+- v10 clears stored push subscriptions at start unless its last stop was clean; browsers subscribe again when the app is opened. Stop 9.x first, and run one v10 per archive.
