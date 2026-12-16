@@ -103,6 +103,16 @@ impl Identity {
     // Keep the original scope as an upper bound, even if a persistent grant
     // expands. Session deletion, account disable and token expiry are distinct.
     pub async fn refresh(&self, app: &App) -> Result<Option<Access>> {
+        // A master without a session cookie, such as the trusted proxy's,
+        // has nothing stored to check. Keep its scope without a connection,
+        // so a busy or failing pool never closes its socket as revoked.
+        if self.user.role == "master" && self.session.is_none() {
+            return Ok(Some(Access {
+                scopes: vec![self.user.scope.clone()],
+                no_download: self.user.no_download,
+                source: None,
+            }));
+        }
         match &app.db {
             ta_db::Database::Sqlite(pool) => {
                 let mut conn = pool.acquire().await?;

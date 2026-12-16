@@ -326,6 +326,29 @@ fn share(name: &str) -> Principal {
     }
 }
 
+// A master without a session cookie (the trusted proxy's) has no stored row,
+// so its periodic refresh needs no connection: a pool that cannot hand one
+// out must not close its socket as revoked.
+#[tokio::test]
+async fn a_master_without_a_cookie_refreshes_without_a_connection() {
+    let (app, pool) = fixture().await;
+    let master = Principal {
+        role: "master".into(),
+        ..user("admin")
+    };
+    let proxy = access::Identity::new(&app, master.clone(), &HeaderMap::new());
+    let mut headers = HeaderMap::new();
+    headers.insert("cookie", "viewer_auth=mock".parse().unwrap());
+    let cookie = access::Identity::new(&app, master, &headers);
+    pool.close().await;
+    assert!(
+        proxy.refresh(&app).await.unwrap().is_some(),
+        "a cookie-less master must keep its scope without the database"
+    );
+    // Control: the pool is closed, and a cookie-backed master is still checked.
+    assert!(cookie.refresh(&app).await.is_err());
+}
+
 // A link expires at its stored instant: `expires_at>now` refuses it at that
 // exact second. 9.x stored the time with six fractional digits, so the
 // bound must carry them too, or `.000000` sorts after the bare second.
