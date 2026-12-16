@@ -496,24 +496,15 @@ impl Listener<'_> {
                 _ => identity["title"].as_str(),
             };
             let deleted = (identity["deleted"] == true).then_some(now);
-            // As 9.x does, the chat's identity replaces the stored one, and a
-            // removed name is cleared. With no identity in the envelope, or for
-            // a deleted or fully unnamed user, the archived names stay.
-            let keep = identity.is_null()
-                || (kind == Some("private")
-                    && ["username", "first_name", "last_name"]
-                        .iter()
-                        .all(|f| name(&identity, f).is_none()));
             write!(&mut tx,"INSERT INTO chats(account_id,id,ref,type,title,username,first_name,last_name,is_forum,
                     last_synced_message_id,created_at,updated_at,account_deleted_at)
                 VALUES($1,$2,$3,COALESCE($4,'unknown'),$5,$6,$7,$8,COALESCE($9,0),0,$10,$10,$11)
                 ON CONFLICT(account_id,id) DO UPDATE SET type=COALESCE($4,chats.type),title=COALESCE($5,chats.title),
-                    username=CASE WHEN $12=1 THEN chats.username ELSE $6 END,
-                    first_name=CASE WHEN $12=1 THEN chats.first_name ELSE $7 END,
-                    last_name=CASE WHEN $12=1 THEN chats.last_name ELSE $8 END,is_forum=COALESCE($9,chats.is_forum),
+                    username=COALESCE($6,chats.username),first_name=COALESCE($7,chats.first_name),
+                    last_name=COALESCE($8,chats.last_name),is_forum=COALESCE($9,chats.is_forum),
                     updated_at=$10,account_deleted_at=COALESCE(chats.account_deleted_at,$11)",
                 a,c,token,kind,title,name(&identity,"username"),name(&identity,"first_name"),name(&identity,"last_name"),
-                identity["forum"].as_bool().map(i32::from),Stamp(now),deleted.map(Stamp),i32::from(keep));
+                identity["forum"].as_bool().map(i32::from),Stamp(now),deleted.map(Stamp));
             if !service
                 && let Some(uid) = sender.filter(|s| *s > 0)
                 && !user.is_null()
