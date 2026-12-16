@@ -240,6 +240,17 @@ pub fn is_command_prefix(prefix: &[OsString]) -> bool {
     ta_command::parse(prefix).is_ok_and(|cli| cli.command.is_none())
 }
 
+/// The 9.x module entry point this process was started as, such as
+/// `telegram_archive.listener`, or `None` for the plain executable.
+pub fn entry_point() -> Option<String> {
+    let argv0 = env::args_os().next()?;
+    std::path::Path::new(&argv0)
+        .file_name()
+        .and_then(|v| v.to_str())
+        .filter(|v| v.starts_with("telegram_archive.") || v.starts_with("src."))
+        .map(str::to_owned)
+}
+
 /// Execute the native command selected by this process's argument vector.
 pub async fn run(mut env: Environment, mut args: Vec<OsString>) -> ExitCode {
     // Validate the prefix with the real parser, without applying --data-dir
@@ -257,14 +268,9 @@ pub async fn run(mut env: Environment, mut args: Vec<OsString>) -> ExitCode {
         args[i] = if name == "run" { "backup" } else { "schedule" }.into();
         break;
     }
-    let argv0 = env::args_os().next().unwrap_or_default();
-    let entry = std::path::Path::new(&argv0)
-        .file_name()
-        .and_then(|v| v.to_str())
-        .filter(|v| v.starts_with("telegram_archive.") || v.starts_with("src."))
-        .unwrap_or("telegram-archive");
+    let entry = entry_point();
     let code = ta_command::run(
-        entry,
+        entry.as_deref().unwrap_or("telegram-archive"),
         args,
         &mut env,
         &mut Commands,

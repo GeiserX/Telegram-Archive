@@ -107,8 +107,10 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     // Keep help and liveness probes independent of archive and credential settings.
+    // A 9.x entry point such as `telegram_archive.listener` runs its command
+    // with no arguments, so it loads the settings like any other command.
     let early = role == Role::Backup
-        && (args.is_empty()
+        && ((args.is_empty() && ta_cli::entry_point().is_none())
             || ta_command::parse(&args).is_err_and(|error| error.exit_code() == 0)
             || args
                 .iter()
