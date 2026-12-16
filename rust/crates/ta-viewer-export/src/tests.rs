@@ -532,8 +532,9 @@ fn zip_entry(archive: &FilePath, entry: &str) -> Option<Vec<u8>> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(archive).unwrap()).unwrap();
     let name = zip
         .file_names()
+        .map(Result::unwrap)
         .find(|name| name.split_once('/').is_some_and(|(_, rest)| rest == entry))?
-        .to_owned();
+        .into_owned();
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut zip.by_name(&name).unwrap(), &mut bytes).unwrap();
     Some(bytes)
