@@ -1,4 +1,4 @@
-# Telegram Archive v10.0.0: configuration and breaking changes
+# Archive-TG v10.0.0: configuration and breaking changes
 
 v10.0.0 is the release that switches the backup and the viewer from Python to Rust. A major release is the one moment when we can fix things that need a breaking change. This page says which ones we fix, how each existing install moves across without manual work, and what we leave alone.
 
@@ -68,7 +68,7 @@ We read every configuration input on `main` (9.14.2): every environment read in 
 | Secrets | 15 | Telegram API hashes, proxy credentials, `POSTGRES_PASSWORD`, `DATABASE_URL`, `VIEWER_PASSWORD`, `OIDC_CLIENT_SECRET`, `VAPID_PRIVATE_KEY`, transcription and webhook secrets. None can be read from a file |
 | Lists or JSON packed into one string | 50 | Every chat and folder id list, `TRANSCRIPTION_TYPES`, `EVENT_WEBHOOK_HEADERS` (JSON). A new line inside a list is an error (#32) |
 | Per-chat or per-account settings in env | 43 | 16 filter overrides times N accounts, plus the global lists. A second account inherited the first account's whitelist (#313) |
-| Settings that interact with others | 146 | `CHAT_IDS` disables every other filter (#33, [#48](https://github.com/GeiserX/Telegram-Archive/issues/48)). Proxy fields must come as a set. `TRANSCRIPTION_ENABLED` gates 18 others. `EXCLUDE_DELETE_EXISTING` deletes archived chats |
+| Settings that interact with others | 146 | `CHAT_IDS` disables every other filter (#33, [#48](https://github.com/GeiserX/Archive-TG/issues/48)). Proxy fields must come as a set. `TRANSCRIPTION_ENABLED` gates 18 others. `EXCLUDE_DELETE_EXISTING` deletes archived chats |
 | Undocumented | 6 | All are Python runtime names (`PYTHONPATH` and similar) that the Rust images drop |
 | Documented but read by nothing | 4 | `LISTEN_ALBUMS`, `AVATAR_REFRESH_HOURS`, and two names the docs list as "ignored". `MASS_OPERATION_BUFFER_DELAY` is still parsed and validated, and then never used |
 | Delivery gaps in compose | n/a | The viewer receives only an allowlist, so viewer settings in `.env` silently do nothing (`docker-compose.yml:240-248`). A restated default broke every default login from 7.5.0 to 7.15.0 (#193), and another replaced an intentionally empty `CHAT_TYPES` (#48). The viewer mounts all of `./data`, including the Telegram session files, which grant more access than the API hash the allowlist keeps out |
@@ -77,10 +77,10 @@ We read every configuration input on `main` (9.14.2): every environment read in 
 
 The 50 issues cluster on four themes:
 
-- **The viewer opens a different database, or none** (#10, [#44](https://github.com/GeiserX/Telegram-Archive/issues/44), [#141](https://github.com/GeiserX/Telegram-Archive/issues/141), [#144](https://github.com/GeiserX/Telegram-Archive/issues/144)). This is the most reported failure.
-- **A setting does not do what its name says** (#24, [#26](https://github.com/GeiserX/Telegram-Archive/issues/26), [#46](https://github.com/GeiserX/Telegram-Archive/issues/46), [#193](https://github.com/GeiserX/Telegram-Archive/issues/193), [#234](https://github.com/GeiserX/Telegram-Archive/issues/234), [#313](https://github.com/GeiserX/Telegram-Archive/issues/313), [#444](https://github.com/GeiserX/Telegram-Archive/issues/444)).
-- **Lists and filters are hard to write and to reason about** (#5, [#32](https://github.com/GeiserX/Telegram-Archive/issues/32), [#33](https://github.com/GeiserX/Telegram-Archive/issues/33), [#48](https://github.com/GeiserX/Telegram-Archive/issues/48), [#117](https://github.com/GeiserX/Telegram-Archive/issues/117), [#125](https://github.com/GeiserX/Telegram-Archive/issues/125)).
-- **First setup: permissions, login and the container command** (#54, [#55](https://github.com/GeiserX/Telegram-Archive/issues/55), [#145](https://github.com/GeiserX/Telegram-Archive/issues/145), [#584](https://github.com/GeiserX/Telegram-Archive/issues/584), [#590](https://github.com/GeiserX/Telegram-Archive/issues/590)). On Unraid, a container started without a command printed help and exited (#584). The startup summary went out before logging was set up, so nobody saw its warnings (#445).
+- **The viewer opens a different database, or none** (#10, [#44](https://github.com/GeiserX/Archive-TG/issues/44), [#141](https://github.com/GeiserX/Archive-TG/issues/141), [#144](https://github.com/GeiserX/Archive-TG/issues/144)). This is the most reported failure.
+- **A setting does not do what its name says** (#24, [#26](https://github.com/GeiserX/Archive-TG/issues/26), [#46](https://github.com/GeiserX/Archive-TG/issues/46), [#193](https://github.com/GeiserX/Archive-TG/issues/193), [#234](https://github.com/GeiserX/Archive-TG/issues/234), [#313](https://github.com/GeiserX/Archive-TG/issues/313), [#444](https://github.com/GeiserX/Archive-TG/issues/444)).
+- **Lists and filters are hard to write and to reason about** (#5, [#32](https://github.com/GeiserX/Archive-TG/issues/32), [#33](https://github.com/GeiserX/Archive-TG/issues/33), [#48](https://github.com/GeiserX/Archive-TG/issues/48), [#117](https://github.com/GeiserX/Archive-TG/issues/117), [#125](https://github.com/GeiserX/Archive-TG/issues/125)).
+- **First setup: permissions, login and the container command** (#54, [#55](https://github.com/GeiserX/Archive-TG/issues/55), [#145](https://github.com/GeiserX/Archive-TG/issues/145), [#584](https://github.com/GeiserX/Archive-TG/issues/584), [#590](https://github.com/GeiserX/Archive-TG/issues/590)). On Unraid, a container started without a command printed help and exited (#584). The startup summary went out before logging was set up, so nobody saw its warnings (#445).
 
 None of these needs a configuration file to fix. Each needs better delivery, parsing or messages, which the next section covers.
 
@@ -126,7 +126,7 @@ Each target name is one that 9.14.2 already reads. A user who applies the rename
 |---|---|
 | One boolean parser everywhere: `1/true/yes/on` and `0/false/no/off`, any case | 9.x reads `1` as false for `ALLOW_ANONYMOUS_VIEWER`, `TRUST_PROXY_HEADERS` and `DB_ECHO`. For those three, a value that 9.x read as false and v10 would read as true stops startup: "ALLOW_ANONYMOUS_VIEWER=1: 9.x read this as false. Write true or false." Silently opening the viewer on upgrade would be a security bug. This is the one deliberate new stop |
 | `SECURE_COOKIES` keeps three states | Only `true` and `false` force a value. Anything else means "detect from the request". A generic boolean would turn `0` into "off" where 9.x detected automatically |
-| Lists split on commas and new lines | In 9.x a new line inside a list was an error, so no working config changes meaning. Fixes [#32](https://github.com/GeiserX/Telegram-Archive/issues/32) |
+| Lists split on commas and new lines | In 9.x a new line inside a list was an error, so no working config changes meaning. Fixes [#32](https://github.com/GeiserX/Archive-TG/issues/32) |
 | `CHAT_TYPES=` keeps its 9.x meaning (no types), with a warning that names `none` | The rewrite plan requires parity for missing and empty values. An empty selection must stay empty after an upgrade |
 | Silent fallbacks (`LOG_LEVEL`, `PUSH_NOTIFICATIONS`, `PARALLEL_DOWNLOAD_PART_SIZE_KB`, `DATABASE_TIMEOUT`) still fall back, now with a warning | It still starts. The user learns about the problem |
 | The viewer crash cases (`AUTH_SESSION_DAYS`, `MAX_WS_*`) and the generic `invalid literal for int()` errors become messages that name the variable and the entry | They stopped startup before. Now the message says what to fix |
@@ -158,7 +158,7 @@ Validation runs in two passes, collects every problem, then stops once with the 
 
 1. Each variable: type, range, allowed values, URL shape, chat id syntax.
 2. Across variables: proxy completeness, OIDC all-or-nothing, webhook needs the listener, contiguous account numbers, duplicate phones and session names. New warnings:
-   - `CHAT_IDS` set with other filters: list the filters it disables (#33, [#48](https://github.com/GeiserX/Telegram-Archive/issues/48)).
+   - `CHAT_IDS` set with other filters: list the filters it disables (#33, [#48](https://github.com/GeiserX/Archive-TG/issues/48)).
    - `DATABASE_URL` and `DB_TYPE` disagree: say which one wins.
    - `POSTGRES_PASSWORD` set while SQLite is in use.
    - `VIEWER_USERNAME` without `VIEWER_PASSWORD`.
@@ -181,7 +181,7 @@ Fix .env, run `telegram-archive config check`, then `docker compose up -d`.
 
 Secret values never appear in a message. Phone numbers are masked (`+34•••••994`).
 
-**Same database check.** A viewer can open a different database and display an empty archive ([#144](https://github.com/GeiserX/Telegram-Archive/issues/144)). The backup publishes its database identity independently in `BACKUP_PATH/.telegram-archive-database.json`, on the archive mount both containers share. After checking the schema it atomically replaces that file with the database kind and schema revision. For SQLite, include the absolute path and, where available, the filesystem device and inode. For PostgreSQL, include the host, port and database name. Never write a URL, user, password or connection options. A failed publication warns and leaves capture running.
+**Same database check.** A viewer can open a different database and display an empty archive ([#144](https://github.com/GeiserX/Archive-TG/issues/144)). The backup publishes its database identity independently in `BACKUP_PATH/.telegram-archive-database.json`, on the archive mount both containers share. After checking the schema it atomically replaces that file with the database kind and schema revision. For SQLite, include the absolute path and, where available, the filesystem device and inode. For PostgreSQL, include the host, port and database name. Never write a URL, user, password or connection options. A failed publication warns and leaves capture running.
 
 The viewer reads that file at startup and compares it with the database it opened. A mismatch names the settings and mount to check. Separate mounts can expose different files under the same SQLite path. Compare the device and inode too. If either side lacks file identity and the paths match, report that the location is unverified. If the file is missing, unreadable or malformed, report that the backup location could not be verified. A missing marker does not establish that the viewer opened the wrong archive. The last successful publication can be stale after a move. Restart the backup first and compare again. The marker is advisory and never selects an archive.
 
@@ -205,7 +205,7 @@ telegram-archive config docs
 None of these creates a directory, connects to a database, opens a session, contacts Telegram or creates a secret. Two defects in the current Rust branches break this rule, and we fix them first:
 
 - `ta-config`'s `from_env` creates directories before all checks have run (`rust/crates/ta-config/src/lib.rs:172-188`).
-- The pending CLI returns success for an invalid configuration ([PR #693](https://github.com/GeiserX/Telegram-Archive/pull/693), `rust/crates/ta-command/src/lib.rs:230-240`).
+- The pending CLI returns success for an invalid configuration ([PR #693](https://github.com/GeiserX/Archive-TG/pull/693), `rust/crates/ta-command/src/lib.rs:230-240`).
 
 ```text
 SETTING              VALUE                                SOURCE
@@ -581,33 +581,33 @@ Ranked by value against risk. Each item is something an existing install depends
 
 ### 3. Accept the 9.x command lines in the v10 image
 
-- Today: every deployment calls Python by name. The stock compose runs `["python", "-m", "telegram_archive", "schedule"]` (`docker-compose.yml:15`). The viewer image runs `uvicorn telegram_archive.web.main:app` (`Dockerfile.viewer:69`). The docs use `python -m telegram_archive <command>` and `alembic current`. On the one-image Rust branch ([PR #688](https://github.com/GeiserX/Telegram-Archive/pull/688)), `telegram-archive python -m …` is rejected and the container restarts in a loop.
+- Today: every deployment calls Python by name. The stock compose runs `["python", "-m", "telegram_archive", "schedule"]` (`docker-compose.yml:15`). The viewer image runs `uvicorn telegram_archive.web.main:app` (`Dockerfile.viewer:69`). The docs use `python -m telegram_archive <command>` and `alembic current`. On the one-image Rust branch ([PR #688](https://github.com/GeiserX/Archive-TG/pull/688)), `telegram-archive python -m …` is rejected and the container restarts in a loop.
 - Change: the binary maps these exact forms, with one deprecation line: `python[3] -m telegram_archive|src [args]`, `python -m telegram_archive.<module>` including `.setup_auth`, `uvicorn …:app --host H --port P`, `alembic current|upgrade head`, `python scripts/auth_noninteractive.py send|verify`, and the two health check scripts. `python`, `uvicorn` and `alembic` are symlinks to the binary, so `docker compose exec` commands keep working. Any other form exits 2 and names the v10 command. An unknown command never runs a backup. Add `--version`. Remove the mapping in v11.
 - Impact: existing compose files, Unraid templates, cron jobs and copied commands keep working.
 
 ### 4. One `auth` command for every first login
 
-- Today: `init_auth.sh:20` runs `auth`, but `init_auth.bat:22` runs `setup_auth`, which has no QR login. `scripts/auth_noninteractive.py` handles one account only, names the service `backup` instead of `telegram-backup`, and takes the 2FA password as an argument, so it lands in shell history. [PR #688](https://github.com/GeiserX/Telegram-Archive/pull/688) refuses `--qr`, the fallback that [#590](https://github.com/GeiserX/Telegram-Archive/issues/590) needed.
+- Today: `init_auth.sh:20` runs `auth`, but `init_auth.bat:22` runs `setup_auth`, which has no QR login. `scripts/auth_noninteractive.py` handles one account only, names the service `backup` instead of `telegram-backup`, and takes the 2FA password as an argument, so it lands in shell history. [PR #688](https://github.com/GeiserX/Archive-TG/pull/688) refuses `--qr`, the fallback that [#590](https://github.com/GeiserX/Archive-TG/issues/590) needed.
 - Change: `telegram-archive auth` covers `--account N` (default: every account not yet signed in), `--qr`, and a two-step mode for headless installs (`--send-code`, then `--code CODE`). The 2FA password comes from a prompt, standard input or a file, never an argument. The phone check applies everywhere. Both `init_auth` scripts call it.
 - Impact: one documented path. Multi-account and headless installs get a non-interactive login for the first time. Old helper calls go through item 3's mapping.
 
 ### 5. Import existing Telegram logins
 
-- Today: each login is a Telethon session file. The Rust client branch refuses other session formats ([PR #693](https://github.com/GeiserX/Telegram-Archive/pull/693), `rust/crates/ta-telegram/README.md:8`), so every account would sign in again: a code or QR scan, plus the 2FA password. [PR #688](https://github.com/GeiserX/Telegram-Archive/pull/688) shows an import is feasible (`src/telegram/connection.rs:186-247`).
+- Today: each login is a Telethon session file. The Rust client branch refuses other session formats ([PR #693](https://github.com/GeiserX/Archive-TG/pull/693), `rust/crates/ta-telegram/README.md:8`), so every account would sign in again: a code or QR scan, plus the 2FA password. [PR #688](https://github.com/GeiserX/Archive-TG/pull/688) shows an import is feasible (`src/telegram/connection.rs:186-247`).
 - Change: on first start, v10 reads the data centre and auth key from each Telethon session. It writes its own store next to it (for example `SESSION_DIR/<SESSION_NAME>.v10/`, mode 0700) and checks the account against the configured phone. The Telethon file is never changed, so rollback keeps working. If the import fails, v10 stops and prints the `auth` command to run.
 - Impact: no new sign-in, no "new login" alert, no 2FA prompt.
 - Risk: one auth key used by two clients at once can get it revoked. The docs say to stop 9.x first, and v10 refuses to import while the Telethon file shows recent writes.
 
 ### 6. One Dockerfile, both image names, a built-in health check
 
-- Today: two Dockerfiles with different bases and users, three publish workflows, and health checks that run Python scripts. [PR #688](https://github.com/GeiserX/Telegram-Archive/pull/688) merges everything into one image but has no `HEALTHCHECK` and makes `/app` writable by the runtime user, which undoes the fix for [#145](https://github.com/GeiserX/Telegram-Archive/issues/145).
+- Today: two Dockerfiles with different bases and users, three publish workflows, and health checks that run Python scripts. [PR #688](https://github.com/GeiserX/Archive-TG/pull/688) merges everything into one image but has no `HEALTHCHECK` and makes `/app` writable by the runtime user, which undoes the fix for [#145](https://github.com/GeiserX/Archive-TG/issues/145).
 - Change: one multi-stage `Dockerfile` with two final targets from the same build. `drumsergio/telegram-archive` defaults to `schedule`, and `drumsergio/telegram-archive-viewer` defaults to `viewer` on port 8000 and has its own `HEALTHCHECK`. Add `telegram-archive healthcheck --backup|--viewer` with the same variables and exit codes as today. Keep `/app` owned by root and the runtime user at UID 1000.
 - Impact: none. Both repository names keep resolving. We keep two images, not one, because the viewer faces the internet and must never receive Telegram credentials.
 
 ### 7. PyPI ships the binary, and the Python import API retires
 
 - Today: PyPI has shipped `telegram-archive` since 8.17.0 (#492). `run_backup(config, client=…)` takes a live Telethon client, which cannot cross into a Rust engine without keeping Telethon, and Python, in the process. One downstream user is known (#492).
-- Change: publish 10.x as a binary wheel, so `pip install telegram-archive` still puts `telegram-archive` on the path, `viewer` included. A small Python package keeps `__version__` and `run_backup()` as a wrapper around the binary. Importing `Config`, `TelegramBackup` or `telegram_archive.web.main` raises `ImportError` with a link to the upgrade notes. Static binaries go on each GitHub release for people who run the viewer without Docker (#75).
+- Change: publish the same native wheels under `archive-tg` and `telegram-archive` throughout 10.x, so `pip install telegram-archive` still puts `telegram-archive` on the path, `viewer` included. A small Python package keeps `__version__` and `run_backup()` as a wrapper around the binary. Importing `Config`, `TelegramBackup` or `telegram_archive.web.main` raises `ImportError` with a link to the upgrade notes. Static binaries go on each GitHub release for people who run the viewer without Docker (#75).
 - Impact: command-line users see no change. Library users pin `<10` or switch to the command line.
 
 ### 8. Port `copy-db` and retire the one-time scripts
@@ -618,12 +618,12 @@ Ranked by value against risk. Each item is something an existing install depends
 
 ### 9. Read the wallpaper from a data path
 
-- Today: `VIEWER_CHAT_BACKGROUND` must name a file that users bind-mount into the image's static folder. [PR #688](https://github.com/GeiserX/Telegram-Archive/pull/688) serves assets from another folder, so a mounted wallpaper is silently ignored after the upgrade.
+- Today: `VIEWER_CHAT_BACKGROUND` must name a file that users bind-mount into the image's static folder. [PR #688](https://github.com/GeiserX/Archive-TG/pull/688) serves assets from another folder, so a mounted wallpaper is silently ignored after the upgrade.
 - Change: look for the file as an absolute path, then under `<data dir>/viewer/`, then at the two legacy mount paths (with one deprecation line), then in the static folder.
 
 ### 10. One log format, no query strings
 
-- Today: logger names are Python module paths, and they change with Rust anyway. The viewer's access log includes query strings, so search terms reach the container log, against the log privacy fixes of [#272](https://github.com/GeiserX/Telegram-Archive/issues/272) and [#274](https://github.com/GeiserX/Telegram-Archive/issues/274).
+- Today: logger names are Python module paths, and they change with Rust anyway. The viewer's access log includes query strings, so search terms reach the container log, against the log privacy fixes of [#272](https://github.com/GeiserX/Archive-TG/issues/272) and [#274](https://github.com/GeiserX/Archive-TG/issues/274).
 - Change: RFC 3339 time with offset, a stable target such as `telegram_archive.backup`, the level and the message. The access log records method, path without query, status and duration. `LOG_FORMAT=json` for log collectors. Keep the message texts the troubleshooting docs quote, or update those docs in the same release.
 
 ### 11. Store viewer session tokens hashed
@@ -634,7 +634,7 @@ Ranked by value against risk. Each item is something an existing install depends
 
 ### 12. Keep the 9.x schedule meaning, and warn
 
-- Today: `SCHEDULE` follows APScheduler: weekday `0` is Monday, not Sunday as in crontab (`telegram_archive/scheduler.py:268-286`). The plan suggests a crontab-style crate, which would move a `0 3 * * 0` backup from Monday to Sunday with no error. The Rust branch already ports the APScheduler meaning ([PR #693](https://github.com/GeiserX/Telegram-Archive/pull/693), `rust/crates/ta-schedule/src/cron.rs`).
+- Today: `SCHEDULE` follows APScheduler: weekday `0` is Monday, not Sunday as in crontab (`telegram_archive/scheduler.py:268-286`). The plan suggests a crontab-style crate, which would move a `0 3 * * 0` backup from Monday to Sunday with no error. The Rust branch already ports the APScheduler meaning ([PR #693](https://github.com/GeiserX/Archive-TG/pull/693), `rust/crates/ta-schedule/src/cron.rs`).
 - Change: keep the APScheduler meaning, record it in the plan, and warn at startup when an expression would mean something else under crontab, showing the name form (`mon`).
 
 ### 13. One webhook date format
@@ -665,10 +665,10 @@ The Rust Telegram client has no separate remote DNS switch for SOCKS proxies, bu
 
 These are not design choices. Fix them before either branch becomes 10.0.0:
 
-- The two Rust lines contradict each other and the plan. [PR #688](https://github.com/GeiserX/Telegram-Archive/pull/688) builds one image, imports Telethon sessions and refuses QR login. [PR #689](https://github.com/GeiserX/Telegram-Archive/pull/689) to [PR #693](https://github.com/GeiserX/Telegram-Archive/pull/693) have QR login but refuse to import sessions. Neither maps the 9.x command lines. Items 3 to 6 settle each of these whichever line ships.
-- [PR #688](https://github.com/GeiserX/Telegram-Archive/pull/688) has no `HEALTHCHECK`, and `/app` is owned by the runtime user. Its help text still says `python -m telegram_archive`, `scripts/healthcheck.sh` needs `python3` on the host, and its compose file points at a local image tag.
-- [PR #688](https://github.com/GeiserX/Telegram-Archive/pull/688) writes the converted login, which holds the auth key, to `<name>.json`. It must be created with mode 0600 in a 0700 folder.
-- `ta-config`'s `from_env` creates directories before validation finishes, and [PR #693](https://github.com/GeiserX/Telegram-Archive/pull/693)'s `config` command exits 0 on an invalid configuration.
+- The two Rust lines contradict each other and the plan. [PR #688](https://github.com/GeiserX/Archive-TG/pull/688) builds one image, imports Telethon sessions and refuses QR login. [PR #689](https://github.com/GeiserX/Archive-TG/pull/689) to [PR #693](https://github.com/GeiserX/Archive-TG/pull/693) have QR login but refuse to import sessions. Neither maps the 9.x command lines. Items 3 to 6 settle each of these whichever line ships.
+- [PR #688](https://github.com/GeiserX/Archive-TG/pull/688) has no `HEALTHCHECK`, and `/app` is owned by the runtime user. Its help text still says `python -m telegram_archive`, `scripts/healthcheck.sh` needs `python3` on the host, and its compose file points at a local image tag.
+- [PR #688](https://github.com/GeiserX/Archive-TG/pull/688) writes the converted login, which holds the auth key, to `<name>.json`. It must be created with mode 0600 in a 0700 folder.
+- `ta-config`'s `from_env` creates directories before validation finishes, and [PR #693](https://github.com/GeiserX/Archive-TG/pull/693)'s `config` command exits 0 on an invalid configuration.
 
 ### Considered and rejected
 

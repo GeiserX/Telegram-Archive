@@ -18,7 +18,7 @@ The archive uses SQLite by default. The database is one file, `/data/backups/tel
 
 ## How the database location is resolved
 
-Run `telegram-archive config show` for the backup and `telegram-archive viewer config show` for the viewer. Each reports which setting selected the database. If `DATABASE_URL` is empty, an unknown `DB_TYPE` triggers a warning and falls back to SQLite. Check both services before starting them.
+Run `archive-tg config show` for the backup and `archive-tg viewer config show` for the viewer. Each reports which setting selected the database. If `DATABASE_URL` is empty, an unknown `DB_TYPE` triggers a warning and falls back to SQLite. Check both services before starting them.
 
 The backup, viewer and `migrate` use the same order. The first rule that matches wins.
 
@@ -110,7 +110,7 @@ docker compose run --rm telegram-backup migrate
 docker compose run --rm telegram-backup migrate --status
 ```
 
-`--status` only reads the revision. For a new database, start with `migrate`. The backup image also migrates before `schedule` and most other commands. The viewer never migrates. With a native install, run `telegram-archive migrate` with the same settings before startup.
+`--status` only reads the revision. For a new database, start with `migrate`. The backup image also migrates before `schedule` and most other commands. The viewer never migrates. With a native install, run `archive-tg migrate` with the same settings before startup.
 
 If the revision is unknown or migration fails, keep both applications stopped. Never edit the revision to bypass a failure. See [Upgrading](../operations/upgrading.md#rollback-100) for rollback.
 
@@ -190,7 +190,7 @@ It copies each table in primary-key order and merges rows, so a row that already
     - The mover does not copy avatar history. The avatar files stay on disk and the current avatar carries over, but the viewer no longer lists earlier profile photos.
     - There is no way back from PostgreSQL to SQLite. Keep the SQLite file.
 
-To combine two archives, SQLite or PostgreSQL in any mix, use `telegram-archive merge`. See [Merge two archives](../operations/maintenance.md#merge-two-archives).
+To combine two archives, SQLite or PostgreSQL in any mix, use `archive-tg merge`. See [Merge two archives](../operations/maintenance.md#merge-two-archives).
 
 ## PostgreSQL backups
 

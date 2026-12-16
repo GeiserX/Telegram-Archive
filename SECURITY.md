@@ -3,7 +3,7 @@
 ## Supported Versions
 
 **Only the latest release is supported.** That is the newest tag on the releases page; see
-[Releases](https://github.com/GeiserX/Telegram-Archive/releases) for the current one.
+[Releases](https://github.com/GeiserX/Archive-TG/releases) for the current one.
 
 There are no maintenance branches and nothing is backported. Every fix lands on
 `main` and ships as a new tag, so the remedy for any advisory is always "upgrade
@@ -12,13 +12,13 @@ to the newest release". If you are pinned to an older tag — including an older
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in Telegram-Archive, please report it responsibly.
+If you discover a security vulnerability in Archive-TG, please report it responsibly.
 
 **Do NOT open a public GitHub issue for security vulnerabilities.**
 
 Instead, please use one of the following methods:
 
-1. **GitHub Security Advisories** (preferred): [Report a vulnerability](https://github.com/GeiserX/Telegram-Archive/security/advisories/new)
+1. **GitHub Security Advisories** (preferred): [Report a vulnerability](https://github.com/GeiserX/Archive-TG/security/advisories/new)
 2. **Email**: Send details to sergio@geiser.cloud
 
 ### What to Include
