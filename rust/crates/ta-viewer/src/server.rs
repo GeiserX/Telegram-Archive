@@ -222,20 +222,28 @@ mod tests {
         tokio::time::advance(Duration::from_secs(59)).await;
         tokio::time::resume();
         assert_eq!(chats().await, 0);
+        // The refresh is the next write on the in-memory pool's only connection.
+        let committed = std::sync::Arc::new(tokio::sync::Notify::new());
+        let signal = committed.clone();
+        let mut conn = pool.acquire().await.unwrap();
+        conn.lock_handle().await.unwrap().set_commit_hook(move || {
+            signal.notify_one();
+            true
+        });
+        drop(conn);
+
         // Queue the directory walk behind another job while SQLite can still serve reads.
         let busy = tokio::task::spawn_blocking(move || std::thread::sleep(delay));
         let _at = ta_clock::fix("2026-07-01T05:00:00Z".parse().unwrap());
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(2)).await;
         tokio::time::resume();
-        // The calculation uses the database worker and a blocking file walk.
-        for _ in 0..100 {
-            if chats().await == 1 {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(chats().await, 1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            committed.notified().await;
+            assert_eq!(chats().await, 1);
+        })
+        .await
+        .expect("daily statistics did not commit at the configured hour");
         busy.await.unwrap();
     }
 }
