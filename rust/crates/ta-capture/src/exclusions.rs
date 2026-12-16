@@ -118,10 +118,20 @@ async fn delete_rows(store: &Store, chat: i64) -> Result<Option<Vec<String>>> {
                     .execute(&mut *tx)
                     .await?;
             }
-            sqlx::query(ta_backup::PURGE_REACTION_OBSERVATIONS)
-                .bind(ta_backup::reaction_prefix(store.account, chat))
-                .execute(&mut *tx)
-                .await?;
+            // The listener's pending reaction journal goes too, so an old
+            // snapshot cannot attach to a recaptured message.
+            for prefix in [
+                ta_backup::reaction_prefix(store.account, chat),
+                format!(
+                    "{}{chat}:",
+                    ta_backup::listener_reaction_prefix(store.account)
+                ),
+            ] {
+                sqlx::query(ta_backup::PURGE_REACTION_OBSERVATIONS)
+                    .bind(prefix)
+                    .execute(&mut *tx)
+                    .await?;
+            }
             // A chat included again starts a new failure record. Old
             // give-ups must not let its first failure pass.
             sqlx::query("DELETE FROM metadata WHERE key=$1")
@@ -493,7 +503,9 @@ mod tests {
         execute(&db, "
             INSERT INTO metadata(key,value) VALUES
                 ('reaction_observed_us:2:1:7','1'),('reaction_observed_us:1:1:7','1'),
-                ('reaction_observed_us:2:10:7','1');
+                ('reaction_observed_us:2:10:7','1'),
+                ('listener:reaction:2:1:7','{}'),('listener:reaction:1:1:7','{}'),
+                ('listener:reaction:2:10:7','{}');
             INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES
                 (1,1,'first','private',1),(2,1,'second','private',1),(2,2,'bot','private',1),
                 (2,3,'absent','private',1);
@@ -554,11 +566,15 @@ mod tests {
         };
         let scope = cfg.for_account(1).unwrap();
         catalog(&scope).apply_exclusions(&second, &scope).await;
-        const TARGET: &str = "SELECT COUNT(*) FROM metadata WHERE key='reaction_observed_us:2:1:7'";
+        // The listener's pending reaction journal goes with the chat, so an
+        // old snapshot cannot attach to a recaptured message.
+        const TARGET: &str = "SELECT COUNT(*) FROM metadata
+            WHERE key IN ('reaction_observed_us:2:1:7','listener:reaction:2:1:7')";
         const NEIGHBORS: &str = "SELECT COUNT(*) FROM metadata
-            WHERE key IN ('reaction_observed_us:1:1:7','reaction_observed_us:2:10:7')";
-        assert_eq!(count(&db, TARGET).await, 1);
-        assert_eq!(count(&db, NEIGHBORS).await, 2);
+            WHERE key IN ('reaction_observed_us:1:1:7','reaction_observed_us:2:10:7',
+                'listener:reaction:1:1:7','listener:reaction:2:10:7')";
+        assert_eq!(count(&db, TARGET).await, 2);
+        assert_eq!(count(&db, NEIGHBORS).await, 4);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM chats").await, 4);
         assert!(root.join("2/data").is_file());
 
@@ -566,7 +582,7 @@ mod tests {
         let scope = cfg.for_account(1).unwrap();
         catalog(&scope).apply_exclusions(&second, &scope).await;
         assert_eq!(count(&db, TARGET).await, 0);
-        assert_eq!(count(&db, NEIGHBORS).await, 2);
+        assert_eq!(count(&db, NEIGHBORS).await, 4);
         const ROWS: &str = "SELECT COUNT(*) FROM (
             SELECT account_id FROM chats UNION ALL SELECT account_id FROM messages
             UNION ALL SELECT account_id FROM message_versions UNION ALL SELECT account_id FROM message_snapshots

@@ -24,8 +24,15 @@ pub fn reaction_prefix(account: i32, chat: i64) -> String {
     format!("reaction_observed_us:{account}:{chat}:")
 }
 
+/// The listener journals a pending reaction snapshot under this prefix,
+/// followed by `{chat}:{message}`.
+pub fn listener_reaction_prefix(account: i32) -> String {
+    format!("listener:reaction:{account}:")
+}
+
 /// Execute inside the chat purge transaction, after deleting its messages.
-/// Bind [reaction_prefix] as the sole parameter. Literal comparison avoids
+/// Bind [reaction_prefix], or [listener_reaction_prefix] followed by
+/// `{chat}:`, as the sole parameter. Literal comparison avoids
 /// treating underscores as wildcards or folding case on SQLite.
 pub const PURGE_REACTION_OBSERVATIONS: &str = "DELETE FROM metadata WHERE key >= CAST($1 AS TEXT)
         AND key <= CAST($1 AS TEXT) || '99999999999999999999'

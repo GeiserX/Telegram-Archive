@@ -899,7 +899,7 @@ impl Listener<'_> {
 // default account never reads a second account's snapshots on restart.
 impl Listener<'_> {
     fn reaction_prefix(&self) -> String {
-        format!("listener:reaction:{}:", self.account_id())
+        ta_backup::listener_reaction_prefix(self.account_id())
     }
 
     pub(super) async fn journal_reactions(&self, incoming: &crate::Pending) -> Result<()> {
