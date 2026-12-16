@@ -765,6 +765,38 @@ fn migrate_names_the_transport_settings_it_cannot_print() {
 }
 
 #[test]
+fn migrate_puts_file_transport_settings_in_the_backup_only_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.env");
+    fs::write(
+        &file,
+        "HTTP_PROXY=http://fixture-user:fixture@proxy.invalid:3128\nno_proxy=skip.invalid\nSSL_CERT_FILE=/certs/ca.pem\n",
+    )
+    .unwrap();
+    let loaded = Loaded::read(Role::Backup, Values::new(), Some(&file), true);
+    let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+    commands::run(
+        &["migrate".to_owned()],
+        &loaded.migration_report(),
+        &mut out,
+        &mut err,
+    );
+    let out = String::from_utf8(out).unwrap();
+    let (shared, backup_only) = out
+        .split_once("# ===== telegram.env (read only by the backup)")
+        .expect("backup-only section");
+    // A proxy URL can carry credentials: the viewer must never be told to read it.
+    for name in ["HTTP_PROXY", "no_proxy", "SSL_CERT_FILE"] {
+        assert!(!shared.contains(name), "{name} in the shared file: {out}");
+        assert!(
+            backup_only.contains(&format!("# {name}=\n")),
+            "{name}: {out}"
+        );
+    }
+    assert!(!out.contains("fixture-user"), "{out}");
+}
+
+#[test]
 fn a_huge_account_number_does_not_stop_the_other_checks() {
     let errors = read(
         Role::Backup,
