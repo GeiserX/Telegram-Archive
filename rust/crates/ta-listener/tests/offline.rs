@@ -1714,10 +1714,8 @@ async fn two_listeners_charge_one_window() {
     // The first charge for the chat creates its row.
     assert_eq!(limiter_row(&db).await, None);
     let (mut one, mut two) = (Offline, Offline);
-    let (first, second) = tokio::join!(
-        a.apply(&mut one, &batch(vec![delete(&[2])])),
-        b.apply(&mut two, &batch(vec![delete(&[3])])),
-    );
+    let (left, right) = (batch(vec![delete(&[2])]), batch(vec![delete(&[3])]));
+    let (first, second) = tokio::join!(a.apply(&mut one, &left), b.apply(&mut two, &right));
     first.unwrap();
     second.unwrap();
     let row: Value = serde_json::from_str(&limiter_row(&db).await.unwrap()).unwrap();

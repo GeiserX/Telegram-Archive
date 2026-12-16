@@ -600,13 +600,18 @@ async fn deletion_limiter_rows_leave_listener_status_alone() {
     .execute(pool(&db))
     .await
     .unwrap();
-    let listeners = |s: status::Signals| serde_json::to_value(s.listeners).unwrap();
-    let before = listeners(status::signals(&db).await.unwrap());
+    let Ok(signals) = status::signals(&db).await else {
+        panic!("status read failed");
+    };
+    let before = serde_json::to_value(signals.listeners).unwrap();
     sqlx::query("INSERT INTO metadata (key,value) VALUES
         ('listener:deletion:1:41','{\"blocked_at\":\"2024-01-03T00:00:00.000000Z\",\"charges\":[[1,\"2024-01-03T00:00:00.000000Z\",true]]}'),
         ('listener:deletion:2:-44','{\"blocked_at\":null,\"charges\":[]}')")
         .execute(pool(&db)).await.unwrap();
-    assert_eq!(listeners(status::signals(&db).await.unwrap()), before);
+    let Ok(signals) = status::signals(&db).await else {
+        panic!("status read failed");
+    };
+    assert_eq!(serde_json::to_value(signals.listeners).unwrap(), before);
 }
 
 #[tokio::test]
