@@ -639,14 +639,13 @@ async fn a_failed_refresh_counts_and_tries_the_file_again_only_when_transient() 
     };
     // RPC, connection and I/O errors keep the old reference and use one
     // more attempt (telegram_backup.py:4913-4915, :5004-5018).
-    let caught: [fn() -> RpcError; 5] = [
+    let caught: [fn() -> RpcError; 4] = [
         rpc,
         || RpcError::Flood {
             seconds: 4000,
             premium: false,
         },
         || RpcError::Disconnected,
-        || RpcError::Protocol,
         || RpcError::File(std::io::ErrorKind::Other.into()),
     ];
     for error in caught {
@@ -665,8 +664,11 @@ async fn a_failed_refresh_counts_and_tries_the_file_again_only_when_transient() 
         assert_eq!(*source.refreshes.lock().unwrap(), 1, "{shown}");
         assert_eq!(std::fs::read(&path).unwrap(), b"abc");
     }
-    // Any other refresh error ends the transfer.
-    let passed: [fn() -> RpcError; 6] = [
+    // Any other refresh error ends the transfer. A protocol failure is not
+    // in 9.x's list either: Telethon raises it as TypeNotFoundError,
+    // InvalidBufferError or SecurityError, which the refresh lets through.
+    let passed: [fn() -> RpcError; 7] = [
+        || RpcError::Protocol,
         || RpcError::Unauthorized,
         || RpcError::CodeExpired,
         || RpcError::Stopped,
