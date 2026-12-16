@@ -17,6 +17,32 @@ permissions:
   contents: read
 
 jobs:
+  windows:
+    name: Windows build
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      # The session lock has a Windows-only branch that no other job compiles.
+      - run: cargo check --locked --tests -p ta-telegram
+      - run: cargo check --locked --workspace --all-targets
+      # Run, not only compile, the settings tests that have Windows-only cases.
+      - run: cargo test --locked -p ta-config --no-fail-fast
+      # Code behind #[cfg(unix)] leaves warnings that only a Windows build sees.
+      - run: cargo clippy --locked --keep-going --workspace --all-targets -- -D warnings
+
   workspace:
     name: Rust workspace
     runs-on: ubuntu-latest
@@ -43,7 +69,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ffmpeg
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      # Run every crate even after one fails, so one red crate cannot hide another.
+      - run: cargo test --locked --workspace --no-fail-fast
       - name: Exercise isolated PostgreSQL and FFmpeg integrations
         run: |
           pg_bin=$(pg_config --bindir)
