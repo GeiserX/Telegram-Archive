@@ -1,4 +1,4 @@
-"""Telegram Archive: incremental Telegram backups you can browse.
+"""Archive-TG: incremental Telegram backups you can browse.
 
 The Python API is small on purpose::
 

@@ -1,4 +1,4 @@
-//! Offline-capable scheduling and operator health for Telegram Archive.
+//! Offline-capable scheduling and operator health for Archive-TG.
 //! All instants at the API boundary are UTC. Only cron operates in wall time.
 //!
 //! Parse the configured expression once with [cron::Cron::parse] and the

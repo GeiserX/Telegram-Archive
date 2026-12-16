@@ -15,6 +15,29 @@
   `drumsergio/telegram-archive:9` and `drumsergio/telegram-archive-viewer:9`.
   Verify the new Overview links when Pages goes live in step 3.
 
+- [ ] **Lead** checks every row of `docs/rust-rewrite/9x-port-ledger.md` on
+  the release head against the ledger's cut-over rule. A row with status `GAP`
+  or `pending` blocks the release. A row with status `gap, after v10` does not
+  (today row 75). A row that names its own release condition blocks until that
+  condition holds (today row 14: the Windows wheel job, until #806 lands).
+  Every other status passes, such as `carried`, `same as 9.14.2` and
+  `not applicable`.
+- [ ] **Lead** checks that the pending ledger rows are fixed on the release
+  head: row 31 (the `CHECKPOINT_INTERVAL` port) and row 63 (users keep a
+  removed username, last name or phone). Each one blocks the release.
+- [ ] **Lead** checks, once `rust/v10-switch` and `rust/batch-5-next` have
+  joined, that the upgrading link from #790 resolves. It points to the
+  `upgrading-to-100` anchor on the upgrade page from #798, which lands in #821.
+  #790 reaches `rust/batch-5-next` only after #821 reaches `rust/v10-switch`,
+  so the link works only after the two branches join.
+- [ ] **Lead** checks that step 5 of the 10.0 upgrade guide explains an empty
+  session `-wal`. The TA_TEST_PYTHON follow-up PR adds that entry. If that PR
+  misses the release, add the entry to the guide before the tag. It says: if
+  the first start refuses because a `-wal` file is next to the 9.x session,
+  stop 9.x. Never remove a `-wal` file that is not empty. Remove the `-wal`
+  and `-shm` files only when `lsof <SESSION_NAME>.session` prints nothing and
+  the `-wal` file is 0 bytes.
+
 ## Release day
 
 Complete these steps in order. **Stop if the previous step or any check failed.**

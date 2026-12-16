@@ -739,7 +739,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     logger.info("Database connection closed")
 
 
-app = FastAPI(title="Telegram Archive", lifespan=lifespan)
+app = FastAPI(title="Archive-TG", lifespan=lifespan)
 
 # Enable CORS
 # CORS_ORIGINS env var: comma-separated list of allowed origins (default: "*")
