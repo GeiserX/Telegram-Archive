@@ -47,6 +47,44 @@ pub async fn initialize(db: &Database, storage: std::path::PathBuf) -> ta_db::Re
     Ok(())
 }
 
+/// The viewer owns this job even when backups run in another process.
+/// Recompute the next local hour after each run instead of using a 24h timer.
+pub async fn daily(db: Database, storage: std::path::PathBuf, viewer: ta_config::ViewerConfig) {
+    loop {
+        tokio::time::sleep(until_next_calculation(&viewer, ta_clock::now())).await;
+        if calculate_and_store_statistics(&db, Some(storage.clone()))
+            .await
+            .is_err()
+        {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr().lock(), "Daily statistics unavailable");
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        }
+    }
+}
+
+fn until_next_calculation(
+    viewer: &ta_config::ViewerConfig,
+    now: DateTime<chrono::Utc>,
+) -> std::time::Duration {
+    use chrono::Timelike;
+
+    let local = now.with_timezone(&viewer.viewer_timezone);
+    let hour = u32::from(viewer.stats_calculation_hour);
+    let mut day = local.date_naive();
+    if local.hour() >= hour {
+        day = day.succ_opt().expect("next calendar day");
+    }
+    let target = day.and_hms_opt(hour, 0, 0).expect("validated viewer hour");
+    // Use the first occurrence of a repeated hour. For a skipped hour,
+    // preserve the wall-clock delay, as the viewer did in 9.x.
+    let wait = target
+        .and_local_timezone(viewer.viewer_timezone)
+        .earliest()
+        .map_or_else(|| target - local.naive_local(), |next| next - local);
+    wait.to_std().expect("future local hour")
+}
+
 #[cfg(test)]
 mod tests;
 

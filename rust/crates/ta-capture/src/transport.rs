@@ -269,28 +269,6 @@ pub(crate) fn cdn_options(config: &AccountScopedConfig<'_>) -> Option<Options> {
     Some(opts)
 }
 
-/// The refresh failures 9.x catches in `_refresh_message_for_media`
-/// (telegram_backup.py:4959-4961) before it tries the file again with the
-/// reference it has. Anything else still ends the transfer.
-fn retry_anyway(error: &Error) -> bool {
-    matches!(
-        error,
-        // RPCError: any error the server answered, flood waits included.
-        // RefreshFile also stands for a message that is gone, which 9.x
-        // treats the same way (:4962-4964).
-        Error::Rpc { .. }
-            | Error::Flood { .. }
-            | Error::Unauthorized
-            | Error::CodeExpired
-            | Error::RefreshFile
-            // ConnectionError: the connection broke or the sender stopped.
-            | Error::Disconnected
-            | Error::Stopped
-            // OSError
-            | Error::File(_)
-    )
-}
-
 pub(crate) async fn transfer(
     source: &impl Source,
     peer: PeerRef,
@@ -337,25 +315,29 @@ pub(crate) async fn transfer(
         };
         match result {
             Some(Ok(FileOutcome::Saved { bytes })) if bytes == size => return Ok(()),
+            Some(Ok(FileOutcome::Saved { bytes })) if bytes < size => return Err(Error::Short),
             Some(Ok(_)) => return Err(Error::Size),
             // A download that timed out or stopped short of the declared
             // size is tried again at once with the same reference: no
-            // refresh and no wait (telegram_backup.py:5027-5038 and
-            // :5066-5082). Its staging file is already gone, so the next
-            // attempt starts clean (:5011-5013).
+            // refresh and no wait (telegram_backup.py:4981-4992 and
+            // :5020-5036). Its staging file is already gone, so the next
+            // attempt starts clean (:4966-4967).
             None | Some(Err(Error::Short)) if more => {}
             None => return Err(Error::Disconnected),
             Some(Err(Error::RefreshFile)) if more => {
-                // A refresh that misses its deadline or fails the way
-                // retry_anyway lists keeps the current reference and tries
-                // the file again, as 9.x does (telegram_backup.py:4945-4961
-                // and :5058-5063).
-                let fresh =
-                    match tokio::time::timeout(policy.timeout, source.refresh(peer, id)).await {
-                        Ok(Ok(message)) => message,
-                        Ok(Err(error)) if !retry_anyway(&error) => return Err(error),
-                        _ => continue,
-                    };
+                // A refresh that misses its deadline, or fails on Telegram's
+                // side, keeps the current reference and tries the file again,
+                // as 9.x does (telegram_backup.py:4913-4915 and :5004-5018).
+                let Ok(fresh) =
+                    tokio::time::timeout(policy.timeout, source.refresh(peer, id)).await
+                else {
+                    continue;
+                };
+                let fresh = match fresh {
+                    Ok(fresh) => fresh,
+                    Err(e) if passing(&e) => continue,
+                    Err(e) => return Err(e),
+                };
                 let e::Message::Message(m) = fresh else {
                     return Err(Error::RefreshFile);
                 };
@@ -377,4 +359,17 @@ pub(crate) async fn transfer(
         }
     }
     Err(Error::RefreshFile)
+}
+
+/// The refresh failures that 9.x swallows: RPC, connection and I/O errors
+/// (telegram_backup.py:4913). Any other failure ends the transfer.
+fn passing(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Rpc { .. }
+            | Error::Flood { .. }
+            | Error::Disconnected
+            | Error::Protocol
+            | Error::File(_)
+    )
 }

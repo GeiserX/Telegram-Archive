@@ -876,3 +876,232 @@ async fn reconciliation_keeps_a_newer_committed_reaction_receipt() {
             .unwrap();
     assert!(stamp.parse::<i64>().unwrap() > 1_700_000_000_000_000);
 }
+
+#[tokio::test]
+async fn a_failed_rotation_batch_does_not_stop_older_batches() {
+    let (db, p) = fixture().await;
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let s = Synthetic::default();
+    let mut cfg = config();
+    cfg.sync_deletions_edits_days = 0.5;
+    cfg.sync_deletions_edits_older_per_run = 101;
+    sqlx::raw_sql(
+        "WITH RECURSIVE ids(i) AS (SELECT 3 UNION ALL SELECT i+1 FROM ids WHERE i<102)
+        INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+            SELECT 1,42,i,'2020-01-01 00:00:00.000000',0,0 FROM ids;
+        CREATE TRIGGER reject BEFORE UPDATE OF text ON messages WHEN NEW.id=102
+            BEGIN SELECT RAISE(ABORT,'constraint'); END;",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    s.reply(vec![]);
+    s.reply(vec![message(102, "rejected").into()]);
+    s.reply(vec![message(1, "after").into()]);
+    let r = run(&store, &s, &cfg, vec![42], false).await.unwrap();
+    assert_eq!((r.edited, r.failed_batches), (1, 1));
+    let text: String =
+        sqlx::query_scalar("SELECT text FROM messages WHERE account_id=1 AND chat_id=42 AND id=1")
+            .fetch_one(&p)
+            .await
+            .unwrap();
+    assert_eq!(text, "after");
+}
+
+// 9.x leaves a chat whose reaction write failed out of the cycle's done set
+// (telegram_backup.py:4225-4236), so a deferred cycle comes back to it.
+#[tokio::test]
+async fn a_rejected_reaction_write_leaves_the_chat_for_the_deferred_cycle() {
+    let (db, p) = fixture().await;
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let s = Synthetic::default();
+    let mut cfg = config();
+    cfg.sync_deletions_edits = false;
+    cfg.listener.reaction_resweep_days = 1.;
+    cfg.listener.reaction_resweep_batch_delay_seconds = 0.;
+    sqlx::raw_sql(
+        "CREATE TRIGGER reject BEFORE INSERT ON reactions WHEN NEW.chat_id=42
+            BEGIN SELECT RAISE(ABORT,'constraint'); END;",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let updates = |chat| {
+        Ok(t::Updates {
+            updates: vec![
+                t::UpdateMessageReactions {
+                    peer: PeerId::user(chat).unwrap().into(),
+                    msg_id: 2,
+                    top_msg_id: None,
+                    saved_peer_id: None,
+                    reactions: reactions(false, &[6]),
+                }
+                .into(),
+            ],
+            users: vec![],
+            chats: vec![],
+            date: 0,
+            seq: 0,
+        }
+        .into())
+    };
+    s.updates.borrow_mut().extend([updates(42), Err(flood())]);
+    let r = run(&store, &s, &cfg, vec![42, 43], false).await.unwrap();
+    assert_eq!((r.failed_batches, r.deferred), (1, 1));
+    let data: serde_json::Value = serde_json::from_str(
+        &store
+            .meta("reaction_resweep_cycle_done")
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(data["done"], serde_json::json!([]));
+    sqlx::raw_sql("DROP TRIGGER reject")
+        .execute(&p)
+        .await
+        .unwrap();
+    s.updates.borrow_mut().extend([updates(42), updates(43)]);
+    run(&store, &s, &cfg, vec![42, 43], false).await.unwrap();
+    let counts: Vec<(i64, i32)> = sqlx::query_as(
+        "SELECT chat_id,count FROM reactions WHERE account_id=1 AND message_id=2 ORDER BY chat_id",
+    )
+    .fetch_all(&p)
+    .await
+    .unwrap();
+    assert_eq!(counts, [(42, 6), (43, 6)]);
+}
+
+#[tokio::test]
+async fn a_rejected_reaction_write_does_not_stop_the_resweep() {
+    let (db, p) = fixture().await;
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let s = Synthetic::default();
+    let mut cfg = config();
+    cfg.sync_deletions_edits = false;
+    cfg.listener.reaction_resweep_days = 1.;
+    cfg.listener.reaction_resweep_batch_delay_seconds = 0.;
+    sqlx::raw_sql(
+        "CREATE TRIGGER reject BEFORE INSERT ON reactions WHEN NEW.chat_id=42
+            BEGIN SELECT RAISE(ABORT,'constraint'); END;",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let updates = |chat| {
+        Ok(t::Updates {
+            updates: vec![
+                t::UpdateMessageReactions {
+                    peer: PeerId::user(chat).unwrap().into(),
+                    msg_id: 2,
+                    top_msg_id: None,
+                    saved_peer_id: None,
+                    reactions: reactions(false, &[6]),
+                }
+                .into(),
+            ],
+            users: vec![],
+            chats: vec![],
+            date: 0,
+            seq: 0,
+        }
+        .into())
+    };
+    s.updates.borrow_mut().extend([updates(42), updates(43)]);
+    let r = run(&store, &s, &cfg, vec![42, 43], false).await.unwrap();
+    assert_eq!(r.failed_batches, 1);
+    let counts: Vec<(i64, i32)> =
+        sqlx::query_as("SELECT chat_id,count FROM reactions WHERE account_id=1 AND message_id=2")
+            .fetch_all(&p)
+            .await
+            .unwrap();
+    assert_eq!(counts, [(43, 6)]);
+}
+
+fn reaction_updates(chat: i64, id: i32) -> ReadResult<e::Updates> {
+    Ok(t::Updates {
+        updates: vec![
+            t::UpdateMessageReactions {
+                peer: PeerId::user(chat).unwrap().into(),
+                msg_id: id,
+                top_msg_id: None,
+                saved_peer_id: None,
+                reactions: reactions(false, &[6]),
+            }
+            .into(),
+        ],
+        users: vec![],
+        chats: vec![],
+        date: 0,
+        seq: 0,
+    }
+    .into())
+}
+
+// 9.x leaves any chat that raised out of the cycle's done set
+// (telegram_backup.py:4225-4236), a failed read as much as a failed write.
+#[tokio::test]
+async fn a_failed_reaction_read_leaves_the_chat_for_the_deferred_cycle() {
+    let (db, _) = fixture().await;
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let s = Synthetic::default();
+    let mut cfg = config();
+    cfg.sync_deletions_edits = false;
+    cfg.listener.reaction_resweep_days = 1.;
+    cfg.listener.reaction_resweep_batch_delay_seconds = 0.;
+    s.updates
+        .borrow_mut()
+        .extend([Err(ReadError::Disconnected), Err(flood())]);
+    s.lookups
+        .borrow_mut()
+        .push_back(Err(ReadError::Disconnected));
+    let r = run(&store, &s, &cfg, vec![42, 43], false).await.unwrap();
+    assert_eq!((r.failed_batches, r.deferred), (1, 1));
+    let data: serde_json::Value = serde_json::from_str(
+        &store
+            .meta("reaction_resweep_cycle_done")
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(data["done"], serde_json::json!([]));
+    assert_eq!(data["partial"], serde_json::json!({"43": 0}));
+}
+
+// A batch that did not land is read again: a later flood in the same chat
+// saves the resume point at that batch, not past it.
+#[tokio::test]
+async fn a_flood_after_a_failed_batch_resumes_at_the_failed_batch() {
+    let (db, p) = fixture().await;
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let s = Synthetic::default();
+    let mut cfg = config();
+    cfg.sync_deletions_edits = false;
+    cfg.listener.reaction_resweep_days = 1.;
+    cfg.listener.reaction_resweep_batch_delay_seconds = 0.;
+    sqlx::raw_sql(
+        "UPDATE messages SET date=CURRENT_TIMESTAMP WHERE account_id=1 AND chat_id=42;
+        WITH RECURSIVE ids(i) AS (SELECT 3 UNION ALL SELECT i+1 FROM ids WHERE i<101)
+        INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned) SELECT 1,42,i,CURRENT_TIMESTAMP,0,0 FROM ids;
+        CREATE TRIGGER reject BEFORE INSERT ON reactions WHEN NEW.chat_id=42
+            BEGIN SELECT RAISE(ABORT,'constraint'); END;",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    s.updates
+        .borrow_mut()
+        .extend([reaction_updates(42, 2), Err(flood())]);
+    let r = run(&store, &s, &cfg, vec![42], false).await.unwrap();
+    assert_eq!((r.failed_batches, r.deferred), (1, 1));
+    let data: serde_json::Value = serde_json::from_str(
+        &store
+            .meta("reaction_resweep_cycle_done")
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(data["partial"], serde_json::json!({"42": 0}));
+}

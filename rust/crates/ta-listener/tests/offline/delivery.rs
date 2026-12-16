@@ -198,6 +198,7 @@ async fn failed_writes_cannot_publish_or_checkpoint_and_viewer_errors_are_isolat
             queue: VecDeque::from([batch(vec![update])]),
             acks: 0,
             fail_ack: false,
+            held: None,
         };
         assert!(
             live.drive(&mut feed, &mut Offline, pending())
@@ -217,6 +218,7 @@ async fn failed_writes_cannot_publish_or_checkpoint_and_viewer_errors_are_isolat
         queue: VecDeque::from([batch(vec![delete(&[2])])]),
         acks: 0,
         fail_ack: false,
+        held: None,
     };
     // End of this synthetic feed is a transport stop after the successful ack.
     assert!(matches!(
@@ -357,6 +359,7 @@ async fn shutdown_finishes_the_started_envelope_and_bounds_stalled_hooks() {
         ]),
         acks: 0,
         fail_ack: false,
+        held: None,
     };
     let stop = async {
         local.recv().await.unwrap();

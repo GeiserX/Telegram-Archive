@@ -827,6 +827,7 @@ impl Tx {
         Ok(())
     }
 
+    /// True when the write changed the stored aggregate.
     pub(super) async fn reconcile(
         &mut self,
         a: i32,
@@ -835,7 +836,7 @@ impl Tx {
         counts: &[(String, i32)],
         now: Time,
         source: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Writers for this account are serialized, but their buffered snapshots
         // can arrive out of order. Compare full receipts, then bind the same
         // whole microsecond to both databases for history and reaction dates.
@@ -858,7 +859,7 @@ impl Tx {
             .await?
             .is_none()
         {
-            return Ok(());
+            return Ok(false);
         }
         let parent: Option<(Option<String>,)> = rows!(
             self,
@@ -874,12 +875,12 @@ impl Tx {
             Stamp(now)
         );
         let Some((watermark,)) = parent else {
-            return Ok(());
+            return Ok(false);
         };
         if let Some(value) = &watermark
             && decode_receipt(value)? > at
         {
-            return Ok(());
+            return Ok(false);
         }
         type Prior = (i32, String, i32, Option<Time>, Option<Time>);
         let prior:Vec<Prior>=rows!(self,fetch_all,
@@ -1005,7 +1006,7 @@ impl Tx {
         } else if watermark.is_some() {
             run!(self, "DELETE FROM metadata WHERE key=$1", &key);
         }
-        Ok(())
+        Ok(changed)
     }
 }
 

@@ -193,15 +193,16 @@ impl Backup<'_> {
             None => self.serial(source, dc, options.cdn, &mut file).await?,
         };
         file.flush().await?;
-        // Not a finished file. The caller may try it again, as 9.x does
-        // with ShortDownloadError (message_utils.py check_complete_download).
+        if source.expected_bytes.is_some_and(|n| bytes > n) || file.metadata().await?.len() != bytes
+        {
+            return Err(Error::Size);
+        }
+        // An empty transfer of a file with a known size is short, as in 9.x
+        // (message_utils.py:562-577), so it is retried like any other.
         if source.expected_bytes.is_some_and(|n| bytes < n) {
             return Err(Error::Short);
         }
-        if bytes == 0
-            || source.expected_bytes.is_some_and(|n| bytes != n)
-            || file.metadata().await?.len() != bytes
-        {
+        if bytes == 0 {
             return Err(Error::Size);
         }
         file.sync_all().await?;

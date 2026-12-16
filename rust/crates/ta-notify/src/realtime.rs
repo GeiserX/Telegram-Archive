@@ -1,7 +1,6 @@
 //! Viewer updates over PostgreSQL LISTEN/NOTIFY or the SQLite HTTP push route.
 
 use std::{
-    env,
     future::{Future, poll_fn},
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
@@ -75,19 +74,23 @@ impl Default for RealtimeConfig {
 
 impl RealtimeConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_vars(|key| ta_config::environment::var(key).ok())
+    }
+
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let mut config = Self {
-            database_url: env::var("DATABASE_URL").unwrap_or_default(),
-            db_type: env::var("DB_TYPE").unwrap_or_default(),
+            database_url: var("DATABASE_URL").unwrap_or_default(),
+            db_type: var("DB_TYPE").unwrap_or_default(),
             ..Self::default()
         };
         if !uses_postgres(&config.database_url, &config.db_type) {
-            if let Ok(host) = env::var("VIEWER_HOST") {
+            if let Some(host) = var("VIEWER_HOST") {
                 config.viewer_host = host;
             }
-            if let Ok(port) = env::var("VIEWER_PORT") {
-                config.viewer_port = port.parse().map_err(|_| ConfigError::HttpEndpoint)?;
+            if let Some(port) = var("VIEWER_PORT") {
+                config.viewer_port = port.trim().parse().map_err(|_| ConfigError::HttpEndpoint)?;
             }
-            config.push_secret = env::var("INTERNAL_PUSH_SECRET").ok();
+            config.push_secret = var("INTERNAL_PUSH_SECRET");
         }
         Ok(config)
     }
@@ -400,5 +403,20 @@ async fn deliver_inline(payload: &str, callback: &Callback) {
         .await;
     if !finished {
         log::warn!("Realtime callback failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_viewer_port_is_trimmed_as_the_config_check_trims_it() {
+        let with = |port: &'static str| {
+            RealtimeConfig::from_vars(move |key| (key == "VIEWER_PORT").then(|| port.to_owned()))
+        };
+        assert_eq!(with(" 8000 ").unwrap().viewer_port, 8000);
+        assert_eq!(with("8001").unwrap().viewer_port, 8001);
+        assert!(with("80x").is_err());
     }
 }

@@ -232,3 +232,27 @@ async fn migration_type_and_whitelist_admissions_respect_existing_policy() {
         assert!(sweep.source.lookups.lock().unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn one_failed_follow_lookup_does_not_block_the_others() {
+    let wanted = Ids::from([OTHER, CHAT]);
+    let down = Some(PeerId::channel(8).unwrap());
+    let source = Fake {
+        down,
+        ..Default::default()
+    };
+    let mut catalog = Catalog::default();
+    let admitted = catalog.admit_followed(&source, &wanted).await.unwrap();
+    assert_eq!(admitted, Ids::from([CHAT]));
+    assert!(!catalog.peers.contains_key(&OTHER));
+    // An account-wide failure still stops the pass.
+    let flood = Fake {
+        down,
+        flood: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        Catalog::default().admit_followed(&flood, &wanted).await,
+        Err(CaptureError::Flood { .. })
+    ));
+}

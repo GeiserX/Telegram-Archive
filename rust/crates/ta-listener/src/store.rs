@@ -5,11 +5,12 @@ use crate::{
     Ids, Listener, Result, Target,
     delivery::Before,
     driver::key,
+    guard::{Verdict, Window},
     media::Attachment,
     wire::{Message, Peers},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::NaiveDateTime as Time;
+use chrono::{DateTime, NaiveDateTime as Time, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Sqlite, Transaction};
@@ -121,11 +122,6 @@ impl Listener<'_> {
         Ok(())
     }
 
-    pub(super) async fn note_emoji(&self, id: i64) -> Result<()> {
-        let mut tx = self.writer().await?;
-        tx.emoji(id).await?;
-        tx.commit().await
-    }
     // The writer also repairs missing history baselines on unchanged reads.
     // Only visible aggregate changes should reach viewer subscribers.
     // None means that the archive has no such message.
@@ -214,8 +210,26 @@ impl Listener<'_> {
 
     // Read the preimage while holding the same account lock as the mutation.
     // Repeated tombstones still update the viewer, but never fire a second hook.
-    pub(super) async fn remove(&self, c: i64, id: i64, now: Time) -> Result<Option<Before>> {
+    fn deletion_key(&self, c: i64) -> String {
+        format!("listener:deletion:{}:{c}", self.account_id())
+    }
+
+    /// Decide one deletion and apply it in a single writer transaction, so a
+    /// replay, a restart or a second writer meets this charge. `None`: the
+    /// limiter denied it. Otherwise the prior row, if the webhook wants it.
+    pub(super) async fn remove(
+        &mut self,
+        c: i64,
+        id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Option<Before>>> {
         let a = self.account_id();
+        let cfg = &self.config.base.listener;
+        let (seconds, threshold) = (
+            cfg.mass_operation_window_seconds,
+            cfg.mass_operation_threshold,
+        );
+        let key = self.deletion_key(c);
         let mut tx = self.writer().await?;
         // Match the reaction writer and chat purge before touching child rows.
         if let Tx::Pg(transaction) = &mut tx {
@@ -225,6 +239,62 @@ impl Listener<'_> {
                 .fetch_optional(&mut **transaction)
                 .await?;
         }
+        // FOR UPDATE locks no row that does not exist yet: seed it first.
+        // SQLite's BEGIN IMMEDIATE already holds the write lock.
+        write!(
+            &mut tx,
+            "INSERT INTO metadata(key,value) VALUES($1,'') ON CONFLICT(key) DO NOTHING",
+            &key
+        );
+        let stored: Option<String> = match &mut tx {
+            Tx::Lite(t) => {
+                sqlx::query_scalar("SELECT value FROM metadata WHERE key=$1")
+                    .bind(&key)
+                    .fetch_one(&mut **t)
+                    .await?
+            }
+            Tx::Pg(t) => {
+                sqlx::query_scalar("SELECT value FROM metadata WHERE key=$1 FOR UPDATE")
+                    .bind(&key)
+                    .fetch_one(&mut **t)
+                    .await?
+            }
+        };
+        let mut window = match stored.as_deref() {
+            None | Some("") => Window::default(),
+            Some(raw) => Window::decode(raw).unwrap_or_else(|| {
+                // The key names its account; the chat stays out of the log.
+                eprintln!(
+                    "Replacing an unreadable deletion limiter row (listener:deletion:{a}:*)."
+                );
+                Window::default()
+            }),
+        };
+        // Counted only once the decision commits: a rolled-back trip is
+        // decided again on redelivery.
+        let mut decided = crate::Stats::default();
+        let (allowed, charged) = match window.decided(id, now, seconds) {
+            Some(allowed) => (allowed, false),
+            None => match window.allow(id, now, seconds, threshold, &mut decided) {
+                Verdict::Allowed => (true, true),
+                Verdict::Tripped => (false, true),
+                Verdict::Blocked => (false, false),
+            },
+        };
+        if charged {
+            write!(
+                &mut tx,
+                "UPDATE metadata SET value=$2 WHERE key=$1",
+                &key,
+                window.encode()
+            );
+        }
+        if !allowed {
+            tx.commit().await?;
+            self.stats.add_limiter(&decided);
+            return Ok(None);
+        }
+        let now = now.naive_utc();
         let prior = if self.wants(crate::Hook::MessageDeleted, c) {
             type Deleted = (Option<i64>, Option<String>, Option<String>, Option<String>);
             let row: Option<Deleted> = rows!(&mut tx,fetch_optional,
@@ -284,7 +354,8 @@ impl Listener<'_> {
             }
         }
         tx.commit().await?;
-        Ok(prior)
+        self.stats.add_limiter(&decided);
+        Ok(Some(prior))
     }
 
     pub(super) async fn poll_targets(&self, poll: i64) -> Result<Vec<Target>> {
@@ -740,12 +811,44 @@ impl Listener<'_> {
                 if downloaded != 0 {
                     return Ok((None, false));
                 }
+                // An edit that keeps the file leaves a pending row to the
+                // backup, unless this envelope's own replacement retries.
+                if edit && !self.replacing.contains(&old) {
+                    return Ok((None, false));
+                }
                 storage = old;
             }
         } else if edit {
             return Ok((None, false));
         }
         Ok((Some(storage), replaced))
+    }
+    /// The current media row in the shape of a live frame.
+    pub(super) async fn media_row(&self, storage: &str) -> Result<Option<Value>> {
+        type Row = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<i32>,
+            Option<i32>,
+            Option<i32>,
+            i32,
+        );
+        let row: Option<Row> = read!(
+            self.db,
+            fetch_optional,
+            "SELECT id,type,file_path,file_name,file_size,mime_type,width,height,duration,downloaded
+             FROM media WHERE account_id=$1 AND id=$2",
+            self.account_id(),
+            storage
+        );
+        Ok(row.map(|(id, kind, path, name, size, mime, width, height, duration, downloaded)| {
+            json!({"id":id,"type":kind,"file_path":path,"file_name":name,"file_size":size,
+                "mime_type":mime,"width":width,"height":height,"duration":duration,"downloaded":downloaded})
+        }))
     }
     pub(super) async fn capture(
         &self,
@@ -796,7 +899,7 @@ impl Listener<'_> {
 // default account never reads a second account's snapshots on restart.
 impl Listener<'_> {
     fn reaction_prefix(&self) -> String {
-        format!("listener:reaction:{}:", self.account_id())
+        ta_backup::listener_reaction_prefix(self.account_id())
     }
 
     pub(super) async fn journal_reactions(&self, incoming: &crate::Pending) -> Result<()> {

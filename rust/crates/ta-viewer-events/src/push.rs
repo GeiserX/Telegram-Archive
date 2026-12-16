@@ -182,12 +182,7 @@ pub async fn subscribe(
         _ => return Err(missing()),
     };
     let user = &identity.user;
-    let (accounts, granted_refs) = access.snapshot();
-    // The topic column is numeric. Intersect the grant with the requested
-    // ref so equal chat ids on another account cannot match this topic.
     let name = topic.as_ref().map(|c| c.chat_ref.as_str());
-    let refs = name.map(|r| json!([r]).to_string()).or(granted_refs);
-    let legacy = (accounts.is_some() || refs.is_some()).then_some("[]");
     let agent: String = headers
         .get(USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -196,8 +191,9 @@ pub async fn subscribe(
         .take(500)
         .collect();
     // A channel records only its owner name, and delivery decides by that
-    // name. Ownership is read and the channel stored in one transaction that
-    // holds the name, so a change that removes the name's channels either
+    // name. Session liveness, grant snapshots, ownership and the channel
+    // upsert all run in one transaction that holds the name, so a logout,
+    // reset, end-all or link change that removes the name's channels either
     // committed first and is seen here, or runs after and removes this one.
     // A refusal stores nothing; the session stays valid for reads and sockets.
     const UPSERT: &str = "INSERT INTO push_subscriptions (endpoint,p256dh,auth,chat_id,username,allowed_chat_ids,allowed_accounts,allowed_chat_refs,user_agent)
@@ -213,11 +209,26 @@ pub async fn subscribe(
         )
     };
     macro_rules! register {
-        ($pool:expr) => {{
-            let mut tx = $pool.begin().await.map_err(unavailable)?;
+        ($tx:expr, $refresh:ident) => {{
+            let mut tx = $tx;
             ta_db::lock_name(&mut *tx, &user.username)
                 .await
                 .map_err(unavailable)?;
+            let access = identity
+                .$refresh(&app, &mut *tx)
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(unauthorized)?;
+            if let Some(chat) = &topic
+                && !access.allows(chat)
+            {
+                return Err(missing());
+            }
+            let (accounts, granted_refs) = access.snapshot();
+            // The topic column is numeric. Intersect the grant with the requested
+            // ref so equal chat ids on another account cannot match this topic.
+            let refs = name.map(|r| json!([r]).to_string()).or(granted_refs);
+            let legacy = (accounts.is_some() || refs.is_some()).then_some("[]");
             let owner = ta_db::push_owner(
                 &mut *tx,
                 &user.username,
@@ -244,8 +255,15 @@ pub async fn subscribe(
         }};
     }
     match &app.db {
-        Database::Sqlite(pool) => register!(pool),
-        Database::Postgres(pool) => register!(pool),
+        Database::Sqlite(pool) => register!(
+            pool.begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(unavailable)?,
+            refresh_sqlite
+        ),
+        Database::Postgres(pool) => {
+            register!(pool.begin().await.map_err(unavailable)?, refresh_postgres)
+        }
     }
     Ok(Json(json!({"status":"subscribed","chat_ref":name})))
 }

@@ -364,12 +364,15 @@ impl Catalog {
             match source.followed_dialog(peer, hints.get(&id).copied()).await {
                 Ok(Some(d)) if d.peer.id == peer && d.kind.is_group => self.insert(id, d),
                 Ok(_) => (),
-                // An invalid or inaccessible peer should not block the others.
-                Err(ta_telegram::Error::Rpc {
-                    code: 400 | 403, ..
-                }) => (),
-                Err(e) if inaccessible(&e) => (),
-                Err(e) => return Err(e.into()),
+                // Only an account-wide failure stops the pass. Any other
+                // leaves this target pending for the next sweep, as 9.x
+                // handles each target on its own.
+                Err(
+                    e @ (ta_telegram::Error::Flood { .. }
+                    | ta_telegram::Error::Unauthorized
+                    | ta_telegram::Error::Stopped),
+                ) => return Err(e.into()),
+                Err(_) => (),
             }
         }
         Ok(())
@@ -743,24 +746,9 @@ async fn direct(
     let mut budget = usize::MAX;
     let mut failed = Ids::new();
     for chunk in refs.chunks(100) {
-        // One bad peer fails the whole batch, so ask for each peer on its own.
-        let replies = match source.peer_dialogs(chunk).await {
-            Ok(r) => vec![r],
-            Err(e) if !peer_error(&e) => return Err(e.into()),
-            Err(_) => {
-                let mut replies = vec![];
-                for peer in chunk {
-                    match source.peer_dialogs(std::slice::from_ref(peer)).await {
-                        Ok(r) => replies.push(r),
-                        Err(e) if peer_error(&e) => failed.extend(peer.id.bot_api_dialog_id()),
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                replies
-            }
-        };
-        for reply in &replies {
-            let e::messages::PeerDialogs::Dialogs(r) = reply;
+        let (replies, bad) = split(chunk, |c| async move { source.peer_dialogs(c).await }).await?;
+        failed.extend(bad.into_iter().filter_map(|p| p.id.bot_api_dialog_id()));
+        for e::messages::PeerDialogs::Dialogs(r) in &replies {
             catalog.collect(
                 DialogPage {
                     dialogs: &r.dialogs,
@@ -795,6 +783,44 @@ async fn direct(
         }
     }
     Ok(())
+}
+
+// One bad peer fails its whole chunk. Ask for each peer alone then, as
+// `retry` does, so only the failing peer is skipped. Returns the replies
+// and the peers that failed on their own. `fetch` is a plain closure over
+// one lifetime, not `AsyncFnMut`: the scheduler needs this future to be
+// `Send`, which `AsyncFnMut` cannot show.
+async fn split<'c, T, R, F>(
+    chunk: &'c [T],
+    mut fetch: impl FnMut(&'c [T]) -> F,
+) -> ta_telegram::Result<(Vec<R>, Vec<&'c T>)>
+where
+    F: Future<Output = ta_telegram::Result<R>>,
+{
+    match fetch(chunk).await {
+        Ok(r) => return Ok((vec![r], vec![])),
+        Err(e) if !peer_error(&e) => return Err(e),
+        Err(_) if chunk.len() == 1 => return Ok((vec![], chunk.iter().collect())),
+        Err(_) => {}
+    }
+    let (mut found, mut failed) = (vec![], vec![]);
+    for one in chunk {
+        match fetch(std::slice::from_ref(one)).await {
+            Ok(r) => found.push(r),
+            Err(e) if peer_error(&e) => failed.push(one),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((found, failed))
+}
+
+// The scheduled backup runs discovery on a multi-threaded runtime, so the
+// discovery future must be Send. This stops building if it is not.
+#[cfg(test)]
+#[allow(dead_code)]
+fn discover_is_send(source: Backup<'_>, config: &AccountScopedConfig<'_>, store: &Store) {
+    fn send<T: Send>(_: &T) {}
+    send(&discover(source, config, 0, Ids::new(), store));
 }
 
 pub(crate) async fn discover(
@@ -1118,6 +1144,36 @@ mod tests {
         let db = ta_db::Database::connect("sqlite::memory:").await.unwrap();
         db.migrate().await.unwrap();
         Store { db, account: 1 }
+    }
+
+    #[tokio::test]
+    async fn an_inaccessible_chunk_is_asked_again_one_peer_at_a_time() {
+        let private = || ta_telegram::Error::Rpc {
+            code: 400,
+            name: "CHANNEL_PRIVATE".into(),
+            value: None,
+        };
+        let mut calls = vec![];
+        let (found, failed) = split(&[1, 2, 3], |c: &[i32]| {
+            calls.push(c.to_vec());
+            let r = if c.contains(&2) {
+                Err(private())
+            } else {
+                Ok(c[0])
+            };
+            async move { r }
+        })
+        .await
+        .unwrap();
+        assert_eq!(found, [1, 3]);
+        assert_eq!(failed, [&2]);
+        assert_eq!(calls, [vec![1, 2, 3], vec![1], vec![2], vec![3]]);
+        // Any other failure still stops discovery.
+        let stopped = split(&[1, 2], |_: &[i32]| async {
+            ta_telegram::Result::<i32>::Err(ta_telegram::Error::Disconnected)
+        })
+        .await;
+        assert!(matches!(stopped, Err(ta_telegram::Error::Disconnected)));
     }
 
     #[tokio::test]

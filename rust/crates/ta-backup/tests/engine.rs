@@ -2561,3 +2561,29 @@ async fn an_empty_or_non_object_raw_data_still_takes_an_edit() {
     );
     assert_eq!((rows[1].1.as_str(), rows[1].2.as_str()), ("item 8", "[1]"));
 }
+
+#[tokio::test]
+async fn an_empty_metadata_mime_keeps_the_document_type() {
+    let (_, pool, _dir, archive) = setup().await;
+    let mut client = Transport::new(vec![attachment(7, 71)]);
+    client.metadata = Some(ta_backup::HistoryMetadata {
+        raw: ta_backup::Formatting::default().raw(),
+        media: Some(ta_backup::MediaMetadata {
+            kind: "document",
+            file_id: Some(71),
+            mime: Some(String::new()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    client.downloads.push_back(Err(Error::Client));
+    archive
+        .sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let mime: Option<String> = sqlx::query_scalar("SELECT mime_type FROM media WHERE message_id=7")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(mime.as_deref(), Some("application/octet-stream"));
+}

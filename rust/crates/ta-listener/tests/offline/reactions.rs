@@ -15,6 +15,7 @@ impl<'a> Live<'a> {
                 queue: envelopes.into_iter().collect(),
                 acks: 0,
                 fail_ack: false,
+                held: None,
             },
             idle,
         }
@@ -30,6 +31,10 @@ impl Source for Live<'_> {
             return pending().await;
         }
         self.feed.batch().await
+    }
+
+    fn pending_id(&self) -> u64 {
+        self.feed.pending_id()
     }
 
     async fn ack(&mut self) -> ta_telegram::Result<()> {

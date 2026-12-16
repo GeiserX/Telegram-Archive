@@ -88,7 +88,10 @@ mod tests {
             assert_eq!(now(), future);
             panic!("a failing test");
         });
-        assert!(failed.is_err());
+        // Only the test's own panic counts: a failed assertion above panics
+        // with another payload.
+        let payload = failed.unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"a failing test"));
         assert!(now() < future, "the clock stayed fixed at 2030");
     }
 

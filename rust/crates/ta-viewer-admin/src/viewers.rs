@@ -125,7 +125,9 @@ pub async fn create(admin: Admin, body: Bytes) -> Result {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(duplicate)?;
-        ta_db::purge_channels(&mut *tx, username).await?;
+        if active != 0 {
+            ta_db::purge_channels(&mut *tx, username).await?;
+        }
         tx.commit().await?;
         id
     });

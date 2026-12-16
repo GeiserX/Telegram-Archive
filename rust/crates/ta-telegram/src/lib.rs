@@ -24,7 +24,7 @@ pub use grammers_client::{
 };
 pub use messages::{History, Lookup, Observation};
 pub use pages::{DialogCursor, Folder, Page, TopicCursor};
-pub use updates::{Event, Listener, classify};
+pub use updates::{Event, Listener, classify, envelope_id};
 
 use grammers_client::{
     InvocationError,
@@ -81,8 +81,8 @@ pub enum Error {
     Cdn,
     #[error("file empty, truncated, or larger than allowed")]
     Size,
-    /// The download ended before the size Telegram declares for the file.
-    #[error("download stopped before the declared size")]
+    /// The transfer ended before the declared size. A retry may complete it.
+    #[error("download ended before the declared size")]
     Short,
     /// The destination was published or already exists. Dropping the path
     /// retries removing only the staging link.

@@ -146,11 +146,13 @@ fn coordinates_are_spelled_as_python_repr_spells_them() {
 
 // Opens an edit of the message while its preview downloads, and keeps it
 // open until the test commits it.
+#[cfg(unix)]
 struct Editing {
     pool: sqlx::PgPool,
     edit: Mutex<Option<sqlx::Transaction<'static, sqlx::Postgres>>>,
 }
 
+#[cfg(unix)]
 impl Source for Editing {
     async fn dc(&self) -> Rpc<i32> {
         Err(Error::Disconnected)
@@ -244,25 +246,32 @@ async fn postgres_does_not_publish_a_preview_over_a_concurrent_edit() {
     let mut maps = Previews::listener();
     let capture = maps.capture(&db, 1, &scope, Some(&source), location());
     tokio::pin!(capture);
-    // Commit the edit only once the publish waits on the message's row lock.
-    let finished = loop {
-        tokio::select! {
-            biased;
-            done = &mut capture => break Some(done.unwrap()),
-            waiting = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock')",
+    // Commit the edit only once the publish itself waits on the message's
+    // row lock. Finishing first means the race under test never happened.
+    let locked = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                 WHERE wait_event_type='Lock' AND query LIKE '%FOR UPDATE OF m%')",
             )
-            .fetch_one(pool) => if waiting.unwrap() {
-                break None;
-            },
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
         }
     };
+    tokio::select! {
+        biased;
+        _ = &mut capture => panic!("the capture finished before its publish met the row lock"),
+        found = tokio::time::timeout(std::time::Duration::from_secs(60), locked) => {
+            found.expect("the publish never waited on the row lock")
+        }
+    }
     let edit = source.edit.lock().unwrap().take().unwrap();
     edit.commit().await.unwrap();
-    let published = match finished {
-        Some(published) => published,
-        None => capture.await.unwrap(),
-    };
+    let published = capture.await.unwrap();
     assert_eq!(published, None);
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media")
         .fetch_one(pool)

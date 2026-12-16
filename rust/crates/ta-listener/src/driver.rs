@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{Error, Listener, Result, Stats};
 use chrono::{Local, Utc};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    time::Duration,
+};
 use ta_backup::Client;
 use ta_db::Database;
-use ta_telegram::{Account, ChannelState, UpdateAndPeers};
+use ta_telegram::{Account, ChannelState, UpdateAndPeers, tl::Serializable};
 use tokio::{
     sync::watch,
     time::{sleep, timeout},
@@ -19,6 +23,9 @@ pub trait Source {
     const TIMED_REACTIONS: bool = false;
 
     fn batch(&mut self) -> impl Future<Output = ta_telegram::Result<&UpdateAndPeers>> + Send;
+    /// The identity of the envelope that `batch` returned. Every repeat of it
+    /// keeps the identity until ack; no other envelope in the process shares it.
+    fn pending_id(&self) -> u64;
     fn ack(&mut self) -> impl Future<Output = ta_telegram::Result<()>> + Send;
 }
 
@@ -27,6 +34,9 @@ impl Source for ta_telegram::Listener<'_> {
 
     async fn batch(&mut self) -> ta_telegram::Result<&UpdateAndPeers> {
         self.batch().await
+    }
+    fn pending_id(&self) -> u64 {
+        self.pending_id()
     }
     async fn ack(&mut self) -> ta_telegram::Result<()> {
         self.ack().await
@@ -116,7 +126,7 @@ impl<'a> Listener<'a> {
                 loop {
                     // Keep the same receive future across ticks. Restarting a
                     // transport difference request could starve the receiver.
-                    let batch = {
+                    {
                         let receive = source.batch();
                         tokio::pin!(receive);
                         loop {
@@ -133,28 +143,33 @@ impl<'a> Listener<'a> {
                                     // them between envelopes, keeping the windows.
                                     self.reload_scope().await?;
                                 }
-                                batch = &mut receive => break batch?,
+                                batch = &mut receive => break batch.map(|_| ())?,
                             }
                         }
-                    };
+                    }
+                    // The source repeats the envelope until its checkpoint.
+                    let id = source.pending_id();
+                    let batch = source.batch().await?;
                     if !batch.0.is_empty() {
                         self.stats.last_update = Some(Utc::now());
                         tx.send_replace(self.stats.clone());
                     }
-                    // The source repeats an envelope until its checkpoint. A
-                    // retry keeps the first receipt time and deletion budget.
-                    let at = *self.receipt.get_or_insert_with(|| Utc::now().naive_utc());
-                    let budget = self.budget(batch);
+                    // A retry keeps the first receipt time and replacements. Any
+                    // other envelope, also one with the same updates, starts fresh.
+                    // Deletion decisions are stored with the deletion itself.
+                    if self.receipt.is_none_or(|(held, _)| held != id) {
+                        self.receipt = Some((id, Utc::now().naive_utc()));
+                        self.replacing.clear();
+                    }
+                    let at = self
+                        .receipt
+                        .map_or_else(|| Utc::now().naive_utc(), |(_, at)| at);
                     self.apply_envelope(client, batch, at, timed.then_some(&mut window))
                         .await?;
                     tx.send_replace(self.stats.clone());
-                    if let Err(e) = source.ack().await {
-                        if let Some(windows) = budget {
-                            self.windows = windows;
-                        }
-                        return Err(e.into());
-                    }
+                    source.ack().await?;
                     self.receipt = None;
+                    self.replacing.clear();
                 }
             }
             .await;
@@ -282,7 +297,22 @@ impl Listener<'_> {
     /// Recheck a bounded set of IDs after a gap. Only a verified, aligned
     /// tombstone from the transport is deletion evidence. Missing peers,
     /// incomplete results and unrelated messages cannot remove archive rows.
+    /// Recovery is no envelope: it keeps no replacements of its own and
+    /// leaves those of the envelope that a source holds.
     pub async fn recover(
+        &mut self,
+        account: &Account,
+        client: &mut impl Client,
+        peer: PeerRef,
+        ids: &[i32],
+    ) -> Result<()> {
+        let held = std::mem::take(&mut self.replacing);
+        let result = self.recheck(account, client, peer, ids).await;
+        self.replacing = held;
+        result
+    }
+
+    async fn recheck(
         &mut self,
         account: &Account,
         client: &mut impl Client,
@@ -330,6 +360,16 @@ fn whole(m: &types::Message, event: Message<'_>) -> bool {
         && marked(&m.peer_id) == event.chat()
         && Message::Regular(m).edit_date() == event.edit_date()
         && matches!(&m.rich_message, Some(enums::RichMessage::Message(r)) if !r.part)
+}
+
+/// Identify a standalone envelope by its updates. A driven one has its
+/// source's identity, because two sources can deliver the same updates.
+pub(crate) fn digest(batch: &UpdateAndPeers) -> u64 {
+    let mut hash = DefaultHasher::new();
+    for (update, _) in &batch.0 {
+        update.to_bytes().hash(&mut hash);
+    }
+    hash.finish()
 }
 
 #[cfg(test)]
