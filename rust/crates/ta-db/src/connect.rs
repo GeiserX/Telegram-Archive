@@ -65,15 +65,30 @@ fn recognized_query(rest: &str) -> Result<String> {
     let Some((base, query)) = rest.split_once('?') else {
         return Ok(rest.to_owned());
     };
+    // SQLAlchemy ends the userinfo at the last `@` before the host, so a raw
+    // `?` in a password moves the rest of the password past this split. A key
+    // that starts before that `@` may be password text: never log it.
+    let userinfo = rest
+        .rfind('@')
+        .map_or(0, |at| at.saturating_sub(base.len() + 1));
     let query = query.split_once('#').map_or(query, |(query, _)| query);
-    let pairs: Vec<_> = url::form_urlencoded::parse(query.as_bytes()).collect();
-    let ssl = match pairs.iter().find(|(key, _)| key == "ssl") {
-        Some((_, mode)) if SSL_MODES.contains(&&**mode) => Some(mode),
+    let mut pairs = Vec::new();
+    let mut start = 0;
+    for segment in query.split('&') {
+        let private = start < userinfo;
+        pairs.extend(
+            url::form_urlencoded::parse(segment.as_bytes())
+                .map(|(key, value)| (key, value, private)),
+        );
+        start += segment.len() + 1;
+    }
+    let ssl = match pairs.iter().find(|(key, ..)| key == "ssl") {
+        Some((_, mode, _)) if SSL_MODES.contains(&&**mode) => Some(mode),
         Some(_) => return Err(Error::InvalidSsl),
         None => None,
     };
     let mut kept = url::form_urlencoded::Serializer::new(String::new());
-    for (key, value) in &pairs {
+    for (key, value, private) in &pairs {
         let known = matches!(
             &**key,
             "sslmode"
@@ -101,6 +116,8 @@ fn recognized_query(rest: &str) -> Result<String> {
         }
         if known {
             kept.append_pair(key, value);
+        } else if *private {
+            log::warn!("ignoring an archive database URL option: it has no effect here");
         } else {
             log::warn!("ignoring archive database URL option {key:?}: it has no effect here");
         }
@@ -751,6 +768,22 @@ mod tests {
             "{:?}",
             RECORDS.lock().unwrap_or_else(|e| e.into_inner())
         );
+        // A raw `?` in a password puts the rest of it after the query split.
+        // The second URL still has a valid base, `archive:5432`.
+        for prefix in ["prefix", "5432"] {
+            let suffix = &format!("sfx{prefix}-{}", std::process::id());
+            let _ = postgres_options(&format!(
+                "postgresql://archive:{prefix}?{suffix}@db.invalid/archive"
+            ));
+            assert!(
+                !seen(suffix),
+                "{prefix}: {:?}",
+                RECORDS.lock().unwrap_or_else(|e| e.into_inner())
+            );
+        }
+        assert!(seen(
+            "ignoring an archive database URL option: it has no effect here"
+        ));
     }
 
     #[test]
