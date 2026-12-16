@@ -311,7 +311,7 @@ impl Report {
                 };
                 self.errors.push(format!("{key}: {problem}."));
                 let key = format!("TG_ACCOUNT_{dense}_{field}");
-                let value = placeholder(field, index, &key, &checking);
+                let value = placeholder(field, index, &key, checking);
                 checking.0.insert(key, value);
             }
         }
