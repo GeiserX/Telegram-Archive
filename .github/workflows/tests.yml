@@ -29,8 +29,8 @@ jobs:
         # the secrets (fork pull requests) both values are empty, and the
         # runner then pulls anonymously instead of signing in.
         credentials:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          username: ${{ secrets.DOCKERHUB_USERNAME_NOT_SET }}
+          password: ${{ secrets.DOCKERHUB_TOKEN_NOT_SET }}
         env:
           POSTGRES_USER: telegram
           POSTGRES_PASSWORD: ci-not-a-secret
