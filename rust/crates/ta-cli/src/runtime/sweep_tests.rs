@@ -141,11 +141,18 @@ async fn a_backup_fails_only_when_every_account_failed() {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let result = sweep_with(&sweeps, indexes, None, &mut out, &mut err).await;
         let err = String::from_utf8(err).unwrap();
-        assert_eq!(result.is_ok(), ok, "{indexes:?} {refuses:?} {fails:?}: {err}");
+        assert_eq!(
+            result.is_ok(),
+            ok,
+            "{indexes:?} {refuses:?} {fails:?}: {err}"
+        );
         for i in fails.iter().chain(&refuses) {
             assert!(err.contains(&format!("Account {i}: ")), "{err}");
         }
-        assert_eq!(sweeps.log().len(), indexes.len() - usize::from(refuses.is_some()));
+        assert_eq!(
+            sweeps.log().len(),
+            indexes.len() - usize::from(refuses.is_some())
+        );
     }
 }
 

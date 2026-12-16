@@ -303,7 +303,10 @@ async fn skip_cleanup_preserves_media_outside_capture() {
 #[tokio::test]
 async fn one_account_failing_does_not_skip_the_other_accounts() {
     for (command, failure) in [
-        ("reclassify-round-videos", "Media database operation failed."),
+        (
+            "reclassify-round-videos",
+            "Media database operation failed.",
+        ),
         ("backfill-details", "Account shutdown failed."),
     ] {
         let mut ran = vec![];
@@ -324,7 +327,10 @@ async fn one_account_failing_does_not_skip_the_other_accounts() {
         let text = String::from_utf8(err).unwrap();
         assert!(result.is_ok(), "{command}: {text}");
         assert_eq!(ran, [1, 2], "{command}");
-        assert!(text.contains(&format!("Account 1: {failure}")), "{command}: {text}");
+        assert!(
+            text.contains(&format!("Account 1: {failure}")),
+            "{command}: {text}"
+        );
 
         let mut err = Vec::new();
         let result = turns(
@@ -342,7 +348,10 @@ async fn one_account_failing_does_not_skip_the_other_accounts() {
         let text = String::from_utf8(err).unwrap();
         assert!(result.is_err(), "{command}: {text}");
         assert!(text.contains("Account 1: "), "{command}: {text}");
-        assert!(text.contains(&format!("Account 2: {failure}")), "{command}: {text}");
+        assert!(
+            text.contains(&format!("Account 2: {failure}")),
+            "{command}: {text}"
+        );
 
         let mut err = Vec::new();
         let result = turns(
