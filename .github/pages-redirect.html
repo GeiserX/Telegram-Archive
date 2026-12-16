@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Archive-TG documentation has moved</title>
+<script>
+  const paths = [
+    ["/Telegram-Archive/", "/Archive-TG/"],
+    ["/telegram-archive-mcp/", "/archive-tg-mcp/"],
+  ];
+  for (const [from, to] of paths) {
+    if (location.pathname.startsWith(from)) {
+      const url = new URL(location.href);
+      url.pathname = to + location.pathname.slice(from.length);
+      location.replace(url.href);
+      break;
+    }
+  }
+</script>
+<p>Continue to the <a href="/Archive-TG/">Archive-TG documentation</a>
+or the <a href="/archive-tg-mcp/">MCP documentation</a>.</p>
+<noscript>For a bookmarked page, replace <code>/Telegram-Archive/</code> with
+<code>/Archive-TG/</code> or <code>/telegram-archive-mcp/</code> with
+<code>/archive-tg-mcp/</code> in the address bar. Keep the rest of the URL.</noscript>
+</html>

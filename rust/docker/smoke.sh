@@ -463,7 +463,7 @@ else:
         WHERE v.text IS NOT NULL ORDER BY v.id LIMIT 1""")[0]
     assert any(v["text"] == text for v in api(f"chats/{key}/messages/{ident}/versions"))
     assert get(f"/media/{ref}/{mid}_photo") == path.read_bytes()
-    assert b"<title>Telegram Archive</title>" in get("/")
+    assert b"<title>Archive-TG</title>" in get("/")
     assert get("/sw.js") and json.loads(get("/static/manifest.json"))["name"]
     assert json.loads(get("/static/i18n/en.json"))
 PY

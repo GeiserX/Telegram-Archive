@@ -14,7 +14,7 @@
     <link rel="icon" type="image/x-icon" href="/static/favicon.ico">
     <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
     <link rel="manifest" href="/static/manifest.json">
-    <title>Telegram Archive</title>
+    <title>Archive-TG</title>
     <!-- Third-party assets are vendored under /static/vendor (exact versions,
          origin URLs and hashes in VENDOR-MANIFEST.txt there). They run in the
          same origin as the archive session, so they load from this server and
@@ -7023,7 +7023,7 @@
                     </div>
                 </div>
 
-                <h1 class="text-3xl font-bold mb-2 text-center text-tg-ink">{{ t('Telegram Archive') }}</h1>
+                <h1 class="text-3xl font-bold mb-2 text-center text-tg-ink">{{ t('Archive-TG') }}</h1>
                 <p class="text-sm text-tg-warning mb-8 text-center" v-if="authCheckFailed">
                     {{ t('Could not verify authentication. Try opening in your browser instead of in-app.') }}
                 </p>
@@ -7098,7 +7098,7 @@
                     <div class="sidebar-bar flex items-center gap-0.5">
                         <div class="min-w-0 flex-1 mr-1">
                             <!-- One line at any sidebar width: the title yields, never wraps. -->
-                            <h1 class="sidebar-title">{{ t('Telegram Archive') }}</h1>
+                            <h1 class="sidebar-title">{{ t('Archive-TG') }}</h1>
                             <!-- The archive's own status, where Telegram writes
                                  "Connecting…": live sync, a backup running, when the last
                                  one ran, and for the owner, a backup that did not finish,
@@ -7249,7 +7249,7 @@
                                         </button>
                                         <h2 class="menu-page-title">{{ t('Tools & discounts') }}</h2>
                                     </div>
-                                    <p class="tg-note">{{ t('If you run Telegram Archive yourself, these tools and discounts pair well with it.') }}</p>
+                                    <p class="tg-note">{{ t('If you run Archive-TG yourself, these tools and discounts pair well with it.') }}</p>
                                     <h3 class="tg-section-title">{{ t('Useful tools') }}</h3>
                                     <div role="group" :aria-label="t('Useful tools')">
                                         <a href="https://partner.pcloud.com/r/159820" target="_blank" rel="noopener" class="tg-row menu-row"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg><span class="tg-row-label">pCloud<span class="tg-row-sub">{{ t('Off-site encrypted cloud storage for your Telegram archives. Encrypt the copy before you upload it: it holds the session files.') }}</span></span><svg class="tg-row-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a>
