@@ -3,7 +3,7 @@
 
 [project]
 site_name = "Telegram Archive"
-site_url = "https://geiserx.github.io/Telegram-Archive/"
+site_url = "https://geiserx.github.io/Archive-TG/"
 site_description = "Self-hosted Telegram backup with a web viewer. Messages, media and edits stay on your own disk."
 repo_url = "https://github.com/GeiserX/Telegram-Archive"
 repo_name = "GeiserX/Telegram-Archive"
