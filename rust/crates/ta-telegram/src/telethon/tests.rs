@@ -1477,12 +1477,11 @@ fn fs81_tree_unread(root: &Path, unread: &[&str]) -> Vec<Fs81Entry> {
 
 /// The tree without the entries under `skip` (component-wise, so the store
 /// `acct` is dropped but the Telethon file `acct.session` is kept) and
-/// without the named files.
+/// without the named files. The walk never enters a skipped folder: an open
+/// store holds an exclusive lock on its marker file, and Windows refuses to
+/// read locked bytes.
 fn fs81_tree_without(root: &Path, skip: &[&str], files: &[&str]) -> Vec<Fs81Entry> {
-    fs81_tree_unread(root, files)
-        .into_iter()
-        .filter(|(p, ..)| !skip.iter().any(|s| p.starts_with(Path::new(s))))
-        .collect()
+    fs81_tree_unread(root, &[skip, files].concat())
 }
 
 /// Staging leftovers, found by name only. A live writer holds byte-range
