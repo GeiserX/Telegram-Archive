@@ -69,7 +69,9 @@ jobs:
       # real media files with it (video thumbnails, the transcription audio
       # check) skip without it.
       - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
       # -rs prints skip reasons, which the next step reads. pipefail keeps a
       # pytest failure from being swallowed by tee.
