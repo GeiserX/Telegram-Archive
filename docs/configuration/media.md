@@ -278,4 +278,4 @@ The listener saves new messages as they arrive and downloads their media at once
 
 ## Round videos in older archives
 
-Archives captured before 8.5.0 stored round video messages as ordinary videos. The `telegram-archive reclassify-round-videos` command corrects them in place without downloading anything. See [Import and maintenance tasks](../operations/maintenance.md).
+Archives captured before 8.5.0 stored round video messages as ordinary videos. The `archive-tg reclassify-round-videos` command corrects them in place without downloading anything. See [Import and maintenance tasks](../operations/maintenance.md).

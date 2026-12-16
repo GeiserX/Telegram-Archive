@@ -320,10 +320,7 @@ async fn exercise(root: &Path, url: &str) {
     )
     .await;
     let index = String::from_utf8(read_zip(&zip, "index.html")).unwrap();
-    assert!(index.contains(&format!(
-        "by Telegram-Archive {}.</p>",
-        ta_export::APP_VERSION
-    )));
+    assert!(index.contains(&format!("by Archive-TG {}.</p>", ta_export::APP_VERSION)));
     assert_eq!(read_zip(&zip, "video_files/1_1.mp4"), b"fixture-video");
     assert_eq!(
         read_zip(&zip, "video_files/1_1_thumb.webp"),

@@ -244,6 +244,10 @@ fn plain(path: PathBuf) -> PathBuf {
     path
 }
 
+/// The longest fixed path the archive derives from its root: the default
+/// database's SQLite rollback journal.
+const LONGEST_DERIVED: &str = r"\backups\telegram_backup.db-journal";
+
 /// The plain form of a verbatim disk (`\\?\C:\…`) or network
 /// (`\\?\UNC\server\share\…`) path. None when Windows would read the plain
 /// form as another path: too long, or a component it rewrites or rejects.
@@ -264,7 +268,10 @@ fn without_verbatim(path: &str) -> Option<String> {
         }
         (rest.to_owned(), &rest[3..])
     };
-    if plain.len() >= 260 {
+    // Windows refuses a plain path of MAX_PATH (260) UTF-16 units or more.
+    // The archive's own files sit below the root, so the root keeps room for
+    // the longest of them.
+    if plain.encode_utf16().count() + LONGEST_DERIVED.len() >= 260 {
         return None;
     }
     let reserved = |part: &str| {
@@ -337,5 +344,31 @@ mod tests {
         }
         let long = format!(r"\\?\C:\{}", "a".repeat(260));
         assert_eq!(without_verbatim(&long), None);
+    }
+
+    #[test]
+    fn a_plain_root_leaves_room_for_the_database_journal() {
+        // 3 units for `C:\`, so 221 more make a root of 224 units.
+        let fits = format!(r"C:\{}", "a".repeat(221));
+        let full = format!(r"C:\{}", "a".repeat(222));
+        assert_eq!(fits.encode_utf16().count(), 224);
+        assert_eq!(fits.len() + super::LONGEST_DERIVED.len(), 259);
+        assert_eq!(
+            without_verbatim(&format!(r"\\?\{fits}")).as_deref(),
+            Some(fits.as_str())
+        );
+        assert_eq!(without_verbatim(&format!(r"\\?\{full}")), None);
+    }
+
+    #[test]
+    fn the_length_limit_counts_utf16_units_not_bytes() {
+        // 89 UTF-16 units, but 261 UTF-8 bytes.
+        let plain = format!(r"C:\{}", "中".repeat(86));
+        assert_eq!(plain.encode_utf16().count(), 89);
+        assert_eq!(plain.len(), 261);
+        assert_eq!(
+            without_verbatim(&format!(r"\\?\{plain}")).as_deref(),
+            Some(plain.as_str())
+        );
     }
 }
