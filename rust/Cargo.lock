@@ -4442,6 +4442,7 @@ dependencies = [
  "tokio",
  "url",
  "wiremock",
+ "zip",
 ]
 
 [[package]]
@@ -4954,6 +4955,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower",
+ "zip",
 ]
 
 [[package]]
