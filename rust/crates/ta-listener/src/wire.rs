@@ -181,7 +181,7 @@ fn media(m: &e::MessageMedia) -> Value {
             json!({"_":"MessageMediaGame","game":{"title":g.title,"description":g.description,"short_name":g.short_name}})
         }
         Giveaway(v) => {
-            json!({"_":"MessageMediaGiveaway","quantity":v.quantity,"months":v.months,"channels":v.channels,"until_date":date(v.until_date).to_string()})
+            json!({"_":"MessageMediaGiveaway","quantity":v.quantity,"months":v.months,"channels":v.channels,"until_date":ta_capture::giveaway_until(v.until_date)})
         }
         GiveawayResults(v) => {
             json!({"_":"MessageMediaGiveawayResults","winners_count":v.winners_count,"months":v.months})
@@ -309,5 +309,31 @@ impl Message<'_> {
         let mut row = ta_messages::message_snapshot(&input);
         row["forward_from_id"] = Value::Null;
         row
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 9.x stores a giveaway's end with isoformat() of Telethon's UTC datetime
+    // (message_utils.py:1683-1687), on the live path as on history.
+    #[test]
+    fn a_live_giveaway_ends_at_an_iso_utc_time() {
+        let giveaway = e::MessageMedia::Giveaway(t::MessageMediaGiveaway {
+            only_new_subscribers: false,
+            winners_are_visible: false,
+            channels: vec![1, 2],
+            countries_iso2: None,
+            prize_description: None,
+            quantity: 3,
+            months: Some(3),
+            stars: None,
+            until_date: 1_788_220_800,
+        });
+        assert_eq!(
+            media(&giveaway)["until_date"],
+            json!("2026-09-01T00:00:00+00:00")
+        );
     }
 }
