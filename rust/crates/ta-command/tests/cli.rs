@@ -1,5 +1,8 @@
 use futures_executor::block_on;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use ta_command::*;
 use tempfile::{TempDir, tempdir};
 
@@ -433,6 +436,16 @@ fn data_dir_precedence_and_creation() {
     assert!(f.handler.calls.is_empty());
 }
 
+/// A data directory as the launcher sets it: canonical, and on Windows in the
+/// plain form 9.14.2's `Path.resolve()` gives, without the `\\?\` prefix.
+fn resolved(dir: &Path) -> PathBuf {
+    let canonical = dir.canonicalize().unwrap();
+    match canonical.to_str().unwrap().strip_prefix(r"\\?\") {
+        Some(plain) => PathBuf::from(plain),
+        None => canonical,
+    }
+}
+
 #[test]
 fn implicit_migration_requires_an_explicit_launcher_setting() {
     for value in ["", "0", "true"] {
@@ -454,10 +467,11 @@ fn implicit_migration_requires_an_explicit_launcher_setting() {
     container.env = container.env.with_dotenv_from(f.root.path());
     let dir = container.root.path().join("chosen");
     container.expect(BIN, &["--data", dir.to_str().unwrap(), "stats"], 0);
-    let db = dir.canonicalize().unwrap().join("backups/custom.db");
+    // The dotenv value joins with `/`, so the data directory must be plain.
+    let db = format!("{}/custom.db", resolved(&dir).join("backups").display());
     assert_eq!(
         container.handler.calls,
-        [format!("migrate {}", db.display()), "stats".to_owned()]
+        [format!("migrate {db}"), "stats".to_owned()]
     );
 }
 
@@ -489,8 +503,8 @@ FALLBACK=${UNSET:-yes}
     assert_eq!(
         f.handler.calls,
         [format!(
-            "migrate {}/backups/db name.sqlite",
-            dir.canonicalize().unwrap().display()
+            "migrate {}/db name.sqlite",
+            resolved(&dir).join("backups").display()
         )]
     );
     f.expect(BIN, &["stats"], 1);

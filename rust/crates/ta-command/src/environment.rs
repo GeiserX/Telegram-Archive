@@ -65,6 +65,7 @@ impl Environment {
                 }
             }
         }
+        let root = plain(root);
         let backup = root.join("backups");
         let session = root.join("session");
         self.values
@@ -222,4 +223,113 @@ fn unescape(value: &str, double: bool) -> String {
         out.push(decoded);
     }
     out
+}
+
+/// `fs::canonicalize` on Windows returns a verbatim path (`\\?\C:\…`). In that
+/// form Windows no longer reads `/` as a separator, so a value joined with `/`
+/// later, such as `${BACKUP_PATH}/custom.db` in a dotenv file, names no file.
+/// 9.14.2's `Path.resolve()` gives the plain form; keep that where it names
+/// the same path.
+fn plain(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(plain) = path.to_str().and_then(without_verbatim) {
+        return PathBuf::from(plain);
+    }
+    path
+}
+
+/// The plain form of a verbatim disk (`\\?\C:\…`) or network
+/// (`\\?\UNC\server\share\…`) path. None when Windows would read the plain
+/// form as another path: too long, or a component it rewrites or rejects.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn without_verbatim(path: &str) -> Option<String> {
+    let (plain, body) = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        let mut parts = rest.split('\\');
+        // A network path needs its server and share.
+        if parts.next()?.is_empty() || parts.next()?.is_empty() {
+            return None;
+        }
+        (format!(r"\\{rest}"), rest)
+    } else {
+        let rest = path.strip_prefix(r"\\?\")?;
+        let drive = rest.as_bytes();
+        if drive.len() < 3 || !drive[0].is_ascii_alphabetic() || &drive[1..3] != b":\\" {
+            return None;
+        }
+        (rest.to_owned(), &rest[3..])
+    };
+    if plain.len() >= 260 {
+        return None;
+    }
+    let reserved = |part: &str| {
+        let stem = part.split('.').next().unwrap_or_default().trim_end();
+        let upper = stem.to_ascii_uppercase();
+        matches!(
+            upper.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit())
+    };
+    let readable = |part: &str| {
+        !part.is_empty()
+            && !part.ends_with(['.', ' '])
+            && !part.contains(|c: char| c < ' ' || r#"<>:"/|?*"#.contains(c))
+            && !reserved(part)
+    };
+    // The drive root (`C:\`) has no components.
+    (body.is_empty() || body.split('\\').all(readable)).then_some(plain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_verbatim;
+
+    #[test]
+    fn a_verbatim_disk_path_becomes_plain() {
+        let plain = |p: &str| without_verbatim(p);
+        assert_eq!(
+            plain(r"\\?\C:\Users\me\data").as_deref(),
+            Some(r"C:\Users\me\data")
+        );
+        assert_eq!(plain(r"\\?\d:\").as_deref(), Some(r"d:\"));
+        assert_eq!(
+            plain(r"\\?\C:\Users\me\my data.v2").as_deref(),
+            Some(r"C:\Users\me\my data.v2")
+        );
+    }
+
+    #[test]
+    fn a_network_data_dir_keeps_its_server_and_share() {
+        assert_eq!(
+            without_verbatim(r"\\?\UNC\nas\archive\data").as_deref(),
+            Some(r"\\nas\archive\data")
+        );
+        assert_eq!(
+            without_verbatim(r"\\?\UNC\nas\archive").as_deref(),
+            Some(r"\\nas\archive")
+        );
+        assert_eq!(without_verbatim(r"\\?\UNC\nas"), None);
+        assert_eq!(without_verbatim(r"\\?\UNC\\archive"), None);
+    }
+
+    #[test]
+    fn a_path_the_plain_form_would_change_stays_verbatim() {
+        for path in [
+            r"C:\already\plain",
+            r"\\?\Volume{0f3d7c2e-1b2a-4c5d-8e9f-001122334455}\data",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\data",
+            r"\\?\C:\data\trailing.",
+            r"\\?\C:\data\trailing ",
+            r"\\?\C:\data\CON",
+            r"\\?\C:\data\nul.txt",
+            r"\\?\C:\data\com1",
+            r"\\?\C:\data\a?b",
+            r"\\?\C:\data\\double",
+        ] {
+            assert_eq!(without_verbatim(path), None, "{path}");
+        }
+        let long = format!(r"\\?\C:\{}", "a".repeat(260));
+        assert_eq!(without_verbatim(&long), None);
+    }
 }
