@@ -2373,9 +2373,10 @@ async fn firststart81_a_9x_killed_with_the_file_open_stops_the_first_start_until
     // The message says what was seen, then the remedy.
     assert_eq!(
         result.map(|_| ()).unwrap_err().to_string(),
-        "invalid Telethon session: a -wal file is present next to it, so 9.x may still have it \
-         open. Stop 9.x. If 9.x is already stopped, start and stop it once so SQLite can check \
-         the log in, then try again"
+        "invalid Telethon session: a -wal file is next to it, so 9.x may still have it open. \
+         Stop 9.x, then try again. If 9.x is stopped and the -wal file is not empty, start and \
+         stop 9.x once. If the -wal file is empty and no process has the session open, delete \
+         the -wal and -shm files"
     );
 
     // Following it: 9.x starts (replays the log, commits once more) and stops.

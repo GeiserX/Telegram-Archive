@@ -162,9 +162,10 @@ const LOCK_HELD: &str = "Telethon session: 9.x holds .tg-archive.lock in the ses
 /// here, so its lock cannot be checked.
 const DANGLING: &str = "Telethon session: it is a symbolic link to a file that does not exist, \
     so the folder 9.x locks is unknown. Fix or remove the link, then try again";
-const WAL_PRESENT: &str = "Telethon session: a -wal file is present next to it, so 9.x may \
-    still have it open. Stop 9.x. If 9.x is already stopped, start and stop it once so SQLite \
-    can check the log in, then try again";
+const WAL_PRESENT: &str = "Telethon session: a -wal file is next to it, so 9.x may still have \
+    it open. Stop 9.x, then try again. If 9.x is stopped and the -wal file is not empty, start \
+    and stop 9.x once. If the -wal file is empty and no process has the session open, delete \
+    the -wal and -shm files";
 const CHANGED: &str = "Telethon session: it changed during the import, so 9.x may still be \
     running. Stop 9.x. If 9.x is already stopped, start and stop it once so SQLite can check \
     the log in, then try again";
