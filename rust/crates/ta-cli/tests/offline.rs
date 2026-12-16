@@ -201,6 +201,45 @@ async fn status_reports_health_and_distinguishes_retry_states() {
     assert!(f.run(&["status"], 0).contains("Archive status: healthy"));
 }
 
+// 9.x reads SCHEDULE only in the scheduler and in status (status.py:176), after
+// the settings have created the folders. Other commands never read it, and
+// `config check` reports it up front.
+#[test]
+fn a_bad_schedule_fails_status_like_9x_and_leaves_other_commands_alone() {
+    let f = Fixture::new();
+    f.migrate();
+    let root = f.0.path();
+    for dir in ["session", "backups/media"] {
+        let _ = fs::remove_dir_all(root.join(dir));
+    }
+    let with_schedule = |args: &[&str]| {
+        let mut cmd = f.base_command();
+        cmd.env("BACKUP_PATH", root.join("backups"))
+            .env("SESSION_DIR", root.join("session"))
+            .env("SCHEDULE", "invalid")
+            .args(args);
+        cmd
+    };
+    let (out, err) = invoke(&mut with_schedule(&["status"]), 1);
+    assert_eq!(out, "");
+    // The startup summary comes first, as in 9.x; then status fails at its own parse.
+    assert_eq!(
+        err.lines().last(),
+        Some("Status failed: Wrong number of fields; got 1, expected 5"),
+        "{err}"
+    );
+    assert!(!err.contains("error:"), "{err}");
+    for dir in ["session", "backups/media"] {
+        assert!(root.join(dir).is_dir(), "{dir}");
+    }
+    invoke(&mut with_schedule(&["stats"]), 0);
+    let (out, err) = invoke(&mut with_schedule(&["config", "check"]), 1);
+    assert!(
+        format!("{out}{err}").contains("SCHEDULE: Wrong number of fields; got 1, expected 5."),
+        "{out}{err}"
+    );
+}
+
 #[test]
 fn probe_reads_mtime_without_creating_an_archive() {
     let f = Fixture::new();
