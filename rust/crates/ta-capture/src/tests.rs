@@ -1544,6 +1544,41 @@ async fn a_clean_pass_keeps_no_failure_from_the_pass_before() {
     assert!(capture.failure.is_none());
 }
 
+// A stop during a download ends the sweep before its batch commits. 9.x
+// cancels the task, so the message and its checkpoint are not stored.
+#[tokio::test]
+async fn a_stop_during_a_download_commits_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let archive = Archive::open(db.clone(), temp.path().join("media"), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let config = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+    let mut capture = client(
+        Fake {
+            expired: 1,
+            refresh_error: Some(|| RpcError::Stopped),
+            ..Default::default()
+        },
+        &db,
+        archive.account_id(),
+        &config,
+    );
+    assert!(matches!(
+        capture.run(&archive).await,
+        Err(CaptureError::Archive(Error::Interrupted))
+    ));
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
+}
+
 // 9.x skips the pin sync when the request fails and writes nothing
 // (telegram_backup.py:4254-4271). Writing back the local pins instead could
 // undo an unpin the listener stored in the meantime.

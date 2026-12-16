@@ -680,6 +680,9 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         .map_err(|err| match err {
             // An incomplete read keeps the writer's retry budget, as in 9.x.
             ta_telegram::Error::Short => Error::ShortDownload,
+            // A stop ends the sweep before the batch commits, as 9.x
+            // cancels the task.
+            ta_telegram::Error::Stopped => Error::Interrupted,
             err => failed(&mut self.failure, err),
         })?;
         // Count completed transfers only. The writer checks again while hashing.
