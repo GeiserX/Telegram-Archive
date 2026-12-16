@@ -127,7 +127,7 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
 }
 
 async fn sqlite(target: &str, options: SqliteConnectOptions, timeout: f64) -> Result<Database> {
-    let (path, params) = target.split_once('?').unwrap_or((target, ""));
+    let (_, params) = target.split_once('?').unwrap_or((target, ""));
     let mut options = options
         .disable_statement_logging()
         .busy_timeout(busy_timeout(timeout))
