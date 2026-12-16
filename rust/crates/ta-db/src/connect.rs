@@ -179,7 +179,7 @@ fn sqlalchemy_socket_url_preserves_role_and_socket() {
 /// sqlite:///name is relative and sqlite:////dir/name is absolute. For a
 /// viewer that must never create a file, specify ?mode=ro.
 pub async fn connect(url: &str) -> Result<Database> {
-    let timeout = std::env::var("DATABASE_TIMEOUT").unwrap_or_default();
+    let timeout = ta_config::environment::var("DATABASE_TIMEOUT").unwrap_or_default();
     with_timeout(url, timeout.trim().parse().unwrap_or(60.0)).await
 }
 
@@ -234,24 +234,20 @@ async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
         .disable_statement_logging()
         .busy_timeout(busy_timeout(timeout))
         .pragma("cache_size", "-64000");
+    let file = sqlite_file(&options)?;
+    let memory = file.is_none();
     // SQLx already implements explicit modes. Never override mode=rw/ro
     // with CREATE, even when the path or parameters are percent-encoded.
-    let mut memory = path == ":memory:";
     let mut create = true;
     for (key, value) in url::form_urlencoded::parse(params.as_bytes()) {
         match key.as_ref() {
-            "mode" => {
-                memory |= value == "memory";
-                create &= value == "rwc";
-            }
+            "mode" => create &= value == "rwc",
             "immutable" if matches!(value.as_ref(), "1" | "true") => create = false,
             _ => {}
         }
     }
-    if !memory {
-        let filename = std::path::absolute(options.get_filename())
-            .map_err(|error| open_failed(options.get_filename().display(), error))?;
-        options = options.filename(filename);
+    if let Some(file) = file {
+        options = options.filename(file);
     }
     if !memory && create {
         if let Some(parent) = options.get_filename().parent() {
@@ -348,7 +344,7 @@ async fn postgres(opts: PgConnectOptions, acquire: Duration) -> Result<Database>
 }
 
 fn open_failed(target: impl ToString, cause: impl ToString) -> Error {
-    Error::Open {
+    Error::OpenAt {
         target: target.to_string(),
         cause: cause.to_string(),
     }
@@ -386,6 +382,88 @@ pub(crate) fn sqlite_target(rest: &str) -> &str {
     rest.strip_prefix("///")
         .or_else(|| rest.strip_prefix("//"))
         .unwrap_or(rest)
+}
+
+/// The file a SQLite target opens, as SQLx parsed it, or `None` for a memory
+/// database. SQLx reads only a raw `:memory:` or `mode=memory` as memory and
+/// percent-decodes any other name to a file, which `connect` makes absolute.
+/// The `memdb` VFS keeps the data in memory whatever file it names.
+pub(crate) fn sqlite_file(opts: &SqliteConnectOptions) -> Result<Option<std::path::PathBuf>> {
+    // Render without the name: SQLx cannot render every file name as a URL.
+    let memory = opts
+        .clone()
+        .filename("x")
+        .to_url_lossy()
+        .query_pairs()
+        .any(|(key, value)| {
+            (key == "mode" && value == "memory") || (key == "vfs" && value == "memdb")
+        });
+    if memory {
+        return Ok(None);
+    }
+    std::path::absolute(opts.get_filename())
+        .map(Some)
+        .map_err(|error| open_failed(opts.get_filename().display(), error))
+}
+
+/// Report the Alembic stamp without creating a database or running the
+/// startup migration. Never infer a stamp from an unstamped schema.
+pub async fn read_stamp(url: &str) -> Result<Option<String>> {
+    let seconds = ta_config::environment::var("DATABASE_TIMEOUT").unwrap_or_default();
+    let limit = busy_timeout(seconds.trim().parse().unwrap_or(60.0));
+    tokio::time::timeout(limit, read_stamp_inner(url, limit))
+        .await
+        .map_err(|_| Error::Open)?
+}
+
+async fn read_stamp_inner(url: &str, limit: Duration) -> Result<Option<String>> {
+    match url.split_once(':') {
+        Some(("sqlite" | "sqlite+aiosqlite", rest)) => {
+            let opts = SqliteConnectOptions::from_str(sqlite_target(rest))
+                .map_err(|_| Error::InvalidUrl)?;
+            // A memory database has no stamp: never report its emptiness as
+            // the state of the file it names. Read the file `connect` opens.
+            let Some(file) = sqlite_file(&opts)? else {
+                return Err(Error::InvalidUrl);
+            };
+            let opts = opts
+                .filename(file)
+                .disable_statement_logging()
+                .busy_timeout(limit)
+                .read_only(true)
+                .create_if_missing(false);
+            let target = opts.get_filename().display().to_string();
+            let failed = |cause: String| Error::OpenAt {
+                target: target.clone(),
+                cause,
+            };
+            if !opts.get_filename().is_file() {
+                return Err(failed("no such file".into()));
+            }
+            let mut conn = opts.connect().await.map_err(|e| failed(e.to_string()))?;
+            // Read the header now, so a file that is not a database names
+            // itself instead of failing later as an anonymous query error.
+            sqlx::query("SELECT count(*) FROM main.sqlite_schema")
+                .execute(&mut conn)
+                .await
+                .map_err(|e| failed(e.to_string()))?;
+            Session::Sqlite(&mut conn).stamp().await
+        }
+        Some(("postgres" | "postgresql" | "postgresql+asyncpg" | "postgres+asyncpg", _)) => {
+            let opts = postgres_options(url)?.disable_statement_logging();
+            let failed = |e: sqlx::Error| Error::OpenAt {
+                target: postgres_target(&opts),
+                cause: e.to_string(),
+            };
+            let mut conn = opts.connect().await.map_err(failed)?;
+            sqlx::query("SET default_transaction_read_only = on")
+                .execute(&mut conn)
+                .await
+                .map_err(failed)?;
+            Session::Postgres(&mut conn).stamp().await
+        }
+        _ => Err(Error::InvalidUrl),
+    }
 }
 
 #[cfg(test)]
@@ -572,7 +650,7 @@ mod tests {
         mode(0o555).unwrap();
         let opened = connect(&url).await.err();
         mode(0o755).unwrap();
-        let Some(Error::Open { target, cause }) = opened else {
+        let Some(Error::OpenAt { target, cause }) = opened else {
             panic!("{opened:?}")
         };
         assert_eq!(
@@ -709,5 +787,124 @@ mod tests {
         }
         assert_eq!(busy_timeout(0.0001).as_millis(), 1);
         assert_eq!(busy_timeout(1e300).as_millis(), i32::MAX as u128);
+    }
+
+    #[tokio::test]
+    async fn read_stamp_reports_without_creating_or_guessing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("archive.db");
+        let url = format!("sqlite:///{}", file.display());
+        let Err(Error::OpenAt { target, cause }) = read_stamp(&url).await else {
+            panic!("a missing file must name itself");
+        };
+        assert_eq!(
+            (target.as_str(), cause.as_str()),
+            (file.to_str().unwrap(), "no such file")
+        );
+        assert!(!file.exists(), "a status read must not create the database");
+        assert!(matches!(
+            read_stamp("mysql://example/db").await,
+            Err(Error::InvalidUrl)
+        ));
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&file)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE chats (id INTEGER)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(read_stamp(&url).await.unwrap(), None);
+        sqlx::query("CREATE TABLE alembic_version (version_num TEXT)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(read_stamp(&url).await.unwrap(), None);
+        sqlx::query("INSERT INTO alembic_version VALUES ('001')")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(read_stamp(&url).await.unwrap().as_deref(), Some("001"));
+        assert_eq!(
+            read_stamp(&format!("sqlite+aiosqlite:///{}", file.display()))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("001")
+        );
+        // A memory database would read as unstamped, whatever file it names.
+        for memory in ["?mode=memory", "?cache=private&mode=memory", "?vfs=memdb"] {
+            assert!(matches!(
+                read_stamp(&format!("{url}{memory}")).await,
+                Err(Error::InvalidUrl)
+            ));
+        }
+        // SQLx reads only a raw `:memory:` as memory. An encoded one, or a
+        // name that only starts with it, is a file in the working folder,
+        // which the live connection opens: read that file.
+        for (name, file) in [
+            ("%3Amemory%3A", ":memory:"),
+            (":memory:&x.db", ":memory:&x.db"),
+        ] {
+            let result = read_stamp(&format!("sqlite:///{name}")).await;
+            assert!(
+                matches!(&result, Err(Error::OpenAt { target, .. })
+                    if std::path::Path::new(target).is_absolute() && target.ends_with(file)),
+                "{name}: {result:?}"
+            );
+        }
+        // Control: a file that only ends in `:memory:` is still a file.
+        if cfg!(unix) {
+            let named = dir.path().join(":memory:");
+            assert!(matches!(
+                read_stamp(&format!("sqlite:///{}", named.display())).await,
+                Err(Error::OpenAt { .. })
+            ));
+        }
+        // Control: an ordinary read-only file URL still reads the stamp.
+        assert_eq!(
+            read_stamp(&format!("{url}?mode=ro"))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("001")
+        );
+        assert!(matches!(
+            read_stamp("sqlite::memory:").await,
+            Err(Error::InvalidUrl)
+        ));
+        sqlx::query("INSERT INTO alembic_version VALUES ('002')")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_stamp(&url).await,
+            Err(Error::UnknownRevision)
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_stamp_names_the_file_and_the_driver_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-an-archive.db");
+        std::fs::write(&file, vec![b'x'; 4096]).unwrap();
+        let error = read_stamp(&format!("sqlite:///{}", file.display()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(file.to_str().unwrap()), "{error}");
+        assert!(error.contains("file is not a database"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn read_stamp_never_shows_a_postgres_password() {
+        // Port 1 refuses at once, so the connect error is real and fast.
+        let url = "postgresql://archive:pw-not-real@127.0.0.1:1/telegram";
+        let error = read_stamp(url).await.unwrap_err();
+        let text = format!("{error} {error:?}");
+        assert!(!text.contains("pw-not-real"), "{text}");
+        assert!(text.contains("archive@127.0.0.1:1/telegram"), "{text}");
     }
 }

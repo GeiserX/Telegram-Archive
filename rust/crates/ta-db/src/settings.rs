@@ -14,7 +14,7 @@ impl Database {
     }
 }
 
-fn archive_url(file: &Path, get: impl Fn(&str) -> Option<String>) -> Result<String> {
+pub(crate) fn archive_url(file: &Path, get: impl Fn(&str) -> Option<String>) -> Result<String> {
     if let Some(url) = get("DATABASE_URL").filter(|value| !value.is_empty()) {
         return Ok(literal_sqlite_name(url));
     }

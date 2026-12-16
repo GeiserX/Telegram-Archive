@@ -1,0 +1,1 @@
+- On Windows, keep a drive-relative `SESSION_NAME` such as `C:work` inside a `SESSION_DIR` on the same drive, as 9.x does.

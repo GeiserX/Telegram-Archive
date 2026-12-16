@@ -2,6 +2,7 @@
 //! inspection never run migrations. Call [Database::migrate] explicitly.
 
 mod connect;
+mod identity;
 mod legacy;
 mod migrate;
 mod schema;
@@ -10,7 +11,7 @@ mod share;
 mod stamp;
 mod viewer;
 
-pub use connect::{connect, postgres_options};
+pub use connect::{connect, postgres_options, read_stamp};
 pub use migrate::{HEAD, Migrated, OPTIONAL_INDEXES, migrate, migrate_report};
 pub use schema::Capabilities;
 pub use settings::sqlite_url;
@@ -67,10 +68,13 @@ pub enum Error {
         "unsupported ssl value in the archive database URL: use disable, allow, prefer, require, verify-ca or verify-full"
     )]
     InvalidSsl,
+    #[error("could not open archive database")]
+    Open,
     /// `target` is the plain SQLite path, or the PostgreSQL
     /// `user@host:port/database`, never its password or query string.
+    /// `cause` is the driver's own text.
     #[error("could not open archive database {target}: {cause}")]
-    Open { target: String, cause: String },
+    OpenAt { target: String, cause: String },
     #[error("archive database operation failed")]
     Sql,
     /// SQLite 5, after waiting DATABASE_TIMEOUT.

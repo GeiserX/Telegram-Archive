@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+tempfile = "3"
 ta-config = { path = "../ta-config" }
 base64 = "0.23"
 chrono = "0.4"
@@ -19,5 +20,4 @@ tokio = { version = "1", features = ["rt", "time"] }
 url = "2"
 
 [dev-dependencies]
-tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }

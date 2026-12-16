@@ -1,0 +1,1 @@
+- The viewer refreshes statistics daily at STATS_CALCULATION_HOUR in VIEWER_TIMEZONE, including when backups run separately.
