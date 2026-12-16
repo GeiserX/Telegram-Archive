@@ -83,6 +83,17 @@ def drop_limiter(snapshot, deleted):
     return result
 
 
+def native_time(value):
+    """True for a time as the native limiter writes it, with six fractional digits."""
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z", value):
+        return False
+    try:
+        datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ")
+    except ValueError:
+        return False
+    return True
+
+
 def limiter_row(row, deleted):
     value = row.get("value")
     try:
@@ -91,7 +102,7 @@ def limiter_row(row, deleted):
         return False
     if not isinstance(state, dict) or state.keys() != {"blocked_at", "charges"}:
         return False
-    if state["blocked_at"] is not None and not isinstance(state["blocked_at"], str):
+    if state["blocked_at"] is not None and not native_time(state["blocked_at"]):
         return False
     charges = state["charges"]
     if not isinstance(charges, list):
@@ -101,7 +112,7 @@ def limiter_row(row, deleted):
             isinstance(charge, list)
             and len(charge) == 3
             and type(charge[0]) is int
-            and isinstance(charge[1], str)
+            and native_time(charge[1])
             and isinstance(charge[2], bool)
             and charge[0] in deleted
         ):

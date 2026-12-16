@@ -178,6 +178,19 @@ def test_only_a_well_formed_limiter_row_of_the_case_is_dropped():
     for bad in ["not json", json.dumps({"charges": []}), json.dumps({"blocked_at": None, "charges": [[4]]})]:
         snapshot = [account, limiter(bad), other]
         assert harness.drop_limiter(snapshot, {4}) == snapshot, bad
+    # A time the native writer would not produce stays a difference too.
+    for bad in [
+        json.dumps({"blocked_at": "yesterday", "charges": [[4, "2026-12-16T04:24:38.689559Z", True]]}),
+        json.dumps({"blocked_at": None, "charges": [[4, "2026-12-16 04:24:38", False]]}),
+        json.dumps({"blocked_at": None, "charges": [[4, "2026-12-16T04:24:38.689Z", False]]}),
+        json.dumps({"blocked_at": None, "charges": [[4, "2026-13-16T04:24:38.689559Z", False]]}),
+    ]:
+        snapshot = [account, limiter(bad), other]
+        assert harness.drop_limiter(snapshot, {4}) == snapshot, bad
+    blocked = json.dumps(
+        {"blocked_at": "2026-12-16T04:24:38.689559Z", "charges": [[4, "2026-12-16T04:24:38.689559Z", True]]}
+    )
+    assert harness.drop_limiter([account, limiter(blocked), other], {4}) == kept
     # A charge for a message the case never deleted stays a difference.
     snapshot = [account, limiter(good), other]
     assert harness.drop_limiter(snapshot, {5}) == snapshot
