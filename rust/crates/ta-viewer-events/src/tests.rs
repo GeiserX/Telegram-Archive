@@ -1855,3 +1855,252 @@ async fn postgres_subscribe_cannot_outlive_concurrent_session_end() {
     }
     db.close().await;
 }
+
+// A clean stop records the sign-in and push tables, and a start keeps the
+// stored push subscriptions only while that record still matches.
+async fn clean_stop_record(pool: &SqlitePool) -> Option<String> {
+    sqlx::query_scalar("SELECT value FROM metadata WHERE key=$1")
+        .bind(clean_stop::KEY)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+async fn delivered(app: &Arc<App>) -> Vec<String> {
+    let chat = app.resolve("one").await.unwrap().unwrap();
+    push::recipients(app, &chat)
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.endpoint().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_start_without_a_clean_stop_clears_push_until_the_app_is_opened() {
+    let (app, pool) = fixture().await;
+    let db = Database::Sqlite(pool.clone());
+    assert_eq!(subscribe_as(&app, user("reader"), None).await.0, 200);
+    assert_eq!(delivered(&app).await, [ENDPOINT]);
+    assert_eq!(clean_stop::settle(&db).await.unwrap(), 1);
+    assert_eq!(channels(&pool).await, 0);
+    assert!(delivered(&app).await.is_empty());
+    // The browser subscribes again when the app is opened.
+    assert_eq!(subscribe_as(&app, user("reader"), None).await.0, 200);
+    assert_eq!(delivered(&app).await, [ENDPOINT]);
+}
+
+#[tokio::test]
+async fn a_start_after_another_write_to_the_sign_in_tables_clears_push() {
+    for write in [
+        // A link deleted, and a new link with its label, with no cleanup.
+        "DELETE FROM viewer_tokens WHERE id=1;
+         INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_chat_refs)
+         VALUES (2,'team','y','y','operator','[]','[\"one\"]');",
+        // A subscription and nothing else.
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username,allowed_chat_refs)
+         VALUES ('endpoint-2','k','a','token:team','[\"one\"]');",
+    ] {
+        let (app, pool) = fixture().await;
+        let db = Database::Sqlite(pool.clone());
+        sqlx::raw_sql(
+            "INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_chat_refs)
+             VALUES (1,'team','x','x','operator','[]','[\"one\"]');
+             INSERT INTO push_subscriptions(endpoint,p256dh,auth,username,allowed_chat_refs)
+             VALUES ('endpoint-1','k','a','token:team','[\"one\"]');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(delivered(&app).await, ["endpoint-1"]);
+        clean_stop::record(&db).await.unwrap();
+        sqlx::raw_sql(write).execute(&pool).await.unwrap();
+        clean_stop::settle(&db).await.unwrap();
+        assert_eq!(channels(&pool).await, 0);
+        assert!(delivered(&app).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_start_after_a_stop_that_was_not_clean_clears_push() {
+    let (app, pool) = fixture().await;
+    let db = Database::Sqlite(pool.clone());
+    assert_eq!(subscribe_as(&app, user("reader"), None).await.0, 200);
+    clean_stop::record(&db).await.unwrap();
+    // This start keeps the subscription and removes the record, so a crash
+    // before the next clean stop leaves none.
+    assert_eq!(clean_stop::settle(&db).await.unwrap(), 0);
+    assert_eq!(clean_stop_record(&pool).await, None);
+    assert_eq!(delivered(&app).await, [ENDPOINT]);
+    assert_eq!(clean_stop::settle(&db).await.unwrap(), 1);
+    assert!(delivered(&app).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_clean_restart_keeps_push() {
+    let (app, pool) = fixture().await;
+    let db = Database::Sqlite(pool.clone());
+    assert_eq!(subscribe_as(&app, user("reader"), None).await.0, 200);
+    clean_stop::record(&db).await.unwrap();
+    let digest = clean_stop::digest(&db).await.unwrap();
+    assert_eq!(digest.len(), 64);
+    assert_eq!(clean_stop_record(&pool).await, Some(digest));
+    assert_eq!(clean_stop::settle(&db).await.unwrap(), 0);
+    assert_eq!(clean_stop_record(&pool).await, None);
+    assert_eq!(delivered(&app).await, [ENDPOINT]);
+}
+
+#[tokio::test]
+async fn push_delivery_stops_on_request_while_the_app_lives() {
+    let (app, _) = fixture().await;
+    let delivery = Delivery {
+        app: Arc::downgrade(&app),
+        task: push::start(&app),
+    };
+    assert!(delivery.task.is_some());
+    assert!(delivery.stop(Duration::from_secs(5)).await);
+    drop(app);
+}
+
+// Through the admin API: deleting a link and giving a new link its label
+// leaves none of the old link's subscriptions to deliver to.
+#[tokio::test]
+async fn a_new_link_with_a_deleted_links_label_reaches_no_earlier_device() {
+    let (app, pool) = fixture().await;
+    let master = Principal {
+        role: "master".into(),
+        ..user("operator")
+    };
+    let admin = ta_viewer_admin::router(Database::Sqlite(pool.clone())).layer(Extension(master));
+    let call = |method: &'static str, path: &'static str, body: Value| {
+        let admin = admin.clone();
+        async move {
+            let req = Request::builder()
+                .method(method)
+                .uri(format!("/api/admin/{path}"))
+                .header("content-type", "application/json")
+                .body(Body::from(if body.is_null() {
+                    String::new()
+                } else {
+                    body.to_string()
+                }))
+                .unwrap();
+            admin.oneshot(req).await.unwrap().status().as_u16()
+        }
+    };
+    let link = json!({"label":"team","allowed_chat_refs":["one"]});
+    assert_eq!(call("POST", "tokens", link.clone()).await, 200);
+    sqlx::raw_sql(
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username,allowed_chat_refs)
+         VALUES ('endpoint-1','k','a','token:team','[\"one\"]');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(delivered(&app).await, ["endpoint-1"]);
+    assert_eq!(call("DELETE", "tokens/1", Value::Null).await, 200);
+    assert_eq!(call("POST", "tokens", link).await, 200);
+    assert_eq!(channels(&pool).await, 0);
+    assert!(delivered(&app).await.is_empty());
+}
+
+async fn events_postgres() -> Database {
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+    let options = PgConnectOptions::new()
+        .socket(std::env::var("TA_EVENTS_TEST_SOCKET").unwrap())
+        .port(5432)
+        .username("fixture")
+        .database("events_test")
+        .ssl_mode(PgSslMode::Disable);
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let db = Database::Postgres(pool);
+    db.migrate().await.unwrap();
+    db
+}
+
+// Two viewers on one archive: the second start finds no record, because
+// the first start removed it, and clears the subscriptions.
+#[tokio::test]
+#[ignore = "requires an empty events_test database on a private PostgreSQL socket"]
+async fn postgres_a_second_viewer_start_clears_push() {
+    let db = events_postgres().await;
+    let Database::Postgres(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(
+        "INSERT INTO chats(account_id,id,ref,type,title,last_synced_message_id)
+         VALUES(1,7,'one','private','Room',0);
+         INSERT INTO viewer_accounts(username,password_hash,salt,allowed_accounts)
+         VALUES('reader','x','x','[1]');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let app = App::new(db.clone(), settings());
+    assert_eq!(subscribe_as(&app, user("reader"), None).await.0, 200);
+    clean_stop::record(&db).await.unwrap();
+    assert_eq!(clean_stop::settle(&db).await.unwrap(), 0);
+    assert_eq!(delivered(&app).await, [ENDPOINT]);
+    assert_eq!(clean_stop::settle(&db).await.unwrap(), 1);
+    assert!(delivered(&app).await.is_empty());
+    db.close().await;
+}
+
+// The same rows give the same digest on both engines, and any changed
+// value, NULL against empty text included, gives another.
+#[tokio::test]
+#[ignore = "requires an empty events_test database on a private PostgreSQL socket"]
+async fn postgres_and_sqlite_digest_the_same_rows_alike() {
+    const ROWS: &str = "INSERT INTO viewer_accounts(id,username,password_hash,salt,allowed_chat_ids,
+           allowed_accounts,allowed_chat_refs,is_active,no_download,created_by,created_at,updated_at)
+         VALUES (1,'reader','h','s',NULL,'[1]',NULL,1,0,NULL,
+           '2030-01-02 03:04:05.000000','2030-01-02 03:04:05.000000');
+         INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,
+           allowed_accounts,allowed_chat_refs,is_revoked,no_download,expires_at,last_used_at,
+           use_count,created_at)
+         VALUES (1,'team','x','y','operator','[]',NULL,'[\"one\"]',0,0,NULL,
+           '2030-01-02 03:04:05.250000',3,'2030-01-01 00:00:00.000000'),
+           (2,NULL,'z','y','operator','[]','[1]',NULL,1,1,'2031-01-01 00:00:00.000000',NULL,
+           0,'2030-01-01 00:00:00.000000');
+         INSERT INTO push_subscriptions(id,endpoint,p256dh,auth,chat_id,username,
+           allowed_chat_ids,allowed_accounts,allowed_chat_refs,user_agent,created_at,last_used_at)
+         VALUES (1,'endpoint-1','k','a',-1007,'token:team',NULL,NULL,'[\"one\"]','',
+           '2030-01-01 00:00:00.000000',NULL);";
+    let postgres = events_postgres().await;
+    let sqlite = Database::connect("sqlite::memory:").await.unwrap();
+    sqlite.migrate().await.unwrap();
+    for db in [&postgres, &sqlite] {
+        match db {
+            Database::Sqlite(pool) => sqlx::raw_sql(ROWS).execute(pool).await.map(drop),
+            Database::Postgres(pool) => sqlx::raw_sql(ROWS).execute(pool).await.map(drop),
+        }
+        .unwrap();
+    }
+    let digest = clean_stop::digest(&sqlite).await.unwrap();
+    assert_eq!(clean_stop::digest(&postgres).await.unwrap(), digest);
+    let Database::Sqlite(pool) = &sqlite else {
+        unreachable!()
+    };
+    let mut seen = HashSet::from([digest]);
+    for change in [
+        "UPDATE push_subscriptions SET user_agent=NULL",
+        "UPDATE viewer_tokens SET use_count=4 WHERE id=1",
+        "UPDATE viewer_tokens SET label='team' WHERE id=2",
+        "UPDATE viewer_accounts SET created_at='2030-01-02 03:04:05.000001'",
+    ] {
+        sqlx::query(change).execute(pool).await.unwrap();
+        assert!(
+            seen.insert(clean_stop::digest(&sqlite).await.unwrap()),
+            "{change}"
+        );
+    }
+    postgres.close().await;
+}
