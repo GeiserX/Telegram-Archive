@@ -10,26 +10,25 @@ fn index_of(key: &str) -> Option<(usize, &str)> {
 }
 
 /// A valid stand-in for an account field in the private diagnostic copy.
-/// A phone or session stand-in never matches a value another setting
-/// supplies, so it cannot raise a false duplicate.
+/// A phone or session stand-in never matches another account's, so it
+/// cannot raise a false duplicate.
 fn placeholder(field: &str, index: usize, key: &str, values: &Env) -> String {
     match field {
         // Any valid id: the account number may not fit one.
         "API_ID" => "1".to_owned(),
         "API_HASH" => "placeholder".to_owned(),
+        // The parser's own session check picks the name.
+        "SESSION_NAME" => crate::accounts::unused_session_name(values, index),
         _ => {
-            let taken = |name: &str| {
-                values.0.iter().any(|(k, v)| {
-                    let last = v.trim().rsplit(['/', '\\']).next().unwrap_or("");
-                    let last = last.to_ascii_lowercase();
-                    k != key && last.strip_suffix(".session").unwrap_or(&last) == name
-                })
-            };
-            let mut name = format!("tg-archive-check-{index}");
-            while taken(&name) {
-                name.push('x');
+            let mut phone = format!("tg-archive-check-{index}");
+            while values
+                .0
+                .iter()
+                .any(|(k, v)| k != key && k.ends_with("_PHONE_NUMBER") && v.trim() == phone)
+            {
+                phone.push('x');
             }
-            name
+            phone
         }
     }
 }

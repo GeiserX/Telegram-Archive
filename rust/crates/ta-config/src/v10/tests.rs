@@ -927,3 +927,49 @@ fn a_session_placeholder_never_takes_another_accounts_name() {
     );
     assert!(!errors.iter().any(|e| e.contains("missing")), "{errors:?}");
 }
+
+fn session_placeholder_errors(other: &str) -> Vec<String> {
+    read(
+        Role::Backup,
+        &[
+            ("TG_ACCOUNT_1_API_ID", "1"),
+            ("TG_ACCOUNT_1_API_HASH", "example"),
+            ("TG_ACCOUNT_1_PHONE_NUMBER", "+10000000001"),
+            ("TG_ACCOUNT_1_SESSION_NAME", ".."),
+            ("TG_ACCOUNT_2_API_ID", "2"),
+            ("TG_ACCOUNT_2_API_HASH", "example"),
+            ("TG_ACCOUNT_2_PHONE_NUMBER", "+10000000002"),
+            ("TG_ACCOUNT_2_SESSION_NAME", other),
+            ("TG_ACCOUNT_2_CHAT_IDS", "abc"),
+        ],
+    )
+    .report
+    .errors
+}
+
+#[test]
+fn a_session_placeholder_avoids_another_accounts_backup_and_wal_files() {
+    for other in [
+        "tg-archive-check-1.session.bak",
+        "tg-archive-check-1.session-wal",
+        "tg-archive-check-1.session.authenticated-wal",
+    ] {
+        let errors = session_placeholder_errors(other);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with("TG_ACCOUNT_1_SESSION_NAME:")),
+            "{other}: {errors:?}"
+        );
+        assert!(
+            !errors.iter().any(|e| e.contains("same session file")),
+            "{other}: {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with("TG_ACCOUNT_2_CHAT_IDS")),
+            "{other}: {errors:?}"
+        );
+    }
+}
