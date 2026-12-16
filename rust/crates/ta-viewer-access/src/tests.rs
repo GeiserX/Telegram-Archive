@@ -402,6 +402,121 @@ async fn postgres_lifecycle() {
     db.close().await;
 }
 
+// On PostgreSQL, end-all must hold each ended session's share link until it
+// has purged the link's current name. Otherwise the link can be renamed in
+// between, another link can claim the freed name and register a channel,
+// and end-all deletes that other link's channel.
+#[tokio::test]
+#[ignore = "requires an empty access_test database on a private PostgreSQL socket"]
+async fn postgres_end_all_holds_the_link_until_its_name_is_purged() {
+    use std::time::Duration;
+    let socket = std::env::var("TA_ACCESS_TEST_SOCKET").unwrap();
+    let options = PgConnectOptions::new()
+        .socket(socket)
+        .port(5432)
+        .username("viewer_test")
+        .database("access_test")
+        .ssl_mode(sqlx::postgres::PgSslMode::Disable);
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let reset = "DROP SCHEMA public CASCADE; CREATE SCHEMA public;";
+    sqlx::raw_sql(reset).execute(&pool).await.unwrap();
+    let db = Database::Postgres(pool.clone());
+    db.migrate().await.unwrap();
+    // Link 1 is named token:a now. Its session was minted under an older name.
+    sqlx::raw_sql(
+        "INSERT INTO viewer_tokens(id,token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs)
+         VALUES (1,'one','616263','a','operator','[]','[\"room\"]');
+         INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+         VALUES ('old','token:x','token',1,extract(epoch from now()),extract(epoch from now()));",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Hold token:a's name lock, as a registration does, so end-all stops
+    // after reading the link's name and before purging it.
+    let mut registrar = pool.begin().await.unwrap();
+    ta_db::lock_name(&mut *registrar, "token:a").await.unwrap();
+    let ender_db = db.clone();
+    let ender = tokio::spawn(async move { store::end_all(&ender_db, None, None, false).await });
+    let mut waiting = false;
+    for _ in 0..500 {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks WHERE locktype='advisory' AND classid=1182 AND NOT granted",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if n > 0 {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(waiting, "end-all never reached the purge of token:a");
+
+    // Rename link 1 away from token:a, bounded by lock_timeout.
+    let mut renamer = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '1s'")
+        .execute(&mut *renamer)
+        .await
+        .unwrap();
+    let renamed = sqlx::query("UPDATE viewer_tokens SET label='b' WHERE id=1")
+        .execute(&mut *renamer)
+        .await;
+    if renamed.is_ok() {
+        renamer.commit().await.unwrap();
+        // Link 2 claims the freed name and registers a channel under it.
+        sqlx::raw_sql(
+            "INSERT INTO viewer_tokens(id,token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs)
+             VALUES (2,'two','616263','a','operator','[]','[\"room\"]')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+             VALUES ('https://example.invalid/reclaimed','sample','sample','token:a')",
+        )
+        .execute(&mut *registrar)
+        .await
+        .unwrap();
+    } else {
+        renamer.rollback().await.unwrap();
+    }
+    registrar.commit().await.unwrap();
+    let (ended, kept) = ender.await.unwrap().unwrap();
+    assert_eq!((ended.len(), kept), (1, false));
+    if renamed.is_ok() {
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM push_subscriptions WHERE endpoint='https://example.invalid/reclaimed'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            left, 1,
+            "end-all purged token:a after link 1 gave it up and link 2 claimed it"
+        );
+    }
+    let code = renamed
+        .as_ref()
+        .err()
+        .and_then(|e| e.as_database_error())
+        .and_then(|e| e.code().map(|c| c.into_owned()));
+    assert_eq!(
+        code.as_deref(),
+        Some("55P03"),
+        "the rename must wait for end-all's lock on link 1"
+    );
+    sqlx::raw_sql(reset).execute(&pool).await.unwrap();
+    db.close().await;
+}
+
 #[tokio::test]
 async fn setup_proxy_and_anonymous() {
     let db = memory().await;
