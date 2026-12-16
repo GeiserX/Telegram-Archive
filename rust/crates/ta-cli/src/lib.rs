@@ -34,8 +34,12 @@ impl Handlers for Commands {
         })
     }
 
-    async fn migrate(&mut self, env: &Environment) -> HandlerResult {
-        with_db(env, async |db| db.migrate().await.map_err(db_error)).await
+    async fn migrate(&mut self, env: &Environment) -> HandlerResult<Vec<String>> {
+        with_db(env, async |db| {
+            let migrated = db.migrate_report().await.map_err(db_error)?;
+            Ok(migrated.warning().into_iter().collect())
+        })
+        .await
     }
 
     async fn backfill_topics(&mut self, ctx: Context<'_>, chat_id: i64) -> HandlerResult<bool> {
