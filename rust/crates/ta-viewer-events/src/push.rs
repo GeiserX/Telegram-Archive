@@ -20,7 +20,10 @@ use std::{
 };
 use ta_db::{Claimant, Collision, Database, PushOwner};
 use ta_scope::{ChatScope, Principal};
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{
+    sync::{mpsc, watch},
+    time::timeout,
+};
 use tokio_stream::wrappers::ReceiverStream;
 use url::{Host, Url};
 
@@ -461,6 +464,8 @@ pub(crate) struct Queue {
     // Taken once by `start`. Until then notices wait here, so tests can
     // inspect the queue without a delivery task or network access.
     pub(super) rx: Mutex<Option<mpsc::Receiver<Notice>>>,
+    // Set once at a clean stop: the task takes no more notices.
+    pub(super) stop: watch::Sender<bool>,
 }
 
 impl Default for Queue {
@@ -469,6 +474,7 @@ impl Default for Queue {
         Self {
             tx,
             rx: Mutex::new(Some(rx)),
+            stop: watch::Sender::new(false),
         }
     }
 }
@@ -634,21 +640,28 @@ async fn deliver(app: &App, notice: Notice) {
 }
 
 /// Start the delivery task once. It holds only a weak reference: it ends
-/// when the app, and with it the queue sender, is dropped.
+/// when the app, and with it the queue sender, is dropped, or once
+/// [crate::Delivery::stop] is called.
 pub fn start(app: &Arc<App>) -> Option<tokio::task::JoinHandle<()>> {
     let rx = app.push.rx.lock().ok()?.take()?;
     let weak = Arc::downgrade(app);
-    Some(tokio::spawn(ReceiverStream::new(rx).for_each_concurrent(
-        NOTICES,
-        move |notice| {
-            let weak = weak.clone();
-            async move {
-                if let Some(app) = weak.upgrade() {
-                    deliver(&app, notice).await;
+    let mut stop = app.push.stop.subscribe();
+    let stopped = async move {
+        let _ = stop.wait_for(|stopped| *stopped).await;
+    };
+    // The deliveries in flight finish after a stop.
+    Some(tokio::spawn(
+        ReceiverStream::new(rx)
+            .take_until(stopped)
+            .for_each_concurrent(NOTICES, move |notice| {
+                let weak = weak.clone();
+                async move {
+                    if let Some(app) = weak.upgrade() {
+                        deliver(&app, notice).await;
+                    }
                 }
-            }
-        },
-    )))
+            }),
+    ))
 }
 
 #[cfg(test)]

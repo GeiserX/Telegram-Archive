@@ -928,6 +928,8 @@ fn paths_and_metadata_follow_the_allowlist() {
         "message_failures_-",
         "import_progress_account_3",
         "cached_stats",
+        // The viewer's clean-stop record belongs to its own archive.
+        "viewer_clean_stop",
     ] {
         assert_eq!(remap_metadata_key(key, &map), None);
     }

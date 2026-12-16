@@ -720,3 +720,235 @@ async fn docs_pages_load_only_csp_allowed_assets() {
         }
     }
 }
+
+// The real binary: the start check runs before the viewer answers, a
+// clean stop leaves a record that the next start uses up, and a start after
+// a killed process clears the stored push subscriptions.
+#[cfg(unix)]
+#[tokio::test]
+async fn push_subscriptions_survive_only_a_clean_restart_of_the_binary() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Child, Command, Stdio},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    fs::create_dir(&data).unwrap();
+    let file = data.join("archive.db");
+    // Kills and reaps the viewer if an assertion fails first.
+    struct Viewer(Child);
+    impl Drop for Viewer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let start = || {
+        let mut viewer = Viewer(
+            Command::new(env!("CARGO_BIN_EXE_telegram-archive-viewer"))
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", dir.path())
+                .env("PYTHON_DOTENV_DISABLED", "1")
+                .env("BACKUP_PATH", &data)
+                .env("DATABASE_PATH", &file)
+                .env("SESSION_DIR", dir.path().join("sessions"))
+                .env("VIEWER_HOST", "127.0.0.1")
+                .env("VIEWER_PORT", "0")
+                .env("VIEWER_USERNAME", "sample-admin")
+                .env("VIEWER_PASSWORD", "sample-password-0001")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let (tx, rx) = mpsc::channel();
+        let stderr = viewer.0.stderr.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let mut lines = Vec::new();
+        loop {
+            let line = rx.recv_timeout(Duration::from_secs(120)).unwrap();
+            let bound = line.starts_with("Viewer listening");
+            lines.push(line);
+            if bound {
+                return (viewer, lines);
+            }
+        }
+    };
+    let stop = |mut viewer: Viewer, signal: &str| {
+        let status = Command::new("kill")
+            .args([signal, &viewer.0.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        viewer.0.wait().unwrap();
+    };
+    async fn count(file: &Path) -> i64 {
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(file);
+        let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+        let count = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM push_subscriptions) * 10
+              + (SELECT COUNT(*) FROM metadata WHERE key = 'viewer_clean_stop')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        count
+    }
+
+    let (child, _) = start();
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&file);
+    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO viewer_accounts (username, password_hash, salt) VALUES ('reader', 'x', 'x');
+         INSERT INTO push_subscriptions (endpoint, p256dh, auth, username)
+         VALUES ('endpoint-1', 'k', 'a', 'reader');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    stop(child, "-TERM");
+    // One subscription, and the record.
+    assert_eq!(count(&file).await, 11);
+
+    let (child, lines) = start();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(count(&file).await, 10);
+    stop(child, "-KILL");
+
+    let (child, lines) = start();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(
+        lines[0],
+        "Cleared 1 stored push subscriptions at start. \
+         Browsers subscribe again when the app is opened."
+    );
+    assert_eq!(count(&file).await, 0);
+    stop(child, "-TERM");
+}
+
+// The real binary: a start that fails on a busy address keeps the record of
+// the last clean stop, so the next start keeps push.
+#[tokio::test]
+async fn a_failed_start_keeps_the_clean_stop_record() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Child, Command, Stdio},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    fs::create_dir(&data).unwrap();
+    let file = data.join("archive.db");
+    struct Viewer(Child);
+    impl Drop for Viewer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let start = |port: u16| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_telegram-archive-viewer"));
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", dir.path())
+            .env("PYTHON_DOTENV_DISABLED", "1")
+            .env("BACKUP_PATH", &data)
+            .env("DATABASE_PATH", &file)
+            .env("SESSION_DIR", dir.path().join("sessions"))
+            .env("VIEWER_HOST", "127.0.0.1")
+            .env("VIEWER_PORT", port.to_string())
+            .env("VIEWER_USERNAME", "sample-admin")
+            .env("VIEWER_PASSWORD", "sample-password-0001")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // Windows sockets need it.
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", root);
+        }
+        let mut viewer = Viewer(command.spawn().unwrap());
+        let (tx, rx) = mpsc::channel();
+        let stderr = viewer.0.stderr.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let mut lines = Vec::new();
+        while let Ok(line) = rx.recv_timeout(Duration::from_secs(120)) {
+            let bound = line.starts_with("Viewer listening");
+            lines.push(line);
+            if bound {
+                return (Some(viewer), lines);
+            }
+        }
+        // The pipe closed: the viewer stopped without serving.
+        assert!(!viewer.0.wait().unwrap().success(), "{lines:?}");
+        (None, lines)
+    };
+    async fn pool(file: &Path) -> sqlx::SqlitePool {
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(file);
+        sqlx::SqlitePool::connect_with(options).await.unwrap()
+    }
+    async fn count(file: &Path) -> i64 {
+        let pool = pool(file).await;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM push_subscriptions) * 10
+              + (SELECT COUNT(*) FROM metadata WHERE key = 'viewer_clean_stop')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        count
+    }
+
+    // The first start prepares the schema. Then one subscription and the
+    // record a clean stop leaves.
+    let (viewer, _) = start(0);
+    drop(viewer);
+    let db = ta_db::Database::Sqlite(pool(&file).await);
+    if let ta_db::Database::Sqlite(pool) = &db {
+        sqlx::raw_sql(
+            "INSERT INTO viewer_accounts (username, password_hash, salt) VALUES ('reader', 'x', 'x');
+             INSERT INTO push_subscriptions (endpoint, p256dh, auth, username)
+             VALUES ('endpoint-1', 'k', 'a', 'reader');",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    ta_viewer_events::clean_stop::record(&db).await.unwrap();
+    db.close().await;
+    assert_eq!(count(&file).await, 11);
+
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (viewer, lines) = start(busy.local_addr().unwrap().port());
+    assert!(viewer.is_none());
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("Cannot bind viewer address")
+    );
+    assert_eq!(count(&file).await, 11);
+    drop(busy);
+
+    // Nothing was cleared: the subscription stays, the record is used up.
+    let (viewer, lines) = start(0);
+    assert!(viewer.is_some());
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(count(&file).await, 10);
+}

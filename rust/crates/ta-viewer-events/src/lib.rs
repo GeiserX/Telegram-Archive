@@ -22,6 +22,7 @@ macro_rules! query {
 
 mod access;
 mod bridge;
+pub mod clean_stop;
 mod edits;
 mod feed;
 mod push;
@@ -167,19 +168,50 @@ fn routes(app: Arc<App>) -> Router {
 /// Share one subscription registry with the authenticated socket routes and
 /// the independently authenticated SQLite notification receiver. In full
 /// mode each live `new_message` notification also queues one Web Push.
-pub async fn split_routes(db: Database, file: &std::path::Path) -> (Router, Router, bool, Updates) {
+pub async fn split_routes(
+    db: Database,
+    file: &std::path::Path,
+) -> (Router, Router, bool, Updates, Delivery) {
     let app = App::new(db, Settings::from_env());
-    if app.settings.mode == "full" {
-        push::start(&app);
-    }
+    let task = if app.settings.mode == "full" {
+        push::start(&app)
+    } else {
+        None
+    };
     let enabled = app.keys().await.is_some();
     let updates = Updates(Arc::downgrade(&app));
+    let delivery = Delivery {
+        app: Arc::downgrade(&app),
+        task,
+    };
     (
         routes(app.clone()),
         bridge::routes(app, file),
         enabled,
         updates,
+        delivery,
     )
+}
+
+/// The push delivery task of [split_routes], so that a clean stop can end it
+/// before [clean_stop::record] runs.
+pub struct Delivery {
+    app: std::sync::Weak<App>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Delivery {
+    /// Take no more notices, let the deliveries in flight finish, and wait
+    /// for the task up to `within`. Returns whether it has ended.
+    pub async fn stop(self, within: Duration) -> bool {
+        if let Some(app) = self.app.upgrade() {
+            app.push.stop.send_replace(true);
+        }
+        match self.task {
+            None => true,
+            Some(task) => matches!(tokio::time::timeout(within, task).await, Ok(Ok(()))),
+        }
+    }
 }
 
 /// Share the same scoped delivery path with local transcript callbacks.
