@@ -65,7 +65,7 @@ pub enum Error {
     #[error("invalid archive database URL")]
     InvalidUrl,
     #[error(
-        "unsupported ssl value in the archive database URL: use disable, allow, prefer, require, verify-ca or verify-full"
+        "unsupported or conflicting ssl setting in the archive database URL: use one of disable, allow, prefer, require, verify-ca or verify-full"
     )]
     InvalidSsl,
     #[error("could not open archive database")]

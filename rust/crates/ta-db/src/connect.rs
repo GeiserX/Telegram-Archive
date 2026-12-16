@@ -59,8 +59,10 @@ const SSL_MODES: [&str; 6] = [
 /// key is logged here by name only.
 ///
 /// 9.x archives ask for TLS with asyncpg's `?ssl=require`, which SQLx does
-/// not read. It becomes `sslmode`, so TLS stays enforced. Like asyncpg,
-/// `ssl` wins over `sslmode`.
+/// not read. It becomes `sslmode`, so TLS stays enforced. 9.x could not
+/// combine `ssl` with `sslmode`: asyncpg's `connect()` has no `sslmode`
+/// parameter. So different values for `ssl`, `sslmode` and `ssl-mode` are
+/// refused, and none of them silently wins.
 fn recognized_query(rest: &str) -> Result<String> {
     let Some((base, query)) = rest.split_once('?') else {
         return Ok(rest.to_owned());
@@ -81,6 +83,14 @@ fn recognized_query(rest: &str) -> Result<String> {
                 .map(|(key, value)| (key, value, private)),
         );
         start += segment.len() + 1;
+    }
+    let mut modes = pairs
+        .iter()
+        .filter(|(key, ..)| matches!(&**key, "ssl" | "sslmode" | "ssl-mode"));
+    if let Some((_, first, _)) = modes.next()
+        && modes.any(|(_, value, _)| value != first)
+    {
+        return Err(Error::InvalidSsl);
     }
     let ssl = match pairs.iter().find(|(key, ..)| key == "ssl") {
         Some((_, mode, _)) if SSL_MODES.contains(&&**mode) => Some(mode),
@@ -164,9 +174,18 @@ fn asyncpg_ssl_values_still_choose_the_tls_mode() {
     assert!(matches!(mode("ssl=prefer"), Ok(PgSslMode::Prefer)));
     assert!(matches!(mode("ssl=allow"), Ok(PgSslMode::Prefer)));
     assert!(matches!(mode("ssl=disable"), Ok(PgSslMode::Disable)));
-    // asyncpg reads `ssl` before `sslmode`.
+    // Different TLS settings are refused, so none silently wins.
+    for query in [
+        "sslmode=verify-full&ssl=require",
+        "sslmode=disable&ssl=require",
+        "ssl-mode=require&sslmode=disable",
+        "ssl=require&ssl=disable",
+    ] {
+        assert!(matches!(mode(query), Err(Error::InvalidSsl)), "{query}");
+    }
+    // The same value twice is not a conflict.
     assert!(matches!(
-        mode("sslmode=disable&ssl=require"),
+        mode("sslmode=require&ssl=require"),
         Ok(PgSslMode::Require)
     ));
     assert_eq!(
