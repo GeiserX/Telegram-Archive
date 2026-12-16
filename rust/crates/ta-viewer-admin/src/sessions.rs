@@ -166,65 +166,86 @@ pub async fn end_all(
             .bind(&admin.username)
             .fetch_all(&mut *tx)
             .await?;
-            let kept = match candidate {
-                Some(key) => {
-                    admin
-                        .live
-                        .as_ref()
-                        .is_some_and(|live| live.contains(key, &admin.username))
-                        || sqlx::query_scalar::<_, bool>(
-                            "SELECT EXISTS(SELECT 1 FROM viewer_sessions
+            // A share login can commit between the scan and the DELETE. Its
+            // link is not locked, and locking it now would take the link
+            // after its session, the reverse of token updates and deletes,
+            // which can deadlock: roll back and start again.
+            let unlocked = deleted.iter().any(|(_, _, role, id)| {
+                role == "token" && id.is_some_and(|id| !link_names.contains_key(&id))
+            });
+            if unlocked {
+                tx.rollback().await?;
+                None
+            } else {
+                let kept = match candidate {
+                    Some(key) => {
+                        admin
+                            .live
+                            .as_ref()
+                            .is_some_and(|live| live.contains(key, &admin.username))
+                            || sqlx::query_scalar::<_, bool>(
+                                "SELECT EXISTS(SELECT 1 FROM viewer_sessions
                              WHERE token = $1 AND username = $2)",
-                        )
-                        .bind(candidate_id.as_deref())
-                        .bind(&admin.username)
-                        .fetch_one(&mut *tx)
-                        .await?
-                }
-                None => false,
-            };
-            let deleted_keys: HashSet<String> = deleted
-                .iter()
-                .map(|(token, _, _, _)| token.clone())
-                .collect();
-            // Include only cache-only sessions from the pre-tx snapshot; any
-            // persisted session is resolved from viewer_sessions/viewer_tokens
-            // below so a stale cached username never purges another owner.
-            let mut owners: HashSet<String> = ended
-                .iter()
-                .filter(|(key, _)| !deleted_keys.contains(*key))
-                .map(|(_, name)| name.clone())
-                .collect();
-            for (_, name, role, source_id) in &deleted {
-                if role == "token" {
-                    if let Some(id) = source_id {
-                        let current = match link_names.get(id) {
-                            Some(name) => name.clone(),
-                            None => ta_db::share_link_name(&mut *tx, (*id).into()).await?,
-                        };
-                        owners.extend(current);
+                            )
+                            .bind(candidate_id.as_deref())
+                            .bind(&admin.username)
+                            .fetch_one(&mut *tx)
+                            .await?
                     }
-                } else {
-                    owners.insert(name.clone());
+                    None => false,
+                };
+                let deleted_keys: HashSet<String> = deleted
+                    .iter()
+                    .map(|(token, _, _, _)| token.clone())
+                    .collect();
+                // Include only cache-only sessions from the pre-tx snapshot; any
+                // persisted session is resolved from viewer_sessions/viewer_tokens
+                // below so a stale cached username never purges another owner.
+                let mut owners: HashSet<String> = ended
+                    .iter()
+                    .filter(|(key, _)| !deleted_keys.contains(*key))
+                    .map(|(_, name)| name.clone())
+                    .collect();
+                for (_, name, role, source_id) in &deleted {
+                    if role == "token" {
+                        if let Some(id) = source_id {
+                            owners.extend(link_names.get(id).cloned().flatten());
+                        }
+                    } else {
+                        owners.insert(name.clone());
+                    }
                 }
+                // Only purge legacy unnamed 9.x channels (owned by the configured
+                // master) when no master session is kept.
+                if !kept {
+                    owners.insert(String::new());
+                }
+                ta_db::purge_channels_many(&mut *tx, &owners).await?;
+                tx.commit().await?;
+                let deleted: Vec<(String, String)> = deleted
+                    .into_iter()
+                    .map(|(token, name, _, _)| (token, name))
+                    .collect();
+                Some((deleted, deleted_keys, owners, kept))
             }
-            // Only purge legacy unnamed 9.x channels (owned by the configured
-            // master) when no master session is kept.
-            if !kept {
-                owners.insert(String::new());
-            }
-            ta_db::purge_channels_many(&mut *tx, &owners).await?;
-            tx.commit().await?;
-            let deleted: Vec<(String, String)> = deleted
-                .into_iter()
-                .map(|(token, name, _, _)| (token, name))
-                .collect();
-            (deleted, deleted_keys, owners, kept)
         }};
     }
-    let (deleted, deleted_keys, purged, kept) = match &admin.db {
-        Database::Sqlite(pool) => run_end_all!(pool.begin_with("BEGIN IMMEDIATE").await?),
-        Database::Postgres(pool) => run_end_all!(pool.begin().await?),
+    let mut attempts = 0;
+    let (deleted, deleted_keys, purged, kept) = loop {
+        let done = match &admin.db {
+            Database::Sqlite(pool) => run_end_all!(pool.begin_with("BEGIN IMMEDIATE").await?),
+            Database::Postgres(pool) => run_end_all!(pool.begin().await?),
+        };
+        if let Some(done) = done {
+            break done;
+        }
+        attempts += 1;
+        if attempts == END_ALL_ATTEMPTS {
+            return Err(sqlx::Error::Protocol(
+                "new sessions kept starting while every session was ended; try again".into(),
+            )
+            .into());
+        }
     };
     ended.extend(deleted);
     // Keyed by the stored id, like `ended` and `deleted_keys`.
@@ -279,3 +300,6 @@ pub async fn end_all(
     }
     Ok(response)
 }
+
+/// Each attempt fails only when a share login commits inside it.
+const END_ALL_ATTEMPTS: usize = 8;

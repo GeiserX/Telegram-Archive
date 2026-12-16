@@ -1330,3 +1330,143 @@ async fn postgres_token_update_and_delete_lock_row_against_concurrent_rename() {
     }
     db.close().await;
 }
+
+// On PostgreSQL, a share login that commits between end-all's scan of the
+// links and its DELETE leaves a session whose link end-all never locked.
+// Locking that link after deleting its session reverses the order token
+// deletes use (link, then sessions), and the two deadlock. End-all must
+// start again instead, so both requests succeed.
+#[tokio::test]
+#[ignore = "requires an empty admin_test database on a private PostgreSQL socket"]
+async fn postgres_end_all_and_token_delete_never_deadlock_over_a_late_login() {
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+    use std::time::Duration;
+
+    let socket = std::env::var("TA_ADMIN_TEST_SOCKET").unwrap();
+    let options = PgConnectOptions::new()
+        .socket(socket)
+        .port(5432)
+        .username("fixture")
+        .database("admin_test")
+        .ssl_mode(PgSslMode::Disable);
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let db = Database::Postgres(pool.clone());
+    db.migrate().await.unwrap();
+    let app = router(db.clone()).layer(Extension(master()));
+    let mut links = Vec::new();
+    for label in ["one", "two"] {
+        let created = call(
+            &app,
+            "POST",
+            "tokens",
+            json!({"label": label, "allowed_chat_refs": ["one"]}),
+            200,
+        )
+        .await;
+        links.push(created["id"].as_i64().unwrap() as i32);
+    }
+    let insert = |key: &'static str, name: &'static str, link: i32| {
+        sqlx::query(
+            "INSERT INTO viewer_sessions (token, username, role, source_token_id, created_at, last_accessed)
+             VALUES ($1, $2, 'token', $3, 1, 1)",
+        )
+        .bind(ta_scope::viewer_session_id(key))
+        .bind(name)
+        .bind(link)
+    };
+    insert("first", "token:one", links[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Wait until at least `n` lock requests are waiting.
+    let waiters = |n: i64, what: &'static str| {
+        let pool = pool.clone();
+        async move {
+            for _ in 0..500 {
+                let waiting: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM pg_locks WHERE NOT granted")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                if waiting >= n {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("{what} never waited");
+        }
+    };
+    let status = |app: Router, method: &'static str, path: String, body: &'static str| async move {
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(format!("/api/admin/{path}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let code = res.status().as_u16();
+        let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        (code, String::from_utf8_lossy(&bytes).into_owned())
+    };
+
+    // Stop end-all after its scan, while it locks the first link.
+    let mut first = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM viewer_tokens WHERE id = $1 FOR UPDATE")
+        .bind(links[0])
+        .execute(&mut *first)
+        .await
+        .unwrap();
+    let ender = tokio::spawn(status(app.clone(), "POST", "sessions/end-all".into(), "{}"));
+    waiters(1, "end-all on the first link").await;
+    // A login on the second link commits after the scan. Hold its row, so
+    // end-all's DELETE queues on it before the token delete does.
+    insert("late", "token:two", links[1])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut late = pool.begin().await.unwrap();
+    sqlx::query("SELECT token FROM viewer_sessions WHERE token = $1 FOR UPDATE")
+        .bind(ta_scope::viewer_session_id("late"))
+        .execute(&mut *late)
+        .await
+        .unwrap();
+    first.commit().await.unwrap();
+    waiters(1, "end-all's DELETE on the late session").await;
+    let deleter = tokio::spawn(status(
+        app.clone(),
+        "DELETE",
+        format!("tokens/{}", links[1]),
+        "",
+    ));
+    waiters(2, "the token delete on the late session").await;
+    late.commit().await.unwrap();
+
+    let (ended, ended_body) = ender.await.unwrap();
+    let (deleted, deleted_body) = deleter.await.unwrap();
+    assert_eq!(
+        (ended, deleted),
+        (200, 200),
+        "end-all: {ended_body}; token delete: {deleted_body}"
+    );
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM viewer_sessions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+        .execute(&pool)
+        .await
+        .unwrap();
+    db.close().await;
+}
