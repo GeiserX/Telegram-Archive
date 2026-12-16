@@ -162,3 +162,65 @@ fn image_marker_skips_dotenv_and_probe_ignores_unrelated_errors_after_separator(
             .contains("scheduler heartbeat")
     );
 }
+
+// 9.x applies --data-dir to the process environment before it loads the
+// .env file (__main__.py:928-936, config.py:25). A ${BACKUP_PATH} there then
+// names the selected folder, and the selection beats a process BACKUP_PATH.
+#[test]
+fn data_dir_selects_the_folder_a_dotenv_backup_path_names() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join(".env"),
+        "DATABASE_PATH=${BACKUP_PATH}/custom.db\n",
+    )
+    .unwrap();
+    let run = |args: &[&str], backup: Option<&std::path::Path>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_telegram-archive"));
+        cmd.current_dir(root).env_clear().env("TZ", "UTC");
+        if let Some(backup) = backup {
+            cmd.env("BACKUP_PATH", backup);
+        }
+        cmd.args(args).output().unwrap()
+    };
+    // Without --data-dir the reference stays empty, as in 9.x.
+    let show = run(&["config", "show", "--json"], None);
+    let json: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    let db = json["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "DB_PATH")
+        .unwrap()["value"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(db.ends_with("custom.db") && !db.contains("backups"), "{db}");
+    #[cfg(unix)]
+    assert_eq!(db, "/custom.db");
+    // The archive the selected folder should hold. status never creates one.
+    let (backup, _) = ta_command::data_dir_paths(root.join("data").to_str().unwrap()).unwrap();
+    let migrate = run(&["migrate"], Some(&backup));
+    assert!(migrate.status.success(), "{migrate:?}");
+    assert!(backup.join("custom.db").is_file());
+    for process in [None, Some(root.join("elsewhere"))] {
+        let status = run(
+            &["--data-dir", "data", "status", "--json"],
+            process.as_deref(),
+        );
+        let report: serde_json::Value = serde_json::from_slice(&status.stdout)
+            .unwrap_or_else(|_| panic!("{process:?}: {status:?}"));
+        assert!(report["database"]["size_bytes"].as_u64().unwrap() > 0);
+    }
+    assert!(!root.join("elsewhere").exists());
+    // The selected folder is the plain path 9.x's Path.resolve() gives, also
+    // on Windows, where canonicalize returns the verbatim \\?\ form.
+    let canonical = root.canonicalize().unwrap();
+    let plain = canonical
+        .to_str()
+        .unwrap()
+        .strip_prefix(r"\\?\")
+        .map_or(canonical.clone(), std::path::PathBuf::from);
+    assert_eq!(backup, plain.join("data").join("backups"));
+    assert!(!backup.to_str().unwrap().starts_with(r"\\?\"));
+}
