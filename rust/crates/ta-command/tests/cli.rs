@@ -418,7 +418,7 @@ fn data_dir_precedence_and_creation() {
     f.expect(BIN, &["--data-dir", text, "import"], 2);
     assert!(!f.root.path().join("nested").exists());
     f.expect(BIN, &["--data", text], 0);
-    let resolved = f.root.path().canonicalize().unwrap().join("nested/data");
+    let resolved = resolved(f.root.path()).join("nested/data");
     for (key, sub) in [("BACKUP_PATH", "backups"), ("SESSION_DIR", "session")] {
         assert_eq!(Path::new(f.env.get(key).unwrap()), resolved.join(sub));
         assert!(resolved.join(sub).is_dir());
