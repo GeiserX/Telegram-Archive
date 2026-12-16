@@ -175,8 +175,14 @@ async fn cleanup(store: &Store, root: &Path, chat: i64, files: &[String]) -> Res
                 format!("-{}", OFFSET + raw),
             ]
         } else {
+            // Either negative form, so a group folder also keeps the files its
+            // channel form names, and the other way round.
             let bare = if raw > OFFSET { raw - OFFSET } else { raw };
-            vec![chat.to_string(), bare.to_string()]
+            vec![
+                bare.to_string(),
+                format!("-{bare}"),
+                format!("-{}", OFFSET + bare),
+            ]
         };
         // One read per purge, as 9.x counts once per folder: the names that
         // remaining rows still use in this folder under any alias.
@@ -854,6 +860,40 @@ mod tests {
         store.db.close().await;
         assert!(cleanup(&store, &root, 1, &["1/file".into()]).await.is_err());
         assert!(root.join("1/file").is_file());
+    }
+
+    // A negative chat's folder keeps a file that a row names under the other
+    // negative form, as under the bare form.
+    #[tokio::test]
+    async fn a_negative_chat_folder_keeps_files_named_under_either_negative_form() {
+        for (chat, rows) in [
+            (
+                -7_i64,
+                "INSERT INTO media(account_id,id,chat_id,message_id,file_path,downloaded)
+                    VALUES (2,'kept',NULL,NULL,'-1000000000007/file',1)",
+            ),
+            (
+                -1_000_000_000_007,
+                "INSERT INTO media(account_id,id,chat_id,message_id,file_path,downloaded)
+                    VALUES (2,'kept',NULL,NULL,'-7/file',1)",
+            ),
+            (-7, "SELECT 1"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = Store {
+                db: sqlite().await,
+                account: 1,
+            };
+            execute(&store.db, rows).await;
+            let name = format!("{chat}/file");
+            file(temp.path(), &name).await;
+            cleanup(&store, temp.path(), chat, std::slice::from_ref(&name))
+                .await
+                .unwrap();
+            // The last case names the file nowhere else, so it goes.
+            let kept = rows != "SELECT 1";
+            assert_eq!(temp.path().join(&name).is_file(), kept, "{chat}");
+        }
     }
 
     #[cfg(unix)]
