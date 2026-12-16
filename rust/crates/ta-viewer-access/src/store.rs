@@ -376,21 +376,39 @@ pub async fn end_session(db: &Database, key: &str) -> Result<Option<(String, Str
 
 /// End every session except `keep`, and remove the push channels of every
 /// owner whose session ended, including `extra` owners of sessions that only
-/// live in memory. One transaction: on an error nothing changes.
+/// live in memory. One transaction: on an error nothing changes. Returns the
+/// ended sessions, and whether `keep` is still a live session: stored, or
+/// `keep_in_memory` when it lives only in this process.
 pub(super) async fn end_all(
     db: &Database,
     keep: Option<&str>,
     extra: Option<&str>,
-) -> Result<Vec<(String, String)>, Error> {
+    keep_in_memory: bool,
+) -> Result<(Vec<(String, String)>, bool), Error> {
+    let keep = keep.map(ta_scope::viewer_session_id);
     on_pool!(db, pool, {
         let mut tx = pool.begin().await?;
         let ended: Vec<(String, String, String, Option<i32>)> = sqlx::query_as(
             "DELETE FROM viewer_sessions WHERE CAST($1 AS TEXT) IS NULL OR token<>$1
              RETURNING token,username,role,source_token_id",
         )
-        .bind(keep.map(ta_scope::viewer_session_id))
+        .bind(&keep)
         .fetch_all(&mut *tx)
         .await?;
+        // A logout can end the kept session while this runs. Then no master
+        // session is kept, whatever the request asked.
+        let kept = match &keep {
+            Some(id) => {
+                keep_in_memory
+                    || sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT 1 FROM viewer_sessions WHERE token=$1)",
+                    )
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?
+            }
+            None => false,
+        };
         let mut owners: Vec<String> = Vec::new();
         for (_, name, role, source_id) in &ended {
             if role == "token" {
@@ -412,15 +430,16 @@ pub(super) async fn end_all(
         owners.extend(extra.map(str::to_owned));
         // Only purge legacy unnamed 9.x channels (owned by the configured
         // master) when no master session is kept.
-        if keep.is_none() {
+        if !kept {
             owners.push(String::new());
         }
         ta_db::purge_channels_many(&mut *tx, owners).await?;
         tx.commit().await?;
-        Ok(ended
+        let ended = ended
             .into_iter()
             .map(|(token, name, _, _)| (token, name))
-            .collect())
+            .collect();
+        Ok((ended, kept))
     })
 }
 

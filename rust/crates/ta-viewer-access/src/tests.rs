@@ -1144,6 +1144,56 @@ async fn the_end_session_hook_reaches_only_its_own_task() {
     );
 }
 
+// A logout can end the kept session while end-all runs. Then no master
+// session is kept, so the unnamed 9.x master channels go with the rest.
+#[tokio::test]
+async fn end_all_keeps_unnamed_channels_only_while_the_kept_session_lives() {
+    let db = memory().await;
+    let unnamed = || async {
+        count!(
+            &db,
+            "SELECT COUNT(*) FROM push_subscriptions WHERE username IS NULL"
+        )
+    };
+    execute!(
+        &db,
+        "INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+         VALUES ('https://example.invalid/legacy','sample','sample',NULL)"
+    );
+    // Control: a kept session that is still stored keeps them.
+    execute!(
+        &db,
+        "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
+         VALUES ('here','admin','master',unixepoch(),unixepoch())"
+    );
+    assert_eq!(protect_sessions(&db).await.unwrap(), 1);
+    let (_, kept) = store::end_all(&db, Some("here"), None, false)
+        .await
+        .unwrap();
+    assert!(kept);
+    assert_eq!(unnamed().await, 1);
+    // A kept session that lives only in memory keeps them too.
+    let (_, kept) = store::end_all(&db, Some("memory"), None, true)
+        .await
+        .unwrap();
+    assert!(kept);
+    assert_eq!(unnamed().await, 1);
+    // The kept session is gone: nothing is kept, and they go.
+    execute!(&db, "DELETE FROM viewer_sessions");
+    let (_, kept) = store::end_all(&db, Some("here"), None, false)
+        .await
+        .unwrap();
+    assert!(
+        !kept,
+        "a session that no longer exists was reported as kept"
+    );
+    assert_eq!(
+        unnamed().await,
+        0,
+        "unnamed master channels survived an end-all that kept no session"
+    );
+}
+
 mod sso;
 
 #[tokio::test]
