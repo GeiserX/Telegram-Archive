@@ -70,7 +70,7 @@ archive-tg --data-dir ./data auth
 archive-tg --data-dir ./data backup
 ```
 
-Use `schedule` instead of `backup` to run on the cron schedule. `python -m telegram_archive` works the same as `telegram-archive`. Without `--data-dir` or `BACKUP_PATH`, the commands use `/data`. Settings already exported in the shell win over the `.env` file at the repository root.
+Use `schedule` instead of `backup` to run on the cron schedule. `python -m telegram_archive` works the same as `telegram-archive`. Without `--data-dir` or `BACKUP_PATH`, the commands use `/data`. Settings already exported in the shell win over the `.env` file at the repository root. `config check` and the viewer do not read `--data-dir`, so set `BACKUP_PATH` to the same folder for them.
 
 The viewer is a separate process:
 
