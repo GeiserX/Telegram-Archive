@@ -2,7 +2,7 @@
 
 There is no further 9.x release. v10.0.0 must carry every Python change made on `main` after tag `v9.14.2` (2026-12-11T23:16:54Z). This ledger lists each of those changes and where v10 carries it.
 
-**Cut-over rule:** the cut-over waits until no row says `GAP` or `pending`. There is one exception. A row with status `gap, after v10` ships with 10.0 on purpose, and the row says what differs. Today that is row 75, the system proxy on native Windows and macOS.
+**Cut-over rule:** the cut-over waits until no row says `GAP` or `pending`. There is one exception. A row with status `gap, after v10` ships with 10.0 on purpose, and the row says what differs. Today that is row 75, the system proxy on native Windows and macOS. It can ship for two reasons. Docker and Linux behave as in 9.14.2. On native Windows or macOS, a proxy environment variable gives the same route in both, because 10.0 reads it and 9.14.2 checks it first.
 
 **Source range:** commits on `main` that touch `telegram_archive/` or `tests/` since `v9.14.2`. There are 39 commits from four PRs: #687 (reactions), #703 (viewer filters, rollback, image tags), #716 (session lock) and #715 (session copies). The release commit for 9.14.2 is not counted. PR #726 is still open.
 
