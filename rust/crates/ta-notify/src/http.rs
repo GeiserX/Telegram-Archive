@@ -43,7 +43,8 @@ impl Endpoint {
         // External webhooks follow the deployment's proxy and CA settings.
         // The internal viewer request must always stay on its direct route.
         if webhook {
-            // Lowercase first, and every process value before any .env value.
+            // Lowercase first, as in Python's urllib: a set but empty lowercase
+            // value means no proxy. Every process value comes before any .env value.
             let setting = |name: &str| {
                 ta_config::environment::first_var(&[name.to_ascii_lowercase().as_str(), name])
             };
@@ -56,8 +57,8 @@ impl Endpoint {
                 let proxy = reqwest::Proxy::all(proxy)
                     .map_err(|_| ConfigError::HttpEndpoint)?
                     .no_proxy(
-                        // The same order as reqwest's NoProxy::from_env.
-                        ta_config::environment::first_var(&["NO_PROXY", "no_proxy"])
+                        // Lowercase first here too, as in Python's urllib.
+                        ta_config::environment::first_var(&["no_proxy", "NO_PROXY"])
                             .and_then(|s| reqwest::NoProxy::from_string(&s)),
                     );
                 builder = builder.proxy(proxy);
