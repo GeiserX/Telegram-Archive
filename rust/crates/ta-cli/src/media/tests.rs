@@ -293,3 +293,66 @@ async fn skip_cleanup_preserves_media_outside_capture() {
     assert_eq!(kept, (1, 1, 1));
     assert_eq!(fs::read(path).unwrap(), b"abc");
 }
+
+/// As 9.14.2's run_reclassify_round_videos (telegram_backup.py:6393-6422)
+/// and run_backfill_details (:6466-6490): with several accounts, one account
+/// failing does not skip the others, the command fails only when every
+/// account failed, and each failed account is reported by its index. One
+/// account's failure still fails the command. Both commands walk their
+/// accounts through `turns`.
+#[tokio::test]
+async fn one_account_failing_does_not_skip_the_other_accounts() {
+    for (command, failure) in [
+        ("reclassify-round-videos", "Media database operation failed."),
+        ("backfill-details", "Account shutdown failed."),
+    ] {
+        let mut ran = vec![];
+        let mut err = Vec::new();
+        let result = turns(
+            &[1, 2],
+            &mut err,
+            async |i: usize, _: &mut dyn std::io::Write| -> HandlerResult<Turn> {
+                ran.push(i);
+                if i == 1 {
+                    Err(Failure::failed(failure))
+                } else {
+                    Ok(Turn::Ran(true))
+                }
+            },
+        )
+        .await;
+        let text = String::from_utf8(err).unwrap();
+        assert!(result.is_ok(), "{command}: {text}");
+        assert_eq!(ran, [1, 2], "{command}");
+        assert!(text.contains(&format!("Account 1: {failure}")), "{command}: {text}");
+
+        let mut err = Vec::new();
+        let result = turns(
+            &[1, 2],
+            &mut err,
+            async |i: usize, _: &mut dyn std::io::Write| -> HandlerResult<Turn> {
+                if i == 1 {
+                    Ok(Turn::Unresumed)
+                } else {
+                    Err(Failure::failed(failure))
+                }
+            },
+        )
+        .await;
+        let text = String::from_utf8(err).unwrap();
+        assert!(result.is_err(), "{command}: {text}");
+        assert!(text.contains("Account 1: "), "{command}: {text}");
+        assert!(text.contains(&format!("Account 2: {failure}")), "{command}: {text}");
+
+        let mut err = Vec::new();
+        let result = turns(
+            &[1],
+            &mut err,
+            async |_: usize, _: &mut dyn std::io::Write| -> HandlerResult<Turn> {
+                Err(Failure::failed(failure))
+            },
+        )
+        .await;
+        assert!(result.is_err(), "{command}");
+    }
+}
