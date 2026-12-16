@@ -264,10 +264,12 @@ fn without_verbatim(path: &str) -> Option<String> {
     let reserved = |part: &str| {
         let stem = part.split('.').next().unwrap_or_default().trim_end();
         let upper = stem.to_ascii_uppercase();
-        matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-            || (upper.len() == 4
-                && (upper.starts_with("COM") || upper.starts_with("LPT"))
-                && upper.as_bytes()[3].is_ascii_digit())
+        matches!(
+            upper.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit())
     };
     let readable = |part: &str| {
         !part.is_empty()

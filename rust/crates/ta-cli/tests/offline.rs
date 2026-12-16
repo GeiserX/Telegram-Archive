@@ -131,7 +131,11 @@ async fn a_migrated_postgres_archive_is_verified_before_the_first_backup() {
 fn migration_uses_dotenv_and_ignores_unrelated_configuration() {
     let f = Fixture::new();
     // Windows forbids `?` in a file name; the `%3F` escape is still checked.
-    let name = if cfg!(windows) { "file %3F.db" } else { "file %3F?.db" };
+    let name = if cfg!(windows) {
+        "file %3F.db"
+    } else {
+        "file %3F?.db"
+    };
     fs::write(
         f.0.path().join(".env"),
         format!("DATABASE_PATH='{name}'\nTELEGRAM_API_ID=invalid\n"),
