@@ -385,22 +385,44 @@ enum Turn {
     Stop,
 }
 
-/// Give each configured account its turn, in order.
+/// Give each configured account its turn, in order. As 9.14.2 does, one
+/// account's failure fails the command, and with several accounts each
+/// failed account is reported by its index and the command fails only when
+/// every account failed.
 async fn turns(
     indexes: &[usize],
     err: &mut dyn std::io::Write,
     mut turn: impl AsyncFnMut(usize, &mut dyn std::io::Write) -> HandlerResult<Turn>,
 ) -> HandlerResult {
-    let mut completed = 0;
+    let (mut completed, mut failed) = (0, 0);
     for &i in indexes {
-        match turn(i, &mut *err).await? {
-            Turn::Unresumed => writeln!(err, "Could not resume an authorized account.")?,
-            Turn::Ran(archived) => completed += usize::from(archived),
-            Turn::Stop => {
+        match turn(i, &mut *err).await {
+            Ok(Turn::Unresumed) => {
+                writeln!(
+                    err,
+                    "Account {i}: could not resume an authorized Telegram account."
+                )?;
+                failed += 1;
+            }
+            Ok(Turn::Ran(archived)) => completed += usize::from(archived),
+            Ok(Turn::Stop) => {
                 completed += 1;
                 break;
             }
+            Err(Failure::Closed) => return Err(Failure::Closed),
+            Err(failure) if indexes.len() == 1 => return Err(failure),
+            Err(Failure::Failed(message) | Failure::Refused(message)) => {
+                writeln!(err, "Account {i}: {message}")?;
+                failed += 1;
+            }
+            Err(_) => {
+                writeln!(err, "Account {i}: failed.")?;
+                failed += 1;
+            }
         }
+    }
+    if failed > 0 && failed == indexes.len() {
+        return Err(Failure::Reported);
     }
     if completed == 0 {
         return Err(Failure::failed("No authorized archive account available."));
