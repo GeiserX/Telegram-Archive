@@ -23,13 +23,15 @@ impl Drop for Fake {
     }
 }
 
-/// Account `refuses`, if any, fails to resume. Everything else succeeds.
+/// Account `refuses`, if any, fails to resume, and every account in `fails`
+/// fails its sweep. Everything else succeeds.
 /// With `reports`, each sweep writes a line to the process stderr through the
 /// shared helper, as the media sweep and a first-start import do.
 #[derive(Default)]
 struct Recorder {
     log: Log,
     refuses: Option<usize>,
+    fails: Vec<usize>,
     reports: bool,
 }
 
@@ -69,6 +71,9 @@ impl Sweeps for Recorder {
     ) -> Result<ta_capture::Report, ta_capture::CaptureError> {
         if self.reports {
             ta_say::err!("Account {index}: a media file was skipped.");
+        }
+        if self.fails.contains(&index) {
+            return Err(ta_capture::CaptureError::Telegram);
         }
         Ok(ta_capture::Report {
             account_id: i32::try_from(client.index).unwrap(),
@@ -112,6 +117,36 @@ async fn a_refusal_with_a_closed_stderr_shuts_down_every_held_client() {
     let result = sweep_with(&sweeps, &[1, 2, 3], Some(5), &mut Vec::new(), &mut Closed).await;
     assert!(result.is_err());
     assert_eq!(sweeps.log(), ["shutdown 1", "shutdown 2"]);
+}
+
+/// As 9.14.2's run_backup (telegram_backup.py:6349-6359): one account's
+/// failure re-raises, and with several accounts the run fails only when every
+/// account failed. Each failed account is still reported by its index.
+#[tokio::test]
+async fn a_backup_fails_only_when_every_account_failed() {
+    for (indexes, refuses, fails, ok) in [
+        (&[1, 2][..], None, vec![], true),
+        (&[1, 2], None, vec![2], true),
+        (&[1, 2], Some(1), vec![], true),
+        (&[1, 2], Some(1), vec![2], false),
+        (&[1, 2], None, vec![1, 2], false),
+        (&[1], None, vec![1], false),
+        (&[1], Some(1), vec![], false),
+    ] {
+        let sweeps = Recorder {
+            refuses,
+            fails: fails.clone(),
+            ..Default::default()
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let result = sweep_with(&sweeps, indexes, None, &mut out, &mut err).await;
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(result.is_ok(), ok, "{indexes:?} {refuses:?} {fails:?}: {err}");
+        for i in fails.iter().chain(&refuses) {
+            assert!(err.contains(&format!("Account {i}: ")), "{err}");
+        }
+        assert_eq!(sweeps.log().len(), indexes.len() - usize::from(refuses.is_some()));
+    }
 }
 
 #[tokio::test]
