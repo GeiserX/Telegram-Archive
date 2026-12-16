@@ -42,7 +42,8 @@ pub enum CaptureError {
     Telegram,
     #[error("Telegram rate limit exceeded, retry after {seconds} seconds")]
     Flood { seconds: u32 },
-    #[error("Telegram authorization lost, sign in again")]
+    /// 9.14.2's words (telegram_backup.py:1272) and its login page.
+    #[error("{}", ta_backup::SIGN_IN)]
     Unauthorized,
 }
 

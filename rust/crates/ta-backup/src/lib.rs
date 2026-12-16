@@ -51,9 +51,15 @@ pub enum Error {
     Client,
     /// Telegram rejected the session. No file attempt can fix it, so the
     /// caller ends its pass and reports a sign-in problem.
-    #[error("Telegram authorization lost")]
+    #[error("{SIGN_IN}")]
     Unauthorized,
 }
+
+/// What a rejected session tells the user: 9.14.2's sentence
+/// (telegram_backup.py:1272), then the login page it names
+/// (telegram_archive/__init__.py:25).
+pub const SIGN_IN: &str = "Session not authorized. Please run authentication setup. \
+    https://geiserx.github.io/Telegram-Archive/getting-started/telegram-login/";
 
 impl From<sqlx::Error> for Error {
     fn from(_: sqlx::Error) -> Self {
