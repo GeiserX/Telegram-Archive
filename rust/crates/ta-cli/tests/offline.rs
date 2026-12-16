@@ -130,9 +130,11 @@ async fn a_migrated_postgres_archive_is_verified_before_the_first_backup() {
 #[test]
 fn migration_uses_dotenv_and_ignores_unrelated_configuration() {
     let f = Fixture::new();
+    // Windows forbids `?` in a file name; the `%3F` escape is still checked.
+    let name = if cfg!(windows) { "file %3F.db" } else { "file %3F?.db" };
     fs::write(
         f.0.path().join(".env"),
-        "DATABASE_PATH='file %3F?.db'\nTELEGRAM_API_ID=invalid\n",
+        format!("DATABASE_PATH='{name}'\nTELEGRAM_API_ID=invalid\n"),
     )
     .unwrap();
     invoke(
@@ -141,7 +143,7 @@ fn migration_uses_dotenv_and_ignores_unrelated_configuration() {
             .arg("migrate"),
         0,
     );
-    assert!(f.0.path().join("file %3F?.db").is_file());
+    assert!(f.0.path().join(name).is_file());
     assert!(!f.0.path().join("backups/telegram_backup.db").exists());
     let (_, err) = invoke(
         f.command()
