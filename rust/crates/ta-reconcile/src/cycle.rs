@@ -104,6 +104,7 @@ impl<'a> Cycle<'a> {
         if ids.is_empty() && skip == 0 {
             return Ok(());
         }
+        let mut written = true;
         for (index, chunk) in ids[skip.min(ids.len())..].chunks(100).enumerate() {
             self.pace().await;
             let response = match source.reactions(peer, chunk).await {
@@ -127,6 +128,7 @@ impl<'a> Cycle<'a> {
                 Ok(updates) => {
                     if store.refresh(chat, updates, observed).await.is_err() {
                         report.failed_batches += 1;
+                        written = false;
                     }
                 }
                 Err(Error::Flood { seconds, .. }) => {
@@ -139,8 +141,12 @@ impl<'a> Cycle<'a> {
                 Err(_) => report.failed_batches += 1,
             }
         }
-        self.progress.partial.remove(&chat);
-        self.progress.done.insert(chat);
+        // As in 9.x (telegram_backup.py:4225-4236), only a chat whose writes all
+        // landed counts as covered, so a deferred cycle comes back to the others.
+        if written {
+            self.progress.partial.remove(&chat);
+            self.progress.done.insert(chat);
+        }
         Ok(())
     }
 
