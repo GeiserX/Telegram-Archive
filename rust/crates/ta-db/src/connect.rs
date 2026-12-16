@@ -123,7 +123,10 @@ fn recognized_query(rest: &str) -> Result<String> {
         }
     }
     if let Some(mode) = ssl {
-        kept.append_pair("sslmode", mode);
+        // asyncpg's `allow` tries plaintext, then TLS. SQLx's `allow` never
+        // tries TLS, so a TLS-only server would refuse it. `prefer` reaches
+        // both kinds of server, and picks TLS when the server offers it.
+        kept.append_pair("sslmode", if mode == "allow" { "prefer" } else { mode });
     }
     let kept = kept.finish();
     Ok(if kept.is_empty() {
@@ -159,7 +162,7 @@ fn asyncpg_ssl_values_still_choose_the_tls_mode() {
     assert!(matches!(mode("ssl=verify-ca"), Ok(PgSslMode::VerifyCa)));
     assert!(matches!(mode("ssl=verify-full"), Ok(PgSslMode::VerifyFull)));
     assert!(matches!(mode("ssl=prefer"), Ok(PgSslMode::Prefer)));
-    assert!(matches!(mode("ssl=allow"), Ok(PgSslMode::Allow)));
+    assert!(matches!(mode("ssl=allow"), Ok(PgSslMode::Prefer)));
     assert!(matches!(mode("ssl=disable"), Ok(PgSslMode::Disable)));
     // asyncpg reads `ssl` before `sslmode`.
     assert!(matches!(
