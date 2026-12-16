@@ -150,7 +150,7 @@
 
 /* The home page keeps an H1 for search, screen readers and the browser tab.
    The banner under it already shows the name, so the H1 is hidden visually.
-   Use it as: # Telegram Archive { .ta-visually-hidden } */
+   Use it as: # Archive-TG { .ta-visually-hidden } */
 .md-typeset h1.ta-visually-hidden {
   position: absolute;
   width: 1px;

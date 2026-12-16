@@ -3,22 +3,22 @@ hide:
   - navigation
 ---
 
-# Telegram-Archive { .ta-visually-hidden }
+# Archive-TG { .ta-visually-hidden }
 
 <p align="center">
-  <img src="images/banner.svg" alt="Telegram Archive" width="100%">
+  <img src="images/banner.svg" alt="Archive-TG" width="100%">
 </p>
 
 <p align="center">
-  <a href="https://hub.docker.com/r/drumsergio/telegram-archive"><img alt="Docker Pulls" src="https://img.shields.io/docker/pulls/drumsergio/telegram-archive?style=flat-square&logo=docker"></a>
-  <a href="https://github.com/GeiserX/Telegram-Archive/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/GeiserX/Telegram-Archive?style=flat-square&logo=github"></a>
-  <a href="https://github.com/GeiserX/Telegram-Archive/releases"><img alt="Release" src="https://img.shields.io/github/v/release/GeiserX/Telegram-Archive?style=flat-square"></a>
-  <a href="https://github.com/GeiserX/Telegram-Archive/blob/main/LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/github/license/GeiserX/Telegram-Archive?style=flat-square"></a>
+  <a href="https://hub.docker.com/r/drumsergio/archive-tg"><img alt="Docker Pulls" src="https://img.shields.io/docker/pulls/drumsergio/archive-tg?style=flat-square&logo=docker"></a>
+  <a href="https://github.com/GeiserX/Archive-TG/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/GeiserX/Archive-TG?style=flat-square&logo=github"></a>
+  <a href="https://github.com/GeiserX/Archive-TG/releases"><img alt="Release" src="https://img.shields.io/github/v/release/GeiserX/Archive-TG?style=flat-square"></a>
+  <a href="https://github.com/GeiserX/Archive-TG/blob/main/LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/github/license/GeiserX/Archive-TG?style=flat-square"></a>
 </p>
 
 ---
 
-**Telegram-Archive** backs up one or more Telegram accounts to a machine you host. Telegram Desktop's one-time export omits earlier versions and deleted messages. Telegram-Archive runs on a schedule and keeps the edits and deletions it sees. Only the backup talks to Telegram. The [viewer](viewer/using-the-viewer.md) reads the archive and can write viewer state.
+**Archive-TG** backs up one or more Telegram accounts to a machine you host. Telegram Desktop's one-time export omits earlier versions and deleted messages. Archive-TG runs on a schedule and keeps the edits and deletions it sees. Only the backup talks to Telegram. The [viewer](viewer/using-the-viewer.md) reads the archive and can write viewer state.
 
 In 10.0 the backup and viewer share one native Rust program. [Run with Docker](getting-started/docker.md) or [install the native program from PyPI](getting-started/pip.md). See the [command reference](reference/cli.md#rust-binaries) for both services.
 
@@ -116,7 +116,7 @@ flowchart TB
     WEB <--> BR
 ```
 
-- The two native images, `drumsergio/telegram-archive` for the backup and `drumsergio/telegram-archive-viewer`, share one version number, run on amd64 and arm64, and run as user id 1000.
+- The two native images, `drumsergio/archive-tg` for the backup and `drumsergio/archive-tg-viewer`, share one version number, run on amd64 and arm64, and run as user id 1000. The old names `drumsergio/telegram-archive` and `drumsergio/telegram-archive-viewer` receive the same digests through 10.x.
 - The [listener](configuration/listener.md) saves new messages, edits and reactions as they happen. A full backup runs when the container starts, then on a cron [schedule](configuration/schedule.md), once a day by default, to fetch what the listener could not see.
 - The archive is [SQLite by default, or PostgreSQL](configuration/database.md). Keep a [recovery copy](operations/backup-and-restore.md) before [upgrading](operations/upgrading.md).
 
@@ -138,8 +138,8 @@ flowchart TB
 ## Getting help
 
 - Something broken: read [Monitoring and troubleshooting](operations/troubleshooting.md), then open an issue with the details it lists.
-- A security problem: follow the [security policy](https://github.com/GeiserX/Telegram-Archive/blob/main/SECURITY.md), never a public issue.
-- What changed between releases: the [changelog on GitHub](https://github.com/GeiserX/Telegram-Archive/blob/main/docs/CHANGELOG.md). What is planned: the [Roadmap](roadmap/index.md).
+- A security problem: follow the [security policy](https://github.com/GeiserX/Archive-TG/blob/main/SECURITY.md), never a public issue.
+- What changed between releases: the [changelog on GitHub](https://github.com/GeiserX/Archive-TG/blob/main/docs/CHANGELOG.md). What is planned: the [Roadmap](roadmap/index.md).
 - Terms these pages use: the [Glossary](reference/glossary.md). Scripting against the viewer: the [HTTP API](reference/api.md). Sending a fix: [Development](development.md).
 
 ## Useful tools & discounts
@@ -148,4 +148,4 @@ Looking for a server to run the backup and the viewer (up to 20% off a Hostinger
 
 ## License
 
-Telegram-Archive is released under the [GPL-3.0-or-later](https://github.com/GeiserX/Telegram-Archive/blob/main/LICENSE) license. The Rust backup uses grammers.
+Archive-TG is released under the [GPL-3.0-or-later](https://github.com/GeiserX/Archive-TG/blob/main/LICENSE) license. The Rust backup uses grammers.
