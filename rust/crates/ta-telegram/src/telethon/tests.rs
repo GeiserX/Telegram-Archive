@@ -2050,7 +2050,7 @@ async fn firststart81_an_unreadable_live_file_fails_closed_without_the_backups()
 }
 
 // ---- firststart81 r3/r4: a Telethon file that 9.x still has open ----
-// The holder is a real `python3` process with its own SQLite, as 9.x is. It
+// The holder is a real Python process with its own SQLite, as 9.x is. It
 // replays what 9.x does with its session (`telegram_archive/connection.py`):
 // WAL mode, a TRUNCATE checkpoint after authorising, `shutil.copy2` of the
 // open file to its backup, then more work on the same connection.
@@ -2091,8 +2091,49 @@ fn fs81_shm(live: &Path) -> PathBuf {
     PathBuf::from(format!("{}-shm", live.display()))
 }
 
-/// A `python3` process holding the live file like 9.x, driven over stdin.
-/// Killed and reaped on drop. The test fails, never skips, without `python3`.
+/// The Python that plays 9.x: `TA_TEST_PYTHON`, or `python3` on `PATH`.
+#[cfg(unix)]
+fn fs81_python() -> String {
+    std::env::var("TA_TEST_PYTHON")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "python3".to_owned())
+}
+
+/// Fails unless the holder's SQLite removes `-wal` and `-shm` when a WAL
+/// connection closes cleanly, as the SQLite in every Python that runs 9.x
+/// does. Apple's system SQLite (macOS `/usr/bin/python3`) keeps an empty
+/// `-wal`, so a clean 9.x stop would look like a 9.x that still has the file
+/// open. The test fails with this reason instead of a misleading one.
+#[cfg(unix)]
+fn fs81_python_drops_wal_on_close() {
+    let python = fs81_python();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("probe.db");
+    let status = std::process::Command::new(&python)
+        .arg("-c")
+        .arg(
+            "import sqlite3, sys\n\
+             db = sqlite3.connect(sys.argv[1], isolation_level=None)\n\
+             assert db.execute('PRAGMA journal_mode=wal').fetchone()[0] == 'wal'\n\
+             db.execute('CREATE TABLE t (x)')\n\
+             db.close()\n",
+        )
+        .arg(&db)
+        .status()
+        .unwrap_or_else(|e| panic!("{python} is required: this test must not pass without its holder: {e}"));
+    assert!(status.success(), "{python} could not run the WAL probe");
+    assert!(
+        !fs81_wal(&db).exists() && !fs81_shm(&db).exists(),
+        "{python} uses a SQLite that keeps -wal/-shm after a clean close \
+         (Apple's system SQLite does). 9.x never runs on it. Set TA_TEST_PYTHON \
+         to a Python with its own SQLite, for example a uv or python.org 3.14."
+    );
+}
+
+/// A Python process ([`fs81_python`]) holding the live file like 9.x,
+/// driven over stdin. Killed and reaped on drop. The test fails, never
+/// skips, without that Python.
 #[cfg(unix)]
 struct Fs81Holder {
     child: std::process::Child,
@@ -2132,8 +2173,9 @@ impl Fs81Holder {
         journal: &str,
         first: &str,
     ) -> Self {
+        fs81_python_drops_wal_on_close();
         let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-        let mut child = std::process::Command::new("python3")
+        let mut child = std::process::Command::new(fs81_python())
             .arg("-c")
             .arg(Self::SCRIPT)
             .arg(live)
@@ -2145,7 +2187,7 @@ impl Fs81Holder {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
-            .expect("python3 is required: this test must not pass without its holder");
+            .expect("the holder Python (TA_TEST_PYTHON or python3) is required: this test must not pass without it");
         let stdin = child.stdin.take();
         let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
         let mut holder = Self {
@@ -2170,7 +2212,7 @@ impl Fs81Holder {
         use std::io::BufRead;
         let mut line = String::new();
         self.stdout.read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), want, "python3 holder");
+        assert_eq!(line.trim(), want, "Python holder");
     }
 
     fn next(&mut self) {
@@ -2593,10 +2635,10 @@ async fn fs81_session(path: &Path, key: &[u8; 256]) {
     .unwrap();
 }
 
-/// A 9.x that holds its session lock (9.x PR #716): a `python3` process with
+/// A 9.x that holds its session lock (9.x PR #716): a Python process with
 /// `flock(LOCK_EX | LOCK_NB)` on `.tg-archive.lock` in `folder`, the call 9.x
 /// makes. The lock ends with the process, on drop. The test fails, never
-/// skips, without `python3`.
+/// skips, without that Python ([`fs81_python`]).
 #[cfg(unix)]
 struct Fs81Lock {
     child: std::process::Child,
@@ -2606,7 +2648,7 @@ struct Fs81Lock {
 impl Fs81Lock {
     fn hold(folder: &Path) -> Self {
         use std::io::BufRead;
-        let mut child = std::process::Command::new("python3")
+        let mut child = std::process::Command::new(fs81_python())
             .arg("-c")
             .arg(
                 "import fcntl, os, sys\n\
@@ -2620,12 +2662,12 @@ impl Fs81Lock {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
-            .expect("python3 is required: this test must not pass without its lock holder");
+            .expect("the lock holder Python (TA_TEST_PYTHON or python3) is required: this test must not pass without it");
         let mut line = String::new();
         std::io::BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
             .unwrap();
-        assert_eq!(line.trim(), "locked", "python3 lock holder");
+        assert_eq!(line.trim(), "locked", "Python lock holder");
         Self { child }
     }
 }
