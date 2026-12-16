@@ -5,11 +5,12 @@ use crate::{
     Ids, Listener, Result, Target,
     delivery::Before,
     driver::key,
+    guard::{Verdict, Window},
     media::Attachment,
     wire::{Message, Peers},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::NaiveDateTime as Time;
+use chrono::{DateTime, NaiveDateTime as Time, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Sqlite, Transaction};
@@ -214,8 +215,26 @@ impl Listener<'_> {
 
     // Read the preimage while holding the same account lock as the mutation.
     // Repeated tombstones still update the viewer, but never fire a second hook.
-    pub(super) async fn remove(&self, c: i64, id: i64, now: Time) -> Result<Option<Before>> {
+    fn deletion_key(&self, c: i64) -> String {
+        format!("listener:deletion:{}:{c}", self.account_id())
+    }
+
+    /// Decide one deletion and apply it in a single writer transaction, so a
+    /// replay, a restart or a second writer meets this charge. `None`: the
+    /// limiter denied it. Otherwise the prior row, if the webhook wants it.
+    pub(super) async fn remove(
+        &mut self,
+        c: i64,
+        id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Option<Before>>> {
         let a = self.account_id();
+        let cfg = &self.config.base.listener;
+        let (seconds, threshold) = (
+            cfg.mass_operation_window_seconds,
+            cfg.mass_operation_threshold,
+        );
+        let key = self.deletion_key(c);
         let mut tx = self.writer().await?;
         // Match the reaction writer and chat purge before touching child rows.
         if let Tx::Pg(transaction) = &mut tx {
@@ -225,6 +244,58 @@ impl Listener<'_> {
                 .fetch_optional(&mut **transaction)
                 .await?;
         }
+        // FOR UPDATE locks no row that does not exist yet: seed it first.
+        // SQLite's BEGIN IMMEDIATE already holds the write lock.
+        write!(
+            &mut tx,
+            "INSERT INTO metadata(key,value) VALUES($1,'') ON CONFLICT(key) DO NOTHING",
+            &key
+        );
+        let stored: Option<String> = match &mut tx {
+            Tx::Lite(t) => {
+                sqlx::query_scalar("SELECT value FROM metadata WHERE key=$1")
+                    .bind(&key)
+                    .fetch_one(&mut **t)
+                    .await?
+            }
+            Tx::Pg(t) => {
+                sqlx::query_scalar("SELECT value FROM metadata WHERE key=$1 FOR UPDATE")
+                    .bind(&key)
+                    .fetch_one(&mut **t)
+                    .await?
+            }
+        };
+        let mut window = match stored.as_deref() {
+            None | Some("") => Window::default(),
+            Some(raw) => Window::decode(raw).unwrap_or_else(|| {
+                // The key names its account; the chat stays out of the log.
+                eprintln!(
+                    "Replacing an unreadable deletion limiter row (listener:deletion:{a}:*)."
+                );
+                Window::default()
+            }),
+        };
+        let (allowed, charged) = match window.decided(id, now, seconds) {
+            Some(allowed) => (allowed, false),
+            None => match window.allow(id, now, seconds, threshold, &mut self.stats) {
+                Verdict::Allowed => (true, true),
+                Verdict::Tripped => (false, true),
+                Verdict::Blocked => (false, false),
+            },
+        };
+        if charged {
+            write!(
+                &mut tx,
+                "UPDATE metadata SET value=$2 WHERE key=$1",
+                &key,
+                window.encode()
+            );
+        }
+        if !allowed {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let now = now.naive_utc();
         let prior = if self.wants(crate::Hook::MessageDeleted, c) {
             type Deleted = (Option<i64>, Option<String>, Option<String>, Option<String>);
             let row: Option<Deleted> = rows!(&mut tx,fetch_optional,
@@ -284,7 +355,7 @@ impl Listener<'_> {
             }
         }
         tx.commit().await?;
-        Ok(prior)
+        Ok(Some(prior))
     }
 
     pub(super) async fn poll_targets(&self, poll: i64) -> Result<Vec<Target>> {

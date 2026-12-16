@@ -451,10 +451,16 @@ struct Feed {
     queue: VecDeque<UpdateAndPeers>,
     acks: usize,
     fail_ack: bool,
+    held: Option<u64>,
 }
 impl Source for Feed {
     async fn batch(&mut self) -> ta_telegram::Result<&UpdateAndPeers> {
-        self.queue.front().ok_or(ta_telegram::Error::Stopped)
+        let envelope = self.queue.front().ok_or(ta_telegram::Error::Stopped)?;
+        self.held.get_or_insert_with(ta_telegram::envelope_id);
+        Ok(envelope)
+    }
+    fn pending_id(&self) -> u64 {
+        self.held.unwrap_or(0)
     }
     async fn ack(&mut self) -> ta_telegram::Result<()> {
         if self.fail_ack {
@@ -462,6 +468,7 @@ impl Source for Feed {
         }
         self.acks += 1;
         self.queue.pop_front();
+        self.held = None;
         Ok(())
     }
 }
@@ -476,6 +483,7 @@ async fn failure_keeps_entire_batch_for_retry_and_status_survives_restart() {
         ]),
         acks: 0,
         fail_ack: false,
+        held: None,
     };
     sqlx::query("CREATE TRIGGER fail_history BEFORE INSERT ON reaction_history BEGIN SELECT RAISE(ABORT,'retry'); END").execute(&p).await.unwrap();
     assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
@@ -736,6 +744,9 @@ impl Source for &Idle {
         self.0.notify_one();
         pending().await
     }
+    fn pending_id(&self) -> u64 {
+        0
+    }
     async fn ack(&mut self) -> ta_telegram::Result<()> {
         panic!()
     }
@@ -972,6 +983,7 @@ async fn live_copy_of_a_shared_document_has_a_media_row_at_acknowledgement() {
         queue: VecDeque::from([batch(vec![new(doc(12345))])]),
         acks: 0,
         fail_ack: false,
+        held: None,
     };
     // The offline source stops immediately after its only batch.
     assert!(
@@ -1093,6 +1105,7 @@ async fn message_deleted_during_download_gets_no_media_row() {
         queue: VecDeque::from([batch(vec![new(doc(12345))])]),
         acks: 0,
         fail_ack: false,
+        held: None,
     };
     let mut client = Vanishing(pool.clone());
     // The offline source stops immediately after its only batch.
@@ -1165,6 +1178,7 @@ async fn failed_checkpoint_does_not_spend_the_deletion_budget_twice() {
         queue: VecDeque::from([batch(vec![delete(&[2])]), batch(vec![delete(&[3])])]),
         acks: 0,
         fail_ack: true,
+        held: None,
     };
     assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
     feed.fail_ack = false;
@@ -1200,6 +1214,7 @@ async fn a_failed_envelope_keeps_its_committed_deletion_charges() {
         ])]),
         acks: 0,
         fail_ack: false,
+        held: None,
     };
     assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
     assert_eq!(feed.acks, 0);
@@ -1252,6 +1267,7 @@ async fn a_failed_envelope_is_not_charged_again_on_retry() {
         ]),
         acks: 0,
         fail_ack: false,
+        held: None,
     };
     assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
     sqlx::query("DROP TRIGGER fail_edit")
@@ -1279,6 +1295,7 @@ async fn retried_envelope_keeps_its_reaction_receipt_time() {
         queue: VecDeque::from([batch(vec![react(4, false)])]),
         acks: 0,
         fail_ack: true,
+        held: None,
     };
     assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
     assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 4);
@@ -1303,6 +1320,7 @@ async fn a_held_receipt_does_not_move_to_another_envelope() {
         queue: VecDeque::from([batch(vec![react(4, false)])]),
         acks: 0,
         fail_ack: true,
+        held: None,
     };
     assert!(l.drive(&mut first, &mut Offline, pending()).await.is_err());
     l.apply(&mut Offline, &batch(vec![react(6, false)]))
@@ -1313,6 +1331,7 @@ async fn a_held_receipt_does_not_move_to_another_envelope() {
         queue: VecDeque::from([batch(vec![react(8, false)])]),
         acks: 0,
         fail_ack: false,
+        held: None,
     };
     assert!(l.drive(&mut second, &mut Offline, pending()).await.is_err());
     assert_eq!(second.acks, 1);
@@ -1560,6 +1579,7 @@ async fn a_live_download_has_no_time_limit() {
         queue: VecDeque::from([batch(vec![new(doc(12345))])]),
         acks: 0,
         fail_ack: false,
+        held: None,
     };
     assert!(
         listener
@@ -1575,4 +1595,417 @@ async fn a_live_download_has_no_time_limit() {
     .unwrap();
     assert_eq!(paths.len(), 1);
     assert_eq!(std::fs::read(&paths[0]).unwrap(), [1, 2, 3]);
+}
+
+// The deletion limiter keeps its state in the archive. A restart, a replayed
+// envelope and a second listener all meet the charges already made.
+fn guarded(threshold: &'static str) -> Config {
+    config(&[
+        ("LISTEN_DELETIONS", "true"),
+        ("DELETION_MODE", "hard"),
+        ("MASS_OPERATION_THRESHOLD", threshold),
+        ("MASS_OPERATION_WINDOW_SECONDS", "30"),
+    ])
+}
+fn instant(seconds: i64) -> chrono::NaiveDateTime {
+    chrono::DateTime::from_timestamp(1_735_689_600 + seconds, 0)
+        .unwrap()
+        .naive_utc()
+}
+async fn reopen<'c>(db: &Database, cfg: &'c Config) -> Listener<'c> {
+    Listener::open(db.clone(), cfg.for_account(1).unwrap(), 100)
+        .await
+        .unwrap()
+}
+async fn count(db: &Database, q: &'static str) -> i64 {
+    match db {
+        Database::Sqlite(p) => sqlx::query_scalar(q).fetch_one(p).await.unwrap(),
+        Database::Postgres(p) => sqlx::query_scalar(q).fetch_one(p).await.unwrap(),
+    }
+}
+async fn limiter_row(db: &Database) -> Option<String> {
+    const Q: &str = "SELECT value FROM metadata WHERE key='listener:deletion:1:7'";
+    match db {
+        Database::Sqlite(p) => sqlx::query_scalar(Q).fetch_optional(p).await.unwrap(),
+        Database::Postgres(p) => sqlx::query_scalar(Q).fetch_optional(p).await.unwrap(),
+    }
+}
+async fn rows(l: &mut Listener<'_>, ids: std::ops::RangeInclusive<i32>) {
+    let rows = ids.map(|id| new(msg(7, id, "row"))).collect();
+    l.apply(&mut Offline, &batch(rows)).await.unwrap();
+}
+
+async fn a_denial_survives_a_restart(db: Database) {
+    let _clock = ta_backup::fix_clock(instant(0));
+    let cfg = guarded("1");
+    let mut l = reopen(&db, &cfg).await;
+    rows(&mut l, 2..=3).await;
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![delete(&[2, 3])])]),
+        acks: 0,
+        fail_ack: true,
+        held: None,
+    };
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM messages WHERE id=3").await,
+        1
+    );
+    drop(l);
+    // The transport redelivers the envelope to a restarted listener.
+    let mut l = reopen(&db, &cfg).await;
+    feed.fail_ack = false;
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 1);
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM messages WHERE id=2").await,
+        0
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM messages WHERE id=3").await,
+        1
+    );
+}
+
+async fn charges_survive_a_restart(db: Database) {
+    let _clock = ta_backup::fix_clock(instant(0));
+    let cfg = guarded("1");
+    let mut l = reopen(&db, &cfg).await;
+    rows(&mut l, 2..=3).await;
+    l.apply(&mut Offline, &batch(vec![delete(&[2])]))
+        .await
+        .unwrap();
+    drop(l);
+    let mut l = reopen(&db, &cfg).await;
+    l.apply(&mut Offline, &batch(vec![delete(&[3])]))
+        .await
+        .unwrap();
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM messages WHERE id=2").await,
+        0
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM messages WHERE id=3").await,
+        1
+    );
+    assert_eq!(l.stats().rate_limit_trips, 1);
+}
+
+#[tokio::test]
+async fn a_denied_deletion_stays_denied_after_a_restart() {
+    let (_, p) = setup(&config(&[])).await;
+    a_denial_survives_a_restart(Database::Sqlite(p)).await;
+}
+
+#[tokio::test]
+async fn deletion_charges_survive_a_restart() {
+    let (_, p) = setup(&config(&[])).await;
+    charges_survive_a_restart(Database::Sqlite(p)).await;
+}
+
+#[tokio::test]
+async fn two_listeners_charge_one_window() {
+    let _clock = ta_backup::fix_clock(instant(0));
+    let cfg = guarded("2");
+    let (mut a, p) = setup(&cfg).await;
+    let db = Database::Sqlite(p);
+    let mut b = reopen(&db, &cfg).await;
+    rows(&mut a, 2..=4).await;
+    // The first charge for the chat creates its row.
+    assert_eq!(limiter_row(&db).await, None);
+    let (mut one, mut two) = (Offline, Offline);
+    let (first, second) = tokio::join!(
+        a.apply(&mut one, &batch(vec![delete(&[2])])),
+        b.apply(&mut two, &batch(vec![delete(&[3])])),
+    );
+    first.unwrap();
+    second.unwrap();
+    let row: Value = serde_json::from_str(&limiter_row(&db).await.unwrap()).unwrap();
+    assert_eq!(row["charges"].as_array().unwrap().len(), 2);
+    // Both charges count against the third deletion.
+    a.apply(&mut Offline, &batch(vec![delete(&[4])]))
+        .await
+        .unwrap();
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM messages WHERE id IN (2,3)").await,
+        0
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM messages WHERE id=4").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_expired_denial_is_decided_again() {
+    let cfg = guarded("1");
+    let (mut l, p) = setup(&cfg).await;
+    {
+        let _clock = ta_backup::fix_clock(instant(0));
+        rows(&mut l, 2..=5).await;
+        sqlx::query("CREATE TRIGGER fail_edit BEFORE UPDATE OF text ON messages WHEN NEW.id=5 BEGIN SELECT RAISE(ABORT,'retry'); END")
+            .execute(&p)
+            .await
+            .unwrap();
+        let held = batch(vec![delete(&[2, 3]), edit(msg(7, 5, "edited"), 55)]);
+        assert!(l.apply(&mut Offline, &held).await.is_err());
+        sqlx::query("DROP TRIGGER fail_edit")
+            .execute(&p)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE id=3").await,
+        1
+    );
+    // Another envelope after the window decides afresh.
+    let _clock = ta_backup::fix_clock(instant(31));
+    l.apply(&mut Offline, &batch(vec![delete(&[3])]))
+        .await
+        .unwrap();
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE id=3").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_limiter_row_is_replaced() {
+    let _clock = ta_backup::fix_clock(instant(0));
+    let cfg = guarded("1");
+    let (mut l, p) = setup(&cfg).await;
+    rows(&mut l, 2..=2).await;
+    sqlx::query("INSERT INTO metadata(key,value) VALUES('listener:deletion:1:7','not json')")
+        .execute(&p)
+        .await
+        .unwrap();
+    l.apply(&mut Offline, &batch(vec![delete(&[2])]))
+        .await
+        .unwrap();
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE id=2").await,
+        0
+    );
+    assert_eq!(
+        limiter_row(&Database::Sqlite(p)).await.unwrap(),
+        r#"{"blocked_at":null,"charges":[[2,"2025-01-01T00:00:00.000000Z",false]]}"#
+    );
+}
+
+#[tokio::test]
+async fn a_failed_deletion_leaves_no_charge() {
+    let _clock = ta_backup::fix_clock(instant(0));
+    let cfg = guarded("1");
+    let (mut l, p) = setup(&cfg).await;
+    rows(&mut l, 2..=2).await;
+    sqlx::query("CREATE TRIGGER fail_delete BEFORE DELETE ON messages WHEN OLD.id=2 BEGIN SELECT RAISE(ABORT,'retry'); END")
+        .execute(&p)
+        .await
+        .unwrap();
+    let envelope = batch(vec![delete(&[2])]);
+    assert!(l.apply(&mut Offline, &envelope).await.is_err());
+    // The charge was written in the deletion's transaction and rolled back.
+    assert_eq!(limiter_row(&Database::Sqlite(p.clone())).await, None);
+    sqlx::query("DROP TRIGGER fail_delete")
+        .execute(&p)
+        .await
+        .unwrap();
+    l.apply(&mut Offline, &envelope).await.unwrap();
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE id=2").await,
+        0
+    );
+    assert_eq!(l.stats().rate_limit_trips, 0);
+}
+
+#[tokio::test]
+async fn the_limiter_row_is_read_by_its_primary_key() {
+    let (_, p) = setup(&config(&[])).await;
+    let plan: Vec<(i64, i64, i64, String)> =
+        sqlx::query_as("EXPLAIN QUERY PLAN SELECT value FROM metadata WHERE key=$1")
+            .bind("listener:deletion:1:7")
+            .fetch_all(&p)
+            .await
+            .unwrap();
+    assert!(
+        plan.iter().any(|row| row
+            .3
+            .contains("USING INDEX sqlite_autoindex_metadata_1 (key=?)")),
+        "{plan:#?}"
+    );
+}
+
+#[tokio::test]
+async fn identical_updates_from_another_source_get_their_own_receipt() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "one"))]))
+        .await
+        .unwrap();
+    let mut first = Feed {
+        queue: VecDeque::from([batch(vec![react(4, false)])]),
+        acks: 0,
+        fail_ack: true,
+        held: None,
+    };
+    assert!(l.drive(&mut first, &mut Offline, pending()).await.is_err());
+    l.apply(&mut Offline, &batch(vec![react(6, false)]))
+        .await
+        .unwrap();
+    // The same updates from another source are a newer observation.
+    let mut second = Feed {
+        queue: VecDeque::from([batch(vec![react(4, false)])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(l.drive(&mut second, &mut Offline, pending()).await.is_err());
+    assert_eq!(second.acks, 1);
+    assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 4);
+}
+
+async fn replacement_fixture(cfg: &Config) -> (Listener<'_>, SqlitePool) {
+    let (mut l, p) = setup(cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "file"))]))
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,downloaded)
+            VALUES(1,'7_2_document',7,2,'document','777',1);
+        CREATE TRIGGER fail_capture BEFORE UPDATE ON media WHEN NEW.downloaded=1
+            BEGIN SELECT RAISE(ABORT,'retry'); END;",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    (l, p)
+}
+const FETCHED: &str = "SELECT count(*) FROM media WHERE telegram_file_id='12345' AND downloaded=1";
+
+#[tokio::test]
+async fn a_failed_standalone_envelope_lends_its_replacement_to_no_other() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+    let (mut l, p) = replacement_fixture(&cfg).await;
+    assert!(
+        l.apply(&mut Offline, &batch(vec![edit(doc(12345), 55)]))
+            .await
+            .is_err()
+    );
+    sqlx::query("DROP TRIGGER fail_capture")
+        .execute(&p)
+        .await
+        .unwrap();
+    // A later edit that keeps the file leaves the pending row to the backup.
+    l.apply(&mut Offline, &batch(vec![edit(doc(12345), 56)]))
+        .await
+        .unwrap();
+    assert_eq!(scalar(&p, FETCHED).await, 0);
+}
+
+#[tokio::test]
+async fn a_standalone_envelope_keeps_the_held_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+    let (mut l, p) = replacement_fixture(&cfg).await;
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![edit(doc(12345), 55)])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 0);
+    sqlx::query("DROP TRIGGER fail_capture")
+        .execute(&p)
+        .await
+        .unwrap();
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 9, "other"))]))
+        .await
+        .unwrap();
+    // The held envelope still retries its own replacement.
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 1);
+    assert_eq!(scalar(&p, FETCHED).await, 1);
+}
+
+#[tokio::test]
+async fn a_retried_standalone_envelope_keeps_its_receipt_time() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "one"))]))
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER fail_history BEFORE INSERT ON reaction_history BEGIN SELECT RAISE(ABORT,'retry'); END")
+        .execute(&p)
+        .await
+        .unwrap();
+    let envelope = batch(vec![react(4, false)]);
+    assert!(l.apply(&mut Offline, &envelope).await.is_err());
+    sqlx::query("DROP TRIGGER fail_history")
+        .execute(&p)
+        .await
+        .unwrap();
+    // A newer observation commits through the driver before the retry.
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![react(6, false)])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 6);
+    l.apply(&mut Offline, &envelope).await.unwrap();
+    assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 6);
+}
+
+// PostgreSQL runs the restart cases on a socket-only cluster (ci/integration.sh).
+// The limiter row is one exact primary-key lookup, never a key range, so the
+// database collation cannot change which rows it reads.
+async fn postgres(name: &str) -> Database {
+    let socket = std::env::var("TA_LISTENER_TEST_SOCKET").unwrap();
+    let options = sqlx::postgres::PgConnectOptions::new()
+        .socket(socket)
+        .username("fixture")
+        .database(name);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let db = Database::Postgres(pool);
+    db.migrate().await.unwrap();
+    db
+}
+
+#[tokio::test]
+#[ignore = "requires an empty disposable PostgreSQL database on a dedicated Unix socket"]
+async fn postgres_denied_deletion_stays_denied_after_a_restart() {
+    let db = postgres("listener_restart").await;
+    a_denial_survives_a_restart(db.clone()).await;
+    let Database::Postgres(p) = &db else {
+        unreachable!()
+    };
+    let mut c = p.acquire().await.unwrap();
+    sqlx::query("SET enable_seqscan=off")
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    let plan: Vec<String> =
+        sqlx::query_scalar("EXPLAIN SELECT value FROM metadata WHERE key=$1 FOR UPDATE")
+            .bind("listener:deletion:1:7")
+            .fetch_all(&mut *c)
+            .await
+            .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("Index Scan using metadata_pkey")),
+        "{plan:#?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires an empty disposable PostgreSQL database on a dedicated Unix socket"]
+async fn postgres_deletion_charges_survive_a_restart() {
+    charges_survive_a_restart(postgres("listener_charges").await).await;
 }

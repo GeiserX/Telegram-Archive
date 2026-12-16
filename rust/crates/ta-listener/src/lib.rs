@@ -6,6 +6,7 @@
 
 mod delivery;
 mod driver;
+mod guard;
 mod media;
 mod reactions;
 mod store;
@@ -15,7 +16,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use indexmap::IndexMap;
 use reactions::{Pending, Snapshot};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 use ta_backup::{Archive, Client, Update, User};
 use ta_config::{AccountScopedConfig, ChatKind, DeletionMode, Ids};
 use ta_db::Database;
@@ -75,46 +76,6 @@ pub struct Stats {
     pub last_rate_limit: Option<DateTime<Utc>>,
 }
 
-#[derive(Default, Clone)]
-struct Window {
-    times: VecDeque<DateTime<Utc>>,
-    blocked_at: Option<DateTime<Utc>>,
-}
-
-impl Window {
-    fn allow(
-        &mut self,
-        now: DateTime<Utc>,
-        seconds: i64,
-        threshold: i64,
-        stats: &mut Stats,
-    ) -> bool {
-        let recent = |t: DateTime<Utc>| now.signed_duration_since(t);
-        if self
-            .blocked_at
-            .is_some_and(|t| recent(t).num_seconds() < seconds)
-        {
-            stats.operations_discarded += 1;
-            return false;
-        }
-        self.blocked_at = None;
-        while self.times.front().is_some_and(|&t| {
-            recent(t) > chrono::TimeDelta::try_seconds(seconds).unwrap_or(chrono::TimeDelta::MAX)
-        }) {
-            self.times.pop_front();
-        }
-        self.times.push_back(now);
-        if self.times.len() as i64 <= threshold {
-            return true;
-        }
-        self.blocked_at = Some(now);
-        stats.last_rate_limit = Some(now);
-        stats.operations_discarded += 1;
-        stats.rate_limit_trips += 1;
-        false
-    }
-}
-
 struct PollTargets {
     targets: Vec<Target>,
     fetched: Instant,
@@ -129,19 +90,17 @@ pub struct Listener<'a> {
     owner: i64,
     tracked: Ids,
     followed: Ids,
-    windows: HashMap<i64, Window>,
     polls: IndexMap<i64, PollTargets>,
     stats: Stats,
     delivery: Option<delivery::Delivery>,
     notify: Option<tokio::sync::broadcast::Sender<Value>>,
     // The envelope the source still holds after a failure, and its receipt time.
     receipt: Option<(u64, NaiveDateTime)>,
-    // The deletion decisions of that envelope. A retry reuses them, so each
-    // (chat, id) is charged once and a committed charge is never refunded.
-    decided: HashMap<(i64, i64), bool>,
-    // The media rows that envelope replaced. Only these retry a transfer on
-    // an edit; any other pending row stays with the backup, as in 9.x.
+    // The media rows the current envelope replaced. Only these retry a
+    // transfer on an edit; any other pending row stays with the backup, as in 9.x.
     replacing: HashSet<String>,
+    // A failed standalone envelope: its digest, receipt time and replacements.
+    standalone: Option<(u64, NaiveDateTime, HashSet<String>)>,
 }
 
 impl<'a> Listener<'a> {
@@ -173,14 +132,13 @@ impl<'a> Listener<'a> {
             owner,
             tracked: Ids::new(),
             followed: Ids::new(),
-            windows: HashMap::new(),
             polls: IndexMap::new(),
             stats: Stats::default(),
             delivery: None,
             notify: None,
             receipt: None,
-            decided: HashMap::new(),
             replacing: HashSet::new(),
+            standalone: None,
         };
         this.reload_scope().await?;
         Ok(this)
@@ -298,25 +256,13 @@ impl<'a> Listener<'a> {
             if !self.allows(chat, None) {
                 continue;
             }
-            let now = ta_backup::now().and_utc();
-            let allowed = match self.decided.get(&(chat, id)) {
-                Some(&allowed) => allowed,
-                None => {
-                    let allowed = self.windows.entry(chat).or_default().allow(
-                        now,
-                        cfg.mass_operation_window_seconds,
-                        cfg.mass_operation_threshold,
-                        &mut self.stats,
-                    );
-                    self.decided.insert((chat, id), allowed);
-                    allowed
-                }
-            };
-            if !allowed {
+            // The limiter decides in the deletion's own transaction. A
+            // retry meets its stored decision and is not charged again.
+            let now = guard::clock();
+            let Some(prior) = self.remove(chat, id, now).await? else {
                 continue;
-            }
+            };
             let mut data = json!({"chat_id":chat,"message_id":id});
-            let prior = self.remove(chat, id, now.naive_utc()).await?;
             let date = match cfg.deletion_mode {
                 DeletionMode::Soft => {
                     let date = now.naive_utc().format("%FT%T%.6f").to_string();
@@ -538,12 +484,22 @@ impl<'a> Listener<'a> {
 
     /// Apply one whole envelope in wire order. Coalesce reactions within it,
     /// then commit them before allowing the caller to checkpoint the envelope.
+    /// A caller retries by passing the same envelope again. The retry keeps
+    /// the first receipt time and replacements; any other envelope starts fresh.
+    /// The envelope that a driven source holds keeps its own state.
     pub async fn apply(&mut self, client: &mut impl Client, batch: &UpdateAndPeers) -> Result<()> {
-        self.apply_envelope(client, batch, Utc::now().naive_utc(), None)
-            .await?;
-        self.decided.clear();
-        self.replacing.clear();
-        Ok(())
+        let id = driver::digest(batch);
+        let (at, replacing) = match self.standalone.take() {
+            Some((held, at, replacing)) if held == id => (at, replacing),
+            _ => (Utc::now().naive_utc(), HashSet::new()),
+        };
+        let driven = std::mem::replace(&mut self.replacing, replacing);
+        let result = self.apply_envelope(client, batch, at, None).await;
+        let replacing = std::mem::replace(&mut self.replacing, driven);
+        if result.is_err() {
+            self.standalone = Some((id, at, replacing));
+        }
+        result
     }
 
     async fn apply_envelope(
@@ -704,35 +660,5 @@ fn peer(id: i64) -> User {
     User {
         id,
         first_name: String::new(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn limiter_includes_window_edge_and_block_does_not_slide() {
-        let start = DateTime::from_timestamp(100, 0).unwrap();
-        let mut window = Window::default();
-        let mut stats = Stats::default();
-        let mut allowed = |offset| {
-            window.allow(
-                start + chrono::TimeDelta::seconds(offset),
-                30,
-                2,
-                &mut stats,
-            )
-        };
-        assert!(allowed(0));
-        assert!(allowed(1));
-        assert!(!allowed(30));
-        assert!(!allowed(59));
-        assert!(allowed(60));
-        assert_eq!(stats.rate_limit_trips, 1);
-        assert_eq!(stats.operations_discarded, 2);
-        assert_eq!(
-            stats.last_rate_limit,
-            Some(start + chrono::TimeDelta::seconds(30))
-        );
     }
 }

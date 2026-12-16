@@ -28,6 +28,9 @@ touch "$socket/media-fixture"
 export TA_MEDIA_TEST_SOCKET="$socket"
 createdb jobs_test
 export TA_JOBS_TEST_SOCKET="$socket"
+createdb listener_restart
+createdb listener_charges
+export TA_LISTENER_TEST_SOCKET="$socket"
 touch "$socket/merge-fixture"
 export TA_MERGE_TEST_SOCKET="$socket"
 export TA_MESSAGES_TEST_SOCKET="$socket" TA_ACCESS_TEST_SOCKET="$socket"

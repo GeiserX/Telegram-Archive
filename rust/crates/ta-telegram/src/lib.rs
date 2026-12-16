@@ -24,7 +24,7 @@ pub use grammers_client::{
 };
 pub use messages::{History, Lookup, Observation};
 pub use pages::{DialogCursor, Folder, Page, TopicCursor};
-pub use updates::{Event, Listener, classify};
+pub use updates::{Event, Listener, classify, envelope_id};
 
 use grammers_client::{
     InvocationError,
