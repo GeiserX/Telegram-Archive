@@ -241,31 +241,39 @@ fn check_health(env: &Environment, args: &[OsString]) -> u8 {
 }
 
 /// Recognize a legacy command after the same leading options in both
-/// the configuration loader and the command dispatcher.
-pub fn is_command_prefix(prefix: &[OsString]) -> bool {
-    let prefix = prefix
-        .strip_suffix(&[OsString::from("--")])
-        .unwrap_or(prefix);
-    ta_command::parse(prefix).is_ok_and(|cli| cli.command.is_none())
+/// the configuration loader and the command dispatcher: its position, its
+/// name and those options. An alias can itself be an option value.
+pub fn legacy_command(args: &[OsString]) -> Option<(usize, &'static str, ta_command::Cli)> {
+    args.iter().enumerate().find_map(|(i, arg)| {
+        let name = ["check-health", "run", "scheduler"]
+            .into_iter()
+            .find(|name| arg == name)?;
+        let prefix = &args[..i];
+        let prefix = prefix
+            .strip_suffix(&[OsString::from("--")])
+            .unwrap_or(prefix);
+        let options = ta_command::parse(prefix).ok()?;
+        options.command.is_none().then_some((i, name, options))
+    })
+}
+
+/// Rename the legacy run and scheduler commands to backup and schedule, so
+/// the settings loader sees the --data-dir the dispatcher applies.
+pub fn native_args(mut args: Vec<OsString>) -> Vec<OsString> {
+    if let Some((i, name @ ("run" | "scheduler"), _)) = legacy_command(&args) {
+        args[i] = if name == "run" { "backup" } else { "schedule" }.into();
+    }
+    args
 }
 
 /// Execute the native command selected by this process's argument vector.
-pub async fn run(mut env: Environment, mut args: Vec<OsString>) -> ExitCode {
+pub async fn run(mut env: Environment, args: Vec<OsString>) -> ExitCode {
     // Validate the prefix with the real parser, without applying --data-dir
-    // or loading dotenv for a probe. An alias can itself be an option value.
-    for i in 0..args.len() {
-        let Some(name @ ("check-health" | "run" | "scheduler")) = args[i].to_str() else {
-            continue;
-        };
-        if !is_command_prefix(&args[..i]) {
-            continue;
-        }
-        if name == "check-health" {
-            return check_health(&env, &args[i + 1..]).into();
-        }
-        args[i] = if name == "run" { "backup" } else { "schedule" }.into();
-        break;
+    // or loading dotenv for a probe.
+    if let Some((i, "check-health", _)) = legacy_command(&args) {
+        return check_health(&env, &args[i + 1..]).into();
     }
+    let args = native_args(args);
     let argv0 = env::args_os().next().unwrap_or_default();
     let entry = std::path::Path::new(&argv0)
         .file_name()

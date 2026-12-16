@@ -254,7 +254,12 @@ impl Loaded {
 
     /// Resolve only heartbeat settings. A broken archive or a missing
     /// credential file must not make the liveness probe depend on storage.
-    pub fn heartbeat(file: Option<&Path>) -> Result<BTreeMap<String, String>, String> {
+    /// The arguments are the ones [Self::from_arguments] takes, so the probe
+    /// reads the heartbeat path the scheduler writes.
+    pub fn heartbeat(
+        file: Option<&Path>,
+        arguments: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<BTreeMap<String, String>, String> {
         let mut report = Report {
             role: Role::Backup,
             values: Values::new(),
@@ -263,7 +268,9 @@ impl Loaded {
             errors: vec![],
             rollback: vec![],
         };
-        let mut input = Self::inputs(Self::variables(), file, Self::in_container(), &mut report);
+        let mut vars = Self::variables();
+        vars.extend(arguments);
+        let mut input = Self::inputs(vars, file, Self::in_container(), &mut report);
         if let Some(error) = report.errors.into_iter().next() {
             return Err(error);
         }

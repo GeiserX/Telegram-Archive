@@ -95,17 +95,17 @@ fn main() -> ExitCode {
         eprintln!("Unexpected viewer arguments. Use archive-tg viewer --help.");
         return ExitCode::from(2);
     }
+    let args = ta_cli::native_args(args);
     // Keep help and liveness probes independent of archive and credential settings.
+    let health = ta_cli::legacy_command(&args).filter(|(_, name, _)| *name == "check-health");
     let early = role == Role::Backup
         && (args.is_empty()
             || ta_command::parse(&args).is_err_and(|error| error.exit_code() == 0)
-            || args
-                .iter()
-                .enumerate()
-                .any(|(i, arg)| arg == "check-health" && ta_cli::is_command_prefix(&args[..i])));
+            || health.is_some());
     let env = if early {
-        let settings = if args.iter().any(|a| a == "check-health") {
-            match Loaded::heartbeat(file.as_deref()) {
+        let settings = if let Some((_, _, options)) = health {
+            // The probe reads the heartbeat path the scheduler writes.
+            match Loaded::heartbeat(file.as_deref(), folders(options.data_dir)) {
                 Ok(values) => values,
                 Err(error) => {
                     eprintln!("error: {error}");
@@ -123,20 +123,10 @@ fn main() -> ExitCode {
         let migrate = parsed.as_ref().is_some_and(|parsed| {
             matches!(parsed.command, Some(ta_command::Command::Migrate { .. }))
         });
-        // --data-dir selects the folders before the settings load, so a
-        // ${BACKUP_PATH} in the .env file names them, as in 9.x.
-        let folders = parsed
-            .and_then(|parsed| parsed.data_dir)
-            .filter(|path| !path.is_empty())
-            .and_then(|path| ta_command::data_dir_paths(&path).ok())
-            .map(|(backup, session)| {
-                [("BACKUP_PATH", backup), ("SESSION_DIR", session)]
-                    .map(|(key, path)| (key.to_owned(), path.to_string_lossy().into_owned()))
-            });
         let loaded = Loaded::from_arguments(
             role,
             file.as_deref(),
-            folders.into_iter().flatten(),
+            folders(parsed.and_then(|parsed| parsed.data_dir)),
             migrate,
         );
         for warning in &loaded.report.warnings {
@@ -161,4 +151,18 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     runtime.block_on(ta_cli::run(env, args))
+}
+
+/// --data-dir selects the folders before the settings load, so a
+/// ${BACKUP_PATH} in the .env file names them, as in 9.x.
+fn folders(data_dir: Option<String>) -> impl Iterator<Item = (String, String)> {
+    data_dir
+        .filter(|path| !path.is_empty())
+        .and_then(|path| ta_command::data_dir_paths(&path).ok())
+        .map(|(backup, session)| {
+            [("BACKUP_PATH", backup), ("SESSION_DIR", session)]
+                .map(|(key, path)| (key.to_owned(), path.to_string_lossy().into_owned()))
+        })
+        .into_iter()
+        .flatten()
 }

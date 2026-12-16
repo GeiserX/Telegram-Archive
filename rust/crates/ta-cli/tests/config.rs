@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::{fs, process::Command};
+use std::{ffi::OsString, fs, process::Command};
 use tempfile::tempdir;
 
 #[test]
@@ -181,7 +181,8 @@ fn data_dir_selects_the_folder_a_dotenv_backup_path_names() {
         if let Some(backup) = backup {
             cmd.env("BACKUP_PATH", backup);
         }
-        cmd.args(args).output().unwrap()
+        // Name the file: a container skips the implicit .env.
+        cmd.args(["--env-file", ".env"]).args(args).output().unwrap()
     };
     // Without --data-dir the reference stays empty, as in 9.x.
     let show = run(&["config", "show", "--json"], None);
@@ -224,3 +225,49 @@ fn data_dir_selects_the_folder_a_dotenv_backup_path_names() {
     assert_eq!(backup, plain.join("data").join("backups"));
     assert!(!backup.to_str().unwrap().starts_with(r"\\?\"));
 }
+
+// The probe reads the heartbeat the scheduler writes: --data-dir selects the
+// folder before a ${BACKUP_PATH} in the .env file names it, for both.
+#[test]
+fn check_health_reads_the_heartbeat_under_the_selected_data_dir() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join(".env"), "HEARTBEAT_FILE=${BACKUP_PATH}/beat\n").unwrap();
+    let (backup, _) = ta_command::data_dir_paths(root.join("data").to_str().unwrap()).unwrap();
+    fs::create_dir_all(&backup).unwrap();
+    fs::write(backup.join("beat"), "").unwrap();
+    let probe = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_telegram-archive"))
+            .current_dir(root)
+            .env_clear()
+            .env("TZ", "UTC")
+            .args(["--env-file", ".env"])
+            .args(args)
+            .arg("check-health")
+            .output()
+            .unwrap()
+    };
+    let selected = probe(&["--data-dir", "data"]);
+    assert_eq!(selected.status.code(), Some(0), "{selected:?}");
+    assert_eq!(probe(&[]).status.code(), Some(1));
+}
+
+// The settings loader parses the command the dispatcher runs, so a legacy
+// name keeps the --data-dir that selects the folders.
+#[test]
+fn a_legacy_command_keeps_its_data_dir_for_the_settings_loader() {
+    let args = |line: &str| line.split(' ').map(OsString::from).collect::<Vec<_>>();
+    for (line, command) in [
+        ("--data-dir data run", "backup"),
+        ("--data-dir=data scheduler", "schedule"),
+    ] {
+        let native = ta_cli::native_args(args(line));
+        let parsed = ta_command::parse(&native).unwrap_or_else(|e| panic!("{line}: {e}"));
+        assert_eq!(parsed.data_dir.as_deref(), Some("data"), "{line}");
+        assert!(native.iter().any(|arg| arg == command), "{line}");
+    }
+    // An alias given as an option value stays a value.
+    let value = args("--data-dir run backup");
+    assert_eq!(ta_cli::native_args(value.clone()), value);
+}
+
