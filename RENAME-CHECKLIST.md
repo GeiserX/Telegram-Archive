@@ -18,6 +18,9 @@
 - [ ] **Lead** checks that every row of `docs/rust-rewrite/9x-port-ledger.md`
   (rows 1-25 today) is carried or fixed on the release head. A row that is
   neither blocks the release.
+- [ ] **Lead** checks that the pending ledger rows are fixed on the release
+  head: row 31 (the `CHECKPOINT_INTERVAL` port) and row 63 (users keep a
+  removed username, last name or phone). Each one blocks the release.
 - [ ] **Lead** checks, once `rust/v10-switch` and `rust/batch-5-next` have
   joined, that the upgrading link from #790 resolves. It points to the
   `upgrading-to-100` anchor on the upgrade page from #798, which lands in #821.
