@@ -164,6 +164,13 @@ Check `SESSION_NAME` before starting. An empty value, a trailing slash, or a fin
 
 If the imported login belongs to a different phone number, 10.0 refuses to resume. It removes only the store it just created. Check the configured account before restarting. The next start tries the import again.
 
+If the first start stops because a `-wal` file is next to the session, stop 9.x. Never remove a `-wal` file that is not empty, because it contains session changes. For such a file, start and stop 9.x once, so that SQLite writes the changes back into the session. Remove the `-wal` and `-shm` files only when both conditions are true:
+
+- `lsof <SESSION_NAME>.session` prints nothing, so no process has the session open.
+- The `-wal` file is 0 bytes.
+
+Then start 10.0 again.
+
 For an account without a usable login, configure only that account with an unused session name. Run `docker compose run --rm telegram-backup auth` privately. Choose `--qr` before starting if needed. After an interrupted login, keep completed stores and retry only the affected account with another unused name. Restore the full account list with the working names before capture.
 
 #### 6. Start capture { #start-capture-100 }
