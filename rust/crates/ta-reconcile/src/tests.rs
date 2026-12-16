@@ -1015,3 +1015,91 @@ async fn a_rejected_reaction_write_does_not_stop_the_resweep() {
             .unwrap();
     assert_eq!(counts, [(43, 6)]);
 }
+
+fn reaction_updates(chat: i64, id: i32) -> ReadResult<e::Updates> {
+    Ok(t::Updates {
+        updates: vec![
+            t::UpdateMessageReactions {
+                peer: PeerId::user(chat).unwrap().into(),
+                msg_id: id,
+                top_msg_id: None,
+                saved_peer_id: None,
+                reactions: reactions(false, &[6]),
+            }
+            .into(),
+        ],
+        users: vec![],
+        chats: vec![],
+        date: 0,
+        seq: 0,
+    }
+    .into())
+}
+
+// 9.x leaves any chat that raised out of the cycle's done set
+// (telegram_backup.py:4225-4236), a failed read as much as a failed write.
+#[tokio::test]
+async fn a_failed_reaction_read_leaves_the_chat_for_the_deferred_cycle() {
+    let (db, _) = fixture().await;
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let s = Synthetic::default();
+    let mut cfg = config();
+    cfg.sync_deletions_edits = false;
+    cfg.listener.reaction_resweep_days = 1.;
+    cfg.listener.reaction_resweep_batch_delay_seconds = 0.;
+    s.updates
+        .borrow_mut()
+        .extend([Err(ReadError::Disconnected), Err(flood())]);
+    s.lookups
+        .borrow_mut()
+        .push_back(Err(ReadError::Disconnected));
+    let r = run(&store, &s, &cfg, vec![42, 43], false).await.unwrap();
+    assert_eq!((r.failed_batches, r.deferred), (1, 1));
+    let data: serde_json::Value = serde_json::from_str(
+        &store
+            .meta("reaction_resweep_cycle_done")
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(data["done"], serde_json::json!([]));
+    assert_eq!(data["partial"], serde_json::json!({"43": 0}));
+}
+
+// A batch that did not land is read again: a later flood in the same chat
+// saves the resume point at that batch, not past it.
+#[tokio::test]
+async fn a_flood_after_a_failed_batch_resumes_at_the_failed_batch() {
+    let (db, p) = fixture().await;
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let s = Synthetic::default();
+    let mut cfg = config();
+    cfg.sync_deletions_edits = false;
+    cfg.listener.reaction_resweep_days = 1.;
+    cfg.listener.reaction_resweep_batch_delay_seconds = 0.;
+    sqlx::raw_sql(
+        "UPDATE messages SET date=CURRENT_TIMESTAMP WHERE account_id=1 AND chat_id=42;
+        WITH RECURSIVE ids(i) AS (SELECT 3 UNION ALL SELECT i+1 FROM ids WHERE i<101)
+        INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned) SELECT 1,42,i,CURRENT_TIMESTAMP,0,0 FROM ids;
+        CREATE TRIGGER reject BEFORE INSERT ON reactions WHEN NEW.chat_id=42
+            BEGIN SELECT RAISE(ABORT,'constraint'); END;",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    s.updates
+        .borrow_mut()
+        .extend([reaction_updates(42, 2), Err(flood())]);
+    let r = run(&store, &s, &cfg, vec![42], false).await.unwrap();
+    assert_eq!((r.failed_batches, r.deferred), (1, 1));
+    let data: serde_json::Value = serde_json::from_str(
+        &store
+            .meta("reaction_resweep_cycle_done")
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(data["partial"], serde_json::json!({"42": 0}));
+}

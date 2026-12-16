@@ -104,8 +104,11 @@ impl<'a> Cycle<'a> {
         if ids.is_empty() && skip == 0 {
             return Ok(());
         }
-        let mut written = true;
+        // The offset of the first batch that did not land. A later flood saves
+        // the resume point no further than this, so the batch is read again.
+        let mut failed: Option<usize> = None;
         for (index, chunk) in ids[skip.min(ids.len())..].chunks(100).enumerate() {
+            let offset = skip + index * 100;
             self.pace().await;
             let response = match source.reactions(peer, chunk).await {
                 Ok(u) => Ok(wire::updates(peer, chunk, u)),
@@ -128,22 +131,26 @@ impl<'a> Cycle<'a> {
                 Ok(updates) => {
                     if store.refresh(chat, updates, observed).await.is_err() {
                         report.failed_batches += 1;
-                        written = false;
+                        failed.get_or_insert(offset);
                     }
                 }
                 Err(Error::Flood { seconds, .. }) => {
-                    self.progress.partial.insert(chat, skip + index * 100);
+                    let resume = failed.unwrap_or(offset);
+                    self.progress.partial.insert(chat, resume);
                     self.floods += 1;
                     self.until = Some(Instant::now() + Duration::from_secs(u64::from(seconds) + 2));
                     report.deferred += 1;
                     return Ok(());
                 }
-                Err(_) => report.failed_batches += 1,
+                Err(_) => {
+                    report.failed_batches += 1;
+                    failed.get_or_insert(offset);
+                }
             }
         }
-        // As in 9.x (telegram_backup.py:4225-4236), only a chat whose writes all
+        // As in 9.x (telegram_backup.py:4225-4236), only a chat whose batches all
         // landed counts as covered, so a deferred cycle comes back to the others.
-        if written {
+        if failed.is_none() {
             self.progress.partial.remove(&chat);
             self.progress.done.insert(chat);
         }
