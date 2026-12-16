@@ -1293,6 +1293,33 @@ async fn retried_envelope_keeps_its_reaction_receipt_time() {
 }
 
 #[tokio::test]
+async fn a_held_receipt_does_not_move_to_another_envelope() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "one"))]))
+        .await
+        .unwrap();
+    let mut first = Feed {
+        queue: VecDeque::from([batch(vec![react(4, false)])]),
+        acks: 0,
+        fail_ack: true,
+    };
+    assert!(l.drive(&mut first, &mut Offline, pending()).await.is_err());
+    l.apply(&mut Offline, &batch(vec![react(6, false)]))
+        .await
+        .unwrap();
+    // A fresh count from another source is newer than both.
+    let mut second = Feed {
+        queue: VecDeque::from([batch(vec![react(8, false)])]),
+        acks: 0,
+        fail_ack: false,
+    };
+    assert!(l.drive(&mut second, &mut Offline, pending()).await.is_err());
+    assert_eq!(second.acks, 1);
+    assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 8);
+}
+
+#[tokio::test]
 async fn immediate_reaction_frame_follows_the_committed_aggregate() {
     let cfg = config(&[]);
     let (mut l, p) = setup(&cfg).await;

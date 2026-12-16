@@ -134,8 +134,8 @@ pub struct Listener<'a> {
     stats: Stats,
     delivery: Option<delivery::Delivery>,
     notify: Option<tokio::sync::broadcast::Sender<Value>>,
-    // The receipt time of an envelope the source still holds after a failure.
-    receipt: Option<NaiveDateTime>,
+    // The envelope the source still holds after a failure, and its receipt time.
+    receipt: Option<(u64, NaiveDateTime)>,
     // The deletion decisions of that envelope. A retry reuses them, so each
     // (chat, id) is charged once and a committed charge is never refunded.
     decided: HashMap<(i64, i64), bool>,

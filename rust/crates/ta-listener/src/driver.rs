@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{Error, Listener, Result, Stats};
 use chrono::{Local, Utc};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    time::Duration,
+};
 use ta_backup::Client;
 use ta_db::Database;
-use ta_telegram::{Account, ChannelState, UpdateAndPeers};
+use ta_telegram::{Account, ChannelState, UpdateAndPeers, tl::Serializable};
 use tokio::{
     sync::watch,
     time::{sleep, timeout},
@@ -137,7 +141,16 @@ impl<'a> Listener<'a> {
                     }
                     // The source repeats an envelope until its checkpoint. A
                     // retry keeps the first receipt time and deletion decisions.
-                    let at = *self.receipt.get_or_insert_with(|| Utc::now().naive_utc());
+                    // Any other envelope, also from another source, starts fresh.
+                    let id = envelope(batch);
+                    if self.receipt.is_none_or(|(held, _)| held != id) {
+                        self.receipt = Some((id, Utc::now().naive_utc()));
+                        self.decided.clear();
+                        self.replacing.clear();
+                    }
+                    let at = self
+                        .receipt
+                        .map_or_else(|| Utc::now().naive_utc(), |(_, at)| at);
                     self.apply_envelope(client, batch, at, timed.then_some(&mut window))
                         .await?;
                     tx.send_replace(self.stats.clone());
@@ -320,6 +333,15 @@ fn whole(m: &types::Message, event: Message<'_>) -> bool {
         && marked(&m.peer_id) == event.chat()
         && Message::Regular(m).edit_date() == event.edit_date()
         && matches!(&m.rich_message, Some(enums::RichMessage::Message(r)) if !r.part)
+}
+
+/// Identify an envelope by its updates, so held state never moves to another.
+fn envelope(batch: &UpdateAndPeers) -> u64 {
+    let mut hash = DefaultHasher::new();
+    for (update, _) in &batch.0 {
+        update.to_bytes().hash(&mut hash);
+    }
+    hash.finish()
 }
 
 #[cfg(test)]
