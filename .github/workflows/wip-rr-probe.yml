@@ -1,0 +1,52 @@
+name: WIP RR Windows probe
+
+# Scratch probe for wip/rr-win-probe only. Never merged.
+on:
+  push:
+    branches: ['wip/rr-win-probe']
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Symlink targets with mixed separators
+        run: |
+          mkdir -p /c/probe && cd /c/probe
+          cargo new -q --bin p && cd p
+          cat > src/main.rs <<'RS'
+          use std::{fs, path::Path};
+          fn main() {
+              let root = std::env::temp_dir().join("ta-probe").canonicalize().unwrap_or_else(|_| {
+                  fs::create_dir_all(std::env::temp_dir().join("ta-probe")).unwrap();
+                  std::env::temp_dir().join("ta-probe").canonicalize().unwrap()
+              });
+              println!("root = {}", root.display());
+              fs::create_dir_all(root.join("_shared/ab")).unwrap();
+              fs::create_dir_all(root.join("7")).unwrap();
+              fs::write(root.join("_shared/ab/f.txt"), b"abc").unwrap();
+              for (name, target) in [
+                  ("mixed", Path::new("../_shared").join("ab").join("f.txt")),
+                  ("slash", Path::new("../_shared/ab/f.txt").to_path_buf()),
+                  ("back", Path::new("..").join("_shared").join("ab").join("f.txt")),
+              ] {
+                  let link = root.join("7").join(name);
+                  let _ = fs::remove_file(&link);
+                  let made = std::os::windows::fs::symlink_file(&target, &link);
+                  println!("{name}: target {:?} create {:?}", target, made.as_ref().map(|_| ()));
+                  if made.is_ok() {
+                      println!("  read_link {:?}", fs::read_link(&link));
+                      println!("  read {:?}", fs::read(&link).map(|b| b.len()));
+                  }
+              }
+          }
+          RS
+          cargo run -q
