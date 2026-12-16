@@ -37,4 +37,4 @@ export TA_CLI_EXPORT_TEST_POSTGRES="postgresql://fixture@localhost/exports_test?
 touch "$socket/import-store-fixture"
 export TA_IMPORT_TEST_SOCKET="$socket"
 # ta-db/tests/parity.py provisions its own Python database fixtures.
-cargo test --locked --workspace --exclude ta-db -- --ignored --test-threads=1
+cargo test --locked --workspace --exclude ta-db --no-fail-fast -- --ignored --test-threads=1

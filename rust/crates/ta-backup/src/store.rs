@@ -271,23 +271,16 @@ impl Tx {
         if id <= 0 {
             return Err(Error::Invalid);
         }
-        // As 9.x does, a profile replaces the stored identity, and a removed
-        // field is cleared. Only a deleted or fully unnamed profile keeps the
-        // archived names, and keeps the phone unless it carries one.
-        let keep = p.deleted
-            || [&p.first, &p.last, &p.username]
-                .iter()
-                .all(|v| v.as_deref().is_none_or(str::is_empty));
         run!(self,"INSERT INTO users(id,first_name,last_name,username,phone,is_bot,account_deleted_at,created_at,updated_at)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$8)
             ON CONFLICT(id) DO UPDATE SET
-            first_name=CASE WHEN $9=1 THEN users.first_name ELSE NULLIF(excluded.first_name,'') END,
-            last_name=CASE WHEN $9=1 THEN users.last_name ELSE NULLIF(excluded.last_name,'') END,
-            username=CASE WHEN $9=1 THEN users.username ELSE NULLIF(excluded.username,'') END,
-            phone=CASE WHEN $9=1 THEN COALESCE(NULLIF(excluded.phone,''),users.phone) ELSE NULLIF(excluded.phone,'') END,
+            first_name=COALESCE(CASE WHEN excluded.account_deleted_at IS NOT NULL THEN users.first_name END,NULLIF(excluded.first_name,''),users.first_name),
+            last_name=COALESCE(CASE WHEN excluded.account_deleted_at IS NOT NULL THEN users.last_name END,NULLIF(excluded.last_name,''),users.last_name),
+            username=COALESCE(CASE WHEN excluded.account_deleted_at IS NOT NULL THEN users.username END,NULLIF(excluded.username,''),users.username),
+            phone=COALESCE(CASE WHEN excluded.account_deleted_at IS NOT NULL THEN users.phone END,NULLIF(excluded.phone,''),users.phone),
             is_bot=excluded.is_bot,account_deleted_at=COALESCE(users.account_deleted_at,excluded.account_deleted_at),
             updated_at=excluded.updated_at", id,&p.first,&p.last,&p.username,&p.phone,i32::from(p.bot),
-            p.deleted.then_some(Stamp(now)), Stamp(now), i32::from(keep));
+            p.deleted.then_some(Stamp(now)), Stamp(now));
         Ok(())
     }
 
