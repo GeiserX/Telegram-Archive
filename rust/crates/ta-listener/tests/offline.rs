@@ -824,6 +824,96 @@ async fn private_writer_uses_envelope_identity_and_preserves_tombstone_on_replay
     assert_eq!(scalar(&p, "SELECT count(*) FROM sync_status").await, 0);
 }
 
+// As 9.x does, a sender that drops a field clears it, and a deleted sender
+// keeps the archived identity.
+#[tokio::test]
+async fn a_sender_profile_clears_a_removed_field_and_a_deleted_one_keeps_it() {
+    use ta_telegram::tl::{Deserializable, Serializable};
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    // A synthetic User: flags, flags2, id, then the flagged strings in order.
+    let user = |flags: i32, fields: &[&str]| {
+        let mut bytes = Vec::new();
+        bytes.extend(flags.to_bytes());
+        bytes.extend(0i32.to_bytes());
+        bytes.extend(7i64.to_bytes());
+        for field in fields {
+            bytes.extend(field.to_string().to_bytes());
+        }
+        t::User::from_bytes(&bytes).unwrap()
+    };
+    for (id, sent) in [
+        (
+            2,
+            user(2 | 4 | 8 | 16, &["Example", "Person", "example", "100"]),
+        ),
+        (3, user(1 << 13, &[])),
+    ] {
+        let mut b = batch(vec![new(msg(7, id, "text"))]);
+        b.1.push(sent.into());
+        l.apply(&mut Offline, &b).await.unwrap();
+    }
+    let full = "SELECT count(*) FROM users WHERE id=7 AND first_name='Example' \
+        AND last_name='Person' AND username='example' AND phone='100'";
+    assert_eq!(scalar(&p, full).await, 1);
+    // A phone keeps this row off the plain private path.
+    let mut b = batch(vec![new(msg(7, 4, "text"))]);
+    b.1.push(user(2 | 16, &["Example", "100"]).into());
+    l.apply(&mut Offline, &b).await.unwrap();
+    let cleared = "SELECT count(*) FROM users WHERE id=7 AND first_name='Example' \
+        AND last_name IS NULL AND username IS NULL AND phone='100'";
+    assert_eq!(scalar(&p, cleared).await, 1);
+    // A first name alone takes the plain private path.
+    let mut b = batch(vec![new(msg(7, 5, "text"))]);
+    b.1.push(user(2, &["Example"]).into());
+    l.apply(&mut Offline, &b).await.unwrap();
+    let plain = "SELECT count(*) FROM users WHERE id=7 AND first_name='Example' \
+        AND last_name IS NULL AND username IS NULL AND phone IS NULL";
+    assert_eq!(scalar(&p, plain).await, 1);
+}
+
+// As 9.x does, a chat identity that drops a name clears it on the chat row.
+// An envelope without the chat's identity keeps the archived names.
+#[tokio::test]
+async fn a_chat_identity_clears_a_removed_name_and_a_missing_one_keeps_it() {
+    use ta_telegram::tl::{Deserializable, Serializable};
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    let user = |flags: i32, fields: &[&str]| {
+        let mut bytes = Vec::new();
+        bytes.extend(flags.to_bytes());
+        bytes.extend(0i32.to_bytes());
+        bytes.extend(7i64.to_bytes());
+        for field in fields {
+            bytes.extend(field.to_string().to_bytes());
+        }
+        t::User::from_bytes(&bytes).unwrap()
+    };
+    let mut b = batch(vec![new(msg(7, 2, "text"))]);
+    b.1.push(user(2 | 4 | 8, &["Example", "Person", "example"]).into());
+    l.apply(&mut Offline, &b).await.unwrap();
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 3, "text"))]))
+        .await
+        .unwrap();
+    let full = "SELECT count(*) FROM chats WHERE id=7 AND first_name='Example' \
+        AND last_name='Person' AND username='example'";
+    assert_eq!(scalar(&p, full).await, 1);
+    // A chat last name keeps this row off the plain private path.
+    let mut b = batch(vec![new(msg(7, 4, "text"))]);
+    b.1.push(user(2 | 4, &["Example", "Person"]).into());
+    l.apply(&mut Offline, &b).await.unwrap();
+    let cleared = "SELECT count(*) FROM chats WHERE id=7 AND first_name='Example' \
+        AND last_name='Person' AND username IS NULL";
+    assert_eq!(scalar(&p, cleared).await, 1);
+    // A first name alone takes the plain private path.
+    let mut b = batch(vec![new(msg(7, 5, "text"))]);
+    b.1.push(user(2, &["Example"]).into());
+    l.apply(&mut Offline, &b).await.unwrap();
+    let plain = "SELECT count(*) FROM chats WHERE id=7 AND first_name='Example' \
+        AND last_name IS NULL AND username IS NULL";
+    assert_eq!(scalar(&p, plain).await, 1);
+}
+
 #[tokio::test]
 async fn topic_creation_and_channel_deletion_use_separate_gates() {
     let chat = -1_000_000_000_012;
