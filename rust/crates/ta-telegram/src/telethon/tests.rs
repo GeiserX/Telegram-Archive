@@ -1439,7 +1439,14 @@ fn fs81_is_lock(path: &Path) -> bool {
 }
 
 fn fs81_tree(root: &Path) -> Vec<Fs81Entry> {
-    fn walk(base: &Path, dir: &Path, out: &mut Vec<Fs81Entry>) {
+    fs81_tree_unread(root, &[])
+}
+
+/// Like [fs81_tree], but never opens the named files. A live writer holds
+/// byte-range locks on its `-wal` and `-shm`, and Windows refuses to read
+/// locked bytes.
+fn fs81_tree_unread(root: &Path, unread: &[&str]) -> Vec<Fs81Entry> {
+    fn walk(base: &Path, dir: &Path, unread: &[&str], out: &mut Vec<Fs81Entry>) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if fs81_is_lock(&path) {
@@ -1447,9 +1454,12 @@ fn fs81_tree(root: &Path) -> Vec<Fs81Entry> {
             }
             let meta = path.symlink_metadata().unwrap();
             let rel = path.strip_prefix(base).unwrap().to_owned();
+            if unread.iter().any(|f| rel == Path::new(f)) {
+                continue;
+            }
             if meta.is_dir() {
                 out.push((rel, None, meta.modified().unwrap()));
-                walk(base, &path, out);
+                walk(base, &path, unread, out);
             } else {
                 out.push((
                     rel,
@@ -1460,7 +1470,7 @@ fn fs81_tree(root: &Path) -> Vec<Fs81Entry> {
         }
     }
     let mut out = Vec::new();
-    walk(root, root, &mut out);
+    walk(root, root, unread, &mut out);
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
@@ -1469,10 +1479,9 @@ fn fs81_tree(root: &Path) -> Vec<Fs81Entry> {
 /// `acct` is dropped but the Telethon file `acct.session` is kept) and
 /// without the named files.
 fn fs81_tree_without(root: &Path, skip: &[&str], files: &[&str]) -> Vec<Fs81Entry> {
-    fs81_tree(root)
+    fs81_tree_unread(root, files)
         .into_iter()
         .filter(|(p, ..)| !skip.iter().any(|s| p.starts_with(Path::new(s))))
-        .filter(|(p, ..)| !files.iter().any(|f| p.as_path() == Path::new(f)))
         .collect()
 }
 
@@ -2971,6 +2980,10 @@ async fn firststart81_the_lock_is_held_across_the_live_file_and_its_backups() {
     );
 }
 
+// Unix limits each name to 255 bytes. On Windows the 260-character path
+// limit comes first, so the fixture cannot create its own file. 9.14.2 on
+// Windows meets the same path limit.
+#[cfg(unix)]
 #[tokio::test]
 async fn firststart81_a_name_too_long_only_for_the_backups_still_imports_the_live_file() {
     let root = tempfile::tempdir().unwrap();
