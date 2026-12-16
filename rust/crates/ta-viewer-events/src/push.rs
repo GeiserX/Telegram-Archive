@@ -144,6 +144,11 @@ pub async fn subscribe(
     if !data["chat_id"].is_null() {
         return Err(bad("chat_id is no longer accepted; send chat_ref"));
     }
+    // Keys the encoder would refuse can never receive a push: refuse them now
+    // instead of storing a registration that answers "subscribed" and is dead.
+    if !vapid::valid_keys(p256dh, auth) {
+        return Err(bad("Invalid subscription keys"));
+    }
     endpoint(raw)
         .await
         .ok_or_else(|| bad("Invalid subscription endpoint"))?;
@@ -177,12 +182,7 @@ pub async fn subscribe(
         _ => return Err(missing()),
     };
     let user = &identity.user;
-    let (accounts, granted_refs) = access.snapshot();
-    // The topic column is numeric. Intersect the grant with the requested
-    // ref so equal chat ids on another account cannot match this topic.
     let name = topic.as_ref().map(|c| c.chat_ref.as_str());
-    let refs = name.map(|r| json!([r]).to_string()).or(granted_refs);
-    let legacy = (accounts.is_some() || refs.is_some()).then_some("[]");
     let agent: String = headers
         .get(USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -191,8 +191,9 @@ pub async fn subscribe(
         .take(500)
         .collect();
     // A channel records only its owner name, and delivery decides by that
-    // name. Ownership is read and the channel stored in one transaction that
-    // holds the name, so a change that removes the name's channels either
+    // name. Session liveness, grant snapshots, ownership and the channel
+    // upsert all run in one transaction that holds the name, so a logout,
+    // reset, end-all or link change that removes the name's channels either
     // committed first and is seen here, or runs after and removes this one.
     // A refusal stores nothing; the session stays valid for reads and sockets.
     const UPSERT: &str = "INSERT INTO push_subscriptions (endpoint,p256dh,auth,chat_id,username,allowed_chat_ids,allowed_accounts,allowed_chat_refs,user_agent)
@@ -208,11 +209,26 @@ pub async fn subscribe(
         )
     };
     macro_rules! register {
-        ($pool:expr) => {{
-            let mut tx = $pool.begin().await.map_err(unavailable)?;
+        ($tx:expr, $refresh:ident) => {{
+            let mut tx = $tx;
             ta_db::lock_name(&mut *tx, &user.username)
                 .await
                 .map_err(unavailable)?;
+            let access = identity
+                .$refresh(&app, &mut *tx)
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(unauthorized)?;
+            if let Some(chat) = &topic
+                && !access.allows(chat)
+            {
+                return Err(missing());
+            }
+            let (accounts, granted_refs) = access.snapshot();
+            // The topic column is numeric. Intersect the grant with the requested
+            // ref so equal chat ids on another account cannot match this topic.
+            let refs = name.map(|r| json!([r]).to_string()).or(granted_refs);
+            let legacy = (accounts.is_some() || refs.is_some()).then_some("[]");
             let owner = ta_db::push_owner(
                 &mut *tx,
                 &user.username,
@@ -239,8 +255,15 @@ pub async fn subscribe(
         }};
     }
     match &app.db {
-        Database::Sqlite(pool) => register!(pool),
-        Database::Postgres(pool) => register!(pool),
+        Database::Sqlite(pool) => register!(
+            pool.begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(unavailable)?,
+            refresh_sqlite
+        ),
+        Database::Postgres(pool) => {
+            register!(pool.begin().await.map_err(unavailable)?, refresh_postgres)
+        }
     }
     Ok(Json(json!({"status":"subscribed","chat_ref":name})))
 }
@@ -298,17 +321,19 @@ pub async fn unsubscribe(
     }
     let data: Value = serde_json::from_slice(&body).map_err(|_| bad("Invalid JSON"))?;
     let raw = field(&data, "endpoint").ok_or_else(|| bad("Missing endpoint"))?;
-    let result = query!(
+    // The browser has already left the push service. A failed delete must say
+    // so, so the browser keeps the endpoint and retries; a missing row is
+    // still a success.
+    query!(
         &app.db,
         fetch_optional,
         (i32,),
         "DELETE FROM push_subscriptions WHERE endpoint=$1 AND username=$2 RETURNING id",
         raw,
         &user.username
-    );
-    Ok(Json(
-        json!({"status":if result.is_ok() {"unsubscribed"} else {"not_found"}}),
-    ))
+    )
+    .map_err(unavailable)?;
+    Ok(Json(json!({"status":"unsubscribed"})))
 }
 
 #[derive(FromRow)]
@@ -375,8 +400,11 @@ impl Subscription {
             && app.resolve(&chat.chat_ref).await?.as_ref() == Some(chat))
     }
 
+    // Only 404 and 410 say the subscription is gone. A 403 answers a request
+    // the push service refused, often for our own VAPID or clock state, and
+    // deleting on it would silently drop every device of that service.
     pub async fn prune(&self, app: &App, status: u16) {
-        if matches!(status, 403 | 404 | 410) {
+        if matches!(status, 404 | 410) {
             let _ = query!(&app.db,fetch_optional,(i32,),
                 "DELETE FROM push_subscriptions WHERE id=$1 AND endpoint=$2 AND p256dh=$3 AND auth=$4
                  AND username IS NOT DISTINCT FROM $5 RETURNING id",self.id,&self.endpoint,&self.p256dh,&self.auth,&self.username);

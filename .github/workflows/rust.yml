@@ -65,6 +65,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - name: Install media encoders
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ffmpeg
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings

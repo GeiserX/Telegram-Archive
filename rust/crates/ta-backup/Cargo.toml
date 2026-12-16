@@ -5,6 +5,10 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
 
+[features]
+# Lets tests fix `now`. Enable it only from [dev-dependencies].
+test-clock = []
+
 [dependencies]
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
@@ -17,6 +21,7 @@ sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "chrono"] }
 ta-messages = { path = "../ta-messages" }
 ta-db = { path = "../ta-db" }
+ta-media = { path = "../ta-media" }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt", "fs"] }

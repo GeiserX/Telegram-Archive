@@ -16,6 +16,7 @@ from contextlib import ExitStack, closing
 from pathlib import Path
 
 from .scenarios import ASSETS, CALLBACK, DOCS, EPOCH, scenarios
+from .v10_shapes import expected_response
 from .wire import Peer, compare
 
 HERE = Path(__file__).resolve().parent
@@ -149,6 +150,8 @@ def exercise(root, scenario, suite, candidate, password, key, seen, passed, verb
             try:
                 left = peers[0].step(case)
                 right = peers[1].step(case)
+                if candidate != PYTHON:
+                    left = expected_response(case.method, case.url, left)
                 compare(left, right)
             except Exception as error:
                 raise AssertionError(f"{case.method} {case.url} ({case.status}) {error}") from error

@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use crate::wire;
+use chrono::{DateTime, NaiveDateTime};
+use serde_json::json;
+use std::collections::HashMap;
+use ta_backup::{Document, Error, Message, Result, User};
+use ta_backup::{HistoryMetadata, MediaMetadata, SenderProfile};
+use ta_config::{AccountScopedConfig, MediaConfig};
+use ta_telegram::{
+    Download, PeerId,
+    tl::{enums as e, types as t},
+};
+
+pub type Names = HashMap<i64, String>;
+
+pub(crate) fn marked(peer: &e::Peer) -> Result<i64> {
+    // Sender and forward references are untrusted even on a valid history page.
+    match peer {
+        e::Peer::User(p) => PeerId::user(p.user_id),
+        e::Peer::Chat(p) => PeerId::chat(p.chat_id),
+        e::Peer::Channel(p) => PeerId::channel(p.channel_id),
+    }
+    .and_then(PeerId::bot_api_dialog_id)
+    .ok_or(Error::Invalid)
+}
+
+pub fn names(users: &[e::User], chats: &[e::Chat]) -> Names {
+    let mut names = Names::new();
+    for user in users {
+        if let e::User::User(u) = user
+            && let Some(name) = ta_messages::sender_display_name(&json!({
+                "first_name":u.first_name,"last_name":u.last_name,"username":u.username
+            }))
+        {
+            names.insert(u.id, name);
+        }
+    }
+    for chat in chats {
+        let (id, title) = match chat {
+            e::Chat::Chat(c) => (PeerId::chat(c.id), &c.title),
+            e::Chat::Channel(c) => (PeerId::channel(c.id), &c.title),
+            _ => continue,
+        };
+        if let Some(id) = id.and_then(PeerId::bot_api_dialog_id) {
+            names.insert(id, title.clone());
+        }
+    }
+    names
+}
+
+pub(crate) fn profile(u: &t::User) -> SenderProfile {
+    SenderProfile {
+        first: u.first_name.clone(),
+        last: u.last_name.clone(),
+        username: u.username.clone(),
+        phone: u.phone.clone(),
+        bot: u.bot,
+        deleted: u.deleted,
+    }
+}
+
+pub struct Mapped {
+    pub message: Message,
+    pub file: Option<Attachment>,
+    pub extra: Option<Extra>,
+}
+
+pub struct Extra {
+    pub id: i64,
+    pub top: Option<i64>,
+    pub quote: Option<String>,
+    pub hidden: bool,
+    pub media: Option<(&'static str, i64)>,
+}
+
+pub struct Attachment {
+    pub id: i64,
+    pub kind: &'static str,
+    pub download: Download,
+}
+
+fn category(attrs: &[e::DocumentAttribute]) -> &'static str {
+    use e::DocumentAttribute as A;
+    if attrs.iter().any(|a| matches!(a, A::Sticker(_))) {
+        return "sticker";
+    }
+    let mut animated = false;
+    for attr in attrs {
+        match attr {
+            A::Animated => animated = true,
+            A::Video(v) if v.round_message => return "video_note",
+            A::Video(_) if animated => return "animation",
+            A::Video(_) => return "video",
+            A::Audio(a) => return if a.voice { "voice" } else { "audio" },
+            _ => {}
+        }
+    }
+    if animated { "animation" } else { "document" }
+}
+
+pub(crate) fn attachment(
+    media: Option<&e::MessageMedia>,
+    config: &MediaConfig,
+) -> Option<(Document, Attachment)> {
+    observe(media?, config)?.1
+}
+
+type Observation = (MediaMetadata, Option<(Document, Attachment)>);
+
+fn observe(media: &e::MessageMedia, config: &MediaConfig) -> Option<Observation> {
+    if !config.download_media {
+        return None;
+    }
+    let max = config.get_max_media_size_bytes() as u64;
+    let (photo, doc, web) = match media {
+        e::MessageMedia::Document(m) => (None, m.document.as_ref(), false),
+        e::MessageMedia::Photo(m) => (m.photo.as_ref(), None, false),
+        e::MessageMedia::WebPage(m) => {
+            let e::WebPage::Page(w) = &m.webpage else {
+                return None;
+            };
+            if !config.download_youtube_videos
+                && w.document.is_some()
+                && ta_messages::is_youtube_url(&w.url)
+            {
+                return None;
+            }
+            (w.photo.as_ref(), w.document.as_ref(), true)
+        }
+        _ => return None,
+    };
+    let mut meta = MediaMetadata::default();
+    let (id, name, download) = if let Some(e::Photo::Photo(p)) = photo {
+        meta.kind = if web { "webpage" } else { "photo" };
+        // 9.x keeps no MIME type for a link preview's photo, and the YouTube
+        // cleanup reads one there as a video file.
+        meta.mime = (!web).then(|| "image/jpeg".into());
+        let (size, w, h) = p
+            .sizes
+            .iter()
+            .filter_map(|s| match s {
+                e::PhotoSize::Size(t) => Some((t.size, t.w, t.h)),
+                e::PhotoSize::Progressive(t) => Some((*t.sizes.iter().max()?, t.w, t.h)),
+                _ => None,
+            })
+            .max_by_key(|s| s.0)?;
+        meta.width = Some(w);
+        meta.height = Some(h);
+        meta.size = Some(i64::from(size));
+        (p.id, String::new(), Download::photo(p, max).ok()?)
+    } else if let Some(e::Document::Document(d)) = doc {
+        meta.kind = if web {
+            "webpage"
+        } else {
+            category(&d.attributes)
+        };
+        meta.mime = Some(d.mime_type.clone());
+        meta.size = Some(d.size);
+        let mut name = String::new();
+        for a in &d.attributes {
+            use e::DocumentAttribute as A;
+            match a {
+                A::Filename(n) if name.is_empty() => name = n.file_name.clone(),
+                A::Audio(a) => meta.duration = Some(a.duration),
+                A::Video(v) => {
+                    meta.width = Some(v.w);
+                    meta.height = Some(v.h);
+                    meta.duration = Some(v.duration.round_ties_even() as i32);
+                }
+                A::ImageSize(v) => {
+                    meta.width = Some(v.w);
+                    meta.height = Some(v.h);
+                }
+                _ => {}
+            }
+        }
+        (d.id, name, Download::document(d, max).ok()?)
+    } else {
+        return None;
+    };
+    let kind = meta.kind;
+    let size = download.expected_bytes?;
+    meta.file_id = Some(id);
+    meta.name = Some(if name.is_empty() {
+        ta_messages::fallback_media_filename(
+            Some(&id.to_string()),
+            kind,
+            meta.mime.as_deref(),
+            None,
+        )
+    } else {
+        let Ok(filename) = ta_messages::try_build_media_filename(
+            &id.to_string(),
+            &name,
+            config.max_filename_bytes.max(0) as usize,
+        ) else {
+            meta.skip_reason = Some("filtered");
+            return Some((meta, None));
+        };
+        filename
+    });
+    if !config.should_download_media_type(Some(kind))
+        || (kind == "document" && !config.document_mime_allowed(meta.mime.as_deref(), Some(&name)))
+    {
+        meta.skip_reason = Some("filtered");
+    } else if size > max {
+        meta.skip_reason = Some("oversize");
+    }
+    let transfer = (meta.skip_reason.is_none() && size > 0).then(|| {
+        (
+            Document {
+                id,
+                name,
+                size,
+                mime_type: meta.mime.clone().unwrap_or_default(),
+            },
+            Attachment { id, kind, download },
+        )
+    });
+    Some((meta, transfer))
+}
+
+pub(crate) fn time(seconds: i32) -> Result<NaiveDateTime> {
+    DateTime::from_timestamp(i64::from(seconds), 0)
+        .map(|d| d.naive_utc())
+        .ok_or(Error::Invalid)
+}
+
+fn counts(reactions: Option<e::MessageReactions>) -> Option<Vec<(String, i32)>> {
+    let e::MessageReactions::Reactions(r) = reactions?;
+
+    Some(
+        r.results
+            .into_iter()
+            .filter_map(|e::ReactionCount::Count(c)| {
+                let key = match c.reaction {
+                    e::Reaction::Emoji(e) => e.emoticon,
+                    e::Reaction::CustomEmoji(e) => format!("custom_{}", e.document_id),
+                    e::Reaction::Paid => "paid".into(),
+                    e::Reaction::Empty => return None,
+                };
+                (c.count > 0 && !key.is_empty()).then_some((key, c.count))
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn topic(raw: &e::Message) -> Option<i64> {
+    let reply = match raw {
+        e::Message::Service(m) if matches!(m.action, e::MessageAction::TopicCreate(_)) => {
+            return Some(i64::from(m.id));
+        }
+        e::Message::Service(m) => &m.reply_to,
+        e::Message::Message(m) => &m.reply_to,
+        _ => return None,
+    };
+    match reply {
+        Some(e::MessageReplyHeader::Header(r)) if r.forum_topic => {
+            r.reply_to_top_id.or(r.reply_to_msg_id).map(i64::from)
+        }
+        _ => None,
+    }
+}
+
+pub fn convert(
+    raw: e::Message,
+    names: &Names,
+    config: &AccountScopedConfig<'_>,
+    owner: i64,
+    chat: i64,
+) -> Result<Option<Mapped>> {
+    Ok(
+        map_history(raw, names, config, owner, chat)?.map(|(mut mapped, meta)| {
+            // Gap recovery has no partial-reaction guard.
+            if meta.reactions_min {
+                mapped.message.reactions = None;
+            }
+            mapped
+        }),
+    )
+}
+
+/// Validate the envelope before filtering or attempting fallible payload conversion.
+pub(crate) fn validate(raw: &e::Message, chat: i64) -> Result<()> {
+    let peer = match raw {
+        e::Message::Message(m) => &m.peer_id,
+        e::Message::Service(m) => &m.peer_id,
+        e::Message::Empty(_) => return Ok(()),
+    };
+    if raw.id() <= 0 || marked(peer)? != chat {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+pub(crate) fn map_history(
+    raw: e::Message,
+    names: &Names,
+    config: &AccountScopedConfig<'_>,
+    owner: i64,
+    chat: i64,
+) -> Result<Option<(Mapped, HistoryMetadata)>> {
+    validate(&raw, chat)?;
+    if config.base.should_skip_topic(chat, topic(&raw)) {
+        return Ok(None);
+    }
+    map_content(raw, names, config, owner, chat)
+}
+
+/// Only for a validated, in-scope message. No transport or storage operations.
+pub(crate) fn map_content(
+    raw: e::Message,
+    names: &Names,
+    config: &AccountScopedConfig<'_>,
+    owner: i64,
+    chat: i64,
+) -> Result<Option<(Mapped, HistoryMetadata)>> {
+    let id = i64::from(raw.id());
+    let top = topic(&raw);
+    let (peer, from, out, date, edited, reply, reactions, media, mut input) = match raw {
+        e::Message::Message(m) => {
+            let input = wire::regular(&m, names)?;
+            (
+                m.peer_id,
+                m.from_id,
+                m.out,
+                m.date,
+                m.edit_date,
+                m.reply_to,
+                m.reactions,
+                m.media,
+                input,
+            )
+        }
+        e::Message::Service(m) => (
+            m.peer_id,
+            m.from_id,
+            m.out,
+            m.date,
+            None,
+            m.reply_to,
+            m.reactions,
+            None,
+            wire::service(&m.action, names),
+        ),
+        e::Message::Empty(_) => return Ok(None),
+    };
+    let sender_id = from.as_ref().map(marked).transpose()?.unwrap_or({
+        if out {
+            owner
+        } else if matches!(peer, e::Peer::Chat(_)) {
+            0
+        } else {
+            chat
+        }
+    });
+    let sender = User {
+        id: sender_id,
+        first_name: names
+            .get(&sender_id)
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default(),
+    };
+    let date = time(date)?;
+    let edit_date = edited.map(time).transpose()?;
+    input["id"] = id.into();
+    input["sender_id"] = (sender_id != 0).then_some(sender_id).into();
+    input["sender"] = json!({"title":sender.first_name});
+    input["date"] = date.format("%FT%T").to_string().into();
+    input["edit_date"] = json!(edit_date.map(|d| d.format("%FT%T").to_string()));
+    if let Some(e::MessageReplyHeader::Header(r)) = reply {
+        input["reply_to"] = json!({"reply_to_msg_id":r.reply_to_msg_id,"reply_to_top_id":r.reply_to_top_id,
+            "forum_topic":r.forum_topic,"quote_text":r.quote_text});
+    }
+    let mut row = ta_messages::message_snapshot(&input);
+    let mut meta = HistoryMetadata {
+        top,
+        quote: row["reply_to_text"].as_str().map(str::to_owned),
+        forward_from: row["forward_from_id"].as_i64(),
+        hidden: row["edit_hide"] == 1,
+        pinned: row["is_pinned"] == 1,
+        outgoing: out,
+        reactions_min: matches!(&reactions,Some(e::MessageReactions::Reactions(r)) if r.min),
+        raw: row["raw_data"].take(),
+        ..Default::default()
+    };
+    let mut transfer = None;
+    if config.should_download_media_for_chat(chat)
+        && let Some(m) = &media
+    {
+        if let Some((info, file)) = observe(m, &config.base.media) {
+            meta.media = Some(info);
+            transfer = file;
+        } else if let Some(kind) = ta_messages::METADATA_ONLY_MEDIA_TYPES
+            .iter()
+            .copied()
+            .find(|&k| k != "poll" && meta.raw.get(k).is_some())
+        {
+            meta.media = Some(MediaMetadata {
+                kind,
+                size: (!ta_messages::MAP_PREVIEW_TYPES.contains(&kind)).then_some(0),
+                ..Default::default()
+            });
+        }
+    }
+    let (document, file) = transfer.unzip();
+    let media = file
+        .as_ref()
+        .filter(|f| f.kind != "document")
+        .map(|f| (f.kind, f.id));
+    let extra =
+        (top.is_some() || meta.quote.is_some() || meta.hidden || media.is_some()).then(|| Extra {
+            id,
+            top,
+            quote: meta.quote.clone(),
+            hidden: meta.hidden,
+            media,
+        });
+    let message = Message {
+        id,
+        date,
+        sender,
+        text: row["text"].as_str().unwrap_or_default().to_owned(),
+        reply_to: row["reply_to_msg_id"].as_i64(),
+        edit_date,
+        document,
+        reactions: counts(reactions),
+    };
+    Ok(Some((
+        Mapped {
+            message,
+            file,
+            extra,
+        },
+        meta,
+    )))
+}

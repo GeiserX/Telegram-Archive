@@ -3,6 +3,18 @@
 
 pub mod query;
 
+/// Derive the lookup key for a random 256-bit viewer cookie. The colon
+/// distinguishes a digest from 9.x URL-safe random values. The complete
+/// digest fits the original VARCHAR(64) column on both databases.
+pub fn viewer_session_id(cookie: &str) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    format!(
+        "sha256:{}",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(cookie.as_bytes()))
+    )
+}
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock, PoisonError},

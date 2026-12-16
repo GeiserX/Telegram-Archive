@@ -208,8 +208,14 @@ async fn dispatch(
     err: &mut dyn Write,
 ) -> HandlerResult {
     match cmd {
-        Command::Migrate => {
-            handlers.migrate(env).await?;
+        Command::Migrate { status: true } => {
+            writeln!(out, "{}", handlers.migration_status(env).await?)?;
+            return Ok(());
+        }
+        Command::Migrate { status: false } => {
+            for warning in handlers.migrate(env).await? {
+                writeln!(err, "{warning}")?;
+            }
             writeln!(out, "Database schema is up to date.")?;
             return Ok(());
         }
@@ -342,7 +348,7 @@ async fn dispatch(
             }
             handlers.export_chat(ctx, args, window, html).await
         }
-        Command::Migrate | Command::BackfillTopics { .. } => {
+        Command::Migrate { .. } | Command::BackfillTopics { .. } => {
             unreachable!("handled before configuration")
         }
     }

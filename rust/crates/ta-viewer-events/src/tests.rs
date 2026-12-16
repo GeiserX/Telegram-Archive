@@ -78,8 +78,72 @@ const UNSUB: &str = "/api/push/unsubscribe";
 // A numeric address exercises validation without DNS. These tests never
 // start the delivery task or connect to a push endpoint.
 const ENDPOINT: &str = "https://93.184.216.34/example";
+// The P-256 generator point and an all-zero auth secret: well-formed keys
+// that `vapid::encrypt` accepts, with no secret in them.
+const P256DH: &str =
+    "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU";
+const AUTH: &str = "AAAAAAAAAAAAAAAAAAAAAA";
 fn body() -> Value {
-    json!({"endpoint":ENDPOINT,"keys":{"p256dh":"synthetic","auth":"fixture"}})
+    json!({"endpoint":ENDPOINT,"keys":{"p256dh":P256DH,"auth":AUTH}})
+}
+
+// F027: keys the encoder refuses are refused before anything is stored.
+#[tokio::test]
+async fn registration_refuses_keys_that_cannot_encrypt() {
+    let (app, pool) = fixture().await;
+    let mut point = P256DH.to_owned();
+    point.replace_range(1..2, "A"); // 0x04 prefix becomes 0x00
+    for (p256dh, auth) in [
+        ("synthetic", AUTH),
+        (point.as_str(), AUTH),
+        (P256DH, "fixture"),
+        (P256DH, "AAAAAAAAAAAAAAAAAAAA"),
+    ] {
+        let data = json!({"endpoint":ENDPOINT,"keys":{"p256dh":p256dh,"auth":auth}});
+        assert_eq!(
+            request(&app, Some(user("reader")), SUB, &data.to_string()).await,
+            (400, json!({"detail":"Invalid subscription keys"}))
+        );
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
+    assert!(vapid::encrypt(P256DH, AUTH, b"x").is_some());
+    assert_eq!(
+        request(&app, Some(user("reader")), SUB, &body().to_string())
+            .await
+            .0,
+        200
+    );
+}
+
+// F028: a failed unsubscribe write is a retryable error, not "not_found".
+#[tokio::test]
+async fn a_failed_unsubscribe_write_is_retryable() {
+    let (app, pool) = fixture().await;
+    request(&app, Some(user("reader")), SUB, &body().to_string()).await;
+    sqlx::query("ALTER TABLE push_subscriptions RENAME TO push_gone")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        request(&app, Some(user("reader")), UNSUB, &body().to_string())
+            .await
+            .0,
+        503
+    );
+    sqlx::query("ALTER TABLE push_gone RENAME TO push_subscriptions")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            request(&app, Some(user("reader")), UNSUB, &body().to_string()).await,
+            (200, json!({"status":"unsubscribed"}))
+        );
+    }
 }
 
 #[tokio::test]
@@ -194,7 +258,11 @@ async fn scoped_upsert_owner_delete_and_prune() {
         .unwrap();
     next.prune(&app, 500).await;
     assert!(next.current(&app, &second).await.unwrap());
+    // A 403 is a refused request (a VAPID or clock problem on our side, or a
+    // provider rule), not proof the device unsubscribed: keep the channel.
     next.prune(&app, 403).await;
+    assert!(next.current(&app, &second).await.unwrap());
+    next.prune(&app, 404).await;
     assert!(!next.current(&app, &second).await.unwrap());
     request(&app, Some(user("reader")), SUB, &data.to_string()).await;
     assert_eq!(
@@ -258,6 +326,51 @@ fn share(name: &str) -> Principal {
     }
 }
 
+// A master without a session cookie (the trusted proxy's) has no stored row,
+// so its periodic refresh needs no connection: a pool that cannot hand one
+// out must not close its socket as revoked.
+#[tokio::test]
+async fn a_master_without_a_cookie_refreshes_without_a_connection() {
+    let (app, pool) = fixture().await;
+    let master = Principal {
+        role: "master".into(),
+        ..user("admin")
+    };
+    let proxy = access::Identity::new(&app, master.clone(), &HeaderMap::new());
+    let mut headers = HeaderMap::new();
+    headers.insert("cookie", "viewer_auth=mock".parse().unwrap());
+    let cookie = access::Identity::new(&app, master, &headers);
+    pool.close().await;
+    assert!(
+        proxy.refresh(&app).await.unwrap().is_some(),
+        "a cookie-less master must keep its scope without the database"
+    );
+    // Control: the pool is closed, and a cookie-backed master is still checked.
+    assert!(cookie.refresh(&app).await.is_err());
+}
+
+// A link expires at its stored instant: `expires_at>now` refuses it at that
+// exact second. 9.x stored the time with six fractional digits, so the
+// bound must carry them too, or `.000000` sorts after the bare second.
+#[tokio::test]
+async fn a_share_link_is_refused_at_its_exact_expiry_second() {
+    let (app, pool) = fixture().await;
+    sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts,expires_at)
+       VALUES (1,'shared','a','x','operator','[]','[1]','2030-01-01 00:00:00.000000');").execute(&pool).await.unwrap();
+    let expiry = chrono::DateTime::from_timestamp(1_893_456_000, 0).unwrap();
+    let identity = access::Identity::new(&app, share("token:shared"), &HeaderMap::new());
+    let before = {
+        let _clock = ta_clock::fix(expiry - chrono::Duration::microseconds(1));
+        identity.refresh(&app).await.unwrap().is_some()
+    };
+    let at = {
+        let _clock = ta_clock::fix(expiry);
+        identity.refresh(&app).await.unwrap().is_some()
+    };
+    assert!(before);
+    assert!(!at);
+}
+
 // A rename moves a link to a new name. Its old sessions keep the old name,
 // which the link no longer mints, so they cannot register; the device opens
 // the link again and subscribes under the new name. A later link with the
@@ -267,10 +380,17 @@ async fn a_renamed_share_link_subscribes_again_under_its_new_name() {
     let (app, pool) = fixture().await;
     let chat = app.resolve("one").await.unwrap().unwrap();
     sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
-       VALUES (1,'y','a','x','operator','[]','[1]');
-       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
-       VALUES ('before','token:x','token',1,unixepoch(),unixepoch()),
-              ('after','token:y','token',1,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+       VALUES (1,'y','a','x','operator','[]','[1]');").execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ($1,'token:x','token',1,unixepoch(),unixepoch()),
+              ($2,'token:y','token',1,unixepoch(),unixepoch());",
+    )
+    .bind(ta_scope::viewer_session_id("before"))
+    .bind(ta_scope::viewer_session_id("after"))
+    .execute(&pool)
+    .await
+    .unwrap();
     let owners = || async {
         sqlx::query_scalar::<_, String>("SELECT username FROM push_subscriptions")
             .fetch_all(&pool)
@@ -282,9 +402,15 @@ async fn a_renamed_share_link_subscribes_again_under_its_new_name() {
     let before = Some("viewer_auth=before");
     assert_eq!(subscribe_as(&app, share("token:x"), before).await.0, 403);
     sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
-       VALUES (2,'x','b','x','operator','[]','[1]');
-       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
-       VALUES ('other','token:x','token',2,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+       VALUES (2,'x','b','x','operator','[]','[1]');").execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ($1,'token:x','token',2,unixepoch(),unixepoch());",
+    )
+    .bind(ta_scope::viewer_session_id("other"))
+    .execute(&pool)
+    .await
+    .unwrap();
     assert_eq!(subscribe_as(&app, share("token:x"), before).await.0, 403);
     assert!(owners().await.is_empty());
     // Link 2 registers its own device under x.
@@ -312,9 +438,15 @@ async fn share_push_needs_exactly_one_live_link_for_its_name() {
     let (app, pool) = fixture().await;
     let chat = app.resolve("one").await.unwrap().unwrap();
     sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
-       VALUES (1,'shared','a','x','operator','[]','[1]'),(2,'shared','b','x','operator','[]','[1]');
-       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
-       VALUES ('mock','token:shared','token',1,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+       VALUES (1,'shared','a','x','operator','[]','[1]'),(2,'shared','b','x','operator','[]','[1]');").execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ($1,'token:shared','token',1,unixepoch(),unixepoch());",
+    )
+    .bind(ta_scope::viewer_session_id("mock"))
+    .execute(&pool)
+    .await
+    .unwrap();
     let cookie = Some("viewer_auth=mock");
     // Two live links share the label: refused, nothing stored.
     let (status, reply) = subscribe_as(&app, share("token:shared"), cookie).await;
@@ -392,8 +524,9 @@ async fn a_long_share_label_keeps_its_push_channel() {
        VALUES (3,$1,'a','x','operator','[]','[1]')").bind(&label).execute(&pool).await.unwrap();
     sqlx::query(
         "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
-       VALUES ('long',$1,'token',3,unixepoch(),unixepoch())",
+       VALUES ($1,$2,'token',3,unixepoch(),unixepoch())",
     )
+    .bind(ta_scope::viewer_session_id("long"))
     .bind(&name)
     .execute(&pool)
     .await
@@ -462,9 +595,15 @@ async fn a_viewer_named_like_a_share_link_loses_push_until_the_link_is_gone() {
 async fn exact_token_and_session_revocation() {
     let (app, pool) = fixture().await;
     sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
-       VALUES (1,'shared','a','x','operator','[]','[1]'),(2,'shared','b','x','operator','[]','[2]');
-       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
-       VALUES ('mock','token:shared','token',1,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+       VALUES (1,'shared','a','x','operator','[]','[1]'),(2,'shared','b','x','operator','[]','[2]');").execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ($1,'token:shared','token',1,unixepoch(),unixepoch());",
+    )
+    .bind(ta_scope::viewer_session_id("mock"))
+    .execute(&pool)
+    .await
+    .unwrap();
     let mut headers = HeaderMap::new();
     headers.insert("cookie", "x=1; viewer_auth=mock".parse().unwrap());
     let identity = access::Identity::new(
@@ -498,9 +637,15 @@ async fn exact_token_and_session_revocation() {
 async fn exact_token_session_survives_label_edit_and_link_expiry() {
     let (app, pool) = fixture().await;
     sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
-       VALUES (1,'shared','a','x','operator','[]','[1]');
-       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
-       VALUES ('mock','token:shared','token',1,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+       VALUES (1,'shared','a','x','operator','[]','[1]');").execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ($1,'token:shared','token',1,unixepoch(),unixepoch());",
+    )
+    .bind(ta_scope::viewer_session_id("mock"))
+    .execute(&pool)
+    .await
+    .unwrap();
     let mut headers = HeaderMap::new();
     headers.insert("cookie", "viewer_auth=mock".parse().unwrap());
     let identity = access::Identity::new(
@@ -913,6 +1058,9 @@ async fn socket_protocol_origin_limits_and_live_revocation() {
         serde_json::from_str(receive(&mut ws).await.into_text().unwrap().as_str()).unwrap();
     assert_eq!(event["type"], "new_message");
     assert_eq!(event["message"]["media"]["no_download"], true);
+    // v10 shape: a flag is a boolean and the SQLite timestamp gains a Z.
+    assert_eq!(event["message"]["is_outgoing"], false);
+    assert!(event["message"]["date"].as_str().unwrap().ends_with('Z'));
     sqlx::raw_sql("UPDATE viewer_accounts SET is_active=0; UPDATE messages SET text='withheld';")
         .execute(&pool)
         .await
@@ -1470,10 +1618,11 @@ fn a_stored_private_key_may_carry_surrounding_whitespace() {
 #[tokio::test]
 async fn session_cookie_uses_the_access_layer_rule() {
     let (app, pool) = fixture().await;
-    sqlx::raw_sql(
+    sqlx::query(
         "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
-       VALUES ('mock','reader','viewer',unixepoch(),unixepoch());",
+       VALUES ($1,'reader','viewer',unixepoch(),unixepoch());",
     )
+    .bind(ta_scope::viewer_session_id("mock"))
     .execute(&pool)
     .await
     .unwrap();
@@ -1495,9 +1644,15 @@ async fn a_configured_name_counts_and_never_admits_a_share_session() {
     let app = App::new(Database::Sqlite(pool.clone()), configured);
     let chat = app.resolve("one").await.unwrap().unwrap();
     sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
-       VALUES (1,'ops','a','x','operator','[]','[1]');
-       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
-       VALUES ('link','token:ops','token',1,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+       VALUES (1,'ops','a','x','operator','[]','[1]');").execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ($1,'token:ops','token',1,unixepoch(),unixepoch());",
+    )
+    .bind(ta_scope::viewer_session_id("link"))
+    .execute(&pool)
+    .await
+    .unwrap();
     let operator = Principal {
         role: "master".into(),
         ..user("token:ops")
@@ -1559,4 +1714,144 @@ async fn a_session_registers_only_for_an_owner_of_its_kind() {
     anonymous.configured = HashSet::from(["anonymous".to_owned()]);
     let app = App::new(Database::Sqlite(pool.clone()), anonymous);
     assert_eq!(subscribe_as(&app, user("anonymous"), None).await.0, 200);
+}
+
+// On PostgreSQL READ COMMITTED, subscribe must check session liveness inside
+// the locked transaction (after ta_db::lock_name), and lock_name must
+// serialize subscribe against purge_channels. This test fails deterministically
+// if either (1) session refresh runs before lock_name, or (2) lock_name is
+// removed.
+#[tokio::test]
+#[ignore = "requires an empty events_test database on a private PostgreSQL socket"]
+async fn postgres_subscribe_cannot_outlive_concurrent_session_end() {
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+    /// Up to 5 s in steps of 10 ms for subscribe to finish or block.
+    const POLLS: usize = 500;
+
+    let socket = std::env::var("TA_EVENTS_TEST_SOCKET").unwrap();
+    let options = PgConnectOptions::new()
+        .socket(socket)
+        .port(5432)
+        .username("fixture")
+        .database("events_test")
+        .ssl_mode(PgSslMode::Disable);
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await
+        .unwrap();
+    sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let db = Database::Postgres(pool.clone());
+    db.migrate().await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO chats(account_id,id,ref,type,title,last_synced_message_id)
+         VALUES(1,7,'one','private','Room',0);
+         INSERT INTO viewer_accounts(username,password_hash,salt,allowed_accounts,is_active)
+         VALUES('reader','x','x','[1]',1);
+         INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_chat_refs)
+         VALUES(1,'share','h','s','operator','[]','[\"one\"]');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let app = App::new(db.clone(), settings());
+    // Warm VAPID keys before the concurrent section.
+    assert!(app.keys().await.is_some());
+
+    // Exercise both a viewer session (Logout / PasswordReset / EndAll) and a
+    // share-link session (Logout / tokens::update with invalidate=true).
+    for (sess_key, owner, principal, source_id) in [
+        ("viewer-sess", "reader", user("reader"), None::<i32>),
+        ("share-sess", "token:share", share("token:share"), Some(1)),
+    ] {
+        let now = ta_clock::now().timestamp_millis() as f64 / 1000.0;
+        sqlx::query(
+            "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+             VALUES($1,$2,$3,$4,$5,$5)",
+        )
+        .bind(ta_scope::viewer_session_id(sess_key))
+        .bind(owner)
+        .bind(&principal.role)
+        .bind(source_id)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // The seeded session signs in. Without this, the 401 below could come
+        // from a session the access layer never found, and prove no race.
+        let cookie = format!("viewer_auth={sess_key}");
+        let before = if source_id.is_some() {
+            share(owner)
+        } else {
+            user(owner)
+        };
+        assert_eq!(
+            subscribe_as(&app, before, Some(&cookie)).await.0,
+            200,
+            "{owner}: the seeded session must sign in"
+        );
+
+        // Begin the session-ending transaction (DELETE session + purge_channels,
+        // which acquires ta_db::lock_name), but keep it uncommitted while
+        // subscribe runs.
+        let mut ender = pool.begin().await.unwrap();
+        sqlx::query("DELETE FROM viewer_sessions WHERE token = $1")
+            .bind(ta_scope::viewer_session_id(sess_key))
+            .execute(&mut *ender)
+            .await
+            .unwrap();
+        ta_db::purge_channels(&mut *ender, owner).await.unwrap();
+
+        let sub_app = app.clone();
+        let sub =
+            tokio::spawn(async move { subscribe_as(&sub_app, principal, Some(&cookie)).await });
+
+        // Wait until subscribe either finishes (when lock_name is absent) or
+        // blocks on advisory lock classid 1182 (when lock_name is present).
+        // If neither is seen, the race never ran: fail instead of committing,
+        // or a late subscribe would return 401 and the test would prove nothing.
+        let mut observed = false;
+        for _ in 0..POLLS {
+            if sub.is_finished() {
+                observed = true;
+                break;
+            }
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_locks
+                 WHERE locktype = 'advisory' AND classid = 1182 AND NOT granted",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                observed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            observed,
+            "{owner}: subscribe neither finished nor waited on lock_name before the session end"
+        );
+
+        ender.commit().await.unwrap();
+        let (status, _) = sub.await.unwrap();
+        assert_eq!(
+            status, 401,
+            "{owner}: subscribe succeeded after session end"
+        );
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            count, 0,
+            "{owner}: push_subscriptions row survived session end"
+        );
+    }
+    db.close().await;
 }
