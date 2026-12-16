@@ -4,10 +4,28 @@ use serde_json::{Value, json};
 
 async fn sync(store: &Store<'_>, source: &Synthetic, m: t::Message) -> usize {
     source.reply(vec![m.into()]);
-    run(store, source, &config(), vec![42], false)
+    let report = run(store, source, &config(), vec![42], false)
         .await
-        .unwrap()
-        .edited
+        .unwrap();
+    // A rejected write must fail the test, never read as "no edit".
+    assert_eq!(report.failed_batches, 0, "a write batch failed");
+    report.edited
+}
+
+#[tokio::test]
+#[should_panic(expected = "a write batch failed")]
+async fn the_sync_helper_fails_on_a_rejected_write() {
+    let (db, p) = fixture().await;
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let s = Synthetic::default();
+    sqlx::raw_sql(
+        "CREATE TRIGGER reject BEFORE UPDATE OF text ON messages WHEN NEW.id=1
+            BEGIN SELECT RAISE(ABORT,'constraint'); END;",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    sync(&store, &s, message(1, "rejected")).await;
 }
 
 async fn current(pool: &SqlitePool) -> (String, Value) {
