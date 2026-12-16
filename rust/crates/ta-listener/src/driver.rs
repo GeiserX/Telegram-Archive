@@ -136,19 +136,15 @@ impl<'a> Listener<'a> {
                         tx.send_replace(self.stats.clone());
                     }
                     // The source repeats an envelope until its checkpoint. A
-                    // retry keeps the first receipt time and deletion budget.
+                    // retry keeps the first receipt time and deletion decisions.
                     let at = *self.receipt.get_or_insert_with(|| Utc::now().naive_utc());
-                    let budget = self.budget(batch);
                     self.apply_envelope(client, batch, at, timed.then_some(&mut window))
                         .await?;
                     tx.send_replace(self.stats.clone());
-                    if let Err(e) = source.ack().await {
-                        if let Some(windows) = budget {
-                            self.windows = windows;
-                        }
-                        return Err(e.into());
-                    }
+                    source.ack().await?;
                     self.receipt = None;
+                    self.decided.clear();
+                    self.replacing.clear();
                 }
             }
             .await;

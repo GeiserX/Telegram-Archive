@@ -285,7 +285,7 @@ mod tests {
     use tokio::time::Instant;
 
     #[tokio::test]
-    async fn stalled_viewer_push_cannot_hold_the_checkpoint() {
+    async fn emit_gives_up_on_a_stalled_viewer_push_at_its_deadline() {
         let cfg = ta_config::Config::from_map([("LISTEN_EDITS", "true")]).unwrap();
         let db = Database::connect("sqlite::memory:").await.unwrap();
         db.migrate().await.unwrap();
@@ -318,7 +318,10 @@ mod tests {
             .emit(NotificationType::Edit, 7, json!({"chat_id":7}))
             .await;
         // Tokio rounds a deadline up to the next millisecond, so the bound
-        // ends just after 5 seconds. Unbounded, the push waits an hour.
-        assert!(start.elapsed() < Duration::from_secs(6));
+        // ends just after 5 seconds. Unbounded, the push waits an hour. An
+        // emit that never tried the push would return at once.
+        let elapsed = start.elapsed();
+        assert!(elapsed >= VIEWER_PUSH, "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(6), "{elapsed:?}");
     }
 }

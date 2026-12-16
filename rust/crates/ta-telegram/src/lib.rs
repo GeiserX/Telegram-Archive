@@ -81,6 +81,9 @@ pub enum Error {
     Cdn,
     #[error("file empty, truncated, or larger than allowed")]
     Size,
+    /// The transfer ended before the declared size. A retry may complete it.
+    #[error("download ended before the declared size")]
+    Short,
     /// The destination was published or already exists. Dropping the path
     /// retries removing only the staging link.
     #[error("download staging cleanup pending")]

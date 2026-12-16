@@ -202,6 +202,8 @@ async fn expansion_flood_leaves_a_rewrite_partial_and_protects_an_existing_prefi
     s.reply(vec![changed.into(), rich("bef", true).into()]);
     let report = run(&store, &s, &config(), vec![42], false).await.unwrap();
     assert_eq!((report.edited, report.failed_batches), (1, 0));
+    // The expansion was asked for, and its flood was the answer.
+    assert!(s.rich.borrow().is_empty());
     assert_eq!(current(&p).await, original);
     let row: (String, String) = sqlx::query_as(
         "SELECT text,raw_data FROM messages WHERE account_id=1 AND chat_id=42 AND id=2",

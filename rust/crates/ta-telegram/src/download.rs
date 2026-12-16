@@ -194,10 +194,13 @@ impl Backup<'_> {
         };
         file.flush().await?;
         if bytes == 0
-            || source.expected_bytes.is_some_and(|n| bytes != n)
+            || source.expected_bytes.is_some_and(|n| bytes > n)
             || file.metadata().await?.len() != bytes
         {
             return Err(Error::Size);
+        }
+        if source.expected_bytes.is_some_and(|n| bytes < n) {
+            return Err(Error::Short);
         }
         file.sync_all().await?;
         drop(file);

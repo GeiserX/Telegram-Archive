@@ -740,12 +740,44 @@ impl Listener<'_> {
                 if downloaded != 0 {
                     return Ok((None, false));
                 }
+                // An edit that keeps the file leaves a pending row to the
+                // backup, unless this envelope's own replacement retries.
+                if edit && !self.replacing.contains(&old) {
+                    return Ok((None, false));
+                }
                 storage = old;
             }
         } else if edit {
             return Ok((None, false));
         }
         Ok((Some(storage), replaced))
+    }
+    /// The current media row in the shape of a live frame.
+    pub(super) async fn media_row(&self, storage: &str) -> Result<Option<Value>> {
+        type Row = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<i32>,
+            Option<i32>,
+            Option<i32>,
+            i32,
+        );
+        let row: Option<Row> = read!(
+            self.db,
+            fetch_optional,
+            "SELECT id,type,file_path,file_name,file_size,mime_type,width,height,duration,downloaded
+             FROM media WHERE account_id=$1 AND id=$2",
+            self.account_id(),
+            storage
+        );
+        Ok(row.map(|(id, kind, path, name, size, mime, width, height, duration, downloaded)| {
+            json!({"id":id,"type":kind,"file_path":path,"file_name":name,"file_size":size,
+                "mime_type":mime,"width":width,"height":height,"duration":duration,"downloaded":downloaded})
+        }))
     }
     pub(super) async fn capture(
         &self,

@@ -311,6 +311,7 @@ pub(crate) async fn transfer(
         };
         match result {
             Ok(FileOutcome::Saved { bytes }) if bytes == size => return Ok(()),
+            Ok(FileOutcome::Saved { bytes }) if bytes < size => return Err(Error::Short),
             Ok(_) => return Err(Error::Size),
             Err(Error::RefreshFile) if attempt < policy.max_attempts => {
                 // A refresh that misses its deadline keeps the current

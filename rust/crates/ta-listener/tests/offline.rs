@@ -1179,6 +1179,96 @@ async fn failed_checkpoint_does_not_spend_the_deletion_budget_twice() {
 }
 
 #[tokio::test]
+async fn a_failed_envelope_keeps_its_committed_deletion_charges() {
+    let cfg = config(&[
+        ("LISTEN_DELETIONS", "true"),
+        ("DELETION_MODE", "hard"),
+        ("MASS_OPERATION_THRESHOLD", "2"),
+    ]);
+    let (mut l, p) = setup(&cfg).await;
+    let rows = (2..=5).map(|id| new(msg(7, id, "row"))).collect();
+    l.apply(&mut Offline, &batch(rows)).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_edit BEFORE UPDATE OF text ON messages WHEN NEW.id=5 BEGIN SELECT RAISE(ABORT,'retry'); END")
+        .execute(&p)
+        .await
+        .unwrap();
+    // Peerless deletions: once committed, 2 and 3 no longer resolve.
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![
+            delete(&[2, 3, 4]),
+            edit(msg(7, 5, "edited"), 55),
+        ])]),
+        acks: 0,
+        fail_ack: false,
+    };
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 0);
+    sqlx::query("DROP TRIGGER fail_edit")
+        .execute(&p)
+        .await
+        .unwrap();
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 1);
+    assert_eq!(
+        scalar(
+            &p,
+            "SELECT count(*) FROM messages WHERE chat_id=7 AND id IN (2,3)"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE chat_id=7 AND id=4").await,
+        1
+    );
+    assert_eq!(
+        scalar(
+            &p,
+            "SELECT count(*) FROM messages WHERE id=5 AND text='edited'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(l.stats().operations_discarded, 1);
+}
+
+#[tokio::test]
+async fn a_failed_envelope_is_not_charged_again_on_retry() {
+    let cfg = config(&[
+        ("LISTEN_DELETIONS", "true"),
+        ("MASS_OPERATION_THRESHOLD", "2"),
+    ]);
+    let (mut l, p) = setup(&cfg).await;
+    let rows = (2..=4).map(|id| new(msg(7, id, "row"))).collect();
+    l.apply(&mut Offline, &batch(rows)).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_edit BEFORE UPDATE OF text ON messages WHEN NEW.id=4 BEGIN SELECT RAISE(ABORT,'retry'); END")
+        .execute(&p)
+        .await
+        .unwrap();
+    let mut feed = Feed {
+        queue: VecDeque::from([
+            batch(vec![delete(&[2]), edit(msg(7, 4, "edited"), 55)]),
+            batch(vec![delete(&[3])]),
+        ]),
+        acks: 0,
+        fail_ack: false,
+    };
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    sqlx::query("DROP TRIGGER fail_edit")
+        .execute(&p)
+        .await
+        .unwrap();
+    // The soft-deleted row still resolves, so the retry meets 2 again.
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 2);
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE is_deleted=1").await,
+        2
+    );
+    assert_eq!(l.stats().operations_discarded, 0);
+}
+
+#[tokio::test]
 async fn retried_envelope_keeps_its_reaction_receipt_time() {
     let cfg = config(&[]);
     let (mut l, p) = setup(&cfg).await;
@@ -1231,6 +1321,44 @@ async fn immediate_reaction_frame_follows_the_committed_aggregate() {
 }
 
 #[tokio::test]
+async fn reaction_frame_follows_the_change_decided_under_the_write_lock() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(
+        &mut Offline,
+        &batch(vec![new(msg(7, 2, "one")), react(2, false)]),
+    )
+    .await
+    .unwrap();
+    // A backup observation of 3 that the writer meets under its lock, while
+    // the aggregate an earlier read sees still holds 2.
+    sqlx::query(
+        "INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,previous_count,observed_at,source)
+         SELECT account_id,chat_id,message_id,emoji,3,2,(SELECT MAX(observed_at) FROM reaction_history),'backup' FROM reactions",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let mut rx = l.subscribe();
+    l.apply(&mut Offline, &batch(vec![react(2, false)]))
+        .await
+        .unwrap();
+    let mut frames = 0;
+    while let Ok(frame) = rx.try_recv() {
+        frames += usize::from(frame["type"] == "reaction");
+    }
+    assert_eq!(frames, 1);
+    assert_eq!(
+        scalar(
+            &p,
+            "SELECT count FROM reaction_history ORDER BY id DESC LIMIT 1"
+        )
+        .await,
+        2
+    );
+}
+
+#[tokio::test]
 async fn edit_reaches_delivery_even_when_its_media_row_needs_a_retry() {
     let temp = tempfile::tempdir().unwrap();
     let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
@@ -1271,9 +1399,65 @@ async fn edit_reaches_delivery_even_when_its_media_row_needs_a_retry() {
 }
 
 #[tokio::test]
+async fn an_unfetched_replacement_reaches_the_edit_frame() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[
+        ("BACKUP_PATH", temp.path().to_str().unwrap()),
+        ("DOWNLOAD_MEDIA", "false"),
+    ]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "file"))]))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,downloaded)
+            VALUES(1,'7_2_document',7,2,'document','777',1)",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let mut rx = l.subscribe();
+    l.apply(&mut Offline, &batch(vec![edit(doc(12345), 55)]))
+        .await
+        .unwrap();
+    let mut media = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        if frame["type"] == "edit" {
+            media.push(frame["data"]["media"].clone());
+        }
+    }
+    assert_eq!(media.len(), 1);
+    assert_eq!(media[0]["downloaded"], 0);
+    assert_ne!(media[0]["id"], "7_2_document");
+}
+
+#[tokio::test]
+async fn a_caption_edit_leaves_a_pending_backup_row_to_the_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "file"))]))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,downloaded)
+            VALUES(1,'7_2_document',7,2,'document','12345',0)",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    l.apply(&mut Offline, &batch(vec![edit(doc(12345), 55)]))
+        .await
+        .unwrap();
+    assert_eq!(
+        scalar(&p, "SELECT downloaded FROM media WHERE id='7_2_document'").await,
+        0
+    );
+}
+
+#[tokio::test]
 async fn short_cached_file_is_downloaded_again_and_repaired() {
-    use std::os::unix::fs::symlink;
-    for linked in [false, true] {
+    for linked in [false, cfg!(unix)] {
         let root = tempfile::tempdir().unwrap();
         let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
         let (mut l, p) = setup(&cfg).await;
@@ -1282,7 +1466,9 @@ async fn short_cached_file_is_downloaded_again_and_repaired() {
         let short = if linked {
             let shared = cfg.media_path.join("_shared/03");
             std::fs::create_dir_all(&shared).unwrap();
-            symlink("../_shared/03/12345_test.bin", chat.join("12345_test.bin")).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("../_shared/03/12345_test.bin", chat.join("12345_test.bin"))
+                .unwrap();
             shared.join("12345_test.bin")
         } else {
             chat.join("12345_test.bin")

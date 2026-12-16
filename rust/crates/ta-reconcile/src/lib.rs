@@ -267,12 +267,15 @@ impl Rotation<'_> {
                 .await?;
             if let Some(&last) = ids.last() {
                 *self.remaining -= 100;
-                if matches!(
-                    sync_batch(store, source, peer, &ids, cfg, self.changes, self.rich).await?,
-                    BatchStatus::Flood
-                ) {
-                    self.changes.rotation_flood = true;
-                    return Ok(());
+                // A rejected write rolls back its own batch only. Count it and
+                // go on, as 9.x does, so the next full rotation retries it.
+                match sync_batch(store, source, peer, &ids, cfg, self.changes, self.rich).await {
+                    Ok(BatchStatus::Continue) => {}
+                    Ok(BatchStatus::Flood) => {
+                        self.changes.rotation_flood = true;
+                        return Ok(());
+                    }
+                    Err(_) => self.changes.failed_batches += 1,
                 }
                 cursor = Some(last);
                 store.progress(chat, cursor).await?;

@@ -276,6 +276,9 @@ impl Prepared {
             }
             info.size = info.size.or_else(|| i64::try_from(doc.size).ok());
             // An empty type is no type, as in 9.x: a photo has none.
+            if info.mime.as_deref() == Some("") {
+                info.mime = None;
+            }
             if info.mime.is_none() && !doc.mime_type.is_empty() {
                 info.mime = Some(doc.mime_type.clone());
             }
@@ -697,10 +700,12 @@ impl Listener<'_> {
     }
 
     /// Preserve first arrival order while retaining only the newest snapshot.
-    /// Leave the queue intact if the transaction fails.
-    pub async fn flush(&mut self, _now: NaiveDateTime) -> Result<()> {
+    /// Leave the queue intact if the transaction fails. Return the messages
+    /// whose aggregate the commit changed, decided under the write lock.
+    pub async fn flush(&mut self, _now: NaiveDateTime) -> Result<Vec<(i64, i64)>> {
+        let mut changed = vec![];
         if self.pending.is_empty() {
-            return Ok(());
+            return Ok(changed);
         }
         let mut tx = self.archive.writer().await?;
         tx.lock_chats(
@@ -713,18 +718,22 @@ impl Listener<'_> {
             if snapshot.partial && tx.has_reactions(self.archive.account, chat, id).await? {
                 continue;
             }
-            tx.reconcile(
-                self.archive.account,
-                chat,
-                id,
-                &snapshot.counts,
-                snapshot.at,
-                "listener",
-            )
-            .await?;
+            if tx
+                .reconcile(
+                    self.archive.account,
+                    chat,
+                    id,
+                    &snapshot.counts,
+                    snapshot.at,
+                    "listener",
+                )
+                .await?
+            {
+                changed.push((chat, id));
+            }
         }
         tx.commit().await?;
         self.pending.clear();
-        Ok(())
+        Ok(changed)
     }
 }

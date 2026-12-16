@@ -874,3 +874,80 @@ async fn reconciliation_keeps_a_newer_committed_reaction_receipt() {
             .unwrap();
     assert!(stamp.parse::<i64>().unwrap() > 1_700_000_000_000_000);
 }
+
+#[tokio::test]
+async fn a_failed_rotation_batch_does_not_stop_older_batches() {
+    let (db, p) = fixture().await;
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let s = Synthetic::default();
+    let mut cfg = config();
+    cfg.sync_deletions_edits_days = 0.5;
+    cfg.sync_deletions_edits_older_per_run = 101;
+    sqlx::raw_sql(
+        "WITH RECURSIVE ids(i) AS (SELECT 3 UNION ALL SELECT i+1 FROM ids WHERE i<102)
+        INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+            SELECT 1,42,i,'2020-01-01 00:00:00.000000',0,0 FROM ids;
+        CREATE TRIGGER reject BEFORE UPDATE OF text ON messages WHEN NEW.id=102
+            BEGIN SELECT RAISE(ABORT,'constraint'); END;",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    s.reply(vec![]);
+    s.reply(vec![message(102, "rejected").into()]);
+    s.reply(vec![message(1, "after").into()]);
+    let r = run(&store, &s, &cfg, vec![42], false).await.unwrap();
+    assert_eq!((r.edited, r.failed_batches), (1, 1));
+    let text: String =
+        sqlx::query_scalar("SELECT text FROM messages WHERE account_id=1 AND chat_id=42 AND id=1")
+            .fetch_one(&p)
+            .await
+            .unwrap();
+    assert_eq!(text, "after");
+}
+
+#[tokio::test]
+async fn a_rejected_reaction_write_does_not_stop_the_resweep() {
+    let (db, p) = fixture().await;
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let s = Synthetic::default();
+    let mut cfg = config();
+    cfg.sync_deletions_edits = false;
+    cfg.listener.reaction_resweep_days = 1.;
+    cfg.listener.reaction_resweep_batch_delay_seconds = 0.;
+    sqlx::raw_sql(
+        "CREATE TRIGGER reject BEFORE INSERT ON reactions WHEN NEW.chat_id=42
+            BEGIN SELECT RAISE(ABORT,'constraint'); END;",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let updates = |chat| {
+        Ok(t::Updates {
+            updates: vec![
+                t::UpdateMessageReactions {
+                    peer: PeerId::user(chat).unwrap().into(),
+                    msg_id: 2,
+                    top_msg_id: None,
+                    saved_peer_id: None,
+                    reactions: reactions(false, &[6]),
+                }
+                .into(),
+            ],
+            users: vec![],
+            chats: vec![],
+            date: 0,
+            seq: 0,
+        }
+        .into())
+    };
+    s.updates.borrow_mut().extend([updates(42), updates(43)]);
+    let r = run(&store, &s, &cfg, vec![42, 43], false).await.unwrap();
+    assert_eq!(r.failed_batches, 1);
+    let counts: Vec<(i64, i32)> =
+        sqlx::query_as("SELECT chat_id,count FROM reactions WHERE account_id=1 AND message_id=2")
+            .fetch_all(&p)
+            .await
+            .unwrap();
+    assert_eq!(counts, [(43, 6)]);
+}

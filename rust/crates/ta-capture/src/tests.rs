@@ -140,6 +140,9 @@ struct Fake {
     /// The refresh never answers.
     stall: bool,
     policy: Option<RefreshPolicy>,
+    /// The followed lookup of this peer fails: with a flood when `flood` is
+    /// set, otherwise with a lost connection.
+    down: Option<PeerId>,
     saves: Mutex<usize>,
     probe: Option<staging::Probe>,
 }
@@ -147,6 +150,16 @@ struct Fake {
 impl Source for Fake {
     async fn followed_dialog(&self, id: PeerId, hint: Option<PeerRef>) -> Rpc<Option<Dialog>> {
         self.lookups.lock().unwrap().push((id, hint));
+        if self.down == Some(id) {
+            return Err(if self.flood {
+                RpcError::Flood {
+                    seconds: 4000,
+                    premium: true,
+                }
+            } else {
+                RpcError::Disconnected
+            });
+        }
         if id != peer().id {
             return Err(RpcError::Rpc {
                 code: 400,
@@ -302,9 +315,11 @@ impl Source for Fake {
         Ok(m.into())
     }
     fn refresh_policy(&self) -> &RefreshPolicy {
+        // The documented defaults, whatever the developer's environment says.
+        static DEFAULT: std::sync::OnceLock<RefreshPolicy> = std::sync::OnceLock::new();
         match &self.policy {
             Some(policy) => policy,
-            None => RefreshPolicy::from_env(),
+            None => DEFAULT.get_or_init(|| RefreshPolicy::from_lookup(|_| None)),
         }
     }
 }
@@ -466,6 +481,8 @@ async fn changed_reference_and_filtered_files_are_not_published() {
         transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await,
         Err(RpcError::RefreshFile)
     ));
+    // One save, then a refresh that names another file: no second save.
+    assert_eq!(*source.saves.lock().unwrap(), 1);
     assert!(!path.exists());
     for (key, value) in [
         ("DOWNLOAD_MEDIA", "false"),

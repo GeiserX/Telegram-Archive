@@ -15,7 +15,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use indexmap::IndexMap;
 use reactions::{Pending, Snapshot};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use ta_backup::{Archive, Client, Update, User};
 use ta_config::{AccountScopedConfig, ChatKind, DeletionMode, Ids};
 use ta_db::Database;
@@ -136,6 +136,12 @@ pub struct Listener<'a> {
     notify: Option<tokio::sync::broadcast::Sender<Value>>,
     // The receipt time of an envelope the source still holds after a failure.
     receipt: Option<NaiveDateTime>,
+    // The deletion decisions of that envelope. A retry reuses them, so each
+    // (chat, id) is charged once and a committed charge is never refunded.
+    decided: HashMap<(i64, i64), bool>,
+    // The media rows that envelope replaced. Only these retry a transfer on
+    // an edit; any other pending row stays with the backup, as in 9.x.
+    replacing: HashSet<String>,
 }
 
 impl<'a> Listener<'a> {
@@ -173,6 +179,8 @@ impl<'a> Listener<'a> {
             delivery: None,
             notify: None,
             receipt: None,
+            decided: HashMap::new(),
+            replacing: HashSet::new(),
         };
         this.reload_scope().await?;
         Ok(this)
@@ -291,12 +299,20 @@ impl<'a> Listener<'a> {
                 continue;
             }
             let now = ta_backup::now().and_utc();
-            if !self.windows.entry(chat).or_default().allow(
-                now,
-                cfg.mass_operation_window_seconds,
-                cfg.mass_operation_threshold,
-                &mut self.stats,
-            ) {
+            let allowed = match self.decided.get(&(chat, id)) {
+                Some(&allowed) => allowed,
+                None => {
+                    let allowed = self.windows.entry(chat).or_default().allow(
+                        now,
+                        cfg.mass_operation_window_seconds,
+                        cfg.mass_operation_threshold,
+                        &mut self.stats,
+                    );
+                    self.decided.insert((chat, id), allowed);
+                    allowed
+                }
+            };
+            if !allowed {
                 continue;
             }
             let mut data = json!({"chat_id":chat,"message_id":id});
@@ -392,6 +408,12 @@ impl<'a> Listener<'a> {
         let (outcome, storage) = self
             .save(client, &msg, peers, &row, edit, file.as_ref())
             .await?;
+        let replacement = storage
+            .clone()
+            .filter(|_| edit && matches!(outcome, store::Outcome::Applied { .. }));
+        if let Some(storage) = &replacement {
+            self.replacing.insert(storage.clone());
+        }
         let mut failure = None;
         if let (Some(file), Some(storage)) = (file, storage) {
             match self.capture(client, msg, file, &storage).await {
@@ -411,6 +433,14 @@ impl<'a> Listener<'a> {
         if matches!(outcome, store::Outcome::Missing) {
             self.stats.edits_skipped += 1;
             return failure.map_or(Ok(()), Err);
+        }
+        // A replacement not fetched now: the frame shows the row the archive
+        // holds, as 9.x does, so subscribers drop the old attachment.
+        if let Some(storage) = &replacement
+            && row.get("media").is_none()
+            && let Some(media) = self.media_row(storage).await?
+        {
+            row["media"] = media;
         }
         if (!edit || matches!(outcome, store::Outcome::Inserted))
             && let Message::Regular(m) = msg
@@ -510,16 +540,10 @@ impl<'a> Listener<'a> {
     /// then commit them before allowing the caller to checkpoint the envelope.
     pub async fn apply(&mut self, client: &mut impl Client, batch: &UpdateAndPeers) -> Result<()> {
         self.apply_envelope(client, batch, Utc::now().naive_utc(), None)
-            .await
-    }
-
-    // A failed write or checkpoint must not spend the retry's deletion budget.
-    fn budget(&self, batch: &UpdateAndPeers) -> Option<HashMap<i64, Window>> {
-        batch
-            .0
-            .iter()
-            .any(|(update, _)| matches!(classify(update), Event::Delete { .. }))
-            .then(|| self.windows.clone())
+            .await?;
+        self.decided.clear();
+        self.replacing.clear();
+        Ok(())
     }
 
     async fn apply_envelope(
@@ -529,16 +553,16 @@ impl<'a> Listener<'a> {
         at: NaiveDateTime,
         window: Option<&mut Pending>,
     ) -> Result<()> {
-        let saved = self.budget(batch);
         let before = self.stats.clone();
         if let Err(e) = self.dispatch(client, batch, at, window).await {
-            if let Some(windows) = saved {
-                self.windows = windows;
-            }
             self.stats = Stats {
                 // A capacity drain can commit older, checkpointed work
                 // even when the current envelope then fails.
                 reactions_applied: self.stats.reactions_applied,
+                // The retry reuses the deletion decisions, so it counts none.
+                operations_discarded: self.stats.operations_discarded,
+                rate_limit_trips: self.stats.rate_limit_trips,
+                last_rate_limit: self.stats.last_rate_limit,
                 errors: self.stats.errors.max(before.errors + 1),
                 last_update: self.stats.last_update,
                 ..before
@@ -631,28 +655,28 @@ impl<'a> Listener<'a> {
         pending: impl Iterator<Item = (&'s (i64, i64), &'s Snapshot)>,
     ) -> Result<()> {
         let mut writer = self.archive.listener();
-        let mut changes = IndexMap::new();
+        let mut snapshots = IndexMap::new();
         for (&(chat, id), snapshot) in pending {
-            let counts = &snapshot.counts;
-            if self.reaction_changed(chat, id, counts).await? == Some(true) {
-                for (emoji, _) in counts {
-                    if let Some(doc) = ta_messages::custom_emoji_reaction_id(emoji) {
-                        self.note_emoji(doc).await?
-                    }
-                }
-                changes.insert((chat, id), counts);
-            }
             writer
                 .dispatch(
                     client,
                     &peer(chat),
-                    Update::Reactions(id, counts.clone()),
+                    Update::Reactions(id, snapshot.counts.clone()),
                     snapshot.at,
                 )
                 .await?;
+            snapshots.insert((chat, id), &snapshot.counts);
         }
-        writer.flush(ta_backup::now()).await?;
-        for ((chat, id), counts) in changes {
+        // The writer decides under its lock, as 9.x frames its in-lock outcome.
+        for (chat, id) in writer.flush(ta_backup::now()).await? {
+            let Some(&counts) = snapshots.get(&(chat, id)) else {
+                continue;
+            };
+            for (emoji, _) in counts {
+                if let Some(doc) = ta_messages::custom_emoji_reaction_id(emoji) {
+                    self.note_emoji(doc).await?
+                }
+            }
             // A newer backup observation can supersede a snapshot, and the
             // writer skips it under the account lock. A message deleted
             // meanwhile has nothing to show. Publish neither. A failed read

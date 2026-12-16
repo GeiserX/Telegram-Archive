@@ -122,7 +122,13 @@ impl<'a> Cycle<'a> {
             };
             let observed = now();
             match response {
-                Ok(updates) => store.refresh(chat, updates, observed).await?,
+                // A rejected write rolls back its own batch only. As in 9.x the
+                // other chats go on, and the next cycle retries this batch.
+                Ok(updates) => {
+                    if store.refresh(chat, updates, observed).await.is_err() {
+                        report.failed_batches += 1;
+                    }
+                }
                 Err(Error::Flood { seconds, .. }) => {
                     self.progress.partial.insert(chat, skip + index * 100);
                     self.floods += 1;

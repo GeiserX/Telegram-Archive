@@ -3,7 +3,7 @@
 //! a purge. A peer cache hit, direct lookup or missing history never can.
 use super::{Catalog, Dialog};
 use crate::Store;
-use std::{io, path::Path};
+use std::{collections::HashSet, io, path::Path};
 use ta_backup::Result;
 use ta_config::AccountScopedConfig;
 use ta_db::Database;
@@ -178,39 +178,45 @@ async fn cleanup(store: &Store, root: &Path, chat: i64, files: &[String]) -> Res
             let bare = if raw > OFFSET { raw - OFFSET } else { raw };
             vec![chat.to_string(), bare.to_string()]
         };
+        // One read per purge, as 9.x counts once per folder: the names that
+        // remaining rows still use in this folder under any alias.
+        let mut patterns = aliases.iter().map(|a| format!("%/{a}/%"));
+        macro_rules! surviving {
+            ($pool:expr) => {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT path FROM (
+                        SELECT '/' || replace(file_path, $1, '/') AS path FROM media
+                        UNION ALL SELECT '/' || replace(file_path, $1, '/') FROM media_versions
+                    ) AS files WHERE path LIKE $2 OR path LIKE $3 OR path LIKE $4",
+                )
+                .bind("\\")
+                .bind(patterns.next())
+                .bind(patterns.next())
+                .bind(patterns.next())
+                .fetch_all($pool)
+                .await?
+            };
+        }
+        let surviving = match &store.db {
+            Database::Sqlite(p) => surviving!(p),
+            Database::Postgres(p) => surviving!(p),
+        };
+        let used: HashSet<&str> = surviving
+            .iter()
+            .filter_map(|path| {
+                let (dir, name) = path.rsplit_once('/')?;
+                let parent = dir.rsplit('/').next()?;
+                aliases.iter().any(|a| a == parent).then_some(name)
+            })
+            .collect();
         for stored in files {
             let normal = stored.replace('\\', "/");
             let Some(name) = Path::new(&normal).file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let mut patterns = aliases.iter().map(|a| format!("%/{a}/{name}"));
-            // LIKE wildcards in a name can only keep more files, never fewer.
-            macro_rules! in_use {
-                ($pool:expr) => {
-                    sqlx::query_scalar::<_, bool>(
-                        "SELECT EXISTS(
-                            SELECT 1 FROM (
-                                SELECT file_path FROM media
-                                UNION ALL SELECT file_path FROM media_versions
-                            ) AS files WHERE ('/' || replace(file_path, $1, '/')) LIKE $2
-                                OR ('/' || replace(file_path, $1, '/')) LIKE $3
-                                OR ('/' || replace(file_path, $1, '/')) LIKE $4
-                        )",
-                    )
-                    .bind("\\")
-                    .bind(patterns.next())
-                    .bind(patterns.next())
-                    .bind(patterns.next())
-                    .fetch_one($pool)
-                    .await?
-                };
-            }
-            let used = match &store.db {
-                Database::Sqlite(p) => in_use!(p),
-                Database::Postgres(p) => in_use!(p),
-            };
             let path = folder.join(name);
-            if !used && fs::symlink_metadata(&path).await.is_ok_and(|m| !m.is_dir()) {
+            if !used.contains(name) && fs::symlink_metadata(&path).await.is_ok_and(|m| !m.is_dir())
+            {
                 fs::remove_file(path).await?;
             }
         }

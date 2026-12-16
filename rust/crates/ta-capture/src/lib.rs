@@ -677,7 +677,11 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             self.cdn.as_ref(),
         )
         .await
-        .map_err(|err| failed(&mut self.failure, err))?;
+        .map_err(|err| match err {
+            // An incomplete read keeps the writer's retry budget, as in 9.x.
+            ta_telegram::Error::Short => Error::ShortDownload,
+            err => failed(&mut self.failure, err),
+        })?;
         // Count completed transfers only. The writer checks again while hashing.
         let meta = tokio::fs::symlink_metadata(path).await?;
         if !meta.is_file() {
