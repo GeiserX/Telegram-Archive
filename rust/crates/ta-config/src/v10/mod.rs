@@ -144,6 +144,20 @@ impl Loaded {
         )
     }
 
+    /// Values an argument selects, such as the folders of `--data-dir`, win
+    /// over the process and the .env file. 9.x wrote them into the process
+    /// environment before it loaded the file.
+    pub fn from_arguments(
+        role: Role,
+        file: Option<&Path>,
+        arguments: impl IntoIterator<Item = (String, String)>,
+        database_only: bool,
+    ) -> Self {
+        let mut vars = Self::variables();
+        vars.extend(arguments);
+        Self::resolve(role, vars, file, Self::in_container(), database_only)
+    }
+
     fn variables() -> Values {
         std::env::vars_os()
             .filter_map(|(name, value)| {
