@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! An advisory marker on the archive mount identifies the database independently
+//! of the viewer's connection. Never use the marker to select a database.
+use crate::{Database, Error, HEAD, Result, schema::Session, settings::archive_url};
+use serde_json::{Value, json};
+use sqlx::{postgres::PgConnectOptions, sqlite::SqliteConnectOptions};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+};
+
+const MARKER: &str = ".telegram-archive-database.json";
+
+fn postgres(opts: &PgConnectOptions, name: &str, revision: &str) -> Value {
+    let host = opts
+        .get_socket()
+        .and_then(|s| s.to_str())
+        .unwrap_or_else(|| opts.get_host());
+    json!({"kind":"postgres","host":host,"port":opts.get_port(),"database":name,"revision":revision})
+}
+
+fn sqlite(file: &Path, revision: &str) -> Result<Value> {
+    let file = fs::canonicalize(file)
+        // A missing file can still have a parent reached through a symlink
+        // (for example /var on macOS). Keep that path comparable with the marker.
+        .or_else(|_| match (file.parent(), file.file_name()) {
+            (Some(dir), Some(name)) => fs::canonicalize(dir).map(|dir| dir.join(name)),
+            _ => std::path::absolute(file),
+        })
+        .or_else(|_| std::path::absolute(file))
+        .map_err(|_| Error::Open)?;
+    let file = file.to_str().ok_or(Error::InvalidUrl)?;
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(file)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| json!({"device":m.dev(),"inode":m.ino()}))
+    };
+    #[cfg(not(unix))]
+    let identity = Value::Null;
+    Ok(json!({"kind":"sqlite","file":file,"revision":revision,"identity":identity}))
+}
+
+// Identical absolute paths do not establish identity across container mounts.
+// Old markers and platforms without comparable file IDs remain advisory.
+fn same(saved: &Value, actual: &Value) -> Option<bool> {
+    if saved["kind"] != "sqlite" || actual["kind"] != "sqlite" {
+        return Some(saved == actual);
+    }
+    if saved["file"] != actual["file"] || saved["revision"] != actual["revision"] {
+        return Some(false);
+    }
+    let id = |value: &Value| {
+        Some((
+            value["identity"]["device"].as_u64()?,
+            value["identity"]["inode"].as_u64()?,
+        ))
+    };
+    Some(id(saved)? == id(actual)?)
+}
+
+fn read(root: &Path) -> Option<Value> {
+    let path = root.join(MARKER);
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(16385)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > 16384 {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    value["revision"].as_str()?;
+    match value["kind"].as_str()? {
+        "postgres" => {
+            value["database"].as_str()?;
+            value["host"].as_str()?;
+            value["port"].as_u64()?;
+        }
+        "sqlite" => {
+            value["file"].as_str()?;
+        }
+        _ => return None,
+    }
+    Some(value)
+}
+
+impl Database {
+    async fn location(&self) -> Result<Option<Value>> {
+        match self {
+            Self::Sqlite(pool) => {
+                let mut conn = pool.acquire().await?;
+                let file: String =
+                    sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name='main'")
+                        .fetch_one(&mut *conn)
+                        .await?;
+                if file.is_empty() {
+                    return Err(Error::InvalidUrl);
+                }
+                Session::Sqlite(&mut conn)
+                    .stamp()
+                    .await?
+                    .map(|rev| sqlite(Path::new(&file), &rev))
+                    .transpose()
+            }
+            Self::Postgres(pool) => {
+                let mut conn = pool.acquire().await?;
+                let name: String = sqlx::query_scalar("SELECT current_database()::text")
+                    .fetch_one(&mut *conn)
+                    .await?;
+                Ok(Session::Postgres(&mut conn)
+                    .stamp()
+                    .await?
+                    .map(|rev| postgres(&pool.connect_options(), &name, &rev)))
+            }
+        }
+    }
+
+    /// Publish only after the backup has opened and checked the archive.
+    pub async fn record_backup_database(&self, root: &Path) -> Result<()> {
+        let value = self.location().await?.ok_or(Error::Open)?;
+        #[cfg(unix)]
+        let readable = {
+            use std::os::unix::fs::PermissionsExt;
+            root.join(MARKER)
+                .symlink_metadata()
+                .is_ok_and(|m| m.permissions().mode() & 0o777 == 0o644)
+        };
+        #[cfg(not(unix))]
+        let readable = true;
+        if readable && read(root).as_ref() == Some(&value) {
+            return Ok(());
+        }
+        let mut staged = tempfile::NamedTempFile::new_in(root).map_err(|_| Error::Open)?;
+        staged
+            .write_all(value.to_string().as_bytes())
+            .map_err(|_| Error::Open)?;
+        // The marker contains no credentials. A separately run viewer may
+        // mount the archive read-only under another UID.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            staged
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o644))
+                .map_err(|_| Error::Open)?;
+        }
+        staged.as_file().sync_all().map_err(|_| Error::Open)?;
+        staged.persist(root.join(MARKER)).map_err(|_| Error::Open)?;
+        Ok(())
+    }
+
+    pub async fn backup_database_matches(&self, root: &Path) -> Result<Option<bool>> {
+        let Some(saved) = read(root) else {
+            return Ok(None);
+        };
+        let Some(actual) = self.location().await? else {
+            return Ok(Some(false));
+        };
+        Ok(same(&saved, &actual))
+    }
+
+    /// A configuration command only parses the target. Do not open a connection,
+    /// initialize SQLite or create a missing path.
+    pub fn configured_backup_matches(config: &ta_config::Config) -> Result<Option<bool>> {
+        let Some(saved) = read(&config.backup_path) else {
+            return Ok(None);
+        };
+        let url = archive_url(&config.database_path, |k| {
+            config.database_option(k).map(str::to_owned)
+        })?;
+        let (scheme, rest) = url.split_once(':').ok_or(Error::InvalidUrl)?;
+        let expected = if matches!(scheme, "sqlite" | "sqlite+aiosqlite") {
+            let target = rest
+                .strip_prefix("///")
+                .or_else(|| rest.strip_prefix("//"))
+                .unwrap_or(rest);
+            let opts = target
+                .parse::<SqliteConnectOptions>()
+                .map_err(|_| Error::InvalidUrl)?;
+            sqlite(opts.get_filename(), HEAD)?
+        } else {
+            let opts = crate::postgres_options(&url)?;
+            let Some(name) = opts.get_database() else {
+                return Ok(None);
+            };
+            postgres(&opts, name, HEAD)
+        };
+        Ok(same(&saved, &expected))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn matching_sqlite_paths_need_file_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("archive.db");
+        fs::write(&file, b"first").unwrap();
+        let original = sqlite(&file, HEAD).unwrap();
+        let mut legacy = original.clone();
+        legacy.as_object_mut().unwrap().remove("identity");
+        assert_eq!(same(&legacy, &original), None);
+        fs::rename(&file, dir.path().join("other")).unwrap();
+        assert_eq!(same(&original, &sqlite(&file, HEAD).unwrap()), None);
+        fs::write(&file, b"second").unwrap();
+        let other = sqlite(&file, HEAD).unwrap();
+        assert_eq!(
+            same(&original, &other),
+            if cfg!(unix) { Some(false) } else { None }
+        );
+        assert_eq!(
+            same(&other, &other),
+            if cfg!(unix) { Some(true) } else { None }
+        );
+        assert_eq!(same(&original, &sqlite(&file, "043").unwrap()), Some(false));
+    }
+
+    #[tokio::test]
+    async fn copying_an_archive_changes_its_location_without_changing_its_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("original.db");
+        let copy = dir.path().join("copy.db");
+        let db = Database::connect(&format!("sqlite:///{}", source.display()))
+            .await
+            .unwrap();
+        db.migrate().await.unwrap();
+        assert_eq!(db.backup_database_matches(dir.path()).await.unwrap(), None);
+        db.record_backup_database(dir.path()).await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let marker = dir.path().join(MARKER);
+            assert_eq!(
+                marker.metadata().unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+            fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+            db.record_backup_database(dir.path()).await.unwrap();
+            assert_eq!(
+                marker.metadata().unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
+        db.record_backup_database(dir.path()).await.unwrap();
+        let empty = Database::connect(&format!(
+            "sqlite:///{}",
+            dir.path().join("empty.db").display()
+        ))
+        .await
+        .unwrap();
+        empty.initialize_viewer().await.unwrap();
+        assert_eq!(
+            empty.backup_database_matches(dir.path()).await.unwrap(),
+            Some(false)
+        );
+        assert!(empty.record_backup_database(dir.path()).await.is_err());
+        empty.close().await;
+        assert_eq!(
+            db.backup_database_matches(dir.path()).await.unwrap(),
+            cfg!(unix).then_some(true)
+        );
+        db.close().await;
+        std::fs::copy(source, &copy).unwrap();
+        let second = Database::connect(&format!("sqlite:///{}", copy.display()))
+            .await
+            .unwrap();
+        assert_eq!(
+            second.backup_database_matches(dir.path()).await.unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            second.backup_database_matches(dir.path()).await.unwrap(),
+            Some(false)
+        );
+        second.record_backup_database(dir.path()).await.unwrap();
+        assert_eq!(
+            second.backup_database_matches(dir.path()).await.unwrap(),
+            cfg!(unix).then_some(true)
+        );
+    }
+
+    #[test]
+    fn offline_check_never_opens_the_target_or_publishes_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "postgresql://synthetic:private@db.invalid:5432/demo";
+        let opts = crate::postgres_options(url).unwrap();
+        let identity = postgres(&opts, "demo", HEAD);
+        assert!(!identity.to_string().contains("private"));
+        assert!(!identity.to_string().contains("synthetic"));
+        let cfg = |url: &str| {
+            ta_config::Config::from_map([
+                ("BACKUP_PATH", dir.path().to_str().unwrap()),
+                ("DATABASE_URL", url),
+            ])
+            .unwrap()
+        };
+        assert_eq!(
+            Database::configured_backup_matches(&cfg(url)).unwrap(),
+            None
+        );
+        let file = dir.path().join(MARKER);
+        fs::write(&file, "{}").unwrap();
+        assert_eq!(
+            Database::configured_backup_matches(&cfg(url)).unwrap(),
+            None
+        );
+        fs::write(&file, identity.to_string()).unwrap();
+        assert_eq!(
+            Database::configured_backup_matches(&cfg(url)).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            Database::configured_backup_matches(&cfg("postgresql://db.invalid/different")).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            Database::configured_backup_matches(&cfg("sqlite:///unused.db")).unwrap(),
+            Some(false)
+        );
+        assert_eq!(fs::read_to_string(file).unwrap(), identity.to_string());
+    }
+}

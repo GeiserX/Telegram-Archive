@@ -1,0 +1,1 @@
+- Generate the same thumbnail and video poster bytes for the viewer and HTML exports.

@@ -23,6 +23,7 @@ sha2 = "0.10"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "chrono", "derive"] }
 ta-db = { path = "../ta-db" }
 ta-scope = { path = "../ta-scope" }
+ta-viewer-shape = { path = "../ta-viewer-shape" }
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 url = "2"

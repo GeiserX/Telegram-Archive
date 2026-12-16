@@ -462,9 +462,15 @@ async fn a_viewer_named_like_a_share_link_loses_push_until_the_link_is_gone() {
 async fn exact_token_and_session_revocation() {
     let (app, pool) = fixture().await;
     sqlx::raw_sql("INSERT INTO viewer_tokens(id,label,token_hash,token_salt,created_by,allowed_chat_ids,allowed_accounts)
-       VALUES (1,'shared','a','x','operator','[]','[1]'),(2,'shared','b','x','operator','[]','[2]');
-       INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
-       VALUES ('mock','token:shared','token',1,unixepoch(),unixepoch());").execute(&pool).await.unwrap();
+       VALUES (1,'shared','a','x','operator','[]','[1]'),(2,'shared','b','x','operator','[]','[2]');").execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+       VALUES ($1,'token:shared','token',1,unixepoch(),unixepoch());",
+    )
+    .bind(ta_scope::viewer_session_id("mock"))
+    .execute(&pool)
+    .await
+    .unwrap();
     let mut headers = HeaderMap::new();
     headers.insert("cookie", "x=1; viewer_auth=mock".parse().unwrap());
     let identity = access::Identity::new(
@@ -913,6 +919,9 @@ async fn socket_protocol_origin_limits_and_live_revocation() {
         serde_json::from_str(receive(&mut ws).await.into_text().unwrap().as_str()).unwrap();
     assert_eq!(event["type"], "new_message");
     assert_eq!(event["message"]["media"]["no_download"], true);
+    // v10 shape: a flag is a boolean and the SQLite timestamp gains a Z.
+    assert_eq!(event["message"]["is_outgoing"], false);
+    assert!(event["message"]["date"].as_str().unwrap().ends_with('Z'));
     sqlx::raw_sql("UPDATE viewer_accounts SET is_active=0; UPDATE messages SET text='withheld';")
         .execute(&pool)
         .await

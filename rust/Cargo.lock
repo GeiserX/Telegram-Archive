@@ -4437,6 +4437,7 @@ dependencies = [
  "ta-schedule",
  "ta-telegram",
  "ta-thumbnails",
+ "ta-viewer",
  "ta-viewer-stats",
  "tempfile",
  "tokio",
@@ -4695,6 +4696,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "ta-config",
  "ta-db",
  "tempfile",
  "tokio",
@@ -4733,6 +4735,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "ta-config",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -4741,7 +4744,9 @@ dependencies = [
 name = "ta-scope"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -4811,6 +4816,39 @@ dependencies = [
  "tokio",
  "tokio-util",
  "wiremock",
+]
+
+[[package]]
+name = "ta-viewer"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "axum",
+ "futures-core",
+ "httpdate",
+ "md5",
+ "mime_guess",
+ "rand 0.10.5",
+ "serde_json",
+ "sqlx",
+ "ta-clock",
+ "ta-config",
+ "ta-db",
+ "ta-viewer-access",
+ "ta-viewer-admin",
+ "ta-viewer-chats",
+ "ta-viewer-events",
+ "ta-viewer-export",
+ "ta-viewer-media",
+ "ta-viewer-messages",
+ "ta-viewer-search",
+ "ta-viewer-shape",
+ "ta-viewer-stats",
+ "ta-viewer-transcripts",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tower-http",
 ]
 
 [[package]]
@@ -4896,6 +4934,7 @@ dependencies = [
  "ta-scope",
  "ta-viewer-access",
  "ta-viewer-admin",
+ "ta-viewer-shape",
  "tokio",
  "tokio-stream",
  "tokio-tungstenite",
@@ -4910,7 +4949,6 @@ dependencies = [
  "async-stream",
  "axum",
  "chrono",
- "image",
  "jiff 0.2.46",
  "percent-encoding",
  "serde_json",
@@ -4919,6 +4957,7 @@ dependencies = [
  "ta-db",
  "ta-export",
  "ta-scope",
+ "ta-thumbnails",
  "tempfile",
  "tokio",
  "tower",
@@ -4946,6 +4985,7 @@ dependencies = [
  "ta-db",
  "ta-export",
  "ta-scope",
+ "ta-thumbnails",
  "tempfile",
  "tokio",
  "tower",
@@ -4984,6 +5024,20 @@ dependencies = [
  "ta-scope",
  "ta-search",
  "tempfile",
+ "tokio",
+ "tower",
+]
+
+[[package]]
+name = "ta-viewer-shape"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "chrono-tz",
+ "futures-util",
+ "serde_json",
+ "ta-clock",
  "tokio",
  "tower",
 ]
@@ -5312,10 +5366,12 @@ dependencies = [
  "futures-util",
  "http",
  "http-body",
+ "http-body-util",
  "pin-project-lite",
  "tower",
  "tower-layer",
  "tower-service",
+ "tracing",
  "url",
 ]
 

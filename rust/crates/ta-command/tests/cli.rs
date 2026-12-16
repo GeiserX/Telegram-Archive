@@ -21,6 +21,13 @@ impl Recorder {
 }
 
 impl Handlers for Recorder {
+    async fn migration_status(&mut self, env: &Environment) -> HandlerResult<String> {
+        self.record(format!(
+            "migration-status {}",
+            env.get("DATABASE_PATH").unwrap_or("default")
+        ))?;
+        Ok("Database schema revision: 001".into())
+    }
     async fn migrate(&mut self, env: &Environment) -> HandlerResult {
         self.record(format!(
             "migrate {}",
@@ -1199,4 +1206,15 @@ fn invalid_api_id_gives_guidance_without_echoing_input() {
         "Stats failed: TELEGRAM_API_ID must be the numeric API ID from https://my.telegram.org/apps (it looks like a placeholder or typo is still in place)\n"
     );
     assert!(f.handler.calls.is_empty());
+}
+
+#[test]
+fn migrate_status_reports_the_stamp_without_migrating() {
+    let mut f = Fixture::new(&[]);
+    let (out, _) = f.expect(BIN, &["migrate", "--status"], 0);
+    assert_eq!(out, "Database schema revision: 001\n");
+    assert_eq!(f.handler.calls, ["migration-status default"]);
+    f.handler.calls.clear();
+    f.expect(BIN, &["migrate"], 0);
+    assert_eq!(f.handler.calls, ["migrate default"]);
 }

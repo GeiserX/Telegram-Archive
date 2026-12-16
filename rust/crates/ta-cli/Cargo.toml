@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 ta-say = { path = "../ta-say" }
+ta-viewer = { path = "../ta-viewer" }
 ta-assets = { path = "../ta-assets" }
 async-trait = "0.1"
 chrono = "0.4"

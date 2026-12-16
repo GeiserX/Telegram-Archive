@@ -128,13 +128,13 @@ pub(crate) fn parse_accounts(
                     format!("telegram_backup_account{index}")
                 }
             });
-        if !crate::ends_in_file_name(&session_name) {
-            return Err(ConfigError::invalid(name("SESSION_NAME"), crate::FILE_NAME));
+        if let Some(problem) = crate::session_name_problem(dir, &session_name) {
+            return Err(ConfigError::invalid(name("SESSION_NAME"), problem));
         }
         // Telethon reads `x` and `x.session` as one file, and the native
         // store drops the suffix the same way, so they are one session.
         // The same rule as ta-telegram's `telethon::store_dir`.
-        let mut store = dir.join(&session_name);
+        let mut store = crate::session_join(dir, &session_name);
         if let Some(name) = store.file_name().and_then(|name| name.to_str()) {
             store = match name.strip_suffix(".session") {
                 Some(base) if base.chars().all(|c| c == '.') => {
@@ -148,7 +148,7 @@ pub(crate) fn parse_accounts(
         // 9.x keeps `<name>.session`, `.session.authenticated` and
         // `.session.bak` beside each account. Another account's store must
         // not sit on one of them.
-        let configured = crate::absolute(dir.join(&session_name))?;
+        let configured = crate::absolute(crate::session_join(dir, &session_name))?;
         let mut legacy = [".session", ".session.authenticated", ".session.bak"].map(|suffix| {
             let mut path = configured.clone().into_os_string();
             path.push(suffix);
@@ -199,14 +199,14 @@ pub(crate) fn parse_accounts(
                         format!("account{index}")
                     }
                 }),
-            session_path: dir.join(&session_name),
+            session_path: crate::session_join(dir, &session_name),
             session_name,
             filters: AccountFilters::default(),
         });
     }
     if !indexed {
-        if !crate::ends_in_file_name(&legacy.session_name) {
-            return Err(ConfigError::invalid("SESSION_NAME", crate::FILE_NAME));
+        if let Some(problem) = crate::session_name_problem(dir, &legacy.session_name) {
+            return Err(ConfigError::invalid("SESSION_NAME", problem));
         }
         accounts.push(legacy.clone());
     }

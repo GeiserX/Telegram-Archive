@@ -162,7 +162,7 @@ ignored invalid line
         // cannot read the developer's dotenv file. Exercise module discovery
         // from an unrelated working directory and the standalone fallback.
         let executable = root.path().join("synthetic-config-test");
-        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        copy_outside_this_process(&std::env::current_exe().unwrap(), &executable);
         if scenario == "valid" {
             let module = root.path().join("telegram_archive");
             fs::create_dir(&module).unwrap();
@@ -385,5 +385,67 @@ fn python_decimal_digits_in_numbers_and_chat_ids() {
     assert_eq!(config.viewer.display_chat_ids, Ids::from([-7, 9]));
     for invalid in ["１__２", "_١", "1²", "⒑", "１_"] {
         assert!(Config::from_map([("BATCH_SIZE", invalid)]).is_err());
+    }
+}
+
+// Python's os.path.join keeps a same-drive folder for `C:work`; Path::join
+// would drop it. The string rule itself is tested on every platform.
+#[cfg(windows)]
+#[test]
+fn drive_relative_session_name_stays_in_the_session_folder() {
+    let session = Path::new(r"C:\data\session\work");
+    let c = Config::from_map([
+        ("SESSION_DIR", r"C:\data\session"),
+        ("SESSION_NAME", "C:work"),
+    ])
+    .unwrap();
+    assert_eq!(c.session_path, session);
+    assert_eq!(c.accounts[0].session_path, session);
+    let c = Config::from_map([
+        ("SESSION_DIR", r"C:\data\session"),
+        ("TG_ACCOUNT_1_API_ID", "1"),
+        ("TG_ACCOUNT_1_API_HASH", "hash"),
+        ("TG_ACCOUNT_1_PHONE_NUMBER", "phone"),
+        ("TG_ACCOUNT_1_SESSION_NAME", "C:work"),
+    ])
+    .unwrap();
+    assert_eq!(c.accounts[0].session_path, session);
+}
+
+// The reviewer's drive-relative names, through the real Windows join.
+#[cfg(windows)]
+#[test]
+fn drive_relative_session_names_cannot_reach_the_lock_or_the_folder() {
+    for name in [
+        "C:.tg-archive.lock",
+        "C:.tg-archive.lock.session",
+        "c:.TG-Archive.LOCK",
+        "C:",
+        "C:.",
+        "C:..",
+    ] {
+        let env = [("SESSION_DIR", r"C:\data\session"), ("SESSION_NAME", name)];
+        assert!(Config::from_map(env).is_err(), "{name}");
+        let env = [
+            ("SESSION_DIR", r"C:\data\session"),
+            ("TG_ACCOUNT_1_API_ID", "1"),
+            ("TG_ACCOUNT_1_API_HASH", "hash"),
+            ("TG_ACCOUNT_1_PHONE_NUMBER", "phone"),
+            ("TG_ACCOUNT_1_SESSION_NAME", name),
+        ];
+        assert!(Config::from_map(env).is_err(), "{name}");
+    }
+}
+
+/// Copy an executable without ever holding a write descriptor on it here.
+/// A child forked by another test thread could inherit that descriptor, and
+/// running the copy would then fail with "Text file busy". `cp` holds it in
+/// its own process instead, and closes it before it exits.
+fn copy_outside_this_process(from: &Path, to: &Path) {
+    if cfg!(unix) {
+        let status = Command::new("cp").arg(from).arg(to).status().unwrap();
+        assert!(status.success(), "cp exited with {status}");
+    } else {
+        fs::copy(from, to).unwrap();
     }
 }

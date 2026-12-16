@@ -105,6 +105,7 @@ pub(super) enum Login<'a> {
 // Keep the final credential check and the grant snapshot in the same
 // transaction as the session insert. No connection is held while hashing.
 pub(super) async fn issue(db: &Database, key: &str, login: Login<'_>) -> Result<Identity, Failure> {
+    let key = ta_scope::viewer_session_id(key);
     macro_rules! insert {
         ($tx:ident, $row_lock:literal, $lock:ident) => {{
             let (user, source) = match login {
@@ -161,7 +162,7 @@ pub(super) async fn issue(db: &Database, key: &str, login: Login<'_>) -> Result<
                 (token,username,role,allowed_chat_ids,allowed_accounts,allowed_chat_refs,
                  no_download,source_token_id,created_at,last_accessed)
                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9)")
-                .bind(key).bind(&user.username).bind(user.role).bind(restricted.then_some("[]"))
+                .bind(&key).bind(&user.username).bind(user.role).bind(restricted.then_some("[]"))
                 .bind(&user.accounts).bind(&user.refs).bind(i32::from(user.no_download))
                 .bind(source).bind(timestamp).execute(&mut *$tx).await?;
             // Keep the new session and the newest nine others, as Python
@@ -218,6 +219,7 @@ pub(super) async fn session(
 ) -> Result<Identity, Failure> {
     // The session is the grant snapshot. Expiry of a share link prevents
     // further exchanges only. Explicit revocation ends its sessions too.
+    let stored_key = ta_scope::viewer_session_id(key);
     let row: Option<Stored> = on_pool!(
         db,
         pool,
@@ -229,7 +231,7 @@ pub(super) async fn session(
          OR (role='token' AND EXISTS
            (SELECT 1 FROM viewer_tokens t WHERE t.id=s.source_token_id AND t.is_revoked=0)))"
         )
-        .bind(key)
+        .bind(&stored_key)
         .fetch_optional(pool)
         .await
     )?;
@@ -264,7 +266,7 @@ pub(super) async fn session(
             pool,
             sqlx::query("UPDATE viewer_sessions SET last_accessed=$1 WHERE token=$2")
                 .bind(timestamp)
-                .bind(key)
+                .bind(&stored_key)
                 .execute(pool)
                 .await?
                 .rows_affected()
@@ -281,7 +283,7 @@ pub(super) async fn remove(db: &Database, key: &str) -> Result<Option<(String, S
         db,
         pool,
         sqlx::query_as("DELETE FROM viewer_sessions WHERE token=$1 RETURNING username,role")
-            .bind(key)
+            .bind(ta_scope::viewer_session_id(key))
             .fetch_optional(pool)
             .await
     )
@@ -294,7 +296,7 @@ pub async fn end_session(db: &Database, key: &str) -> Result<Option<(String, Str
         let mut tx = pool.begin().await?;
         let row: Option<(String, String)> =
             sqlx::query_as("DELETE FROM viewer_sessions WHERE token=$1 RETURNING username,role")
-                .bind(key)
+                .bind(ta_scope::viewer_session_id(key))
                 .fetch_optional(&mut *tx)
                 .await?;
         if let Some((name, _)) = &row {
@@ -318,7 +320,7 @@ pub(super) async fn end_all(
         let ended: Vec<(String, String)> = sqlx::query_as(
             "DELETE FROM viewer_sessions WHERE CAST($1 AS TEXT) IS NULL OR token<>$1 RETURNING token,username",
         )
-        .bind(keep)
+        .bind(keep.map(ta_scope::viewer_session_id))
         .fetch_all(&mut *tx)
         .await?;
         // Every session ends, the configured master's too, so the channels
@@ -428,4 +430,44 @@ pub async fn revoke_share(db: &Database, source_id: i32) -> ta_db::Result<()> {
         tx.commit().await?;
     });
     Ok(())
+}
+
+/// Convert pre-v10 viewer rows in one transaction before serving requests.
+/// Older installations may add more rows after a rollback, so inspect the
+/// values on every startup instead of writing a schema or completion marker.
+pub async fn protect_sessions(db: &Database) -> Result<u64, Error> {
+    macro_rules! convert {
+        ($tx:ident) => {{
+            let mut changed = 0;
+            loop {
+                let rows: Vec<String> = sqlx::query_scalar(
+                    "SELECT token FROM viewer_sessions WHERE substr(token,1,7)<>'sha256:' ORDER BY token LIMIT 128"
+                ).fetch_all(&mut *$tx).await?;
+                if rows.is_empty() {break;}
+                for value in rows {
+                    let result = sqlx::query("UPDATE viewer_sessions SET token=$1 WHERE token=$2")
+                        .bind(ta_scope::viewer_session_id(&value))
+                        .bind(value)
+                        .execute(&mut *$tx).await?;
+                    if result.rows_affected()!=1 {return Err(Error::RowNotFound);}
+                    changed+=1;
+                }
+            }
+            $tx.commit().await?;
+            Ok(changed)
+        }};
+    }
+    match db {
+        Database::Sqlite(pool) => {
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+            convert!(tx)
+        }
+        Database::Postgres(pool) => {
+            let mut tx = pool.begin().await?;
+            sqlx::query("LOCK TABLE viewer_sessions IN SHARE ROW EXCLUSIVE MODE")
+                .execute(&mut *tx)
+                .await?;
+            convert!(tx)
+        }
+    }
 }

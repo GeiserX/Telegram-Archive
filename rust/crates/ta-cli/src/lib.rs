@@ -24,6 +24,16 @@ use ta_schedule::{runtime::DEFAULT_HEARTBEAT_FILE, status::heartbeat_file_fresh}
 struct Commands;
 
 impl Handlers for Commands {
+    async fn migration_status(&mut self, env: &Environment) -> HandlerResult<String> {
+        let url = Target::resolve(env)?.database_url().map_err(db_error)?;
+        let stamp = ta_db::read_stamp(&url).await.map_err(db_error)?;
+        Ok(match stamp {
+            Some(current) if current == ta_db::HEAD => format!("{current} (head)"),
+            Some(current) => current,
+            None => "unstamped".to_owned(),
+        })
+    }
+
     async fn migrate(&mut self, env: &Environment) -> HandlerResult {
         with_db(env, async |db| db.migrate().await.map_err(db_error)).await
     }
@@ -221,21 +231,24 @@ fn check_health(env: &Environment, args: &[OsString]) -> u8 {
     u8::from(!heartbeat_file_fresh(heartbeat(env), Utc::now(), age))
 }
 
+/// Recognize a legacy command after the same leading options in both
+/// the configuration loader and the command dispatcher.
+pub fn is_command_prefix(prefix: &[OsString]) -> bool {
+    let prefix = prefix
+        .strip_suffix(&[OsString::from("--")])
+        .unwrap_or(prefix);
+    ta_command::parse(prefix).is_ok_and(|cli| cli.command.is_none())
+}
+
 /// Execute the native command selected by this process's argument vector.
-pub async fn run() -> ExitCode {
-    let mut env = Environment::process();
-    let mut args: Vec<_> = env::args_os().skip(1).collect();
+pub async fn run(mut env: Environment, mut args: Vec<OsString>) -> ExitCode {
     // Validate the prefix with the real parser, without applying --data-dir
     // or loading dotenv for a probe. An alias can itself be an option value.
     for i in 0..args.len() {
         let Some(name @ ("check-health" | "run" | "scheduler")) = args[i].to_str() else {
             continue;
         };
-        let prefix = &args[..i];
-        let prefix = prefix
-            .strip_suffix(&[OsString::from("--")])
-            .unwrap_or(prefix);
-        if !ta_command::parse(prefix).is_ok_and(|cli| cli.command.is_none()) {
+        if !is_command_prefix(&args[..i]) {
             continue;
         }
         if name == "check-health" {

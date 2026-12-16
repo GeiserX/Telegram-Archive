@@ -57,6 +57,21 @@ jobs:
               grep -Ex "Handoff starting with $first $backend replay, [0-9]+ checkpoints, 0 different, 0 skipped" "$RUNNER_TEMP/replay.log"
             done
           done
+      - name: Install media encoders
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ffmpeg
+      - name: Compare rendered thumbnails and exports
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked --bin generate-dummy-db
+          cargo build --manifest-path rust/Cargo.toml --locked -p ta-viewer --features parity-clock --bin telegram-archive-viewer
+          work=$(mktemp -d)
+          trap 'rm -r -- "$work"' EXIT
+          rust/target/debug/generate-dummy-db --data-dir "$work/sample"
+          uv run --no-sync python scripts/generate_dummy_db.py --data-dir "$work/reference"
+          uv run --no-sync python -m rust.parity.rendered --binary rust/target/debug/telegram-archive-viewer --demo "$work/reference" --demo "$work/sample"
+          uv run --no-sync python -m rust.parity.rendered.planted --demo "$work/reference"
+          uv run --no-sync python -m rust.parity.rendered.planted --demo "$work/sample"
       - name: Replay live updates through both production listeners
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked -p ta-listener --example listener-replay
@@ -66,3 +81,10 @@ jobs:
           cargo build --manifest-path rust/Cargo.toml --locked --bin telegram-archive
           uv run --no-sync python -m rust.parity.commands --candidate rust/target/debug/telegram-archive
           uv run --no-sync python -m rust.parity.transfer --candidate rust/target/debug/telegram-archive
+      - name: Verify settings and database identity without modifying an archive
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked --bin telegram-archive
+          export TA_UPGRADE_ENTRYPOINTS="$PWD/rust/docker"
+          export TA_UPGRADE_CLI="$PWD/rust/target/debug/telegram-archive"
+          bash rust/ci/check-revision.sh "$TA_UPGRADE_CLI"
+          uv run --no-sync python -m unittest -v rust.parity.upgrade.test_v10_config

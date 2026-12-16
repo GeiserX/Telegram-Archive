@@ -213,7 +213,11 @@ async fn dispatch(
 ) -> HandlerResult {
     // Startup has resolved the final --data-dir and loaded dotenv. Migrate
     // this same target before any DB access, including the early cursor reset.
-    let explicit = matches!(cmd, Command::Migrate);
+    if matches!(cmd, Command::Migrate { status: true }) {
+        writeln!(out, "{}", handlers.migration_status(env).await?)?;
+        return Ok(());
+    }
+    let explicit = matches!(cmd, Command::Migrate { .. });
     if explicit
         || (env.get("TA_CONTAINER_MIGRATE") == Some("1")
             && !matches!(cmd, Command::Auth { .. } | Command::Config))
@@ -364,7 +368,7 @@ async fn dispatch(
             }
             handlers.export_chat(ctx, args, window, html).await
         }
-        Command::Migrate => unreachable!("handled before configuration"),
+        Command::Migrate { .. } => unreachable!("handled before configuration"),
         Command::BackfillTopics { .. } => unreachable!("handled before this match"),
     }
 }

@@ -138,6 +138,17 @@ pub async fn backfill_topics(ctx: Context<'_>, chat_id: i64) -> HandlerResult<bo
 async fn sweep_accounts(ctx: Context<'_>, topic: Option<i64>) -> HandlerResult<bool> {
     with_db(ctx.env, async |db| {
         check_schema(db).await?;
+        if topic.is_none()
+            && db
+                .record_backup_database(&ctx.config.backup_path)
+                .await
+                .is_err()
+        {
+            writeln!(
+                ctx.err,
+                "warning: Cannot record the backup database identity for the viewer."
+            )?;
+        }
         let live = Live {
             db,
             cfg: ctx.config,
@@ -337,6 +348,16 @@ pub async fn schedule(ctx: Context<'_>) -> HandlerResult {
     };
     with_db(ctx.env, async |db| {
         check_schema(db).await?;
+        if db
+            .record_backup_database(&ctx.config.backup_path)
+            .await
+            .is_err()
+        {
+            writeln!(
+                ctx.err,
+                "warning: Cannot record the backup database identity for the viewer."
+            )?;
+        }
         let jobs = Jobs {
             db,
             cfg: Arc::new(cfg.clone()),
@@ -807,6 +828,16 @@ pub async fn standalone(ctx: Context<'_>) -> HandlerResult {
     };
     with_db(ctx.env, async |db| {
         check_schema(db).await?;
+        if db
+            .record_backup_database(&ctx.config.backup_path)
+            .await
+            .is_err()
+        {
+            writeln!(
+                ctx.err,
+                "warning: Cannot record the backup database identity for the viewer."
+            )?;
+        }
         let jobs = Jobs {
             db,
             env: ctx.env,
