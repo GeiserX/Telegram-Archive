@@ -268,7 +268,9 @@ async fn sweep_held<S: Sweeps>(
         // and the chat is known may the run move media files.
         sweeps.maintain(err).await?;
     }
-    let mut failed = false;
+    // As 9.14.2's run_backup: with several accounts the run fails only when
+    // every account failed. Each failure is still reported by its index.
+    let mut failed = 0;
     for (n, &i) in indexes.iter().enumerate() {
         let client = match held.get_mut(n).and_then(Option::take) {
             Some(client) => client,
@@ -279,15 +281,16 @@ async fn sweep_held<S: Sweeps>(
                         err,
                         "Account {i}: could not resume an authorized Telegram account."
                     )?;
-                    failed = true;
+                    failed += 1;
                     continue;
                 }
             },
         };
         let result = sweeps.sweep(&client, i).await;
+        let mut account_failed = false;
         if sweeps.shutdown(client).await.is_err() {
             writeln!(err, "Account {i}: shutdown failed.")?;
-            failed = true;
+            account_failed = true;
         }
         match result {
             Ok(r) => {
@@ -302,11 +305,12 @@ async fn sweep_held<S: Sweeps>(
             }
             Err(e) => {
                 writeln!(err, "Account {i}: backup failed: {e}.")?;
-                failed = true;
+                account_failed = true;
             }
         }
+        failed += usize::from(account_failed);
     }
-    if failed {
+    if failed > 0 && failed == indexes.len() {
         Err(Failure::Reported)
     } else {
         Ok(true)
