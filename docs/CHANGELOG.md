@@ -405,14 +405,14 @@ The viewer looks like Telegram. It follows the system light or dark setting by d
 
 ## [8.17.0] - 2026-09-29
 
-Telegram Archive is on PyPI, transcription works with any provider, and the documentation moved to [its own site](https://geiserx.github.io/Telegram-Archive/). Upgrading runs migration 033 automatically. Docker deployments need no changes, and the old `python -m src` name keeps working.
+Telegram Archive is on PyPI, transcription works with any provider, and the documentation moved to [its own site](https://geiserx.github.io/Archive-TG/). Upgrading runs migration 033 automatically. Docker deployments need no changes, and the old `python -m src` name keeps working.
 
 ### Added
 - **Install with pip.** `pip install telegram-archive` gives the `telegram-archive` command and `python -m telegram_archive`. The templates, static files and every database migration ship inside the package. ([#492](https://github.com/GeiserX/Telegram-Archive/issues/492))
 - **`telegram-archive migrate`** runs `alembic upgrade head` to create or upgrade the database schema. It is meant for pip installs and fresh databases. Run it before the first backup and after each upgrade. The Docker image still migrates on start and still detects older schemas.
 - **A small Python API.** `from telegram_archive import Config, TelegramBackup, run_backup`, then `asyncio.run(run_backup(Config()))` runs one backup of every configured account. The names load lazily, so the viewer image, which has no telethon, can still import the package.
 - **Transcription with any provider.** `TRANSCRIPTION_PROVIDER` picks akou, any OpenAI-compatible endpoint, Deepgram, AssemblyAI or ElevenLabs. The default, `auto`, behaves as before. `TRANSCRIPTION_MODEL` replaces the fixed `whisper-1` model name, and `TRANSCRIPTION_HOTWORDS` now fills the prompt field. ([#489](https://github.com/GeiserX/Telegram-Archive/pull/489))
-- **A documentation site** at [geiserx.github.io/Telegram-Archive](https://geiserx.github.io/Telegram-Archive/), written from the code: every setting with its default, every command, the viewer, upgrading and troubleshooting. The README is now a short overview. ([#494](https://github.com/GeiserX/Telegram-Archive/pull/494), [#495](https://github.com/GeiserX/Telegram-Archive/pull/495))
+- **A documentation site** at [geiserx.github.io/Archive-TG](https://geiserx.github.io/Archive-TG/), written from the code: every setting with its default, every command, the viewer, upgrading and troubleshooting. The README is now a short overview. ([#494](https://github.com/GeiserX/Telegram-Archive/pull/494), [#495](https://github.com/GeiserX/Telegram-Archive/pull/495))
 - **PyPI publishing.** Each release tag builds the package, checks that the tag matches the version, and uploads it with PyPI trusted publishing. A new Package check builds and installs the wheel on every pull request.
 
 ### Changed
