@@ -52,6 +52,21 @@ const OWNERS: &[(&str, &str, &str)] = &[
         "prune",
         "removes a dead endpoint, matching the whole row delivery chose through push_owner",
     ),
+    (
+        "ta-viewer-events/src/clean_stop.rs",
+        "tables",
+        "reads every row into the digest a clean stop stores",
+    ),
+    (
+        "ta-viewer-events/src/clean_stop.rs",
+        "lock",
+        "keeps other writers out while the digest is read or compared",
+    ),
+    (
+        "ta-viewer-events/src/clean_stop.rs",
+        "settle",
+        "clears every channel at a start unless the digest from a clean stop still matches",
+    ),
 ];
 
 /// Files that name the table for generic row or schema work, never an
