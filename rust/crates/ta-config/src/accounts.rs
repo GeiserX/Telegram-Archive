@@ -54,12 +54,13 @@ impl AccountScopedConfig<'_> {
 
 type Fields<'a> = BTreeMap<&'a str, &'a str>;
 
-pub(crate) fn parse_accounts(
-    env: &Env,
-    legacy: &AccountConfig,
-    dir: &Path,
-) -> Result<(Vec<AccountConfig>, bool)> {
-    const REQUIRED: [&str; 3] = ["API_ID", "API_HASH", "PHONE_NUMBER"];
+const REQUIRED: [&str; 3] = ["API_ID", "API_HASH", "PHONE_NUMBER"];
+
+/// Each declared account's settings and each account's filter overrides,
+/// by the number as written.
+type Settings<'a> = (BTreeMap<usize, Fields<'a>>, BTreeMap<usize, Fields<'a>>);
+
+fn settings(env: &Env) -> Result<Settings<'_>> {
     let mut declared = BTreeMap::<usize, Fields>::new();
     let mut overrides = BTreeMap::<usize, Fields>::new();
     for (key, value) in &env.0 {
@@ -84,6 +85,108 @@ pub(crate) fn parse_accounts(
             fields.entry(index).or_default().insert(suffix, value);
         }
     }
+    Ok((declared, overrides))
+}
+
+/// An account's SESSION_NAME, or the name 9.x gives it by default.
+fn account_session_name(index: usize, fields: &Fields, legacy: &str) -> String {
+    fields
+        .get("SESSION_NAME")
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            if index == 1 {
+                legacy.to_owned()
+            } else {
+                format!("telegram_backup_account{index}")
+            }
+        })
+}
+
+/// Every file one account's session uses: the native store, and the 9.x
+/// files beside it with their write-ahead logs.
+pub(crate) struct SessionFiles {
+    store: PathBuf,
+    legacy: Vec<PathBuf>,
+}
+
+impl SessionFiles {
+    fn new(dir: &Path, session_name: &str) -> Result<Self> {
+        // Telethon reads `x` and `x.session` as one file, and the native
+        // store drops the suffix the same way, so they are one session.
+        // The same rule as ta-telegram's `telethon::store_dir`.
+        let mut store = crate::session_join(dir, session_name);
+        if let Some(name) = store.file_name().and_then(|name| name.to_str()) {
+            store = match name.strip_suffix(".session") {
+                Some(base) if base.chars().all(|c| c == '.') => {
+                    store.with_file_name(format!("{name}.store"))
+                }
+                Some(base) => store.with_file_name(base),
+                None => store,
+            };
+        }
+        let store = crate::absolute(store)?;
+        // 9.x keeps `<name>.session`, `.session.authenticated` and
+        // `.session.bak` beside each account. Another account's store must
+        // not sit on one of them.
+        let configured = crate::absolute(crate::session_join(dir, session_name))?;
+        let mut legacy = [".session", ".session.authenticated", ".session.bak"].map(|suffix| {
+            let mut path = configured.clone().into_os_string();
+            path.push(suffix);
+            PathBuf::from(path)
+        });
+        // A name ending in `.session` is Telethon's live file itself.
+        if store != configured {
+            legacy[0] = configured.clone();
+        }
+        // The import also reads each file's write-ahead log.
+        let legacy = legacy
+            .iter()
+            .flat_map(|path| {
+                let mut wal = path.clone().into_os_string();
+                wal.push("-wal");
+                [path.clone(), PathBuf::from(wal)]
+            })
+            .collect();
+        Ok(Self { store, legacy })
+    }
+
+    /// Two accounts share a session when either store is one of the
+    /// other's files.
+    fn clashes(&self, other: &Self) -> bool {
+        self.store == other.store
+            || self.legacy.contains(&other.store)
+            || other.legacy.contains(&self.store)
+    }
+}
+
+/// A session name for account `index` in the private diagnostic copy
+/// whose files clash with no other account's.
+#[allow(dead_code)]
+pub(crate) fn unused_session_name(env: &Env, index: usize) -> String {
+    let _ = other_sessions(env, index);
+    format!("tg-archive-check-{index}")
+}
+
+#[allow(dead_code)]
+fn other_sessions(env: &Env, index: usize) -> Result<(PathBuf, Vec<SessionFiles>)> {
+    let (dir, legacy) = crate::session_location(env)?;
+    let (declared, _) = settings(env)?;
+    let others = declared
+        .iter()
+        .filter(|&(&other, _)| other != index)
+        .map(|(&other, fields)| account_session_name(other, fields, &legacy))
+        .filter(|name| crate::session_name_problem(&dir, name).is_none())
+        .filter_map(|name| SessionFiles::new(&dir, &name).ok())
+        .collect();
+    Ok((dir, others))
+}
+
+pub(crate) fn parse_accounts(
+    env: &Env,
+    legacy: &AccountConfig,
+    dir: &Path,
+) -> Result<(Vec<AccountConfig>, bool)> {
+    let (declared, mut overrides) = settings(env)?;
     let indexed = !declared.is_empty();
     for (expected, actual) in (1..).zip(declared.keys()) {
         if expected != *actual {
@@ -94,8 +197,7 @@ pub(crate) fn parse_accounts(
         }
     }
     let mut phones = BTreeMap::new();
-    let mut sessions = BTreeMap::new();
-    let mut legacy_files = Vec::<(PathBuf, usize)>::new();
+    let mut sessions = Vec::<(SessionFiles, usize)>::new();
     let mut accounts = vec![];
     for (index, fields) in declared {
         let name = |suffix: &str| format!("TG_ACCOUNT_{index}_{suffix}");
@@ -118,66 +220,16 @@ pub(crate) fn parse_accounts(
                 "duplicate phone number",
             ));
         }
-        let session_name = fields
-            .get("SESSION_NAME")
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| {
-                if index == 1 {
-                    legacy.session_name.clone()
-                } else {
-                    format!("telegram_backup_account{index}")
-                }
-            });
+        let session_name = account_session_name(index, &fields, &legacy.session_name);
         if let Some(problem) = crate::session_name_problem(dir, &session_name) {
             return Err(ConfigError::invalid(name("SESSION_NAME"), problem));
         }
-        // Telethon reads `x` and `x.session` as one file, and the native
-        // store drops the suffix the same way, so they are one session.
-        // The same rule as ta-telegram's `telethon::store_dir`.
-        let mut store = crate::session_join(dir, &session_name);
-        if let Some(name) = store.file_name().and_then(|name| name.to_str()) {
-            store = match name.strip_suffix(".session") {
-                Some(base) if base.chars().all(|c| c == '.') => {
-                    store.with_file_name(format!("{name}.store"))
-                }
-                Some(base) => store.with_file_name(base),
-                None => store,
-            };
-        }
-        let store = crate::absolute(store)?;
-        // 9.x keeps `<name>.session`, `.session.authenticated` and
-        // `.session.bak` beside each account. Another account's store must
-        // not sit on one of them.
-        let configured = crate::absolute(crate::session_join(dir, &session_name))?;
-        let mut legacy = [".session", ".session.authenticated", ".session.bak"].map(|suffix| {
-            let mut path = configured.clone().into_os_string();
-            path.push(suffix);
-            PathBuf::from(path)
-        });
-        // A name ending in `.session` is Telethon's live file itself.
-        if store != configured {
-            legacy[0] = configured.clone();
-        }
-        // The import also reads each file's write-ahead log.
-        let legacy: Vec<PathBuf> = legacy
+        let files = SessionFiles::new(dir, &session_name)?;
+        let clash = sessions
             .iter()
-            .flat_map(|path| {
-                let mut wal = path.clone().into_os_string();
-                wal.push("-wal");
-                [path.clone(), PathBuf::from(wal)]
-            })
-            .collect();
-        let clash = sessions.insert(store.clone(), index).or_else(|| {
-            legacy
-                .iter()
-                .find_map(|path| sessions.get(path).copied())
-                .or_else(|| {
-                    legacy_files
-                        .iter()
-                        .find_map(|(path, owner)| (*path == store).then_some(*owner))
-                })
-        });
-        legacy_files.extend(legacy.into_iter().map(|path| (path, index)));
+            .find(|(other, _)| files.clashes(other))
+            .map(|&(_, owner)| owner);
+        sessions.push((files, index));
         if let Some(owner) = clash {
             return Err(ConfigError::invalid(
                 format!("{}, TG_ACCOUNT_{owner}_SESSION_NAME", name("SESSION_NAME")),
@@ -373,6 +425,46 @@ impl TelegramProxy {
                 rdns,
                 auth: (!user.is_empty()).then(|| (user.into(), password.into())),
             }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    // Every file the conflict check knows for one name, as a sibling name.
+    fn kinds(dir: &Path, name: &str) -> Vec<String> {
+        let files = SessionFiles::new(dir, name).unwrap();
+        std::iter::once(&files.store)
+            .chain(&files.legacy)
+            .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_stand_in_session_avoids_every_file_another_account_uses() {
+        let dir = Path::new("/sessions");
+        let kinds = kinds(dir, "tg-archive-check-1");
+        assert!(kinds.len() > 4, "{kinds:?}");
+        for kind in kinds {
+            let env = Env(BTreeMap::from(
+                [
+                    ("SESSION_DIR", "/sessions"),
+                    ("TG_ACCOUNT_1_API_ID", "1"),
+                    ("TG_ACCOUNT_1_SESSION_NAME", ".."),
+                    ("TG_ACCOUNT_2_API_ID", "2"),
+                    ("TG_ACCOUNT_2_SESSION_NAME", &kind),
+                ]
+                .map(|(k, v)| (k.to_owned(), v.to_owned())),
+            ));
+            let other = SessionFiles::new(dir, &kind).unwrap();
+            // The blind stand-in does clash, so this check can fail.
+            let blind = SessionFiles::new(dir, "tg-archive-check-1").unwrap();
+            assert!(blind.clashes(&other), "{kind}");
+            let chosen = unused_session_name(&env, 1);
+            let mine = SessionFiles::new(dir, &chosen).unwrap();
+            assert!(!mine.clashes(&other), "{kind} -> {chosen}");
         }
     }
 }
