@@ -13,9 +13,9 @@ chrono = "0.4"
 # binary already gets both features through ta-viewer-export; declare them here
 # so the guarantee does not depend on feature unification.
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]
 chrono-tz = "0.10"
 futures-util = "0.3"
 tokio = { version = "1", features = ["macros", "rt"] }
-tower = { version = "0.5", features = ["util"] }

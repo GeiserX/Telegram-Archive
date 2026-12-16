@@ -23,6 +23,30 @@ pub fn var_os(key: &str) -> Option<std::ffi::OsString> {
     })
 }
 
+/// The value of the first of `keys` that is set, such as both spellings of a
+/// proxy variable. A set but empty value means none and hides the later
+/// keys, as in Python's urllib. Every process value wins over every `.env`
+/// value, so a file's other spelling never replaces an explicit process setting.
+pub fn first_var(keys: &[&str]) -> Option<String> {
+    let set = |v: String| (!v.is_empty()).then_some(v);
+    if let Some(loaded) = crate::v10::startup() {
+        return keys
+            .iter()
+            .find_map(|k| loaded.get(k))
+            .cloned()
+            .and_then(set);
+    }
+    // As in the snapshot: any process spelling, even empty, hides the file's.
+    if let Some(value) = keys.iter().find_map(env::var_os) {
+        return value.into_string().ok().and_then(set);
+    }
+    let (file, _) = FILE.get()?.as_ref().ok()?;
+    keys.iter()
+        .find_map(|k| file.get(k))
+        .map(str::to_owned)
+        .and_then(set)
+}
+
 pub fn var(key: &str) -> std::result::Result<String, env::VarError> {
     var_os(key)
         .ok_or(env::VarError::NotPresent)?

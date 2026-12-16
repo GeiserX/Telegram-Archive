@@ -505,7 +505,8 @@ impl Archive {
         let size = doc.size;
         let setup = tokio::task::spawn_blocking(move || {
             let (dest, missing) = Destination::prepare(&root, chat, name, prior)?;
-            let existing = dest.existing(size)?;
+            // A failed reuse must keep the evidence that the old file is gone.
+            let existing = dest.existing(size);
             Ok::<_, Error>((dest, existing, missing))
         })
         .await
@@ -513,8 +514,10 @@ impl Archive {
         let Ok((dest, existing, missing)) = setup else {
             return Ok(Download::Pending(None));
         };
-        if let Some(file) = existing {
-            return Ok(Download::Stored(file));
+        match existing {
+            Ok(Some(file)) => return Ok(Download::Stored(file)),
+            Ok(None) => {}
+            Err(_) => return Ok(Download::Pending(missing)),
         }
         for _ in 0..tries {
             // The transport owns reference refresh and RPC retries. Retry

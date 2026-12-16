@@ -133,23 +133,20 @@ async fn sqlite(target: &str, options: SqliteConnectOptions, timeout: f64) -> Re
         .busy_timeout(busy_timeout(timeout))
         .synchronous(SqliteSynchronous::Normal)
         .pragma("cache_size", "-64000");
+    let file = sqlite_file(&options)?;
+    let memory = file.is_none();
     // SQLx already implements explicit modes. Never override mode=rw/ro
     // with CREATE, even when the path or parameters are percent-encoded.
-    let mut memory = path == ":memory:";
     let mut create = true;
     for (key, value) in url::form_urlencoded::parse(params.as_bytes()) {
         match key.as_ref() {
-            "mode" => {
-                memory |= value == "memory";
-                create &= value == "rwc";
-            }
+            "mode" => create &= value == "rwc",
             "immutable" if matches!(value.as_ref(), "1" | "true") => create = false,
             _ => {}
         }
     }
-    if !memory {
-        let filename = std::path::absolute(options.get_filename()).map_err(|_| Error::Open)?;
-        options = options.filename(filename);
+    if let Some(file) = file {
+        options = options.filename(file);
     }
     if !memory && create {
         if let Some(parent) = options.get_filename().parent() {
@@ -177,6 +174,28 @@ pub(crate) fn sqlite_target(rest: &str) -> &str {
         .unwrap_or(rest)
 }
 
+/// The file a SQLite target opens, as SQLx parsed it, or `None` for a memory
+/// database. SQLx reads only a raw `:memory:` or `mode=memory` as memory and
+/// percent-decodes any other name to a file, which `connect` makes absolute.
+/// The `memdb` VFS keeps the data in memory whatever file it names.
+pub(crate) fn sqlite_file(opts: &SqliteConnectOptions) -> Result<Option<std::path::PathBuf>> {
+    // Render without the name: SQLx cannot render every file name as a URL.
+    let memory = opts
+        .clone()
+        .filename("x")
+        .to_url_lossy()
+        .query_pairs()
+        .any(|(key, value)| {
+            (key == "mode" && value == "memory") || (key == "vfs" && value == "memdb")
+        });
+    if memory {
+        return Ok(None);
+    }
+    std::path::absolute(opts.get_filename())
+        .map(Some)
+        .map_err(|_| Error::Open)
+}
+
 /// Report the Alembic stamp without creating a database or running the
 /// startup migration. Never infer a stamp from an unstamped schema.
 pub async fn read_stamp(url: &str) -> Result<Option<String>> {
@@ -190,9 +209,15 @@ pub async fn read_stamp(url: &str) -> Result<Option<String>> {
 async fn read_stamp_inner(url: &str, limit: Duration) -> Result<Option<String>> {
     match url.split_once(':') {
         Some(("sqlite" | "sqlite+aiosqlite", rest)) => {
-            let target = sqlite_target(rest);
-            let opts = SqliteConnectOptions::from_str(target)
-                .map_err(|_| Error::InvalidUrl)?
+            let opts = SqliteConnectOptions::from_str(sqlite_target(rest))
+                .map_err(|_| Error::InvalidUrl)?;
+            // A memory database has no stamp: never report its emptiness as
+            // the state of the file it names. Read the file `connect` opens.
+            let Some(file) = sqlite_file(&opts)? else {
+                return Err(Error::InvalidUrl);
+            };
+            let opts = opts
+                .filename(file)
                 .disable_statement_logging()
                 .busy_timeout(limit)
                 .read_only(true)
@@ -311,6 +336,47 @@ mod tests {
                 .as_deref(),
             Some("001")
         );
+        // A memory database would read as unstamped, whatever file it names.
+        for memory in ["?mode=memory", "?cache=private&mode=memory", "?vfs=memdb"] {
+            assert!(matches!(
+                read_stamp(&format!("{url}{memory}")).await,
+                Err(Error::InvalidUrl)
+            ));
+        }
+        // SQLx reads only a raw `:memory:` as memory. An encoded one, or a
+        // name that only starts with it, is a file in the working folder,
+        // which the live connection opens: read that file.
+        for (name, file) in [
+            ("%3Amemory%3A", ":memory:"),
+            (":memory:&x.db", ":memory:&x.db"),
+        ] {
+            let result = read_stamp(&format!("sqlite:///{name}")).await;
+            assert!(
+                matches!(&result, Err(Error::OpenAt { target, .. })
+                    if std::path::Path::new(target).is_absolute() && target.ends_with(file)),
+                "{name}: {result:?}"
+            );
+        }
+        // Control: a file that only ends in `:memory:` is still a file.
+        if cfg!(unix) {
+            let named = dir.path().join(":memory:");
+            assert!(matches!(
+                read_stamp(&format!("sqlite:///{}", named.display())).await,
+                Err(Error::OpenAt { .. })
+            ));
+        }
+        // Control: an ordinary read-only file URL still reads the stamp.
+        assert_eq!(
+            read_stamp(&format!("{url}?mode=ro"))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("001")
+        );
+        assert!(matches!(
+            read_stamp("sqlite::memory:").await,
+            Err(Error::InvalidUrl)
+        ));
         sqlx::query("INSERT INTO alembic_version VALUES ('002')")
             .execute(&mut conn)
             .await

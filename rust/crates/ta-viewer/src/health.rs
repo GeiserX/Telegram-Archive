@@ -50,11 +50,17 @@ impl DatabaseProbe {
     /// Accept SQLAlchemy URLs, where three slashes precede a relative SQLite path.
     pub fn from_url(url: &str) -> Result<Self, &'static str> {
         const INVALID: &str = "Invalid DATABASE_URL";
-        if let Some(path) = url
-            .strip_prefix("sqlite:///")
-            .or_else(|| url.strip_prefix("sqlite+aiosqlite:///"))
+        if let Some((scheme, rest)) = url.split_once(':')
+            && matches!(scheme, "sqlite" | "sqlite+aiosqlite")
         {
-            let options = format!("sqlite://{path}").parse().map_err(|_| INVALID)?;
+            let target = rest
+                .strip_prefix("///")
+                .or_else(|| rest.strip_prefix("//"))
+                .unwrap_or(rest);
+            if target.is_empty() {
+                return Err(INVALID);
+            }
+            let options = format!("sqlite://{target}").parse().map_err(|_| INVALID)?;
             return Ok(Self::from_sqlite(options));
         }
         ta_db::postgres_options(url)

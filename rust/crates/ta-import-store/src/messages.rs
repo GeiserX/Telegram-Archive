@@ -1,4 +1,4 @@
-use crate::db::{Sql, Stamp, Tx, civil, execute, rows};
+use crate::db::{Sql, Stamp, Tx, civil, execute, from_civil, now, rows};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -23,8 +23,8 @@ pub(super) async fn upsert(tx: &mut Tx, account: i32, chat: i64, m: &Message) ->
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let sent = Stamp::from_civil(m.date)?;
-    let edited = m.edit_date.map(Stamp::from_civil).transpose()?;
+    let sent = from_civil(m.date)?;
+    let edited = m.edit_date.map(from_civil).transpose()?;
     let inserted = execute!(
         tx,
         "INSERT INTO messages(account_id,chat_id,id,date,sender_id,sender_name,text,
@@ -88,7 +88,7 @@ pub(super) async fn upsert(tx: &mut Tx, account: i32, chat: i64, m: &Message) ->
     incoming.raw_data.clear();
     incoming.merge_into(&mut merged);
     let changed = merged.text != text.as_deref().unwrap_or_default();
-    let new_edit = merged.edit_date.map(Stamp::from_civil).transpose()?;
+    let new_edit = merged.edit_date.map(from_civil).transpose()?;
     let new_outgoing = i32::from(merged.is_outgoing.unwrap_or(false));
     let old = match raw.as_deref() {
         None | Some("") => Some(Object::new()),
@@ -231,7 +231,7 @@ impl Version<'_> {
             let added = execute!(tx, "INSERT INTO message_versions(account_id,chat_id,message_id,text,date,change_hash,
                     captured_at,entities,source,rich_message)
                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(account_id,change_hash) DO NOTHING",
-                self.account, self.chat, self.id, self.text, Stamp(self.since), &hash, Stamp::now(),
+                self.account, self.chat, self.id, self.text, Stamp(self.since), &hash, now(),
                 entities.map(Value::to_string), Message::VERSION_SOURCE, rich.map(Value::to_string));
             if added != 0 {
                 break;

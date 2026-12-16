@@ -98,14 +98,14 @@ impl MediaSource for Files<'_> {
         may_generate: bool,
     ) -> io::Result<Option<Vec<u8>>> {
         let root = self.0.root.canonicalize()?;
-        let cache = self.0.cache.clone().or_else(|| {
-            root.join(".thumbs")
+        let allowed = self.0.cache.is_some()
+            || root
+                .join(".thumbs")
                 .canonicalize()
                 .ok()
-                .filter(|p| p.starts_with(&root))
-        });
-        if let Some(cache) = cache
-            && let Some(bytes) = cached_poster(media, source, &self.0.root, &cache)
+                .is_some_and(|p| p.starts_with(&root));
+        if allowed
+            && let Some(bytes) = cached_poster(media, source, &self.0.root, self.0.cache.as_deref())
         {
             return Ok(Some(bytes));
         }

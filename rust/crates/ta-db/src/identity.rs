@@ -13,11 +13,24 @@ use std::{
 const MARKER: &str = ".telegram-archive-database.json";
 
 fn postgres(opts: &PgConnectOptions, name: &str, revision: &str) -> Value {
-    let host = opts
-        .get_socket()
-        .and_then(|s| s.to_str())
-        .unwrap_or_else(|| opts.get_host());
-    json!({"kind":"postgres","host":host,"port":opts.get_port(),"database":name,"revision":revision})
+    let socket = opts.get_socket().and_then(|s| s.to_str());
+    let host = socket.unwrap_or_else(|| opts.get_host());
+    let mut value = json!({"kind":"postgres","host":host,"port":opts.get_port(),"database":name,"revision":revision});
+    // Over TCP, `hostaddr` picks the address instead of resolving `host`.
+    // Add it only when set, so earlier markers stay comparable. The lossy
+    // URL is read for this one parameter and never stored.
+    if socket.is_none()
+        // Render a copy with a plain role and host: SQLx writes both into the
+        // URL without escaping them, and a `:` or `/` there makes it invalid.
+        && let Some((_, addr)) = sqlx::ConnectOptions::to_url_lossy(
+            &opts.clone().username("archive").password("").host("localhost"),
+        )
+                .query_pairs()
+            .find(|(key, _)| key == "hostaddr")
+    {
+        value["hostaddr"] = Value::String(addr.into_owned());
+    }
+    value
 }
 
 fn sqlite(file: &Path, revision: &str) -> Result<Value> {
@@ -62,6 +75,18 @@ fn same(saved: &Value, actual: &Value) -> Option<bool> {
     Some(id(saved)? == id(actual)?)
 }
 
+/// The reader refuses a larger marker.
+const MARKER_LIMIT: usize = 16384;
+
+/// Serialize a marker once, and refuse one the reader would refuse.
+fn marker_bytes(value: &Value) -> Result<Vec<u8>> {
+    let bytes = value.to_string().into_bytes();
+    if bytes.len() > MARKER_LIMIT {
+        return Err(Error::Open);
+    }
+    Ok(bytes)
+}
+
 fn read(root: &Path) -> Option<Value> {
     let path = root.join(MARKER);
     if !path.symlink_metadata().ok()?.is_file() {
@@ -70,10 +95,10 @@ fn read(root: &Path) -> Option<Value> {
     let mut bytes = Vec::new();
     fs::File::open(path)
         .ok()?
-        .take(16385)
+        .take(MARKER_LIMIT as u64 + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() > 16384 {
+    if bytes.len() > MARKER_LIMIT {
         return None;
     }
     let value: Value = serde_json::from_slice(&bytes).ok()?;
@@ -138,10 +163,9 @@ impl Database {
         if readable && read(root).as_ref() == Some(&value) {
             return Ok(());
         }
+        let bytes = marker_bytes(&value)?;
         let mut staged = tempfile::NamedTempFile::new_in(root).map_err(|_| Error::Open)?;
-        staged
-            .write_all(value.to_string().as_bytes())
-            .map_err(|_| Error::Open)?;
+        staged.write_all(&bytes).map_err(|_| Error::Open)?;
         // The marker contains no credentials. A separately run viewer may
         // mount the archive read-only under another UID.
         #[cfg(unix)]
@@ -157,6 +181,14 @@ impl Database {
         Ok(())
     }
 
+    /// Whether this connection's database is the one the backup last recorded.
+    /// A match is best-effort: the revision comes from the backup's open
+    /// connection, but the SQLite file identity comes from the path when the
+    /// marker is written. If the path is replaced while the backup keeps a
+    /// connection open, a later marker can name the replacement, and a viewer
+    /// opened on it with the same revision gets a false match. Nothing may use
+    /// a match to select or trust a database until the identity is bound to
+    /// the opened file.
     pub async fn backup_database_matches(&self, root: &Path) -> Result<Option<bool>> {
         let Some(saved) = read(root) else {
             return Ok(None);
@@ -178,14 +210,15 @@ impl Database {
         })?;
         let (scheme, rest) = url.split_once(':').ok_or(Error::InvalidUrl)?;
         let expected = if matches!(scheme, "sqlite" | "sqlite+aiosqlite") {
-            let target = rest
-                .strip_prefix("///")
-                .or_else(|| rest.strip_prefix("//"))
-                .unwrap_or(rest);
-            let opts = target
+            let opts = crate::connect::sqlite_target(rest)
                 .parse::<SqliteConnectOptions>()
                 .map_err(|_| Error::InvalidUrl)?;
-            sqlite(opts.get_filename(), HEAD)?
+            // A memory database is not the file it names: nothing to compare.
+            // Otherwise compare the file the live connection opens.
+            let Some(file) = crate::connect::sqlite_file(&opts)? else {
+                return Ok(None);
+            };
+            sqlite(&file, HEAD)?
         } else {
             let opts = crate::postgres_options(&url)?;
             let Some(name) = opts.get_database() else {
@@ -327,5 +360,88 @@ mod tests {
             Some(false)
         );
         assert_eq!(fs::read_to_string(file).unwrap(), identity.to_string());
+    }
+
+    #[test]
+    fn a_marker_the_reader_would_refuse_is_never_written() {
+        let marker = |host: &str| json!({"kind":"postgres","host":host,"port":5432,"database":"demo","revision":"044","hostaddr":"192.0.2.1"});
+        assert!(marker_bytes(&marker(&"h".repeat(17000))).is_err());
+        // Control: an ordinary host fits, and the reader takes back the bytes.
+        let dir = tempfile::tempdir().unwrap();
+        let ordinary = marker(&"h".repeat(128));
+        fs::write(dir.path().join(MARKER), marker_bytes(&ordinary).unwrap()).unwrap();
+        assert_eq!(read(dir.path()), Some(ordinary));
+    }
+
+    #[test]
+    fn identity_tells_addresses_and_memory_targets_apart() {
+        let id = |url: &str| {
+            let opts = crate::postgres_options(url).unwrap();
+            postgres(&opts, "demo", HEAD)
+        };
+        let base = "postgresql://synthetic:private@db.invalid:5432/demo";
+        let first = id(&format!("{base}?hostaddr=192.0.2.1"));
+        assert_ne!(first, id(&format!("{base}?hostaddr=192.0.2.2")));
+        assert_ne!(first, id(base));
+        assert!(!first.to_string().contains("private"));
+        // Control: without hostaddr the identity keeps its earlier shape, so
+        // markers written before stay comparable.
+        assert_eq!(
+            id(base),
+            json!({"kind":"postgres","host":"db.invalid","port":5432,"database":"demo","revision":HEAD})
+        );
+        // A role name with URL syntax in it must not break the lookup.
+        let odd =
+            id("postgresql://test%3Arole%2Fname:p%40ss@db.invalid:5432/demo?hostaddr=192.0.2.1");
+        assert_eq!(odd["hostaddr"], "192.0.2.1");
+        assert_eq!(odd["host"], "db.invalid");
+        assert!(
+            id("postgresql://test%3Arole%2Fname@db.invalid:5432/demo")
+                .get("hostaddr")
+                .is_none()
+        );
+        // A host with URL syntax in it must not break the lookup either.
+        let host =
+            id("postgresql://db.invalid/demo?host=bad%3Ahost&hostaddr=192.0.2.1&sslmode=disable");
+        assert_eq!(host["host"], "bad:host");
+        assert_eq!(host["hostaddr"], "192.0.2.1");
+        // A Unix socket still decides the route when it is set.
+        let socket = id("postgresql://synthetic@/demo?host=%2Ftmp%2Fpg&hostaddr=192.0.2.1");
+        assert_eq!(socket["host"], "/tmp/pg");
+        assert!(socket.get("hostaddr").is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("archive.db");
+        fs::write(&file, b"archive").unwrap();
+        fs::write(
+            dir.path().join(MARKER),
+            sqlite(&file, HEAD).unwrap().to_string(),
+        )
+        .unwrap();
+        let cfg = |url: String| {
+            ta_config::Config::from_map([
+                ("BACKUP_PATH", dir.path().to_str().unwrap().to_owned()),
+                ("DATABASE_URL", url),
+            ])
+            .unwrap()
+        };
+        let disk = format!("sqlite:///{}", file.display());
+        assert_eq!(
+            Database::configured_backup_matches(&cfg(disk.clone())).unwrap(),
+            cfg!(unix).then_some(true)
+        );
+        for memory in ["?mode=memory", "?mode=memory&cache=private", "?vfs=memdb"] {
+            assert_eq!(
+                Database::configured_backup_matches(&cfg(format!("{disk}{memory}"))).unwrap(),
+                None,
+                "{memory}"
+            );
+        }
+        // An encoded `:memory:` is the file the live connection opens in the
+        // working folder, so it is compared: it is not this archive.
+        assert_eq!(
+            Database::configured_backup_matches(&cfg("sqlite:///%3Amemory%3A".into())).unwrap(),
+            Some(false)
+        );
     }
 }

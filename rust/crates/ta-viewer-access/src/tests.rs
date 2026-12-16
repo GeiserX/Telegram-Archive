@@ -696,6 +696,44 @@ async fn offline_master_is_checked_against_its_lifetime_after_the_lookup() {
     assert!(auth.offline_master("kept", 0.0).err() == Some(Failure::DENIED));
 }
 
+// 9.x stores and compares SQLite times as text with six fractional digits.
+// A link is still valid at its exact expiry second (`expires_at >= now`),
+// and the times this exchange writes carry all six digits.
+#[tokio::test]
+async fn share_times_are_written_and_compared_as_9x_text() {
+    let db = memory().await;
+    execute!(&db,"INSERT INTO viewer_tokens(token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs,expires_at)
+        VALUES ('ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263',
+        'demo','operator','[]','[\"room\"]','2030-01-01 00:00:00.000000')");
+    let a = app(&db, config());
+    let expiry = chrono::DateTime::from_timestamp(1_893_456_000, 0).unwrap();
+    {
+        let _clock = ta_clock::fix(expiry);
+        request(&a, "/auth/token", SHARE, &[], 200).await;
+    }
+    {
+        let _clock = ta_clock::fix(expiry + chrono::Duration::microseconds(1));
+        request(&a, "/auth/token", SHARE, &[], 401).await;
+    }
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let used: String = sqlx::query_scalar("SELECT CAST(last_used_at AS TEXT) FROM viewer_tokens")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(used, "2030-01-01 00:00:00.000000");
+    let audited: Vec<String> =
+        sqlx::query_scalar("SELECT CAST(created_at AS TEXT) FROM viewer_audit_log ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        audited,
+        ["2030-01-01 00:00:00.000000", "2030-01-01 00:00:00.000001"]
+    );
+}
+
 #[tokio::test]
 async fn long_share_labels_mint_a_username_that_fits() {
     let db = memory().await;
@@ -881,6 +919,41 @@ async fn share_links_with_one_label_lose_push_and_revoking_one_clears_the_name()
 }
 
 mod sso;
+
+#[tokio::test]
+async fn share_exchange_is_refused_where_its_cookie_cannot_sign_in() {
+    let db = memory().await;
+    execute!(&db,"INSERT INTO viewer_tokens(token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs)
+        VALUES ('ebe48722779da2afad43d960c14be23647c78d15fcf3b7bba3f29f7cdb20f549','616263',
+        'demo','operator','[]','[\"room\"]')");
+    let unconfigured = Config::from_vars(|_| String::new()).unwrap();
+    let anonymous = Config::from_vars(|key| {
+        if key == "ALLOW_ANONYMOUS_VIEWER" {
+            "true"
+        } else {
+            ""
+        }
+        .to_owned()
+    })
+    .unwrap();
+    let mut proxy_only = config();
+    proxy_only.password.clear();
+    for cfg in [unconfigured, anonymous, proxy_only] {
+        let a = app(&db, cfg);
+        let reply = request(&a, "/auth/token", SHARE, &[], 403).await;
+        assert!(reply.headers.get(header::SET_COOKIE).is_none());
+    }
+    // Behind the proxy the header identity wins over any cookie.
+    let a = app(&db, config());
+    request(&a, "/auth/token", SHARE, &[("x-identity", "sample")], 403).await;
+    assert_eq!(count!(&db, "SELECT COUNT(*) FROM viewer_sessions"), 0);
+    assert_eq!(
+        count!(&db, "SELECT COUNT(*) FROM viewer_tokens WHERE use_count>0"),
+        0
+    );
+    let cookie = request(&a, "/auth/token", SHARE, &[], 200).await.cookie();
+    request(&a, "/private", "", &[("cookie", &cookie)], 200).await;
+}
 
 #[tokio::test]
 async fn failed_conversion_keeps_all_rows_at_their_original_revision() {

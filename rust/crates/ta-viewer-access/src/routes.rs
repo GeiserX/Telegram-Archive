@@ -266,6 +266,12 @@ pub(super) async fn share(State(auth): State<Access>, req: Request) -> Result<Re
         return Err(Failure::SETUP);
     }
     let meta = RequestInfo::read(&req, &auth.cfg);
+    // The issued cookie signs in only under password authentication, and
+    // only on requests without a proxy identity. Anywhere else the exchange
+    // would mint a session nobody can use, so refuse it before any work.
+    if !auth.cfg.passwords() || meta.proxy.is_some() {
+        return Err(Failure::NO_SHARE);
+    }
     auth.attempt(&meta.ip, false, true)?;
     let data = payload(req).await?;
     let input = field(&data, "token")?.to_owned();

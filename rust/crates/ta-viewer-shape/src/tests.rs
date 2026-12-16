@@ -254,7 +254,35 @@ fn edit_hide_keeps_its_three_states() {
         .iter()
         .map(|r| r["edit_hide"].clone())
         .collect();
-    assert_eq!(states, [json!(true), json!(false), Value::Null]);
+    assert_eq!(states, [json!(1), json!(0), Value::Null]);
+}
+
+#[test]
+fn edit_hide_stays_integer_on_all_message_routes() {
+    for path in [format!("{CHAT}/messages"), format!("{CHAT}/pinned")] {
+        let rows = json!([
+            message(json!({"edit_hide": 1})),
+            message(json!({"edit_hide": 0})),
+            message(json!({"edit_hide": null})),
+        ]);
+        let body = mapped("GET", &path, rows);
+        let arr = body.as_array().unwrap();
+        assert_eq!(arr[0]["edit_hide"].as_i64(), Some(1), "{path} edit_hide=1");
+        assert_eq!(arr[1]["edit_hide"].as_i64(), Some(0), "{path} edit_hide=0");
+        assert!(arr[2]["edit_hide"].is_null(), "{path} edit_hide=null");
+    }
+    for value in [1i64, 0] {
+        let by_date = mapped(
+            "GET",
+            &format!("{CHAT}/messages/by-date"),
+            message(json!({"edit_hide": value})),
+        );
+        assert_eq!(
+            by_date["edit_hide"].as_i64(),
+            Some(value),
+            "by-date edit_hide={value}"
+        );
+    }
 }
 
 #[test]
@@ -510,7 +538,7 @@ fn document_lists_exactly_the_manifest() {
     documented.sort();
     listed.sort();
     assert_eq!(documented, listed);
-    assert_eq!(listed.len(), 229);
+    assert_eq!(listed.len(), 225);
 }
 
 // The HTTP boundary, driven through a real axum router.
@@ -668,4 +696,91 @@ async fn a_large_page_uses_the_same_boolean_contract() {
     ));
     let response = call(router, "GET", "/api/chats/room").await;
     assert_eq!(bytes(response).await, r#"{"is_forum":true}"#);
+}
+
+#[tokio::test]
+async fn head_matches_shaped_get_headers_and_preserves_explicit_405() {
+    let raw = r#"[{"id":1,"date":"2026-01-02T03:04:05","is_pinned":1}]"#;
+    let inner = Router::new()
+        .route(
+            "/api/chats/{chat_ref}/pinned",
+            get(move || async move {
+                (
+                    [
+                        (header::CONTENT_TYPE, "application/json".to_owned()),
+                        (header::CONTENT_LENGTH, raw.len().to_string()),
+                    ],
+                    raw,
+                )
+            }),
+        )
+        .route(
+            "/api/chats",
+            get(|| async { axum::Json(json!({"chats": []})) })
+                .head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        );
+    let router = crate::wrap(inner);
+
+    let get_resp = call(router.clone(), "GET", "/api/chats/room/pinned").await;
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_ct = get_resp.headers()[header::CONTENT_TYPE].clone();
+    let get_cl = get_resp.headers()[header::CONTENT_LENGTH].clone();
+    let get_body = bytes(get_resp).await;
+    assert_eq!(get_cl, get_body.len().to_string());
+    assert_ne!(get_body.len(), raw.len());
+
+    let head_resp = call(router.clone(), "HEAD", "/api/chats/room/pinned").await;
+    assert_eq!(head_resp.status(), StatusCode::OK);
+    assert_eq!(head_resp.headers()[header::CONTENT_TYPE], get_ct);
+    assert_eq!(head_resp.headers()[header::CONTENT_LENGTH], get_cl);
+    assert!(bytes(head_resp).await.is_empty());
+
+    let denied = call(router, "HEAD", "/api/chats").await;
+    assert_eq!(denied.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn head_wrapper_drops_range_header_when_synthesizing_get() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let raw = r#"[{"id":1,"date":"2026-01-02T03:04:05","is_pinned":1}]"#;
+    let saw_get = Arc::new(AtomicBool::new(false));
+    let seen = saw_get.clone();
+    let inner = Router::new().route(
+        "/api/chats/{chat_ref}/pinned",
+        get(
+            move |method: axum::http::Method, headers: axum::http::HeaderMap| {
+                let seen = seen.clone();
+                async move {
+                    if method == axum::http::Method::GET {
+                        seen.store(true, Ordering::SeqCst);
+                        assert!(
+                            !headers.contains_key(header::RANGE),
+                            "synthesized GET for HEAD must not forward Range"
+                        );
+                    }
+                    (
+                        [
+                            (header::CONTENT_TYPE, "application/json".to_owned()),
+                            (header::CONTENT_LENGTH, raw.len().to_string()),
+                        ],
+                        raw,
+                    )
+                }
+            },
+        ),
+    );
+    let router = crate::wrap(inner);
+    let req = Request::builder()
+        .method("HEAD")
+        .uri("/api/chats/room/pinned")
+        .header(header::RANGE, "bytes=0-1")
+        .body(Body::empty())
+        .unwrap();
+    let resp = router.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(saw_get.load(Ordering::SeqCst));
+    assert!(bytes(resp).await.is_empty());
 }
