@@ -139,6 +139,8 @@ struct Fake {
     expired: usize,
     /// The refresh never answers.
     stall: bool,
+    /// The refresh fails with this error.
+    refresh_error: Option<fn() -> RpcError>,
     policy: Option<RefreshPolicy>,
     /// The followed lookup of this peer fails: with a flood when `flood` is
     /// set, otherwise with a lost connection.
@@ -307,6 +309,9 @@ impl Source for Fake {
         Ok(FileOutcome::Saved { bytes: 3 })
     }
     async fn refresh(&self, _: PeerRef, id: i32) -> Rpc<e::Message> {
+        if let Some(error) = self.refresh_error {
+            return Err(error());
+        }
         if self.stall {
             std::future::pending::<()>().await;
         }
@@ -590,6 +595,74 @@ async fn a_stalled_refresh_stops_at_its_deadline_and_the_file_is_tried_again() {
     assert!(waited >= Duration::from_secs(30) && waited < Duration::from_secs(31));
     assert_eq!(*source.saves.lock().unwrap(), 2);
     assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+}
+
+// 9.x swallows an RPC, connection or I/O error from the refresh and tries the
+// file again with the current reference (telegram_backup.py:4913-4915,
+// :5004-5018). Any other error leaves the refresh and ends the transfer.
+#[tokio::test]
+async fn a_transient_refresh_failure_tries_the_file_again() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let transient: [fn() -> RpcError; 2] = [
+        || RpcError::Disconnected,
+        || RpcError::Rpc {
+            code: 500,
+            name: "INTERNAL".into(),
+            value: None,
+        },
+    ];
+    for error in transient {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let source = Fake {
+            expired: 1,
+            refresh_error: Some(error),
+            ..Default::default()
+        };
+        assert!(matches!(
+            transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await,
+            Ok(())
+        ));
+        assert_eq!(*source.saves.lock().unwrap(), 2);
+        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    let source = Fake {
+        expired: 1,
+        refresh_error: Some(|| RpcError::Invalid("peer")),
+        ..Default::default()
+    };
+    assert!(matches!(
+        transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await,
+        Err(RpcError::Invalid("peer"))
+    ));
+    assert_eq!(*source.saves.lock().unwrap(), 1);
+    assert!(!path.exists());
+}
+
+// A message deleted on Telegram ends the transfer at its first refresh. 9.x
+// tries the old reference again until its attempts run out
+// (telegram_backup.py:4916-4918, :5004-5018). Both leave the file not
+// downloaded.
+#[tokio::test]
+async fn a_deleted_message_ends_the_transfer_at_its_refresh() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    let source = Fake {
+        expired: usize::MAX,
+        refresh_error: Some(|| RpcError::RefreshFile),
+        ..Default::default()
+    };
+    assert!(matches!(
+        transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await,
+        Err(RpcError::RefreshFile)
+    ));
+    assert_eq!(*source.saves.lock().unwrap(), 1);
+    assert!(!path.exists());
 }
 
 #[test]
