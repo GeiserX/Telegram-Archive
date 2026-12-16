@@ -1463,7 +1463,7 @@ fn fs81_tree_unread(root: &Path, unread: &[&str]) -> Vec<Fs81Entry> {
             } else {
                 out.push((
                     rel,
-                    Some(fs::read(&path).unwrap()),
+                    Some(fs::read(&path).unwrap_or_else(|e| panic!("PROBE read {}: {e}", path.display()))),
                     meta.modified().unwrap(),
                 ));
             }
@@ -1650,6 +1650,7 @@ async fn firststart81_a_writer_that_changes_only_the_wal_stops_the_first_start()
     let wal_len = fs::metadata(&wal).unwrap().len();
     // Only the writer's -wal and -shm may change; everything else is fixed.
     let volatile = ["wal81.session-wal", "wal81.session-shm"];
+    eprintln!("PROBE walk1 before, writer alive");
     let before = fs81_tree_without(root.path(), &[], &volatile);
 
     FS81_COMMITS.with(|n| n.set(0));
@@ -1671,6 +1672,7 @@ async fn firststart81_a_writer_that_changes_only_the_wal_stops_the_first_start()
     // No store, not even from the valid backup, and no staging leftovers.
     assert!(!dir.exists());
     assert!(fs81_leftovers(root.path()).is_empty());
+    eprintln!("PROBE walk2 after refusal, writer alive");
     assert_eq!(fs81_tree_without(root.path(), &[], &volatile), before);
     // The refusal came before any connection: no capture can have started.
     fs81_assert_no_network(&seen).await;
@@ -1679,6 +1681,7 @@ async fn firststart81_a_writer_that_changes_only_the_wal_stops_the_first_start()
     // the main file. The next start imports the newest head and resumes.
     drop(FS81_WRITER.lock().unwrap().take());
     writer.join().unwrap();
+    eprintln!("PROBE walk3 after writer.join");
     assert!(!wal.exists());
     let stopped = fs81_tree(root.path());
     let account = crate::Account::resume(&dir, crate::Options::new(1), "15550100")

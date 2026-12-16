@@ -1,0 +1,33 @@
+name: WIP RR Windows wal81 probe
+
+# Scratch workflow for the wip/rr-win-probe2 branch only. Never merged.
+on:
+  push:
+    branches: ['wip/rr-win-probe2']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: wal81 test, three times
+        run: |
+          for i in 1 2 3; do
+            echo "=== round $i"
+            cargo test --locked -p ta-telegram --lib firststart81_a_writer_that_changes_only_the_wal -- --nocapture --test-threads=1 2>&1 | grep -E 'PROBE|panicked|test result|^test ' || true
+          done
