@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use crate::{Error, Listener, Result, Stats};
+use chrono::{Local, Utc};
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    time::Duration,
+};
+use ta_backup::Client;
+use ta_db::Database;
+use ta_telegram::{Account, ChannelState, UpdateAndPeers, tl::Serializable};
+use tokio::{
+    sync::watch,
+    time::{sleep, timeout},
+};
+
+/// A source must retain the entire current envelope until ack succeeds,
+/// including after cancellation. An empty envelope can advance update state.
+pub trait Source {
+    /// Opt into live reaction windows. A checkpoint then means that a full
+    /// snapshot is durable in the archive, possibly awaiting reconciliation.
+    /// Replay sources retain their synchronous history-at-ack contract.
+    const TIMED_REACTIONS: bool = false;
+
+    fn batch(&mut self) -> impl Future<Output = ta_telegram::Result<&UpdateAndPeers>> + Send;
+    /// The identity of the envelope that `batch` returned. Every repeat of it
+    /// keeps the identity until ack; no other envelope in the process shares it.
+    fn pending_id(&self) -> u64;
+    fn ack(&mut self) -> impl Future<Output = ta_telegram::Result<()>> + Send;
+}
+
+impl Source for ta_telegram::Listener<'_> {
+    const TIMED_REACTIONS: bool = true;
+
+    async fn batch(&mut self) -> ta_telegram::Result<&UpdateAndPeers> {
+        self.batch().await
+    }
+    fn pending_id(&self) -> u64 {
+        self.pending_id()
+    }
+    async fn ack(&mut self) -> ta_telegram::Result<()> {
+        self.ack().await
+    }
+}
+
+impl<'a> Listener<'a> {
+    /// Verify the shared account before taking its sole receiver. Grammers
+    /// resumes stored checkpoints and recovers gaps via differences.
+    pub async fn run(
+        &mut self,
+        account: &'a Account,
+        channels: &[ChannelState],
+        client: &mut impl Client,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<()> {
+        self.run_when_ready(account, channels, client, shutdown, || Ok(()))
+            .await
+    }
+
+    /// Signal readiness only once the transport owns a usable receiver.
+    /// Shutdown may interrupt setup, but never an active archive write.
+    pub async fn run_when_ready(
+        &mut self,
+        account: &'a Account,
+        channels: &[ChannelState],
+        client: &mut impl Client,
+        shutdown: impl Future<Output = ()>,
+        ready: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if account.me().id() != self.owner {
+            return Err(Error::Invalid);
+        }
+        tokio::pin!(shutdown);
+        let mut source = tokio::select! {
+            biased;
+            _ = &mut shutdown => return Ok(()),
+            source = account.listen(channels) => source?,
+        };
+        ready()?;
+        self.telegram = Some(account.backup().with_retry(ta_telegram::Retry::ONCE));
+        let db = self.db.clone();
+        let root = self.config.base.media_path.clone();
+        let enabled = self.config.base.listener.enable_listener;
+        let result = tokio::select! {
+            result = self.drive(&mut source, client, shutdown) => result,
+            () = ta_assets::emoji::listen(&db, &root, account.backup()), if enabled => unreachable!(),
+        };
+        self.telegram = None;
+        result
+    }
+
+    /// Finish a started batch even if shutdown is requested during a write.
+    /// On failure leave the source with its pending batch for a later retry.
+    pub async fn drive<S: Source>(
+        &mut self,
+        source: &mut S,
+        client: &mut impl Client,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<()> {
+        let mut status = Status::new(self.db.clone(), self.account_id());
+        status
+            .write(
+                "listener_active_since",
+                Local::now().naive_local().format("%FT%T%.6f").to_string(),
+            )
+            .await;
+        status.flush(&self.stats, true).await;
+        let (tx, mut rx) = watch::channel(self.stats.clone());
+        let process = async {
+            let mut window = if S::TIMED_REACTIONS {
+                self.restore_reactions().await?
+            } else {
+                Default::default()
+            };
+            // Finish any previously checkpointed work before taking new input,
+            // even if the operator has since disabled new observations.
+            self.drain_reactions(client, &mut window).await?;
+            let cfg = &self.config.base.listener;
+            let timed = S::TIMED_REACTIONS && cfg.listen_reactions;
+            let period =
+                Duration::try_from_secs_f64(cfg.reaction_debounce_seconds).unwrap_or(Duration::MAX);
+            let tick = sleep(period);
+            tokio::pin!(shutdown, tick);
+            let result: Result<()> = async {
+                loop {
+                    // Keep the same receive future across ticks. Restarting a
+                    // transport difference request could starve the receiver.
+                    {
+                        let receive = source.batch();
+                        tokio::pin!(receive);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = &mut shutdown => return Ok(()),
+                                _ = &mut tick, if timed => {
+                                    // Failed entries remain durable for the next tick.
+                                    let _ = self.drain_reactions(client, &mut window).await;
+                                    tick.set(sleep(period));
+                                }
+                                batch = &mut receive => break batch.map(|_| ())?,
+                            }
+                        }
+                    }
+                    // The source repeats the envelope until its checkpoint.
+                    let id = source.pending_id();
+                    let batch = source.batch().await?;
+                    if !batch.0.is_empty() {
+                        self.stats.last_update = Some(Utc::now());
+                        tx.send_replace(self.stats.clone());
+                    }
+                    // A retry keeps the first receipt time and replacements. Any
+                    // other envelope, also one with the same updates, starts fresh.
+                    // Deletion decisions are stored with the deletion itself.
+                    if self.receipt.is_none_or(|(held, _)| held != id) {
+                        self.receipt = Some((id, Utc::now().naive_utc()));
+                        self.replacing.clear();
+                    }
+                    let at = self
+                        .receipt
+                        .map_or_else(|| Utc::now().naive_utc(), |(_, at)| at);
+                    self.apply_envelope(client, batch, at, timed.then_some(&mut window))
+                        .await?;
+                    tx.send_replace(self.stats.clone());
+                    source.ack().await?;
+                    self.receipt = None;
+                    self.replacing.clear();
+                }
+            }
+            .await;
+            // Shutdown, failed checkpoint, transport stop or dispatch error.
+            // Keep that first error. The drain counts its own failures.
+            let drained = self.drain_reactions(client, &mut window).await;
+            result.and(drained)
+        };
+        // This future runs concurrently even while the transport is waiting
+        // for differences or a file. Dropping it cannot orphan a timer task.
+        let result = tokio::select! {
+            r=process=>r,
+            ()=status.beats(&mut rx)=>unreachable!(),
+        };
+        let _ = timeout(WRITE_TIMEOUT, status.flush(&self.stats, false)).await;
+        status.write("listener_active_since", String::new()).await;
+        self.close_delivery().await;
+        result
+    }
+}
+
+pub(crate) fn key(name: &str, account: i32) -> String {
+    if account == 1 {
+        name.to_owned()
+    } else {
+        format!("{name}_account_{account}")
+    }
+}
+
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+struct Status {
+    db: Database,
+    account: i32,
+    written: HashMap<&'static str, String>,
+}
+impl Status {
+    fn new(db: Database, account: i32) -> Self {
+        Self {
+            db,
+            account,
+            written: HashMap::new(),
+        }
+    }
+    async fn write(&mut self, name: &'static str, value: String) {
+        if name != "listener_heartbeat" && self.written.get(name) == Some(&value) {
+            return;
+        }
+        let k = key(name, self.account);
+        let save = async {
+            const UPSERT: &str = "INSERT INTO metadata(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value";
+            match &self.db {
+                Database::Sqlite(p) => {
+                    sqlx::query(UPSERT).bind(&k).bind(&value).execute(p).await?;
+                }
+                Database::Postgres(p) => {
+                    sqlx::query(UPSERT).bind(&k).bind(&value).execute(p).await?;
+                }
+            }
+            Ok::<_, sqlx::Error>(())
+        };
+        if matches!(timeout(WRITE_TIMEOUT, save).await, Ok(Ok(()))) {
+            self.written.insert(name, value);
+        }
+    }
+    async fn flush(&mut self, stats: &Stats, beat: bool) {
+        if let Some(t) = stats.last_update {
+            self.write("listener_last_update", t.to_rfc3339()).await
+        }
+        self.write(
+            "listener_deletions_blocked",
+            stats.operations_discarded.to_string(),
+        )
+        .await;
+        if let Some(t) = stats.last_rate_limit {
+            self.write("listener_last_rate_limit", t.to_rfc3339()).await
+        }
+        if beat {
+            self.write("listener_heartbeat", Utc::now().to_rfc3339())
+                .await
+        }
+    }
+    async fn beats(&mut self, rx: &mut watch::Receiver<Stats>) {
+        loop {
+            sleep(Duration::from_secs(30)).await;
+            let stats = rx.borrow_and_update().clone();
+            self.flush(&stats, true).await;
+        }
+    }
+}
+
+use crate::wire::{Message, Peers, marked};
+use ta_telegram::{
+    Observation, PeerId, PeerRef,
+    tl::{
+        enums::{self, messages::Messages},
+        types,
+    },
+};
+
+impl Listener<'_> {
+    pub(super) async fn complete(&self, msg: Message<'_>) -> Option<types::Message> {
+        let tg = self.telegram?;
+        let peer = tg
+            .peer(PeerId::from_bot_api_dialog_id(msg.chat())?)
+            .await
+            .ok()??;
+        let result = tg
+            .rich_message(peer, msg.id().try_into().ok()?)
+            .await
+            .ok()?;
+        let messages = match result {
+            Messages::Messages(v) => v.messages,
+            Messages::Slice(v) => v.messages,
+            Messages::ChannelMessages(v) => v.messages,
+            _ => return None,
+        };
+        messages.into_iter().find_map(|m| {
+            let enums::Message::Message(m) = m else {
+                return None;
+            };
+            whole(&m, msg).then_some(m)
+        })
+    }
+
+    /// Recheck a bounded set of IDs after a gap. Only a verified, aligned
+    /// tombstone from the transport is deletion evidence. Missing peers,
+    /// incomplete results and unrelated messages cannot remove archive rows.
+    /// Recovery is no envelope: it keeps no replacements of its own and
+    /// leaves those of the envelope that a source holds.
+    pub async fn recover(
+        &mut self,
+        account: &Account,
+        client: &mut impl Client,
+        peer: PeerRef,
+        ids: &[i32],
+    ) -> Result<()> {
+        let held = std::mem::take(&mut self.replacing);
+        let result = self.recheck(account, client, peer, ids).await;
+        self.replacing = held;
+        result
+    }
+
+    async fn recheck(
+        &mut self,
+        account: &Account,
+        client: &mut impl Client,
+        peer: PeerRef,
+        ids: &[i32],
+    ) -> Result<()> {
+        if account.me().id() != self.owner {
+            return Err(Error::Invalid);
+        }
+        let chat = peer.id.bot_api_dialog_id().ok_or(Error::Invalid)?;
+        if !self.allows(chat, None) {
+            return Ok(());
+        }
+        let lookup = account.backup().lookup(peer, ids).await?;
+        let peers = match lookup.raw() {
+            Messages::Messages(r) => Peers::new(&r.users, &r.chats),
+            Messages::Slice(r) => Peers::new(&r.users, &r.chats),
+            Messages::ChannelMessages(r) => Peers::new(&r.users, &r.chats),
+            Messages::NotModified(_) => return Ok(()),
+        };
+        let mut pending = indexmap::IndexMap::new();
+        for (id, observation) in lookup.observations() {
+            match observation {
+                Observation::Present(enums::Message::Message(m)) => {
+                    let at = Utc::now().naive_utc();
+                    self.message(client, Message::Regular(m), true, &peers, &mut pending, at)
+                        .await?
+                }
+                Observation::Deleted => {
+                    for key in self.delete(Some(chat), &[id]).await? {
+                        pending.shift_remove(&key);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.flush(client, pending.iter()).await
+    }
+}
+
+/// The complete tree of the same message at the same edit, as 9.x requires.
+/// A later edit's text must not take this event's edit date.
+fn whole(m: &types::Message, event: Message<'_>) -> bool {
+    i64::from(m.id) == event.id()
+        && marked(&m.peer_id) == event.chat()
+        && Message::Regular(m).edit_date() == event.edit_date()
+        && matches!(&m.rich_message, Some(enums::RichMessage::Message(r)) if !r.part)
+}
+
+/// Identify a standalone envelope by its updates. A driven one has its
+/// source's identity, because two sources can deliver the same updates.
+pub(crate) fn digest(batch: &UpdateAndPeers) -> u64 {
+    let mut hash = DefaultHasher::new();
+    for (update, _) in &batch.0 {
+        update.to_bytes().hash(&mut hash);
+    }
+    hash.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ta_telegram::tl::{Deserializable, Serializable};
+
+    fn message(edit: i32, part: bool) -> types::Message {
+        let mut raw = vec![0; 8];
+        raw.extend(2_i32.to_bytes());
+        raw.extend(enums::Peer::from(PeerId::user(7).unwrap()).to_bytes());
+        raw.extend(10_i32.to_bytes());
+        raw.extend(String::new().to_bytes());
+        let mut m = types::Message::from_bytes(&raw).unwrap();
+        m.edit_date = Some(edit);
+        m.rich_message = Some(
+            types::RichMessage {
+                rtl: false,
+                part,
+                photos: vec![],
+                documents: vec![],
+                blocks: vec![],
+            }
+            .into(),
+        );
+        m
+    }
+
+    #[test]
+    fn partial_edit_expands_only_from_the_same_edit() {
+        let queued = message(50, true);
+        let event = Message::Regular(&queued);
+        assert!(whole(&message(50, false), event));
+        assert!(!whole(&message(51, false), event));
+        assert!(!whole(&message(50, true), event));
+    }
+}

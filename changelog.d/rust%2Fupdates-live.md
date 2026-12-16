@@ -1,0 +1,1 @@
+- Add the native listener library: it applies live Telegram events and can also push updates to the viewer and queue matching audio and video for transcription.
