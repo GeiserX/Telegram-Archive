@@ -24,7 +24,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-pub use store::{end_session, revoke_share, revoke_viewer};
+pub use store::{end_session, protect_sessions, revoke_share, revoke_viewer};
 use ta_db::Database;
 use ta_scope::{ChatScope, Principal};
 use tokio::sync::Semaphore;
@@ -58,6 +58,7 @@ impl Failure {
     const SETUP: Self = Self(503, "Viewer authentication is not configured");
     const BAD: Self = Self(400, "Invalid request");
     const INTERNAL: Self = Self(500, "Internal server error");
+    const NO_SHARE: Self = Self(403, "Share links need password authentication");
 }
 
 impl From<sqlx::Error> for Failure {

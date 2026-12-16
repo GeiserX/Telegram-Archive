@@ -102,8 +102,8 @@ pub async fn create(admin: Admin, body: Bytes) -> Result {
         .bind(&admin.username)
         .bind(&refs)
         .bind(no_download)
-        .bind(expires_at)
-        .bind(created_at)
+        .bind(expires_at.map(ta_db::Stamp))
+        .bind(ta_db::Stamp(created_at))
         .fetch_one(&mut *tx)
         .await?;
         // The link claims its name: channels left under it must not reach
@@ -182,13 +182,12 @@ pub async fn update(admin: Admin, Path(raw): Path<String>, body: Bytes) -> Resul
             Vec::new()
         };
         // Every link with the same label mints the same name, so a change
-        // of access ends every channel with the link's name, the siblings'
-        // too. A rename ends the old name's channels: a later link with the
-        // old label would own them. Ended sessions may carry an older name
-        // still, from before an earlier rename. A rename claims the new
-        // name too, so channels left under it go as well.
-        let mut names: Vec<&str> = ended.iter().map(|(_, name)| name.as_str()).collect();
-        names.extend(cached.values().map(String::as_str));
+        // of access ends every channel with the link's current name. A rename
+        // ends the old name's channels and claims the new name, so channels
+        // left under either go. Never purge stale usernames from ended or
+        // cached sessions: an earlier rename already purged those names, and
+        // another principal may own them now.
+        let mut names: Vec<&str> = Vec::new();
         if invalidate || before != after {
             names.extend(before.as_deref());
         }
@@ -231,10 +230,11 @@ pub async fn delete(admin: Admin, Path(raw): Path<String>) -> Result {
             .execute(&mut *tx)
             .await?
             .rows_affected();
-        let mut names: Vec<&str> = ended.iter().map(|(_, name)| name.as_str()).collect();
-        names.extend(cached.values().map(String::as_str));
-        names.extend(before.as_deref());
-        ta_db::purge_channels_many(&mut *tx, names).await?;
+        // Only purge the link's locked current name; stale usernames on
+        // ended or cached sessions may now belong to another principal.
+        if let Some(name) = before.as_deref() {
+            ta_db::purge_channels(&mut *tx, name).await?;
+        }
         tx.commit().await?;
         (deleted, ended)
     });

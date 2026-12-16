@@ -266,6 +266,12 @@ pub(super) async fn share(State(auth): State<Access>, req: Request) -> Result<Re
         return Err(Failure::SETUP);
     }
     let meta = RequestInfo::read(&req, &auth.cfg);
+    // The issued cookie signs in only under password authentication, and
+    // only on requests without a proxy identity. Anywhere else the exchange
+    // would mint a session nobody can use, so refuse it before any work.
+    if !auth.cfg.passwords() || meta.proxy.is_some() {
+        return Err(Failure::NO_SHARE);
+    }
     auth.attempt(&meta.ip, false, true)?;
     let data = payload(req).await?;
     let input = field(&data, "token")?.to_owned();
@@ -404,7 +410,8 @@ pub(super) async fn end_all(
         .cloned()
         .collect();
     let extra = (!memory.is_empty()).then_some(auth.cfg.master.as_str());
-    let mut ended = store::end_all(&auth.db, retained, extra)
+    let in_memory = retained.is_some_and(|key| auth.temporary.lock().unwrap().contains_key(key));
+    let (mut ended, kept) = store::end_all(&auth.db, retained, extra, in_memory)
         .await
         .map_err(|_| Failure::DB.into_response())?;
     {
@@ -415,7 +422,7 @@ pub(super) async fn end_all(
             }
         }
     }
-    let action = if retained.is_some() {
+    let action = if kept {
         "sessions_ended_all:kept_current"
     } else {
         "sessions_ended_all"

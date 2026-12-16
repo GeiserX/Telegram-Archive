@@ -14614,6 +14614,8 @@
                                                 currentUsername.value = tokenData.username || ''
                                                 noDownload.value = !!tokenData.no_download
                                             }
+                                        } else if (tokenRes.status === 403) {
+                                            loginError.value = t('Share login is unavailable in this setup')
                                         }
                                     } catch (e) { console.error('Token auto-login failed:', e) }
                                     // Remove token from URL to prevent leaking in browser history
@@ -14793,7 +14795,7 @@
                             for (const editMsg of editRows) {
                                 editMsg.text = data.new_text
                                 editMsg.edit_date = data.edit_date
-                                editMsg.edit_hide = data.edit_hide ? 1 : 0
+                                editMsg.edit_hide = data.edit_hide ?? null
                                 // An edit of the formatting only keeps the text; the frame
                                 // carries the new entities (none when the text was cut).
                                 if ('entities' in data) {
@@ -16324,6 +16326,11 @@
                             }
                             if (res.status === 429) {
                                 loginError.value = t('Too many attempts. Try again later.')
+                                return
+                            }
+                            // The server refuses a share token when its session could not sign in here.
+                            if (res.status === 403 && loginMode.value === 'token') {
+                                loginError.value = t('Share login is unavailable in this setup')
                                 return
                             }
                             throw new Error('Login failed')
@@ -18481,7 +18488,7 @@
 
                     // Check explicit flag first (available in v2.0+)
                     if (msg.is_outgoing !== undefined && msg.is_outgoing !== null) {
-                        return msg.is_outgoing === 1
+                        return msg.is_outgoing === true || msg.is_outgoing === 1
                     }
 
                     // Fallback for private chats (legacy)

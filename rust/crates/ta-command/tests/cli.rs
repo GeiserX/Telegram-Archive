@@ -10,6 +10,7 @@ struct Recorder {
     calls: Vec<String>,
     unhealthy: bool,
     rows: u64,
+    migrate_warnings: Vec<String>,
     flood: Option<u64>,
 }
 
@@ -21,11 +22,19 @@ impl Recorder {
 }
 
 impl Handlers for Recorder {
-    async fn migrate(&mut self, env: &Environment) -> HandlerResult {
+    async fn migration_status(&mut self, env: &Environment) -> HandlerResult<String> {
+        self.record(format!(
+            "migration-status {}",
+            env.get("DATABASE_PATH").unwrap_or("default")
+        ))?;
+        Ok("Database schema revision: 001".into())
+    }
+    async fn migrate(&mut self, env: &Environment) -> HandlerResult<Vec<String>> {
         self.record(format!(
             "migrate {}",
             env.get("DATABASE_PATH").unwrap_or("default")
-        ))
+        ))?;
+        Ok(self.migrate_warnings.clone())
     }
     async fn reset_chat_sync_cursor(&mut self, env: &Environment, id: i64) -> HandlerResult<u64> {
         for key in ["DOWNLOAD_MEDIA", "SYNC_DELETIONS_EDITS", "VERIFY_MEDIA"] {
@@ -935,6 +944,21 @@ fn failed_dotenv_discovery_is_retried() {
     );
 }
 
+// A read-only archive at the head migrates without its optional indexes and
+// says so on stderr, while stdout keeps its one line.
+#[test]
+fn migrate_writes_its_warnings_to_stderr() {
+    let mut f = Fixture::new(&[]);
+    let warning = "read-only archive: skipping 4 optional indexes; queries on the change feed will be slower (a, b, c, d)";
+    f.handler.migrate_warnings = vec![warning.into()];
+    let (out, err) = f.expect(BIN, &["migrate"], 0);
+    assert_eq!(out, "Database schema is up to date.\n");
+    assert_eq!(err.matches(warning).count(), 1, "{err}");
+    f.handler.migrate_warnings.clear();
+    let (_, err) = f.expect(BIN, &["migrate"], 0);
+    assert!(!err.contains("read-only archive"), "{err}");
+}
+
 // Review 4898419348 and 6312756210 (environment.rs:117): an `=` in a comment
 // is not an assignment, and padding never lets an unmatched quote through.
 #[test]
@@ -1185,4 +1209,15 @@ fn invalid_api_id_gives_guidance_without_echoing_input() {
         "Stats failed: TELEGRAM_API_ID must be the numeric API ID from https://my.telegram.org/apps (it looks like a placeholder or typo is still in place)\n"
     );
     assert!(f.handler.calls.is_empty());
+}
+
+#[test]
+fn migrate_status_reports_the_stamp_without_migrating() {
+    let mut f = Fixture::new(&[]);
+    let (out, _) = f.expect(BIN, &["migrate", "--status"], 0);
+    assert_eq!(out, "Database schema revision: 001\n");
+    assert_eq!(f.handler.calls, ["migration-status default"]);
+    f.handler.calls.clear();
+    f.expect(BIN, &["migrate"], 0);
+    assert_eq!(f.handler.calls, ["migrate default"]);
 }

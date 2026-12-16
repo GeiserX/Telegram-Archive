@@ -296,6 +296,26 @@ fn settings() -> enums::PeerNotifySettings {
 }
 
 #[tokio::test]
+async fn whitelist_requests_all_folders_with_a_bounded_page_size() {
+    let end = enums::messages::Dialogs::Dialogs(t::messages::Dialogs {
+        dialogs: vec![],
+        messages: vec![],
+        chats: vec![],
+        users: vec![],
+    });
+    let mock = Mock::new([Ok(end.to_bytes()), Ok(end.to_bytes())]);
+    for (i, budget) in [103, 3].into_iter().enumerate() {
+        mock.backup()
+            .dialogs(DialogCursor::all().with_limit(budget))
+            .await
+            .unwrap();
+        let request: messages::GetDialogs = mock.request(i);
+        assert_eq!(request.folder_id, None);
+        assert_eq!(request.limit, budget.min(100) as i32);
+    }
+}
+
+#[tokio::test]
 async fn folders_advance_by_peer_and_message_together() {
     let dialog = t::Dialog {
         pinned: false,
@@ -665,6 +685,21 @@ async fn download_migration_and_flood_retry_resume_same_chunk_without_clobber() 
     assert_eq!(calls[2], calls[3]);
 }
 
+// 9.x raises ShortDownloadError for any file shorter than its declared size,
+// an empty one included (message_utils.py:562-577).
+#[tokio::test]
+async fn an_empty_transfer_of_a_known_size_is_short() {
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("file");
+    let mock = Mock::new([chunk(vec![]), chunk(vec![])]);
+    let backup = mock.backup();
+    let result = backup.download(&source(Some(2)), &dest).await;
+    assert!(matches!(result, Err(Error::Short)), "{result:?}");
+    let result = backup.download(&source(None), &dest).await;
+    assert!(matches!(result, Err(Error::Size)), "{result:?}");
+    assert!(!dest.exists());
+}
+
 #[tokio::test]
 async fn empty_truncated_oversized_expired_and_cdn_leave_no_files() {
     let root = tempfile::tempdir().unwrap();
@@ -684,11 +719,13 @@ async fn empty_truncated_oversized_expired_and_cdn_leave_no_files() {
         Ok(redirect.to_bytes()),
     ]);
     let backup = mock.backup();
-    for size in [None, Some(2), Some(2)] {
-        assert!(matches!(
-            backup.download(&source(size), &dest).await,
-            Err(Error::Size)
-        ));
+    for (size, short) in [(None, false), (Some(2), true), (Some(2), false)] {
+        let result = backup.download(&source(size), &dest).await;
+        if short {
+            assert!(matches!(result, Err(Error::Short)), "{result:?}");
+        } else {
+            assert!(matches!(result, Err(Error::Size)), "{result:?}");
+        }
     }
     assert!(matches!(
         backup.download(&source(None), &dest).await,

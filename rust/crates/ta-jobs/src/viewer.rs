@@ -80,7 +80,7 @@ impl Runner {
                  ON t.account_id=m.account_id AND t.media_id=m.id
                  WHERE m.downloaded=1 AND t.status='queued' AND t.job_id IS NULL
                  AND t.preset IS NULL AND t.requested_at >= $1",
-                Utc::now().naive_utc() - Duration::hours(24)
+                ta_db::Stamp(Utc::now().naive_utc() - Duration::hours(24))
             );
             if count as usize >= max_open {
                 return Ok(Ask::Full);

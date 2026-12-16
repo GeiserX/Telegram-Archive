@@ -9,7 +9,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     future::poll_fn,
     pin::pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::Poll,
 };
 use tl::{
@@ -1047,6 +1050,7 @@ impl Inbox {
             early: queued,
             late,
             pending: None,
+            held: None,
         })
     }
 }
@@ -1054,6 +1058,13 @@ impl Inbox {
 enum Wake {
     Journal,
     Memory(Vec<u8>),
+}
+
+static ENVELOPES: AtomicU64 = AtomicU64::new(1);
+
+/// A new envelope identity. No other envelope in this process shares it.
+pub fn envelope_id() -> u64 {
+    ENVELOPES.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Keep whole update envelopes together. A checkpoint for one message from
@@ -1068,6 +1079,8 @@ pub struct Listener<'a> {
     early: VecDeque<(i64, Vec<u8>)>,
     late: Wakes,
     pending: Option<UpdateAndPeers>,
+    // The identity of `pending`, kept until ack, also across cancellation.
+    held: Option<u64>,
     delivered: bool,
 }
 
@@ -1145,8 +1158,15 @@ impl Listener<'_> {
                 }
             }
         }
+        self.held.get_or_insert_with(envelope_id);
         let batch = self.pending.as_ref().unwrap();
         cache(self.backup.session, &batch.1, &batch.2).await
+    }
+
+    /// The identity of the batch last returned, the same on every repeat of
+    /// it until ack. Zero before the first batch.
+    pub fn pending_id(&self) -> u64 {
+        self.held.unwrap_or(0)
     }
 
     /// Call only after all effects of the current batch have been committed.
@@ -1166,6 +1186,7 @@ impl Listener<'_> {
                 .map_err(|_| Error::Store)?;
         }
         self.pending = None;
+        self.held = None;
         self.delivered = false;
         Ok(())
     }

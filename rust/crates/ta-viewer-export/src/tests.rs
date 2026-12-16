@@ -262,8 +262,10 @@ async fn exercise(db: Database) {
     )
     .unwrap();
     fs::write(root.join("outside.jpg"), "hidden").unwrap();
-    fs::create_dir_all(root.join("thumbs/320/-7")).unwrap();
-    fs::write(root.join("thumbs/320/-7/clip.mp4.webp"), "cached").unwrap();
+    let scoped_thumbs =
+        ta_export::media::thumbnail_cache_dir(&root.join("media"), Some(&root.join("thumbs")));
+    fs::create_dir_all(scoped_thumbs.join("320/-7")).unwrap();
+    fs::write(scoped_thumbs.join("320/-7/clip.mp4.webp"), "cached").unwrap();
     let response = request(&router, "mine/export?format=html&media=video,photo").await;
     assert_eq!(response.headers()["content-type"], "application/zip");
     assert_eq!(

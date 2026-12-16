@@ -206,18 +206,27 @@ async fn dispatch(
 ) -> HandlerResult {
     // Startup has resolved the final --data-dir and loaded dotenv. Migrate
     // this same target before any DB access, including the early cursor reset.
-    let explicit = matches!(cmd, Command::Migrate);
-    if explicit
-        || (env.get("TA_CONTAINER_MIGRATE") == Some("1")
-            && !matches!(cmd, Command::Auth { .. } | Command::Config))
-    {
-        handlers.migrate(env).await?;
-        let message = "Database schema is up to date.";
-        if explicit {
-            writeln!(out, "{message}")?;
+    match cmd {
+        Command::Migrate { status: true } => {
+            writeln!(out, "{}", handlers.migration_status(env).await?)?;
             return Ok(());
         }
-        writeln!(err, "{message}")?;
+        Command::Migrate { status: false } => {
+            for warning in handlers.migrate(env).await? {
+                writeln!(err, "{warning}")?;
+            }
+            writeln!(out, "Database schema is up to date.")?;
+            return Ok(());
+        }
+        _ => (),
+    }
+    if env.get("TA_CONTAINER_MIGRATE") == Some("1")
+        && !matches!(cmd, Command::Auth { .. } | Command::Config)
+    {
+        for warning in handlers.migrate(env).await? {
+            writeln!(err, "{warning}")?;
+        }
+        writeln!(err, "Database schema is up to date.")?;
     }
     if let Command::BackfillTopics { chat_id } = cmd {
         // The reset commits even if configuration or capture later fails.
@@ -346,7 +355,7 @@ async fn dispatch(
             }
             handlers.export_chat(ctx, args, window, html).await
         }
-        Command::Migrate | Command::BackfillTopics { .. } => {
+        Command::Migrate { .. } | Command::BackfillTopics { .. } => {
             unreachable!("handled before configuration")
         }
     }

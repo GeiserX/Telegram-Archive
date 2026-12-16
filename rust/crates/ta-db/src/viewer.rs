@@ -131,9 +131,11 @@ impl AvatarPhotos {
         };
         match self {
             Self::Any => stem.split('_').next() == Some(id.to_string().as_str()),
+            // The route opens `{id}_{photo}.jpg` with the id as written, so
+            // another spelling of the number (`7_007.jpg`) is not served.
             Self::Only(photos) => stem
                 .strip_prefix(&format!("{id}_"))
-                .and_then(|photo| photo.parse().ok())
+                .and_then(|photo| photo.parse::<i64>().ok().filter(|p| p.to_string() == photo))
                 .is_some_and(|photo| photos.contains(&photo)),
         }
     }
@@ -232,6 +234,7 @@ mod avatar_tests {
         let only = AvatarPhotos::Only(HashSet::from([45]));
         assert!(only.allows("8_45.jpg", 8));
         assert!(!only.allows("8.jpg", 8) && !only.allows("8_46.jpg", 8));
+        assert!(!only.allows("8_045.jpg", 8) && !only.allows("8_+45.jpg", 8));
         assert!(!AvatarPhotos::Only(HashSet::new()).allows("8_45.jpg", 8));
     }
 }

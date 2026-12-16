@@ -10,6 +10,7 @@ use axum::{
 use chrono::NaiveDateTime;
 use futures_util::TryStreamExt;
 use regex::Regex;
+use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 use ta_db::Database;
@@ -54,6 +55,53 @@ async fn service_filter(db: &Database) -> Result<&'static str, Error> {
 }
 
 const SCAN_CAP: usize = 3000;
+const LOOKAHEAD: usize = SCAN_CAP + 1;
+
+/// The SQL prefilter: every text holding the tag in any simple case-fold
+/// variant, which is exactly what the `(?i)` boundary regex can accept.
+/// SQLite `lower()` and LIKE fold only ASCII, and PostgreSQL ILIKE folds by
+/// the database locale, so each letter becomes the set of its variants
+/// instead (`k` also matches the Kelvin sign, `s` the long s). Only true
+/// variants are candidates, so unrelated tags never use up the scan cap.
+/// SQLite reads it as a GLOB pattern, PostgreSQL as a regular expression.
+/// Route validation admits only letters, digits and `_` after `#`, and `$`
+/// before a cashtag. Any other character is still matched literally.
+/// A cashtag matches case-sensitively, so its letters are not folded.
+fn candidate(tag: &str, pg: bool) -> String {
+    let fold = tag.starts_with('#');
+    let mut out = String::from(if pg { "" } else { "*" });
+    for c in tag.chars() {
+        let mut class = ClassUnicode::new([ClassUnicodeRange::new(c, c)]);
+        if fold {
+            class.case_fold_simple();
+        }
+        let variants: String = class
+            .iter()
+            .flat_map(|range| range.start()..=range.end())
+            .collect();
+        match (variants.chars().count(), c) {
+            (1, c) if pg && !c.is_alphanumeric() => {
+                out.push('\\');
+                out.push(c);
+            }
+            (1, '*' | '?' | '[') => {
+                out.push('[');
+                out.push(c);
+                out.push(']');
+            }
+            (1, _) => out.push(c),
+            _ => {
+                out.push('[');
+                out.push_str(&variants);
+                out.push(']');
+            }
+        }
+    }
+    if !pg {
+        out.push('*');
+    }
+    out
+}
 
 // Python's \w is letters, numbers and underscore, excluding combining marks.
 static VALID: LazyLock<Regex> =
@@ -100,14 +148,10 @@ pub(super) async fn search(
         regex::escape(&tag)
     ))
     .expect("validated literal tag");
-    let pattern = format!("%{}%", tag.replace('_', r"\_"));
     let grants = Grants::from(&user.scope);
     let pg = matches!(db, Database::Postgres(_));
-    let prefilter = if pg {
-        r"m.text ILIKE $1 ESCAPE '\'"
-    } else {
-        r"lower(m.text) LIKE lower($1) ESCAPE '\'"
-    };
+    let pattern = candidate(&tag, pg);
+    let prefilter = if pg { "m.text ~ $1" } else { "m.text GLOB $1" };
     let filter = match scope {
         "chat" => "m.account_id=$5 AND m.chat_id=$6",
         "mine" => "m.is_outgoing=1",
@@ -138,7 +182,7 @@ pub(super) async fn search(
                c.type AS chat_type
         FROM messages m {CHAT} {SENDER}
         WHERE m.text IS NOT NULL AND {prefilter} AND {filter} AND {fold}{visibility}
-        ORDER BY {ORDER} LIMIT {SCAN_CAP}",
+        ORDER BY {ORDER} LIMIT {LOOKAHEAD}",
         access(pg)
     );
 
@@ -176,7 +220,13 @@ pub(super) async fn search(
     let mut scanned = 0;
     let mut matched = 0;
     let mut results = Vec::new();
+    let mut capped = false;
     while let Some(row) = rows.try_next().await? {
+        // One row past the cap only proves the scan stopped before the end.
+        if scanned == SCAN_CAP {
+            capped = true;
+            break;
+        }
         scanned += 1;
         if boundary.is_match(&row.text) {
             if (offset..end).contains(&matched) {
@@ -189,7 +239,6 @@ pub(super) async fn search(
         }
     }
     let more = matched > end;
-    let capped = scanned == SCAN_CAP;
     Ok(Json(json!({
         "tag": tag, "results": results, "has_more": more, "truncated": capped && !more,
         "total": (offset == 0).then_some(matched), "total_capped": (offset == 0).then_some(capped)
@@ -253,5 +302,52 @@ impl TagHit {
             "sender_name": self.sender_name, "sender_account_id": self.sender_account_id,
             "chat_ref": self.chat_ref, "chat_title": title, "chat_type": self.chat_type,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::candidate;
+
+    // Each tag matches its own text and nothing a metacharacter could reach.
+    const LITERALS: [(&str, &str, &str); 6] = [
+        ("#a.b", "x #A.B y", "x #axb y"),
+        ("#c++", "x #c++ y", "x #cc y"),
+        ("#x[1]", "x #X[1] y", "x #x1 y"),
+        ("#a*b", "x #a*b y", "x #azzb y"),
+        ("#a?b", "x #a?b y", "x #azb y"),
+        ("$a|b(c)^{2}\\", "$a|b(c)^{2}\\", "$a"),
+    ];
+
+    #[tokio::test]
+    async fn sqlite_pattern_matches_metacharacters_literally() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        for (tag, hit, miss) in LITERALS {
+            let pattern = candidate(tag, false);
+            let glob = |text: &'static str| {
+                let pattern = pattern.clone();
+                let pool = pool.clone();
+                async move {
+                    sqlx::query_scalar::<_, bool>("SELECT $1 GLOB $2")
+                        .bind(text)
+                        .bind(pattern)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap()
+                }
+            };
+            assert!(glob(hit).await, "{tag} {pattern} {hit}");
+            assert!(!glob(miss).await, "{tag} {pattern} {miss}");
+        }
+    }
+
+    #[test]
+    fn postgres_pattern_escapes_every_metacharacter() {
+        assert_eq!(candidate("#a.b", true), r"\#[Aa]\.[Bb]");
+        assert_eq!(candidate("#c++", true), r"\#[Cc]\+\+");
+        assert_eq!(candidate("#x[1]", true), r"\#[Xx]\[1\]");
+        assert_eq!(candidate("$XY", true), r"\$XY");
+        assert_eq!(candidate("$a|b(c)^{2}\\", true), r"\$a\|b\(c\)\^\{2\}\\");
+        assert_eq!(candidate("#k\u{17f}", true), "\\#[Kk\u{212a}][Ss\u{17f}]");
     }
 }

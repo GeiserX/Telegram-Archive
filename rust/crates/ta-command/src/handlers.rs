@@ -63,8 +63,14 @@ impl MediaReport {
 /// always fails. Handlers own connections, cleanup and report rendering.
 #[allow(async_fn_in_trait)]
 pub trait Handlers {
-    /// Upgrade the database selected by the supplied environment.
-    async fn migrate(&mut self, _env: &Environment) -> Result {
+    /// Report its current stamp without creating or upgrading the database.
+    async fn migration_status(&mut self, _env: &Environment) -> Result<String> {
+        unavailable()
+    }
+    /// Upgrade the database selected by the supplied environment. Returns
+    /// warnings for the operator, such as optional work a read-only archive
+    /// could not take.
+    async fn migrate(&mut self, _env: &Environment) -> Result<Vec<String>> {
         unavailable()
     }
     /// Commit the cursor reset and return the number of matching chat rows.

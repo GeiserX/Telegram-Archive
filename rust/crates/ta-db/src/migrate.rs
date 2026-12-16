@@ -8,7 +8,33 @@ pub const HEAD: &str = "044";
 /// Create an empty archive or upgrade a supported archive. All
 /// DDL, backfills and bookkeeping share a single transaction and lock.
 pub async fn migrate(db: &Database) -> Result<()> {
-    match db {
+    migrate_report(db).await.map(|_| ())
+}
+
+/// What a successful migration left undone.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Migrated {
+    /// Optional indexes not created because the archive is read-only.
+    pub skipped_indexes: Vec<&'static str>,
+}
+
+impl Migrated {
+    /// The warning to show the operator, if any.
+    pub fn warning(&self) -> Option<String> {
+        (!self.skipped_indexes.is_empty()).then(|| {
+            let count = self.skipped_indexes.len();
+            let noun = if count == 1 { "index" } else { "indexes" };
+            format!(
+                "read-only archive: skipping {count} optional {noun}; queries on the change feed will be slower ({})",
+                self.skipped_indexes.join(", ")
+            )
+        })
+    }
+}
+
+/// [migrate], and report what it had to leave undone.
+pub async fn migrate_report(db: &Database) -> Result<Migrated> {
+    let skipped_indexes = match db {
         Database::Sqlite(pool) => {
             let mut conn = pool.acquire().await?;
             // DDL and backfills use unqualified identifiers. Never let a
@@ -69,8 +95,9 @@ pub async fn migrate(db: &Database) -> Result<()> {
             }
             .await;
             let cleanup = guard.finish().await;
-            outcome?;
+            let skipped = outcome?;
             cleanup.map_err(|_| Error::CommittedCleanup)?;
+            skipped
         }
         Database::Postgres(pool) => {
             let mut tx = pool.begin().await?;
@@ -83,11 +110,12 @@ pub async fn migrate(db: &Database) -> Result<()> {
             sqlx::query("SET LOCAL TIME ZONE 'UTC'")
                 .execute(&mut *tx)
                 .await?;
-            Session::Postgres(&mut tx).upgrade(true).await?;
+            let skipped = Session::Postgres(&mut tx).upgrade(true).await?;
             tx.commit().await?;
+            skipped
         }
-    }
-    Ok(())
+    };
+    Ok(Migrated { skipped_indexes })
 }
 
 async fn close_idle_readers(pool: &sqlx::SqlitePool) -> Result<()> {
@@ -172,7 +200,7 @@ async fn upgrade_sqlite(
     conn: &mut sqlx::SqliteConnection,
     exclusive: Option<&sqlx::SqlitePool>,
     can_rebuild: bool,
-) -> Result<()> {
+) -> Result<Vec<&'static str>> {
     let mut tx = if let Some(pool) = exclusive {
         sqlx::raw_sql("PRAGMA busy_timeout=0; PRAGMA locking_mode=EXCLUSIVE")
             .execute(&mut *conn)
@@ -190,6 +218,10 @@ async fn upgrade_sqlite(
                     retried = true;
                     close_idle_readers(pool).await?;
                 }
+                // busy_timeout=0 above: another program holds the file.
+                Err(error) if crate::sqlite_code(&error).is_some_and(|c| c & 0xff == 5) => {
+                    return Err(Error::UpgradeBusy);
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -198,13 +230,15 @@ async fn upgrade_sqlite(
     };
     let result = Session::Sqlite(&mut tx).upgrade(can_rebuild).await;
     match result {
-        Ok(()) => tx.commit().await?,
+        Ok(skipped) => {
+            tx.commit().await?;
+            Ok(skipped)
+        }
         Err(error) => {
             tx.rollback().await?;
-            return Err(error);
+            Err(error)
         }
     }
-    Ok(())
 }
 
 /// The fixed-width SQLite form of an archive timestamp that the change feed
@@ -269,6 +303,24 @@ const CHANGE_INDEXES: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
+/// The optional indexes v10 adds to a SQLite archive at the head revision.
+pub const OPTIONAL_INDEXES: [&str; 4] = [
+    CHANGE_INDEXES[0].2,
+    CHANGE_INDEXES[1].2,
+    CHANGE_INDEXES[2].2,
+    CHANGE_INDEXES[3].2,
+];
+
+// SQLITE_READONLY and its extended codes: the connection, the file or its
+// folder cannot be written. SQLITE_READONLY_DBMOVED means the file was
+// replaced under the connection, which is not a read-only archive. Any other
+// failure stays an error.
+fn read_only(error: &sqlx::Error) -> bool {
+    const DBMOVED: i32 = 1032;
+    matches!(error, sqlx::Error::Database(e)
+        if e.code().and_then(|c| c.parse::<i32>().ok()).is_some_and(|c| c & 0xff == 8 && c != DBMOVED))
+}
+
 // columns.txt is the ORM's table, ordered primary key and non-key columns.
 // Extra columns and private rollback tables can survive Python upgrades.
 fn validate(schema: &Capabilities) -> Result<()> {
@@ -298,14 +350,16 @@ impl Session<'_> {
         Ok(())
     }
 
-    async fn upgrade(&mut self, can_rebuild: bool) -> Result<()> {
+    async fn upgrade(&mut self, can_rebuild: bool) -> Result<Vec<&'static str>> {
         let mut before = self.inspect().await?;
         let sqlite = matches!(self, Self::Sqlite(_));
         let stamp = before.revision.clone();
         if stamp.as_deref() == Some(HEAD) {
             // Refuse a broken archive before any DDL or backfill touches it.
             validate(&before)?;
-            return self.extend().await;
+            // At the head only the optional indexes can be missing, so a
+            // read-only archive keeps working without them, as on 9.x.
+            return self.extend(true).await;
         }
         if before.has_table("alembic_version")
             && (stamp.is_none() || before.primary_key("alembic_version") != ["version_num"])
@@ -329,15 +383,23 @@ impl Session<'_> {
                     && revision.is_none()
             }
             Self::Postgres(c) => {
-                sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_class t
+                let schemas: Vec<String> = sqlx::query_scalar(
+                    "SELECT DISTINCT t.relnamespace::regnamespace::text FROM pg_class t
                  WHERE t.relkind IN ('r','p','v','m','f') AND pg_table_is_visible(t.oid)
                    AND t.relnamespace <> 'pg_catalog'::regnamespace
-                   AND (t.relnamespace <> current_schema()::regnamespace OR $1))",
+                   AND (t.relnamespace <> current_schema()::regnamespace OR $1)
+                 ORDER BY 1",
                 )
                 .bind(revision.is_none())
-                .fetch_one(&mut **c)
-                .await?
+                .fetch_all(&mut **c)
+                .await?;
+                // 9.x upgraded such an archive in place. Name what is in the
+                // way and send the user through 9.14.2, which reaches the
+                // head, where v10 never runs this check.
+                if revision.is_some() && !schemas.is_empty() {
+                    return Err(Error::OtherSchemas(schemas.join(", ")));
+                }
+                !schemas.is_empty()
             }
         };
         if unsafe_target {
@@ -445,7 +507,7 @@ impl Session<'_> {
         })
         .await?;
         self.add_columns(&before).await?;
-        self.extend().await?;
+        self.extend(false).await?;
         self.run(include_str!("../sql/indexes.sql")).await?;
         self.search(&before).await?;
         if let Some(rev) = revision {
@@ -483,7 +545,7 @@ impl Session<'_> {
         if affected != 1 || self.read_revision().await?.as_deref() != Some(HEAD) {
             return Err(Error::Incompatible);
         }
-        Ok(())
+        Ok(Vec::new())
     }
 
     async fn add_columns(&mut self, before: &Capabilities) -> Result<()> {
@@ -536,19 +598,30 @@ impl Session<'_> {
     /// The SQLite indexes v10 adds to a 9.x archive. Python 9.x ignores them,
     /// and the revision stays at [HEAD], so 9.14.2 still opens and writes the
     /// archive. Writes only when an index is missing.
-    async fn extend(&mut self) -> Result<()> {
+    async fn extend(&mut self, allow_read_only: bool) -> Result<Vec<&'static str>> {
         let schema = self.inspect().await?;
-        if matches!(self, Self::Sqlite(_)) {
+        let mut skipped = Vec::new();
+        if let Self::Sqlite(c) = self {
             // The change feed orders SQLite timestamps by a fixed-width form,
             // so Python's six-digit fractions and bare seconds tie. Index that
             // exact expression, or every page sorts the whole stream.
             for (table, column, name, sql) in CHANGE_INDEXES {
-                if schema.has_column(table, column) && !schema.has_index(name) {
-                    self.run(*sql).await?;
+                if !schema.has_column(table, column) || schema.has_index(name) {
+                    continue;
+                }
+                if !skipped.is_empty() {
+                    // One read-only failure answers for the rest.
+                    skipped.push(*name);
+                    continue;
+                }
+                match sqlx::raw_sql(*sql).execute(&mut **c).await {
+                    Ok(_) => {}
+                    Err(error) if allow_read_only && read_only(&error) => skipped.push(*name),
+                    Err(error) => return Err(error.into()),
                 }
             }
         }
-        Ok(())
+        Ok(skipped)
     }
 
     async fn search(&mut self, before: &Capabilities) -> Result<()> {
@@ -625,7 +698,7 @@ impl Session<'_> {
                 Self::Sqlite(c) => {
                     sqlx::query(INSERT)
                         .bind(id)
-                        .bind(seen.format("%F %T%.6f").to_string())
+                        .bind(crate::Stamp(seen))
                         .execute(&mut **c)
                         .await?;
                 }
@@ -645,6 +718,25 @@ impl Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_warning_counts_indexes_in_words() {
+        let warning = |names: &[&'static str]| {
+            Migrated {
+                skipped_indexes: names.to_vec(),
+            }
+            .warning()
+        };
+        assert_eq!(warning(&[]), None);
+        assert_eq!(
+            warning(&["a"]).unwrap(),
+            "read-only archive: skipping 1 optional index; queries on the change feed will be slower (a)"
+        );
+        assert_eq!(
+            warning(&["a", "b"]).unwrap(),
+            "read-only archive: skipping 2 optional indexes; queries on the change feed will be slower (a, b)"
+        );
+    }
 
     #[test]
     fn dropping_outside_runtime_restores_the_connection() {
