@@ -160,7 +160,18 @@ pub async fn download_attachment_to(
     config: &ta_config::MediaConfig,
     path: &Path,
 ) -> Result<()> {
-    transport::transfer(&source, peer, message, file, path, config, None)
+    gap_transfer(&source, peer, message, file, config, path).await
+}
+
+async fn gap_transfer(
+    source: &impl Source,
+    peer: PeerRef,
+    message: i64,
+    file: &Attachment,
+    config: &ta_config::MediaConfig,
+    path: &Path,
+) -> Result<()> {
+    transport::transfer(source, peer, message, file, path, config, None)
         .await
         .map_err(|_| Error::Client)
 }

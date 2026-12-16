@@ -49,6 +49,10 @@ pub enum Error {
     ShortDownload,
     #[error("client request failed")]
     Client,
+    /// Telegram rejected the session. No file attempt can fix it, so the
+    /// caller ends its pass and reports a sign-in problem.
+    #[error("Telegram authorization lost")]
+    Unauthorized,
 }
 
 impl From<sqlx::Error> for Error {

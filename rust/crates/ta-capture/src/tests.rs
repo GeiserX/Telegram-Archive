@@ -799,6 +799,33 @@ async fn short_and_timed_out_downloads_use_the_same_attempts() {
     }
 }
 
+// The gap fill stops on an auth failure in a refresh, as the sweep does:
+// it reports a sign-in problem and requests nothing more.
+#[tokio::test]
+async fn a_gap_transfer_reports_an_auth_failure_in_a_refresh() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let auth: [fn() -> RpcError; 2] = [|| RpcError::Unauthorized, || RpcError::CodeExpired];
+    for error in auth {
+        let shown = error().to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let source = Fake {
+            expired: 1,
+            refresh_error: Some(error),
+            ..Default::default()
+        };
+        let result = gap_transfer(&source, peer(), 4, &file, &config.media, &path).await;
+        assert!(
+            matches!(result, Err(Error::Unauthorized)),
+            "{shown}: {result:?}"
+        );
+        assert_eq!(*source.saves.lock().unwrap(), 1, "{shown}");
+        assert_eq!(*source.refreshes.lock().unwrap(), 1, "{shown}");
+        assert!(!path.exists(), "{shown}");
+    }
+}
+
 // 9.x swallows an RPC, connection or I/O error from the refresh and tries the
 // file again with the current reference (telegram_backup.py:4913-4915,
 // :5004-5018). Any other error leaves the refresh and ends the transfer.
