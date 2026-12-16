@@ -125,7 +125,15 @@ async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
     ta_viewer_access::protect_sessions(&db)
         .await
         .map_err(|_| "Could not protect viewer sessions. Check database write permissions.")?;
-    // Committed before push delivery starts and before the address is bound.
+    // Everything that can still fail runs before the start check, so a failed
+    // start keeps the record of the last clean stop. The address is bound but
+    // nothing is served until the check has committed.
+    let transcripts = ta_viewer_transcripts::router(db.clone())?;
+    let transcript_callback = ta_viewer_transcripts::public_router(db.clone())?;
+    let listener = TcpListener::bind((host.trim(), port))
+        .await
+        .map_err(|_| "Cannot bind viewer address")?;
+    // Committed before push delivery starts and before any request is answered.
     let cleared = ta_viewer_events::clean_stop::settle(&db)
         .await
         .map_err(|_| "Could not check push subscriptions. Check database write permissions.")?;
@@ -177,20 +185,15 @@ async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
             ta_viewer_stats::router(db.clone())
                 .layer(axum::Extension(ta_viewer_stats::PushEnabled(push))),
         )
-        .merge(ta_viewer_transcripts::router(db.clone())?)
+        .merge(transcripts)
         .merge(events)
         .merge(ta_viewer_media::router(db.clone()));
     let app = router(
         config,
         ta_viewer_access::router(db.clone(), protected)
             .merge(internal)
-            .merge(
-                ta_viewer_transcripts::public_router(db.clone())?.layer(axum::Extension(changes)),
-            ),
+            .merge(transcript_callback.layer(axum::Extension(changes))),
     );
-    let listener = TcpListener::bind((host.trim(), port))
-        .await
-        .map_err(|_| "Cannot bind viewer address")?;
     Ok((listener, app, Stopping { db, delivery }))
 }
 
