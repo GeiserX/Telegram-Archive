@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hard deletion on PostgreSQL, on an isolated socket-only cluster.
 //! Never read a connection URL or reuse a server.
+#![cfg(unix)]
 use super::*;
 use std::process::Command;
 
