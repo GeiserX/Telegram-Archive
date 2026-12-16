@@ -284,7 +284,7 @@ async fn store<F: Future<Output = Rpc<FileOutcome>>>(
             )
             .bind(doc.id)
             .bind(name)
-            .bind(ta_db::Stamp(ta_backup::now()))
+            .bind(ta_db::Stamp(ta_clock::now().naive_utc()))
             .execute(pool)
             .await?
             .rows_affected()
