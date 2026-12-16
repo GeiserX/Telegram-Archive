@@ -11,7 +11,11 @@ permissions:
 
 jobs:
   probe:
-    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
       run:
@@ -23,7 +27,7 @@ jobs:
       - name: Fetch the Windows wheel built from 4d4da5a8 (Wheels run 49736897685)
         uses: actions/download-artifact@v5
         with:
-          name: wheel-x86_64-pc-windows-msvc
+          name: ${{ matrix.os == 'ubuntu-24.04' && 'wheel-x86_64-unknown-linux-musl' || 'wheel-x86_64-pc-windows-msvc' }}
           path: wheel
           run-id: 49736897685
           github-token: ${{ github.token }}
@@ -36,7 +40,7 @@ jobs:
         run: |
           set +e
           run() { echo "::group::$1"; shift; "$@"; echo "exit=$?"; echo "::endgroup::"; }
-          base=$(mktemp -d); cd "$base"; W=$(cygpath -w "$base")
+          base=$(mktemp -d); cd "$base"; W=$(cygpath -w "$base" 2>/dev/null || echo "$base")
           echo "workdir $W"
 
           mkdir A && cd A
@@ -48,12 +52,15 @@ jobs:
           printf 'DATABASE_PATH=${BACKUP_PATH}/custom.db\n' > .env
           run "B hypothesis: --data-dir + DATABASE_PATH=\${BACKUP_PATH}/custom.db" archive-tg --data-dir data migrate
           { ls -R data 2>&1 || true; } | head -20
+          echo "--- where is custom.db?"; ls -la /custom.db /c/custom.db 2>&1; find "$base" -name 'custom*' 2>/dev/null
+          run "B config" archive-tg --data-dir data config show
+          rm -f /c/custom.db /custom.db
           cd "$base"
 
           mkdir C && cd C
           printf 'DATABASE_PATH=${BACKUP_PATH}/custom.db\n' > .env
           mkdir -p data/backups
-          run "C control: same .env, plain BACKUP_PATH from the environment, no --data-dir" env BACKUP_PATH="$(cygpath -w "$PWD/data/backups")" archive-tg migrate
+          run "C control: same .env, plain BACKUP_PATH from the environment, no --data-dir" env BACKUP_PATH="$(cygpath -w "$PWD/data/backups" 2>/dev/null || echo "$PWD/data/backups")" archive-tg migrate
           { ls -R data 2>&1 || true; } | head -20
           cd "$base"
 
@@ -62,7 +69,7 @@ jobs:
           run "D control: --data-dir + .env joined with a backslash" archive-tg --data-dir data migrate
           { ls -R data 2>&1 || true; } | head -20
       - name: The OS rule on its own
-        if: always()
+        if: always() && runner.os == 'Windows'
         run: |
           set +e
           python - <<'PY'
