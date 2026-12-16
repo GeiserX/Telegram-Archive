@@ -24,7 +24,7 @@ pub fn serve() -> ExitCode {
 async fn run() -> Result<(), String> {
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
-    let (listener, app) = tokio::select! {
+    let (listener, app, stopping) = tokio::select! {
         biased;
         result = &mut shutdown => return result.map_err(str::to_owned),
         result = start() => result?,
@@ -50,10 +50,38 @@ async fn run() -> Result<(), String> {
     let _ = stop.send(());
     // Both parity drivers allow five seconds, including runtime teardown.
     match tokio::time::timeout(Duration::from_secs(3), server).await {
-        Ok(result) => result.map_err(|_| "Viewer server failed".to_owned()),
+        Ok(result) => result.map_err(|_| "Viewer server failed".to_owned())?,
         Err(_) => {
             eprintln!("Viewer shutdown timed out while draining requests");
-            Ok(())
+            return Ok(());
+        }
+    }
+    stopping.finish().await;
+    Ok(())
+}
+
+/// What a clean stop does once the requests have drained. Anything that
+/// does not finish in time leaves no record, so the next start clears the
+/// stored push subscriptions.
+struct Stopping {
+    db: ta_db::Database,
+    delivery: ta_viewer_events::Delivery,
+}
+
+impl Stopping {
+    async fn finish(self) {
+        const NOT_RECORDED: &str =
+            "Clean stop not recorded: stored push subscriptions will be cleared at the next start";
+        if !self.delivery.stop(Duration::from_millis(500)).await {
+            eprintln!("{NOT_RECORDED}");
+            return;
+        }
+        let record = ta_viewer_events::clean_stop::record(&self.db);
+        if !matches!(
+            tokio::time::timeout(Duration::from_millis(500), record).await,
+            Ok(Ok(()))
+        ) {
+            eprintln!("{NOT_RECORDED}");
         }
     }
 }
@@ -78,7 +106,7 @@ async fn shutdown_signal() -> Result<(), &'static str> {
         .map_err(|_| "Cannot listen for viewer shutdown")
 }
 
-async fn start() -> Result<(TcpListener, axum::Router), String> {
+async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
     ta_config::environment::load().map_err(|_| "Invalid archive settings")?;
     let host = ta_config::environment::var("VIEWER_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let port: u16 = ta_config::environment::var("VIEWER_PORT")
@@ -97,12 +125,22 @@ async fn start() -> Result<(TcpListener, axum::Router), String> {
     ta_viewer_access::protect_sessions(&db)
         .await
         .map_err(|_| "Could not protect viewer sessions. Check database write permissions.")?;
+    // Committed before push delivery starts and before the address is bound.
+    let cleared = ta_viewer_events::clean_stop::settle(&db)
+        .await
+        .map_err(|_| "Could not check push subscriptions. Check database write permissions.")?;
+    if cleared > 0 {
+        eprintln!(
+            "Cleared {cleared} stored push subscriptions at start. \
+             Browsers subscribe again when the app is opened."
+        );
+    }
     start_statistics(&db, &settings).await;
     config.database = Some(match &db {
         ta_db::Database::Sqlite(pool) => crate::DatabaseProbe::Sqlite(pool.clone()),
         ta_db::Database::Postgres(pool) => crate::DatabaseProbe::Postgres(pool.clone()),
     });
-    let (events, internal, push, updates) =
+    let (events, internal, push, updates, delivery) =
         ta_viewer_events::split_routes(db.clone(), &settings.database_path).await;
     let (changes, mut incoming) =
         tokio::sync::broadcast::channel::<ta_viewer_transcripts::TranscriptChange>(128);
@@ -153,7 +191,7 @@ async fn start() -> Result<(TcpListener, axum::Router), String> {
     let listener = TcpListener::bind((host.trim(), port))
         .await
         .map_err(|_| "Cannot bind viewer address")?;
-    Ok((listener, app))
+    Ok((listener, app, Stopping { db, delivery }))
 }
 
 async fn start_statistics(db: &ta_db::Database, settings: &ta_config::Config) {
