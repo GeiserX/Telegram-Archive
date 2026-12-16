@@ -42,12 +42,17 @@ pub enum CaptureError {
     Telegram,
     #[error("Telegram rate limit exceeded, retry after {seconds} seconds")]
     Flood { seconds: u32 },
+    #[error("Telegram authorization lost, sign in again")]
+    Unauthorized,
 }
 
 impl From<ta_telegram::Error> for CaptureError {
     fn from(error: ta_telegram::Error) -> Self {
         match error {
             ta_telegram::Error::Flood { seconds, .. } => Self::Flood { seconds },
+            ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
+                Self::Unauthorized
+            }
             _ => Self::Telegram,
         }
     }

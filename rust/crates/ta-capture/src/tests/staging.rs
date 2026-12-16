@@ -206,3 +206,43 @@ async fn dropping_history_during_save_removes_the_partial_file() {
         0
     );
 }
+
+// An auth failure during a reference refresh stops the sweep at once and
+// reports it. 9.14.2 fails the file and stops at the next call; v10 stops
+// here, so no later file is requested and no row is charged an attempt.
+#[tokio::test]
+async fn an_auth_failure_in_a_refresh_stops_the_sweep() {
+    let auth: [fn() -> RpcError; 2] = [|| RpcError::Unauthorized, || RpcError::CodeExpired];
+    for error in auth {
+        let shown = error().to_string();
+        let root = tempfile::tempdir().unwrap();
+        let (db, archive, config) = setup(root.path()).await;
+        let mut first = raw(4);
+        first.media = Some(media(12));
+        let mut second = raw(5);
+        second.media = Some(media(13));
+        let fake = Fake {
+            expired: 1,
+            refresh_error: Some(error),
+            ..scripted(vec![first.into(), second.into()])
+        };
+        let mut c = client(fake, &db, archive.account_id(), &config);
+        let result = c.run(&archive).await;
+        assert!(
+            matches!(result, Err(CaptureError::Unauthorized)),
+            "{shown}: {result:?}"
+        );
+        assert_eq!(*c.source.saves.lock().unwrap(), 1, "{shown}");
+        assert_eq!(*c.source.refreshes.lock().unwrap(), 1, "{shown}");
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let charged: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media WHERE downloaded=1 OR download_attempts>0",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(charged, 0, "{shown}");
+    }
+}
