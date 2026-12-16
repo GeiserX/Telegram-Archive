@@ -273,20 +273,11 @@ async fn exercise(db: Database) {
     assert_eq!(response.headers()["cache-control"], "private, no-store");
     let archive = root.join("archive.zip");
     fs::write(&archive, bytes(response).await).unwrap();
-    let read = |entry: &str| {
-        let output = Command::new("unzip")
-            .arg("-p")
-            .arg(&archive)
-            .arg(format!("*/{entry}"))
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{entry}");
-        output.stdout
-    };
+    let read = |entry: &str| zip_entry(&archive, entry).unwrap_or_else(|| panic!("{entry}"));
     let html = String::from_utf8(read("messages.html")).unwrap();
     let index = String::from_utf8(read("index.html")).unwrap();
     assert!(index.contains(&format!(
-        " UTC by Telegram-Archive {}.</p>",
+        " UTC by Archive-TG {}.</p>",
         ta_export::APP_VERSION
     )));
     assert!(html.contains("👍 5"));
@@ -379,23 +370,16 @@ async fn html_export_reads_only_the_chats_own_legacy_folder() {
     assert_eq!(response.status(), 200);
     let archive = root.join("archive.zip");
     fs::write(&archive, bytes(response).await).unwrap();
-    let read = |entry: &str| {
-        Command::new("unzip")
-            .arg("-p")
-            .arg(&archive)
-            .arg(format!("*/{entry}"))
-            .output()
-            .unwrap()
-    };
+    let read = |entry: &str| zip_entry(&archive, entry);
     // Chat -7 was once stored under `7/`; an earlier row of -7 names
     // `7/own.bin`, so its own file is found there.
-    assert_eq!(read("files/10_1.bin").stdout, b"own");
+    assert_eq!(read("files/10_1.bin").unwrap(), b"own");
     // `8/` belongs to another chat and must never fill a missing `-8/` row.
-    assert!(!read("files/11_1.bin").status.success());
+    assert!(read("files/11_1.bin").is_none());
     // `7/` is also user chat 7's folder: a same-named file only that chat
     // names is not exported for -7.
-    assert!(!read("files/12_1.bin").status.success());
-    let html = String::from_utf8(read("messages.html").stdout).unwrap();
+    assert!(read("files/12_1.bin").is_none());
+    let html = String::from_utf8(read("messages.html").unwrap()).unwrap();
     assert!(html.contains("Missing from the archive") && !html.contains("files/11_1"));
     assert!(!html.contains("files/12_1"));
     db.close().await;
@@ -541,4 +525,17 @@ async fn generates_poster_on_cache_miss() {
     .await
     .unwrap();
     assert_eq!(&poster[8..12], b"WEBP");
+}
+
+/// One entry of the export zip, found under its top-level folder.
+fn zip_entry(archive: &FilePath, entry: &str) -> Option<Vec<u8>> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(archive).unwrap()).unwrap();
+    let name = zip
+        .file_names()
+        .map(Result::unwrap)
+        .find(|name| name.split_once('/').is_some_and(|(_, rest)| rest == entry))?
+        .into_owned();
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut zip.by_name(&name).unwrap(), &mut bytes).unwrap();
+    Some(bytes)
 }

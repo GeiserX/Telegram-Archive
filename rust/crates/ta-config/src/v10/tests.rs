@@ -300,3 +300,18 @@ fn an_invalid_part_size_falls_back_with_a_warning() {
         );
     }
 }
+
+#[test]
+fn the_probe_and_the_scheduler_read_one_heartbeat_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.env");
+    fs::write(&file, "HEARTBEAT_FILE=${BACKUP_PATH}/beat\n").unwrap();
+    let folders = || [("BACKUP_PATH".to_owned(), "/selected/backups".to_owned())];
+    let scheduler = Loaded::from_arguments(Role::Backup, Some(&file), folders(), false);
+    let probe = Loaded::heartbeat(Some(&file), folders()).unwrap();
+    assert_eq!(
+        scheduler.get("HEARTBEAT_FILE").map(String::as_str),
+        Some("/selected/backups/beat")
+    );
+    assert_eq!(scheduler.get("HEARTBEAT_FILE"), probe.get("HEARTBEAT_FILE"));
+}

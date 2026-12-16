@@ -2,6 +2,7 @@
 use sqlx::SqlitePool;
 use std::{fs, path::Path};
 use ta_db::Database;
+#[cfg(unix)]
 use ta_media::atomic::compute_file_hash;
 use ta_media_db::*;
 use tempfile::{TempDir, tempdir};
@@ -70,6 +71,9 @@ fn youtube_policy() -> CleanupPolicy {
 
 // A row of another account whose directory fails with ENOTDIR (works as
 // root too, unlike a 000-mode directory) keeps only same-named candidates.
+// Windows reports a path through a file as not found, so the fixture has no
+// unresolvable reference there.
+#[cfg(unix)]
 #[tokio::test]
 async fn unresolvable_reference_keeps_only_same_named_candidates() {
     let f = Fixture::new().await;

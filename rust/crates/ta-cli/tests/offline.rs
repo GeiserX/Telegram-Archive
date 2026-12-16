@@ -68,7 +68,9 @@ async fn a_migrated_archive_is_verified_before_the_first_backup() {
     f.migrate();
     let backups = f.0.path().join("backups");
     let backups = backups.to_str().unwrap();
-    assert_eq!(viewer_check(&[("BACKUP_PATH", backups)]), Some(true));
+    // Without file IDs (non-unix) the marker cannot prove identity.
+    let verified = if cfg!(unix) { Some(true) } else { None };
+    assert_eq!(viewer_check(&[("BACKUP_PATH", backups)]), verified);
     // Control: a viewer set to another database still gets the mismatch.
     let other = f.0.path().join("other.db");
     let other = other.to_str().unwrap();
@@ -128,9 +130,15 @@ async fn a_migrated_postgres_archive_is_verified_before_the_first_backup() {
 #[test]
 fn migration_uses_dotenv_and_ignores_unrelated_configuration() {
     let f = Fixture::new();
+    // Windows forbids `?` in a file name; the `%3F` escape is still checked.
+    let name = if cfg!(windows) {
+        "file %3F.db"
+    } else {
+        "file %3F?.db"
+    };
     fs::write(
         f.0.path().join(".env"),
-        "DATABASE_PATH='file %3F?.db'\nTELEGRAM_API_ID=invalid\n",
+        format!("DATABASE_PATH='{name}'\nTELEGRAM_API_ID=invalid\n"),
     )
     .unwrap();
     invoke(
@@ -139,7 +147,7 @@ fn migration_uses_dotenv_and_ignores_unrelated_configuration() {
             .arg("migrate"),
         0,
     );
-    assert!(f.0.path().join("file %3F?.db").is_file());
+    assert!(f.0.path().join(name).is_file());
     assert!(!f.0.path().join("backups/telegram_backup.db").exists());
     let (_, err) = invoke(
         f.command()

@@ -229,7 +229,8 @@ fn link(path: &Path, shared: &Path, target: &Path) -> Result<()> {
         ta_media::atomic::replace_prefix(path, target, size)?;
         return Ok(());
     }
-    let relative = Path::new("../_shared").join(suffix);
+    // Join by parts: Windows cannot follow a link target that holds `/`.
+    let relative = Path::new("..").join("_shared").join(suffix);
     // Restore the old name without touching any chat's link. Other chats
     // and historical versions may still refer to that exact name.
     if let Some(old) = missing_target(path, shared)? {

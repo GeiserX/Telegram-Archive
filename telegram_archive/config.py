@@ -1298,7 +1298,7 @@ class Config:
         self.stats_calculation_hour = stats_hour
 
         # Show stats in viewer UI
-        # When disabled, hides the stats dropdown next to "Telegram Archive" title
+        # When disabled, hides the stats dropdown next to "Archive-TG" title
         # Useful for restricted viewers where you don't want to expose total counts
         self.show_stats = _parse_bool_env("SHOW_STATS", True)
 

@@ -1,4 +1,4 @@
-"""One Telegram Archive process at a time on a session folder.
+"""One Archive-TG process at a time on a session folder.
 
 Two processes that write one Telethon session can lose or corrupt the login. A
 process that opens a session first takes an exclusive, non-blocking OS lock on
