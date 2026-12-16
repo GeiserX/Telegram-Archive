@@ -2,7 +2,9 @@
 
 The listener captures updates for one authorized account. The scheduler owns
 login, backup scheduling, database migration and shutdown. It decides whether
-to start a listener from `enable_listener`.
+to start a listener from `enable_listener`. This revision supplies the
+listener and its offline replay only. The scheduler and CLI do not start it
+yet, so an integrator opens it and calls `with_delivery` as below.
 
 1. Open a migrated `ta_db::Database`. Pass a clone, the account view from
    `Config::for_account`, and the authenticated `account.me().id()` to
@@ -59,8 +61,8 @@ document bytes. Photos and rich-message expansion require the account transport.
 
 `subscribe` provides best-effort account-tagged viewer events. A subscriber
 must enforce its own visibility rules, tolerate replays and reload on lag.
-Opening a listener keeps replay offline. The CLI calls `with_delivery` after
-checking the resolved archive account. This uses the existing PostgreSQL pool
+Opening a listener keeps replay offline. Call `with_delivery` after checking
+the resolved archive account. This uses the existing PostgreSQL pool
 or the configured SQLite viewer push endpoint. The listener awaits each viewer
 push after the corresponding write commits. Applied edits and first deletions
 also queue filtered webhooks with the archived sender and prior text. Delivery
