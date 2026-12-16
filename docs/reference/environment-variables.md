@@ -15,6 +15,8 @@ Under the stock `docker-compose.yml`:
 
 The viewer builds the same settings object as the backup. A shared check that fails stops the viewer too. A viewer that receives a bad `DELETION_MODE` or a bad `MASS_OPERATION_*` value refuses to start, even though it never uses them.
 
+Credentials sent to an http:// target travel in clear text, so use https or a trusted LAN for [`EVENT_WEBHOOK_HEADERS`](#event_webhook_headers), [`TRANSCRIPTION_API_KEY`](#transcription_api_key) and the SQLite push secret [`INTERNAL_PUSH_SECRET`](#internal_push_secret).
+
 ### Parsing rules
 
 - Booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `off`, in any case, with surrounding spaces ignored. Empty or unset means the default. Anything else stops startup with `Invalid boolean value for <NAME>`.
@@ -150,7 +152,7 @@ Feature page: [Media downloads](../configuration/media.md).
 | <span id="download_media_types"></span>`DOWNLOAD_MEDIA_TYPES` | empty, every type | backup | Comma-separated allow-list: `photo`, `video`, `video_note`, `animation`, `voice`, `audio`, `sticker`, `document`, `webpage`. An unknown type stops startup. Applies to the scheduled backup and the listener. `sticker` covers picture, animated and video stickers. Before 9.2.0 a video sticker counted as `video`. |
 | <span id="download_document_mime_types"></span>`DOWNLOAD_DOCUMENT_MIME_TYPES` | empty, every document | backup | Narrows `document` to full `type/subtype` MIME types. A document passes on an exact MIME match or on a file extension that belongs to one of the listed types. Wildcards and bare extensions stop startup. |
 | <span id="download_chat_description"></span>`DOWNLOAD_CHAT_DESCRIPTION` | `false` | backup | Fetch each chat's description or bio and member count every run, at one extra request per chat. |
-| <span id="download_timeout_seconds"></span>`DOWNLOAD_TIMEOUT_SECONDS` | `3600` | backup | Time limit for one download attempt. `0` turns the limit off. Time spent waiting out a FloodWait counts toward this limit. |
+| <span id="download_timeout_seconds"></span>`DOWNLOAD_TIMEOUT_SECONDS` | `3600` | backup | Time limit for one backup download attempt. `0` turns the limit off. Time spent waiting out a FloodWait counts toward this limit. It applies to the backup only: live listener downloads have no time limit, as in 9.14.2. |
 | <span id="media_flood_sleep_threshold"></span>`MEDIA_FLOOD_SLEEP_THRESHOLD` | `60` | backup | The backup and the listener wait out a FloodWait of up to this many seconds during a media transfer. `0` fails at once. |
 | <span id="media_max_filename_bytes"></span>`MEDIA_MAX_FILENAME_BYTES` | `143` | backup | Byte budget for a stored media file name. The file id prefix and the extension are always kept. The `import` command uses it too. |
 | <span id="media_max_download_attempts"></span>`MEDIA_MAX_DOWNLOAD_ATTEMPTS` | `5` | both | The retry pass gives up on a file after this many failed attempts. The viewer reads it only to split waiting from given-up files in Archive status. The stock compose does not pass it to the viewer. |

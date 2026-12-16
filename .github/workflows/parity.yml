@@ -50,8 +50,13 @@ jobs:
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked --bin rust-replay
           uv run --no-sync python -m rust.parity.backup --candidate rust/target/debug/rust-replay --all --backend both --handoff
+      - name: Replay live updates through both production listeners
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked -p ta-listener --example listener-replay
+          uv run --no-sync python -m rust.parity.listener --candidate rust/target/debug/examples/listener-replay --backend both
       - name: Install media encoders
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ffmpeg
       - name: Compare rendered thumbnails and exports

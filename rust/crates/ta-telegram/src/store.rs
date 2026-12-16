@@ -36,6 +36,7 @@ fn prepare(dir: &Path, fresh: bool) -> crate::Result<(PathBuf, File)> {
     let db = dir.join(DATABASE);
     let marker = dir.join(MARKER);
     if fresh {
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {

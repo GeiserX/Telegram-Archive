@@ -5,6 +5,10 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
 
+[features]
+# Lets tests fix `now`. Enable it only from [dev-dependencies].
+test-clock = []
+
 [dependencies]
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
