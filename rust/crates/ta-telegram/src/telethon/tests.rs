@@ -1485,18 +1485,33 @@ fn fs81_tree_without(root: &Path, skip: &[&str], files: &[&str]) -> Vec<Fs81Entr
         .collect()
 }
 
+/// Staging leftovers, found by name only. A live writer holds byte-range
+/// locks on its `-wal` and `-shm`, and Windows refuses to read locked bytes.
 fn fs81_leftovers(root: &Path) -> Vec<PathBuf> {
-    fs81_tree(root)
-        .into_iter()
-        .map(|(p, ..)| p)
-        .filter(|p| {
-            p.components().any(|c| {
-                c.as_os_str()
-                    .to_string_lossy()
-                    .starts_with(".ta-telethon-import-")
-            })
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if fs81_is_lock(&path) {
+                continue;
+            }
+            let rel = path.strip_prefix(base).unwrap().to_owned();
+            if path.symlink_metadata().unwrap().is_dir() {
+                walk(base, &path, out);
+            }
+            out.push(rel);
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out.retain(|p| {
+        p.components().any(|c| {
+            c.as_os_str()
+                .to_string_lossy()
+                .starts_with(".ta-telethon-import-")
         })
-        .collect()
+    });
+    out
 }
 
 /// Files a first start must never touch: a 9.x snapshot, an unrelated file
