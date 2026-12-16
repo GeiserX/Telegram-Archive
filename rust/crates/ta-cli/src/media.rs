@@ -375,24 +375,58 @@ enum Operation<'a> {
     },
 }
 
+/// One account's turn in `each_account`.
+enum Turn {
+    /// The account could not be resumed.
+    Unresumed,
+    /// It ran. `true` when it had an archive to work on.
+    Ran(bool),
+    /// It ran, and the remaining accounts must wait, as after a flood wait.
+    Stop,
+}
+
+/// Give each configured account its turn, in order.
+async fn turns(
+    indexes: &[usize],
+    err: &mut dyn std::io::Write,
+    mut turn: impl AsyncFnMut(usize, &mut dyn std::io::Write) -> HandlerResult<Turn>,
+) -> HandlerResult {
+    let mut completed = 0;
+    for &i in indexes {
+        match turn(i, &mut *err).await? {
+            Turn::Unresumed => writeln!(err, "Could not resume an authorized account.")?,
+            Turn::Ran(archived) => completed += usize::from(archived),
+            Turn::Stop => {
+                completed += 1;
+                break;
+            }
+        }
+    }
+    if completed == 0 {
+        return Err(Failure::failed("No authorized archive account available."));
+    }
+    Ok(())
+}
+
 async fn each_account(
     ctx: &mut Context<'_>,
     chat: Option<i64>,
     op: &mut Operation<'_>,
 ) -> HandlerResult {
+    let config = ctx.config;
+    let indexes: Vec<usize> = config.accounts.iter().map(|a| a.index).collect();
+    let err = &mut *ctx.err;
     with_db(ctx.env, async |db| {
         crate::runtime::check_schema(db).await?;
-        let mut completed = 0;
-        for cfg in &ctx.config.accounts {
-            let Ok(client) = crate::runtime::resume(ctx.config, cfg.index).await else {
-                writeln!(ctx.err, "Could not resume an authorized account.")?;
-                continue;
+        turns(&indexes, err, async |i, err| {
+            let Ok(client) = crate::runtime::resume(config, i).await else {
+                return Ok(Turn::Unresumed);
             };
-            let result: HandlerResult = async {
+            let result: HandlerResult<bool> = async {
                 let Some(account) = owner(db, client.me().id()).await.map_err(database_error)?
                 else {
-                    writeln!(ctx.err, "No archive for an authorized account.")?;
-                    return Ok(());
+                    writeln!(err, "No archive for an authorized account.")?;
+                    return Ok(false);
                 };
                 let source = client.backup();
                 match op {
@@ -400,27 +434,24 @@ async fn each_account(
                         rounds(db, &Reader::new(source), account, chat, *dry, report).await?
                     }
                     Operation::Details { apply, report } => {
-                        let scope = ctx.config.for_account(cfg.index).expect("configured index");
+                        let scope = config.for_account(i).expect("configured index");
                         details::run(db, account, chat, source, scope, *apply, report).await?;
                     }
                 }
-                completed += 1;
-                Ok(())
+                Ok(true)
             }
             .await;
             client
                 .shutdown()
                 .await
                 .map_err(|_| Failure::failed("Account shutdown failed."))?;
-            result?;
+            let archived = result?;
             if matches!(op, Operation::Details{report,..} if report.flood.is_some()) {
-                break;
+                return Ok(Turn::Stop);
             }
-        }
-        if completed == 0 {
-            return Err(Failure::failed("No authorized archive account available."));
-        }
-        Ok(())
+            Ok(Turn::Ran(archived))
+        })
+        .await
     })
     .await
 }
