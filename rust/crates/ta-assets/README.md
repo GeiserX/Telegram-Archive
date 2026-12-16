@@ -14,6 +14,7 @@ listener refreshes profile metadata on eligible service messages. Historical
 photo payloads never replace the current picture. Filesystem and transport
 failures leave message capture independent of the asset retry queue.
 
-The shared emoji queue drains after backup, during explicit maintenance and
-every five minutes while listening. A flood response defers work. Listener
-shutdown cancels the timer with the update stream.
+The shared emoji queue drains every five minutes while listening. A flood
+response defers work. Listener shutdown cancels the timer with the update
+stream. Draining after a backup and during explicit maintenance comes in a
+later stage.
