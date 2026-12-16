@@ -799,6 +799,28 @@ async fn short_and_timed_out_downloads_use_the_same_attempts() {
     }
 }
 
+// Both auth errors print 9.14.2's own sentence (telegram_backup.py:1272),
+// then the login page it points to (__init__.py:25). The one-shot backup
+// prints this text as its message.
+#[test]
+fn an_auth_failure_reads_as_9x_sign_in_message() {
+    for shown in [
+        CaptureError::Unauthorized.to_string(),
+        Error::Unauthorized.to_string(),
+    ] {
+        assert!(
+            shown.starts_with("Session not authorized. Please run authentication setup."),
+            "{shown}"
+        );
+        assert!(
+            shown.ends_with(
+                "https://geiserx.github.io/Telegram-Archive/getting-started/telegram-login/"
+            ),
+            "{shown}"
+        );
+    }
+}
+
 // The gap fill stops on an auth failure in a refresh, as the sweep does:
 // it reports a sign-in problem and requests nothing more.
 #[tokio::test]
