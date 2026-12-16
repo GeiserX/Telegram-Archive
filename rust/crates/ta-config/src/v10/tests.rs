@@ -458,14 +458,22 @@ fn a_schedule_the_scheduler_rejects_fails_the_check() {
             "SCHEDULE: Invalid cron expression for field hour.",
         ),
     ] {
+        // Commands still start, as in 9.x; only the check reports it.
         let loaded = read(Role::Backup, &[("SCHEDULE", schedule)]);
-        assert!(loaded.config().is_none(), "{schedule:?}");
-        assert_eq!(loaded.report.errors, [error], "{schedule:?}");
+        assert!(loaded.config().is_some(), "{schedule:?}");
+        assert!(loaded.report.errors.is_empty(), "{schedule:?}");
+        assert_eq!(
+            loaded.schedule_error().as_deref(),
+            Some(error),
+            "{schedule:?}"
+        );
     }
     // An unset value uses the default, and a valid one keeps its weekday hint.
-    assert!(read(Role::Backup, &[("SCHEDULE", "")]).config().is_some());
+    let loaded = read(Role::Backup, &[("SCHEDULE", "")]);
+    assert_eq!(loaded.schedule_error(), None);
     let loaded = read(Role::Backup, &[("SCHEDULE", "0 3 * * 1")]);
     assert!(loaded.config().is_some(), "{:?}", loaded.report.errors);
+    assert_eq!(loaded.schedule_error(), None);
     assert!(
         loaded
             .report

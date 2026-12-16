@@ -54,6 +54,12 @@ fn main() -> ExitCode {
         } else {
             Loaded::from_process(role, file.as_deref())
         };
+        if role == Role::Backup
+            && options.first().is_some_and(|v| v == "check")
+            && let Some(error) = loaded.schedule_error()
+        {
+            loaded.report.errors.push(error);
+        }
         if options.first().is_some_and(|v| v == "check")
             && let Some(config) = loaded.config()
             && let Err(error) = ta_db::Database::check_config(config)
