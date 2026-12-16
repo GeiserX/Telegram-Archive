@@ -313,6 +313,48 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_marker_never_vouches_for_a_file_that_replaced_the_open_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("archive.db");
+        let url = format!("sqlite:///{}", file.display());
+        let setup = Database::connect(&url).await.unwrap();
+        setup.migrate().await.unwrap();
+        setup.close().await;
+        // One connection, so every check below goes through the file it opened.
+        let backup = Database::Sqlite(
+            sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap(),
+        );
+        // Control: while the path names the open file, the marker matches.
+        backup.record_backup_database(dir.path()).await.unwrap();
+        assert_eq!(
+            backup.backup_database_matches(dir.path()).await.unwrap(),
+            Some(true)
+        );
+        // Replace the file at the path while the backup keeps its connection.
+        let staged = dir.path().join("staged.db");
+        fs::copy(&file, &staged).unwrap();
+        fs::rename(&staged, &file).unwrap();
+        backup.record_backup_database(dir.path()).await.unwrap();
+        // The viewer opens the replacement, which has the same revision.
+        let viewer = Database::connect(&url).await.unwrap();
+        assert_eq!(
+            viewer.backup_database_matches(dir.path()).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            backup.backup_database_matches(dir.path()).await.unwrap(),
+            None
+        );
+        viewer.close().await;
+        backup.close().await;
+    }
+
     #[test]
     fn offline_check_never_opens_the_target_or_publishes_credentials() {
         let dir = tempfile::tempdir().unwrap();
