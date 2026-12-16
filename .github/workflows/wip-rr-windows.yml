@@ -1,0 +1,49 @@
+name: WIP RR Windows baseline
+
+# Scratch workflow for the wip/rr-win branch only. Never merged.
+on:
+  push:
+    branches: ['wip/rr-win']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
+    steps:
+      - name: Git line-ending settings on this runner
+        working-directory: .
+        run: git config --show-origin --get-all core.autocrlf || echo "core.autocrlf unset"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: CR bytes in embedded text after checkout
+        working-directory: .
+        run: |
+          for f in rust/crates/ta-db/sql/*.sql rust/crates/ta-db/sql/*.txt rust/crates/ta-export/assets/* rust/crates/ta-viewer/api/* pyproject.toml; do
+            printf '%s %s\n' "$(tr -cd '\r' < "$f" | wc -c)" "$f"
+          done
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: Clippy, whole workspace
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Tests, whole workspace
+        if: always()
+        run: |
+          set -o pipefail
+          cargo test --locked --workspace --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Summary of test results
+        if: always()
+        run: |
+          grep -E '^test result:|^     Running|^test .* FAILED$' "$RUNNER_TEMP/test.log" || true
