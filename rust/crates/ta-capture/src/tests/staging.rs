@@ -6,6 +6,8 @@ use tokio::sync::Notify;
 #[derive(Default)]
 pub(super) struct Probe {
     short: usize,
+    /// A short attempt fails as the transport reports it, not as a short file.
+    reports: bool,
     pause: Option<Arc<Notify>>,
     attempts: Mutex<Vec<(PathBuf, fs::Metadata)>>,
 }
@@ -19,6 +21,9 @@ impl Probe {
             .lock()
             .unwrap()
             .push((path.to_owned(), path.metadata()?));
+        if self.reports && attempt <= self.short {
+            return Err(RpcError::Short);
+        }
         if let Some(started) = &self.pause {
             started.notify_one();
             return std::future::pending().await;
@@ -99,6 +104,21 @@ async fn history_publishes_the_transport_file_after_a_short_attempt() {
         );
         assert!(fs::read_link(path).unwrap().starts_with("../_shared/30"));
     }
+}
+
+#[tokio::test]
+async fn a_short_transport_read_keeps_the_retry_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let (db, archive, config) = setup(root.path()).await;
+    let fake = source(Probe {
+        short: 1,
+        reports: true,
+        ..Default::default()
+    });
+    let mut c = client(fake, &db, archive.account_id(), &config);
+    assert_eq!(c.run(&archive).await.unwrap().downloads, 1);
+    assert_eq!(*c.source.saves.lock().unwrap(), 2);
+    assert!(c.failure.is_none());
 }
 
 #[tokio::test]

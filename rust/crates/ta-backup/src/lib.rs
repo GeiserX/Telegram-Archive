@@ -4,7 +4,9 @@
 mod formatting;
 mod media;
 pub use formatting::{Formatting, archive_json};
-pub use store::Stamp;
+pub use store::now;
+#[cfg(any(test, feature = "test-clock"))]
+pub use store::{FixedClock, fix_clock};
 mod store;
 
 use chrono::NaiveDateTime;
@@ -22,8 +24,15 @@ pub fn reaction_prefix(account: i32, chat: i64) -> String {
     format!("reaction_observed_us:{account}:{chat}:")
 }
 
+/// The listener journals a pending reaction snapshot under this prefix,
+/// followed by `{chat}:{message}`.
+pub fn listener_reaction_prefix(account: i32) -> String {
+    format!("listener:reaction:{account}:")
+}
+
 /// Execute inside the chat purge transaction, after deleting its messages.
-/// Bind [reaction_prefix] as the sole parameter. Literal comparison avoids
+/// Bind [reaction_prefix], or [listener_reaction_prefix] followed by
+/// `{chat}:`, as the sole parameter. Literal comparison avoids
 /// treating underscores as wildcards or folding case on SQLite.
 pub const PURGE_REACTION_OBSERVATIONS: &str = "DELETE FROM metadata WHERE key >= CAST($1 AS TEXT)
         AND key <= CAST($1 AS TEXT) || '99999999999999999999'
@@ -273,7 +282,13 @@ impl Prepared {
                 return Err(Error::Invalid);
             }
             info.size = info.size.or_else(|| i64::try_from(doc.size).ok());
-            info.mime.get_or_insert_with(|| doc.mime_type.clone());
+            // An empty type is no type, as in 9.x: a photo has none.
+            if info.mime.as_deref() == Some("") {
+                info.mime = None;
+            }
+            if info.mime.is_none() && !doc.mime_type.is_empty() {
+                info.mime = Some(doc.mime_type.clone());
+            }
         }
         Ok(Self {
             account,
@@ -692,10 +707,12 @@ impl Listener<'_> {
     }
 
     /// Preserve first arrival order while retaining only the newest snapshot.
-    /// Leave the queue intact if the transaction fails.
-    pub async fn flush(&mut self, _now: NaiveDateTime) -> Result<()> {
+    /// Leave the queue intact if the transaction fails. Return the messages
+    /// whose aggregate the commit changed, decided under the write lock.
+    pub async fn flush(&mut self, _now: NaiveDateTime) -> Result<Vec<(i64, i64)>> {
+        let mut changed = vec![];
         if self.pending.is_empty() {
-            return Ok(());
+            return Ok(changed);
         }
         let mut tx = self.archive.writer().await?;
         tx.lock_chats(
@@ -708,18 +725,22 @@ impl Listener<'_> {
             if snapshot.partial && tx.has_reactions(self.archive.account, chat, id).await? {
                 continue;
             }
-            tx.reconcile(
-                self.archive.account,
-                chat,
-                id,
-                &snapshot.counts,
-                snapshot.at,
-                "listener",
-            )
-            .await?;
+            if tx
+                .reconcile(
+                    self.archive.account,
+                    chat,
+                    id,
+                    &snapshot.counts,
+                    snapshot.at,
+                    "listener",
+                )
+                .await?
+            {
+                changed.push((chat, id));
+            }
         }
         tx.commit().await?;
         self.pending.clear();
-        Ok(())
+        Ok(changed)
     }
 }

@@ -432,3 +432,27 @@ async fn timeout_drops_staged_bytes_and_charges_once() {
         1
     );
 }
+
+#[tokio::test]
+async fn download_date_keeps_six_fractional_digits() {
+    let (db, pool, root) = fixture([1]).await;
+    let at = chrono::DateTime::from_timestamp(1_735_689_600, 123_456_789)
+        .unwrap()
+        .naive_utc();
+    let _clock = ta_backup::fix_clock(at);
+    let report = fetch(
+        &db,
+        root.path(),
+        Pass::Backup,
+        async |_| Ok(vec![document(1, "image/webp", 3)]),
+        async |req, path| write(req, path).await,
+    )
+    .await;
+    assert_eq!(report.unwrap().saved, 1);
+    // 9.x writes exactly six digits, and SQLite compares the text.
+    let stored: String = sqlx::query_scalar("SELECT download_date FROM custom_emoji")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, "2025-01-01 00:00:00.123456");
+}

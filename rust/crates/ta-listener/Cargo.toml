@@ -14,6 +14,7 @@ chrono = "0.4"
 hex = "0.4"
 indexmap = "2"
 rand = "0.9"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "chrono"] }
@@ -29,6 +30,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time", "fs"] }
 
 [dev-dependencies]
+ta-backup = { path = "../ta-backup", features = ["test-clock"] }
 grammers-session = { version = "0.12", default-features = false }
 tokio = { version = "1", features = ["test-util"] }
 wiremock = "0.6"

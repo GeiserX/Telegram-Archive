@@ -8,36 +8,46 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{NaiveDateTime as Time, Timelike};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Encode, Postgres, Sqlite, Transaction, Type, encode::IsNull, error::BoxDynError};
+use sqlx::{Postgres, Sqlite, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
+use ta_db::Stamp;
 
-/// SQLAlchemy's SQLite DATETIME codec always includes six fractional digits.
-/// Keep native timestamp binds on PostgreSQL.
-pub struct Stamp(pub Time);
-impl<DB: sqlx::Database> Type<DB> for Stamp
-where
-    Time: Type<DB>,
-{
-    fn type_info() -> DB::TypeInfo {
-        <Time as Type<DB>>::type_info()
+// Only test builds carry a fixed clock: the `test-clock` feature is enabled
+// from [dev-dependencies] alone, so production `now` is the wall clock.
+#[cfg(any(test, feature = "test-clock"))]
+thread_local! {
+    static CLOCK: std::cell::Cell<Option<Time>> = const { std::cell::Cell::new(None) };
+}
+
+/// The current UTC time for archive rows. Bind it through [`Stamp`].
+pub fn now() -> Time {
+    #[cfg(any(test, feature = "test-clock"))]
+    if let Some(at) = CLOCK.get() {
+        return at;
+    }
+    chrono::Utc::now().naive_utc()
+}
+
+/// Fix [`now`] on the calling thread until the returned guard drops, even
+/// when a test panics. Read the time on that thread: use a current-thread
+/// runtime. Tests use it to write a known time with sub-microsecond digits.
+#[cfg(any(test, feature = "test-clock"))]
+pub fn fix_clock(at: Time) -> FixedClock {
+    FixedClock(CLOCK.replace(Some(at)))
+}
+
+/// Restores the clock that was in place before [`fix_clock`].
+#[cfg(any(test, feature = "test-clock"))]
+#[must_use = "the clock returns to the wall clock when this guard drops"]
+pub struct FixedClock(Option<Time>);
+
+#[cfg(any(test, feature = "test-clock"))]
+impl Drop for FixedClock {
+    fn drop(&mut self) {
+        CLOCK.set(self.0);
     }
 }
-impl Encode<'_, Sqlite> for Stamp {
-    fn encode_by_ref(
-        &self,
-        buf: &mut sqlx::sqlite::SqliteArgumentsBuffer,
-    ) -> std::result::Result<IsNull, BoxDynError> {
-        Encode::<Sqlite>::encode(self.0.format("%F %T%.6f").to_string(), buf)
-    }
-}
-impl Encode<'_, Postgres> for Stamp {
-    fn encode_by_ref(
-        &self,
-        buf: &mut sqlx::postgres::PgArgumentBuffer,
-    ) -> std::result::Result<IsNull, BoxDynError> {
-        Encode::<Postgres>::encode(self.0, buf)
-    }
-}
+
 fn iso(t: Time) -> String {
     t.format(if t.nanosecond() == 0 {
         "%FT%T"
@@ -845,6 +855,7 @@ impl Tx {
         Ok(())
     }
 
+    /// True when the write changed the stored aggregate.
     pub(super) async fn reconcile(
         &mut self,
         a: i32,
@@ -853,7 +864,7 @@ impl Tx {
         counts: &[(String, i32)],
         now: Time,
         source: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Writers for this account are serialized, but their buffered snapshots
         // can arrive out of order. Compare full receipts, then bind the same
         // whole microsecond to both databases for history and reaction dates.
@@ -876,7 +887,7 @@ impl Tx {
             .await?
             .is_none()
         {
-            return Ok(());
+            return Ok(false);
         }
         let parent: Option<(Option<String>,)> = rows!(
             self,
@@ -892,12 +903,12 @@ impl Tx {
             Stamp(now)
         );
         let Some((watermark,)) = parent else {
-            return Ok(());
+            return Ok(false);
         };
         if let Some(value) = &watermark
             && decode_receipt(value)? > at
         {
-            return Ok(());
+            return Ok(false);
         }
         type Prior = (i32, String, i32, Option<Time>, Option<Time>);
         let prior:Vec<Prior>=rows!(self,fetch_all,
@@ -1019,7 +1030,7 @@ impl Tx {
         } else if watermark.is_some() {
             run!(self, "DELETE FROM metadata WHERE key=$1", &key);
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
@@ -1203,5 +1214,26 @@ impl Archive {
         t.meta("cached_stats", &stats).await?;
         t.meta("stats_calculated_at", &iso(now)).await?;
         t.commit().await
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::{fix_clock, now};
+
+    #[test]
+    fn a_test_that_panics_with_a_fixed_clock_leaves_the_wall_clock() {
+        let at = chrono::DateTime::from_timestamp(0, 0).unwrap().naive_utc();
+        {
+            let _clock = fix_clock(at);
+            assert_eq!(now(), at);
+        }
+        let failed = std::panic::catch_unwind(|| {
+            let _clock = fix_clock(at);
+            panic!("a failing test");
+        });
+        let message = failed.unwrap_err();
+        assert_eq!(message.downcast_ref::<&str>(), Some(&"a failing test"));
+        assert_ne!(now(), at);
     }
 }

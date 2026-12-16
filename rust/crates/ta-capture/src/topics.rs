@@ -2,8 +2,9 @@
 //! Best-effort forum metadata when direct listing fails.
 use crate::{Store, TelegramClient, mapping, transport::Source};
 use chrono::{NaiveDateTime, Utc};
-use ta_backup::{Result, Stamp};
+use ta_backup::Result;
 use ta_db::Database;
+use ta_db::Stamp;
 use ta_telegram::{PeerRef, tl::enums as e};
 
 impl Store {

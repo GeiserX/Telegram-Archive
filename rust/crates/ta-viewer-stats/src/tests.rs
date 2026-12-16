@@ -585,6 +585,35 @@ async fn scoped_size_is_capped_only_by_a_numeric_archive_total() {
     assert_eq!(size(Some(json!(0))).await, json!(0.0));
 }
 
+// A native listener stores its deletion limiter as `listener:deletion:` rows.
+// Status loads every `listener%` row but reads only its own keys, and 9.x
+// reads each key by name (telegram_archive/status.py:79-83), so neither
+// reports anything from a limiter row.
+#[tokio::test]
+async fn deletion_limiter_rows_leave_listener_status_alone() {
+    let db = setup().await;
+    sqlx::query(
+        "INSERT INTO metadata (key,value) VALUES
+        ('listener_active_since','2024-01-01'),('listener_heartbeat','2024-01-02'),
+        ('listener_deletions_blocked','3'),('listener_last_rate_limit','2024-01-01')",
+    )
+    .execute(pool(&db))
+    .await
+    .unwrap();
+    let Ok(signals) = status::signals(&db).await else {
+        panic!("status read failed");
+    };
+    let before = serde_json::to_value(signals.listeners).unwrap();
+    sqlx::query("INSERT INTO metadata (key,value) VALUES
+        ('listener:deletion:1:41','{\"blocked_at\":\"2024-01-03T00:00:00.000000Z\",\"charges\":[[1,\"2024-01-03T00:00:00.000000Z\",true]]}'),
+        ('listener:deletion:2:-44','{\"blocked_at\":null,\"charges\":[]}')")
+        .execute(pool(&db)).await.unwrap();
+    let Ok(signals) = status::signals(&db).await else {
+        panic!("status read failed");
+    };
+    assert_eq!(serde_json::to_value(signals.listeners).unwrap(), before);
+}
+
 #[tokio::test]
 async fn master_only_status_and_refresh_include_viewer_only_guard() {
     let db = setup().await;

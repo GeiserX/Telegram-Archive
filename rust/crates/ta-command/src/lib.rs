@@ -212,23 +212,28 @@ async fn dispatch(
     err: &mut dyn Write,
 ) -> HandlerResult {
     // Startup has resolved the final --data-dir and loaded dotenv. Migrate
-    // this same target before any DB access, including the early cursor reset.
-    if matches!(cmd, Command::Migrate { status: true }) {
-        writeln!(out, "{}", handlers.migration_status(env).await?)?;
-        return Ok(());
-    }
-    let explicit = matches!(cmd, Command::Migrate { .. });
-    if explicit
-        || (env.get("TA_CONTAINER_MIGRATE") == Some("1")
-            && !matches!(cmd, Command::Auth { .. } | Command::Config))
-    {
-        handlers.migrate(env).await?;
-        let message = "Database schema is up to date.";
-        if explicit {
-            writeln!(out, "{message}")?;
+    // this same target before any DB access.
+    match cmd {
+        Command::Migrate { status: true } => {
+            writeln!(out, "{}", handlers.migration_status(env).await?)?;
             return Ok(());
         }
-        writeln!(err, "{message}")?;
+        Command::Migrate { status: false } => {
+            for warning in handlers.migrate(env).await? {
+                writeln!(err, "{warning}")?;
+            }
+            writeln!(out, "Database schema is up to date.")?;
+            return Ok(());
+        }
+        _ => (),
+    }
+    if env.get("TA_CONTAINER_MIGRATE") == Some("1")
+        && !matches!(cmd, Command::Auth { .. } | Command::Config)
+    {
+        for warning in handlers.migrate(env).await? {
+            writeln!(err, "{warning}")?;
+        }
+        writeln!(err, "Database schema is up to date.")?;
     }
     let topic = match &cmd {
         Command::BackfillTopics { chat_id } => Some(narrow(chat_id)?),

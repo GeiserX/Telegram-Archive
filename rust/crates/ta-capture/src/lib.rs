@@ -11,7 +11,7 @@ mod failures;
 mod topics;
 mod transport;
 mod wire;
-pub use wire::rich as rich_message;
+pub use wire::{giveaway_until, rich as rich_message};
 
 use chrono::Utc;
 use dialogs::{Catalog, Dialog};
@@ -256,6 +256,9 @@ impl<'a, S: Source> TelegramClient<'a, S> {
     }
 
     async fn capture(&mut self, archive: &Archive) -> std::result::Result<(), CaptureError> {
+        // A swallowed pin, topic or folder failure records an error too.
+        // Never let one pass report the previous pass's failure.
+        self.failure = None;
         let batch = self.batch;
         let result = archive.sweep(self, Utc::now().naive_utc(), batch).await;
         if let Err(Error::Client) = result
@@ -414,7 +417,12 @@ fn failed(slot: &mut Option<CaptureError>, err: ta_telegram::Error) -> Error {
 impl<S: Source> Client for TelegramClient<'_, S> {
     async fn dialogs(&mut self, archived: bool) -> Result<Vec<User>> {
         let list = self.catalog.list(archived, &self.config);
-        if !archived {
+        // The backup captures an archived-only selection too, so its
+        // migrations are reconciled like any other. 9.x reconciles both
+        // lists it backed up (telegram_backup.py:1913).
+        if archived {
+            self.has_primary |= !list.is_empty();
+        } else {
             self.has_primary = !list.is_empty();
         }
         Ok(list)
@@ -669,7 +677,14 @@ impl<S: Source> Client for TelegramClient<'_, S> {
             self.cdn.as_ref(),
         )
         .await
-        .map_err(|err| failed(&mut self.failure, err))?;
+        .map_err(|err| match err {
+            // An incomplete read keeps the writer's retry budget, as in 9.x.
+            ta_telegram::Error::Short => Error::ShortDownload,
+            // A stop ends the sweep before the batch commits, as 9.x
+            // cancels the task.
+            ta_telegram::Error::Stopped => Error::Interrupted,
+            err => failed(&mut self.failure, err),
+        })?;
         // Count completed transfers only. The writer checks again while hashing.
         let meta = tokio::fs::symlink_metadata(path).await?;
         if !meta.is_file() {
@@ -694,7 +709,10 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                 ids.truncate(limit);
                 Ok(ids)
             }
-            Err(e) if transport::inaccessible(&e) => self.store.pins(chat).await,
+            // 9.x skips the pin sync on a failed request and writes nothing
+            // (telegram_backup.py:4254-4271). ta-backup keeps the previous
+            // list on Client; no failure is recorded for a closed chat.
+            Err(e) if transport::inaccessible(&e) => Err(Error::Client),
             Err(e) => Err(failed(&mut self.failure, e)),
         }
     }
