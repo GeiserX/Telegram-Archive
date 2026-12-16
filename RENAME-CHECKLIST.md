@@ -65,7 +65,7 @@ the database, the Python import and `.tg-archive.lock`.
 
 GitHub Pages does not redirect project sites after a repository rename.
 
-- [ ] **Lead and Sergio** create the redirect stub at `/Telegram-Archive/`
+- [ ] **Lead and account owner** create the redirect stub at `/Telegram-Archive/`
   on release day. Publish `.github/pages-redirect.html` in the account Pages
   repository `GeiserX/geiserx.github.io` as `Telegram-Archive/index.html`
   and `telegram-archive-mcp/index.html`.
