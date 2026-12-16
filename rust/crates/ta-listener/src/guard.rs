@@ -152,6 +152,17 @@ impl Window {
     }
 }
 
+impl Stats {
+    /// Add the counts of a committed limiter decision.
+    pub(crate) fn add_limiter(&mut self, decided: &Stats) {
+        self.operations_discarded += decided.operations_discarded;
+        self.rate_limit_trips += decided.rate_limit_trips;
+        if decided.last_rate_limit.is_some() {
+            self.last_rate_limit = decided.last_rate_limit;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

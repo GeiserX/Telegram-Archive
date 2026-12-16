@@ -1818,6 +1818,37 @@ async fn a_failed_deletion_leaves_no_charge() {
     assert_eq!(l.stats().rate_limit_trips, 0);
 }
 
+// A trip that rolls back is decided again on redelivery, so it must not
+// count in the stats until its transaction commits.
+#[tokio::test]
+async fn a_rolled_back_trip_is_not_counted() {
+    let _clock = ta_backup::fix_clock(instant(0));
+    let cfg = guarded("1");
+    let (mut l, p) = setup(&cfg).await;
+    rows(&mut l, 2..=3).await;
+    l.apply(&mut Offline, &batch(vec![delete(&[2])]))
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER fail_charge BEFORE UPDATE ON metadata WHEN NEW.key='listener:deletion:1:7' BEGIN SELECT RAISE(ABORT,'retry'); END")
+        .execute(&p)
+        .await
+        .unwrap();
+    assert!(
+        l.apply(&mut Offline, &batch(vec![delete(&[3])]))
+            .await
+            .is_err()
+    );
+    let stats = l.stats();
+    assert_eq!(
+        (
+            stats.rate_limit_trips,
+            stats.operations_discarded,
+            stats.last_rate_limit
+        ),
+        (0, 0, None)
+    );
+}
+
 #[tokio::test]
 async fn the_limiter_row_is_read_by_its_primary_key() {
     let (_, p) = setup(&config(&[])).await;

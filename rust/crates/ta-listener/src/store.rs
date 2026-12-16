@@ -275,9 +275,12 @@ impl Listener<'_> {
                 Window::default()
             }),
         };
+        // Counted only once the decision commits: a rolled-back trip is
+        // decided again on redelivery.
+        let mut decided = crate::Stats::default();
         let (allowed, charged) = match window.decided(id, now, seconds) {
             Some(allowed) => (allowed, false),
-            None => match window.allow(id, now, seconds, threshold, &mut self.stats) {
+            None => match window.allow(id, now, seconds, threshold, &mut decided) {
                 Verdict::Allowed => (true, true),
                 Verdict::Tripped => (false, true),
                 Verdict::Blocked => (false, false),
@@ -293,6 +296,7 @@ impl Listener<'_> {
         }
         if !allowed {
             tx.commit().await?;
+            self.stats.add_limiter(&decided);
             return Ok(None);
         }
         let now = now.naive_utc();
@@ -355,6 +359,7 @@ impl Listener<'_> {
             }
         }
         tx.commit().await?;
+        self.stats.add_limiter(&decided);
         Ok(Some(prior))
     }
 
