@@ -440,7 +440,11 @@ fn data_dir_precedence_and_creation() {
 /// plain form 9.14.2's `Path.resolve()` gives, without the `\\?\` prefix.
 fn resolved(dir: &Path) -> PathBuf {
     let canonical = dir.canonicalize().unwrap();
-    match canonical.to_str().unwrap().strip_prefix(r"\\?\") {
+    let path = canonical.to_str().unwrap();
+    if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    match path.strip_prefix(r"\\?\") {
         Some(plain) => PathBuf::from(plain),
         None => canonical,
     }
