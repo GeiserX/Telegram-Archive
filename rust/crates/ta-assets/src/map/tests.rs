@@ -146,11 +146,13 @@ fn coordinates_are_spelled_as_python_repr_spells_them() {
 
 // Opens an edit of the message while its preview downloads, and keeps it
 // open until the test commits it.
+#[cfg(unix)]
 struct Editing {
     pool: sqlx::PgPool,
     edit: Mutex<Option<sqlx::Transaction<'static, sqlx::Postgres>>>,
 }
 
+#[cfg(unix)]
 impl Source for Editing {
     async fn dc(&self) -> Rpc<i32> {
         Err(Error::Disconnected)
