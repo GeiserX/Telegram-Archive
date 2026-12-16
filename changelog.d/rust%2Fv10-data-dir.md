@@ -1,0 +1,1 @@
+- Apply `--data-dir` before the settings load, as 9.x does. A `${BACKUP_PATH}` in the `.env` file then names the selected folder, and `--data-dir` wins over a `BACKUP_PATH` that is already set.
