@@ -10,8 +10,11 @@ fn viewer_defaults_need_no_credentials_or_disk() {
     assert!(c.validate_credentials().is_err());
     assert!(c.accounts[0].api_id.is_none());
     assert_eq!(c.session_name, "telegram_backup");
-    assert_eq!(c.backup_path, Path::new("/data/backups"));
-    assert_eq!(c.session_dir, Path::new("/data/session"));
+    // 9.x takes os.path.abspath of both defaults: unchanged on POSIX, and on
+    // Windows the current drive, such as D:\data\backups.
+    let abspath = |path: &str| std::path::absolute(path).unwrap();
+    assert_eq!(c.backup_path, abspath("/data/backups"));
+    assert_eq!(c.session_dir, abspath("/data/session"));
     assert_eq!(c.media_path, c.backup_path.join("media"));
     assert_eq!(c.database_path, c.backup_path.join("telegram_backup.db"));
     assert_eq!(
