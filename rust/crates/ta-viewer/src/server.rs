@@ -175,8 +175,19 @@ async fn start_statistics(db: &ta_db::Database, settings: &ta_config::Config) {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn daily_statistics_refresh_at_the_configured_local_hour() {
+    #[test]
+    fn daily_statistics_refresh_at_the_configured_local_hour() {
+        for delay in [Duration::ZERO, Duration::from_millis(250)] {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap()
+                .block_on(check_daily_refresh(delay));
+        }
+    }
+
+    async fn check_daily_refresh(delay: Duration) {
         let dir = tempfile::tempdir().unwrap();
         let settings = ta_config::Config::from_map([
             ("BACKUP_PATH", dir.path().to_str().unwrap()),
@@ -211,6 +222,8 @@ mod tests {
         tokio::time::advance(Duration::from_secs(59)).await;
         tokio::time::resume();
         assert_eq!(chats().await, 0);
+        // Queue the directory walk behind another job while SQLite can still serve reads.
+        let busy = tokio::task::spawn_blocking(move || std::thread::sleep(delay));
         let _at = ta_clock::fix("2026-07-01T05:00:00Z".parse().unwrap());
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(2)).await;
@@ -223,5 +236,6 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(chats().await, 1);
+        busy.await.unwrap();
     }
 }
