@@ -1,9 +1,9 @@
 name: WIP RR Windows baseline
 
-# Scratch workflow for the wip/rr-win-fix-ci branch only. Never merged.
+# Scratch workflow for the wip/config-datadir-b-ci branch only. Never merged.
 on:
   push:
-    branches: ['wip/rr-win-fix-ci']
+    branches: ['wip/config-datadir-b-ci']
 
 permissions:
   contents: read
