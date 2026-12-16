@@ -77,9 +77,13 @@ impl Location {
                 a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
             }
             (Self::Postgres(a), Self::Postgres(b)) => {
-                a.get_host().eq_ignore_ascii_case(b.get_host())
-                    && a.get_port() == b.get_port()
-                    && a.get_database() == b.get_database()
+                // Two socket directories are two servers. A socket against a
+                // TCP host stays the same: it may be the same local server.
+                let server = match (a.get_socket(), b.get_socket()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => a.get_host().eq_ignore_ascii_case(b.get_host()),
+                };
+                server && a.get_port() == b.get_port() && a.get_database() == b.get_database()
             }
             _ => false,
         }
@@ -459,6 +463,20 @@ mod tests {
             Location::parse("postgresql://u@db.invalid/a?ssl=true"),
             Err(MergeError::Refused(_))
         ));
+    }
+
+    #[test]
+    fn socket_directories_tell_postgres_servers_apart() {
+        let same = |a: &str, b: &str| {
+            Location::parse(a)
+                .unwrap()
+                .same(&Location::parse(b).unwrap())
+        };
+        let a = "postgresql://role@/archive?host=%2Ftmp%2Fa";
+        assert!(!same(a, "postgresql://role@/archive?host=%2Ftmp%2Fb"));
+        assert!(same(a, "postgresql://other@/archive?host=%2Ftmp%2Fa"));
+        assert!(same(a, "postgresql://role@localhost/archive"));
+        assert!(!same(a, "postgresql://role@/other?host=%2Ftmp%2Fa"));
     }
 
     #[test]
