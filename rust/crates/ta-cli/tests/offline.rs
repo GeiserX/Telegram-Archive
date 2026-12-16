@@ -68,7 +68,9 @@ async fn a_migrated_archive_is_verified_before_the_first_backup() {
     f.migrate();
     let backups = f.0.path().join("backups");
     let backups = backups.to_str().unwrap();
-    assert_eq!(viewer_check(&[("BACKUP_PATH", backups)]), Some(true));
+    // Without file IDs (non-unix) the marker cannot prove identity.
+    let verified = if cfg!(unix) { Some(true) } else { None };
+    assert_eq!(viewer_check(&[("BACKUP_PATH", backups)]), verified);
     // Control: a viewer set to another database still gets the mismatch.
     let other = f.0.path().join("other.db");
     let other = other.to_str().unwrap();
