@@ -41,7 +41,7 @@ jobs:
       # Run, not only compile, the settings tests that have Windows-only cases.
       - run: cargo test --locked -p ta-config --no-fail-fast
       # Code behind #[cfg(unix)] leaves warnings that only a Windows build sees.
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --keep-going --workspace --all-targets -- -D warnings
 
   workspace:
     name: Rust workspace
