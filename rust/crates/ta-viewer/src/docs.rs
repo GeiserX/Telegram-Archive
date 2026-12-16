@@ -36,7 +36,7 @@ const REDOC: &str = concat!(
     <!DOCTYPE html>
     <html>
     <head>
-    <title>Telegram Archive - ReDoc</title>
+    <title>Archive-TG - ReDoc</title>
     <!-- needed for adaptive design -->
     <meta charset="utf-8"/>
     <meta name="viewport" content="width=device-width, initial-scale=1">

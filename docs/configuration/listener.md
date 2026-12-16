@@ -12,11 +12,11 @@ ENABLE_LISTENER=false
 
 With the listener off, the scheduled full pass is the only capture, and `SCHEDULE` defaults to every 6 hours instead of once a day. See [Schedule and backup tuning](schedule.md).
 
-The supported way to run the listener is the `schedule` command. The shipped compose file runs that command in the backup container. The scheduler starts one listener per configured account, on that account's shared Telegram connection. A one-shot `telegram-archive backup` never starts it.
+The supported way to run the listener is the `schedule` command. The shipped compose file runs that command in the backup container. The scheduler starts one listener per configured account, on that account's shared Telegram connection. A one-shot `archive-tg backup` never starts it.
 
 A watchdog checks the listeners once a second and restarts a dead one after a 5-second pause. Healthy accounts are left alone.
 
-While a listener runs, it stamps a heartbeat in the database every 30 seconds. The viewer's **Live** line, Archive status and `telegram-archive status` count a listener as running only while that stamp is under three minutes old, so a killed container or a power cut does not read as a running listener.
+While a listener runs, it stamps a heartbeat in the database every 30 seconds. The viewer's **Live** line, Archive status and `archive-tg status` count a listener as running only while that stamp is under three minutes old, so a killed container or a power cut does not read as a running listener.
 
 ## Catching up after a disconnect
 
@@ -163,7 +163,7 @@ Every deletion event that had deletions blocked logs one warning with their mess
 
 The `SYNC_DELETIONS_EDITS` pass of the scheduled backup re-reads every archived message and records the deletions the listener blocked. With it off, nothing else records them. With [`SYNC_DELETIONS_EDITS_DAYS`](schedule.md#sync-window) above 0, the pass reads only messages posted in the last N days. A blocked deletion of an older post is recorded by a run with `SYNC_DELETIONS_EDITS_DAYS=0`, or, with [`SYNC_DELETIONS_EDITS_OLDER_PER_RUN`](schedule.md#sync-rotation) set, when the rotation of older messages reaches it. The warning says which.
 
-`telegram-archive status --json` and `GET /api/status` show, per account, `deletions_blocked`, the deletions blocked since the listener last started, and `last_rate_limit_at`, when the limiter last tripped. The count starts again at 0 each time the listener starts, a watchdog restart included; `last_rate_limit_at` is kept across restarts. The shutdown summary logs the same count as **Deletions blocked (not applied)**.
+`archive-tg status --json` and `GET /api/status` show, per account, `deletions_blocked`, the deletions blocked since the listener last started, and `last_rate_limit_at`, when the limiter last tripped. The count starts again at 0 each time the listener starts, a watchdog restart included; `last_rate_limit_at` is kept across restarts. The shutdown summary logs the same count as **Deletions blocked (not applied)**.
 
 The limiter covers the listener only, the restart replay included: a burst of deletions replayed after a restart counts against it like a live one. The `SYNC_DELETIONS_EDITS` pass of the scheduled backup has no such limit.
 
@@ -177,12 +177,12 @@ The limiter covers the listener only, the restart replay included: a burst of de
 
 In the viewer, the sidebar header shows **Live**, with a green dot, under the archive's name while a listener is active. It stays **Live** while the full pass runs. Its tooltip gives the time of the last full pass. For the master login, the **Live sync** section of Archive status shows one row per account. See [Archive status](../viewer/using-the-viewer.md#archive-status).
 
-On the command line, `telegram-archive status` exits 1 when a configured account has no running listener while `ENABLE_LISTENER` is on. See [CLI](../reference/cli.md).
+On the command line, `archive-tg status` exits 1 when a configured account has no running listener while `ENABLE_LISTENER` is on. See [CLI](../reference/cli.md).
 
-A listener can be running and still receive nothing, for example when the account's session stopped getting updates. Each account's `last_update_at`, in `telegram-archive status --json` and `GET /api/status`, is when its listener last handled any Telegram update: a message, an edit, a deletion, a reaction, a pin or a chat action, in any chat, archived or not. It is written with the heartbeat, so it can be up to 30 seconds behind, and it is kept after the listener stops. To alert on it, compare it with the current time and pick a limit that fits how busy your chats are: an account in a few busy groups sees updates every few minutes, an account in quiet chats may see none for hours. For example, with `jq`:
+A listener can be running and still receive nothing, for example when the account's session stopped getting updates. Each account's `last_update_at`, in `archive-tg status --json` and `GET /api/status`, is when its listener last handled any Telegram update: a message, an edit, a deletion, a reaction, a pin or a chat action, in any chat, archived or not. It is written with the heartbeat, so it can be up to 30 seconds behind, and it is kept after the listener stops. To alert on it, compare it with the current time and pick a limit that fits how busy your chats are: an account in a few busy groups sees updates every few minutes, an account in quiet chats may see none for hours. For example, with `jq`:
 
 ```bash
-telegram-archive status --json | jq -r '.listeners[] | select(.active) | "\(.account_id) \(.last_update_at)"'
+archive-tg status --json | jq -r '.listeners[] | select(.active) | "\(.account_id) \(.last_update_at)"'
 ```
 
 Alert when the time printed for an account is older than your limit, or `null` while the listener has been active for longer than it.

@@ -1,11 +1,11 @@
 # Development
 
-This page explains how to send a change to Telegram-Archive: the two project rules, local setup, and what a pull request needs before it can merge. The project is licensed GPL-3.0-or-later, and by contributing you agree to license your work under it. Changes arrive as pull requests against `main` from a fork.
+This page explains how to send a change to Archive-TG: the two project rules, local setup, and what a pull request needs before it can merge. The project is licensed GPL-3.0-or-later, and by contributing you agree to license your work under it. Changes arrive as pull requests against `main` from a fork.
 
 ## Two rules that come first
 
 !!! warning "The archive rule"
-    Telegram-Archive is an archive. Nothing it has captured is deleted or overwritten. New state is recorded beside the old state, as a new row, a new column or a new file, and the viewer decides what to show.
+    Archive-TG is an archive. Nothing it has captured is deleted or overwritten. New state is recorded beside the old state, as a new row, a new column or a new file, and the viewer decides what to show.
 
     - Edited messages keep their earlier versions. Deleted messages stay in soft mode. Removed reactions, old avatars and every avatar change are kept.
     - Chat and user metadata, such as titles, usernames and participant counts, still overwrite in place. This is known debt. New code must not copy it.
@@ -33,9 +33,11 @@ This page explains how to send a change to Telegram-Archive: the two project rul
 
 You need [uv](https://docs.astral.sh/uv/) and Python 3.14 or newer.
 
+A fork keeps its name when the upstream repository is renamed. If your fork is still called `Telegram-Archive`, use that name in the commands below, or rename the fork first.
+
 ```bash
-git clone https://github.com/YOUR_USERNAME/Telegram-Archive.git
-cd Telegram-Archive
+git clone https://github.com/YOUR_USERNAME/Archive-TG.git
+cd Archive-TG
 uv sync --locked --extra dev
 source .venv/bin/activate
 pre-commit install
@@ -63,9 +65,9 @@ New code goes in the `telegram_archive` package. `src/` is the package's old nam
 Run the backup with a local data directory. Migrate first, then log in, then start a backup:
 
 ```bash
-telegram-archive --data-dir ./data migrate
-telegram-archive --data-dir ./data auth
-telegram-archive --data-dir ./data backup
+archive-tg --data-dir ./data migrate
+archive-tg --data-dir ./data auth
+archive-tg --data-dir ./data backup
 ```
 
 Use `schedule` instead of `backup` to run on the cron schedule. `python -m telegram_archive` works the same as `telegram-archive`. Without `--data-dir` or `BACKUP_PATH`, the commands use `/data`. Settings already exported in the shell win over the `.env` file at the repository root.
@@ -161,7 +163,7 @@ A schema change needs an Alembic migration. Create it from the checkout:
 
 ```bash
 alembic -c telegram_archive/alembic.ini revision --rev-id 039 -m "add something"
-telegram-archive --data-dir ./data migrate
+archive-tg --data-dir ./data migrate
 ```
 
 `migrate` runs `alembic upgrade head` against the `./data` directory from the earlier section. A bare `alembic upgrade head` reads `BACKUP_PATH` from `.env`, which points at `/data/backups`.
@@ -261,4 +263,4 @@ Remove names, chat titles and deployment details from logs before you paste them
 
 Before you request a feature, check the [roadmap](roadmap/index.md).
 
-Never report a security problem in a public issue. Use [GitHub Security Advisories](https://github.com/GeiserX/Telegram-Archive/security/advisories/new), or the email address in the [security policy](https://github.com/GeiserX/Telegram-Archive/blob/main/SECURITY.md). Only the latest release receives fixes.
+Never report a security problem in a public issue. Use [GitHub Security Advisories](https://github.com/GeiserX/Archive-TG/security/advisories/new), or the email address in the [security policy](https://github.com/GeiserX/Archive-TG/blob/main/SECURITY.md). Only the latest release receives fixes.
