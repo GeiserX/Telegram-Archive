@@ -117,6 +117,26 @@ fn read(root: &Path) -> Option<Value> {
     Some(value)
 }
 
+/// Whether the file this connection opened is no longer the file at its path,
+/// such as after a rename or a replacement. When SQLite cannot tell, say it
+/// moved, so the identity stays unverified.
+#[cfg(unix)]
+async fn moved(conn: &mut sqlx::SqliteConnection) -> Result<bool> {
+    let mut handle = conn.lock_handle().await?;
+    let mut moved: std::ffi::c_int = 0;
+    // SAFETY: the locked handle is a live connection for this call, the name
+    // is NUL-terminated, and HAS_MOVED writes one int through the pointer.
+    let rc = unsafe {
+        libsqlite3_sys::sqlite3_file_control(
+            handle.as_raw_handle().as_ptr(),
+            c"main".as_ptr(),
+            libsqlite3_sys::SQLITE_FCNTL_HAS_MOVED,
+            (&raw mut moved).cast(),
+        )
+    };
+    Ok(rc != libsqlite3_sys::SQLITE_OK || moved != 0)
+}
+
 impl Database {
     async fn location(&self) -> Result<Option<Value>> {
         match self {
@@ -129,11 +149,21 @@ impl Database {
                 if file.is_empty() {
                     return Err(Error::InvalidUrl);
                 }
-                Session::Sqlite(&mut conn)
-                    .stamp()
-                    .await?
-                    .map(|rev| sqlite(Path::new(&file), &rev))
-                    .transpose()
+                let Some(rev) = Session::Sqlite(&mut conn).stamp().await? else {
+                    return Ok(None);
+                };
+                #[allow(unused_mut)]
+                let mut value = sqlite(Path::new(&file), &rev)?;
+                // The identity is read from the path, after the revision was read
+                // through this connection. If the path no longer names the file
+                // this connection opened, the identity is unverified.
+                #[cfg(unix)]
+                {
+                    if moved(&mut conn).await? {
+                        value["identity"] = Value::Null;
+                    }
+                }
+                Ok(Some(value))
             }
             Self::Postgres(pool) => {
                 let mut conn = pool.acquire().await?;
@@ -311,6 +341,48 @@ mod tests {
             second.backup_database_matches(dir.path()).await.unwrap(),
             cfg!(unix).then_some(true)
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_marker_never_vouches_for_a_file_that_replaced_the_open_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("archive.db");
+        let url = format!("sqlite:///{}", file.display());
+        let setup = Database::connect(&url).await.unwrap();
+        setup.migrate().await.unwrap();
+        setup.close().await;
+        // One connection, so every check below goes through the file it opened.
+        let backup = Database::Sqlite(
+            sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap(),
+        );
+        // Control: while the path names the open file, the marker matches.
+        backup.record_backup_database(dir.path()).await.unwrap();
+        assert_eq!(
+            backup.backup_database_matches(dir.path()).await.unwrap(),
+            Some(true)
+        );
+        // Replace the file at the path while the backup keeps its connection.
+        let staged = dir.path().join("staged.db");
+        fs::copy(&file, &staged).unwrap();
+        fs::rename(&staged, &file).unwrap();
+        backup.record_backup_database(dir.path()).await.unwrap();
+        // The viewer opens the replacement, which has the same revision.
+        let viewer = Database::connect(&url).await.unwrap();
+        assert_eq!(
+            viewer.backup_database_matches(dir.path()).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            backup.backup_database_matches(dir.path()).await.unwrap(),
+            None
+        );
+        viewer.close().await;
+        backup.close().await;
     }
 
     #[test]

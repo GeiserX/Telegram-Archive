@@ -4167,6 +4167,7 @@ dependencies = [
  "chrono",
  "fs2",
  "getrandom 0.4.4",
+ "libsqlite3-sys",
  "serde_json",
  "sqlx",
  "ta-config",

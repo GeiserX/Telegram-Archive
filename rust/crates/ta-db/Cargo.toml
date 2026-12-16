@@ -11,6 +11,8 @@ ta-config = { path = "../ta-config" }
 base64 = "0.23"
 chrono = "0.4"
 fs2 = "0.4"
+# The version SQLx links. Used only to ask SQLite whether its open file moved.
+libsqlite3-sys = { version = "0.40", default-features = false }
 getrandom = "0.4"
 serde_json = "1"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "sqlite", "postgres", "chrono"] }
