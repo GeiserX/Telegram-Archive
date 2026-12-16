@@ -45,6 +45,70 @@ def candidate_rows(case, name, reference):
     return sorted([*reference[:-1], marker]) + reference[-1:]
 
 
+def deleted_ids(case, name):
+    """The message ids that the case's envelopes deleted up to checkpoint ``name``."""
+    deleted = set()
+    for step in CASES.get(case, []):
+        deleted |= {update["id"] for update in step.updates if update["kind"] == "delete"}
+        if step.name == name:
+            break
+    return deleted
+
+
+def drop_limiter(snapshot, deleted):
+    """Drop the candidate's deletion limiter row when it is well formed.
+
+    The Rust listener keeps its per-chat deletion limiter in one metadata row
+    (ledger row 66); 9.14.2 keeps it in memory, so the Python archive has no
+    such row. Only the exact key of this archive's account and the case's chat
+    is accepted, and only when it decodes as {blocked_at, charges} and charges
+    no message the case did not delete. Any other row stays a difference.
+    """
+    accounts = [
+        row["id"]
+        for entry in map(json.loads, snapshot)
+        if entry[:2] == ["row", "accounts"]
+        for row in [entry[2]]
+        if row.get("telegram_user_id") == FIXTURE["owner"]
+    ]
+    if len(accounts) != 1:
+        return snapshot
+    key = f"listener:deletion:{accounts[0]}:{FIXTURE['peer']}"
+    result = []
+    for line in snapshot:
+        entry = json.loads(line)
+        if entry[:2] == ["row", "metadata"] and entry[2].get("key") == key and limiter_row(entry[2], deleted):
+            continue
+        result.append(line)
+    return result
+
+
+def limiter_row(row, deleted):
+    value = row.get("value")
+    try:
+        state = json.loads(value) if isinstance(value, str) else None
+    except ValueError:
+        return False
+    if not isinstance(state, dict) or state.keys() != {"blocked_at", "charges"}:
+        return False
+    if state["blocked_at"] is not None and not isinstance(state["blocked_at"], str):
+        return False
+    charges = state["charges"]
+    if not isinstance(charges, list):
+        return False
+    for charge in charges:
+        if not (
+            isinstance(charge, list)
+            and len(charge) == 3
+            and type(charge[0]) is int
+            and isinstance(charge[1], str)
+            and isinstance(charge[2], bool)
+            and charge[0] in deleted
+        ):
+            return False
+    return True
+
+
 def matches_history(entry, observed):
     if entry[:2] != ["row", "reaction_history"]:
         return False
@@ -177,6 +241,7 @@ def compare(case, candidate, backend="sqlite"):
                 require("checkpoint", other, name)
                 if label == "candidate":
                     left = candidate_rows(case, name, left)
+                    right = drop_limiter(right, deleted_ids(case, name))
                 if error or left != right:
                     failures += 1
                     if error:

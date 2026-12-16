@@ -162,3 +162,33 @@ def test_finer_receipt_must_belong_to_this_history_change():
     assert len(compare(row | {"message_id": 4}, stamp)) == 2
     assert len(compare(row, "1735689600000002.900")) == 2
     assert len(compare(row, "1735689600000001")) == 2
+
+
+def test_only_a_well_formed_limiter_row_of_the_case_is_dropped():
+    account = encode(["row", "accounts", {"id": 1, "telegram_user_id": harness.FIXTURE["owner"]}])
+    other = encode(["row", "metadata", {"key": "owner_id", "value": "101"}])
+
+    def limiter(value, key=f"listener:deletion:1:{harness.FIXTURE['peer']}"):
+        return encode(["row", "metadata", {"key": key, "value": value}])
+
+    good = json.dumps({"blocked_at": None, "charges": [[4, "2026-12-16T04:24:38.689559Z", False]]})
+    kept = [account, other]
+    assert harness.drop_limiter([account, limiter(good), other], {4}) == kept
+    # A malformed row stays a difference.
+    for bad in ["not json", json.dumps({"charges": []}), json.dumps({"blocked_at": None, "charges": [[4]]})]:
+        snapshot = [account, limiter(bad), other]
+        assert harness.drop_limiter(snapshot, {4}) == snapshot, bad
+    # A charge for a message the case never deleted stays a difference.
+    snapshot = [account, limiter(good), other]
+    assert harness.drop_limiter(snapshot, {5}) == snapshot
+    # A limiter row of another account or chat stays a difference.
+    for key in ["listener:deletion:2:7", "listener:deletion:1:8", "listener:deletion:1:7:x"]:
+        snapshot = [account, limiter(good, key), other]
+        assert harness.drop_limiter(snapshot, {4}) == snapshot, key
+
+
+def test_deleted_ids_accumulate_up_to_the_checkpoint():
+    assert harness.deleted_ids("edits", "insert") == set()
+    assert harness.deleted_ids("edits", "change") == {4}
+    assert harness.deleted_ids("edits", "redeliver") == {4}
+    assert harness.deleted_ids("reactions", "revive") == set()
