@@ -181,6 +181,14 @@ impl Database {
         Ok(())
     }
 
+    /// Whether this connection's database is the one the backup last recorded.
+    /// A match is best-effort: the revision comes from the backup's open
+    /// connection, but the SQLite file identity comes from the path when the
+    /// marker is written. If the path is replaced while the backup keeps a
+    /// connection open, a later marker can name the replacement, and a viewer
+    /// opened on it with the same revision gets a false match. Nothing may use
+    /// a match to select or trust a database until the identity is bound to
+    /// the opened file.
     pub async fn backup_database_matches(&self, root: &Path) -> Result<Option<bool>> {
         let Some(saved) = read(root) else {
             return Ok(None);
