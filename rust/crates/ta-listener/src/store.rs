@@ -122,11 +122,6 @@ impl Listener<'_> {
         Ok(())
     }
 
-    pub(super) async fn note_emoji(&self, id: i64) -> Result<()> {
-        let mut tx = self.writer().await?;
-        tx.emoji(id).await?;
-        tx.commit().await
-    }
     // The writer also repairs missing history baselines on unchanged reads.
     // Only visible aggregate changes should reach viewer subscribers.
     // None means that the archive has no such message.

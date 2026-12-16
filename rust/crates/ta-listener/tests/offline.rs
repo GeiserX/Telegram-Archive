@@ -1366,6 +1366,35 @@ async fn immediate_reaction_frame_follows_the_committed_aggregate() {
     }
 }
 
+// The reaction writer registers a custom emoji in its own transaction. No
+// second write after the commit may fail and cost the viewer its frame.
+#[tokio::test]
+async fn a_custom_reaction_is_registered_once_and_framed() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "one"))]))
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER one_registration BEFORE INSERT ON custom_emoji
+         WHEN EXISTS (SELECT 1 FROM custom_emoji WHERE document_id=NEW.document_id)
+         BEGIN SELECT RAISE(ABORT,'second registration'); END",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let mut rx = l.subscribe();
+    l.apply(&mut Offline, &batch(vec![react(2, false)]))
+        .await
+        .unwrap();
+    let mut frames = 0;
+    while let Ok(frame) = rx.try_recv() {
+        frames += usize::from(frame["type"] == "reaction");
+    }
+    assert_eq!(frames, 1);
+    assert_eq!(scalar(&p, "SELECT document_id FROM custom_emoji").await, 99);
+}
+
 #[tokio::test]
 async fn reaction_frame_follows_the_change_decided_under_the_write_lock() {
     let cfg = config(&[]);

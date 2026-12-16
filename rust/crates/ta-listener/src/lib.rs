@@ -628,11 +628,6 @@ impl<'a> Listener<'a> {
             let Some(&counts) = snapshots.get(&(chat, id)) else {
                 continue;
             };
-            for (emoji, _) in counts {
-                if let Some(doc) = ta_messages::custom_emoji_reaction_id(emoji) {
-                    self.note_emoji(doc).await?
-                }
-            }
             // A newer backup observation can supersede a snapshot, and the
             // writer skips it under the account lock. A message deleted
             // meanwhile has nothing to show. Publish neither. A failed read
