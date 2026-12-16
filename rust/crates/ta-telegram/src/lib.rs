@@ -218,5 +218,11 @@ async fn cache(
     session.cache_peers(peers).await.map_err(|_| Error::Store)
 }
 
+/// How long a socket test may wait before it counts as hung. It only stops
+/// a hang: no assertion measures time, and a loaded box can take seconds
+/// for a local handshake.
+#[cfg(test)]
+pub(crate) const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[cfg(test)]
 mod tests;
