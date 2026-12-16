@@ -518,22 +518,12 @@ impl Listener<'_> {
                 && let Some(uid) = sender.filter(|s| *s > 0)
                 && !user.is_null()
             {
-                // As 9.x does, the sender replaces the stored identity, and a
-                // removed field is cleared. Only a deleted or fully unnamed
-                // sender keeps the archived names, and keeps the phone unless
-                // it carries one.
-                let keep = ["username", "first_name", "last_name"]
-                    .iter()
-                    .all(|f| name(&user, f).is_none());
                 write!(&mut tx,"INSERT INTO users(id,username,first_name,last_name,phone,is_bot,created_at,updated_at,account_deleted_at)
-                    VALUES($1,$2,$3,$4,$5,$6,$7,$7,$8) ON CONFLICT(id) DO UPDATE SET
-                    username=CASE WHEN $9=1 THEN users.username ELSE $2 END,
-                    first_name=CASE WHEN $9=1 THEN users.first_name ELSE $3 END,
-                    last_name=CASE WHEN $9=1 THEN users.last_name ELSE $4 END,
-                    phone=CASE WHEN $9=1 THEN COALESCE($5,users.phone) ELSE $5 END,
-                    is_bot=$6,updated_at=$7,account_deleted_at=COALESCE(users.account_deleted_at,$8)",
+                    VALUES($1,$2,$3,$4,$5,$6,$7,$7,$8) ON CONFLICT(id) DO UPDATE SET username=COALESCE($2,users.username),
+                    first_name=COALESCE($3,users.first_name),last_name=COALESCE($4,users.last_name),
+                    phone=COALESCE($5,users.phone),is_bot=$6,updated_at=$7,account_deleted_at=COALESCE(users.account_deleted_at,$8)",
                     uid,name(&user,"username"),name(&user,"first_name"),name(&user,"last_name"),name(&user,"phone"),
-                    i32::from(user["bot"]==true),Stamp(now),(user["deleted"]==true).then_some(Stamp(now)),i32::from(keep));
+                    i32::from(user["bot"]==true),Stamp(now),(user["deleted"]==true).then_some(Stamp(now)));
             }
         }
         let (storage, replaced) = if let Some(file) = file {
