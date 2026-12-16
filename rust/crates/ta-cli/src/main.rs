@@ -117,14 +117,28 @@ fn main() -> ExitCode {
         };
         ta_command::Environment::from_map(&settings)
     } else {
-        let loaded = if role == Role::Backup
-            && ta_command::parse(&args).is_ok_and(|parsed| {
-                matches!(parsed.command, Some(ta_command::Command::Migrate { .. }))
-            }) {
-            Loaded::database_only(file.as_deref())
-        } else {
-            Loaded::from_process(role, file.as_deref())
-        };
+        let parsed = ta_command::parse(&args)
+            .ok()
+            .filter(|_| role == Role::Backup);
+        let migrate = parsed.as_ref().is_some_and(|parsed| {
+            matches!(parsed.command, Some(ta_command::Command::Migrate { .. }))
+        });
+        // --data-dir selects the folders before the settings load, so a
+        // ${BACKUP_PATH} in the .env file names them, as in 9.x.
+        let folders = parsed
+            .and_then(|parsed| parsed.data_dir)
+            .filter(|path| !path.is_empty())
+            .and_then(|path| ta_command::data_dir_paths(&path).ok())
+            .map(|(backup, session)| {
+                [("BACKUP_PATH", backup), ("SESSION_DIR", session)]
+                    .map(|(key, path)| (key.to_owned(), path.to_string_lossy().into_owned()))
+            });
+        let loaded = Loaded::from_arguments(
+            role,
+            file.as_deref(),
+            folders.into_iter().flatten(),
+            migrate,
+        );
         for warning in &loaded.report.warnings {
             eprintln!("warning: {warning}");
         }
