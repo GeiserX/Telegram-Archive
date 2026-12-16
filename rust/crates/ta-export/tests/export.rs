@@ -17,6 +17,7 @@ struct Fixture {
     failure: bool,
     race: Option<PathBuf>,
     error: Option<io::ErrorKind>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     staging: Option<(PathBuf, Vec<u32>)>,
 }
 impl Fixture {
