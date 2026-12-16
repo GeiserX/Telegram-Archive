@@ -154,6 +154,19 @@ impl Store {
                         .all(|v| v.as_deref().is_none_or(str::is_empty))));
         with_pool!(self.db, p, {
             let mut tx = p.begin().await?;
+            if private {
+                sqlx::query("INSERT INTO users(id,first_name,last_name,username,phone,is_bot,account_deleted_at)
+                    VALUES($1,NULLIF($2,''),$3,$4,$5,$6,$7)
+                    ON CONFLICT(id) DO UPDATE SET
+                    first_name=COALESCE(CASE WHEN $8=1 THEN users.first_name END,excluded.first_name,users.first_name),
+                    last_name=COALESCE(CASE WHEN $8=1 THEN users.last_name END,excluded.last_name,users.last_name),
+                    username=COALESCE(CASE WHEN $8=1 THEN users.username END,excluded.username,users.username),
+                    phone=COALESCE(CASE WHEN $8=1 THEN users.phone END,excluded.phone,users.phone),
+                    is_bot=excluded.is_bot,account_deleted_at=COALESCE(users.account_deleted_at,excluded.account_deleted_at),
+                    updated_at=CURRENT_TIMESTAMP")
+                    .bind(chat).bind(&d.name).bind(&d.last).bind(&d.username).bind(&d.phone)
+                    .bind(i32::from(d.kind.is_bot)).bind(deleted.map(Stamp)).bind(i32::from(preserve)).execute(&mut *tx).await?;
+            }
             sqlx::query(
                 "UPDATE chats SET
                 username=CASE WHEN $3=1 THEN username ELSE $4 END,
