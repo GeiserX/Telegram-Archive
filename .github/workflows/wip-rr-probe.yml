@@ -7,46 +7,75 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   probe:
     runs-on: windows-2025
-    timeout-minutes: 60
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
     steps:
-      - name: Install stable Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable
-      - name: Symlink targets with mixed separators
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Fetch the Windows wheel built from 4d4da5a8 (Wheels run 49736897685)
+        uses: actions/download-artifact@v5
+        with:
+          name: wheel-x86_64-pc-windows-msvc
+          path: wheel
+          run-id: 49736897685
+          github-token: ${{ github.token }}
+      - name: Install the wheel
         run: |
-          mkdir -p /c/probe && cd /c/probe
-          cargo new -q --bin p && cd p
-          cat > src/main.rs <<'RS'
-          use std::{fs, path::Path};
-          fn main() {
-              let root = std::env::temp_dir().join("ta-probe").canonicalize().unwrap_or_else(|_| {
-                  fs::create_dir_all(std::env::temp_dir().join("ta-probe")).unwrap();
-                  std::env::temp_dir().join("ta-probe").canonicalize().unwrap()
-              });
-              println!("root = {}", root.display());
-              fs::create_dir_all(root.join("_shared/ab")).unwrap();
-              fs::create_dir_all(root.join("7")).unwrap();
-              fs::write(root.join("_shared/ab/f.txt"), b"abc").unwrap();
-              for (name, target) in [
-                  ("mixed", Path::new("../_shared").join("ab").join("f.txt")),
-                  ("slash", Path::new("../_shared/ab/f.txt").to_path_buf()),
-                  ("back", Path::new("..").join("_shared").join("ab").join("f.txt")),
-              ] {
-                  let link = root.join("7").join(name);
-                  let _ = fs::remove_file(&link);
-                  let made = std::os::windows::fs::symlink_file(&target, &link);
-                  println!("{name}: target {:?} create {:?}", target, made.as_ref().map(|_| ()));
-                  if made.is_ok() {
-                      println!("  read_link {:?}", fs::read_link(&link));
-                      println!("  read {:?}", fs::read(&link).map(|b| b.len()));
-                  }
-              }
-          }
-          RS
-          cargo run -q
+          ls wheel
+          python -m pip install --no-deps wheel/*.whl
+          python -m pip install wheel/*.whl
+          which archive-tg
+      - name: Migrate with --data-dir and a .env path built from BACKUP_PATH
+        run: |
+          set +e
+          run() { echo "::group::$1"; shift; "$@"; echo "exit=$?"; echo "::endgroup::"; }
+          base=$(mktemp -d); cd "$base"; W=$(cygpath -w "$base")
+          echo "workdir $W"
+
+          mkdir A && cd A
+          run "A control: --data-dir, no .env" archive-tg --data-dir data migrate
+          ls -R data | head -20
+          cd "$base"
+
+          mkdir B && cd B
+          printf 'DATABASE_PATH=${BACKUP_PATH}/custom.db\n' > .env
+          run "B hypothesis: --data-dir + DATABASE_PATH=\${BACKUP_PATH}/custom.db" archive-tg --data-dir data migrate
+          ls -R data | head -20
+          cd "$base"
+
+          mkdir C && cd C
+          printf 'DATABASE_PATH=${BACKUP_PATH}/custom.db\n' > .env
+          mkdir -p data/backups
+          run "C control: same .env, plain BACKUP_PATH from the environment, no --data-dir" env BACKUP_PATH="$(cygpath -w "$PWD/data/backups")" archive-tg migrate
+          ls -R data | head -20
+          cd "$base"
+
+          mkdir D && cd D
+          printf 'DATABASE_PATH=${BACKUP_PATH}\\custom.db\n' > .env
+          run "D control: --data-dir + .env joined with a backslash" archive-tg --data-dir data migrate
+          ls -R data | head -20
+      - name: The OS rule on its own
+        run: |
+          python - <<'PY'
+          import os, tempfile
+          d = os.path.realpath(tempfile.mkdtemp())
+          os.makedirs(os.path.join(d, "backups"))
+          for label, p in [
+              ("plain + /", d + "\\backups/custom.db"),
+              ("verbatim + /", "\\\\?\\" + d + "\\backups/custom.db"),
+              ("verbatim + \\", "\\\\?\\" + d + "\\backups\\custom.db"),
+          ]:
+              try:
+                  open(p, "w").close(); print(label, "OK", p)
+              except OSError as e:
+                  print(label, "FAIL", type(e).__name__, e.errno, e.winerror if hasattr(e, "winerror") else "", p)
+          print("9.x resolve:", __import__("pathlib").Path(d).resolve())
+          PY
