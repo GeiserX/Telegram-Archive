@@ -1,0 +1,31 @@
+name: WIP Windows check
+
+# Scratch workflow for wip branches only. Never merged.
+on:
+  push:
+    branches: ['wip/config-r6h-win']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: Clippy for the touched crates on Windows
+        run: cargo clippy --locked -p ta-config -p ta-db -p ta-notify --all-targets -- -D warnings
+      - name: Windows tests for the touched crates
+        if: always()
+        run: cargo test --locked -p ta-config -p ta-db -p ta-notify --no-fail-fast -- --skip a_huge_sparse
