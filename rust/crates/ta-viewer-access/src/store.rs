@@ -292,13 +292,27 @@ pub(super) async fn remove(db: &Database, key: &str) -> Result<Option<(String, S
 /// End one session and remove its owner's push channels in one transaction.
 /// On an error nothing changes, so the same cookie can retry the logout.
 #[cfg(test)]
-type AfterReadHook = Box<
+pub(super) type AfterReadHook = Box<
     dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
 >;
 
 #[cfg(test)]
-pub(super) static END_SESSION_AFTER_READ: std::sync::Mutex<Option<AfterReadHook>> =
-    std::sync::Mutex::new(None);
+tokio::task_local! {
+    /// Runs inside the next end_session of the task that set it, after the
+    /// session read. Task-local, so a parallel test cannot take it.
+    static END_SESSION_AFTER_READ: std::cell::RefCell<Option<AfterReadHook>>;
+}
+
+/// Run `fut` with `hook` installed for the end_session calls it makes.
+#[cfg(test)]
+pub(super) async fn with_end_session_hook<F: std::future::Future>(
+    hook: AfterReadHook,
+    fut: F,
+) -> F::Output {
+    END_SESSION_AFTER_READ
+        .scope(std::cell::RefCell::new(Some(hook)), fut)
+        .await
+}
 
 pub async fn end_session(db: &Database, key: &str) -> Result<Option<(String, String)>, Error> {
     // viewer_sessions stores the hashed session id, never the cookie.
@@ -317,7 +331,10 @@ pub async fn end_session(db: &Database, key: &str) -> Result<Option<(String, Str
                     .await?;
             #[cfg(test)]
             {
-                let hook = END_SESSION_AFTER_READ.lock().unwrap().take();
+                let hook = END_SESSION_AFTER_READ
+                    .try_with(|hook| hook.borrow_mut().take())
+                    .ok()
+                    .flatten();
                 if let Some(hook) = hook {
                     hook().await;
                 }

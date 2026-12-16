@@ -1058,7 +1058,7 @@ async fn end_session_uses_begin_immediate_on_sqlite() {
     let writer_blocked = Arc::new(AtomicBool::new(false));
     let wp = writer_pool.clone();
     let wb = writer_blocked.clone();
-    *store::END_SESSION_AFTER_READ.lock().unwrap() = Some(Box::new(move || {
+    let hook: store::AfterReadHook = Box::new(move || {
         Box::pin(async move {
             // Try a concurrent write on a second connection right after
             // end_session's initial SELECT. With BEGIN IMMEDIATE, end_session
@@ -1080,9 +1080,9 @@ async fn end_session_uses_begin_immediate_on_sqlite() {
                 Err(_) => wb.store(true, Ordering::SeqCst),
             }
         })
-    }));
+    });
 
-    let result = end_session(&db, "s1").await;
+    let result = store::with_end_session_hook(hook, end_session(&db, "s1")).await;
     writer_pool.close().await;
     db.close().await;
     let _ = std::fs::remove_file(&path);
@@ -1100,6 +1100,47 @@ async fn end_session_uses_begin_immediate_on_sqlite() {
     assert!(
         writer_blocked.load(Ordering::SeqCst),
         "concurrent writer should have been blocked by BEGIN IMMEDIATE"
+    );
+}
+
+// The end_session hook belongs to the task that installed it. Tests run in
+// parallel in one process, so an end_session on another database, in
+// another task, must neither take nor run it.
+#[tokio::test]
+async fn the_end_session_hook_reaches_only_its_own_task() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let (mine, other) = (memory().await, memory().await);
+    for db in [&mine, &other] {
+        execute!(
+            db,
+            "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
+             VALUES ('s1','reader','viewer',unixepoch(),unixepoch())"
+        );
+        assert_eq!(protect_sessions(db).await.unwrap(), 1);
+    }
+    let fired = Arc::new(AtomicBool::new(false));
+    let flag = fired.clone();
+    let hook: store::AfterReadHook = Box::new(move || {
+        Box::pin(async move {
+            flag.store(true, Ordering::SeqCst);
+        })
+    });
+    store::with_end_session_hook(hook, async {
+        let parallel = tokio::spawn(async move { end_session(&other, "s1").await.unwrap() });
+        assert!(parallel.await.unwrap().is_some());
+        assert!(
+            !fired.load(Ordering::SeqCst),
+            "an end_session in another task took this task's hook"
+        );
+        assert!(end_session(&mine, "s1").await.unwrap().is_some());
+    })
+    .await;
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "the hook never ran in its own task"
     );
 }
 
