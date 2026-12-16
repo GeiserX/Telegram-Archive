@@ -549,6 +549,13 @@ fn belongs_in_telegram_env(name: &str, setting: Option<&Setting>) -> bool {
     name.starts_with("TELEGRAM_")
         || name.starts_with("TG_ACCOUNT_")
         || setting.is_some_and(|s| s.secret && s.backup_only)
+        || is_transport(name, setting)
+}
+
+/// A proxy or CA setting the backup's webhook client reads. A proxy URL can
+/// carry credentials, so it belongs only to the backup.
+fn is_transport(name: &str, setting: Option<&Setting>) -> bool {
+    setting.is_none() && (name.to_ascii_uppercase().ends_with("_PROXY") || name == "SSL_CERT_FILE")
 }
 
 /// `TG_ACCOUNT_2_CHAT_TYPES` groups under `TG_ACCOUNT_2`; others under their first word.
@@ -646,9 +653,7 @@ fn migrate_lines(name: &str, value: &str, source: &str, setting: Option<&Setting
                     "# read from a file; copy your current {source} line, the path is not shown here:"
                 );
                 let _ = writeln!(lines, "# {name}_FILE=");
-            } else if setting.is_none()
-                && (name.to_ascii_uppercase().ends_with("_PROXY") || name == "SSL_CERT_FILE")
-            {
+            } else if is_transport(name, setting) {
                 let _ = writeln!(
                     lines,
                     "# set in {source}, not printed; copy your current line:"
