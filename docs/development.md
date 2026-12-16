@@ -181,7 +181,7 @@ A data fix that cannot be a migration goes in `scripts/` as a data migration scr
 
 ## Build the docs locally
 
-The site is built with [Zensical](https://zensical.org/) and published at <https://geiserx.github.io/Telegram-Archive>.
+The site is built with [Zensical](https://zensical.org/) and published at <https://geiserx.github.io/Archive-TG>.
 
 ```bash
 pip install -r docs/requirements-docs.txt
