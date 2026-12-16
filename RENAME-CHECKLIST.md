@@ -15,9 +15,13 @@
   `drumsergio/telegram-archive:9` and `drumsergio/telegram-archive-viewer:9`.
   Verify the new Overview links when Pages goes live in step 3.
 
-- [ ] **Lead** checks that every row of `docs/rust-rewrite/9x-port-ledger.md`
-  (rows 1-76 today) is carried or fixed on the release head. A row that is
-  neither blocks the release.
+- [ ] **Lead** checks every row of `docs/rust-rewrite/9x-port-ledger.md` on
+  the release head against the ledger's cut-over rule. A row with status `GAP`
+  or `pending` blocks the release. A row with status `gap, after v10` does not
+  (today row 75). A row that names its own release condition blocks until that
+  condition holds (today row 14: the Windows wheel job, until #806 lands).
+  Every other status passes, such as `carried`, `same as 9.14.2` and
+  `not applicable`.
 - [ ] **Lead** checks that the pending ledger rows are fixed on the release
   head: row 31 (the `CHECKPOINT_INTERVAL` port) and row 63 (users keep a
   removed username, last name or phone). Each one blocks the release.
