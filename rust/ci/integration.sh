@@ -30,6 +30,7 @@ createdb jobs_test
 export TA_JOBS_TEST_SOCKET="$socket"
 createdb listener_restart
 createdb listener_charges
+createdb listener_concurrent
 export TA_LISTENER_TEST_SOCKET="$socket"
 touch "$socket/merge-fixture"
 export TA_MERGE_TEST_SOCKET="$socket"

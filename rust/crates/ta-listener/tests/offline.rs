@@ -1711,6 +1711,8 @@ async fn two_listeners_charge_one_window() {
     let db = Database::Sqlite(p);
     let mut b = reopen(&db, &cfg).await;
     rows(&mut a, 2..=4).await;
+    // A listener follows a chat once it has seen a message there.
+    rows(&mut b, 5..=5).await;
     // The first charge for the chat creates its row.
     assert_eq!(limiter_row(&db).await, None);
     let (mut one, mut two) = (Offline, Offline);
@@ -1974,6 +1976,59 @@ async fn postgres(name: &str) -> Database {
     let db = Database::Postgres(pool);
     db.migrate().await.unwrap();
     db
+}
+
+// Another writer holds the chat's limiter row. The listener's charge waits
+// for that transaction and then counts its charge as well, so both are open
+// at once and neither charge is lost.
+#[tokio::test]
+#[ignore = "requires an empty disposable PostgreSQL database on a dedicated Unix socket"]
+async fn postgres_a_charge_waits_for_another_writer_of_its_row() {
+    let _clock = ta_backup::fix_clock(instant(0));
+    let db = postgres("listener_concurrent").await;
+    let cfg = guarded("2");
+    let mut l = reopen(&db, &cfg).await;
+    rows(&mut l, 2..=3).await;
+    let Database::Postgres(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::query("INSERT INTO metadata(key,value) VALUES('listener:deletion:1:7','')")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query("SELECT value FROM metadata WHERE key='listener:deletion:1:7' FOR UPDATE")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let removal = batch(vec![delete(&[3])]);
+    let mut source = Offline;
+    let writer = async move {
+        // Commit only once the listener waits for this row.
+        let mut polls = 0;
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname=current_database() AND wait_event_type='Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+            == 0
+        {
+            polls += 1;
+            assert!(polls < 10_000, "the listener never waited for the row");
+        }
+        sqlx::query("UPDATE metadata SET value=$1 WHERE key='listener:deletion:1:7'")
+            .bind(r#"{"blocked_at":null,"charges":[[2,"2025-01-01T00:00:00.000000Z",false]]}"#)
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        other.commit().await.unwrap();
+    };
+    let (applied, ()) = tokio::join!(l.apply(&mut source, &removal), writer);
+    applied.unwrap();
+    let row: Value = serde_json::from_str(&limiter_row(&db).await.unwrap()).unwrap();
+    assert_eq!(row["charges"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]
