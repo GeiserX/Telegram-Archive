@@ -439,7 +439,7 @@ async fn download_date_keeps_six_fractional_digits() {
     let at = chrono::DateTime::from_timestamp(1_735_689_600, 123_456_789)
         .unwrap()
         .naive_utc();
-    let _clock = ta_backup::fix_clock(at);
+    let _clock = ta_clock::fix(at.and_utc());
     let report = fetch(
         &db,
         root.path(),

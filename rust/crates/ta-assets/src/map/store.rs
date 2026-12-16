@@ -108,7 +108,7 @@ impl Previews {
         let Some(path) = image.path.to_str() else {
             return Ok(None);
         };
-        let now = ta_db::Stamp(ta_backup::now());
+        let now = ta_db::Stamp(ta_clock::now().naive_utc());
         // PostgreSQL checks the payload against the statement's snapshot.
         // Lock the message so an edit committed meanwhile is seen first.
         macro_rules! publish {
