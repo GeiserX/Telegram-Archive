@@ -315,4 +315,3 @@ fn the_probe_and_the_scheduler_read_one_heartbeat_path() {
     );
     assert_eq!(scheduler.get("HEARTBEAT_FILE"), probe.get("HEARTBEAT_FILE"));
 }
-

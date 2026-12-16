@@ -182,7 +182,10 @@ fn data_dir_selects_the_folder_a_dotenv_backup_path_names() {
             cmd.env("BACKUP_PATH", backup);
         }
         // Name the file: a container skips the implicit .env.
-        cmd.args(["--env-file", ".env"]).args(args).output().unwrap()
+        cmd.args(["--env-file", ".env"])
+            .args(args)
+            .output()
+            .unwrap()
     };
     // Without --data-dir the reference stays empty, as in 9.x.
     let show = run(&["config", "show", "--json"], None);
@@ -270,4 +273,3 @@ fn a_legacy_command_keeps_its_data_dir_for_the_settings_loader() {
     let value = args("--data-dir run backup");
     assert_eq!(ta_cli::native_args(value.clone()), value);
 }
-
