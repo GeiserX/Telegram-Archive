@@ -37,7 +37,12 @@ fn embedded_text_has_no_carriage_returns() {
     let with_cr: Vec<_> = files
         .iter()
         .filter(|path| fs::read(path).unwrap().contains(&b'\r'))
-        .map(|path| path.strip_prefix(&root).unwrap_or(path).display().to_string())
+        .map(|path| {
+            path.strip_prefix(&root)
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        })
         .collect();
     assert!(with_cr.is_empty(), "files with \\r: {with_cr:?}");
 }
