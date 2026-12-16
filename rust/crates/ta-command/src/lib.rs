@@ -11,7 +11,7 @@ mod handlers;
 mod help;
 
 pub use args::{AuthAction, Cli, Command, Export, ExportChat, Format, Import, Merge, parse};
-pub use environment::Environment;
+pub use environment::{Environment, data_dir_paths};
 pub use export::{Html, Window};
 pub use handlers::{Context, Failure, Handlers, MediaReport, Result as HandlerResult};
 /// As in argparse, numeric options are independent of database column widths.

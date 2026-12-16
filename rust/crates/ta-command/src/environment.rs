@@ -52,22 +52,7 @@ impl Environment {
     }
 
     pub(crate) fn data_dir(&mut self, path: &str) -> io::Result<()> {
-        let mut root = PathBuf::new();
-        for part in std::path::absolute(path)?.components() {
-            if part == Component::ParentDir {
-                root.pop();
-            } else {
-                root.push(part);
-                match fs::canonicalize(&root) {
-                    Ok(existing) => root = existing,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        let root = plain(root);
-        let backup = root.join("backups");
-        let session = root.join("session");
+        let (backup, session) = data_dir_paths(path)?;
         self.values
             .insert("BACKUP_PATH".into(), backup.to_string_lossy().into_owned());
         self.values
@@ -223,6 +208,27 @@ fn unescape(value: &str, double: bool) -> String {
         out.push(decoded);
     }
     out
+}
+
+/// The archive and session folders that `--data-dir <path>` selects, as
+/// plain absolute paths. Existing parts resolve through their links; the
+/// rest stay as written. Nothing is created.
+pub fn data_dir_paths(path: &str) -> io::Result<(PathBuf, PathBuf)> {
+    let mut root = PathBuf::new();
+    for part in std::path::absolute(path)?.components() {
+        if part == Component::ParentDir {
+            root.pop();
+        } else {
+            root.push(part);
+            match fs::canonicalize(&root) {
+                Ok(existing) => root = existing,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    let root = plain(root);
+    Ok((root.join("backups"), root.join("session")))
 }
 
 /// `fs::canonicalize` on Windows returns a verbatim path (`\\?\C:\…`). In that
