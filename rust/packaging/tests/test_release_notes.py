@@ -5,9 +5,23 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parents[1]
+ROOT = HERE.parents[1]
 spec = importlib.util.spec_from_file_location("release_notes", HERE / "release_notes.py")
 release_notes = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release_notes)
+
+
+class ReleaseWorkflow(unittest.TestCase):
+    def test_both_pypi_uploads_can_resume(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        steps = workflow.split("\n      - ")
+        uploads = [step for step in steps if "uses: pypa/gh-action-pypi-publish@" in step]
+        self.assertEqual(len(uploads), 2)
+        for project in ("archive-tg", "telegram-archive"):
+            with self.subTest(project=project):
+                directory = f"          packages-dir: dist/{project}"
+                (step,) = (step for step in uploads if directory in step.splitlines())
+                self.assertIn("          skip-existing: true", step.splitlines())
 
 
 class ReleaseNotes(unittest.TestCase):
