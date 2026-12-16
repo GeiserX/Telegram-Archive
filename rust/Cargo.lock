@@ -4114,6 +4114,7 @@ dependencies = [
  "sha2 0.10.9",
  "sqlx",
  "ta-backup",
+ "ta-clock",
  "ta-config",
  "ta-db",
  "ta-media",
@@ -4153,6 +4154,7 @@ dependencies = [
  "sqlx",
  "ta-assets",
  "ta-backup",
+ "ta-clock",
  "ta-config",
  "ta-db",
  "ta-media-db",
@@ -4324,6 +4326,7 @@ dependencies = [
  "ta-assets",
  "ta-backup",
  "ta-capture",
+ "ta-clock",
  "ta-config",
  "ta-db",
  "ta-jobs",
@@ -4436,6 +4439,7 @@ dependencies = [
  "ta-db",
  "ta-messages",
  "ta-telegram",
+ "tempfile",
  "tokio",
 ]
 

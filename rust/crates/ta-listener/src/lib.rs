@@ -273,7 +273,7 @@ impl<'a> Listener<'a> {
                 DeletionMode::Hard => {
                     removed.push((chat, id));
                     data["deletion_mode"] = "hard".into();
-                    ta_backup::now().format("%FT%T%.6f").to_string()
+                    ta_clock::now().naive_utc().format("%FT%T%.6f").to_string()
                 }
             };
             self.stats.deletions_applied += 1;
@@ -624,7 +624,7 @@ impl<'a> Listener<'a> {
             snapshots.insert((chat, id), &snapshot.counts);
         }
         // The writer decides under its lock, as 9.x frames its in-lock outcome.
-        for (chat, id) in writer.flush(ta_backup::now()).await? {
+        for (chat, id) in writer.flush(ta_clock::now().naive_utc()).await? {
             let Some(&counts) = snapshots.get(&(chat, id)) else {
                 continue;
             };

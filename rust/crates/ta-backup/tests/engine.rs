@@ -1262,7 +1262,9 @@ async fn only_committed_complete_snapshots_advance_reaction_time() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(ids, [8, 9]);
+    // As in 9.x, message 7's empty backup page left no stamp, so the older
+    // listener confirmation still applies there.
+    assert_eq!(ids, [7, 8, 9]);
 }
 
 #[tokio::test]
@@ -2271,6 +2273,43 @@ async fn delayed_history_preview_never_becomes_the_latest_snapshot() {
         .map(|p| serde_json::from_str::<serde_json::Value>(p).unwrap()["url"].clone())
         .collect();
     assert_eq!(urls, ["b"]);
+}
+
+#[tokio::test]
+async fn empty_backup_snapshot_without_reactions_writes_no_observation_key() {
+    let (_, pool, _dir, a) = setup().await;
+    let mut client = Transport::new(vec![
+        Message {
+            reactions: Some(vec![]),
+            ..message(7)
+        },
+        Message {
+            reactions: Some(vec![("✨".into(), 2)]),
+            ..message(8)
+        },
+    ]);
+    a.sweep(&mut client, time(), 2.try_into().unwrap())
+        .await
+        .unwrap();
+    let keys = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT key FROM metadata WHERE key LIKE 'reaction_observed_us:%' ORDER BY key",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    // Matches 9.x: no reactions, no prior key and an empty list leave no key.
+    assert!(keys().await.is_empty());
+    // A listener confirmation is ordered against later pages, so an empty
+    // live snapshot does keep its receipt, as in 9.x.
+    let mut live = a.listener();
+    let at = time() + TimeDelta::seconds(2);
+    live.dispatch(&mut client, &user(44), Update::Reactions(7, vec![]), at)
+        .await
+        .unwrap();
+    live.flush(at).await.unwrap();
+    assert_eq!(keys().await, ["reaction_observed_us:1:44:7"]);
 }
 
 #[tokio::test]

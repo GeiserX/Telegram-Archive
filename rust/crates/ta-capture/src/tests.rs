@@ -10,6 +10,7 @@ use transport::{HistoryPage, RefreshPolicy, Topics};
 
 mod failure;
 mod migration;
+mod receipt;
 mod staging;
 
 const CHAT: i64 = -1_000_000_000_007;
@@ -149,6 +150,7 @@ struct Fake {
     down: Option<PeerId>,
     saves: Mutex<usize>,
     probe: Option<staging::Probe>,
+    gate: Option<std::sync::Arc<receipt::Gate>>,
 }
 
 impl Source for Fake {
@@ -305,6 +307,9 @@ impl Source for Fake {
             *saves += 1;
             *saves
         };
+        if let Some(gate) = &self.gate {
+            gate.hold().await;
+        }
         if let Some(probe) = &self.probe {
             return probe
                 .save(path, file.expected_bytes.unwrap(), attempt)
@@ -1649,7 +1654,7 @@ async fn deleted_account_time_keeps_six_fractional_digits() {
     let at = chrono::DateTime::from_timestamp(1_735_689_600, 123_456_789)
         .unwrap()
         .naive_utc();
-    let _clock = ta_backup::fix_clock(at);
+    let _clock = ta_clock::fix(at.and_utc());
     store.describe(42, &dialog, None).await.unwrap();
     let Database::Sqlite(pool) = &db else {
         panic!()

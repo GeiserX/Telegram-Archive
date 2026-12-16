@@ -12,42 +12,6 @@ use sqlx::{Postgres, Sqlite, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 use ta_db::Stamp;
 
-// Only test builds carry a fixed clock: the `test-clock` feature is enabled
-// from [dev-dependencies] alone, so production `now` is the wall clock.
-#[cfg(any(test, feature = "test-clock"))]
-thread_local! {
-    static CLOCK: std::cell::Cell<Option<Time>> = const { std::cell::Cell::new(None) };
-}
-
-/// The current UTC time for archive rows. Bind it through [`Stamp`].
-pub fn now() -> Time {
-    #[cfg(any(test, feature = "test-clock"))]
-    if let Some(at) = CLOCK.get() {
-        return at;
-    }
-    chrono::Utc::now().naive_utc()
-}
-
-/// Fix [`now`] on the calling thread until the returned guard drops, even
-/// when a test panics. Read the time on that thread: use a current-thread
-/// runtime. Tests use it to write a known time with sub-microsecond digits.
-#[cfg(any(test, feature = "test-clock"))]
-pub fn fix_clock(at: Time) -> FixedClock {
-    FixedClock(CLOCK.replace(Some(at)))
-}
-
-/// Restores the clock that was in place before [`fix_clock`].
-#[cfg(any(test, feature = "test-clock"))]
-#[must_use = "the clock returns to the wall clock when this guard drops"]
-pub struct FixedClock(Option<Time>);
-
-#[cfg(any(test, feature = "test-clock"))]
-impl Drop for FixedClock {
-    fn drop(&mut self) {
-        CLOCK.set(self.0);
-    }
-}
-
 fn iso(t: Time) -> String {
     t.format(if t.nanosecond() == 0 {
         "%FT%T"
@@ -1007,7 +971,11 @@ impl Tx {
             );
         }
         // A whole-microsecond change carries its own watermark in history.
-        if !changed || remainder != 0 {
+        // A backup page sees an empty snapshot for most messages. As in 9.x,
+        // it adds no stamp unless the message has reactions or one already.
+        let stamp =
+            watermark.is_some() || source == "listener" || !prior.is_empty() || !desired.is_empty();
+        if stamp && (!changed || remainder != 0) {
             let value = encode_receipt(at);
             // Also guard against a missing parent on the metadata write.
             match self {
@@ -1214,26 +1182,5 @@ impl Archive {
         t.meta("cached_stats", &stats).await?;
         t.meta("stats_calculated_at", &iso(now)).await?;
         t.commit().await
-    }
-}
-
-#[cfg(test)]
-mod clock_tests {
-    use super::{fix_clock, now};
-
-    #[test]
-    fn a_test_that_panics_with_a_fixed_clock_leaves_the_wall_clock() {
-        let at = chrono::DateTime::from_timestamp(0, 0).unwrap().naive_utc();
-        {
-            let _clock = fix_clock(at);
-            assert_eq!(now(), at);
-        }
-        let failed = std::panic::catch_unwind(|| {
-            let _clock = fix_clock(at);
-            panic!("a failing test");
-        });
-        let message = failed.unwrap_err();
-        assert_eq!(message.downcast_ref::<&str>(), Some(&"a failing test"));
-        assert_ne!(now(), at);
     }
 }
