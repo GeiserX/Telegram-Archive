@@ -1725,6 +1725,8 @@ async fn a_session_registers_only_for_an_owner_of_its_kind() {
 #[ignore = "requires an empty events_test database on a private PostgreSQL socket"]
 async fn postgres_subscribe_cannot_outlive_concurrent_session_end() {
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+    /// Up to 5 s in steps of 10 ms for subscribe to finish or block.
+    const POLLS: usize = 500;
 
     let socket = std::env::var("TA_EVENTS_TEST_SOCKET").unwrap();
     let options = PgConnectOptions::new()
@@ -1810,8 +1812,12 @@ async fn postgres_subscribe_cannot_outlive_concurrent_session_end() {
 
         // Wait until subscribe either finishes (when lock_name is absent) or
         // blocks on advisory lock classid 1182 (when lock_name is present).
-        for _ in 0..40 {
+        // If neither is seen, the race never ran: fail instead of committing,
+        // or a late subscribe would return 401 and the test would prove nothing.
+        let mut observed = false;
+        for _ in 0..POLLS {
             if sub.is_finished() {
+                observed = true;
                 break;
             }
             let waiting: i64 = sqlx::query_scalar(
@@ -1822,10 +1828,15 @@ async fn postgres_subscribe_cannot_outlive_concurrent_session_end() {
             .await
             .unwrap();
             if waiting > 0 {
+                observed = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert!(
+            observed,
+            "{owner}: subscribe neither finished nor waited on lock_name before the session end"
+        );
 
         ender.commit().await.unwrap();
         let (status, _) = sub.await.unwrap();
