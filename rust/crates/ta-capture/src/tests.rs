@@ -130,6 +130,8 @@ struct Fake {
     lookups: Mutex<Vec<(PeerId, Option<PeerRef>)>>,
     migration_row: Option<e::Message>,
     pins_seen: Mutex<bool>,
+    /// The pinned-message request is refused as for a private channel.
+    pins_denied: bool,
     script: Option<Vec<e::Message>>,
     whole: Vec<e::Message>,
     check_options: bool,
@@ -249,6 +251,13 @@ impl Source for Fake {
     }
     async fn pins(&self, _: PeerRef) -> Rpc<Vec<i64>> {
         *self.pins_seen.lock().unwrap() = true;
+        if self.pins_denied {
+            return Err(RpcError::Rpc {
+                code: 400,
+                name: "CHANNEL_PRIVATE".into(),
+                value: None,
+            });
+        }
         Ok(vec![4])
     }
     async fn rich(&self, _: PeerRef, _: i32) -> Rpc<Vec<e::Message>> {
@@ -1533,6 +1542,61 @@ async fn a_clean_pass_keeps_no_failure_from_the_pass_before() {
     capture.failure = Some(CaptureError::Telegram);
     capture.capture(&archive).await.unwrap();
     assert!(capture.failure.is_none());
+}
+
+// 9.x skips the pin sync when the request fails and writes nothing
+// (telegram_backup.py:4254-4271). Writing back the local pins instead could
+// undo an unpin the listener stored in the meantime.
+#[tokio::test]
+async fn a_denied_pin_request_keeps_the_previous_pins_without_a_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let archive = Archive::open(db.clone(), temp.path().join("media"), OWNER, 1, "A")
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES(1,$1,'forum','group',0)")
+        .bind(CHAT)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+          VALUES(1,$1,4,'2025-01-01 00:00:00.000000',0,1)",
+    )
+    .bind(CHAT)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "CREATE TRIGGER no_pin_write BEFORE UPDATE OF is_pinned ON messages
+          BEGIN SELECT RAISE(ABORT,'pin write'); END;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let config = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+    let mut capture = client(
+        Fake {
+            script: Some(vec![]),
+            pins_denied: true,
+            ..Default::default()
+        },
+        &db,
+        archive.account_id(),
+        &config,
+    );
+    capture.capture(&archive).await.unwrap();
+    assert!(*capture.source.pins_seen.lock().unwrap());
+    assert!(capture.failure.is_none());
+    let pinned: i32 = sqlx::query_scalar("SELECT is_pinned FROM messages WHERE id=4")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(pinned, 1);
 }
 
 // 9.x writes SQLite times with exactly six fractional digits, and SQLite

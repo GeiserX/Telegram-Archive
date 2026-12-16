@@ -122,20 +122,6 @@ impl Store {
         ))
     }
 
-    pub async fn pins(&self, chat: i64) -> Result<Vec<i64>> {
-        Ok(with_pool!(
-            self.db,
-            p,
-            sqlx::query_scalar(
-                "SELECT id FROM messages WHERE account_id=$1 AND chat_id=$2 AND is_pinned=1"
-            )
-            .bind(self.account)
-            .bind(chat)
-            .fetch_all(p)
-            .await?
-        ))
-    }
-
     pub async fn describe(
         &self,
         chat: i64,

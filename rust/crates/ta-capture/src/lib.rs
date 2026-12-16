@@ -706,7 +706,10 @@ impl<S: Source> Client for TelegramClient<'_, S> {
                 ids.truncate(limit);
                 Ok(ids)
             }
-            Err(e) if transport::inaccessible(&e) => self.store.pins(chat).await,
+            // 9.x skips the pin sync on a failed request and writes nothing
+            // (telegram_backup.py:4254-4271). ta-backup keeps the previous
+            // list on Client; no failure is recorded for a closed chat.
+            Err(e) if transport::inaccessible(&e) => Err(Error::Client),
             Err(e) => Err(failed(&mut self.failure, e)),
         }
     }
