@@ -91,3 +91,27 @@ jobs:
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/writer.log"
           cargo test --locked --manifest-path rust/Cargo.toml -p ta-merge --test backends postgres_target_ -- --ignored | tee "$RUNNER_TEMP/merge.log"
           grep -F 'test result: ok. 2 passed' "$RUNNER_TEMP/merge.log"
+
+  windows-scratch:
+    name: Windows check (scratch branch only)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: rust
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: Clean-stop tests on Windows
+        run: |
+          set -o pipefail
+          cargo test --locked -p ta-viewer-events --lib -- a_start_ a_clean_restart_keeps_push push_delivery_stops_on_request a_new_link_with_a_deleted_links_label --nocapture 2>&1 | tee "$RUNNER_TEMP/clean-stop.log"
+          grep -F 'test result: ok. 6 passed' "$RUNNER_TEMP/clean-stop.log"
+      - name: Every Windows clippy error in one run
+        run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
