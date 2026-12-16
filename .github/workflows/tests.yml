@@ -25,6 +25,12 @@ jobs:
       postgres:
         # Same pin as docker-compose.yml. Never :latest.
         image: postgres:18-alpine
+        # Docker Hub refuses many anonymous pulls from hosted runners. Without
+        # the secrets (fork pull requests) both values are empty, and the
+        # runner then pulls anonymously instead of signing in.
+        credentials:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
         env:
           POSTGRES_USER: telegram
           POSTGRES_PASSWORD: ci-not-a-secret
