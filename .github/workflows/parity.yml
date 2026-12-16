@@ -66,6 +66,7 @@ jobs:
           done
       - name: Install media encoders
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ffmpeg
       - name: Compare rendered thumbnails and exports
