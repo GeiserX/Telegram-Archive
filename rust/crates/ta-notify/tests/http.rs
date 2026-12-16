@@ -520,46 +520,52 @@ async fn process_proxy_settings_win_over_dotenv_spellings() {
 #[tokio::test]
 async fn an_empty_lowercase_proxy_setting_means_no_proxy() {
     for install in [false, true] {
-        // A set but empty lowercase spelling wins and means no proxy, as in
-        // Python's urllib, in the process and in the .env.
-        assert!(
-            deliver_with(
-                &[
-                    ("http_proxy", String::new()),
-                    ("HTTP_PROXY", "PROXY_URL".into())
-                ],
-                String::new(),
-                install,
-                false
-            )
-            .await,
-            "process, install: {install}"
-        );
-        assert!(
-            deliver_with(
-                &[],
-                "http_proxy=\nHTTP_PROXY=PROXY_URL\n".into(),
-                install,
-                false
-            )
-            .await,
-            "file, install: {install}"
-        );
-        // So does an empty lowercase exclusion list: nothing is excluded.
-        assert!(
-            deliver_with(
-                &[
-                    ("HTTP_PROXY", "PROXY_URL".into()),
-                    ("no_proxy", String::new()),
-                    ("NO_PROXY", "recipient.invalid".into())
-                ],
-                String::new(),
-                install,
-                true
-            )
-            .await,
-            "no_proxy, install: {install}"
-        );
+        // Two spellings exist only off Windows. There, environment names are
+        // case-insensitive and both spellings are one variable, as CPython's
+        // Lib/os.py:796-808 upper-cases every key on nt.
+        #[cfg(not(windows))]
+        {
+            // A set but empty lowercase spelling wins and means no proxy, as in
+            // Python's urllib, in the process and in the .env.
+            assert!(
+                deliver_with(
+                    &[
+                        ("http_proxy", String::new()),
+                        ("HTTP_PROXY", "PROXY_URL".into())
+                    ],
+                    String::new(),
+                    install,
+                    false
+                )
+                .await,
+                "process, install: {install}"
+            );
+            assert!(
+                deliver_with(
+                    &[],
+                    "http_proxy=\nHTTP_PROXY=PROXY_URL\n".into(),
+                    install,
+                    false
+                )
+                .await,
+                "file, install: {install}"
+            );
+            // So does an empty lowercase exclusion list: nothing is excluded.
+            assert!(
+                deliver_with(
+                    &[
+                        ("HTTP_PROXY", "PROXY_URL".into()),
+                        ("no_proxy", String::new()),
+                        ("NO_PROXY", "recipient.invalid".into())
+                    ],
+                    String::new(),
+                    install,
+                    true
+                )
+                .await,
+                "no_proxy, install: {install}"
+            );
+        }
         // Control: an unset lowercase spelling still falls back to the uppercase one.
         assert!(
             deliver_with(
