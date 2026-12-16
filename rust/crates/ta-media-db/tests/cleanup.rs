@@ -2,6 +2,7 @@
 use sqlx::SqlitePool;
 use std::{fs, path::Path};
 use ta_db::Database;
+#[cfg(unix)]
 use ta_media::atomic::compute_file_hash;
 use ta_media_db::*;
 use tempfile::{TempDir, tempdir};
