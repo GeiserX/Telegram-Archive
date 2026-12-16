@@ -440,20 +440,6 @@ impl Listener<'_> {
             && user["phone"].is_null()
             && user["bot"] != true
         {
-            // As 9.x does, a removed name is cleared. This chat and sender
-            // carry no username, phone or chat last name, so those go. The
-            // backup writer then sets the first names.
-            write!(
-                &mut tx,
-                "UPDATE chats SET username=NULL,last_name=NULL WHERE account_id=$1 AND id=$2",
-                a, c
-            );
-            write!(
-                &mut tx,
-                "UPDATE users SET username=NULL,phone=NULL,last_name=$2 WHERE id=$1",
-                sender_id,
-                user["last_name"].as_str().filter(|s| !s.trim().is_empty())
-            );
             tx.commit().await?;
             let peer = User {
                 id: c,
