@@ -1164,7 +1164,9 @@ async fn listener_times_keep_six_fractional_digits() {
 }
 
 // A client whose download must not be reached.
+#[cfg(unix)]
 struct NoDownload;
+#[cfg(unix)]
 impl Client for NoDownload {
     async fn dialogs(&mut self, _: bool) -> Result<Vec<User>> {
         panic!()
