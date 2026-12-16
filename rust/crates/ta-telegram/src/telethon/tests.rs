@@ -2121,7 +2121,9 @@ fn fs81_python_drops_wal_on_close() {
         )
         .arg(&db)
         .status()
-        .unwrap_or_else(|e| panic!("{python} is required: this test must not pass without its holder: {e}"));
+        .unwrap_or_else(|e| {
+            panic!("{python} is required: this test must not pass without its holder: {e}")
+        });
     assert!(status.success(), "{python} could not run the WAL probe");
     assert!(
         !fs81_wal(&db).exists() && !fs81_shm(&db).exists(),
