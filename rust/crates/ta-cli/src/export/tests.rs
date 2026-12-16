@@ -2,7 +2,7 @@
 //! Synthetic archives only. Exercise the real parser, handlers and writers.
 use crate::Commands;
 use serde_json::{Value, json};
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 use ta_command::Environment;
 use ta_db::Database;
 
@@ -71,14 +71,20 @@ impl Fixture {
 }
 
 fn read_zip(zip: &Path, entry: &str) -> Vec<u8> {
-    let output = Command::new("unzip")
-        .arg("-p")
-        .arg(zip)
-        .arg(format!("*/{entry}"))
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{entry}");
-    output.stdout
+    zip_entry(zip, entry).unwrap_or_else(|| panic!("{entry}"))
+}
+
+/// One entry of the export zip, found under its top-level folder.
+fn zip_entry(archive: &Path, entry: &str) -> Option<Vec<u8>> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(archive).unwrap()).unwrap();
+    let name = zip
+        .file_names()
+        .map(Result::unwrap)
+        .find(|name| name.split_once('/').is_some_and(|(_, rest)| rest == entry))?
+        .into_owned();
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut zip.by_name(&name).unwrap(), &mut bytes).unwrap();
+    Some(bytes)
 }
 
 async fn exercise(root: &Path, url: &str) {

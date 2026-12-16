@@ -1,0 +1,7 @@
+# Text that the Rust build embeds or the Rust tests compare byte for byte.
+# Keep LF on every checkout, Windows included, so a Windows build matches
+# the others. init_auth.bat and the binary assets are left alone.
+rust/** text eol=lf
+tests/fixtures/** text eol=lf
+telegram_archive/web/static/export/style.css text eol=lf
+pyproject.toml text eol=lf
