@@ -33,6 +33,8 @@ This page explains how to send a change to Archive-TG: the two project rules, lo
 
 You need [uv](https://docs.astral.sh/uv/) and Python 3.14 or newer.
 
+A fork keeps its name when the upstream repository is renamed. If your fork is still called `Telegram-Archive`, use that name in the commands below, or rename the fork first.
+
 ```bash
 git clone https://github.com/YOUR_USERNAME/Archive-TG.git
 cd Archive-TG
