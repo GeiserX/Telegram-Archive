@@ -948,7 +948,7 @@ async fn a_rejected_reaction_write_leaves_the_chat_for_the_deferred_cycle() {
     assert_eq!((r.failed_batches, r.deferred), (1, 1));
     let data: serde_json::Value = serde_json::from_str(
         &store
-            .meta("reaction_resweep_cycle_done_account_1")
+            .meta("reaction_resweep_cycle_done")
             .await
             .unwrap()
             .unwrap(),
