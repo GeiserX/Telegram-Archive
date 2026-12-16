@@ -853,8 +853,10 @@ async fn cli_prints_only_counts_and_safe_failures() {
 #[tokio::test]
 async fn cli_reads_the_install_dotenv_and_exported_values_win() {
     let f = Fixture::new().await;
-    // A copy outside the checkout finds only this synthetic install's .env.
-    let root = tempfile::tempdir().unwrap();
+    // An install whose module folder sits beside the binary, so the lookup
+    // stops at this synthetic .env before it can reach the checkout's own.
+    // Under target/, on the binary's file system, so a hard link works.
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let module = root.path().join("telegram_archive");
     fs::create_dir(&module).unwrap();
     fs::write(module.join("config.py"), "").unwrap();
@@ -864,7 +866,10 @@ async fn cli_reads_the_install_dotenv_and_exported_values_win() {
     )
     .unwrap();
     let exe = root.path().join("ta-merge");
-    fs::copy(env!("CARGO_BIN_EXE_ta-merge"), &exe).unwrap();
+    // Link, never copy: a copy holds a write descriptor that a concurrent
+    // test's fork can inherit until its exec, and Linux refuses to run a file
+    // open for writing (ETXTBSY). A link never opens the binary for writing.
+    fs::hard_link(env!("CARGO_BIN_EXE_ta-merge"), &exe).unwrap();
     let run = |database: Option<PathBuf>| {
         let mut cmd = Command::new(&exe);
         cmd.env_clear()
