@@ -50,6 +50,11 @@ the database, the Python import and `.tg-archive.lock`.
   only after steps 1 and 2 pass. The push runs `docs.yml` and publishes
   `:edge`. Check the deployment at `https://geiserx.github.io/Archive-TG/`,
   the upgrade guide, the Docker Hub links and both image descriptions.
+- [ ] **Lead** waits for the first Pages deployment after the rename.
+  Check `LOGIN_DOCS_URL` in `rust/packaging/python/telegram_archive/__init__.py`
+  and every README docs link under `/Archive-TG/`. Run
+  `curl -sS -o /dev/null -w '%{http_code}\n' "$url"` for each URL.
+  Require HTTP 200 for every page.
 - [ ] **Lead** merges MCP #89 and verifies the new site at
   `https://geiserx.github.io/archive-tg-mcp/`. Open a guide and update the
   incoming links. Check the Unraid Overview links to the new docs site.
@@ -58,15 +63,21 @@ the database, the Python import and `.tg-archive.lock`.
 
 ### 4. Publish the two old Pages paths
 
-- [ ] **Lead** publishes `.github/pages-redirect.html` in the account Pages
-  repository `GeiserX/geiserx.github.io` at both `Telegram-Archive/index.html`
-  and `telegram-archive-mcp/index.html`. GitHub Pages does not redirect a rename.
+GitHub Pages does not redirect project sites after a repository rename.
+
+- [ ] **Lead and Sergio** create the redirect stub at `/Telegram-Archive/`
+  on release day. Publish `.github/pages-redirect.html` in the account Pages
+  repository `GeiserX/geiserx.github.io` as `Telegram-Archive/index.html`
+  and `telegram-archive-mcp/index.html`.
 - [ ] **Lead** adds branches for `/Telegram-Archive/` and `/telegram-archive-mcp/`
   to the **existing** account `404.html` alongside `/Personal-Genome-Pipeline/`.
   Never replace that file. Use the same prefix mapping as the redirect page.
-  Open both old roots and a bookmarked guide under each. Check the new page,
-  path, query and fragment. Verify the OwnGenome redirect still works and
-  an unrelated missing URL stays a plain 404.
+- [ ] **Lead** repeats the step 3 curl check for both old roots after deployment.
+  Expect HTTP 200 for each stub. Open both roots and bookmarked deep links
+  in a browser to run the JavaScript. Verify that each `/Telegram-Archive/`
+  bookmark opens the same page under `/Archive-TG/`. Check the MCP site too.
+  Preserve the path after the prefix, query and fragment. Verify the OwnGenome
+  redirect still works and an unrelated missing URL stays a plain 404.
 
 ### 5. Configure both PyPI trusted publishers
 
