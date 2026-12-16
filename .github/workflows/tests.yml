@@ -29,7 +29,7 @@ jobs:
         # pull requests get no secrets, and an empty username or password is
         # rejected, so credentials are set only when the secret exists. Without
         # them the runner pulls anonymously, as before.
-        credentials: ${{ secrets.DOCKERHUB_USERNAME != '' && fromJSON(format('{{"username":{0},"password":{1}}}', toJSON(secrets.DOCKERHUB_USERNAME), toJSON(secrets.DOCKERHUB_TOKEN))) || null }}
+        credentials: ${{ secrets.DOCKERHUB_USERNAME != '' && fromJSON(format('{{"username":{0},"password":{1}}}', toJSON(secrets.DOCKERHUB_USERNAME), toJSON(secrets.DOCKERHUB_TOKEN))) || fromJSON('{}') }}
         env:
           POSTGRES_USER: telegram
           POSTGRES_PASSWORD: ci-not-a-secret
