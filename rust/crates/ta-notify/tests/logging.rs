@@ -53,10 +53,22 @@ async fn sanitized_failures_and_warning_recovery() {
     let mock = async {
         for status in [500, 500, 200, 500, 404] {
             let (mut peer, _) = server.accept().await.unwrap();
+            // Read the whole request. Closing a socket with unread bytes
+            // sends a reset, and Windows then drops the response unread.
             let mut request = Vec::new();
-            while !request.ends_with(b"}") {
+            while !request.ends_with(b"\r\n\r\n") {
                 request.push(peer.read_u8().await.unwrap());
             }
+            let head = String::from_utf8_lossy(&request).to_ascii_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let mut body = vec![0; length];
+            peer.read_exact(&mut body).await.unwrap();
             let response = format!(
                 "HTTP/1.1 {status} mock\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfixture"
             );
