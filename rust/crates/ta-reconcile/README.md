@@ -1,8 +1,9 @@
 # Backup reconciliation
 
-Both scheduled and one-shot backups call `ta_reconcile::sweep` before
-emoji processing and media verification. This calls capture once and uses
-its transactional pin pass even when both scans are off.
+Scheduled and one-shot backups are to call `ta_reconcile::sweep` before
+emoji processing and media verification. No backup entry point calls it yet
+in this revision. It calls capture once and uses its transactional pin pass
+even when both scans are off.
 
 The lower-level `reconcile(&db, &client, account_id, &config, &successful)`
 returns `ta_backup::Result<Changes>` and performs its own pin pass.
@@ -39,8 +40,11 @@ partial searches and retains the first 100 pins.
 SQLite uses an immediate transaction and PostgreSQL locks the owning account
 like the capture writer. The owner is rechecked inside each write transaction.
 A sync batch commits edits, displaced versions, snapshots, reactions and
-confirmed deletions together. A failed main write returns an error. Older
-pass failures preserve committed progress and isolate the chat. Hard deletion
+confirmed deletions together. A failed batch write rolls back that batch
+only. It counts in `failed_batches`, the pass goes on, and it does not by
+itself make `sweep` or `reconcile` return an error. This holds for the recent
+pass, the older rotation and the reaction re-sweep. The next pass retries the
+batch. A failed archive read still stops the run. Hard deletion
 uses the migrated schema's foreign-key cascades plus explicit transcript and
 aggregate cleanup. No files are unlinked.
 

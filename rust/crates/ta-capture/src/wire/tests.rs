@@ -416,3 +416,28 @@ fn button_with_optional_bot_preserves_public_fields_only() {
     ));
     assert_eq!(with["type"]["bot"], json!({"_":"InputUser","user_id":7}));
 }
+
+// 9.x stores a giveaway's end with isoformat() of Telethon's UTC datetime
+// (message_utils.py:1683-1687).
+#[test]
+fn a_giveaway_ends_at_an_iso_utc_time() {
+    let giveaway = e::MessageMedia::Giveaway(t::MessageMediaGiveaway {
+        only_new_subscribers: false,
+        winners_are_visible: false,
+        channels: vec![1, 2],
+        countries_iso2: None,
+        prize_description: None,
+        quantity: 3,
+        months: Some(3),
+        stars: None,
+        until_date: 1_788_220_800,
+    });
+    assert_eq!(
+        media(&giveaway)["until_date"],
+        json!("2026-09-01T00:00:00+00:00")
+    );
+    assert_eq!(
+        giveaway_until(1_788_220_800).as_deref(),
+        Some("2026-09-01T00:00:00+00:00")
+    );
+}

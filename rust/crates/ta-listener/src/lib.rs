@@ -6,6 +6,7 @@
 
 mod delivery;
 mod driver;
+mod guard;
 mod media;
 mod reactions;
 mod store;
@@ -15,7 +16,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use indexmap::IndexMap;
 use reactions::{Pending, Snapshot};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashSet;
 use ta_backup::{Archive, Client, Update, User};
 use ta_config::{AccountScopedConfig, ChatKind, DeletionMode, Ids};
 use ta_db::Database;
@@ -75,46 +76,6 @@ pub struct Stats {
     pub last_rate_limit: Option<DateTime<Utc>>,
 }
 
-#[derive(Default, Clone)]
-struct Window {
-    times: VecDeque<DateTime<Utc>>,
-    blocked_at: Option<DateTime<Utc>>,
-}
-
-impl Window {
-    fn allow(
-        &mut self,
-        now: DateTime<Utc>,
-        seconds: i64,
-        threshold: i64,
-        stats: &mut Stats,
-    ) -> bool {
-        let recent = |t: DateTime<Utc>| now.signed_duration_since(t);
-        if self
-            .blocked_at
-            .is_some_and(|t| recent(t).num_seconds() < seconds)
-        {
-            stats.operations_discarded += 1;
-            return false;
-        }
-        self.blocked_at = None;
-        while self.times.front().is_some_and(|&t| {
-            recent(t) > chrono::TimeDelta::try_seconds(seconds).unwrap_or(chrono::TimeDelta::MAX)
-        }) {
-            self.times.pop_front();
-        }
-        self.times.push_back(now);
-        if self.times.len() as i64 <= threshold {
-            return true;
-        }
-        self.blocked_at = Some(now);
-        stats.last_rate_limit = Some(now);
-        stats.operations_discarded += 1;
-        stats.rate_limit_trips += 1;
-        false
-    }
-}
-
 struct PollTargets {
     targets: Vec<Target>,
     fetched: Instant,
@@ -129,13 +90,17 @@ pub struct Listener<'a> {
     owner: i64,
     tracked: Ids,
     followed: Ids,
-    windows: HashMap<i64, Window>,
     polls: IndexMap<i64, PollTargets>,
     stats: Stats,
     delivery: Option<delivery::Delivery>,
     notify: Option<tokio::sync::broadcast::Sender<Value>>,
-    // The receipt time of an envelope the source still holds after a failure.
-    receipt: Option<NaiveDateTime>,
+    // The envelope the source still holds after a failure, and its receipt time.
+    receipt: Option<(u64, NaiveDateTime)>,
+    // The media rows the current envelope replaced. Only these retry a
+    // transfer on an edit; any other pending row stays with the backup, as in 9.x.
+    replacing: HashSet<String>,
+    // A failed standalone envelope: its digest, receipt time and replacements.
+    standalone: Option<(u64, NaiveDateTime, HashSet<String>)>,
 }
 
 impl<'a> Listener<'a> {
@@ -167,12 +132,13 @@ impl<'a> Listener<'a> {
             owner,
             tracked: Ids::new(),
             followed: Ids::new(),
-            windows: HashMap::new(),
             polls: IndexMap::new(),
             stats: Stats::default(),
             delivery: None,
             notify: None,
             receipt: None,
+            replacing: HashSet::new(),
+            standalone: None,
         };
         this.reload_scope().await?;
         Ok(this)
@@ -290,17 +256,13 @@ impl<'a> Listener<'a> {
             if !self.allows(chat, None) {
                 continue;
             }
-            let now = ta_clock::now();
-            if !self.windows.entry(chat).or_default().allow(
-                now,
-                cfg.mass_operation_window_seconds,
-                cfg.mass_operation_threshold,
-                &mut self.stats,
-            ) {
+            // The limiter decides in the deletion's own transaction. A
+            // retry meets its stored decision and is not charged again.
+            let now = guard::clock();
+            let Some(prior) = self.remove(chat, id, now).await? else {
                 continue;
-            }
+            };
             let mut data = json!({"chat_id":chat,"message_id":id});
-            let prior = self.remove(chat, id, now.naive_utc()).await?;
             let date = match cfg.deletion_mode {
                 DeletionMode::Soft => {
                     let date = now.naive_utc().format("%FT%T%.6f").to_string();
@@ -392,6 +354,12 @@ impl<'a> Listener<'a> {
         let (outcome, storage) = self
             .save(client, &msg, peers, &row, edit, file.as_ref())
             .await?;
+        let replacement = storage
+            .clone()
+            .filter(|_| edit && matches!(outcome, store::Outcome::Applied { .. }));
+        if let Some(storage) = &replacement {
+            self.replacing.insert(storage.clone());
+        }
         let mut failure = None;
         if let (Some(file), Some(storage)) = (file, storage) {
             match self.capture(client, msg, file, &storage).await {
@@ -411,6 +379,14 @@ impl<'a> Listener<'a> {
         if matches!(outcome, store::Outcome::Missing) {
             self.stats.edits_skipped += 1;
             return failure.map_or(Ok(()), Err);
+        }
+        // A replacement not fetched now: the frame shows the row the archive
+        // holds, as 9.x does, so subscribers drop the old attachment.
+        if let Some(storage) = &replacement
+            && row.get("media").is_none()
+            && let Some(media) = self.media_row(storage).await?
+        {
+            row["media"] = media;
         }
         if (!edit || matches!(outcome, store::Outcome::Inserted))
             && let Message::Regular(m) = msg
@@ -508,18 +484,22 @@ impl<'a> Listener<'a> {
 
     /// Apply one whole envelope in wire order. Coalesce reactions within it,
     /// then commit them before allowing the caller to checkpoint the envelope.
+    /// A caller retries by passing the same envelope again. The retry keeps
+    /// the first receipt time and replacements; any other envelope starts fresh.
+    /// The envelope that a driven source holds keeps its own state.
     pub async fn apply(&mut self, client: &mut impl Client, batch: &UpdateAndPeers) -> Result<()> {
-        self.apply_envelope(client, batch, Utc::now().naive_utc(), None)
-            .await
-    }
-
-    // A failed write or checkpoint must not spend the retry's deletion budget.
-    fn budget(&self, batch: &UpdateAndPeers) -> Option<HashMap<i64, Window>> {
-        batch
-            .0
-            .iter()
-            .any(|(update, _)| matches!(classify(update), Event::Delete { .. }))
-            .then(|| self.windows.clone())
+        let id = driver::digest(batch);
+        let (at, replacing) = match self.standalone.take() {
+            Some((held, at, replacing)) if held == id => (at, replacing),
+            _ => (Utc::now().naive_utc(), HashSet::new()),
+        };
+        let driven = std::mem::replace(&mut self.replacing, replacing);
+        let result = self.apply_envelope(client, batch, at, None).await;
+        let replacing = std::mem::replace(&mut self.replacing, driven);
+        if result.is_err() {
+            self.standalone = Some((id, at, replacing));
+        }
+        result
     }
 
     async fn apply_envelope(
@@ -529,16 +509,16 @@ impl<'a> Listener<'a> {
         at: NaiveDateTime,
         window: Option<&mut Pending>,
     ) -> Result<()> {
-        let saved = self.budget(batch);
         let before = self.stats.clone();
         if let Err(e) = self.dispatch(client, batch, at, window).await {
-            if let Some(windows) = saved {
-                self.windows = windows;
-            }
             self.stats = Stats {
                 // A capacity drain can commit older, checkpointed work
                 // even when the current envelope then fails.
                 reactions_applied: self.stats.reactions_applied,
+                // The retry reuses the deletion decisions, so it counts none.
+                operations_discarded: self.stats.operations_discarded,
+                rate_limit_trips: self.stats.rate_limit_trips,
+                last_rate_limit: self.stats.last_rate_limit,
                 errors: self.stats.errors.max(before.errors + 1),
                 last_update: self.stats.last_update,
                 ..before
@@ -631,28 +611,23 @@ impl<'a> Listener<'a> {
         pending: impl Iterator<Item = (&'s (i64, i64), &'s Snapshot)>,
     ) -> Result<()> {
         let mut writer = self.archive.listener();
-        let mut changes = IndexMap::new();
+        let mut snapshots = IndexMap::new();
         for (&(chat, id), snapshot) in pending {
-            let counts = &snapshot.counts;
-            if self.reaction_changed(chat, id, counts).await? == Some(true) {
-                for (emoji, _) in counts {
-                    if let Some(doc) = ta_messages::custom_emoji_reaction_id(emoji) {
-                        self.note_emoji(doc).await?
-                    }
-                }
-                changes.insert((chat, id), counts);
-            }
             writer
                 .dispatch(
                     client,
                     &peer(chat),
-                    Update::Reactions(id, counts.clone()),
+                    Update::Reactions(id, snapshot.counts.clone()),
                     snapshot.at,
                 )
                 .await?;
+            snapshots.insert((chat, id), &snapshot.counts);
         }
-        writer.flush(ta_clock::now().naive_utc()).await?;
-        for ((chat, id), counts) in changes {
+        // The writer decides under its lock, as 9.x frames its in-lock outcome.
+        for (chat, id) in writer.flush(ta_clock::now().naive_utc()).await? {
+            let Some(&counts) = snapshots.get(&(chat, id)) else {
+                continue;
+            };
             // A newer backup observation can supersede a snapshot, and the
             // writer skips it under the account lock. A message deleted
             // meanwhile has nothing to show. Publish neither. A failed read
@@ -680,35 +655,5 @@ fn peer(id: i64) -> User {
     User {
         id,
         first_name: String::new(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn limiter_includes_window_edge_and_block_does_not_slide() {
-        let start = DateTime::from_timestamp(100, 0).unwrap();
-        let mut window = Window::default();
-        let mut stats = Stats::default();
-        let mut allowed = |offset| {
-            window.allow(
-                start + chrono::TimeDelta::seconds(offset),
-                30,
-                2,
-                &mut stats,
-            )
-        };
-        assert!(allowed(0));
-        assert!(allowed(1));
-        assert!(!allowed(30));
-        assert!(!allowed(59));
-        assert!(allowed(60));
-        assert_eq!(stats.rate_limit_trips, 1);
-        assert_eq!(stats.operations_discarded, 2);
-        assert_eq!(
-            stats.last_rate_limit,
-            Some(start + chrono::TimeDelta::seconds(30))
-        );
     }
 }

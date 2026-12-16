@@ -15,6 +15,8 @@ Under the stock `docker-compose.yml`:
 
 The viewer builds the same settings object as the backup. A shared check that fails stops the viewer too. A viewer that receives a bad `DELETION_MODE` or a bad `MASS_OPERATION_*` value refuses to start, even though it never uses them.
 
+Credentials sent to an http:// target travel in clear text, so use https or a trusted LAN for [`EVENT_WEBHOOK_HEADERS`](#event_webhook_headers), [`TRANSCRIPTION_API_KEY`](#transcription_api_key) and the SQLite push secret [`INTERNAL_PUSH_SECRET`](#internal_push_secret).
+
 ### Parsing rules
 
 - Booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `off`, in any case, with surrounding spaces ignored. Empty or unset means the default. Anything else stops startup with `Invalid boolean value for <NAME>`.

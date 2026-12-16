@@ -97,12 +97,7 @@ async fn start() -> Result<(TcpListener, axum::Router), String> {
     ta_viewer_access::protect_sessions(&db)
         .await
         .map_err(|_| "Could not protect viewer sessions. Check database write permissions.")?;
-    if ta_viewer_stats::initialize(&db, settings.backup_path.clone())
-        .await
-        .is_err()
-    {
-        eprintln!("Initial statistics unavailable");
-    }
+    start_statistics(&db, &settings).await;
     config.database = Some(match &db {
         ta_db::Database::Sqlite(pool) => crate::DatabaseProbe::Sqlite(pool.clone()),
         ta_db::Database::Postgres(pool) => crate::DatabaseProbe::Postgres(pool.clone()),
@@ -159,4 +154,96 @@ async fn start() -> Result<(TcpListener, axum::Router), String> {
         .await
         .map_err(|_| "Cannot bind viewer address")?;
     Ok((listener, app))
+}
+
+async fn start_statistics(db: &ta_db::Database, settings: &ta_config::Config) {
+    if ta_viewer_stats::initialize(db, settings.backup_path.clone())
+        .await
+        .is_err()
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "Initial statistics unavailable");
+    }
+    tokio::spawn(ta_viewer_stats::daily(
+        db.clone(),
+        settings.backup_path.clone(),
+        settings.viewer.clone(),
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daily_statistics_refresh_at_the_configured_local_hour() {
+        for delay in [Duration::ZERO, Duration::from_millis(250)] {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap()
+                .block_on(check_daily_refresh(delay));
+        }
+    }
+
+    async fn check_daily_refresh(delay: Duration) {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = ta_config::Config::from_map([
+            ("BACKUP_PATH", dir.path().to_str().unwrap()),
+            ("VIEWER_TIMEZONE", "Europe/Madrid"),
+            ("STATS_CALCULATION_HOUR", "7"),
+        ])
+        .unwrap();
+        let db = ta_db::Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let ta_db::Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let _before = ta_clock::fix("2026-07-01T04:59:00Z".parse().unwrap());
+        start_statistics(&db, &settings).await;
+        sqlx::query(
+            "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+             VALUES (1,41,'a','private',0)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let chats = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT json_extract(value,'$.chats') FROM metadata WHERE key='cached_stats'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        };
+        tokio::time::pause();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(59)).await;
+        tokio::time::resume();
+        assert_eq!(chats().await, 0);
+        // The refresh is the next write on the in-memory pool's only connection.
+        let committed = std::sync::Arc::new(tokio::sync::Notify::new());
+        let signal = committed.clone();
+        let mut conn = pool.acquire().await.unwrap();
+        conn.lock_handle().await.unwrap().set_commit_hook(move || {
+            signal.notify_one();
+            true
+        });
+        drop(conn);
+
+        // Queue the directory walk behind another job while SQLite can still serve reads.
+        let busy = tokio::task::spawn_blocking(move || std::thread::sleep(delay));
+        let _at = ta_clock::fix("2026-07-01T05:00:00Z".parse().unwrap());
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            committed.notified().await;
+            assert_eq!(chats().await, 1);
+        })
+        .await
+        .expect("daily statistics did not commit at the configured hour");
+        busy.await.unwrap();
+    }
 }

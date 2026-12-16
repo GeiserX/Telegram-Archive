@@ -131,6 +131,8 @@ struct Fake {
     lookups: Mutex<Vec<(PeerId, Option<PeerRef>)>>,
     migration_row: Option<e::Message>,
     pins_seen: Mutex<bool>,
+    /// The pinned-message request is refused as for a private channel.
+    pins_denied: bool,
     script: Option<Vec<e::Message>>,
     whole: Vec<e::Message>,
     check_options: bool,
@@ -140,7 +142,12 @@ struct Fake {
     expired: usize,
     /// The refresh never answers.
     stall: bool,
+    /// The refresh fails with this error.
+    refresh_error: Option<fn() -> RpcError>,
     policy: Option<RefreshPolicy>,
+    /// The followed lookup of this peer fails: with a flood when `flood` is
+    /// set, otherwise with a lost connection.
+    down: Option<PeerId>,
     saves: Mutex<usize>,
     probe: Option<staging::Probe>,
     gate: Option<std::sync::Arc<receipt::Gate>>,
@@ -149,6 +156,16 @@ struct Fake {
 impl Source for Fake {
     async fn followed_dialog(&self, id: PeerId, hint: Option<PeerRef>) -> Rpc<Option<Dialog>> {
         self.lookups.lock().unwrap().push((id, hint));
+        if self.down == Some(id) {
+            return Err(if self.flood {
+                RpcError::Flood {
+                    seconds: 4000,
+                    premium: true,
+                }
+            } else {
+                RpcError::Disconnected
+            });
+        }
         if id != peer().id {
             return Err(RpcError::Rpc {
                 code: 400,
@@ -236,6 +253,13 @@ impl Source for Fake {
     }
     async fn pins(&self, _: PeerRef) -> Rpc<Vec<i64>> {
         *self.pins_seen.lock().unwrap() = true;
+        if self.pins_denied {
+            return Err(RpcError::Rpc {
+                code: 400,
+                name: "CHANNEL_PRIVATE".into(),
+                value: None,
+            });
+        }
         Ok(vec![4])
     }
     async fn rich(&self, _: PeerRef, _: i32) -> Rpc<Vec<e::Message>> {
@@ -299,6 +323,9 @@ impl Source for Fake {
         Ok(FileOutcome::Saved { bytes: 3 })
     }
     async fn refresh(&self, _: PeerRef, id: i32) -> Rpc<e::Message> {
+        if let Some(error) = self.refresh_error {
+            return Err(error());
+        }
         if self.stall {
             std::future::pending::<()>().await;
         }
@@ -307,9 +334,11 @@ impl Source for Fake {
         Ok(m.into())
     }
     fn refresh_policy(&self) -> &RefreshPolicy {
+        // The documented defaults, whatever the developer's environment says.
+        static DEFAULT: std::sync::OnceLock<RefreshPolicy> = std::sync::OnceLock::new();
         match &self.policy {
             Some(policy) => policy,
-            None => RefreshPolicy::from_env(),
+            None => DEFAULT.get_or_init(|| RefreshPolicy::from_lookup(|_| None)),
         }
     }
 }
@@ -471,6 +500,8 @@ async fn changed_reference_and_filtered_files_are_not_published() {
         transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await,
         Err(RpcError::RefreshFile)
     ));
+    // One save, then a refresh that names another file: no second save.
+    assert_eq!(*source.saves.lock().unwrap(), 1);
     assert!(!path.exists());
     for (key, value) in [
         ("DOWNLOAD_MEDIA", "false"),
@@ -578,6 +609,74 @@ async fn a_stalled_refresh_stops_at_its_deadline_and_the_file_is_tried_again() {
     assert!(waited >= Duration::from_secs(30) && waited < Duration::from_secs(31));
     assert_eq!(*source.saves.lock().unwrap(), 2);
     assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+}
+
+// 9.x swallows an RPC, connection or I/O error from the refresh and tries the
+// file again with the current reference (telegram_backup.py:4913-4915,
+// :5004-5018). Any other error leaves the refresh and ends the transfer.
+#[tokio::test]
+async fn a_transient_refresh_failure_tries_the_file_again() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let transient: [fn() -> RpcError; 2] = [
+        || RpcError::Disconnected,
+        || RpcError::Rpc {
+            code: 500,
+            name: "INTERNAL".into(),
+            value: None,
+        },
+    ];
+    for error in transient {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let source = Fake {
+            expired: 1,
+            refresh_error: Some(error),
+            ..Default::default()
+        };
+        assert!(matches!(
+            transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await,
+            Ok(())
+        ));
+        assert_eq!(*source.saves.lock().unwrap(), 2);
+        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    let source = Fake {
+        expired: 1,
+        refresh_error: Some(|| RpcError::Invalid("peer")),
+        ..Default::default()
+    };
+    assert!(matches!(
+        transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await,
+        Err(RpcError::Invalid("peer"))
+    ));
+    assert_eq!(*source.saves.lock().unwrap(), 1);
+    assert!(!path.exists());
+}
+
+// A message deleted on Telegram ends the transfer at its first refresh. 9.x
+// tries the old reference again until its attempts run out
+// (telegram_backup.py:4916-4918, :5004-5018). Both leave the file not
+// downloaded.
+#[tokio::test]
+async fn a_deleted_message_ends_the_transfer_at_its_refresh() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    let source = Fake {
+        expired: usize::MAX,
+        refresh_error: Some(|| RpcError::RefreshFile),
+        ..Default::default()
+    };
+    assert!(matches!(
+        transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await,
+        Err(RpcError::RefreshFile)
+    ));
+    assert_eq!(*source.saves.lock().unwrap(), 1);
+    assert!(!path.exists());
 }
 
 #[test]
@@ -1448,6 +1547,96 @@ async fn a_clean_pass_keeps_no_failure_from_the_pass_before() {
     capture.failure = Some(CaptureError::Telegram);
     capture.capture(&archive).await.unwrap();
     assert!(capture.failure.is_none());
+}
+
+// A stop during a download ends the sweep before its batch commits. 9.x
+// cancels the task, so the message and its checkpoint are not stored.
+#[tokio::test]
+async fn a_stop_during_a_download_commits_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let archive = Archive::open(db.clone(), temp.path().join("media"), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let config = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+    let mut capture = client(
+        Fake {
+            expired: 1,
+            refresh_error: Some(|| RpcError::Stopped),
+            ..Default::default()
+        },
+        &db,
+        archive.account_id(),
+        &config,
+    );
+    assert!(matches!(
+        capture.run(&archive).await,
+        Err(CaptureError::Archive(Error::Interrupted))
+    ));
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
+}
+
+// 9.x skips the pin sync when the request fails and writes nothing
+// (telegram_backup.py:4254-4271). Writing back the local pins instead could
+// undo an unpin the listener stored in the meantime.
+#[tokio::test]
+async fn a_denied_pin_request_keeps_the_previous_pins_without_a_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let archive = Archive::open(db.clone(), temp.path().join("media"), OWNER, 1, "A")
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES(1,$1,'forum','group',0)")
+        .bind(CHAT)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+          VALUES(1,$1,4,'2025-01-01 00:00:00.000000',0,1)",
+    )
+    .bind(CHAT)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "CREATE TRIGGER no_pin_write BEFORE UPDATE OF is_pinned ON messages
+          BEGIN SELECT RAISE(ABORT,'pin write'); END;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let config = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+    let mut capture = client(
+        Fake {
+            script: Some(vec![]),
+            pins_denied: true,
+            ..Default::default()
+        },
+        &db,
+        archive.account_id(),
+        &config,
+    );
+    capture.capture(&archive).await.unwrap();
+    assert!(*capture.source.pins_seen.lock().unwrap());
+    assert!(capture.failure.is_none());
+    let pinned: i32 = sqlx::query_scalar("SELECT is_pinned FROM messages WHERE id=4")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(pinned, 1);
 }
 
 // 9.x writes SQLite times with exactly six fractional digits, and SQLite

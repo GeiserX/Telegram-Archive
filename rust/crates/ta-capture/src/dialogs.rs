@@ -364,12 +364,15 @@ impl Catalog {
             match source.followed_dialog(peer, hints.get(&id).copied()).await {
                 Ok(Some(d)) if d.peer.id == peer && d.kind.is_group => self.insert(id, d),
                 Ok(_) => (),
-                // An invalid or inaccessible peer should not block the others.
-                Err(ta_telegram::Error::Rpc {
-                    code: 400 | 403, ..
-                }) => (),
-                Err(e) if inaccessible(&e) => (),
-                Err(e) => return Err(e.into()),
+                // Only an account-wide failure stops the pass. Any other
+                // leaves this target pending for the next sweep, as 9.x
+                // handles each target on its own.
+                Err(
+                    e @ (ta_telegram::Error::Flood { .. }
+                    | ta_telegram::Error::Unauthorized
+                    | ta_telegram::Error::Stopped),
+                ) => return Err(e.into()),
+                Err(_) => (),
             }
         }
         Ok(())
@@ -694,24 +697,46 @@ async fn direct(
     }
     let mut budget = usize::MAX;
     for chunk in refs.chunks(100) {
-        let e::messages::PeerDialogs::Dialogs(r) = match source.peer_dialogs(chunk).await {
-            Ok(r) => r,
-            Err(e) if inaccessible(&e) => continue,
-            Err(e) => return Err(e.into()),
-        };
-        catalog.collect(
-            DialogPage {
-                dialogs: &r.dialogs,
-                messages: &r.messages,
-                users: &r.users,
-                chats: &r.chats,
-            },
-            None,
-            Some(wanted),
-            &mut budget,
-        )?;
+        for e::messages::PeerDialogs::Dialogs(r) in
+            split(chunk, async |c| source.peer_dialogs(c).await).await?
+        {
+            catalog.collect(
+                DialogPage {
+                    dialogs: &r.dialogs,
+                    messages: &r.messages,
+                    users: &r.users,
+                    chats: &r.chats,
+                },
+                None,
+                Some(wanted),
+                &mut budget,
+            )?;
+        }
     }
     Ok(())
+}
+
+// One inaccessible peer fails its whole chunk. Ask for each peer alone then,
+// as `retry` does, so only the failing peer is skipped.
+async fn split<T, R>(
+    chunk: &[T],
+    mut fetch: impl AsyncFnMut(&[T]) -> ta_telegram::Result<R>,
+) -> ta_telegram::Result<Vec<R>> {
+    match fetch(chunk).await {
+        Ok(r) => return Ok(vec![r]),
+        Err(e) if !inaccessible(&e) => return Err(e),
+        Err(_) if chunk.len() == 1 => return Ok(vec![]),
+        Err(_) => {}
+    }
+    let mut found = vec![];
+    for one in chunk {
+        match fetch(std::slice::from_ref(one)).await {
+            Ok(r) => found.push(r),
+            Err(e) if inaccessible(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(found)
 }
 
 pub(crate) async fn discover(
@@ -926,6 +951,34 @@ mod tests {
         let db = ta_db::Database::connect("sqlite::memory:").await.unwrap();
         db.migrate().await.unwrap();
         Store { db, account: 1 }
+    }
+
+    #[tokio::test]
+    async fn an_inaccessible_chunk_is_asked_again_one_peer_at_a_time() {
+        let private = || ta_telegram::Error::Rpc {
+            code: 400,
+            name: "CHANNEL_PRIVATE".into(),
+            value: None,
+        };
+        let mut calls = vec![];
+        let found = split(&[1, 2, 3], async |c: &[i32]| {
+            calls.push(c.to_vec());
+            if c.contains(&2) {
+                Err(private())
+            } else {
+                Ok(c[0])
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(found, [1, 3]);
+        assert_eq!(calls, [vec![1, 2, 3], vec![1], vec![2], vec![3]]);
+        // Any other failure still stops discovery.
+        let stopped = split(&[1, 2], async |_: &[i32]| -> ta_telegram::Result<i32> {
+            Err(ta_telegram::Error::Disconnected)
+        })
+        .await;
+        assert!(matches!(stopped, Err(ta_telegram::Error::Disconnected)));
     }
 
     #[tokio::test]

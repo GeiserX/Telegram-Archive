@@ -5,7 +5,9 @@ the matching authorized user account, migrated database and a Tokio runtime
 with I/O and time enabled. Await the result before starting the next account.
 The caller owns login, shutdown and scheduling. Backup progress keys are
 global. `Report` counts observed messages and completed transfers, excluding
-files reused from disk. Respect the delay in `CaptureError::Flood`.
+media files reused from disk. A map picture counts once for each message that
+gets one, also when it reuses the picture of an earlier message. Respect the
+delay in `CaptureError::Flood`.
 
 ## Live history
 

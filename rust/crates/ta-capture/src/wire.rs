@@ -41,6 +41,12 @@ fn entity(e: &e::MessageEntity) -> Value {
     v
 }
 
+/// A giveaway's end as 9.x stores it: Telethon's UTC datetime through
+/// isoformat() (message_utils.py:1683-1687), so `2026-09-01T00:00:00+00:00`.
+pub fn giveaway_until(seconds: i32) -> Option<String> {
+    time(seconds).ok().map(|d| d.and_utc().to_rfc3339())
+}
+
 // Telethon reads a zero TL date as None. Its other dates are UTC datetimes,
 // which the Python rich-message payload stores with datetime.isoformat().
 fn rich_date(seconds: i32) -> Option<String> {
@@ -427,7 +433,7 @@ fn media(m: &e::MessageMedia) -> Value {
             json!({"_":"MessageMediaGame","game":{"title":g.title,"description":g.description,"short_name":g.short_name}})
         }
         Giveaway(v) => {
-            json!({"_":"MessageMediaGiveaway","quantity":v.quantity,"months":v.months,"channels":v.channels,"until_date":time(v.until_date).ok().map(|d|d.format("%FT%T").to_string())})
+            json!({"_":"MessageMediaGiveaway","quantity":v.quantity,"months":v.months,"channels":v.channels,"until_date":giveaway_until(v.until_date)})
         }
         GiveawayResults(v) => {
             json!({"_":"MessageMediaGiveawayResults","winners_count":v.winners_count,"months":v.months})

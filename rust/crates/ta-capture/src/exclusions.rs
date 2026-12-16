@@ -3,7 +3,7 @@
 //! a purge. A peer cache hit, direct lookup or missing history never can.
 use super::{Catalog, Dialog};
 use crate::Store;
-use std::{io, path::Path};
+use std::{collections::HashSet, io, path::Path};
 use ta_backup::Result;
 use ta_config::AccountScopedConfig;
 use ta_db::Database;
@@ -118,10 +118,20 @@ async fn delete_rows(store: &Store, chat: i64) -> Result<Option<Vec<String>>> {
                     .execute(&mut *tx)
                     .await?;
             }
-            sqlx::query(ta_backup::PURGE_REACTION_OBSERVATIONS)
-                .bind(ta_backup::reaction_prefix(store.account, chat))
-                .execute(&mut *tx)
-                .await?;
+            // The listener's pending reaction journal goes too, so an old
+            // snapshot cannot attach to a recaptured message.
+            for prefix in [
+                ta_backup::reaction_prefix(store.account, chat),
+                format!(
+                    "{}{chat}:",
+                    ta_backup::listener_reaction_prefix(store.account)
+                ),
+            ] {
+                sqlx::query(ta_backup::PURGE_REACTION_OBSERVATIONS)
+                    .bind(prefix)
+                    .execute(&mut *tx)
+                    .await?;
+            }
             // A chat included again starts a new failure record. Old
             // give-ups must not let its first failure pass.
             sqlx::query("DELETE FROM metadata WHERE key=$1")
@@ -175,42 +185,54 @@ async fn cleanup(store: &Store, root: &Path, chat: i64, files: &[String]) -> Res
                 format!("-{}", OFFSET + raw),
             ]
         } else {
+            // Either negative form, so a group folder also keeps the files its
+            // channel form names, and the other way round.
             let bare = if raw > OFFSET { raw - OFFSET } else { raw };
-            vec![chat.to_string(), bare.to_string()]
+            vec![
+                bare.to_string(),
+                format!("-{bare}"),
+                format!("-{}", OFFSET + bare),
+            ]
         };
+        // One read per purge, as 9.x counts once per folder: the names that
+        // remaining rows still use in this folder under any alias.
+        let mut patterns = aliases.iter().map(|a| format!("%/{a}/%"));
+        macro_rules! surviving {
+            ($pool:expr) => {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT path FROM (
+                        SELECT '/' || replace(file_path, $1, '/') AS path FROM media
+                        UNION ALL SELECT '/' || replace(file_path, $1, '/') FROM media_versions
+                    ) AS files WHERE path LIKE $2 OR path LIKE $3 OR path LIKE $4",
+                )
+                .bind("\\")
+                .bind(patterns.next())
+                .bind(patterns.next())
+                .bind(patterns.next())
+                .fetch_all($pool)
+                .await?
+            };
+        }
+        let surviving = match &store.db {
+            Database::Sqlite(p) => surviving!(p),
+            Database::Postgres(p) => surviving!(p),
+        };
+        let used: HashSet<&str> = surviving
+            .iter()
+            .filter_map(|path| {
+                let (dir, name) = path.rsplit_once('/')?;
+                let parent = dir.rsplit('/').next()?;
+                aliases.iter().any(|a| a == parent).then_some(name)
+            })
+            .collect();
         for stored in files {
             let normal = stored.replace('\\', "/");
             let Some(name) = Path::new(&normal).file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let mut patterns = aliases.iter().map(|a| format!("%/{a}/{name}"));
-            // LIKE wildcards in a name can only keep more files, never fewer.
-            macro_rules! in_use {
-                ($pool:expr) => {
-                    sqlx::query_scalar::<_, bool>(
-                        "SELECT EXISTS(
-                            SELECT 1 FROM (
-                                SELECT file_path FROM media
-                                UNION ALL SELECT file_path FROM media_versions
-                            ) AS files WHERE ('/' || replace(file_path, $1, '/')) LIKE $2
-                                OR ('/' || replace(file_path, $1, '/')) LIKE $3
-                                OR ('/' || replace(file_path, $1, '/')) LIKE $4
-                        )",
-                    )
-                    .bind("\\")
-                    .bind(patterns.next())
-                    .bind(patterns.next())
-                    .bind(patterns.next())
-                    .fetch_one($pool)
-                    .await?
-                };
-            }
-            let used = match &store.db {
-                Database::Sqlite(p) => in_use!(p),
-                Database::Postgres(p) => in_use!(p),
-            };
             let path = folder.join(name);
-            if !used && fs::symlink_metadata(&path).await.is_ok_and(|m| !m.is_dir()) {
+            if !used.contains(name) && fs::symlink_metadata(&path).await.is_ok_and(|m| !m.is_dir())
+            {
                 fs::remove_file(path).await?;
             }
         }
@@ -481,7 +503,9 @@ mod tests {
         execute(&db, "
             INSERT INTO metadata(key,value) VALUES
                 ('reaction_observed_us:2:1:7','1'),('reaction_observed_us:1:1:7','1'),
-                ('reaction_observed_us:2:10:7','1');
+                ('reaction_observed_us:2:10:7','1'),
+                ('listener:reaction:2:1:7','{}'),('listener:reaction:1:1:7','{}'),
+                ('listener:reaction:2:10:7','{}');
             INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES
                 (1,1,'first','private',1),(2,1,'second','private',1),(2,2,'bot','private',1),
                 (2,3,'absent','private',1);
@@ -542,11 +566,15 @@ mod tests {
         };
         let scope = cfg.for_account(1).unwrap();
         catalog(&scope).apply_exclusions(&second, &scope).await;
-        const TARGET: &str = "SELECT COUNT(*) FROM metadata WHERE key='reaction_observed_us:2:1:7'";
+        // The listener's pending reaction journal goes with the chat, so an
+        // old snapshot cannot attach to a recaptured message.
+        const TARGET: &str = "SELECT COUNT(*) FROM metadata
+            WHERE key IN ('reaction_observed_us:2:1:7','listener:reaction:2:1:7')";
         const NEIGHBORS: &str = "SELECT COUNT(*) FROM metadata
-            WHERE key IN ('reaction_observed_us:1:1:7','reaction_observed_us:2:10:7')";
-        assert_eq!(count(&db, TARGET).await, 1);
-        assert_eq!(count(&db, NEIGHBORS).await, 2);
+            WHERE key IN ('reaction_observed_us:1:1:7','reaction_observed_us:2:10:7',
+                'listener:reaction:1:1:7','listener:reaction:2:10:7')";
+        assert_eq!(count(&db, TARGET).await, 2);
+        assert_eq!(count(&db, NEIGHBORS).await, 4);
         assert_eq!(count(&db, "SELECT COUNT(*) FROM chats").await, 4);
         assert!(root.join("2/data").is_file());
 
@@ -554,7 +582,7 @@ mod tests {
         let scope = cfg.for_account(1).unwrap();
         catalog(&scope).apply_exclusions(&second, &scope).await;
         assert_eq!(count(&db, TARGET).await, 0);
-        assert_eq!(count(&db, NEIGHBORS).await, 2);
+        assert_eq!(count(&db, NEIGHBORS).await, 4);
         const ROWS: &str = "SELECT COUNT(*) FROM (
             SELECT account_id FROM chats UNION ALL SELECT account_id FROM messages
             UNION ALL SELECT account_id FROM message_versions UNION ALL SELECT account_id FROM message_snapshots
@@ -848,6 +876,40 @@ mod tests {
         store.db.close().await;
         assert!(cleanup(&store, &root, 1, &["1/file".into()]).await.is_err());
         assert!(root.join("1/file").is_file());
+    }
+
+    // A negative chat's folder keeps a file that a row names under the other
+    // negative form, as under the bare form.
+    #[tokio::test]
+    async fn a_negative_chat_folder_keeps_files_named_under_either_negative_form() {
+        for (chat, rows) in [
+            (
+                -7_i64,
+                "INSERT INTO media(account_id,id,chat_id,message_id,file_path,downloaded)
+                    VALUES (2,'kept',NULL,NULL,'-1000000000007/file',1)",
+            ),
+            (
+                -1_000_000_000_007,
+                "INSERT INTO media(account_id,id,chat_id,message_id,file_path,downloaded)
+                    VALUES (2,'kept',NULL,NULL,'-7/file',1)",
+            ),
+            (-7, "SELECT 1"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = Store {
+                db: sqlite().await,
+                account: 1,
+            };
+            execute(&store.db, rows).await;
+            let name = format!("{chat}/file");
+            file(temp.path(), &name).await;
+            cleanup(&store, temp.path(), chat, std::slice::from_ref(&name))
+                .await
+                .unwrap();
+            // The last case names the file nowhere else, so it goes.
+            let kept = rows != "SELECT 1";
+            assert_eq!(temp.path().join(&name).is_file(), kept, "{chat}");
+        }
     }
 
     #[cfg(unix)]
