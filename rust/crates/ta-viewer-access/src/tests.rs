@@ -1197,7 +1197,7 @@ async fn end_session_uses_begin_immediate_on_sqlite() {
         })
     });
 
-    let result = store::with_end_session_hook(hook, end_session(&db, "s1")).await;
+    let result = store::with_after_read_hook(hook, end_session(&db, "s1")).await;
     writer_pool.close().await;
     db.close().await;
     let _ = std::fs::remove_file(&path);
@@ -1215,6 +1215,98 @@ async fn end_session_uses_begin_immediate_on_sqlite() {
     assert!(
         writer_blocked.load(Ordering::SeqCst),
         "concurrent writer should have been blocked by BEGIN IMMEDIATE"
+    );
+}
+
+// revoke_share reads the link's name before its DELETE. On SQLite a
+// deferred transaction would make that read a snapshot, and a writer that
+// commits before the DELETE would fail it with SQLITE_BUSY_SNAPSHOT (517).
+#[tokio::test]
+async fn revoke_share_uses_begin_immediate_on_sqlite() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    let path = std::env::temp_dir().join(format!(
+        "ta-access-revoke-{}-{}.db",
+        std::process::id(),
+        ta_clock::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let opts = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(Duration::ZERO);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(opts.clone())
+        .await
+        .unwrap();
+    let db = Database::Sqlite(pool);
+    db.migrate().await.unwrap();
+    execute!(
+        &db,
+        "INSERT INTO viewer_tokens(id,token_hash,token_salt,label,created_by,allowed_chat_ids,allowed_chat_refs)
+         VALUES (1,'one','616263','a','operator','[]','[\"room\"]');
+         INSERT INTO viewer_sessions(token,username,role,source_token_id,created_at,last_accessed)
+         VALUES ('s1','token:a','token',1,unixepoch(),unixepoch());
+         INSERT INTO push_subscriptions(endpoint,p256dh,auth,username)
+         VALUES ('https://example.invalid/revoke','sample','sample','token:a')"
+    );
+
+    let writer_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let writer_blocked = Arc::new(AtomicBool::new(false));
+    let wp = writer_pool.clone();
+    let wb = writer_blocked.clone();
+    let hook: store::AfterReadHook = Box::new(move || {
+        Box::pin(async move {
+            // Right after the name read, try to commit a write on a second
+            // connection. BEGIN IMMEDIATE in revoke_share blocks it.
+            match wp.begin_with("BEGIN IMMEDIATE").await {
+                Ok(mut tx) => {
+                    sqlx::query(
+                        "INSERT INTO viewer_sessions(token,username,role,created_at,last_accessed)
+                         VALUES ('other','other','viewer',unixepoch(),unixepoch())",
+                    )
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                    tx.commit().await.unwrap();
+                }
+                Err(_) => wb.store(true, Ordering::SeqCst),
+            }
+        })
+    });
+
+    let result = store::with_after_read_hook(hook, revoke_share(&db, 1)).await;
+    let left = (
+        count!(
+            &db,
+            "SELECT COUNT(*) FROM viewer_sessions WHERE source_token_id=1"
+        ),
+        count!(&db, "SELECT COUNT(*) FROM push_subscriptions"),
+    );
+    writer_pool.close().await;
+    db.close().await;
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+
+    assert!(
+        result.is_ok(),
+        "revoke_share failed under a concurrent writer: {result:?}"
+    );
+    assert_eq!(left, (0, 0), "the share session or its channel survived");
+    assert!(
+        writer_blocked.load(Ordering::SeqCst),
+        "the concurrent writer should have been blocked by BEGIN IMMEDIATE"
     );
 }
 
@@ -1243,7 +1335,7 @@ async fn the_end_session_hook_reaches_only_its_own_task() {
             flag.store(true, Ordering::SeqCst);
         })
     });
-    store::with_end_session_hook(hook, async {
+    store::with_after_read_hook(hook, async {
         let parallel = tokio::spawn(async move { end_session(&other, "s1").await.unwrap() });
         assert!(parallel.await.unwrap().is_some());
         assert!(

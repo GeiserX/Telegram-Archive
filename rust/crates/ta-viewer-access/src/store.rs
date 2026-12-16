@@ -298,20 +298,36 @@ pub(super) type AfterReadHook = Box<
 
 #[cfg(test)]
 tokio::task_local! {
-    /// Runs inside the next end_session of the task that set it, after the
-    /// session read. Task-local, so a parallel test cannot take it.
-    static END_SESSION_AFTER_READ: std::cell::RefCell<Option<AfterReadHook>>;
+    /// Runs inside the next end_session or revoke_share of the task that
+    /// set it, after its first read. Task-local, so a parallel test cannot
+    /// take it.
+    static AFTER_READ: std::cell::RefCell<Option<AfterReadHook>>;
 }
 
-/// Run `fut` with `hook` installed for the end_session calls it makes.
+/// Run `fut` with `hook` installed for the end_session and revoke_share
+/// calls it makes.
 #[cfg(test)]
-pub(super) async fn with_end_session_hook<F: std::future::Future>(
+pub(super) async fn with_after_read_hook<F: std::future::Future>(
     hook: AfterReadHook,
     fut: F,
 ) -> F::Output {
-    END_SESSION_AFTER_READ
+    AFTER_READ
         .scope(std::cell::RefCell::new(Some(hook)), fut)
         .await
+}
+
+/// Run this task's after-read hook, if a test set one.
+async fn after_read() {
+    #[cfg(test)]
+    {
+        let hook = AFTER_READ
+            .try_with(|hook| hook.borrow_mut().take())
+            .ok()
+            .flatten();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
 }
 
 pub async fn end_session(db: &Database, key: &str) -> Result<Option<(String, String)>, Error> {
@@ -329,16 +345,7 @@ pub async fn end_session(db: &Database, key: &str) -> Result<Option<(String, Str
                     .bind(&stored)
                     .fetch_optional(&mut *tx)
                     .await?;
-            #[cfg(test)]
-            {
-                let hook = END_SESSION_AFTER_READ
-                    .try_with(|hook| hook.borrow_mut().take())
-                    .ok()
-                    .flatten();
-                if let Some(hook) = hook {
-                    hook().await;
-                }
-            }
+            after_read().await;
             let current_link = match meta {
                 Some((ref role, Some(source_id))) if role == "token" => {
                     ta_db::share_link_name(&mut *tx, source_id.into()).await?
@@ -563,18 +570,27 @@ pub async fn revoke_viewer(db: &Database, username: &str) -> ta_db::Result<()> {
 /// Only the link's current name is purged: an earlier rename already purged
 /// the old name, which may now belong to another principal.
 pub async fn revoke_share(db: &Database, source_id: i32) -> ta_db::Result<()> {
-    on_pool!(db, pool, {
-        let mut tx = pool.begin().await?;
-        let current = ta_db::share_link_name(&mut *tx, source_id.into()).await?;
-        sqlx::query("DELETE FROM viewer_sessions WHERE source_token_id=$1")
-            .bind(source_id)
-            .execute(&mut *tx)
-            .await?;
-        if let Some(name) = current {
-            ta_db::purge_channels(&mut *tx, &name).await?;
-        }
-        tx.commit().await?;
-    });
+    macro_rules! run {
+        ($tx:expr) => {{
+            let mut tx = $tx;
+            let current = ta_db::share_link_name(&mut *tx, source_id.into()).await?;
+            after_read().await;
+            sqlx::query("DELETE FROM viewer_sessions WHERE source_token_id=$1")
+                .bind(source_id)
+                .execute(&mut *tx)
+                .await?;
+            if let Some(name) = current {
+                ta_db::purge_channels(&mut *tx, &name).await?;
+            }
+            tx.commit().await?;
+        }};
+    }
+    // As in end_session: on SQLite, take the write lock before the name read,
+    // so the DELETE never has to upgrade a stale read snapshot.
+    match db {
+        Database::Sqlite(pool) => run!(pool.begin_with("BEGIN IMMEDIATE").await?),
+        Database::Postgres(pool) => run!(pool.begin().await?),
+    }
     Ok(())
 }
 
