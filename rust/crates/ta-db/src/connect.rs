@@ -55,6 +55,9 @@ fn encoded_userinfo(rest: &str) -> Result<String> {
     let (user, password, host) = match rest[end..].strip_prefix(':') {
         Some(after) if after.contains('@') => {
             let (password, host) = after.split_once('@').unwrap_or_default();
+            if password.contains('?') && options_only(rest) {
+                return Ok(rest.to_owned());
+            }
             (&rest[..end], Some(password), host)
         }
         _ => match rest[..end].rfind('@') {
@@ -79,6 +82,46 @@ fn encoded_userinfo(rest: &str) -> Result<String> {
     out.push('@');
     out.push_str(host);
     Ok(out)
+}
+
+/// `host:port?sslmode=require&application_name=a@b` reads as a password
+/// up to the `@` to `make_url`, so 9.x could not connect with it. When the
+/// text after the first `?` holds only connection options, it is the query,
+/// as v10 read it before, so its TLS settings stay.
+fn options_only(rest: &str) -> bool {
+    let Some((base, query)) = rest.split_once('?') else {
+        return false;
+    };
+    let query = query.split_once('#').map_or(query, |(query, _)| query);
+    !base.contains('@')
+        && !query.is_empty()
+        && url::form_urlencoded::parse(query.as_bytes())
+            .all(|(key, _)| key == "ssl" || sqlx_option(&key))
+}
+
+/// The query keys SQLx reads (sqlx-postgres 0.9 options/parse.rs).
+fn sqlx_option(key: &str) -> bool {
+    matches!(
+        key,
+        "sslmode"
+            | "ssl-mode"
+            | "sslrootcert"
+            | "ssl-root-cert"
+            | "ssl-ca"
+            | "sslcert"
+            | "ssl-cert"
+            | "sslkey"
+            | "ssl-key"
+            | "statement-cache-capacity"
+            | "host"
+            | "hostaddr"
+            | "port"
+            | "dbname"
+            | "user"
+            | "password"
+            | "application_name"
+            | "options"
+    ) || (key.starts_with("options[") && key.ends_with(']'))
 }
 
 /// asyncpg's `ssl` values (`SSLMode` in its connect_utils.py). 9.x passed
@@ -106,50 +149,47 @@ fn recognized_query(rest: &str) -> Result<String> {
     let Some((base, query)) = rest.split_once('?') else {
         return Ok(rest.to_owned());
     };
+    // A URL that ta-db could not read as SQLAlchemy does may still hold
+    // password text before its last `@`. A key that starts there may be
+    // password text: never log it.
+    let userinfo = rest
+        .rfind('@')
+        .map_or(0, |at| at.saturating_sub(base.len() + 1));
     let query = query.split_once('#').map_or(query, |(query, _)| query);
-    let pairs: Vec<_> = url::form_urlencoded::parse(query.as_bytes()).collect();
+    let mut pairs = Vec::new();
+    let mut start = 0;
+    for segment in query.split('&') {
+        let private = start < userinfo;
+        pairs.extend(
+            url::form_urlencoded::parse(segment.as_bytes())
+                .map(|(key, value)| (key, value, private)),
+        );
+        start += segment.len() + 1;
+    }
     let mut modes = pairs
         .iter()
         .filter(|(key, ..)| matches!(&**key, "ssl" | "sslmode" | "ssl-mode"));
-    if let Some((_, first)) = modes.next()
-        && modes.any(|(_, value)| value != first)
+    if let Some((_, first, _)) = modes.next()
+        && modes.any(|(_, value, _)| value != first)
     {
         return Err(Error::InvalidSsl);
     }
     let ssl = match pairs.iter().find(|(key, ..)| key == "ssl") {
-        Some((_, mode)) if SSL_MODES.contains(&&**mode) => Some(mode),
+        Some((_, mode, _)) if SSL_MODES.contains(&&**mode) => Some(mode),
         Some(_) => return Err(Error::InvalidSsl),
         None => None,
     };
     let mut kept = url::form_urlencoded::Serializer::new(String::new());
-    for (key, value) in &pairs {
-        let known = matches!(
-            &**key,
-            "sslmode"
-                | "ssl-mode"
-                | "sslrootcert"
-                | "ssl-root-cert"
-                | "ssl-ca"
-                | "sslcert"
-                | "ssl-cert"
-                | "sslkey"
-                | "ssl-key"
-                | "statement-cache-capacity"
-                | "host"
-                | "hostaddr"
-                | "port"
-                | "dbname"
-                | "user"
-                | "password"
-                | "application_name"
-                | "options"
-        ) || (key.starts_with("options[") && key.ends_with(']'));
+    for (key, value, private) in &pairs {
+        let known = sqlx_option(key);
         let replaced = ssl.is_some() && matches!(&**key, "sslmode" | "ssl-mode");
         if key == "ssl" || replaced {
             continue;
         }
         if known {
             kept.append_pair(key, value);
+        } else if *private {
+            log::warn!("ignoring an archive database URL option: it has no effect here");
         } else {
             log::warn!("ignoring archive database URL option {key:?}: it has no effect here");
         }
@@ -276,6 +316,26 @@ fn passwords_split_as_sqlalchemy_make_url_splits_them() {
     // make_url would make `b@db.invalid` the host name, which 9.x could not
     // reach either.
     assert!(postgres_options("postgresql://user:a@b@db.invalid/db").is_err());
+}
+
+// A raw `@` in a query value makes `make_url` read the text before it as a
+// password. A query of connection options stays the query, with its TLS mode.
+#[test]
+fn a_query_of_connection_options_keeps_its_tls_mode() {
+    use sqlx::postgres::PgSslMode;
+    for url in [
+        "postgresql://db.invalid:5433?sslmode=require&application_name=a@b",
+        "postgresql://db.invalid:5433/archive?ssl=require&application_name=a@b",
+    ] {
+        let opts = postgres_options(url).unwrap();
+        assert_eq!(
+            (opts.get_host(), opts.get_port()),
+            ("db.invalid", 5433),
+            "{url}"
+        );
+        assert!(matches!(opts.get_ssl_mode(), PgSslMode::Require), "{url}");
+        assert_eq!(opts.get_application_name(), Some("a@b"), "{url}");
+    }
 }
 
 #[test]
@@ -879,6 +939,26 @@ mod tests {
                 RECORDS.lock().unwrap_or_else(|e| e.into_inner())
             );
         }
+        // Userinfo that ta-db cannot read as SQLAlchemy does still keeps
+        // the text before its last `@` out of the log.
+        for (n, url) in [
+            "postgresql://user/name:prefix?{}@db.invalid/archive",
+            "postgresql://user:p@ss/word?{}@db.invalid/archive",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let secret = &format!("hidden{n}-{}", std::process::id());
+            let _ = postgres_options(&url.replace("{}", secret));
+            assert!(
+                !seen(secret),
+                "{url}: {:?}",
+                RECORDS.lock().unwrap_or_else(|e| e.into_inner())
+            );
+        }
+        assert!(seen(
+            "ignoring an archive database URL option: it has no effect here"
+        ));
     }
 
     #[test]
