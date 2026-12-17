@@ -185,6 +185,10 @@ impl Handlers for Commands {
                 })
         })
         .await?;
+        // A missing or unreadable HTML page must never pass silently.
+        for warning in &summary.warnings {
+            writeln!(ctx.err, "warning: {warning}")?;
+        }
         let prefix = if args.dry_run { "[DRY RUN] " } else { "" };
         writeln!(ctx.out, "\n{prefix}Import complete:")?;
         writeln!(ctx.out, "  Chats: {}", summary.chats_imported)?;

@@ -714,6 +714,30 @@ async fn html_import_requires_a_chat_and_persists_joined_messages_across_pages()
     db.close().await;
 }
 
+#[tokio::test]
+async fn html_import_warns_on_stderr_about_a_missing_page() {
+    let f = Fixture::new();
+    f.migrate();
+    let page = |id: i64| {
+        format!(
+            r#"<div class="message default" id="message{id}"><div class="body">
+            <div class="date details" title="01.09.2025 14:00:00 UTC+01:00"></div>
+            <div class="text">text</div></div></div>"#
+        )
+    };
+    fs::write(f.0.path().join("messages.html"), page(1)).unwrap();
+    fs::write(f.0.path().join("messages3.html"), page(3)).unwrap();
+    let (out, err) = invoke(
+        f.command().args(["import", "-p", ".", "--chat-id", "-123"]),
+        0,
+    );
+    assert!(out.contains("Messages: 2"), "{out}");
+    assert!(
+        err.contains("\nwarning: messages2.html is missing from the export\n"),
+        "{err}"
+    );
+}
+
 /// A reader that goes away, as with `| head`, ends the command quietly with
 /// exit status 141: no panic and no error line. The help text and a
 /// command's own output both go through it.
