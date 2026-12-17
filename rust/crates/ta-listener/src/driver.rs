@@ -147,6 +147,13 @@ impl<'a> Listener<'a> {
                             }
                         }
                     }
+                    // A reload requested while the envelope arrived applies
+                    // to it: the request leaves a permit.
+                    tokio::select! {
+                        biased;
+                        () = scope.notified() => self.reload_scope().await?,
+                        () = std::future::ready(()) => {}
+                    }
                     // The source repeats the envelope until its checkpoint.
                     let id = source.pending_id();
                     let batch = source.batch().await?;

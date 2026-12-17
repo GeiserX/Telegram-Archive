@@ -137,7 +137,8 @@ impl Attachment {
         let path = dir.join(&self.name);
         let deduplicate = listener.config.base.deduplicate_media;
         let transfer = async {
-            if fs::symlink_metadata(&path).await.is_ok() {
+            let present = fs::symlink_metadata(&path).await.is_ok();
+            if present {
                 let found = path.clone();
                 let (repair, file) = tokio::task::spawn_blocking(move || {
                     (short(&found, expected), inspect(found, expected))
@@ -151,8 +152,10 @@ impl Attachment {
                 }
             }
             // A whole file already in _shared under this name is linked,
-            // not downloaded again, as 9.x does.
-            if deduplicate {
+            // not downloaded again, as 9.x does. A short file at the chat
+            // path is repaired by the download below instead, and a link
+            // that cannot be made falls through to that download too.
+            if deduplicate && !present {
                 let shared = listener
                     .config
                     .base
@@ -163,9 +166,8 @@ impl Attachment {
                     ta_media::download::link_shared(&shared, &name, expected, &chat)
                 })
                 .await
-                .ok()?
                 .ok()?;
-                if linked {
+                if let Ok(true) = linked {
                     return tokio::task::spawn_blocking(move || inspect(path, expected))
                         .await
                         .ok()?;
