@@ -191,7 +191,7 @@ The shipped example publishes port 8001 on every interface. It has no database v
 ```yaml
 services:
   telegram-channel-viewer:
-    image: drumsergio/telegram-archive-viewer:9.14.2
+    image: drumsergio/telegram-archive-viewer:9.15.0
     container_name: telegram-channel-viewer
     restart: unless-stopped
     ports:
