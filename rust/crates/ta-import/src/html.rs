@@ -38,15 +38,17 @@ pub(crate) fn parse(pages: &[String]) -> crate::Result<(String, Vec<Value>)> {
             // A block the parser cannot read is still a message. Pass it on
             // without a date, so the importer counts it as rejected and the
             // sync cursor cannot move past it. A null ID holds the cursor
-            // entirely. Day separators have negative IDs and stay out.
+            // entirely. Telegram IDs are positive: day separators have
+            // negative IDs and are never messages, with or without a body.
             let Some(id) = message_id(suffix) else {
                 messages.push(json!({"id": null}));
                 continue;
             };
+            if id <= 0 {
+                continue;
+            }
             let Some(body) = block.select(selector!(".body")).next() else {
-                if id > 0 {
-                    messages.push(json!({"id": id}));
-                }
+                messages.push(json!({"id": id}));
                 continue;
             };
             let service = has_class(block, "service");
@@ -307,7 +309,7 @@ mod tests {
             <div class="message" id="message1x"><div class="body"></div></div>
             <div class="message" id="message1"></div>
             <div class="message service" id="message2"></div>
-            <div class="message" id="message0"><div class="body">
+            <div class="message" id="message8"><div class="body">
                 <span class="from_name">Ignore</span>
                 <div class="forwarded body"><div class="from_name">Source</div>
                     <div class="text">Quoted</div></div>
@@ -315,7 +317,8 @@ mod tests {
             <div class="message" id="message9"><div class="body">
                 <div class="from_name"> Ada  via @Example </div>
             </div></div>
-            <div class="message service" id="message-3">
+            <div class="message service" id="message-3"><div class="body">Separator</div></div>
+            <div class="message service" id="message3">
                 <span class="date" title="31.01.2024 19:00:00 UTC-05:00"></span>
                 <div class="body details"><b class="from_name"> Ben </b> joined<br> today
                     <a class="photo_wrap" href="photos/ignored.jpg"></a></div>
@@ -344,7 +347,7 @@ mod tests {
         assert_eq!(
             rows[0],
             json!({
-                "id": 0, "type": "message", "date": null, "from": "", "text": "",
+                "id": 8, "type": "message", "date": null, "from": "", "text": "",
                 "reply_to_message_id": null, "forwarded_from": "Source",
             })
         );
@@ -353,7 +356,7 @@ mod tests {
         assert_eq!(
             rows[2],
             json!({
-                "id": -3, "type": "service", "date": "2024-01-31T19:00:00-05:00",
+                "id": 3, "type": "service", "date": "2024-01-31T19:00:00-05:00",
                 "text": "Ben joined today", "action": "custom_action",
             })
         );

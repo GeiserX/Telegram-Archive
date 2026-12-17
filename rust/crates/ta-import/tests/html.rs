@@ -396,7 +396,8 @@ fn day_separators_and_non_positive_ids_do_not_block_the_cursor() {
     let dated = r#"<div class="message service" id="message-3"><div class="body details">
         <div class="date" title="15.01.2024 09:00:00"></div>Day</div></div>"#;
     let invalid = message(2, "").replace("15.01.2024", "31.02.2024");
-    for (rows, accepted, cursor) in [
+    // A separator is never a message, even with a body and a valid date.
+    for (rows, accepted, skipped, cursor) in [
         (
             vec![
                 separator(1),
@@ -406,19 +407,22 @@ fn day_separators_and_non_positive_ids_do_not_block_the_cursor() {
                 dated.to_owned(),
                 message(3, ""),
             ],
-            4,
+            3,
+            0,
             Some(3),
         ),
         // A rejected positive ID inside the range still holds the cursor.
         (
             vec![separator(1), message(1, ""), invalid, message(3, "")],
             2,
+            1,
             None,
         ),
         // A dated non-positive row does not prove that the head is present.
         (
             vec![dated.to_owned(), message(2, ""), message(3, "")],
-            3,
+            2,
+            0,
             None,
         ),
     ] {
@@ -428,7 +432,6 @@ fn day_separators_and_non_positive_ids_do_not_block_the_cursor() {
             archive: Some(MemoryStore::default()),
             ..Default::default()
         };
-        let skipped = rows.len() - accepted;
         fs::write(
             root.join("messages.html"),
             format!("{HEADER}{}", rows.concat()),
@@ -439,6 +442,7 @@ fn day_separators_and_non_positive_ids_do_not_block_the_cursor() {
         assert_eq!(summary.details[0].skipped_messages, skipped);
         let db = store.db();
         assert_eq!(db.messages[&KEY].len(), accepted);
+        assert!(db.messages[&KEY].keys().all(|id| *id > 0));
         match cursor {
             Some(last) => assert_eq!(
                 db.sync[&KEY],
