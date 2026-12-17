@@ -467,7 +467,7 @@ impl Pass<'_> {
                 for salted in [false, true] {
                     if salted { payload["entities"] = json!(spans); }
                     payload.sort_all_objects();
-                    let hash = format!("{:x}", Sha256::digest(payload.to_string()));
+                    let hash = hex::encode(Sha256::digest(payload.to_string()));
                     let inserted = sqlx::query(
                         "INSERT INTO message_versions(account_id,chat_id,message_id,text,date,change_hash,
                          source,entities,rich_message) VALUES($1,$2,$3,$4,$5,$6,'backup',$7,$8)

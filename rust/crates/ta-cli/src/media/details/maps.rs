@@ -100,7 +100,7 @@ pub(super) async fn fetch(
         return Err(Error::Invalid("map directory"));
     }
     let key = format!("{:?},{:?},320,240,15,2", p.lat, p.long);
-    let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
+    let digest = hex::encode(Sha256::digest(key.as_bytes()));
     let stem = format!("map_{}", &digest[..16]);
     if let Some(pic) = existing(&dir, &stem)? {
         return Ok(pic);
