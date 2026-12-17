@@ -45,6 +45,8 @@ jobs:
       BACKUP: localhost/telegram-archive:${{ matrix.arch }}
       VIEWER: localhost/telegram-archive-viewer:${{ matrix.arch }}
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      # 'true' only when both secrets exist; the token itself stays out of the job env.
+      DOCKERHUB_LOGIN: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,7 +58,7 @@ jobs:
       # before buildx pulls its builder and the base images. Fork pull
       # requests have no secrets and pull anonymously.
       - name: Sign in to Docker Hub for pulls
-        if: env.DOCKERHUB_USERNAME != ''
+        if: env.DOCKERHUB_LOGIN == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ env.DOCKERHUB_USERNAME }}
