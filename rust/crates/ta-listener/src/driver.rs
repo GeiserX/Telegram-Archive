@@ -2,7 +2,7 @@
 use crate::{Error, Listener, Result, Stats};
 use chrono::{Local, Utc};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     time::Duration,
 };
@@ -171,7 +171,7 @@ impl<'a> Listener<'a> {
                     let at = self
                         .receipt
                         .map_or_else(|| Utc::now().naive_utc(), |(_, at)| at);
-                    self.apply_envelope(client, batch, at, timed.then_some(&mut window))
+                    self.apply_envelope(client, batch, at, timed.then_some(&mut window), None)
                         .await?;
                     tx.send_replace(self.stats.clone());
                     source.ack().await?;
@@ -342,10 +342,7 @@ impl Listener<'_> {
         peer: PeerRef,
         ids: &[i32],
     ) -> Result<()> {
-        let held = std::mem::take(&mut self.replacing);
-        let result = self.recheck(account, client, peer, ids).await;
-        self.replacing = held;
-        result
+        self.recheck(account, client, peer, ids).await
     }
 
     async fn recheck(
@@ -370,12 +367,23 @@ impl Listener<'_> {
             Messages::NotModified(_) => return Ok(()),
         };
         let mut pending = indexmap::IndexMap::new();
+        let mut own = HashSet::new();
         for (id, observation) in lookup.observations() {
             match observation {
                 Observation::Present(enums::Message::Message(m)) => {
                     let at = Utc::now().naive_utc();
-                    self.message(client, Message::Regular(m), true, &peers, &mut pending, at)
-                        .await?
+                    self.message(
+                        client,
+                        Message::Regular(m),
+                        true,
+                        &peers,
+                        crate::Envelope {
+                            pending: &mut pending,
+                            own: Some(&mut own),
+                        },
+                        at,
+                    )
+                    .await?
                 }
                 Observation::Deleted => {
                     for key in self.delete(Some(chat), &[id]).await? {
