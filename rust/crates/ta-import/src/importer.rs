@@ -546,18 +546,8 @@ fn import_html(
     }
     // A later header names a chat this import created with the fallback,
     // unless another writer named it since.
-    if unnamed
-        && let Some(title) = &parser.title
-        && run
-            .db
-            .chat_names(key)?
-            .is_some_and(|names| names.title.as_deref() == Some(UNKNOWN))
-    {
-        let patch = ChatPatch {
-            title: Some(title.clone()),
-            ..Default::default()
-        };
-        run.db.upsert_chat(key, patch)?;
+    if unnamed && let Some(title) = &parser.title {
+        run.db.replace_placeholder_title(key, UNKNOWN, title)?;
     }
     meta.name = Some(parser.title.unwrap_or_else(|| UNKNOWN.into()));
     run.end(chat, meta)?;

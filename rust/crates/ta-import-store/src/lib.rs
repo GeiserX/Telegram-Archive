@@ -252,6 +252,27 @@ impl Storage for ImportStore {
         })
     }
 
+    fn replace_placeholder_title(
+        &mut self,
+        key: ChatKey,
+        placeholder: &str,
+        title: &str,
+    ) -> Result<()> {
+        self.write(async |tx| {
+            execute!(
+                tx,
+                "UPDATE chats SET title=$3,updated_at=$5
+                WHERE account_id=$1 AND id=$2 AND title=$4",
+                checked::<_, i32>(key.account_id)?,
+                key.chat_id,
+                title,
+                placeholder,
+                now()
+            );
+            Ok(())
+        })
+    }
+
     fn user_names(&mut self, id: i64) -> Result<Option<Names>> {
         self.read(async |tx| {
             let row: Option<Columns> = rows!(

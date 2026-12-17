@@ -143,6 +143,22 @@ struct HtmlStore {
     fail_batch: Option<usize>,
     /// Rewrite this page right after the first batch commits.
     rewrite: Option<(std::path::PathBuf, String)>,
+    /// Another writer sets this title right after the importer reads the
+    /// names of the chat it created, or just before it replaces the
+    /// placeholder title.
+    rename: Option<&'static str>,
+}
+
+impl HtmlStore {
+    fn rename_now(&mut self, key: ChatKey) {
+        if let Some(title) = self.rename.take() {
+            let patch = ChatPatch {
+                title: Some(title.into()),
+                ..Default::default()
+            };
+            self.db().upsert_chat(key, patch).unwrap();
+        }
+    }
 }
 
 impl HtmlStore {
@@ -164,10 +180,19 @@ impl Storage for HtmlStore {
         self.db().has_messages(key)
     }
     fn chat_names(&mut self, key: ChatKey) -> Result<Option<Names>> {
-        self.db().chat_names(key)
+        let names = self.db().chat_names(key)?;
+        if names.is_some() {
+            self.rename_now(key);
+        }
+        Ok(names)
     }
     fn upsert_chat(&mut self, key: ChatKey, patch: ChatPatch) -> Result<()> {
         self.db().upsert_chat(key, patch)
+    }
+    fn replace_placeholder_title(&mut self, key: ChatKey, old: &str, new: &str) -> Result<()> {
+        // The other writer commits just before this step.
+        self.rename_now(key);
+        self.db().replace_placeholder_title(key, old, new)
     }
     fn user_names(&mut self, _: i64) -> Result<Option<Names>> {
         panic!("HTML has no numeric sender IDs")
@@ -1169,4 +1194,26 @@ fn a_duration_the_archive_cannot_store_is_left_out() {
     assert_eq!(summary.total_media, 2);
     let duration = |id| db.media[&(KEY, id)][0].duration;
     assert_eq!((duration(1), duration(2)), (None, Some(2_147_483_647)));
+}
+
+#[test]
+fn a_later_title_keeps_a_name_another_writer_set_in_between() {
+    let room = r#"<div class="page_header"><div class="text bold">Room</div></div>"#;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("messages.html"), desktop(1, Some("Ada"), "")).unwrap();
+    fs::write(
+        root.join("messages2.html"),
+        format!("{room}{}", desktop(2, None, "")),
+    )
+    .unwrap();
+    let mut store = HtmlStore {
+        archive: Some(MemoryStore::default()),
+        rename: Some("Renamed"),
+        ..Default::default()
+    };
+    import(&mut store, root, root, &options()).unwrap();
+    assert!(store.rename.is_none());
+    let title = store.db().chats[&KEY].1.title.clone();
+    assert_eq!(title.as_deref(), Some("Renamed"));
 }

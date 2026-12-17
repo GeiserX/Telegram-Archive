@@ -103,6 +103,27 @@ pub trait Storage {
     fn has_messages(&mut self, key: ChatKey) -> Result<bool>;
     fn chat_names(&mut self, key: ChatKey) -> Result<Option<Names>>;
     fn upsert_chat(&mut self, key: ChatKey, patch: ChatPatch) -> Result<()>;
+    /// Set the chat's title only while it still is `placeholder`, as one
+    /// step, so a title another writer set since is kept. Durable adapters
+    /// must check and write in one statement.
+    fn replace_placeholder_title(
+        &mut self,
+        key: ChatKey,
+        placeholder: &str,
+        title: &str,
+    ) -> Result<()> {
+        if self
+            .chat_names(key)?
+            .is_some_and(|names| names.title.as_deref() == Some(placeholder))
+        {
+            let patch = ChatPatch {
+                title: Some(title.into()),
+                ..Default::default()
+            };
+            self.upsert_chat(key, patch)?;
+        }
+        Ok(())
+    }
     fn user_names(&mut self, id: i64) -> Result<Option<Names>>;
     fn set_first_name(&mut self, id: i64, name: &str) -> Result<()>;
     /// Upsert by (account, chat, id), using [`Message::merge_into`] on
