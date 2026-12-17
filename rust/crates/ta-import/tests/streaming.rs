@@ -1086,8 +1086,11 @@ fn a_pending_checkpoint_survives_9x_writing_and_clearing_its_key() {
     let mut db = MemoryStore::default();
     import(&mut db, root, &media, &options).unwrap();
     // 9.x imports another export, then clears its key when it finishes.
-    db.set_metadata(PYTHON_KEY, r#"{"fingerprint":"1:00","completed":[],"started":7}"#)
-        .unwrap();
+    db.set_metadata(
+        PYTHON_KEY,
+        r#"{"fingerprint":"1:00","completed":[],"started":7}"#,
+    )
+    .unwrap();
     db.set_metadata(PYTHON_KEY, "").unwrap();
     fs::write(root.join("lost.bin"), b"found").unwrap();
     let summary = import(&mut db, root, &media, &options).unwrap();

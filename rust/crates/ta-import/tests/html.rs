@@ -576,7 +576,11 @@ fn an_unreadable_message_block_holds_the_cursor() {
 fn every_page_after_a_gap_is_read_and_the_gap_holds_the_cursor() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    fs::write(root.join("messages.html"), format!("{HEADER}{}", message(1, ""))).unwrap();
+    fs::write(
+        root.join("messages.html"),
+        format!("{HEADER}{}", message(1, "")),
+    )
+    .unwrap();
     fs::write(root.join("messages3.html"), message(3, "")).unwrap();
     let mut store = HtmlStore {
         archive: Some(MemoryStore::default()),

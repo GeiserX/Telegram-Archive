@@ -534,8 +534,14 @@ mod tests {
                 <div class="status details">1.2 MB</div></div></a></div>"#
             ))
         };
-        assert_eq!(generic("Animation", "video_files/a.mp4")["media_type"], "animation");
-        assert_eq!(generic("Video file", "video_files/v.mp4")["media_type"], "video_file");
+        assert_eq!(
+            generic("Animation", "video_files/a.mp4")["media_type"],
+            "animation"
+        );
+        assert_eq!(
+            generic("Video file", "video_files/v.mp4")["media_type"],
+            "video_file"
+        );
     }
 
     #[test]
