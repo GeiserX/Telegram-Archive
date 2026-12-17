@@ -409,9 +409,13 @@ fn recovery_name_differs_when_the_stem_is_truncated() {
     let media = root.join("media");
     write(
         root,
-        vec![json!({"id":1,"date_unixtime":0,"file":"files/item.bin","file_name":long,"media_type":"video_file"})],
+        vec![
+            json!({"id":1,"date_unixtime":0,"file":"files/item.bin","file_name":long,"media_type":"video_file"}),
+        ],
     );
-    let path = media.join("4").join(build_media_filename("import_4_1", &long, 143));
+    let path = media
+        .join("4")
+        .join(build_media_filename("import_4_1", &long, 143));
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, b"").unwrap();
     let mut db = MemoryStore::default();

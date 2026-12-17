@@ -77,32 +77,23 @@ pub(super) async fn publish(tx: &mut Tx, key: ChatKey, row: &Media, mode: Write)
     // may have changed either since; keep its values. Lock the row on
     // PostgreSQL, since backup's update need not touch the message lock.
     if let Write::Metadata = mode {
-        let changed: Option<(bool,)> = match &mut *tx {
-            Tx::Lite(t) => {
-                sqlx::query_as(
-                    "SELECT type IS NOT $3 OR file_path IS NOT $4 FROM media
-                     WHERE account_id=$1 AND id=$2",
-                )
+        if let Tx::Pg(t) = tx {
+            sqlx::query("SELECT 1 FROM media WHERE account_id=$1 AND id=$2 FOR UPDATE")
                 .bind(account)
                 .bind(&row.id)
-                .bind(&row.kind)
-                .bind(&row.file_path)
                 .fetch_optional(&mut **t)
-                .await?
-            }
-            Tx::Pg(t) => {
-                sqlx::query_as(
-                    "SELECT type IS DISTINCT FROM $3 OR file_path IS DISTINCT FROM $4 FROM media
-                     WHERE account_id=$1 AND id=$2 FOR UPDATE",
-                )
-                .bind(account)
-                .bind(&row.id)
-                .bind(&row.kind)
-                .bind(&row.file_path)
-                .fetch_optional(&mut **t)
-                .await?
-            }
-        };
+                .await?;
+        }
+        let changed: Option<(bool,)> = rows!(
+            tx,
+            fetch_optional,
+            "SELECT type IS DISTINCT FROM $3 OR file_path IS DISTINCT FROM $4 FROM media
+             WHERE account_id=$1 AND id=$2",
+            account,
+            &row.id,
+            &row.kind,
+            &row.file_path
+        );
         if changed.is_some_and(|(changed,)| changed) {
             return Ok(false);
         }
