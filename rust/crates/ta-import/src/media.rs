@@ -290,6 +290,13 @@ impl Pending {
                     return Ok(Outcome::Saved);
                 }
                 self.row.kind.clone_from(&existing.kind);
+                // An earlier run recovered next to an unowned prefix. Put a
+                // lost copy back at that recorded path, never the prefix's.
+                let (name, path) = self.recovered(key);
+                if !reusable && existing.file_path == path {
+                    self.row.file_path = path;
+                    self.row.file_name = name;
+                }
             }
         }
         let mut input = match open_export(export, &self.source) {
@@ -334,15 +341,7 @@ impl Pending {
         // there is any row. Never overwrite or delete an unowned file, even
         // when its contents match. Use a deterministic sibling for recovery.
         if unclaimed && interrupted_copy(&mut input, root, &self.row) {
-            // The prefix goes before the ID, where cutting the stem to the
-            // byte budget cannot remove it. The media row keeps its ID.
-            let recovered = build_media_filename(
-                &format!("recovered_{}", self.row.id),
-                &self.row.file_name,
-                self.max,
-            );
-            self.row.file_path = format!("{}/{}", directory(key), recovered);
-            self.row.file_name = recovered;
+            (self.row.file_name, self.row.file_path) = self.recovered(key);
         }
         let Ok(created) = copy_media(&mut input, root, &dir, &self.row) else {
             return Ok(Outcome::Retry);
@@ -374,6 +373,21 @@ impl Pending {
             return Err(err.into());
         }
         Ok(Outcome::Skipped)
+    }
+}
+
+impl Pending {
+    /// The sibling used when an unowned prefix holds the canonical path.
+    /// The prefix goes before the ID, where cutting the stem to the byte
+    /// budget cannot remove it. The media row keeps its ID.
+    fn recovered(&self, key: ChatKey) -> (String, String) {
+        let name = build_media_filename(
+            &format!("recovered_{}", self.row.id),
+            &self.row.file_name,
+            self.max,
+        );
+        let path = format!("{}/{name}", directory(key));
+        (name, path)
     }
 }
 
