@@ -1978,6 +1978,61 @@ async fn recovery_keeps_history_metadata_and_rejects_another_scope() {
     assert_eq!(row, (Some(3), "Profiled".into()));
 }
 
+// As 9.x does, a sender profile that drops a field clears it, and a deleted
+// profile keeps the archived identity.
+#[tokio::test]
+async fn a_sender_profile_clears_a_removed_field_and_a_deleted_one_keeps_it() {
+    let (_, pool, _dir, a) = setup().await;
+    let mut client = Transport::new(vec![]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let name = |v: &str| Some(v.to_owned());
+    let full = ta_backup::SenderProfile {
+        first: name("Example"),
+        last: name("Person"),
+        username: name("example"),
+        phone: name("100"),
+        ..Default::default()
+    };
+    let deleted = ta_backup::SenderProfile {
+        deleted: true,
+        ..Default::default()
+    };
+    let partial = ta_backup::SenderProfile {
+        first: name("Example"),
+        ..Default::default()
+    };
+    let read = async || -> (String, Option<String>, Option<String>, Option<String>) {
+        sqlx::query_as("SELECT first_name,last_name,username,phone FROM users WHERE id=44")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    for (id, profile) in [(7, full), (8, deleted), (9, partial)] {
+        client.metadata = Some(ta_backup::HistoryMetadata {
+            raw: serde_json::json!({"entities": []}),
+            sender: Some(profile),
+            ..Default::default()
+        });
+        let prepared = a
+            .prepare_recovery(44, message(id), &mut client)
+            .await
+            .unwrap();
+        a.recover(44, &[prepared], time()).await.unwrap();
+        let expected = match id {
+            9 => ("Example".into(), None, None, None),
+            _ => (
+                "Example".into(),
+                name("Person"),
+                name("example"),
+                name("100"),
+            ),
+        };
+        assert_eq!(read().await, expected, "after message {id}");
+    }
+}
+
 #[tokio::test]
 async fn partial_live_reactions_never_remove_omitted_reactions() {
     let (_, pool, _dir, a) = setup().await;
