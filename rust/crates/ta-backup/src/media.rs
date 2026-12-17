@@ -197,16 +197,14 @@ fn unproven(root: &Path, stored: &str, size: u64) -> Result<Option<Option<Missin
         stored: stored.to_owned(),
         path: old.clone(),
     };
-    match old.symlink_metadata() {
+    // Follow a link: a target that cannot be resolved, also under a missing
+    // _shared folder, is a file that is gone. The old target is never touched.
+    match old.metadata() {
+        Ok(m) => Ok((m.is_file() && m.len() < size).then_some(None)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(
             ta_media::integrity::missing_under_root(&old, &root).then_some(gone),
         )),
         Err(e) => Err(e.into()),
-        Ok(_) if missing_target(&old, &root.join("_shared"))?.is_some() => Ok(Some(Some(gone))),
-        Ok(_) => Ok(match old.metadata() {
-            Ok(m) if m.is_file() && m.len() < size => Some(None),
-            _ => None,
-        }),
     }
 }
 
@@ -216,6 +214,9 @@ fn missing_target(path: &Path, shared: &Path) -> Result<Option<PathBuf>> {
     let Ok(link) = fs::read_link(path) else {
         return Ok(None);
     };
+    // A link into _shared is restored even when the whole folder is gone,
+    // whatever DEDUPLICATE_MEDIA says for new files.
+    directory(shared)?;
     let target = path.parent().ok_or(Error::Storage)?.join(link);
     let parent = target.parent().ok_or(Error::Storage)?;
     let folder = match parent.canonicalize() {
@@ -271,7 +272,26 @@ fn complete(old: &Path, verified: &Path) -> Result<()> {
     Ok(())
 }
 
+// Another writer can publish the same verified bytes first. Its file is
+// accepted; a file with any other bytes is not.
+fn identical(path: &Path, verified: &Path) -> bool {
+    let size = |p: &Path| p.metadata().ok().filter(|m| m.is_file()).map(|m| m.len());
+    let hash = ta_media::atomic::compute_file_hash;
+    size(path).is_some_and(|n| size(verified) == Some(n))
+        && matches!((hash(path), hash(verified)), (Ok(a), Ok(b)) if a == b)
+}
+
 fn link(path: &Path, shared: &Path, target: &Path) -> Result<()> {
+    place_link(path, shared, target).or_else(|e| {
+        if identical(path, target) {
+            Ok(())
+        } else {
+            Err(e)
+        }
+    })
+}
+
+fn place_link(path: &Path, shared: &Path, target: &Path) -> Result<()> {
     if path.canonicalize().is_ok_and(|p| p == target) {
         return Ok(());
     }
@@ -526,20 +546,28 @@ impl Destination {
         // DEDUPLICATE_MEDIA=false keeps each file at its chat path, with no
         // shared copy, as 9.x writes it.
         if !self.deduplicate {
-            match short_file(&self.path, &self.shared) {
-                Some(old) => complete(&old, &stage.path())?,
-                // A link from before, whose _shared file is gone, gets
-                // that file back under its old name, as `link` restores it.
-                None => match missing_target(&self.path, &self.shared)? {
-                    Some(old) => {
-                        directory(old.parent().ok_or(Error::Storage)?)?;
-                        stage.publish(&old)?;
-                        if self.path.canonicalize()? != old {
-                            return Err(Error::Storage);
+            let placed = (|| -> Result<()> {
+                match short_file(&self.path, &self.shared) {
+                    Some(old) => complete(&old, &stage.path())?,
+                    // A link from before, whose _shared file is gone, gets
+                    // that file back under its old name, as `link` restores it.
+                    None => match missing_target(&self.path, &self.shared)? {
+                        Some(old) => {
+                            directory(old.parent().ok_or(Error::Storage)?)?;
+                            stage.publish(&old)?;
+                            if self.path.canonicalize()? != old {
+                                return Err(Error::Storage);
+                            }
                         }
-                    }
-                    None => stage.publish(&self.path)?,
-                },
+                        None => stage.publish(&self.path)?,
+                    },
+                }
+                Ok(())
+            })();
+            if let Err(e) = placed
+                && !identical(&self.path, &stage.path())
+            {
+                return Err(e);
             }
             return Ok(FileRecord {
                 path: self.path,

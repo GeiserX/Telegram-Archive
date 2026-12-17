@@ -39,6 +39,10 @@ struct Transport {
     pin_calls: usize,
     transfers: usize,
     downloads: std::collections::VecDeque<Result<Vec<u8>>>,
+    /// Another writer that finishes first: it writes these bytes there.
+    race_file: Option<(std::path::PathBuf, Vec<u8>)>,
+    /// Another writer that runs this statement during the next download.
+    race_sql: Option<(sqlx::SqlitePool, &'static str)>,
     metadata: Option<ta_backup::HistoryMetadata>,
     formatting: ta_backup::Formatting,
 }
@@ -59,6 +63,8 @@ impl Transport {
             pin_calls: 0,
             transfers: 0,
             downloads: Default::default(),
+            race_file: None,
+            race_sql: None,
             metadata: None,
             formatting: ta_backup::Formatting::default(),
         }
@@ -103,6 +109,13 @@ impl Client for Transport {
     }
     async fn download(&mut self, _: i64, _: i64, _: &Document) -> Result<Vec<u8>> {
         self.transfers += 1;
+        if let Some((path, bytes)) = self.race_file.take() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        if let Some((pool, sql)) = self.race_sql.take() {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
         if let Some(result) = self.downloads.pop_front() {
             return result;
         }
@@ -2594,6 +2607,61 @@ async fn an_unproven_row_stays_as_it_is_while_the_media_root_is_not_there() {
     assert_eq!(legacy_state(&pool).await, before);
 }
 
+// An unproven row whose link points into a _shared folder that is gone
+// entirely counts as a file that is gone: this file downloads into its own
+// place, and the old link is left as it is.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unproven_link_into_a_lost_shared_folder_downloads_this_file() {
+    let (_, pool, dir, a) = setup().await;
+    let root = dir.path();
+    legacy_row(&a, &pool, root, "7_scan.bin", (3, None), &[1, 2, 3]).await;
+    let old = root.join("44/7_scan.bin");
+    std::fs::remove_file(&old).unwrap();
+    let target = std::path::Path::new("../_shared/ab/7_scan.bin");
+    std::os::unix::fs::symlink(target, &old).unwrap();
+    let _ = std::fs::remove_dir_all(root.join("_shared"));
+    let mut client = Transport::new(vec![scan(123, None)]);
+    client.downloads.push_back(Ok(vec![4, 5, 6]));
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(client.transfers, 1);
+    let new = root.canonicalize().unwrap().join("44/123_scan.bin");
+    let row = legacy_state(&pool).await;
+    assert_eq!(
+        (row.0.as_deref(), row.5, row.6.as_deref()),
+        (new.to_str(), 1, Some("123"))
+    );
+    assert_eq!(std::fs::read(&new).unwrap(), [4, 5, 6]);
+    assert_eq!(std::fs::read_link(&old).unwrap(), target);
+}
+
+// A kept file whose message is deleted while the batch still runs is written
+// again with its path, never as downloaded with no path.
+#[tokio::test]
+async fn a_kept_file_whose_row_is_deleted_meanwhile_keeps_its_path() {
+    let (_, pool, dir, a) = setup().await;
+    let root = dir.path();
+    let name = "123456789012345_scan.bin";
+    legacy_row(&a, &pool, root, name, (3, None), &[1, 2, 3]).await;
+    let mut client = Transport::new(vec![scan(123456789012345, None), attachment(8, 555)]);
+    client.downloads = [Ok(vec![4, 5, 6])].into();
+    // The listener hard-deletes message 7 while message 8 downloads.
+    client.race_sql = Some((
+        pool.clone(),
+        "DELETE FROM messages WHERE chat_id=44 AND id=7",
+    ));
+    a.sweep(&mut client, time(), 2.try_into().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(client.transfers, 1, "message 7 is kept, not downloaded");
+    let row = legacy_state(&pool).await;
+    let path = row.0.expect("a downloaded row has its path");
+    assert_eq!(row.5, 1);
+    assert_eq!(std::fs::read(root.join(path)).unwrap(), [1, 2, 3]);
+}
+
 // An edit that names another file than the old file name's ID replaces the
 // row, as in 9.x (db/adapter.py:6127-6135). The old row and file stay in
 // media_versions; the new attachment is not marked downloaded without a file.
@@ -2667,37 +2735,135 @@ async fn a_kept_file_replaces_a_hash_recorded_for_a_shorter_file() {
 }
 
 // Without deduplication, a chat link from before whose _shared file is gone
-// gets that file back under its old name.
+// gets that file back under its old name. This holds with or without a
+// recorded row, and when the whole _shared folder is gone too.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_dangling_link_is_restored_without_deduplication() {
-    let (_, pool, dir, a) = setup().await;
-    let a = a.deduplicate_media(false);
-    let root = dir.path();
-    // Create the chat with a first page.
-    let mut client = Transport::new(vec![message(1)]);
-    a.sweep(&mut client, time(), 1.try_into().unwrap())
-        .await
-        .unwrap();
-    std::fs::create_dir_all(root.join("44")).unwrap();
-    std::fs::create_dir_all(root.join("_shared")).unwrap();
-    let link = root.join("44/223456789012345_scan.bin");
-    let target = std::path::Path::new("../_shared/ab/223456789012345_scan.bin");
-    std::os::unix::fs::symlink(target, &link).unwrap();
-    let mut client = Transport::new(vec![scan(223456789012345, None)]);
-    client.downloads = [Ok(vec![1, 2, 3])].into();
-    a.sweep(&mut client, time(), 1.try_into().unwrap())
-        .await
-        .unwrap();
-    assert_eq!(client.transfers, 1);
-    assert_eq!(std::fs::read_link(&link).unwrap(), target);
-    assert_eq!(std::fs::read(&link).unwrap(), [1, 2, 3]);
-    let row: (Option<String>, i32) =
-        sqlx::query_as("SELECT file_path,downloaded FROM media WHERE message_id=7")
+    for (shared, recorded) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (_, pool, dir, a) = setup().await;
+        let a = a.deduplicate_media(false);
+        let root = dir.path();
+        // Create the chat with a first page.
+        let mut client = Transport::new(vec![message(1)]);
+        a.sweep(&mut client, time(), 1.try_into().unwrap())
+            .await
+            .unwrap();
+        std::fs::create_dir_all(root.join("44")).unwrap();
+        if shared {
+            std::fs::create_dir_all(root.join("_shared")).unwrap();
+        }
+        let link = root.join("44/223456789012345_scan.bin");
+        let target = std::path::Path::new("../_shared/ab/223456789012345_scan.bin");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        if recorded {
+            recorded_row(&pool, "44/223456789012345_scan.bin", "223456789012345").await;
+        }
+        let mut client = Transport::new(vec![scan(223456789012345, None)]);
+        client.downloads = [Ok(vec![1, 2, 3])].into();
+        a.sweep(&mut client, time(), 1.try_into().unwrap())
+            .await
+            .unwrap();
+        let case = format!("shared {shared}, recorded {recorded}");
+        assert_eq!(client.transfers, 1, "{case}");
+        assert_eq!(std::fs::read_link(&link).unwrap(), target, "{case}");
+        assert_eq!(std::fs::read(&link).unwrap(), [1, 2, 3], "{case}");
+        let row: (Option<String>, i32) =
+            sqlx::query_as("SELECT file_path,downloaded FROM media WHERE message_id=7")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row.1, 1, "{case}");
+        if !recorded {
+            assert_eq!(row.0, link.to_str().map(str::to_owned), "{case}");
+        }
+    }
+}
+
+// A downloaded media row for message 7 in chat 44 that records file `file`
+// at `path`.
+#[cfg(unix)]
+async fn recorded_row(pool: &sqlx::SqlitePool, path: &str, file: &str) {
+    sqlx::query(
+        "INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+         VALUES (1,44,7,'2024-02-03 04:05:06.000000','item 7',0,0)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,file_path,
+            file_name,file_size,download_date,downloaded)
+         VALUES (1,'44_7_document',44,7,'document',$1,$2,$3,3,'2025-01-01 00:00:00.000000',1)",
+    )
+    .bind(file)
+    .bind(path)
+    .bind(path.rsplit('/').next())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+// Another writer can publish the same file first. Its identical bytes are
+// accepted on every publication path; other bytes are refused and left as
+// they are.
+#[tokio::test]
+async fn a_file_another_writer_published_first_is_accepted_only_when_identical() {
+    for dedup in [false, true] {
+        for (bytes, accepted) in [(vec![1, 2, 3], true), (vec![7, 8, 9], false)] {
+            let (_, pool, dir, a) = setup().await;
+            let a = a.deduplicate_media(dedup);
+            let mut client = Transport::new(vec![attachment(1, 123)]);
+            client.downloads = [Ok(vec![1, 2, 3])].into();
+            let chat = dir.path().join("44/123_sample.bin");
+            client.race_file = Some((chat.clone(), bytes.clone()));
+            a.sweep(&mut client, time(), 1.try_into().unwrap())
+                .await
+                .unwrap();
+            let downloaded: i32 =
+                sqlx::query_scalar("SELECT downloaded FROM media WHERE message_id=1")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let case = format!("dedup {dedup}, bytes {bytes:?}");
+            assert_eq!(downloaded, i32::from(accepted), "{case}");
+            assert_eq!(std::fs::read(&chat).unwrap(), bytes, "{case}");
+        }
+    }
+}
+
+// The same holds when the other writer restores a dangling link's target
+// first.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_target_another_writer_restored_first_is_accepted_only_when_identical() {
+    for (bytes, accepted) in [(vec![1, 2, 3], true), (vec![7, 8, 9], false)] {
+        let (_, pool, dir, a) = setup().await;
+        let a = a.deduplicate_media(false);
+        let root = dir.path();
+        let mut client = Transport::new(vec![message(1)]);
+        a.sweep(&mut client, time(), 1.try_into().unwrap())
+            .await
+            .unwrap();
+        std::fs::create_dir_all(root.join("44")).unwrap();
+        std::fs::create_dir_all(root.join("_shared")).unwrap();
+        let link = root.join("44/223456789012345_scan.bin");
+        let target = std::path::Path::new("../_shared/ab/223456789012345_scan.bin");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let mut client = Transport::new(vec![scan(223456789012345, None)]);
+        client.downloads = [Ok(vec![1, 2, 3])].into();
+        let blob = root.join("_shared/ab/223456789012345_scan.bin");
+        client.race_file = Some((blob.clone(), bytes.clone()));
+        a.sweep(&mut client, time(), 1.try_into().unwrap())
+            .await
+            .unwrap();
+        let downloaded: i32 = sqlx::query_scalar("SELECT downloaded FROM media WHERE message_id=7")
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(row, (link.to_str().map(str::to_owned), 1));
+        assert_eq!(downloaded, i32::from(accepted), "{bytes:?}");
+        assert_eq!(std::fs::read(&blob).unwrap(), bytes);
+    }
 }
 
 // The avatar writer makes its own folders. A media root where they cannot

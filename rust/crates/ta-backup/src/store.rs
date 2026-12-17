@@ -381,7 +381,11 @@ impl Tx {
         };
         let file_id = media.file_id.map(|id| id.to_string());
         let kind = media.kind;
-        let id = match self.current_media(a, chat, message).await? {
+        let current = self.current_media(a, chat, message).await?;
+        // A kept file keeps its row's path only while that row exists. A
+        // message deleted meanwhile is written again with the kept path.
+        let retained = current.is_some();
+        let id = match current {
             Some(row)
                 if row.recorded && file_id.as_ref().is_none_or(|id| row.conflicts(kind, id)) =>
             {
@@ -438,7 +442,7 @@ impl Tx {
         // A kept file stays as its row names it: path, name and the
         // download date are not rewritten. Its hash is the one just verified,
         // so a hash recorded for a shorter file is corrected.
-        let kept = matches!(item.download, Download::Kept(_));
+        let kept = retained && matches!(item.download, Download::Kept(_));
         let written = file.filter(|_| !kept);
         let path = written
             .map(|f| f.path.to_str().ok_or(Error::Storage))
