@@ -83,6 +83,21 @@ fn migration_uses_dotenv_and_ignores_unrelated_configuration() {
     assert!(!err.contains("private-value"));
 }
 
+/// The archive's Alembic stamp, if the archive and its version table exist.
+async fn stamp(f: &Fixture) -> Option<String> {
+    if !f.0.path().join("backups/telegram_backup.db").is_file() {
+        return None;
+    }
+    let db = f.db().await;
+    let stamp = sqlx::query_scalar("SELECT version_num FROM alembic_version")
+        .fetch_optional(&db)
+        .await
+        .ok()
+        .flatten();
+    db.close().await;
+    stamp
+}
+
 #[tokio::test]
 async fn container_migrates_only_the_selected_archive_and_preserves_json() {
     for prefix in [
@@ -98,16 +113,28 @@ async fn container_migrates_only_the_selected_archive_and_preserves_json() {
                 .args(prefix);
             cmd
         };
+        // Status only reads, so it never migrates, even in the container.
         let (out, err) = invoke(container().args(["status", "--json"]), 1);
         let report: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(report["healthy"], false);
-        assert!(err.contains("Database schema is up to date."));
+        assert!(!err.contains("Database schema is up to date."), "{err}");
+        assert_eq!(stamp(&f).await, None);
+        // A command that writes migrates the selected archive first.
+        fs::create_dir(f.0.path().join("export")).unwrap();
+        fs::write(
+            f.0.path().join("export/result.json"),
+            r#"{"id":4,"name":"Synthetic","type":"personal_chat",
+            "messages":[{"id":1,"date_unixtime":"0","text":"sample"}]}"#,
+        )
+        .unwrap();
+        let (out, err) = invoke(
+            container().args(["import", "-p", "export", "--skip-media"]),
+            0,
+        );
+        assert!(out.contains("Import complete:"), "{out}");
+        assert!(err.contains("Database schema is up to date."), "{err}");
+        assert_eq!(stamp(&f).await.as_deref(), Some(ta_db::HEAD));
         let db = f.db().await;
-        let stamp: String = sqlx::query_scalar("SELECT version_num FROM alembic_version")
-            .fetch_one(&db)
-            .await
-            .unwrap();
-        assert_eq!(stamp, ta_db::HEAD);
         sqlx::query(
             "INSERT INTO chats(id,ref,type,last_synced_message_id) VALUES (8,'demo','private',0)",
         )
@@ -121,6 +148,7 @@ async fn container_migrates_only_the_selected_archive_and_preserves_json() {
         );
         let export: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(export["chat"]["ref"], "demo");
+        // The archives the other flags name are never created or stamped.
         assert!(!f.0.path().join("default").exists());
         assert!(!f.0.path().join("first").exists());
     }
