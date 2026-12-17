@@ -50,6 +50,7 @@ struct Faults {
     media_reads: Vec<(ChatKey, i64)>,
     backup_path: Option<&'static str>,
     fail_publication: bool,
+    reclassify_on_refresh: bool,
     change_export: Option<(std::path::PathBuf, String)>,
 }
 
@@ -108,9 +109,37 @@ impl Storage for Faults {
         }
         self.db.publish_media(k, m)
     }
+    fn refresh_media(&mut self, k: ChatKey, m: Media) -> Result<bool> {
+        if self.reclassify_on_refresh {
+            let mut moved = m.clone();
+            moved.kind = "document".into();
+            moved.file_path = "elsewhere/item.bin".into();
+            self.db.upsert_media(k, moved)?;
+        }
+        self.db.refresh_media(k, m)
+    }
     fn advance_sync(&mut self, k: ChatKey, s: i64) -> Result<()> {
         self.db.advance_sync(k, s)
     }
+}
+
+#[test]
+fn refresh_keeps_a_reclassification_made_after_verification() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut opts = setup(root);
+    let media = root.join("media");
+    let mut faults = Faults::default();
+    import(&mut faults, root, &media, &opts).unwrap();
+    opts.merge = true;
+    faults.reclassify_on_refresh = true;
+    import(&mut faults, root, &media, &opts).unwrap();
+    let rows: Vec<_> = faults.db.media.values().flatten().collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].kind.as_str(), rows[0].file_path.as_str()),
+        ("document", "elsewhere/item.bin")
+    );
 }
 
 #[test]

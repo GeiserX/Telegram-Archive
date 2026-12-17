@@ -262,6 +262,22 @@ async fn exercise(url: &str) {
         assert_eq!(loaded.mime_type.as_deref(), Some("test/data"));
         assert!(loaded.download_date.is_some());
         assert_eq!((loaded.height, loaded.duration), (Some(22), Some(8)));
+        // Backup reclassifies the row after the import verified it. The
+        // refresh must not write the verified type and path back.
+        let mut verified = loaded.clone();
+        verified.message_id = 4;
+        verified.id = "import_-5_4".into();
+        store.upsert_media(key, verified.clone()).unwrap();
+        let mut moved = verified.clone();
+        moved.kind = "document".into();
+        moved.file_path = "elsewhere/item.bin".into();
+        store.upsert_media(key, moved).unwrap();
+        assert!(!store.refresh_media(key, verified).unwrap());
+        let rows = store.media_rows(key, 4).unwrap();
+        assert_eq!(
+            (rows[0].kind.as_str(), rows[0].file_path.as_str()),
+            ("document", "elsewhere/item.bin")
+        );
         // Simulate another writer committing between preflight and publish.
         assert!(store.media_rows(key, 3).unwrap().is_empty());
         let mut competing = loaded.clone();
