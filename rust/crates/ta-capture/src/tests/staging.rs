@@ -22,6 +22,8 @@ impl Probe {
             .unwrap()
             .push((path.to_owned(), path.metadata()?));
         if self.reports && attempt <= self.short {
+            // The transport unlinks its staging file before it reports.
+            fs::remove_file(path)?;
             return Err(RpcError::Short);
         }
         if let Some(started) = &self.pause {
@@ -121,6 +123,32 @@ async fn a_short_transport_read_keeps_the_retry_budget() {
     assert!(c.failure.is_none());
 }
 
+// The transport retries a short read within MEDIA_REFRESH_MAX_ATTEMPTS, as
+// 9.x does in one loop (telegram_backup.py:4964-4992). The history writer
+// must not start that budget again: one run makes three attempts, not nine.
+#[tokio::test]
+async fn a_short_transport_read_uses_one_attempt_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let (db, archive, config) = setup(root.path()).await;
+    let fake = source(Probe {
+        short: usize::MAX,
+        reports: true,
+        ..Default::default()
+    });
+    let mut c = client(fake, &db, archive.account_id(), &config);
+    assert_eq!(c.run(&archive).await.unwrap().downloads, 0);
+    assert_eq!(*c.source.saves.lock().unwrap(), 3);
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let pending: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM media WHERE downloaded=0 AND file_path IS NULL")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, 1);
+}
+
 #[tokio::test]
 async fn short_history_files_exhaust_only_the_initial_budget() {
     let root = tempfile::tempdir().unwrap();
@@ -177,4 +205,44 @@ async fn dropping_history_during_save_removes_the_partial_file() {
         fs::read_dir(root.path().join("_shared")).unwrap().count(),
         0
     );
+}
+
+// An auth failure during a reference refresh stops the sweep at once and
+// reports it. 9.14.2 fails the file and stops at the next call; v10 stops
+// here, so no later file is requested and no row is charged an attempt.
+#[tokio::test]
+async fn an_auth_failure_in_a_refresh_stops_the_sweep() {
+    let auth: [fn() -> RpcError; 2] = [|| RpcError::Unauthorized, || RpcError::CodeExpired];
+    for error in auth {
+        let shown = error().to_string();
+        let root = tempfile::tempdir().unwrap();
+        let (db, archive, config) = setup(root.path()).await;
+        let mut first = raw(4);
+        first.media = Some(media(12));
+        let mut second = raw(5);
+        second.media = Some(media(13));
+        let fake = Fake {
+            expired: 1,
+            refresh_error: Some(error),
+            ..scripted(vec![first.into(), second.into()])
+        };
+        let mut c = client(fake, &db, archive.account_id(), &config);
+        let result = c.run(&archive).await;
+        assert!(
+            matches!(result, Err(CaptureError::Unauthorized)),
+            "{shown}: {result:?}"
+        );
+        assert_eq!(*c.source.saves.lock().unwrap(), 1, "{shown}");
+        assert_eq!(*c.source.refreshes.lock().unwrap(), 1, "{shown}");
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let charged: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media WHERE downloaded=1 OR download_attempts>0",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(charged, 0, "{shown}");
+    }
 }

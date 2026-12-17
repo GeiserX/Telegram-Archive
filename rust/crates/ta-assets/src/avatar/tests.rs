@@ -144,26 +144,33 @@ async fn independent_sightings_replay_switch_back_removal_and_missing_owner() {
     );
 }
 
+// The caller admits the dialog. A followed supergroup is admitted even when
+// the chat filters alone would skip it, so its avatar sighting must be kept.
 #[tokio::test]
-async fn filtered_and_partial_entities_cannot_clear_or_download() {
+async fn an_admitted_chat_outside_the_filters_keeps_its_sighting() {
     let dir = tempfile::tempdir().unwrap();
     let (db, pool, cfg) = fixture(dir.path()).await;
     let mut scope = cfg.for_account(1).unwrap();
-    scope.filters.global.exclude_ids.insert(7);
+    scope.filters.global.exclude_ids.insert(-1000000000007);
     let a = Capture {
         db: &db,
         account: 1,
         owner: 101,
         scope: &scope,
     };
-    a.dialog(avatar(Some(5)), unexpected).await.unwrap();
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM avatar_history")
-            .fetch_one(&pool)
+    a.dialog(Avatar::channel(&channel(Some(88))).unwrap(), write)
+        .await
+        .unwrap();
+    let history: Vec<(i32, Option<i64>)> =
+        sqlx::query_as("SELECT account_id,photo_id FROM avatar_history")
+            .fetch_all(&pool)
             .await
-            .unwrap(),
-        0
-    );
+            .unwrap();
+    assert_eq!(history, [(1, Some(88))]);
+}
+
+#[test]
+fn partial_entities_cannot_clear_or_download() {
     let mut u = user(None);
     u.min = true;
     assert!(Avatar::user(&u).is_none());

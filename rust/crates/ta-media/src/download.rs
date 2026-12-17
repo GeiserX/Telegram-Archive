@@ -103,7 +103,11 @@ pub fn deduplicate_shared_file(
     if row.key.account_id != account_id || !row.downloaded || row.hash()? != digest {
         return None;
     }
-    find_shared_blob(shared, row.file_name.as_deref()?, digest)
+    let blob = find_shared_blob(shared, row.file_name.as_deref()?, digest)?;
+    // A link inside the shared store gives its regular file, so a chat
+    // entry never links to a link.
+    let real = blob.canonicalize().ok()?;
+    (real.starts_with(shared.canonicalize().ok()?) && real.is_file()).then_some(real)
 }
 
 fn stored(

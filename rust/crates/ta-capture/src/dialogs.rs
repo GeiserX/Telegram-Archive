@@ -677,13 +677,79 @@ impl WhitelistSource for Backup<'_> {
     async fn retry(&self, catalog: &mut Catalog, pending: &Ids) {
         // Isolate failures so a bad peer cannot prevent later retries.
         for &id in pending {
-            let _ = direct(*self, catalog, &Ids::from([id])).await;
+            let _ = direct(self, catalog, &Ids::from([id])).await;
         }
     }
 }
 
+/// One peer's own failure: an inaccessible or invalid chat. Flood, transport,
+/// authorization and server errors end the lookup instead.
+fn peer_error(error: &ta_telegram::Error) -> bool {
+    if matches!(error, ta_telegram::Error::Rpc { name, .. } if account_wide(name)) {
+        return false;
+    }
+    inaccessible(error)
+        || matches!(
+            error,
+            ta_telegram::Error::Rpc {
+                code: 400 | 403 | 406,
+                ..
+            }
+        )
+}
+
+/// A session or account failure. Telegram can send these with a peer
+/// error's code, such as 406 for `AUTH_KEY_DUPLICATED`.
+fn account_wide(name: &str) -> bool {
+    matches!(
+        name,
+        "AUTH_KEY_DUPLICATED"
+            | "AUTH_KEY_UNREGISTERED"
+            | "AUTH_KEY_INVALID"
+            | "AUTH_KEY_PERM_EMPTY"
+            | "SESSION_REVOKED"
+            | "SESSION_EXPIRED"
+            | "SESSION_PASSWORD_NEEDED"
+    ) || name.starts_with("USER_DEACTIVATED")
+}
+
+trait DirectSource {
+    async fn peer(&self, id: PeerId) -> ta_telegram::Result<Option<PeerRef>>;
+    async fn peer_dialogs(
+        &self,
+        peers: &[PeerRef],
+    ) -> ta_telegram::Result<e::messages::PeerDialogs>;
+    /// An accessible chat absent from both dialog folders, from its full info.
+    async fn hidden_chat(&self, peer: PeerRef) -> ta_telegram::Result<Option<Dialog>>;
+}
+
+impl DirectSource for Backup<'_> {
+    async fn peer(&self, id: PeerId) -> ta_telegram::Result<Option<PeerRef>> {
+        Backup::peer(self, id).await
+    }
+
+    async fn peer_dialogs(
+        &self,
+        peers: &[PeerRef],
+    ) -> ta_telegram::Result<e::messages::PeerDialogs> {
+        Backup::peer_dialogs(self, peers).await
+    }
+
+    async fn hidden_chat(&self, peer: PeerRef) -> ta_telegram::Result<Option<Dialog>> {
+        let e::messages::ChatFull::Full(full) = self.full_chat(peer).await?;
+        if Some(full.full_chat.id()) != peer.id.bare_id() {
+            return Ok(None);
+        }
+        Ok(Dialog::entity(
+            &e::Peer::from(peer.id),
+            &full.users,
+            &full.chats,
+        ))
+    }
+}
+
 async fn direct(
-    source: Backup<'_>,
+    source: &impl DirectSource,
     catalog: &mut Catalog,
     wanted: &Ids,
 ) -> std::result::Result<(), CaptureError> {
@@ -696,10 +762,11 @@ async fn direct(
         }
     }
     let mut budget = usize::MAX;
+    let mut failed = Ids::new();
     for chunk in refs.chunks(100) {
-        for e::messages::PeerDialogs::Dialogs(r) in
-            split(chunk, async |c| source.peer_dialogs(c).await).await?
-        {
+        let (replies, bad) = split(chunk, |c| async move { source.peer_dialogs(c).await }).await?;
+        failed.extend(bad.into_iter().filter_map(|p| p.id.bot_api_dialog_id()));
+        for e::messages::PeerDialogs::Dialogs(r) in &replies {
             catalog.collect(
                 DialogPage {
                     dialogs: &r.dialogs,
@@ -713,30 +780,65 @@ async fn direct(
             )?;
         }
     }
+    // An accessible supergroup can be absent from both dialog folders.
+    for peer in &refs {
+        let Some(id) = peer.id.bot_api_dialog_id() else {
+            continue;
+        };
+        if id > 0
+            || failed.contains(&id)
+            || !wanted.contains(&id)
+            || catalog.excluded.contains(&id)
+            || catalog.peers.contains_key(&id)
+        {
+            continue;
+        }
+        match source.hidden_chat(*peer).await {
+            Ok(Some(d)) => catalog.insert(id, d),
+            Ok(None) => {}
+            Err(e) if peer_error(&e) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
     Ok(())
 }
 
-// One inaccessible peer fails its whole chunk. Ask for each peer alone then,
-// as `retry` does, so only the failing peer is skipped.
-async fn split<T, R>(
-    chunk: &[T],
-    mut fetch: impl AsyncFnMut(&[T]) -> ta_telegram::Result<R>,
-) -> ta_telegram::Result<Vec<R>> {
+// One bad peer fails its whole chunk. Ask for each peer alone then, as
+// `retry` does, so only the failing peer is skipped. Returns the replies
+// and the peers that failed on their own. `fetch` is a plain closure over
+// one lifetime, not `AsyncFnMut`: the scheduler needs this future to be
+// `Send`, which `AsyncFnMut` cannot show.
+async fn split<'c, T, R, F>(
+    chunk: &'c [T],
+    mut fetch: impl FnMut(&'c [T]) -> F,
+) -> ta_telegram::Result<(Vec<R>, Vec<&'c T>)>
+where
+    F: Future<Output = ta_telegram::Result<R>>,
+{
     match fetch(chunk).await {
-        Ok(r) => return Ok(vec![r]),
-        Err(e) if !inaccessible(&e) => return Err(e),
-        Err(_) if chunk.len() == 1 => return Ok(vec![]),
+        Ok(r) => return Ok((vec![r], vec![])),
+        Err(e) if !peer_error(&e) => return Err(e),
+        Err(_) if chunk.len() == 1 => return Ok((vec![], chunk.iter().collect())),
         Err(_) => {}
     }
-    let mut found = vec![];
+    let (mut found, mut failed) = (vec![], vec![]);
     for one in chunk {
         match fetch(std::slice::from_ref(one)).await {
             Ok(r) => found.push(r),
-            Err(e) if inaccessible(&e) => {}
+            Err(e) if peer_error(&e) => failed.push(one),
             Err(e) => return Err(e),
         }
     }
-    Ok(found)
+    Ok((found, failed))
+}
+
+// The scheduled backup runs discovery on a multi-threaded runtime, so the
+// discovery future must be Send. This stops building if it is not.
+#[cfg(test)]
+#[allow(dead_code)]
+fn discover_is_send(source: Backup<'_>, config: &AccountScopedConfig<'_>, store: &Store) {
+    fn send<T: Send>(_: &T) {}
+    send(&discover(source, config, 0, Ids::new(), store));
 }
 
 pub(crate) async fn discover(
@@ -756,7 +858,7 @@ pub(crate) async fn discover(
     if config.whitelist_mode() {
         let additions = migrations::additions(config, &catalog.followed);
         let limit = config.base.whitelist_resolve_dialog_limit;
-        direct(source, &mut catalog, &config.chat_ids).await?;
+        direct(&source, &mut catalog, &config.chat_ids).await?;
         if limit > 0 {
             catalog.lookup_followed(&source, &additions).await?;
         }
@@ -796,7 +898,7 @@ pub(crate) async fn discover(
             .filter(|id| !catalog.peers.contains_key(id))
             .copied()
             .collect();
-        direct(source, &mut catalog, &missing).await?;
+        direct(&source, &mut catalog, &missing).await?;
         catalog.primary = includes;
         // A directly resolved include, absent from both lists, is synthetic.
         catalog.direct_admissions = missing
@@ -896,6 +998,134 @@ mod tests {
         t::Dialog::from_bytes(&raw).unwrap().into()
     }
 
+    /// Fails a peer_dialogs batch that holds a bad peer, as Telegram does.
+    #[derive(Default)]
+    struct Direct {
+        bad: HashMap<i64, (i32, &'static str)>,
+        flood: Ids,
+        hidden: Ids,
+        batches: std::cell::RefCell<Vec<usize>>,
+        lookups: std::cell::RefCell<Vec<i64>>,
+    }
+
+    impl DirectSource for Direct {
+        async fn peer(&self, id: PeerId) -> ta_telegram::Result<Option<PeerRef>> {
+            Ok(Some(id.to_ambient_ref()))
+        }
+
+        async fn peer_dialogs(
+            &self,
+            peers: &[PeerRef],
+        ) -> ta_telegram::Result<e::messages::PeerDialogs> {
+            self.batches.borrow_mut().push(peers.len());
+            let ids: Vec<i64> = peers
+                .iter()
+                .filter_map(|p| p.id.bot_api_dialog_id())
+                .collect();
+            if let Some(&(code, name)) = ids.iter().find_map(|id| self.bad.get(id)) {
+                return Err(ta_telegram::Error::Rpc {
+                    code,
+                    name: name.into(),
+                    value: None,
+                });
+            }
+            if ids.iter().any(|id| self.flood.contains(id)) {
+                return Err(ta_telegram::Error::Flood {
+                    seconds: 5,
+                    premium: false,
+                });
+            }
+            let shown: Vec<i64> = ids
+                .into_iter()
+                .filter(|id| !self.hidden.contains(id))
+                .map(|id| -id)
+                .collect();
+            Ok(t::messages::PeerDialogs {
+                dialogs: shown.iter().copied().map(dialog).collect(),
+                messages: vec![],
+                chats: shown.iter().copied().map(chat).collect(),
+                users: vec![],
+                state: t::updates::State {
+                    pts: 0,
+                    qts: 0,
+                    date: 0,
+                    seq: 0,
+                    unread_count: 0,
+                }
+                .into(),
+            }
+            .into())
+        }
+
+        async fn hidden_chat(&self, peer: PeerRef) -> ta_telegram::Result<Option<Dialog>> {
+            let id = peer.id.bot_api_dialog_id().unwrap();
+            self.lookups.borrow_mut().push(id);
+            Ok(self.hidden.contains(&id).then(|| group(-id)))
+        }
+    }
+
+    #[tokio::test]
+    async fn one_bad_peer_costs_only_itself_and_a_hidden_group_still_resolves() {
+        let source = Direct {
+            bad: HashMap::from([
+                (-2, (400, "PEER_ID_INVALID")),
+                (-3, (406, "CHANNEL_PRIVATE")),
+            ]),
+            hidden: Ids::from([-4]),
+            ..Default::default()
+        };
+        let mut catalog = Catalog::default();
+        direct(&source, &mut catalog, &Ids::from([-1, -2, -3, -4]))
+            .await
+            .unwrap();
+        let found: Ids = catalog.peers.keys().copied().collect();
+        assert_eq!(found, Ids::from([-1, -4]));
+        // The failed batch of 4 is retried one peer at a time.
+        assert_eq!(source.batches.take(), [4, 1, 1, 1, 1]);
+        // Only the accessible peer missing from the dialogs gets a full lookup.
+        assert_eq!(source.lookups.take(), [-4]);
+    }
+
+    #[tokio::test]
+    async fn flood_and_server_errors_still_end_the_direct_lookup() {
+        for source in [
+            Direct {
+                flood: Ids::from([-2]),
+                ..Default::default()
+            },
+            Direct {
+                bad: HashMap::from([(-2, (500, "INTERNAL"))]),
+                ..Default::default()
+            },
+        ] {
+            let mut catalog = Catalog::default();
+            assert!(
+                direct(&source, &mut catalog, &Ids::from([-1, -2]))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_error_with_a_peer_error_code_ends_the_direct_lookup() {
+        for (code, name) in [
+            (406, "AUTH_KEY_DUPLICATED"),
+            (400, "USER_DEACTIVATED_BAN"),
+            (403, "SESSION_REVOKED"),
+        ] {
+            let source = Direct {
+                bad: HashMap::from([(-2, (code, name))]),
+                ..Default::default()
+            };
+            let mut catalog = Catalog::default();
+            let result = direct(&source, &mut catalog, &Ids::from([-1, -2])).await;
+            assert!(result.is_err(), "{name} must end the lookup");
+            // The whole batch fails once and is not split per peer.
+            assert_eq!(source.batches.take(), [2], "{name}");
+        }
+    }
+
     #[derive(Default)]
     struct Script {
         pages: std::cell::RefCell<std::collections::VecDeque<ta_telegram::Result<ScanPage>>>,
@@ -961,21 +1191,23 @@ mod tests {
             value: None,
         };
         let mut calls = vec![];
-        let found = split(&[1, 2, 3], async |c: &[i32]| {
+        let (found, failed) = split(&[1, 2, 3], |c: &[i32]| {
             calls.push(c.to_vec());
-            if c.contains(&2) {
+            let r = if c.contains(&2) {
                 Err(private())
             } else {
                 Ok(c[0])
-            }
+            };
+            async move { r }
         })
         .await
         .unwrap();
         assert_eq!(found, [1, 3]);
+        assert_eq!(failed, [&2]);
         assert_eq!(calls, [vec![1, 2, 3], vec![1], vec![2], vec![3]]);
         // Any other failure still stops discovery.
-        let stopped = split(&[1, 2], async |_: &[i32]| -> ta_telegram::Result<i32> {
-            Err(ta_telegram::Error::Disconnected)
+        let stopped = split(&[1, 2], |_: &[i32]| async {
+            ta_telegram::Result::<i32>::Err(ta_telegram::Error::Disconnected)
         })
         .await;
         assert!(matches!(stopped, Err(ta_telegram::Error::Disconnected)));

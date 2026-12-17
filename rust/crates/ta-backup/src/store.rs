@@ -69,6 +69,7 @@ macro_rules! rows {
 
 struct CurrentMedia {
     id: String,
+    path: Option<String>,
     recorded: bool,
     downloaded: bool,
     kind: Option<String>,
@@ -347,18 +348,28 @@ impl Tx {
         chat: i64,
         message: i64,
     ) -> Result<Option<CurrentMedia>> {
-        type Row = (String, Option<String>, Option<String>, Option<String>, i32);
+        type Row = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i32,
+            Option<String>,
+        );
         let row:Option<Row> = rows!(self,fetch_optional,
-            "SELECT id,type,telegram_file_id,file_name,COALESCE(downloaded,0) FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
+            "SELECT id,type,telegram_file_id,file_name,COALESCE(downloaded,0),file_path FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
             ORDER BY downloaded DESC,id LIMIT 1",a,chat,message);
-        Ok(row.map(|(id, kind, file, name, downloaded)| CurrentMedia {
-            id,
-            kind,
-            downloaded: downloaded != 0,
-            recorded: file.as_ref().is_some_and(|f| !f.is_empty()),
-            file_id: ta_messages::stored_media_file_id(file.as_deref(), name.as_deref())
-                .map(str::to_owned),
-        }))
+        Ok(
+            row.map(|(id, kind, file, name, downloaded, path)| CurrentMedia {
+                id,
+                path,
+                kind,
+                downloaded: downloaded != 0,
+                recorded: file.as_ref().is_some_and(|f| !f.is_empty()),
+                file_id: ta_messages::stored_media_file_id(file.as_deref(), name.as_deref())
+                    .map(str::to_owned),
+            }),
+        )
     }
 
     pub(super) async fn save_media(
@@ -372,14 +383,35 @@ impl Tx {
             return Ok(());
         };
         let message = item.message.id;
-        let (file, missing, observed) = match &item.download {
-            Download::Stored(file) => (Some(file), None, 1_i32),
-            Download::Pending(path) => (None, path.as_ref().and_then(|p| p.still_missing()), 1),
-            Download::Deferred => (None, None, 0),
+        let current = self.current_media(a, chat, message).await?;
+        let (file, missing, observed, kept) = match &item.download {
+            Download::Stored(file) => (Some(file), None, 1_i32, false),
+            // A kept file stays as its row names it only while that row
+            // still names, as downloaded, the path this sweep inspected. A
+            // message deleted meanwhile is written again with the kept
+            // path. A row that changed meanwhile, by an edit or by the
+            // verifier clearing a lost file, keeps its newer state: nothing
+            // is certified over it.
+            Download::Kept(file, stored) => match &current {
+                None => (Some(file), None, 1, false),
+                Some(row) if row.downloaded && row.path.as_deref() == Some(stored) => {
+                    (Some(file), None, 1, true)
+                }
+                Some(_) => (None, None, 1, false),
+            },
+            Download::Pending(path) => (
+                None,
+                path.as_ref().and_then(|p| p.still_missing()),
+                1,
+                false,
+            ),
+            Download::Deferred => (None, None, 0, false),
+            // The row stays exactly as it is.
+            Download::Untouched => return Ok(()),
         };
         let file_id = media.file_id.map(|id| id.to_string());
         let kind = media.kind;
-        let id = match self.current_media(a, chat, message).await? {
+        let id = match current {
             Some(row)
                 if row.recorded && file_id.as_ref().is_none_or(|id| row.conflicts(kind, id)) =>
             {
@@ -433,7 +465,11 @@ impl Tx {
                 }
             }
         };
-        let path = file
+        // A kept file stays as its row names it: path, name and the
+        // download date are not rewritten. Its hash is the one just verified,
+        // so a hash recorded for a shorter file is corrected.
+        let written = file.filter(|_| !kept);
+        let path = written
             .map(|f| f.path.to_str().ok_or(Error::Storage))
             .transpose()?;
         // Initial capture does not spend a pending-pass attempt. A failed
@@ -463,9 +499,9 @@ impl Tx {
             WHERE media.chat_id=excluded.chat_id AND media.message_id=excluded.message_id
             AND (media.telegram_file_id=excluded.telegram_file_id OR NULLIF(media.telegram_file_id,'') IS NULL
                  OR (media.type='webpage' AND excluded.type='webpage'))",
-            a,id,chat,message,kind,path,file.map(|f|f.name.as_str()).or(media.name.as_deref()),
+            a,id,chat,message,kind,path,written.map(|f|f.name.as_str()).or(media.name.as_deref().filter(|_|!kept)),
             file.map(|f|f.size).or(media.size),&media.mime,file.map(|f|&f.hash),i32::from(file.is_some()),
-            file.map(|_|Stamp(now)),Stamp(now),file_id,media.width,media.height,media.duration,media.skip_reason,missing,observed);
+            written.map(|_|Stamp(now)),Stamp(now),file_id,media.width,media.height,media.duration,media.skip_reason,missing,observed);
         if affected != 1 {
             return Err(Error::Database);
         }
@@ -647,10 +683,13 @@ impl Tx {
         let Some((old, date, edited, hidden, stored)) = row else {
             return Ok(Edit::Missing);
         };
-        let mut previous: Value = match stored {
-            Some(s) => serde_json::from_str(&s).map_err(|_| Error::Invalid)?,
-            None => json!({}),
+        // An empty raw_data holds nothing. A stored value that is not an
+        // object is kept as it is: the edit merges nothing into it.
+        let mut previous: Value = match stored.as_deref() {
+            None | Some("") => json!({}),
+            Some(s) => serde_json::from_str(s).map_err(|_| Error::Invalid)?,
         };
+        let mergeable = previous.is_object();
         let live = matches!(origin, Origin::Live);
         let backup = matches!(origin, Origin::Backup);
         let fields = item.metadata.as_ref();
@@ -734,11 +773,12 @@ impl Tx {
             .await?;
         }
         let before = previous.clone();
-        if fields.is_some() {
+        if fields.is_some() && mergeable {
             self.merge_payloads(a, chat, m.id, receipt, &mut previous, raw)
                 .await?;
         }
-        let values = previous.as_object_mut().ok_or(Error::Invalid)?;
+        let mut unmerged = serde_json::Map::new();
+        let values = previous.as_object_mut().unwrap_or(&mut unmerged);
         if apply {
             values.insert("entities".into(), raw["entities"].clone());
             if let Some(tree) = raw.get("rich_message") {
@@ -1109,20 +1149,49 @@ impl Archive {
 
     // Only restore the path of the same confirmed file. A replacement
     // must never put its bytes behind the previous version's links.
+    // An older release recorded cut downloads as complete, with the short
+    // file's size and hash. That hash cannot judge the whole file, so it is
+    // dropped when the recorded size differs from Telegram's. The link step
+    // then completes the old file only if it is a prefix of the new one.
     pub(super) async fn prior_file(
         &self,
         chat: i64,
         message: i64,
         file: i64,
-    ) -> Result<Option<(String, Option<String>)>> {
+        size: u64,
+    ) -> Result<Option<Prior>> {
+        type Row = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            i32,
+        );
         let mut tx = Tx::begin(&self.db).await?;
-        let row: Option<(Option<String>, Option<String>, Option<String>)> = rows!(&mut tx, fetch_optional,
-            "SELECT telegram_file_id,file_path,content_hash FROM media
+        let row: Option<Row> = rows!(&mut tx, fetch_optional,
+            "SELECT telegram_file_id,file_name,file_path,content_hash,file_size,COALESCE(downloaded,0) FROM media
              WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 ORDER BY downloaded DESC,id LIMIT 1",
             self.account,chat,message);
         tx.commit().await?;
-        Ok(match row {
-            Some((Some(id), Some(path), hash)) if id == file.to_string() => Some((path, hash)),
+        let Some((id, name, Some(path), hash, recorded, downloaded)) = row else {
+            return Ok(None);
+        };
+        let whole = recorded.and_then(|r| u64::try_from(r).ok()) == Some(size);
+        let hash = hash.filter(|_| whole);
+        let file = file.to_string();
+        Ok(match id.filter(|id| !id.is_empty()) {
+            Some(id) if id == file => Some(Prior::Recorded(path, hash)),
+            // A row from before file IDs were recorded holds this file only
+            // when the ID in its file name says so. As in 9.x, that guess
+            // never certifies a row otherwise (db/adapter.py:6138-6142).
+            None if downloaded != 0 => Some(
+                if ta_messages::stored_media_file_id(None, name.as_deref()) == Some(file.as_str()) {
+                    Prior::Legacy(path, hash)
+                } else {
+                    Prior::Unproven(path)
+                },
+            ),
             _ => None,
         })
     }
@@ -1183,4 +1252,15 @@ impl Archive {
         t.meta("stats_calculated_at", &iso(now)).await?;
         t.commit().await
     }
+}
+
+/// What a message's stored media row says about the current file.
+pub(super) enum Prior {
+    /// The row records this file's ID.
+    Recorded(String, Option<String>),
+    /// A row from before file IDs were recorded, named for this file.
+    Legacy(String, Option<String>),
+    /// A downloaded row from before file IDs, not proven to be this file,
+    /// with its stored path.
+    Unproven(String),
 }
