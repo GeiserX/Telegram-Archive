@@ -65,7 +65,7 @@ fn is_video_name(name: &str) -> bool {
 /// The viewer's cache file stem for a media file name.
 fn poster_key(name: &str) -> String {
     if name.len() > 250 {
-        format!("{:x}", Sha256::digest(name.as_bytes()))
+        hex::encode(Sha256::digest(name.as_bytes()))
     } else {
         name.into()
     }
@@ -77,10 +77,7 @@ pub fn thumbnail_cache_dir(root: &Path, configured: Option<&Path>) -> PathBuf {
     configured
         .map(|base| {
             let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-            let scope = format!(
-                "{:x}",
-                Sha256::digest(canonical.as_os_str().as_encoded_bytes())
-            );
+            let scope = hex::encode(Sha256::digest(canonical.as_os_str().as_encoded_bytes()));
             base.join(scope)
         })
         .unwrap_or_else(|| root.join(".thumbs"))
@@ -942,7 +939,7 @@ mod tests {
         let (root, file, media) = archive(base.path(), &name);
         let mut source = ArchiveMedia::new(&root, None, |_: &Path| Some(POSTER.to_vec()));
         source.poster(&media, &file, true).unwrap();
-        let key = format!("{:x}", Sha256::digest(name.as_bytes()));
+        let key = hex::encode(Sha256::digest(name.as_bytes()));
         assert!(root.join(format!(".thumbs/320/-7/{key}.webp")).is_file());
     }
 
@@ -1083,10 +1080,7 @@ mod tests {
         let (root, file, media) = archive(base.path(), "clip.mp4");
         let cache = base.path().join("shared-cache");
         let canonical = root.canonicalize().unwrap();
-        let scope = format!(
-            "{:x}",
-            Sha256::digest(canonical.as_os_str().as_encoded_bytes())
-        );
+        let scope = hex::encode(Sha256::digest(canonical.as_os_str().as_encoded_bytes()));
         let warmed = cache.join(&scope).join("320/-7/clip.mp4.webp");
         fs::create_dir_all(warmed.parent().unwrap()).unwrap();
         fs::write(&warmed, POSTER).unwrap();
@@ -1110,10 +1104,7 @@ mod tests {
         let (root, file, media) = archive(base.path(), "clip.mp4");
         let default_thumbs = root.join(".thumbs");
         let canonical = root.canonicalize().unwrap();
-        let scope = format!(
-            "{:x}",
-            Sha256::digest(canonical.as_os_str().as_encoded_bytes())
-        );
+        let scope = hex::encode(Sha256::digest(canonical.as_os_str().as_encoded_bytes()));
         let warmed = default_thumbs.join(&scope).join("320/-7/clip.mp4.webp");
         fs::create_dir_all(warmed.parent().unwrap()).unwrap();
         fs::write(&warmed, POSTER).unwrap();
