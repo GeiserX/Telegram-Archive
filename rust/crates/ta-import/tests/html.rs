@@ -602,23 +602,20 @@ fn every_page_after_a_gap_is_read_and_the_gap_holds_the_cursor() {
 /// pushMessage (1374-1393): a message that starts a group carries the
 /// userpic and a from_name line. A joined one has neither.
 fn desktop(id: i64, sender: Option<&str>, inner: &str) -> String {
-    let (class, head) = match sender {
+    let date = format!(
+        r#"<div class="pull_right date details" title="15.01.2024 10:00:0{id} UTC+02:00">10:00</div>"#
+    );
+    let (class, userpic, name) = match sender {
         Some(name) => (
             "message default clearfix",
-            format!(
-                r#"<div class="pull_left userpic_wrap"><div class="userpic userpic1" style="width: 42px; height: 42px"><div class="initials" style="line-height: 42px">A</div></div></div>"#
-            ) + &format!(
-                r#"<div class="body"><div class="pull_right date details" title="15.01.2024 10:00:0{id} UTC+02:00">10:00</div><div class="from_name">{name}</div>"#
-            ),
+            r#"<div class="pull_left userpic_wrap"><div class="userpic userpic1" style="width: 42px; height: 42px"><div class="initials" style="line-height: 42px">A</div></div></div>"#,
+            format!(r#"<div class="from_name">{name}</div>"#),
         ),
-        None => (
-            "message default clearfix joined",
-            format!(
-                r#"<div class="body"><div class="pull_right date details" title="15.01.2024 10:00:0{id} UTC+02:00">10:00</div>"#
-            ),
-        ),
+        None => ("message default clearfix joined", "", String::new()),
     };
-    format!(r#"<div class="{class}" id="message{id}">{head}{inner}</div></div>"#)
+    format!(
+        r#"<div class="{class}" id="message{id}">{userpic}<div class="body">{date}{name}{inner}</div></div>"#
+    )
 }
 
 /// pushGenericMedia (1574-1622).

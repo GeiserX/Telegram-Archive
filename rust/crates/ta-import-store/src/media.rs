@@ -28,7 +28,20 @@ pub(super) async fn load(tx: &mut Tx, key: ChatKey, message_id: i64) -> Sql<Vec<
     found
         .into_iter()
         .map(
-            |(id, kind, name, path, size, mime_type, width, height, duration, downloaded, date, hash)| {
+            |(
+                id,
+                kind,
+                name,
+                path,
+                size,
+                mime_type,
+                width,
+                height,
+                duration,
+                downloaded,
+                date,
+                hash,
+            )| {
                 Ok(Media {
                     id,
                     message_id,

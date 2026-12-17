@@ -486,7 +486,11 @@ fn launcher_migration_runs_only_before_commands_that_write() {
         f.handler.migrate_fails = true;
         let args = input.split_whitespace().collect::<Vec<_>>();
         let (code, _, err) = f.capture(BIN, &args);
-        let migrated = f.handler.calls.first().is_some_and(|c| c.starts_with("migrate"));
+        let migrated = f
+            .handler
+            .calls
+            .first()
+            .is_some_and(|c| c.starts_with("migrate"));
         assert_eq!(migrated, writes(input), "{input}: {:?}", f.handler.calls);
         if writes(input) {
             assert_eq!(code, 1, "{input}");
@@ -502,7 +506,8 @@ fn launcher_migration_runs_only_before_commands_that_write() {
 
 #[test]
 fn implicit_migration_requires_an_explicit_launcher_setting() {
-    let unmigrated = |f: &Fixture| f.handler.calls.len() == 1 && f.handler.calls[0].starts_with("gaps ");
+    let unmigrated =
+        |f: &Fixture| f.handler.calls.len() == 1 && f.handler.calls[0].starts_with("gaps ");
     for value in ["", "0", "true"] {
         let mut f = Fixture::new(&[LOGIN, &[("TA_CONTAINER_MIGRATE", value)]].concat());
         f.expect(BIN, &["fill-gaps"], 0);
@@ -523,7 +528,10 @@ fn implicit_migration_requires_an_explicit_launcher_setting() {
     let dir = container.root.path().join("chosen");
     container.expect(BIN, &["--data", dir.to_str().unwrap(), "fill-gaps"], 0);
     let db = dir.canonicalize().unwrap().join("backups/custom.db");
-    assert_eq!(container.handler.calls[0], format!("migrate {}", db.display()));
+    assert_eq!(
+        container.handler.calls[0],
+        format!("migrate {}", db.display())
+    );
     assert!(container.handler.calls[1].starts_with("gaps "));
 }
 
