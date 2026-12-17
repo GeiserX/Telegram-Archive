@@ -334,9 +334,11 @@ impl Pending {
         // there is any row. Never overwrite or delete an unowned file, even
         // when its contents match. Use a deterministic sibling for recovery.
         if unclaimed && interrupted_copy(&mut input, root, &self.row) {
+            // The prefix goes before the ID, where cutting the stem to the
+            // byte budget cannot remove it. The media row keeps its ID.
             let recovered = build_media_filename(
-                &self.row.id,
-                &format!("recovered_{}", self.row.file_name),
+                &format!("recovered_{}", self.row.id),
+                &self.row.file_name,
                 self.max,
             );
             self.row.file_path = format!("{}/{}", directory(key), recovered);

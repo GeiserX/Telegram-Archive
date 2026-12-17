@@ -399,6 +399,30 @@ fn unclaimed_truncated_copy_is_recovered_without_overwriting_the_old_path() {
     }
 }
 
+#[test]
+fn recovery_name_differs_when_the_stem_is_truncated() {
+    // The original name already starts like a recovery name, so cutting
+    // the stem to the byte budget must not give the original name back.
+    let long = format!("{}.bin", "recovered_import_4_1_".repeat(5));
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    write(
+        root,
+        vec![json!({"id":1,"date_unixtime":0,"file":"files/item.bin","file_name":long,"media_type":"video_file"})],
+    );
+    let path = media.join("4").join(build_media_filename("import_4_1", &long, 143));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"").unwrap();
+    let mut db = MemoryStore::default();
+    import(&mut db, root, &media, &Options::default()).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"");
+    let file = lookup(&mut db, key(), "1_video").unwrap().unwrap();
+    assert_eq!(file.id, "import_4_1");
+    assert_ne!(path, media.join(&file.file_path));
+    assert_eq!(fs::read(media.join(&file.file_path)).unwrap(), b"test");
+}
+
 #[cfg(unix)]
 #[test]
 fn retry_collects_only_abandoned_import_copies() {
