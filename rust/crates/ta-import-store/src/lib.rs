@@ -15,7 +15,7 @@ use ta_import::{Accounts, ChatKey, ChatPatch, Message, Names, Result, Storage, m
 pub use ta_import::{Options, Summary};
 use tokio::runtime::Handle;
 
-/// Run streaming JSON conversion and file I/O off the async executor. Individual
+/// Run JSON or HTML conversion and file I/O off the async executor. Individual
 /// checkpoints, batches, media rows and cursor advances commit independently.
 pub async fn import(
     db: &Database,
@@ -252,6 +252,27 @@ impl Storage for ImportStore {
         })
     }
 
+    fn replace_placeholder_title(
+        &mut self,
+        key: ChatKey,
+        placeholder: &str,
+        title: &str,
+    ) -> Result<()> {
+        self.write(async |tx| {
+            execute!(
+                tx,
+                "UPDATE chats SET title=$3,updated_at=$5
+                WHERE account_id=$1 AND id=$2 AND title=$4",
+                checked::<_, i32>(key.account_id)?,
+                key.chat_id,
+                title,
+                placeholder,
+                now()
+            );
+            Ok(())
+        })
+    }
+
     fn user_names(&mut self, id: i64) -> Result<Option<Names>> {
         self.read(async |tx| {
             let row: Option<Columns> = rows!(
@@ -292,7 +313,19 @@ impl Storage for ImportStore {
     }
 
     fn publish_media(&mut self, key: ChatKey, row: Media) -> Result<bool> {
-        self.write(async |tx| media::publish(tx, key, &row).await)
+        self.write(async |tx| media::publish(tx, key, &row, media::Write::Replacement, None).await)
+    }
+
+    fn refresh_media(&mut self, key: ChatKey, row: Media) -> Result<bool> {
+        self.write(async |tx| {
+            media::publish(tx, key, &row, media::Write::Metadata, Some(&row)).await
+        })
+    }
+
+    fn replace_media(&mut self, key: ChatKey, seen: &Media, row: Media) -> Result<bool> {
+        self.write(async |tx| {
+            media::publish(tx, key, &row, media::Write::Replacement, Some(seen)).await
+        })
     }
 
     fn advance_sync(&mut self, key: ChatKey, last_message_id: i64) -> Result<()> {

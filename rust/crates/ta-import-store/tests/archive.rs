@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 use ta_db::Database;
-use ta_import::{ChatKey, Error, Storage, media};
+use ta_import::{ChatKey, ChatPatch, Error, Storage, media};
 use ta_import_store::{
     ImportStore, Options, backfill_is_outgoing, ensure_account, import, reset_chat_sync_cursor,
 };
@@ -107,7 +107,7 @@ async fn exercise(url: &str) {
     assert_eq!(count, 2);
     let (marker,): (String,) = one!(
         db,
-        "SELECT value FROM metadata WHERE key='import_progress_account_2'"
+        "SELECT value FROM metadata WHERE key='import_progress_v10_account_2'"
     );
     let progress: Value = serde_json::from_str(&marker).unwrap();
     assert_eq!(progress["completed"], json!([4]));
@@ -129,7 +129,7 @@ async fn exercise(url: &str) {
     );
     let (marker,): (String,) = one!(
         db,
-        "SELECT value FROM metadata WHERE key='import_progress_account_2'"
+        "SELECT value FROM metadata WHERE key='import_progress_v10_account_2'"
     );
     assert!(marker.is_empty());
     let (chat_ref,): (String,) = one!(db, "SELECT ref FROM chats WHERE account_id=2 AND id=-5");
@@ -196,6 +196,10 @@ async fn exercise(url: &str) {
         serde_json::from_str::<Value>(&current.9).unwrap(),
         json!({"poll":{"id":3},"forward_from_name":"source","grouped_id":123})
     );
+    assert_eq!(
+        current.9,
+        r#"{"forward_from_name": "source", "grouped_id": 123, "poll": {"id": 3}}"#
+    );
     let (poll,): (String,) = one!(
         db,
         "SELECT raw_data FROM messages WHERE account_id=2 AND chat_id=-5 AND id=2"
@@ -258,6 +262,37 @@ async fn exercise(url: &str) {
         assert_eq!(loaded.mime_type.as_deref(), Some("test/data"));
         assert!(loaded.download_date.is_some());
         assert_eq!((loaded.height, loaded.duration), (Some(22), Some(8)));
+        // Backup reclassifies the row after the import verified it. The
+        // refresh must not write the verified type and path back.
+        let mut verified = loaded.clone();
+        verified.message_id = 4;
+        verified.id = "import_-5_4".into();
+        store.upsert_media(key, verified.clone()).unwrap();
+        let mut moved = verified.clone();
+        moved.kind = "document".into();
+        moved.file_path = "elsewhere/item.bin".into();
+        store.upsert_media(key, moved).unwrap();
+        assert!(!store.refresh_media(key, verified.clone()).unwrap());
+        let rows = store.media_rows(key, 4).unwrap();
+        assert_eq!(
+            (rows[0].kind.as_str(), rows[0].file_path.as_str()),
+            ("document", "elsewhere/item.bin")
+        );
+        // A repair requeues the verified row but keeps its type and path.
+        // The refresh must leave it pending for backup to fetch again.
+        let verified = rows[0].clone();
+        assert!(verified.downloaded);
+        store
+            .upsert_media(
+                key,
+                media::Media {
+                    downloaded: false,
+                    ..verified.clone()
+                },
+            )
+            .unwrap();
+        assert!(!store.refresh_media(key, verified).unwrap());
+        assert!(!store.media_rows(key, 4).unwrap()[0].downloaded);
         // Simulate another writer committing between preflight and publish.
         assert!(store.media_rows(key, 3).unwrap().is_empty());
         let mut competing = loaded.clone();
@@ -286,6 +321,146 @@ async fn exercise(url: &str) {
     );
     assert_eq!(retained, ("keep".into(), "opaque".into(), None));
 
+    // A verification repair commits a replacement at the same path after
+    // the import read the row. The refresh must not write the size and
+    // metadata the import verified onto the new file.
+    let key = ChatKey {
+        account_id: 2,
+        chat_id: -5,
+    };
+    let mut store = ImportStore::new(db.clone(), Handle::current());
+    let (mut store, seen) = tokio::task::spawn_blocking(move || {
+        let seen = store.media_rows(key, 1).unwrap().remove(0);
+        (store, seen)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (seen.file_size, seen.content_hash.as_deref()),
+        (9, Some("keep"))
+    );
+    run!(
+        db,
+        "UPDATE media SET file_size=12,content_hash='replaced' WHERE id='import_-5_1' AND account_id=2"
+    );
+    let mut stale = seen.clone();
+    stale.mime_type = Some("stale/type".into());
+    let (mut store, refreshed) = tokio::task::spawn_blocking(move || {
+        let refreshed = store.refresh_media(key, stale).unwrap();
+        (store, refreshed)
+    })
+    .await
+    .unwrap();
+    assert!(!refreshed);
+    let replaced: (i64, String, String) = one!(
+        db,
+        "SELECT file_size,content_hash,mime_type FROM media WHERE id='import_-5_1' AND account_id=2"
+    );
+    assert_eq!(replaced, (12, "replaced".into(), "test/data".into()));
+    // Same size, new bytes: the hash alone tells the versions apart.
+    run!(
+        db,
+        "UPDATE media SET file_size=9,content_hash='same size' WHERE id='import_-5_1' AND account_id=2"
+    );
+    let stale = seen.clone();
+    let (mut store, refreshed) = tokio::task::spawn_blocking(move || {
+        let refreshed = store.refresh_media(key, stale).unwrap();
+        (store, refreshed)
+    })
+    .await
+    .unwrap();
+    assert!(!refreshed);
+    // The version the import verified still refreshes.
+    run!(
+        db,
+        "UPDATE media SET content_hash='keep' WHERE id='import_-5_1' AND account_id=2"
+    );
+    let mut gone = seen.clone();
+    let (mut store, refreshed) = tokio::task::spawn_blocking(move || {
+        let refreshed = store.refresh_media(key, seen).unwrap();
+        (store, refreshed)
+    })
+    .await
+    .unwrap();
+    assert!(refreshed);
+    // Cleanup removed the verified row: the refresh must not recreate it.
+    run!(
+        db,
+        "DELETE FROM media WHERE id='import_-5_4' AND account_id=2"
+    );
+    gone.id = "import_-5_4".into();
+    gone.message_id = 4;
+    let refreshed = tokio::task::spawn_blocking(move || store.refresh_media(key, gone).unwrap())
+        .await
+        .unwrap();
+    assert!(!refreshed);
+    let (rows,): (i64,) = one!(
+        db,
+        "SELECT count(*) FROM media WHERE id='import_-5_4' AND account_id=2"
+    );
+    assert_eq!(rows, 0);
+
+    // New bytes over the row the import read as reusable replace it and
+    // drop its old hash. A row changed or removed since stays as it is.
+    let mut store = ImportStore::new(db.clone(), Handle::current());
+    let replaced = tokio::task::spawn_blocking(move || {
+        let seen = store.media_rows(key, 1).unwrap().remove(0);
+        let new = media::Media {
+            content_hash: None,
+            ..seen.clone()
+        };
+        let first = store.replace_media(key, &seen, new.clone()).unwrap();
+        let again = store.replace_media(key, &seen, new).unwrap();
+        let mut gone = seen;
+        gone.id = "import_-5_4".into();
+        gone.message_id = 4;
+        let removed = store.replace_media(key, &gone.clone(), gone).unwrap();
+        (first, again, removed)
+    })
+    .await
+    .unwrap();
+    assert_eq!(replaced, (true, false, false));
+    let (hash, rows): (Option<String>, i64) = one!(
+        db,
+        "SELECT (SELECT content_hash FROM media WHERE id='import_-5_1' AND account_id=2),
+            (SELECT count(*) FROM media WHERE id='import_-5_4' AND account_id=2)"
+    );
+    assert_eq!((hash, rows), (None, 0));
+    run!(
+        db,
+        "UPDATE media SET content_hash='keep' WHERE id='import_-5_1' AND account_id=2"
+    );
+
+    // A later HTML header replaces only the placeholder title, in one
+    // statement. A title another writer set first is kept.
+    let mut store = ImportStore::new(db.clone(), Handle::current());
+    let titles = tokio::task::spawn_blocking(move || {
+        let (placeholder, named) = (
+            ChatKey {
+                account_id: 2,
+                chat_id: -77,
+            },
+            ChatKey {
+                account_id: 2,
+                chat_id: -78,
+            },
+        );
+        for (key, name) in [(placeholder, "Unknown"), (named, "Renamed")] {
+            let patch = ChatPatch {
+                title: Some(name.into()),
+                ..Default::default()
+            };
+            store.upsert_chat(key, patch).unwrap();
+            store
+                .replace_placeholder_title(key, "Unknown", "Room")
+                .unwrap();
+        }
+        [placeholder, named].map(|key| store.chat_names(key).unwrap().unwrap().title)
+    })
+    .await
+    .unwrap();
+    assert_eq!(titles, [Some("Room".into()), Some("Renamed".into())]);
+
     // A rejected version rolls back even earlier writes in the same batch.
     run!(
         db,
@@ -313,7 +488,7 @@ async fn exercise(url: &str) {
     assert_eq!(count, 4);
     let (marker,): (String,) = one!(
         db,
-        "SELECT value FROM metadata WHERE key='import_progress_account_2'"
+        "SELECT value FROM metadata WHERE key='import_progress_v10_account_2'"
     );
     assert_eq!(
         serde_json::from_str::<Value>(&marker).unwrap()["started"],
