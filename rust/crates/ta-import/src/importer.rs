@@ -15,6 +15,9 @@ use crate::{
 
 pub const BATCH_SIZE: usize = 500;
 
+/// The name of an HTML chat whose pages have no header, as in 9.x.
+const UNKNOWN: &str = "Unknown";
+
 #[derive(Debug, Clone)]
 pub struct Options {
     pub account_id: i64,
@@ -470,6 +473,12 @@ fn import_html(
     // Rejected rows for gaps before the first readable page wait here.
     let mut waiting = Vec::new();
     let mut chat = None;
+    // This import created the chat before any page header named it.
+    let mut unnamed = false;
+    let key = ChatKey {
+        account_id: options.account_id,
+        chat_id: options.chat_id_override.unwrap_or_default(),
+    };
     let mut linked = 0;
     let mut next: u64 = 1;
     let gap = serde_json::json!({"id": null});
@@ -496,7 +505,10 @@ fn import_html(
                     .filter_map(|link| page_number(link))
                     .fold(linked, u64::max);
                 if chat.is_none() {
-                    meta.name = Some(parser.title.clone());
+                    unnamed = !options.dry_run
+                        && parser.title.is_none()
+                        && run.db.chat_names(key)?.is_none();
+                    meta.name = Some(parser.title.clone().unwrap_or_else(|| UNKNOWN.into()));
                     chat = Some(run.begin(meta.clone())?.ok_or(Error::MissingId)?);
                 }
             }
@@ -523,7 +535,22 @@ fn import_html(
         warnings.push(format!("{} is missing from the export", page_name(next)));
         run.message(&mut chat, gap)?;
     }
-    meta.name = Some(parser.title);
+    // A later header names a chat this import created with the fallback,
+    // unless another writer named it since.
+    if unnamed
+        && let Some(title) = &parser.title
+        && run
+            .db
+            .chat_names(key)?
+            .is_some_and(|names| names.title.as_deref() == Some(UNKNOWN))
+    {
+        let patch = ChatPatch {
+            title: Some(title.clone()),
+            ..Default::default()
+        };
+        run.db.upsert_chat(key, patch)?;
+    }
+    meta.name = Some(parser.title.unwrap_or_else(|| UNKNOWN.into()));
     run.end(chat, meta)?;
     run.summary.warnings = warnings;
     Ok(run.summary)

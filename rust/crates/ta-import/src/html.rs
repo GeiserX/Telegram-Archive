@@ -18,22 +18,14 @@ macro_rules! selector {
 
 /// Reads Desktop pages one at a time, in page order. Only the chat title
 /// and what the next message inherits carry from one page to the next.
+#[derive(Default)]
 pub(crate) struct Parser {
-    pub title: String,
+    /// The first page header's title. None until a page names the chat.
+    pub title: Option<String>,
     // Desktop writes a sender (and a forward origin) only when it changes,
     // so a joined message inherits them from the message before it.
     sender: String,
     origin: Option<String>,
-}
-
-impl Default for Parser {
-    fn default() -> Self {
-        Self {
-            title: "Unknown".into(),
-            sender: String::new(),
-            origin: None,
-        }
-    }
 }
 
 impl Parser {
@@ -54,13 +46,14 @@ impl Parser {
         {
             return None;
         }
-        if self.title == "Unknown"
+        if self.title.is_none()
             && let Some(header) = doc
                 .select(selector!(".page_header .text.bold"))
                 .next()
                 .or_else(|| doc.select(selector!(".page_header .content .text")).next())
         {
-            self.title = stripped(header);
+            // 9.x keeps looking past a header that reads "Unknown".
+            self.title = Some(stripped(header)).filter(|title| title != "Unknown");
         }
         let links = doc
             .select(selector!("a.pagination[href]"))
@@ -511,7 +504,7 @@ mod tests {
                 rows.extend(records);
             }
         }
-        Ok((parser.title, rows))
+        Ok((parser.title.unwrap_or_else(|| "Unknown".into()), rows))
     }
 
     fn one(body: &str) -> Value {

@@ -1121,3 +1121,30 @@ fn a_forward_without_its_own_date_is_rejected() {
     assert!(db.messages.get(&KEY).is_none_or(|rows| rows.is_empty()));
     assert!(db.sync.is_empty());
 }
+
+#[test]
+fn a_title_on_a_later_page_names_a_chat_this_import_created() {
+    let room = r#"<div class="page_header"><div class="text bold">Room</div></div>"#;
+    for existing in [None, Some("Kept")] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("messages.html"), desktop(1, Some("Ada"), "")).unwrap();
+        fs::write(
+            root.join("messages2.html"),
+            format!("{room}{}", desktop(2, None, "")),
+        )
+        .unwrap();
+        let mut db = MemoryStore::default();
+        if let Some(name) = existing {
+            let patch = ChatPatch {
+                title: Some(name.into()),
+                ..Default::default()
+            };
+            db.upsert_chat(KEY, patch).unwrap();
+        }
+        let summary = import(&mut db, root, root, &options()).unwrap();
+        assert_eq!(summary.details[0].chat_name.as_deref(), Some("Room"));
+        let title = db.chats[&KEY].1.title.clone();
+        assert_eq!(title.as_deref(), Some(existing.unwrap_or("Room")));
+    }
+}
