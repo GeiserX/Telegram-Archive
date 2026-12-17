@@ -1084,6 +1084,32 @@ async fn replacement_preserves_history_and_survives_a_short_download() {
     assert_eq!(current, ("44_7_document_v2".into(), "62".into(), 1, 2));
 }
 
+// As in 9.x, a document declared as 0 bytes is stored as an empty file and
+// marked downloaded. There is nothing to transfer, so the client is not asked.
+#[tokio::test]
+async fn a_document_declared_as_empty_is_stored_without_a_transfer() {
+    let (_, pool, dir, a) = setup().await;
+    let mut m = message(7);
+    m.document = Some(Document {
+        id: 99,
+        name: "empty.txt".into(),
+        size: 0,
+        mime_type: "text/plain".into(),
+    });
+    let mut client = Transport::new(vec![m]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(client.transfers, 0);
+    let (downloaded, path): (i64, String) =
+        sqlx::query_as("SELECT downloaded,file_path FROM media WHERE message_id=7")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(downloaded, 1);
+    assert_eq!(std::fs::metadata(dir.path().join(path)).unwrap().len(), 0);
+}
+
 #[tokio::test]
 async fn rejected_media_version_leaves_the_original_intact() {
     let (_, pool, _dir, a) = setup().await;

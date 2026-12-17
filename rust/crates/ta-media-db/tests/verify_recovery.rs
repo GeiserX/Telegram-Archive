@@ -290,6 +290,49 @@ async fn single_row_repair_requeues_a_pending_row_at_the_retry_cap() {
     );
 }
 
+// As 9.x does, an empty file is suspect even for a document declared
+// empty, and so is fetched again. A zero-byte fetch completes such a row,
+// whether its empty file was still there or gone.
+#[tokio::test]
+async fn verification_accepts_a_zero_byte_fetch_of_a_document_declared_empty() {
+    let f = Fixture::new().await;
+    let pass = || {
+        verify_media(&f.db, f.root(), 1, Default::default(), |_, _, _| {
+            Fetch::Complete
+        })
+    };
+    // Gone, with no other copy to restore it from.
+    f.sql(
+        "INSERT INTO media(account_id,id,message_id,chat_id,file_path,file_size,downloaded) VALUES
+        (1,'gone',1,8,'8/g',0,1);",
+    )
+    .await;
+    f.set_hash("gone", &digest(b"")).await;
+    let report = pass().await.unwrap();
+    assert_eq!(
+        (report.missing, report.redownloaded, report.failed),
+        (1, 1, 0),
+        "{report:?}"
+    );
+    // Still there, and empty.
+    f.sql("UPDATE media SET id='kept', file_path='8/k' WHERE id='gone';")
+        .await;
+    fs::rename(f.root().join("8/g"), f.root().join("8/k")).unwrap();
+    let report = pass().await.unwrap();
+    assert_eq!(
+        (report.corrupted, report.redownloaded, report.failed),
+        (1, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(fs::read(f.root().join("8/k")).unwrap(), b"");
+    assert!(!f.root().join("8/k.verify-bak").exists());
+    assert_eq!(
+        f.count("SELECT COUNT(*) FROM media WHERE downloaded = 1 AND file_size = 0 AND content_hash IS NOT NULL")
+            .await,
+        1
+    );
+}
+
 // A stored empty-file digest records damage, not the attachment. With the
 // file gone the size rule decides, as it does while the empty file exists.
 #[tokio::test]
