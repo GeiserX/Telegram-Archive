@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::{Archive, Client, Document, Error, Prepared, Result};
+use crate::{Archive, Client, Document, Error, Prepared, Result, store::Prior};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -14,6 +14,13 @@ pub(super) enum Download {
     Deferred,
     Pending(Option<Missing>),
     Stored(FileRecord),
+    // The file of a row from before file IDs were recorded, kept as the
+    // row names it, with the stored path this sweep inspected.
+    Kept(FileRecord, String),
+    // A downloaded row from before file IDs were recorded whose name does
+    // not prove it holds this file, while that file is there and whole. It
+    // stays exactly as it is, as in 9.x.
+    Untouched,
 }
 
 pub(super) struct Missing {
@@ -174,12 +181,42 @@ fn inspect(path: &Path, base: &Path, expected: u64) -> Result<Option<(String, i6
     )))
 }
 
+/// A downloaded row whose name does not prove it holds this file, as in
+/// 9.x: the file stays as it is while it is there and whole, or while the
+/// media root is not visibly there. `None` leaves the row untouched.
+/// Otherwise this file downloads into its own place, never over the old
+/// file, with the evidence that the old file is gone when it is.
+fn unproven(root: &Path, stored: &str, size: u64) -> Result<Option<Option<Missing>>> {
+    let Some(root) = ta_media::integrity::visible_media_root(root) else {
+        return Ok(None);
+    };
+    let Some(old) = ta_media::layout::resolve_stored_media_path(&root, Path::new(stored)) else {
+        return Ok(Some(None));
+    };
+    let gone = Missing {
+        stored: stored.to_owned(),
+        path: old.clone(),
+    };
+    // Follow a link: a target that cannot be resolved, also under a missing
+    // _shared folder, is a file that is gone. The old target is never touched.
+    match old.metadata() {
+        Ok(m) => Ok((m.is_file() && m.len() < size).then_some(None)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(
+            ta_media::integrity::missing_under_root(&old, &root).then_some(gone),
+        )),
+        Err(e) => Err(e.into()),
+    }
+}
+
 // Inspect the entry itself. A shared pointer whose own backing store is
 // offline is not a missing entry, even if following it returns NotFound.
 fn missing_target(path: &Path, shared: &Path) -> Result<Option<PathBuf>> {
     let Ok(link) = fs::read_link(path) else {
         return Ok(None);
     };
+    // A link into _shared is restored even when the whole folder is gone,
+    // whatever DEDUPLICATE_MEDIA says for new files.
+    directory(shared)?;
     let target = path.parent().ok_or(Error::Storage)?.join(link);
     let parent = target.parent().ok_or(Error::Storage)?;
     let folder = match parent.canonicalize() {
@@ -211,23 +248,56 @@ fn missing_target(path: &Path, shared: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
+// Older downloads can stop with a short file at the chat path, or with a
+// chat link to a short shared file. Only complete that file if the verified
+// file starts with every byte of it, so every link to it heals. The
+// publisher rechecks under its lock.
+fn short_file(path: &Path, shared: &Path) -> Option<PathBuf> {
+    match path.symlink_metadata() {
+        Ok(entry) if entry.is_file() => Some(path.to_owned()),
+        Ok(entry) if entry.is_symlink() => path
+            .canonicalize()
+            .ok()
+            .filter(|old| old.starts_with(shared) && old.is_file()),
+        _ => None,
+    }
+}
+
+fn complete(old: &Path, verified: &Path) -> Result<()> {
+    let size = verified.metadata()?.len();
+    if old.metadata()?.len() >= size {
+        return Err(Error::Storage);
+    }
+    ta_media::atomic::replace_prefix(old, verified, size)?;
+    Ok(())
+}
+
+// Another writer can publish the same verified bytes first. Its file is
+// accepted; a file with any other bytes is not.
+fn identical(path: &Path, verified: &Path) -> bool {
+    let size = |p: &Path| p.metadata().ok().filter(|m| m.is_file()).map(|m| m.len());
+    let hash = ta_media::atomic::compute_file_hash;
+    size(path).is_some_and(|n| size(verified) == Some(n))
+        && matches!((hash(path), hash(verified)), (Ok(a), Ok(b)) if a == b)
+}
+
 fn link(path: &Path, shared: &Path, target: &Path) -> Result<()> {
+    place_link(path, shared, target).or_else(|e| {
+        if identical(path, target) {
+            Ok(())
+        } else {
+            Err(e)
+        }
+    })
+}
+
+fn place_link(path: &Path, shared: &Path, target: &Path) -> Result<()> {
     if path.canonicalize().is_ok_and(|p| p == target) {
         return Ok(());
     }
     let suffix = target.strip_prefix(shared).map_err(|_| Error::Storage)?;
-    // Older direct downloads can stop with a regular file already at the
-    // chat path. Only complete it if the verified blob starts with every
-    // byte of that file. The shared publisher rechecks under its lock.
-    if let Ok(entry) = path.symlink_metadata()
-        && entry.is_file()
-    {
-        let size = target.metadata()?.len();
-        if entry.len() >= size {
-            return Err(Error::Storage);
-        }
-        ta_media::atomic::replace_prefix(path, target, size)?;
-        return Ok(());
+    if let Some(old) = short_file(path, shared) {
+        return complete(&old, target);
     }
     let relative = Path::new("../_shared").join(suffix);
     // Restore the old name without touching any chat's link. Other chats
@@ -338,6 +408,8 @@ struct Destination {
     name: String,
     shared: PathBuf,
     expected_hash: Option<String>,
+    adopted: bool,
+    deduplicate: bool,
 }
 
 impl Destination {
@@ -346,15 +418,19 @@ impl Destination {
         chat: i64,
         name: String,
         prior: Option<(String, Option<String>)>,
+        deduplicate: bool,
     ) -> Result<(Self, Option<Missing>)> {
         directory(root)?;
         let root = root.canonicalize()?;
         let folder = root.join(chat.to_string());
         let shared = root.join("_shared");
-        directory(&shared)?;
+        if deduplicate {
+            directory(&shared)?;
+        }
         let mut path = folder.join(&name);
         let mut missing = None;
         let mut expected_hash = None;
+        let mut adopted = false;
         if let Some((stored, hash)) = prior {
             expected_hash = hash.filter(|h| !h.is_empty());
             let old = root.join(&stored);
@@ -376,6 +452,7 @@ impl Destination {
                             });
                         }
                         path = old;
+                        adopted = true;
                     }
                     Err(e) => return Err(e.into()),
                 }
@@ -393,26 +470,45 @@ impl Destination {
                 name,
                 shared,
                 expected_hash,
+                adopted,
+                deduplicate,
             },
             missing,
         ))
+    }
+
+    // Stage next to the final file, so publishing it never copies.
+    fn staging(&self) -> Result<&Path> {
+        if self.deduplicate {
+            Ok(&self.shared)
+        } else {
+            self.path.parent().ok_or(Error::Storage)
+        }
     }
 
     fn accepts(&self, hash: &str) -> bool {
         self.expected_hash.as_deref().is_none_or(|h| h == hash)
     }
 
-    fn existing(&self, size: u64) -> Result<Option<FileRecord>> {
+    fn whole(&self, size: u64) -> Result<Option<FileRecord>> {
         let root = self.shared.parent().ok_or(Error::Storage)?;
-        if let Some((hash, size)) = inspect(&self.path, root, size)?
-            && self.accepts(&hash)
-        {
-            return Ok(Some(FileRecord {
+        Ok(inspect(&self.path, root, size)?
+            .filter(|(hash, _)| self.accepts(hash))
+            .map(|(hash, size)| FileRecord {
                 path: self.path.clone(),
                 name: self.name.clone(),
                 size,
                 hash,
-            }));
+            }))
+    }
+
+    fn existing(&self, size: u64) -> Result<Option<FileRecord>> {
+        if let Some(file) = self.whole(size)? {
+            return Ok(Some(file));
+        }
+        // Without deduplication a file is only ever at its chat path.
+        if !self.deduplicate {
+            return Ok(None);
         }
         let mut folders = Vec::new();
         for entry in fs::read_dir(&self.shared)? {
@@ -447,6 +543,39 @@ impl Destination {
         hash: String,
         duplicate: Option<String>,
     ) -> Result<FileRecord> {
+        // DEDUPLICATE_MEDIA=false keeps each file at its chat path, with no
+        // shared copy, as 9.x writes it.
+        if !self.deduplicate {
+            let placed = (|| -> Result<()> {
+                match short_file(&self.path, &self.shared) {
+                    Some(old) => complete(&old, &stage.path())?,
+                    // A link from before, whose _shared file is gone, gets
+                    // that file back under its old name, as `link` restores it.
+                    None => match missing_target(&self.path, &self.shared)? {
+                        Some(old) => {
+                            directory(old.parent().ok_or(Error::Storage)?)?;
+                            stage.publish(&old)?;
+                            if self.path.canonicalize()? != old {
+                                return Err(Error::Storage);
+                            }
+                        }
+                        None => stage.publish(&self.path)?,
+                    },
+                }
+                Ok(())
+            })();
+            if let Err(e) = placed
+                && !identical(&self.path, &stage.path())
+            {
+                return Err(e);
+            }
+            return Ok(FileRecord {
+                path: self.path,
+                name: self.name,
+                size,
+                hash,
+            });
+        }
         let reuse = duplicate
             .and_then(|p| fs::canonicalize(p).ok())
             .filter(|p| p.starts_with(&self.shared))
@@ -500,22 +629,71 @@ impl Archive {
             .as_deref()
             .filter(|name| stored(name, doc))
             .map_or_else(|| filename(doc), str::to_owned);
-        let prior = self.prior_file(chat, item.message.id, doc.id).await?;
+        let mut gone = None;
+        let prior = match self
+            .prior_file(chat, item.message.id, doc.id, doc.size)
+            .await?
+        {
+            Some(Prior::Unproven(stored)) => {
+                let (root, size) = (self.media.clone(), doc.size);
+                let check = tokio::task::spawn_blocking(move || unproven(&root, &stored, size))
+                    .await
+                    .map_err(|_| Error::Storage)?;
+                match check {
+                    Ok(Some(missing)) => gone = missing,
+                    // An unproven file that is there, or that cannot be
+                    // inspected, stays as it is.
+                    Ok(None) | Err(_) => return Ok(Download::Untouched),
+                }
+                None
+            }
+            Some(Prior::Legacy(path, hash)) => Some((path, hash, false)),
+            Some(Prior::Recorded(path, hash)) => Some((path, hash, true)),
+            None => None,
+        };
         let root = self.media.clone();
         let size = doc.size;
+        let dedup = self.deduplicate;
         let setup = tokio::task::spawn_blocking(move || {
-            let (dest, missing) = Destination::prepare(&root, chat, name, prior)?;
+            let (dest, missing) = match prior {
+                // A row from before file IDs were recorded is reused only
+                // as it stands: its own file, present and whole.
+                Some((stored, hash, false)) => {
+                    let legacy = Destination::prepare(
+                        &root,
+                        chat,
+                        name.clone(),
+                        Some((stored.clone(), hash)),
+                        dedup,
+                    )?;
+                    if let (dest, None) = &legacy
+                        && dest.adopted
+                        && let Some(file) = dest.whole(size)?
+                    {
+                        return Ok((legacy.0, Ok(Some(file)), None, Some(stored)));
+                    }
+                    Destination::prepare(&root, chat, name, None, dedup)?
+                }
+                prior => {
+                    Destination::prepare(&root, chat, name, prior.map(|(p, h, _)| (p, h)), dedup)?
+                }
+            };
             // A failed reuse must keep the evidence that the old file is gone.
             let existing = dest.existing(size);
-            Ok::<_, Error>((dest, existing, missing))
+            Ok::<_, Error>((dest, existing, missing.or(gone), None))
         })
         .await
         .map_err(|_| Error::Storage)?;
-        let Ok((dest, existing, missing)) = setup else {
+        let Ok((dest, existing, missing, kept)) = setup else {
             return Ok(Download::Pending(None));
         };
         match existing {
-            Ok(Some(file)) => return Ok(Download::Stored(file)),
+            Ok(Some(file)) => {
+                return Ok(match kept {
+                    Some(stored) => Download::Kept(file, stored),
+                    None => Download::Stored(file),
+                });
+            }
             Ok(None) => {}
             Err(_) => return Ok(Download::Pending(missing)),
         }
@@ -523,7 +701,7 @@ impl Archive {
             // The transport owns reference refresh and RPC retries. Retry
             // incomplete reads here without multiplying its network budget.
             let (stage, hash, length) =
-                match Stage::receive(&dest.shared, client, chat, item.message.id, doc).await {
+                match Stage::receive(dest.staging()?, client, chat, item.message.id, doc).await {
                     Ok(verified) => verified,
                     Err(Error::ShortDownload) => continue,
                     Err(Error::Client | Error::Storage) => break,
@@ -532,7 +710,11 @@ impl Archive {
             if !dest.accepts(&hash) {
                 break;
             }
-            let duplicate = self.duplicate(&hash).await?;
+            let duplicate = if dest.deduplicate {
+                self.duplicate(&hash).await?
+            } else {
+                None
+            };
             let published =
                 tokio::task::spawn_blocking(move || dest.publish(stage, length, hash, duplicate))
                     .await
@@ -551,6 +733,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_missing_unproven_file_downloads_only_under_a_visible_root() {
+        let root = tempfile::tempdir().unwrap();
+        // An empty root, as a mount point without its disk, is not there.
+        assert!(matches!(
+            unproven(root.path(), "44/7_scan.bin", 3),
+            Ok(None)
+        ));
+        fs::create_dir(root.path().join("44")).unwrap();
+        assert!(matches!(
+            unproven(root.path(), "44/7_scan.bin", 3),
+            Ok(Some(Some(_)))
+        ));
+    }
+
+    #[test]
     fn interrupted_direct_copy_must_be_a_strict_prefix_of_the_verified_blob() {
         for (before, repair) in [
             (b"".as_slice(), true),
@@ -561,7 +758,7 @@ mod tests {
         ] {
             let root = tempfile::tempdir().unwrap();
             let (mut dest, _) =
-                Destination::prepare(root.path(), 7, "12.bin".into(), None).unwrap();
+                Destination::prepare(root.path(), 7, "12.bin".into(), None, true).unwrap();
             dest.expected_hash = Some(hex::encode(Sha256::digest(b"abc")));
             fs::write(&dest.path, before).unwrap();
             let blob = dest.shared.join("12.bin");
@@ -585,7 +782,8 @@ mod tests {
     fn concurrent_shared_file_must_match_the_download_hash() {
         for winner in [b"bad", b"abc"] {
             let root = tempfile::tempdir().unwrap();
-            let (dest, _) = Destination::prepare(root.path(), 7, "12.bin".into(), None).unwrap();
+            let (dest, _) =
+                Destination::prepare(root.path(), 7, "12.bin".into(), None, true).unwrap();
             let stage = Stage::new(&dest.shared).unwrap();
             let dir = stage.0.path().to_owned();
             fs::write(stage.path(), b"abc").unwrap();
