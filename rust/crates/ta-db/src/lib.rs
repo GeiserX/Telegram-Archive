@@ -65,6 +65,10 @@ pub enum Error {
     #[error("invalid archive database URL")]
     InvalidUrl,
     #[error(
+        "ambiguous archive database URL: the text after the colon reads both as a port and as a password. Percent-encode the password: ? as %3F and @ as %40"
+    )]
+    AmbiguousUrl,
+    #[error(
         "unsupported or conflicting ssl setting in the archive database URL: use one of disable, allow, prefer, require, verify-ca or verify-full"
     )]
     InvalidSsl,
