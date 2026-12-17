@@ -16,101 +16,124 @@ macro_rules! selector {
     }};
 }
 
-/// `None` marks a missing or unreadable page. Messages after it may not
-/// inherit a sender or forward origin from before it.
-pub(crate) fn parse(pages: &[Option<String>]) -> crate::Result<(String, Vec<Value>)> {
-    let mut title = String::from("Unknown");
-    let mut messages = Vec::new();
+/// Reads Desktop pages one at a time, in page order. Only the chat title
+/// and what the next message inherits carry from one page to the next.
+pub(crate) struct Parser {
+    pub title: String,
     // Desktop writes a sender (and a forward origin) only when it changes,
     // so a joined message inherits them from the message before it.
-    let mut sender = String::new();
-    let mut origin: Option<String> = None;
-    for page in pages {
-        let Some(page) = page else {
-            sender.clear();
-            origin = None;
-            continue;
-        };
+    sender: String,
+    origin: Option<String>,
+}
+
+impl Default for Parser {
+    fn default() -> Self {
+        Self {
+            title: "Unknown".into(),
+            sender: String::new(),
+            origin: None,
+        }
+    }
+}
+
+impl Parser {
+    /// A missing or unreadable page, or a block the parser cannot read,
+    /// may change the sender or the forward origin. Forget both.
+    pub fn gap(&mut self) {
+        self.sender.clear();
+        self.origin = None;
+    }
+
+    /// The records of one page, and the targets of its pagination links.
+    pub fn page(&mut self, page: &str) -> (Vec<Value>, Vec<String>) {
         let doc = Html::parse_document(page);
-        if title == "Unknown"
+        if self.title == "Unknown"
             && let Some(header) = doc
                 .select(selector!(".page_header .text.bold"))
                 .next()
                 .or_else(|| doc.select(selector!(".page_header .content .text")).next())
         {
-            title = stripped(header);
+            self.title = stripped(header);
         }
-
+        let links = doc
+            .select(selector!("a.pagination[href]"))
+            .filter_map(|link| link.attr("href").map(str::to_owned))
+            .collect();
+        let mut messages = Vec::new();
         for block in doc.select(selector!("div.message")) {
-            let Some(suffix) = block.attr("id").filter(|id| id.starts_with("message")) else {
-                continue;
-            };
-            // A block the parser cannot read is still a message. Pass it on
-            // without a date, so the importer counts it as rejected and the
-            // sync cursor cannot move past it. A null ID holds the cursor
-            // entirely. Telegram IDs are positive: day separators have
-            // negative IDs and are never messages, with or without a body.
-            let Some(id) = message_id(suffix) else {
-                messages.push(json!({"id": null}));
-                sender.clear();
-                origin = None;
-                continue;
-            };
-            if id <= 0 {
-                continue;
+            if let Some(message) = self.block(block) {
+                messages.push(message);
             }
-            let Some(body) = block.select(selector!(".body")).next() else {
-                messages.push(json!({"id": id}));
-                sender.clear();
-                origin = None;
-                continue;
-            };
-            let service = has_class(block, "service");
-            let mut date = body.select(selector!(".date")).next();
-            if service && date.is_none() {
-                date = block.select(selector!(".date")).next();
-            }
-            let date = date.and_then(|el| html_date(el.attr("title")?));
-            if service {
-                messages.push(json!({
-                    "id": id, "type": "service", "date": date,
-                    "text": text_content(body, Some(" ")), "action": "custom_action",
-                }));
-                continue;
-            }
-
-            // Both joined and ordinary messages inherit across pages and service rows.
-            if let Some(name) = direct_div(body, "from_name") {
-                sender = name_line(name);
-            }
-            // Desktop puts a forward's origin, reply, media and text inside
-            // .forwarded.body, after a separate .forwarded.userpic_wrap.
-            let inner = body.child_elements().find(|el| {
-                el.value().name() == "div" && has_class(*el, "forwarded") && has_class(*el, "body")
-            });
-            let text = direct_div(body, "text")
-                .or_else(|| inner.and_then(|el| direct_div(el, "text")))
-                .map(|el| text_content(el, None))
-                .unwrap_or_default();
-            let reply = body
-                .select(selector!(".reply_to"))
-                .next()
-                .and_then(reply_id);
-            // A joined forward from the same origin repeats no name line.
-            origin = inner.and_then(|el| match direct_div(el, "from_name") {
-                Some(name) => Some(name_line(name)),
-                None => origin.take(),
-            });
-            let forwarded = origin.clone();
-            let mut message = json!({
-                "id": id, "type": "message", "date": date, "from": sender, "text": text,
-                "reply_to_message_id": reply, "forwarded_from": forwarded,
-            });
-            add_media(body, &mut message);
-            messages.push(message);
         }
+        (messages, links)
     }
-    Ok((title, messages))
+
+    fn block(&mut self, block: ElementRef<'_>) -> Option<Value> {
+        let service = has_class(block, "service");
+        // A block the parser cannot read is still a message. Pass it on
+        // without a date, so the importer counts it as rejected and the
+        // sync cursor cannot move past it. A null ID holds the cursor
+        // entirely. Telegram IDs are positive: day separators have
+        // negative IDs (or, in old exports, none) and are never messages.
+        let Some(suffix) = block.attr("id").filter(|id| id.starts_with("message")) else {
+            if has_class(block, "default") && !service {
+                self.gap();
+                return Some(json!({"id": null}));
+            }
+            return None;
+        };
+        let Some(id) = message_id(suffix) else {
+            self.gap();
+            return Some(json!({"id": null}));
+        };
+        if id <= 0 {
+            return None;
+        }
+        let Some(body) = block.select(selector!(".body")).next() else {
+            self.gap();
+            return Some(json!({"id": id}));
+        };
+        let mut date = body.select(selector!(".date")).next();
+        if service && date.is_none() {
+            date = block.select(selector!(".date")).next();
+        }
+        let date = date.and_then(|el| html_date(el.attr("title")?));
+        if service {
+            return Some(json!({
+                "id": id, "type": "service", "date": date,
+                "text": text_content(body, Some(" ")), "action": "custom_action",
+            }));
+        }
+
+        // Both joined and ordinary messages inherit across pages and service rows.
+        if let Some(name) = direct_div(body, "from_name") {
+            self.sender = name_line(name);
+        }
+        // Desktop puts a forward's origin, reply, media and text inside
+        // .forwarded.body, after a separate .forwarded.userpic_wrap.
+        let inner = body.child_elements().find(|el| {
+            el.value().name() == "div" && has_class(*el, "forwarded") && has_class(*el, "body")
+        });
+        let text = direct_div(body, "text")
+            .or_else(|| inner.and_then(|el| direct_div(el, "text")))
+            .map(|el| text_content(el, None))
+            .unwrap_or_default();
+        let reply = body
+            .select(selector!(".reply_to"))
+            .next()
+            .and_then(reply_id);
+        // A joined forward from the same origin repeats no name line.
+        self.origin = inner.and_then(|el| match direct_div(el, "from_name") {
+            Some(name) => Some(name_line(name)),
+            None => self.origin.take(),
+        });
+        let mut message = json!({
+            "id": id, "type": "message", "date": date, "from": self.sender, "text": text,
+            "reply_to_message_id": reply, "forwarded_from": self.origin,
+        });
+        add_media(body, &mut message);
+        Some(message)
+    }
 }
 
 fn message_id(id: &str) -> Option<i64> {
@@ -469,7 +492,12 @@ mod tests {
     use super::*;
 
     fn parse(pages: &[String]) -> crate::Result<(String, Vec<Value>)> {
-        super::parse(&pages.iter().cloned().map(Some).collect::<Vec<_>>())
+        let mut parser = Parser::default();
+        let mut rows = Vec::new();
+        for page in pages {
+            rows.extend(parser.page(page).0);
+        }
+        Ok((parser.title, rows))
     }
 
     fn one(body: &str) -> Value {

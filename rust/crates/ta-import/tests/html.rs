@@ -141,6 +141,8 @@ struct HtmlStore {
     archive: Option<MemoryStore>,
     batches: Vec<Vec<i64>>,
     fail_batch: Option<usize>,
+    /// Rewrite this page right after the first batch commits.
+    rewrite: Option<(std::path::PathBuf, String)>,
 }
 
 impl HtmlStore {
@@ -177,6 +179,9 @@ impl Storage for HtmlStore {
         self.batches.push(rows.iter().map(|row| row.id).collect());
         if self.fail_batch == Some(self.batches.len()) {
             return Err(Error::Storage("interrupted batch".into()));
+        }
+        if let Some((path, page)) = self.rewrite.take() {
+            fs::write(path, page).unwrap();
         }
         self.db().upsert_messages(key, rows)
     }
@@ -960,5 +965,136 @@ fn a_sender_is_not_carried_across_a_gap() {
         import(&mut store, root, root, &options()).unwrap();
         let sender = store.db().messages[&KEY][&3].sender_name.clone();
         assert_eq!(sender.is_some(), inherits, "{pages:?}");
+    }
+}
+
+#[test]
+fn pages_are_read_one_at_a_time_after_earlier_batches_commit() {
+    // Page 3 changes after the first batch commits. An importer that held
+    // every page before writing would still import the old page 3.
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("messages.html"),
+        format!("{HEADER}{}{}", message(1, ""), message(2, "")),
+    )
+    .unwrap();
+    for page in 2..=6 {
+        let first = 2 * page - 1;
+        fs::write(
+            root.join(format!("messages{page}.html")),
+            format!("{}{}", message(first, ""), message(first + 1, "")),
+        )
+        .unwrap();
+    }
+    let mut store = HtmlStore {
+        archive: Some(MemoryStore::default()),
+        rewrite: Some((
+            root.join("messages3.html"),
+            format!("{}{}", message(5, ""), message(99, "")),
+        )),
+        ..Default::default()
+    };
+    let summary = import(&mut store, root, root, &options()).unwrap();
+    assert!(summary.warnings.is_empty());
+    assert_eq!(
+        store.batches,
+        [
+            vec![1, 2],
+            vec![3, 4],
+            vec![5, 99],
+            vec![7, 8],
+            vec![9, 10],
+            vec![11, 12]
+        ]
+    );
+    assert!(!store.db().messages[&KEY].contains_key(&6));
+}
+
+#[test]
+fn a_regular_message_without_an_id_holds_the_cursor_and_the_sender() {
+    let rows = [
+        desktop(1, Some("Ada"), ""),
+        r#"<div class="message default clearfix joined"><div class="body"><div class="text">lost</div></div></div>"#.to_owned(),
+        // An old day separator has no ID and is not a message.
+        r#"<div class="message service"><div class="body details">15 January 2024</div></div>"#.to_owned(),
+        desktop(3, None, r#"<div class="text">later</div>"#),
+    ];
+    let (summary, db) = import_pages(&[("messages.html", rows.concat())], &[]);
+    assert_eq!(summary.details[0].skipped_messages, 1);
+    assert!(db.sync.is_empty());
+    assert!(db.messages[&KEY][&3].sender_name.is_none());
+}
+
+#[test]
+fn a_missing_export_folder_is_a_missing_export() {
+    let dir = tempdir().unwrap();
+    let mut db = MemoryStore::default();
+    assert!(matches!(
+        import(&mut db, &dir.path().join("absent"), dir.path(), &options()),
+        Err(Error::MissingExport)
+    ));
+}
+
+#[test]
+fn a_next_link_to_a_missing_last_page_holds_the_cursor() {
+    // switchToNextChatFile links each page to the next one Desktop wrote.
+    let next = r#"<a class="pagination block_link" href="messages2.html">Next messages</a>"#;
+    for (link, warned) in [(next, true), ("", false)] {
+        let (summary, db) = import_pages(
+            &[("messages.html", format!("{}{link}", desktop(1, Some("Ada"), "")))],
+            &[],
+        );
+        assert_eq!(
+            summary.warnings,
+            if warned {
+                vec!["messages2.html is missing from the export".to_owned()]
+            } else {
+                vec![]
+            }
+        );
+        assert_eq!(db.sync.is_empty(), warned);
+    }
+}
+
+#[test]
+fn the_largest_page_number_does_not_overflow() {
+    let (summary, db) = import_pages(
+        &[
+            ("messages.html", desktop(1, Some("Ada"), "")),
+            ("messages18446744073709551615.html", desktop(2, None, "")),
+        ],
+        &[],
+    );
+    assert_eq!(summary.warnings.len(), 1);
+    assert!(db.messages[&KEY].contains_key(&2));
+    assert!(db.sync.is_empty());
+}
+
+#[test]
+fn a_blank_page_is_unreadable_but_a_page_without_messages_is_not() {
+    for (middle, warned) in [("", true), (" \n\t", true), (HEADER, false)] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("messages.html"),
+            format!("{HEADER}{}", desktop(1, Some("Ada"), "")),
+        )
+        .unwrap();
+        fs::write(root.join("messages2.html"), middle).unwrap();
+        fs::write(
+            root.join("messages3.html"),
+            format!("{HEADER}{}", desktop(3, None, "")),
+        )
+        .unwrap();
+        let mut store = HtmlStore {
+            archive: Some(MemoryStore::default()),
+            ..Default::default()
+        };
+        let summary = import(&mut store, root, root, &options()).unwrap();
+        assert_eq!(summary.warnings.len(), usize::from(warned), "{middle:?}");
+        let db = store.db();
+        assert_eq!(db.sync.is_empty(), warned, "{middle:?}");
+        assert_eq!(db.messages[&KEY][&3].sender_name.is_none(), warned);
     }
 }

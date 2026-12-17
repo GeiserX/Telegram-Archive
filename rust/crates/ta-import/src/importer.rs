@@ -406,66 +406,50 @@ fn read_page(export: &Path, name: &str) -> Result<String> {
     Ok(io::read_to_string(open_export(export, name)?)?)
 }
 
-/// Read every numbered page in the folder, not only the run before a gap.
-/// A missing or unreadable page may hide messages anywhere in the chat, so
-/// each one adds a warning and a rejected row that holds the sync cursor.
-fn read_html(export: &Path, options: &Options) -> Result<(String, Vec<Value>, Vec<String>)> {
+/// The numbered pages in the folder. Pages are read later, one at a time.
+fn html_pages(export: &Path) -> Result<BTreeSet<u64>> {
+    let entries = match std::fs::read_dir(export) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Error::MissingExport),
+        entries => entries?,
+    };
     let mut numbers = BTreeSet::new();
-    for entry in std::fs::read_dir(export)? {
+    for entry in entries {
         if let Some(number) = entry?.file_name().to_str().and_then(page_number) {
             numbers.insert(number);
         }
     }
-    if numbers.is_empty() {
-        return Err(Error::MissingExport);
-    }
-    if options.chat_id_override.unwrap_or_default() == 0 {
-        return Err(Error::MissingId);
-    }
-
-    let mut pages = Vec::with_capacity(numbers.len());
-    let mut warnings = Vec::new();
-    let mut next = 1;
-    for number in numbers {
-        if number > next {
-            // The parser drops what it inherited across the gap.
-            pages.push(None);
-            let last = page_name(number - 1);
-            warnings.push(if number - 1 == next {
-                format!("{last} is missing from the export")
-            } else {
-                format!("{} to {last} are missing from the export", page_name(next))
-            });
-        }
-        next = number + 1;
-        let name = page_name(number);
-        match read_page(export, &name) {
-            Ok(page) => pages.push(Some(page)),
-            Err(_) => {
-                pages.push(None);
-                warnings.push(format!("{name} could not be read"));
-            }
-        }
-    }
-    if pages.iter().all(Option::is_none) {
-        return Err(Error::MissingExport);
-    }
-    let (title, mut messages) = crate::html::parse(&pages)?;
-    messages.extend(warnings.iter().map(|_| serde_json::json!({"id": null})));
-    Ok((title, messages, warnings))
+    Ok(numbers)
 }
 
+/// A page that cannot be read, or that has no content at all. Every page
+/// Desktop writes has at least its header, even without messages.
+fn readable_page(export: &Path, name: &str) -> Option<String> {
+    read_page(export, name)
+        .ok()
+        .filter(|page| !page.trim().is_empty())
+}
+
+/// Read, parse and apply one page at a time, in page order, including
+/// every page after a gap. A missing or unreadable page may hide messages
+/// anywhere in the chat, so each one adds a warning and a rejected row
+/// that holds the sync cursor, and later messages inherit nothing across it.
 fn import_html(
     db: &mut impl Storage,
     export: &Path,
     root: &Path,
     options: &Options,
 ) -> Result<Summary> {
-    let (name, messages, warnings) = read_html(export, options)?;
-    let meta = ChatMeta {
+    let numbers = html_pages(export)?;
+    if numbers.is_empty() {
+        return Err(Error::MissingExport);
+    }
+    if options.chat_id_override.unwrap_or_default() == 0 {
+        return Err(Error::MissingId);
+    }
+    let mut meta = ChatMeta {
         id: None,
         kind: Some("html_export".into()),
-        name: Some(name),
+        name: None,
     };
     let mut run = Run {
         db,
@@ -476,10 +460,67 @@ fn import_html(
         owner: None,
         summary: Summary::default(),
     };
-    let mut chat = run.begin(meta.clone())?.ok_or(Error::MissingId)?;
-    for message in messages {
-        run.message(&mut chat, message)?;
+    let mut parser = crate::html::Parser::default();
+    let mut warnings = Vec::new();
+    // Rejected rows for gaps before the first readable page wait here.
+    let mut waiting = Vec::new();
+    let mut chat = None;
+    let mut linked = 0;
+    let mut next: u64 = 1;
+    let gap = serde_json::json!({"id": null});
+    for number in numbers {
+        let mut rows = Vec::new();
+        if number > next {
+            let last = page_name(number - 1);
+            warnings.push(if number - 1 == next {
+                format!("{last} is missing from the export")
+            } else {
+                format!("{} to {last} are missing from the export", page_name(next))
+            });
+            parser.gap();
+            rows.push(gap.clone());
+        }
+        next = number.saturating_add(1);
+        let name = page_name(number);
+        match readable_page(export, &name) {
+            Some(page) => {
+                let (records, links) = parser.page(&page);
+                drop(page);
+                rows.extend(records);
+                // Desktop links each page to the next one it wrote.
+                linked = links
+                    .iter()
+                    .filter_map(|link| page_number(link))
+                    .fold(linked, u64::max);
+                if chat.is_none() {
+                    meta.name = Some(parser.title.clone());
+                    chat = Some(run.begin(meta.clone())?.ok_or(Error::MissingId)?);
+                }
+            }
+            None => {
+                warnings.push(format!("{name} could not be read"));
+                parser.gap();
+                rows.push(gap.clone());
+            }
+        }
+        match &mut chat {
+            Some(chat) => {
+                for row in waiting.drain(..).chain(rows) {
+                    run.message(chat, row)?;
+                }
+            }
+            None => waiting.extend(rows),
+        }
     }
+    let Some(mut chat) = chat else {
+        return Err(Error::MissingExport);
+    };
+    // A last page that links to a page the folder lacks.
+    if linked >= next {
+        warnings.push(format!("{} is missing from the export", page_name(next)));
+        run.message(&mut chat, gap)?;
+    }
+    meta.name = Some(parser.title);
     run.end(chat, meta)?;
     run.summary.warnings = warnings;
     Ok(run.summary)
