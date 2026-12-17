@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use chrono::{NaiveDateTime, TimeDelta};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use ta_backup::{Archive, Client, Document, Error, Folder, Message, Result, Update, User};
 use ta_db::Database;
 
@@ -310,6 +314,55 @@ async fn sweeps_that_start_at_the_same_instant_get_different_stamps() {
         second,
         format!("{}Z", (at + TimeDelta::microseconds(1)).format("%FT%T%.6f"))
     );
+}
+
+async fn flag(db: &Database) -> String {
+    let query = "SELECT value FROM metadata WHERE key='backup_in_progress'";
+    match db {
+        Database::Sqlite(p) => sqlx::query_scalar(query).fetch_one(p).await.unwrap(),
+        Database::Postgres(p) => sqlx::query_scalar(query).fetch_one(p).await.unwrap(),
+    }
+}
+
+async fn until_stalled<F: Future>(mut sweep: std::pin::Pin<&mut F>, reached: &AtomicBool) {
+    std::future::poll_fn(|cx| match sweep.as_mut().poll(cx) {
+        std::task::Poll::Ready(_) => panic!("the sweep ended"),
+        std::task::Poll::Pending if reached.load(Ordering::SeqCst) => std::task::Poll::Ready(()),
+        std::task::Poll::Pending => std::task::Poll::Pending,
+    })
+    .await
+}
+
+/// Three sweeps start at the same instant, and the first one's reset runs
+/// after the third started. The third sweep's flag stays set.
+async fn late_reset_after_three_starts(db: &Database, a: &Archive) {
+    let at = time() + TimeDelta::hours(1);
+    let stalled = |reached: &Arc<AtomicBool>| {
+        let mut client = Transport::new(vec![]);
+        client.stall = Some(reached.clone());
+        client
+    };
+    let (first_reached, third_reached) = (Arc::default(), Arc::default());
+    let (mut one, mut three) = (stalled(&first_reached), stalled(&third_reached));
+    let mut first = Box::pin(a.sweep(&mut one, at, 2.try_into().unwrap()));
+    until_stalled(first.as_mut(), &first_reached).await;
+    a.sweep(&mut Transport::new(vec![]), at, 2.try_into().unwrap())
+        .await
+        .unwrap();
+    let mut third = Box::pin(a.sweep(&mut three, at, 2.try_into().unwrap()));
+    until_stalled(third.as_mut(), &third_reached).await;
+    drop(first);
+    a.settle().await;
+    assert_eq!(flag(db).await, "1");
+    drop(third);
+    a.settle().await;
+    assert_eq!(flag(db).await, "0");
+}
+
+#[tokio::test]
+async fn a_late_reset_after_three_starts_at_one_instant_leaves_the_third_flag() {
+    let (db, _pool, _dir, a) = setup().await;
+    late_reset_after_three_starts(&db, &a).await;
 }
 
 // A reset that runs after a newer sweep started, from this or another
@@ -821,6 +874,7 @@ async fn postgres_capture() {
     .await
     .unwrap();
     assert_eq!(remaining, (0, 0));
+    late_reset_after_three_starts(&db, &a).await;
     db.close().await;
 }
 

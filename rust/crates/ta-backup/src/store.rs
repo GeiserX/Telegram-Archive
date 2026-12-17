@@ -1069,8 +1069,8 @@ impl Archive {
 
     /// Mark a sweep as running. `stamp` receives the start time written with
     /// the flag before the commit, so a reset can tell this sweep's flag from
-    /// a newer one's. A stamp equal to the stored one moves on by a
-    /// microsecond, so two sweeps never share one.
+    /// a newer one's. Each stamp is later than the stored one, so no two
+    /// sweeps ever share one.
     pub(super) async fn start(&self, now: Time, stamp: &mut Option<String>) -> Result<()> {
         let mut t = self.writer().await?;
         let stored: Option<(String,)> = match &mut t {
@@ -1087,6 +1087,12 @@ impl Archive {
             }
         };
         let mut started = now;
+        if let Some((v,)) = &stored
+            && let Ok(last) = Time::parse_from_str(v.trim_end_matches('Z'), "%FT%T%.f")
+        {
+            started = started.max(last + chrono::TimeDelta::microseconds(1));
+        }
+        // A stored value that does not parse is still never reused.
         while stored
             .as_ref()
             .is_some_and(|(v,)| *v == format!("{}Z", iso(started)))
