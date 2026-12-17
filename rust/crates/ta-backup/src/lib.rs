@@ -253,25 +253,35 @@ pub struct Archive {
     account: i32,
     owner: i64,
     deduplicate: bool,
-    /// The flag reset of a sweep that panicked or was dropped.
-    cut: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Turns true when the flag reset of a sweep that panicked or was
+    /// dropped has finished. A receiver can be cloned, so a dropped wait
+    /// leaves it for the next one.
+    cut: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
 }
 
 /// Clears the in-progress flag when a sweep ends without reaching its own
-/// reset. Drop cannot wait, so the runtime runs the reset.
-struct InProgress<'a>(Option<&'a Archive>);
+/// reset. Drop cannot wait, so the runtime that ran the sweep runs the reset,
+/// even when the sweep is dropped outside it. The reset clears only the flag
+/// this sweep set, so a late one never clears a newer sweep's flag.
+struct InProgress<'a> {
+    archive: Option<&'a Archive>,
+    runtime: Option<tokio::runtime::Handle>,
+    stamp: Option<String>,
+}
 
 impl Drop for InProgress<'_> {
     fn drop(&mut self) {
-        let Some(archive) = self.0 else { return };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        let Some(archive) = self.archive else { return };
+        let (Some(runtime), Some(stamp)) = (self.runtime.take(), self.stamp.take()) else {
             return;
         };
         let (db, account) = (archive.db.clone(), archive.account);
-        let task = runtime.spawn(async move {
-            let _ = Archive::clear(&db, account).await;
+        let (done, cut) = tokio::sync::watch::channel(false);
+        runtime.spawn(async move {
+            let _ = Archive::clear_own(&db, account, &stamp).await;
+            let _ = done.send(true);
         });
-        *archive.cut.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
+        *archive.cut.lock().unwrap_or_else(PoisonError::into_inner) = Some(cut);
     }
 }
 
@@ -374,26 +384,32 @@ impl Archive {
         self.settle().await;
         // As 9.x clears the flag in `finally`, a sweep that fails, panics or
         // is dropped still clears it. The first error wins.
-        let mut guard = InProgress(Some(self));
-        let outcome = match self.start(now).await {
+        let mut guard = InProgress {
+            archive: Some(self),
+            runtime: tokio::runtime::Handle::try_current().ok(),
+            stamp: None,
+        };
+        let outcome = match self.start(now, &mut guard.stamp).await {
             Ok(()) => self.capture(client, now, batch_size.get()).await,
             Err(e) => Err(e),
         };
         let finished = self.finish().await;
-        guard.0 = None;
+        guard.archive = None;
         outcome.and(finished)
     }
 
     /// Wait for the flag reset of a sweep that panicked or was dropped. A new
     /// sweep waits for it first. Call it before the process exits.
+    /// A dropped wait leaves the reset for the next one.
     pub async fn settle(&self) {
         let cut = self
             .cut
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(task) = cut {
-            let _ = task.await;
+            .clone();
+        if let Some(mut cut) = cut {
+            // An error means the runtime stopped and dropped the reset.
+            let _ = cut.wait_for(|done| *done).await;
         }
     }
 

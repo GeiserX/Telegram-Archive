@@ -212,6 +212,145 @@ async fn a_dropped_sweep_clears_the_in_progress_flag() {
     assert_eq!(in_progress(&pool).await, "0");
 }
 
+// The runtime that ran the sweep clears the flag, even when the sweep is
+// dropped outside it.
+#[test]
+fn a_sweep_dropped_outside_its_runtime_clears_the_in_progress_flag() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (_db, pool, _dir, a) = runtime.block_on(setup());
+    let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut client = Transport::new(vec![]);
+    client.stall = Some(reached.clone());
+    let mut sweep = Box::pin(a.sweep(&mut client, time(), 2.try_into().unwrap()));
+    runtime.block_on(std::future::poll_fn(|cx| match sweep.as_mut().poll(cx) {
+        std::task::Poll::Ready(r) => panic!("the sweep ended: {r:?}"),
+        std::task::Poll::Pending if reached.load(std::sync::atomic::Ordering::SeqCst) => {
+            std::task::Poll::Ready(())
+        }
+        std::task::Poll::Pending => std::task::Poll::Pending,
+    }));
+    assert_eq!(runtime.block_on(in_progress(&pool)), "1");
+    drop(sweep);
+    runtime.block_on(a.settle());
+    assert_eq!(runtime.block_on(in_progress(&pool)), "0");
+}
+
+// A dropped wait for the reset leaves it for the next wait, so the next
+// sweep still starts after the reset.
+#[tokio::test]
+async fn a_dropped_settle_leaves_the_reset_for_the_next_sweep() {
+    let (_db, pool, _dir, a) = setup().await;
+    let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut client = Transport::new(vec![]);
+    client.stall = Some(reached.clone());
+    let mut hold;
+    {
+        let mut sweep = std::pin::pin!(a.sweep(&mut client, time(), 2.try_into().unwrap()));
+        std::future::poll_fn(|cx| match sweep.as_mut().poll(cx) {
+            std::task::Poll::Ready(r) => panic!("the sweep ended: {r:?}"),
+            std::task::Poll::Pending if reached.load(std::sync::atomic::Ordering::SeqCst) => {
+                std::task::Poll::Ready(())
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        })
+        .await;
+        // Hold the write lock, so the dropped sweep's reset waits.
+        hold = pool.begin().await.unwrap();
+        sqlx::query("UPDATE metadata SET value=value WHERE key='backup_in_progress'")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+    }
+    for _ in 0..2 {
+        let mut wait = std::pin::pin!(a.settle());
+        let pending =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(wait.as_mut().poll(cx).is_pending()))
+                .await;
+        assert!(pending, "settle returned before the reset ran");
+    }
+    hold.commit().await.unwrap();
+    a.settle().await;
+    assert_eq!(in_progress(&pool).await, "0");
+    client.stall = None;
+    a.sweep(
+        &mut client,
+        time() + TimeDelta::seconds(1),
+        2.try_into().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(in_progress(&pool).await, "0");
+}
+
+// The start stamp tells a sweep's flag from a newer one's, so two sweeps
+// that start at the same instant still get different stamps.
+#[tokio::test]
+async fn sweeps_that_start_at_the_same_instant_get_different_stamps() {
+    let (_db, pool, _dir, a) = setup().await;
+    let stamp = || async {
+        sqlx::query_scalar::<_, String>("SELECT value FROM metadata WHERE key='last_backup_time'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let at = time() + TimeDelta::microseconds(5);
+    a.sweep(&mut Transport::new(vec![]), at, 2.try_into().unwrap())
+        .await
+        .unwrap();
+    let first = stamp().await;
+    a.sweep(&mut Transport::new(vec![]), at, 2.try_into().unwrap())
+        .await
+        .unwrap();
+    let second = stamp().await;
+    assert_ne!(first, second);
+    assert_eq!(
+        second,
+        format!("{}Z", (at + TimeDelta::microseconds(1)).format("%FT%T%.6f"))
+    );
+}
+
+// A reset that runs after a newer sweep started, from this or another
+// handle on the archive, leaves the newer sweep's flag.
+#[tokio::test]
+async fn a_late_reset_leaves_a_newer_sweeps_flag() {
+    let (_db, pool, _dir, a) = setup().await;
+    let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut client = Transport::new(vec![]);
+    client.stall = Some(reached.clone());
+    let mut newer;
+    {
+        let mut sweep = std::pin::pin!(a.sweep(&mut client, time(), 2.try_into().unwrap()));
+        std::future::poll_fn(|cx| match sweep.as_mut().poll(cx) {
+            std::task::Poll::Ready(r) => panic!("the sweep ended: {r:?}"),
+            std::task::Poll::Pending if reached.load(std::sync::atomic::Ordering::SeqCst) => {
+                std::task::Poll::Ready(())
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        })
+        .await;
+        assert_eq!(in_progress(&pool).await, "1");
+        newer = pool.begin().await.unwrap();
+        // A newer sweep takes the write lock before this one is dropped, so
+        // the dropped sweep's reset waits for it and runs late.
+        sqlx::query(
+            "UPDATE metadata SET value='2030-01-01T00:00:00Z' WHERE key='last_backup_time'",
+        )
+        .execute(&mut *newer)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE metadata SET value='1' WHERE key='backup_in_progress'")
+        .execute(&mut *newer)
+        .await
+        .unwrap();
+    newer.commit().await.unwrap();
+    a.settle().await;
+    assert_eq!(in_progress(&pool).await, "1");
+}
+
 // 9.x raises the backup's own error even when its `finally` cannot clear
 // the flag, so a failed reset must not hide why the sweep stopped.
 #[tokio::test]

@@ -1067,8 +1067,33 @@ impl Archive {
         Ok(t)
     }
 
-    pub(super) async fn start(&self, now: Time) -> Result<()> {
+    /// Mark a sweep as running. `stamp` receives the start time written with
+    /// the flag before the commit, so a reset can tell this sweep's flag from
+    /// a newer one's. A stamp equal to the stored one moves on by a
+    /// microsecond, so two sweeps never share one.
+    pub(super) async fn start(&self, now: Time, stamp: &mut Option<String>) -> Result<()> {
         let mut t = self.writer().await?;
+        let stored: Option<(String,)> = match &mut t {
+            // Two accounts lock different rows, so lock the stamp too.
+            Tx::Pg(c) => {
+                sqlx::query_as("SELECT value FROM metadata WHERE key='last_backup_time' FOR UPDATE")
+                    .fetch_optional(&mut **c)
+                    .await?
+            }
+            Tx::Lite(c) => {
+                sqlx::query_as("SELECT value FROM metadata WHERE key='last_backup_time'")
+                    .fetch_optional(&mut **c)
+                    .await?
+            }
+        };
+        let mut started = now;
+        while stored
+            .as_ref()
+            .is_some_and(|(v,)| *v == format!("{}Z", iso(started)))
+        {
+            started += chrono::TimeDelta::microseconds(1);
+        }
+        let started = format!("{}Z", iso(started));
         t.meta("owner_id", &self.owner.to_string()).await?;
         run!(
             &mut t,
@@ -1076,9 +1101,9 @@ impl Archive {
             self.account,
             self.owner
         );
-        t.meta("last_backup_time", &format!("{}Z", iso(now)))
-            .await?;
+        t.meta("last_backup_time", &started).await?;
         t.meta("backup_in_progress", "1").await?;
+        *stamp = Some(started);
         t.commit().await
     }
     pub(super) async fn finish(&self) -> Result<()> {
@@ -1087,6 +1112,18 @@ impl Archive {
     pub(super) async fn clear(db: &Database, account: i32) -> Result<()> {
         let mut t = Self::lock(db, account).await?;
         t.meta("backup_in_progress", "0").await?;
+        t.commit().await
+    }
+    /// Clear the flag only while the sweep that wrote `stamp` owns it. A
+    /// newer sweep writes its own stamp with its flag.
+    pub(super) async fn clear_own(db: &Database, account: i32, stamp: &str) -> Result<()> {
+        let mut t = Self::lock(db, account).await?;
+        run!(
+            &mut t,
+            "UPDATE metadata SET value='0' WHERE key='backup_in_progress'
+            AND EXISTS(SELECT 1 FROM metadata WHERE key='last_backup_time' AND value=$1)",
+            stamp
+        );
         t.commit().await
     }
 
