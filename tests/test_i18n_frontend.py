@@ -76,6 +76,10 @@ def test_dictionaries_use_known_keys_and_matching_placeholders() -> None:
         data = json.loads((I18N_ROOT / f"{code}.json").read_text(encoding="utf-8"))
         unknown = sorted(set(data) - set(en))
         assert not unknown, f"{code}: unknown keys {unknown[:5]}"
+        # Every shipped dictionary is complete: English filling a gap at
+        # runtime is a safety net, not a way to ship a partial language.
+        missing = sorted(set(en) - set(data))
+        assert not missing, f"{code}: missing keys {missing[:5]}"
         for key, value in data.items():
             assert isinstance(value, str) and value.strip(), f"{code}: empty {key!r}"
             assert sorted(PLACEHOLDER.findall(value)) == sorted(PLACEHOLDER.findall(key)), (
