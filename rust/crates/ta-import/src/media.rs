@@ -236,6 +236,12 @@ fn directory(key: ChatKey) -> String {
     }
 }
 
+/// A size or duration the archive can store, which is at most i32::MAX.
+/// Anything larger is left out, and the attachment still imports.
+fn stored(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|n| i32::try_from(*n).is_ok())
+}
+
 pub(crate) struct Pending {
     max: usize,
     source: String,
@@ -255,9 +261,9 @@ impl Pending {
             file_name: name,
             file_size: 0,
             mime_type: msg["mime_type"].as_str().map(str::to_owned),
-            width: msg["width"].as_u64(),
-            height: msg["height"].as_u64(),
-            duration: msg["duration_seconds"].as_u64(),
+            width: stored(&msg["width"]),
+            height: stored(&msg["height"]),
+            duration: stored(&msg["duration_seconds"]),
             downloaded: true,
             download_date: None,
             content_hash: None,

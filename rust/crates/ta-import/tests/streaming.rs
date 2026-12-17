@@ -1285,3 +1285,28 @@ fn a_waiting_chat_keeps_the_checkpoint_after_the_last_attachment_lands() {
     assert_eq!((summary.chats_imported, summary.chats_skipped), (1, 1));
     assert!(db.db.metadata[&marker_key(2)].is_empty());
 }
+
+#[test]
+fn attachment_sizes_the_archive_cannot_store_are_left_out() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("item.bin"), b"x").unwrap();
+    fs::write(
+        root.join("result.json"),
+        r#"{"id":4,"type":"personal_chat","messages":[{"id":1,"date_unixtime":0,"file":"item.bin",
+            "width":2147483648,"height":2147483647,"duration_seconds":4294967296}]}"#,
+    )
+    .unwrap();
+    let opts = Options {
+        account_id: 2,
+        ..Default::default()
+    };
+    let mut db = MemoryStore::default();
+    let summary = import(&mut db, root, &root.join("media"), &opts).unwrap();
+    assert_eq!(summary.total_media, 1);
+    let row = &db.media[&(key(4), 1)][0];
+    assert_eq!(
+        (row.width, row.height, row.duration),
+        (None, Some(2_147_483_647), None)
+    );
+}

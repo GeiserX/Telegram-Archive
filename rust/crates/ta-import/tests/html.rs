@@ -1148,3 +1148,25 @@ fn a_title_on_a_later_page_names_a_chat_this_import_created() {
         assert_eq!(title.as_deref(), Some(existing.unwrap_or("Room")));
     }
 }
+
+#[test]
+fn a_duration_the_archive_cannot_store_is_left_out() {
+    // 35791394:07 is i32::MAX seconds, the largest the archive stores.
+    let song = |status| {
+        generic(
+            "media_audio_file",
+            Some("files/song.mp3"),
+            "Song",
+            "",
+            status,
+        )
+    };
+    let rows = [
+        desktop(1, Some("Ada"), &song("35791395:00")),
+        desktop(2, None, &song("35791394:07")),
+    ];
+    let (summary, db) = import_pages(&[("messages.html", rows.concat())], &["files/song.mp3"]);
+    assert_eq!(summary.total_media, 2);
+    let duration = |id| db.media[&(KEY, id)][0].duration;
+    assert_eq!((duration(1), duration(2)), (None, Some(2_147_483_647)));
+}
