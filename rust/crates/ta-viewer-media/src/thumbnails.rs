@@ -110,7 +110,7 @@ impl Cache {
         }
         let file = rel.file_name()?.to_str()?;
         let name = if file.len() > 250 {
-            format!("{:x}", Sha256::digest(file))
+            hex::encode(Sha256::digest(file))
         } else {
             file.to_owned()
         };
