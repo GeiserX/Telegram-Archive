@@ -685,6 +685,9 @@ impl WhitelistSource for Backup<'_> {
 /// One peer's own failure: an inaccessible or invalid chat. Flood, transport,
 /// authorization and server errors end the lookup instead.
 fn peer_error(error: &ta_telegram::Error) -> bool {
+    if matches!(error, ta_telegram::Error::Rpc { name, .. } if account_wide(name)) {
+        return false;
+    }
     inaccessible(error)
         || matches!(
             error,
@@ -693,6 +696,21 @@ fn peer_error(error: &ta_telegram::Error) -> bool {
                 ..
             }
         )
+}
+
+/// A session or account failure. Telegram can send these with a peer
+/// error's code, such as 406 for `AUTH_KEY_DUPLICATED`.
+fn account_wide(name: &str) -> bool {
+    matches!(
+        name,
+        "AUTH_KEY_DUPLICATED"
+            | "AUTH_KEY_UNREGISTERED"
+            | "AUTH_KEY_INVALID"
+            | "AUTH_KEY_PERM_EMPTY"
+            | "SESSION_REVOKED"
+            | "SESSION_EXPIRED"
+            | "SESSION_PASSWORD_NEEDED"
+    ) || name.starts_with("USER_DEACTIVATED")
 }
 
 trait DirectSource {
@@ -1086,6 +1104,25 @@ mod tests {
                     .await
                     .is_err()
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_error_with_a_peer_error_code_ends_the_direct_lookup() {
+        for (code, name) in [
+            (406, "AUTH_KEY_DUPLICATED"),
+            (400, "USER_DEACTIVATED_BAN"),
+            (403, "SESSION_REVOKED"),
+        ] {
+            let source = Direct {
+                bad: HashMap::from([(-2, (code, name))]),
+                ..Default::default()
+            };
+            let mut catalog = Catalog::default();
+            let result = direct(&source, &mut catalog, &Ids::from([-1, -2])).await;
+            assert!(result.is_err(), "{name} must end the lookup");
+            // The whole batch fails once and is not split per peer.
+            assert_eq!(source.batches.take(), [2], "{name}");
         }
     }
 
