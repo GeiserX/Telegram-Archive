@@ -1255,7 +1255,10 @@ async fn a_short_live_file_is_repaired_when_shared_has_the_whole_file() {
             .is_err()
     );
     assert_eq!(feed.acks, 1);
-    assert_eq!(std::fs::read(chat.join("12345_test.bin")).unwrap(), [1, 2, 3]);
+    assert_eq!(
+        std::fs::read(chat.join("12345_test.bin")).unwrap(),
+        [1, 2, 3]
+    );
     assert_eq!(
         scalar(
             &pool,

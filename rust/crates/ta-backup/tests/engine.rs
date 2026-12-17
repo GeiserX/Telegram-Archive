@@ -2488,7 +2488,11 @@ async fn a_downloaded_row_named_for_this_file_keeps_its_file() {
     let row = legacy_state(&pool).await;
     assert_eq!(
         (row.0.as_deref(), row.5, row.6.as_deref()),
-        (Some("44/123456789012345_scan.bin"), 1, Some("123456789012345"))
+        (
+            Some("44/123456789012345_scan.bin"),
+            1,
+            Some("123456789012345")
+        )
     );
     assert_eq!(row.4.as_deref(), Some("2025-01-01 00:00:00.000000"));
 }
@@ -2519,7 +2523,10 @@ async fn a_downloaded_row_not_named_for_this_file_stays_as_it_is() {
             .await
             .unwrap();
         assert_eq!(versions, 0, "{name}");
-        assert_eq!(std::fs::read(root.join("44").join(name)).unwrap(), [1, 2, 3]);
+        assert_eq!(
+            std::fs::read(root.join("44").join(name)).unwrap(),
+            [1, 2, 3]
+        );
     }
 }
 
@@ -2545,7 +2552,11 @@ async fn an_edit_to_another_file_keeps_the_legacy_row_as_a_version() {
     .unwrap();
     assert_eq!(
         old,
-        ("44/123456789012345_scan.bin".into(), Some("123456789012345".into()), 1)
+        (
+            "44/123456789012345_scan.bin".into(),
+            Some("123456789012345".into()),
+            1
+        )
     );
     let current: (Option<String>, i32, Option<String>) = sqlx::query_as(
         "SELECT file_path,downloaded,telegram_file_id FROM media WHERE message_id=7",
@@ -2556,7 +2567,10 @@ async fn an_edit_to_another_file_keeps_the_legacy_row_as_a_version() {
     // The new attachment waits for its download; it is never marked
     // downloaded without a file.
     assert_eq!(current, (None, 0, Some("223456789012345".into())));
-    assert_eq!(std::fs::read(root.join("44").join(name)).unwrap(), [1, 2, 3]);
+    assert_eq!(
+        std::fs::read(root.join("44").join(name)).unwrap(),
+        [1, 2, 3]
+    );
 }
 
 // A kept file's row records the hash just verified. A hash recorded for a
