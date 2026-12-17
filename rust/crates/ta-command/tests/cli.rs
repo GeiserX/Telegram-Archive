@@ -505,6 +505,32 @@ fn launcher_migration_runs_only_before_commands_that_write() {
 }
 
 #[test]
+fn a_short_flag_cluster_reads_on_like_argparse() {
+    // argparse reads -hoout=path as -h -o out=path, so help wins. A value
+    // given to the flag itself, or an unknown option in the cluster, is
+    // still refused.
+    let mut f = Fixture::new(LOGIN);
+    for (name, args) in [
+        (BIN, &["export", "-hoout=path"][..]),
+        ("src.export_backup", &["export", "-hoout=path"][..]),
+        (BIN, &["export", "-ho", "out"][..]),
+        // argparse 3.14 ends the cluster at an unknown letter.
+        (BIN, &["export", "-hx"][..]),
+    ] {
+        let (out, _) = f.expect(name, args, 0);
+        assert!(out.starts_with("usage: "), "{args:?}: {out}");
+    }
+    assert!(f.handler.calls.is_empty());
+    for (args, error) in [
+        (&["export", "-h=value"][..], "argument -h/--help: ignored explicit argument 'value'"),
+        (&["export", "-ho"][..], "argument -o/--output: expected one argument"),
+    ] {
+        let (_, err) = f.expect(BIN, args, 2);
+        assert!(err.contains(error), "{args:?}: {err}");
+    }
+}
+
+#[test]
 fn implicit_migration_requires_an_explicit_launcher_setting() {
     let unmigrated =
         |f: &Fixture| f.handler.calls.len() == 1 && f.handler.calls[0].starts_with("gaps ");
