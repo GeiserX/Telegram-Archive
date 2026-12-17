@@ -24,6 +24,9 @@ pub struct Media {
     pub duration: Option<u64>,
     pub downloaded: bool,
     pub download_date: Option<DateTime>,
+    /// The archive's hash of the stored bytes, as read. Import never sets
+    /// it; a refresh uses it to find the file version it verified.
+    pub content_hash: Option<String>,
 }
 
 impl Media {
@@ -257,6 +260,7 @@ impl Pending {
             duration: msg["duration_seconds"].as_u64(),
             downloaded: true,
             download_date: None,
+            content_hash: None,
         };
         Some(Self {
             max,
@@ -290,6 +294,7 @@ impl Pending {
                     return Ok(Outcome::Saved);
                 }
                 self.row.kind.clone_from(&existing.kind);
+                self.row.content_hash.clone_from(&existing.content_hash);
                 // An earlier run recovered next to an unowned prefix. Put a
                 // lost copy back at that recorded path, never the prefix's.
                 let (name, path) = self.recovered(key);

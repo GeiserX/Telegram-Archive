@@ -52,6 +52,7 @@ struct Faults {
     fail_publication: bool,
     reclassify_on_refresh: bool,
     requeue_on_refresh: bool,
+    replace_on_refresh: bool,
     change_export: Option<(std::path::PathBuf, String)>,
 }
 
@@ -117,6 +118,17 @@ impl Storage for Faults {
             moved.file_path = "elsewhere/item.bin".into();
             self.db.upsert_media(k, moved)?;
         }
+        if self.replace_on_refresh {
+            // A verification repair commits new bytes at the same path.
+            self.db.upsert_media(
+                k,
+                Media {
+                    file_size: m.file_size + 5,
+                    content_hash: Some("replaced".into()),
+                    ..m.clone()
+                },
+            )?;
+        }
         if self.requeue_on_refresh {
             // A repair marks the file for refetch and keeps type and path.
             self.db.upsert_media(
@@ -150,6 +162,26 @@ fn refresh_keeps_a_reclassification_made_after_verification() {
     assert_eq!(
         (rows[0].kind.as_str(), rows[0].file_path.as_str()),
         ("document", "elsewhere/item.bin")
+    );
+}
+
+#[test]
+fn refresh_keeps_a_replacement_committed_after_verification() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut opts = setup(root);
+    let media = root.join("media");
+    let mut faults = Faults::default();
+    import(&mut faults, root, &media, &opts).unwrap();
+    let size = faults.db.media.values().flatten().next().unwrap().file_size;
+    opts.merge = true;
+    faults.replace_on_refresh = true;
+    import(&mut faults, root, &media, &opts).unwrap();
+    let rows: Vec<_> = faults.db.media.values().flatten().collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].file_size, rows[0].content_hash.as_deref()),
+        (size + 5, Some("replaced"))
     );
 }
 

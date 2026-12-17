@@ -16,17 +16,19 @@ type Row = (
     Option<i32>,
     i32,
     Option<NaiveDateTime>,
+    Option<String>,
 );
 
 pub(super) async fn load(tx: &mut Tx, key: ChatKey, message_id: i64) -> Sql<Vec<Media>> {
     let found: Vec<Row> = rows!(tx, fetch_all,
-        "SELECT id,type,file_name,file_path,file_size,mime_type,width,height,duration,downloaded,download_date
+        "SELECT id,type,file_name,file_path,file_size,mime_type,width,height,duration,downloaded,download_date,
+            content_hash
          FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 ORDER BY downloaded DESC,id",
          checked::<_, i32>(key.account_id)?, key.chat_id, message_id);
     found
         .into_iter()
         .map(
-            |(id, kind, name, path, size, mime_type, width, height, duration, downloaded, date)| {
+            |(id, kind, name, path, size, mime_type, width, height, duration, downloaded, date, hash)| {
                 Ok(Media {
                     id,
                     message_id,
@@ -40,6 +42,7 @@ pub(super) async fn load(tx: &mut Tx, key: ChatKey, message_id: i64) -> Sql<Vec<
                     duration: duration.map(checked).transpose()?,
                     downloaded: downloaded != 0,
                     download_date: date.map(civil).transpose()?,
+                    content_hash: hash,
                 })
             },
         )
@@ -74,8 +77,8 @@ pub(super) async fn publish(tx: &mut Tx, key: ChatKey, row: &Media, mode: Write)
         return Ok(false);
     }
     // A refresh writes back the type and path the import verified. Backup
-    // may have changed either since, or a repair may have requeued the file;
-    // keep their values. Lock the row on PostgreSQL, since those updates
+    // may have changed either since, or a repair may have requeued or
+    // replaced the file (new size or hash); keep their values. Lock the row on PostgreSQL, since those updates
     // need not touch the message lock.
     if let Write::Metadata = mode {
         if let Tx::Pg(t) = tx {
@@ -89,11 +92,14 @@ pub(super) async fn publish(tx: &mut Tx, key: ChatKey, row: &Media, mode: Write)
             tx,
             fetch_optional,
             "SELECT type IS DISTINCT FROM $3 OR file_path IS DISTINCT FROM $4 OR downloaded<>1
+                OR COALESCE(file_size,0)<>$5 OR content_hash IS DISTINCT FROM $6
              FROM media WHERE account_id=$1 AND id=$2",
             account,
             &row.id,
             &row.kind,
-            &row.file_path
+            &row.file_path,
+            checked::<_, i64>(row.file_size)?,
+            &row.content_hash
         );
         if changed.is_some_and(|(changed,)| changed) {
             return Ok(false);

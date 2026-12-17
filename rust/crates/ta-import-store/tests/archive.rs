@@ -321,6 +321,65 @@ async fn exercise(url: &str) {
     );
     assert_eq!(retained, ("keep".into(), "opaque".into(), None));
 
+    // A verification repair commits a replacement at the same path after
+    // the import read the row. The refresh must not write the size and
+    // metadata the import verified onto the new file.
+    let key = ChatKey {
+        account_id: 2,
+        chat_id: -5,
+    };
+    let mut store = ImportStore::new(db.clone(), Handle::current());
+    let (mut store, seen) = tokio::task::spawn_blocking(move || {
+        let seen = store.media_rows(key, 1).unwrap().remove(0);
+        (store, seen)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (seen.file_size, seen.content_hash.as_deref()),
+        (9, Some("keep"))
+    );
+    run!(
+        db,
+        "UPDATE media SET file_size=12,content_hash='replaced' WHERE id='import_-5_1' AND account_id=2"
+    );
+    let mut stale = seen.clone();
+    stale.mime_type = Some("stale/type".into());
+    let (mut store, refreshed) = tokio::task::spawn_blocking(move || {
+        let refreshed = store.refresh_media(key, stale).unwrap();
+        (store, refreshed)
+    })
+    .await
+    .unwrap();
+    assert!(!refreshed);
+    let replaced: (i64, String, String) = one!(
+        db,
+        "SELECT file_size,content_hash,mime_type FROM media WHERE id='import_-5_1' AND account_id=2"
+    );
+    assert_eq!(replaced, (12, "replaced".into(), "test/data".into()));
+    // Same size, new bytes: the hash alone tells the versions apart.
+    run!(
+        db,
+        "UPDATE media SET file_size=9,content_hash='same size' WHERE id='import_-5_1' AND account_id=2"
+    );
+    let stale = seen.clone();
+    let (mut store, refreshed) = tokio::task::spawn_blocking(move || {
+        let refreshed = store.refresh_media(key, stale).unwrap();
+        (store, refreshed)
+    })
+    .await
+    .unwrap();
+    assert!(!refreshed);
+    // The version the import verified still refreshes.
+    run!(
+        db,
+        "UPDATE media SET content_hash='keep' WHERE id='import_-5_1' AND account_id=2"
+    );
+    let refreshed = tokio::task::spawn_blocking(move || store.refresh_media(key, seen).unwrap())
+        .await
+        .unwrap();
+    assert!(refreshed);
+
     // A rejected version rolls back even earlier writes in the same batch.
     run!(
         db,
