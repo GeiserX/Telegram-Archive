@@ -64,29 +64,25 @@ pub struct ChatSummary {
     pub skipped_media: usize,
 }
 
+/// 10.x keeps its import progress apart from 9.x's `import_progress` key,
+/// which 10.x never reads, writes or clears.
 pub fn marker_key(account: i64) -> String {
     if account == DEFAULT_ACCOUNT_ID {
-        "import_progress".to_owned()
+        "import_progress_v10".to_owned()
     } else {
-        format!("import_progress_account_{account}")
+        format!("import_progress_v10_account_{account}")
     }
 }
 
-const PREFIX: usize = 1024 * 1024;
-
-/// Hash every byte. The tag keeps the value distinct from 9.x's fingerprint
-/// for every size, so 9.x never resumes from a marker this importer wrote.
+/// Hash every byte. The tag also keeps the value distinct from 9.x's
+/// size-and-first-MiB fingerprint.
 pub fn fingerprint(file: &mut File) -> io::Result<String> {
-    Ok(hash_export(file, io::sink())?.0)
+    hash_export(file, io::sink())
 }
 
-/// Return the full fingerprint and 9.x's fingerprint: size plus a hash of
-/// the first MiB.
-fn hash_export(file: &mut File, mut stage: impl Write) -> io::Result<(String, String)> {
+fn hash_export(file: &mut File, mut stage: impl Write) -> io::Result<String> {
     file.rewind()?;
     let mut digest = Sha256::new();
-    let mut prefix = Sha256::new();
-    let mut seen = 0;
     let mut buf = [0; 16384];
     loop {
         let n = file.read(&mut buf)?;
@@ -94,17 +90,10 @@ fn hash_export(file: &mut File, mut stage: impl Write) -> io::Result<(String, St
             break;
         }
         digest.update(&buf[..n]);
-        let take = n.min(PREFIX - seen);
-        prefix.update(&buf[..take]);
-        seen += take;
         stage.write_all(&buf[..n])?;
     }
     file.rewind()?;
-    let len = file.metadata()?.len();
-    Ok((
-        format!("sha256:{}", hex::encode(digest.finalize())),
-        format!("{len}:{}", hex::encode(prefix.finalize())),
-    ))
+    Ok(format!("sha256:{}", hex::encode(digest.finalize())))
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -201,20 +190,14 @@ impl<S: Storage> Run<'_, S> {
             }
         }
         if !options.dry_run && !media_only {
-            // Python checkpoints even a refusal. Only a matching marker
-            // from the previous invocation permits replay without --merge.
+            // Only a chat this importer started writing may be replayed
+            // without --merge. A refusal writes nothing: it grants no later
+            // write and keeps any other export's checkpoint.
             let resuming = self
                 .resume
                 .as_ref()
                 .is_some_and(|r| r.progress.started == Some(id));
             if !options.merge && !resuming && self.db.has_messages(key)? {
-                // A refused override must not replace another chat's resume
-                // point or grant a future merge into a different target.
-                if let Some(resume) = &mut self.resume
-                    && resume.progress.chat_id_override.is_none()
-                {
-                    resume.checkpoint(self.db, Some(id))?;
-                }
                 return Err(Error::AlreadyImported);
             }
             if let Some(resume) = &mut self.resume {
@@ -502,8 +485,8 @@ fn import_html(
 /// For interrupted JSON imports, repeat with the same options and
 /// export. Replay the started chat and retry only missing or failed copies
 /// in completed chats. A pending copy keeps the checkpoint until resolved.
-/// Without an override, a JSON refusal also records that chat as started.
-/// Retrying the same export then resumes it even without an explicit merge.
+/// A refusal of a populated chat writes nothing, so a retry still needs
+/// --merge. 9.x checkpoints live under another key and are never touched.
 /// Dry runs neither read nor write storage and never create media folders.
 pub fn import(
     db: &mut impl Storage,
@@ -525,7 +508,7 @@ pub fn import(
         // Parse exactly the bytes that granted resume, even if the source
         // is edited in place between fingerprinting and reading the marker.
         let mut staged = tempfile::tempfile()?;
-        let (fingerprint, legacy) = hash_export(&mut file, &mut staged)?;
+        let fingerprint = hash_export(&mut file, &mut staged)?;
         staged.rewind()?;
         file = staged;
         let chat_id_override = options.chat_id_override.filter(|id| *id != 0);
@@ -535,23 +518,18 @@ pub fn import(
             .metadata(&marker)?
             .and_then(|raw| serde_json::from_str::<Progress>(&raw).ok());
         let pending = current.as_ref().is_some_and(|p| !p.retry_media.is_empty());
-        // A 9.x marker records no override and no pending attachments, so
-        // it cannot prove which source chat its started ID came from. It
-        // grants no skip or replay. Keep it intact so 9.x can still resume,
-        // and checkpoint this run beside it under the scoped key.
-        let python_marker = current.as_ref().is_some_and(|p| p.fingerprint == legacy);
         if let Some(progress) = current.filter(matches) {
             progress
         } else {
-            // Keep the account marker compatible with existing archives. If
-            // it holds pending attachments, isolate other exports by identity.
+            // If the account marker holds pending attachments, isolate other
+            // exports by identity.
             // Look there even after the original export has finished.
             let scoped = format!("{marker}_{fingerprint}_{}", chat_id_override.unwrap_or(0));
             let saved = db
                 .metadata(&scoped)?
                 .and_then(|raw| serde_json::from_str::<Progress>(&raw).ok())
                 .filter(matches);
-            if pending || python_marker || saved.is_some() {
+            if pending || saved.is_some() {
                 marker = scoped;
             }
             saved.unwrap_or_else(|| Progress {
@@ -611,7 +589,6 @@ pub fn import(
             .retry_media
             .retain(|_, pending| !pending.is_empty());
         if resume.progress.retry_media.is_empty() {
-            // Never clear a 9.x marker: this run ignored it.
             run.db.set_metadata(&resume.marker, "")?;
         } else {
             // Only pending copies keep this marker. Record that the export

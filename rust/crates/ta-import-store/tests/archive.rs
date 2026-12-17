@@ -107,7 +107,7 @@ async fn exercise(url: &str) {
     assert_eq!(count, 2);
     let (marker,): (String,) = one!(
         db,
-        "SELECT value FROM metadata WHERE key='import_progress_account_2'"
+        "SELECT value FROM metadata WHERE key='import_progress_v10_account_2'"
     );
     let progress: Value = serde_json::from_str(&marker).unwrap();
     assert_eq!(progress["completed"], json!([4]));
@@ -129,7 +129,7 @@ async fn exercise(url: &str) {
     );
     let (marker,): (String,) = one!(
         db,
-        "SELECT value FROM metadata WHERE key='import_progress_account_2'"
+        "SELECT value FROM metadata WHERE key='import_progress_v10_account_2'"
     );
     assert!(marker.is_empty());
     let (chat_ref,): (String,) = one!(db, "SELECT ref FROM chats WHERE account_id=2 AND id=-5");
@@ -348,7 +348,7 @@ async fn exercise(url: &str) {
     assert_eq!(count, 4);
     let (marker,): (String,) = one!(
         db,
-        "SELECT value FROM metadata WHERE key='import_progress_account_2'"
+        "SELECT value FROM metadata WHERE key='import_progress_v10_account_2'"
     );
     assert_eq!(
         serde_json::from_str::<Value>(&marker).unwrap()["started"],

@@ -189,10 +189,11 @@ fn interrupted_batch_and_checkpoint_replay_converge() {
         let mut db = faults.db;
         assert_eq!(db.messages[&key(-5)].len(), if after_sync { 4 } else { 2 });
         let marker: Value =
-            serde_json::from_str(&db.metadata["import_progress_account_2"]).unwrap();
+            serde_json::from_str(&db.metadata["import_progress_v10_account_2"]).unwrap();
         assert_eq!(marker["started"], -5);
         assert_eq!(marker["completed"], json!([4]));
-        assert!(!db.metadata.contains_key("import_progress"));
+        assert!(!db.metadata.contains_key("import_progress_v10"));
+        assert!(!db.metadata.contains_key(PYTHON_KEY));
         let adopted = media::reconcile(&mut db, key(-5), 2, "video")
             .unwrap()
             .unwrap();
@@ -228,7 +229,7 @@ fn interrupted_batch_and_checkpoint_replay_converge() {
 }
 
 #[test]
-fn refusal_checkpoints_only_the_current_chat_for_the_same_export() {
+fn a_changed_export_is_refused_without_writing_names_or_progress() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     let media = root.join("media");
@@ -236,39 +237,16 @@ fn refusal_checkpoints_only_the_current_chat_for_the_same_export() {
     let mut db = MemoryStore::default();
     import(&mut db, root, &media, &options).unwrap();
     let path = root.join("result.json");
-    let marker = marker_key(options.account_id);
-    for (completed, started) in [("[]", 4), ("[4]", -5)] {
-        assert!(matches!(
-            import(&mut db, root, &media, &options),
-            Err(Error::AlreadyImported)
-        ));
-        let hash = fingerprint(&mut fs::File::open(&path).unwrap()).unwrap();
-        assert_eq!(
-            db.metadata[&marker],
-            format!(
-                r#"{{"fingerprint": "{hash}", "completed": {completed}, "started": {started}}}"#
-            )
-        );
-    }
-    let replay = import(&mut db, root, &media, &options).unwrap();
-    assert_eq!((replay.chats_skipped, replay.chats_imported), (1, 1));
-    assert!(db.metadata[&marker].is_empty());
-
-    // A different export must pass the populated-chat guard again.
-    assert!(matches!(
-        import(&mut db, root, &media, &options),
-        Err(Error::AlreadyImported)
-    ));
-    let previous = db.metadata[&marker].clone();
     let changed = fs::read_to_string(&path)
         .unwrap()
         .replace("Private", "Changed");
     fs::write(&path, changed).unwrap();
+    let before = db.metadata.clone();
     assert!(matches!(
         import(&mut db, root, &media, &options),
         Err(Error::AlreadyImported)
     ));
-    assert_ne!(db.metadata[&marker], previous);
+    assert_eq!(db.metadata, before);
     assert_eq!(db.chats[&key(4)].1.first_name.as_deref(), Some("Private"));
 }
 
@@ -336,7 +314,7 @@ fn fresh_merge_and_incomplete_or_stale_markers() {
     opts.skip_media = true;
     import(&mut db, root, &media, &opts).unwrap();
     assert_eq!(db.chats.len(), 4);
-    assert_eq!(marker_key(1), "import_progress");
+    assert_eq!(marker_key(1), "import_progress_v10");
 }
 
 #[test]
@@ -940,7 +918,7 @@ fn finished_marker_with_pending_copy_still_restores_removed_or_merged_chats() {
 }
 
 #[test]
-fn python_marker_over_one_mib_is_kept_and_grants_no_skip() {
+fn a_9x_checkpoint_over_one_mib_grants_nothing_and_is_kept() {
     use sha2::{Digest, Sha256};
     let tmp = tempdir().unwrap();
     let root = tmp.path();
@@ -960,51 +938,34 @@ fn python_marker_over_one_mib_is_kept_and_grants_no_skip() {
     };
     let mut db = MemoryStore::default();
     import(&mut db, root, root, &opts).unwrap();
-
-    let main = marker_key(2);
-    let full = fingerprint(&mut fs::File::open(&path).unwrap()).unwrap();
-    let scoped = format!("{main}_{full}_0");
     let legacy = format!(
         "{}:{}",
         data.len(),
         hex::encode(Sha256::digest(&data.as_bytes()[..1024 * 1024]))
     );
     let python = json!({"fingerprint":legacy,"completed":[101],"started":-5}).to_string();
-    let progress =
-        |db: &MemoryStore| -> Value { serde_json::from_str(&db.metadata[&scoped]).unwrap() };
+    db.set_metadata(PYTHON_KEY, &python).unwrap();
 
-    // The legacy digest cannot vouch for chat 101, so it is not skipped.
-    // Each refusal checkpoints beside Python's marker, never over it.
-    db.set_metadata(&main, &python).unwrap();
-    for (completed, started) in [(json!([]), 101), (json!([101]), -5)] {
-        assert!(matches!(
-            import(&mut db, root, root, &opts),
-            Err(Error::AlreadyImported)
-        ));
-        assert_eq!(db.metadata[&main], python);
-        assert_eq!(progress(&db)["completed"], completed);
-        assert_eq!(progress(&db)["started"], started);
-    }
-    let summary = import(&mut db, root, root, &opts).unwrap();
-    assert_eq!((summary.chats_skipped, summary.total_messages), (1, 2));
-    // Rust never clears Python's marker, so 9.x can still resume from it.
-    assert_eq!(db.metadata[&main], python);
-    assert!(db.metadata[&scoped].is_empty());
+    // 9.x's resume point cannot vouch for chat 101: no skip, no replay.
+    let before = db.metadata.clone();
+    assert!(matches!(
+        import(&mut db, root, root, &opts),
+        Err(Error::AlreadyImported)
+    ));
+    assert_eq!(db.metadata, before);
 
-    // A --merge run walks the whole export and still leaves it as it was.
+    // A --merge run walks the whole export and leaves 9.x's key as it was.
     opts.merge = true;
     let summary = import(&mut db, root, root, &opts).unwrap();
     assert_eq!((summary.chats_imported, summary.total_messages), (2, 3));
-    assert_eq!(db.metadata[&main], python);
-    assert!(db.metadata[&scoped].is_empty());
-    assert_eq!(db.messages[&key(101)].len(), 1);
-    assert_eq!(db.messages[&key(-5)].len(), 2);
+    assert_eq!(db.metadata[PYTHON_KEY], python);
+    assert!(db.metadata[&marker_key(2)].is_empty());
 
     // So does a run that imports only the first chat into an explicit ID.
     opts.chat_id_override = Some(77);
     let summary = import(&mut db, root, root, &opts).unwrap();
     assert_eq!((summary.chats_imported, summary.total_messages), (1, 1));
-    assert_eq!(db.metadata[&main], python);
+    assert_eq!(db.metadata[PYTHON_KEY], python);
 }
 
 #[test]
@@ -1014,28 +975,121 @@ fn short_exports_share_no_marker_with_python() {
     let root = tmp.path();
     let media = root.join("media");
     let options = setup(root);
-    let mut db = MemoryStore::default();
-    import(&mut db, root, &media, &options).unwrap();
     let data = fs::read(root.join("result.json")).unwrap();
     let python = format!("{}:{}", data.len(), hex::encode(Sha256::digest(&data)));
-    let marker = marker_key(options.account_id);
 
-    // 9.14.2 would resume from a marker with its own fingerprint, without
-    // the override or pending attachments only Rust records.
-    assert!(matches!(
-        import(&mut db, root, &media, &options),
-        Err(Error::AlreadyImported)
-    ));
-    let saved: Value = serde_json::from_str(&db.metadata[&marker]).unwrap();
+    // 9.14.2 would resume from a checkpoint with its own key and
+    // fingerprint, without the override or pending attachments only 10.x
+    // records. 10.x uses neither.
+    let mut faults = Faults {
+        fail_batch: 3,
+        ..Default::default()
+    };
+    assert!(import(&mut faults, root, &media, &options).is_err());
+    let saved: Value = serde_json::from_str(&faults.db.metadata[&marker_key(2)]).unwrap();
     assert_ne!(saved["fingerprint"], python.as_str());
+    assert!(!faults.db.metadata.contains_key(PYTHON_KEY));
 
-    // Python's marker for the same short export grants Rust no skip or
-    // replay either, and stays byte for byte for 9.x.
+    // 9.x's checkpoint for the same short export grants 10.x nothing either.
+    let mut db = MemoryStore::default();
+    import(&mut db, root, &media, &options).unwrap();
     let python = json!({"fingerprint":python,"completed":[4],"started":-5}).to_string();
-    db.set_metadata(&marker, &python).unwrap();
+    db.set_metadata(PYTHON_KEY, &python).unwrap();
     assert!(matches!(
         import(&mut db, root, &media, &options),
         Err(Error::AlreadyImported)
     ));
-    assert_eq!(db.metadata[&marker], python);
+    assert_eq!(db.metadata[PYTHON_KEY], python);
+}
+
+// 9.14.2's own checkpoint key for account 2.
+const PYTHON_KEY: &str = "import_progress_account_2";
+
+#[test]
+fn a_refused_import_writes_nothing_and_stays_refused() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    let options = setup(root);
+    let mut db = MemoryStore::default();
+    import(&mut db, root, &media, &options).unwrap();
+    let before = db.metadata.clone();
+    // A populated chat needs --merge, on every retry of the same command.
+    for _ in 0..2 {
+        assert!(matches!(
+            import(&mut db, root, &media, &options),
+            Err(Error::AlreadyImported)
+        ));
+        assert_eq!(db.metadata, before);
+    }
+}
+
+#[test]
+fn a_refused_export_leaves_another_exports_checkpoint() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    let options = setup(root);
+    let mut faults = Faults {
+        fail_batch: 3,
+        ..Default::default()
+    };
+    assert!(matches!(
+        import(&mut faults, root, &media, &options),
+        Err(Error::Storage(_))
+    ));
+    let saved = faults.db.metadata[&marker_key(2)].clone();
+    let other = tempdir().unwrap();
+    fs::write(
+        other.path().join("result.json"),
+        r#"{"id":4,"type":"personal_chat","messages":[{"id":1,"date_unixtime":0,"text":"other"}]}"#,
+    )
+    .unwrap();
+    faults.fail_batch = 0;
+    assert!(matches!(
+        import(&mut faults, other.path(), &media, &options),
+        Err(Error::AlreadyImported)
+    ));
+    assert_eq!(faults.db.metadata[&marker_key(2)], saved);
+    let summary = import(&mut faults, root, &media, &options).unwrap();
+    assert_eq!(summary.chats_skipped, 1);
+    assert_eq!(faults.db.messages[&key(-5)].len(), 4);
+}
+
+#[test]
+fn a_9x_checkpoint_is_never_written_or_cleared() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    let options = setup(root);
+    let mut db = MemoryStore::default();
+    let python = json!({"fingerprint":"1:00","completed":[4],"started":-5}).to_string();
+    db.set_metadata(PYTHON_KEY, &python).unwrap();
+    import(&mut db, root, &media, &options).unwrap();
+    assert_eq!(db.metadata[PYTHON_KEY], python);
+}
+
+#[test]
+fn a_pending_checkpoint_survives_9x_writing_and_clearing_its_key() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    fs::write(
+        root.join("result.json"),
+        r#"{"id":4,"type":"personal_chat","messages":[{"id":1,"date_unixtime":0,"file":"lost.bin"}]}"#,
+    )
+    .unwrap();
+    let options = Options {
+        account_id: 2,
+        ..Default::default()
+    };
+    let mut db = MemoryStore::default();
+    import(&mut db, root, &media, &options).unwrap();
+    // 9.x imports another export, then clears its key when it finishes.
+    db.set_metadata(PYTHON_KEY, r#"{"fingerprint":"1:00","completed":[],"started":7}"#)
+        .unwrap();
+    db.set_metadata(PYTHON_KEY, "").unwrap();
+    fs::write(root.join("lost.bin"), b"found").unwrap();
+    let summary = import(&mut db, root, &media, &options).unwrap();
+    assert_eq!((summary.total_messages, summary.total_media), (0, 1));
 }
