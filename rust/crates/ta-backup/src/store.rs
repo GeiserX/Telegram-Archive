@@ -69,6 +69,7 @@ macro_rules! rows {
 
 struct CurrentMedia {
     id: String,
+    path: Option<String>,
     recorded: bool,
     downloaded: bool,
     kind: Option<String>,
@@ -347,18 +348,28 @@ impl Tx {
         chat: i64,
         message: i64,
     ) -> Result<Option<CurrentMedia>> {
-        type Row = (String, Option<String>, Option<String>, Option<String>, i32);
+        type Row = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i32,
+            Option<String>,
+        );
         let row:Option<Row> = rows!(self,fetch_optional,
-            "SELECT id,type,telegram_file_id,file_name,COALESCE(downloaded,0) FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
+            "SELECT id,type,telegram_file_id,file_name,COALESCE(downloaded,0),file_path FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
             ORDER BY downloaded DESC,id LIMIT 1",a,chat,message);
-        Ok(row.map(|(id, kind, file, name, downloaded)| CurrentMedia {
-            id,
-            kind,
-            downloaded: downloaded != 0,
-            recorded: file.as_ref().is_some_and(|f| !f.is_empty()),
-            file_id: ta_messages::stored_media_file_id(file.as_deref(), name.as_deref())
-                .map(str::to_owned),
-        }))
+        Ok(
+            row.map(|(id, kind, file, name, downloaded, path)| CurrentMedia {
+                id,
+                path,
+                kind,
+                downloaded: downloaded != 0,
+                recorded: file.as_ref().is_some_and(|f| !f.is_empty()),
+                file_id: ta_messages::stored_media_file_id(file.as_deref(), name.as_deref())
+                    .map(str::to_owned),
+            }),
+        )
     }
 
     pub(super) async fn save_media(
@@ -372,19 +383,34 @@ impl Tx {
             return Ok(());
         };
         let message = item.message.id;
-        let (file, missing, observed) = match &item.download {
-            Download::Stored(file) | Download::Kept(file) => (Some(file), None, 1_i32),
-            Download::Pending(path) => (None, path.as_ref().and_then(|p| p.still_missing()), 1),
-            Download::Deferred => (None, None, 0),
+        let current = self.current_media(a, chat, message).await?;
+        let (file, missing, observed, kept) = match &item.download {
+            Download::Stored(file) => (Some(file), None, 1_i32, false),
+            // A kept file stays as its row names it only while that row
+            // still names, as downloaded, the path this sweep inspected. A
+            // message deleted meanwhile is written again with the kept
+            // path. A row that changed meanwhile, by an edit or by the
+            // verifier clearing a lost file, keeps its newer state: nothing
+            // is certified over it.
+            Download::Kept(file, stored) => match &current {
+                None => (Some(file), None, 1, false),
+                Some(row) if row.downloaded && row.path.as_deref() == Some(stored) => {
+                    (Some(file), None, 1, true)
+                }
+                Some(_) => (None, None, 1, false),
+            },
+            Download::Pending(path) => (
+                None,
+                path.as_ref().and_then(|p| p.still_missing()),
+                1,
+                false,
+            ),
+            Download::Deferred => (None, None, 0, false),
             // The row stays exactly as it is.
             Download::Untouched => return Ok(()),
         };
         let file_id = media.file_id.map(|id| id.to_string());
         let kind = media.kind;
-        let current = self.current_media(a, chat, message).await?;
-        // A kept file keeps its row's path only while that row exists. A
-        // message deleted meanwhile is written again with the kept path.
-        let retained = current.is_some();
         let id = match current {
             Some(row)
                 if row.recorded && file_id.as_ref().is_none_or(|id| row.conflicts(kind, id)) =>
@@ -442,7 +468,6 @@ impl Tx {
         // A kept file stays as its row names it: path, name and the
         // download date are not rewritten. Its hash is the one just verified,
         // so a hash recorded for a shorter file is corrected.
-        let kept = retained && matches!(item.download, Download::Kept(_));
         let written = file.filter(|_| !kept);
         let path = written
             .map(|f| f.path.to_str().ok_or(Error::Storage))

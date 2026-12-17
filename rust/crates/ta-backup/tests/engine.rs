@@ -2662,6 +2662,53 @@ async fn a_kept_file_whose_row_is_deleted_meanwhile_keeps_its_path() {
     assert_eq!(std::fs::read(root.join(path)).unwrap(), [1, 2, 3]);
 }
 
+// A kept file is bound to the row this sweep inspected. When that row
+// changes before the batch is written, the newer state stays: no row ends
+// downloaded with no path, and a cleared or moved file is not put back.
+#[tokio::test]
+async fn a_kept_file_never_overrides_a_row_that_changed_meanwhile() {
+    for (change, expected) in [
+        // The verifier found the file lost: path cleared, row pending.
+        (
+            "UPDATE media SET file_path=NULL,downloaded=0 WHERE chat_id=44 AND message_id=7",
+            (None, 0),
+        ),
+        // A listener edit away and back: a fresh pending row for this file.
+        (
+            "UPDATE media SET file_path=NULL,downloaded=0,telegram_file_id='123456789012345'
+             WHERE chat_id=44 AND message_id=7",
+            (None, 0),
+        ),
+        // Another writer moved the row to another file of its own.
+        (
+            "UPDATE media SET file_path='44/other.bin' WHERE chat_id=44 AND message_id=7",
+            (Some("44/other.bin"), 1),
+        ),
+    ] {
+        let (_, pool, dir, a) = setup().await;
+        let root = dir.path();
+        let name = "123456789012345_scan.bin";
+        legacy_row(&a, &pool, root, name, (3, None), &[1, 2, 3]).await;
+        let mut client = Transport::new(vec![scan(123456789012345, None), attachment(8, 555)]);
+        client.downloads = [Ok(vec![4, 5, 6])].into();
+        client.race_sql = Some((pool.clone(), change));
+        a.sweep(&mut client, time(), 2.try_into().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(client.transfers, 1, "{change}");
+        let row = legacy_state(&pool).await;
+        assert_eq!(
+            (row.0.as_deref(), row.5),
+            (expected.0, expected.1),
+            "{change}"
+        );
+        assert_eq!(
+            std::fs::read(root.join("44").join(name)).unwrap(),
+            [1, 2, 3]
+        );
+    }
+}
+
 // An edit that names another file than the old file name's ID replaces the
 // row, as in 9.x (db/adapter.py:6127-6135). The old row and file stay in
 // media_versions; the new attachment is not marked downloaded without a file.

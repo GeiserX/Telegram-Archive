@@ -15,8 +15,8 @@ pub(super) enum Download {
     Pending(Option<Missing>),
     Stored(FileRecord),
     // The file of a row from before file IDs were recorded, kept as the
-    // row names it.
-    Kept(FileRecord),
+    // row names it, with the stored path this sweep inspected.
+    Kept(FileRecord, String),
     // A downloaded row from before file IDs were recorded whose name does
     // not prove it holds this file, while that file is there and whole. It
     // stays exactly as it is, as in 9.x.
@@ -663,14 +663,14 @@ impl Archive {
                         &root,
                         chat,
                         name.clone(),
-                        Some((stored, hash)),
+                        Some((stored.clone(), hash)),
                         dedup,
                     )?;
                     if let (dest, None) = &legacy
                         && dest.adopted
                         && let Some(file) = dest.whole(size)?
                     {
-                        return Ok((legacy.0, Ok(Some(file)), None, true));
+                        return Ok((legacy.0, Ok(Some(file)), None, Some(stored)));
                     }
                     Destination::prepare(&root, chat, name, None, dedup)?
                 }
@@ -680,7 +680,7 @@ impl Archive {
             };
             // A failed reuse must keep the evidence that the old file is gone.
             let existing = dest.existing(size);
-            Ok::<_, Error>((dest, existing, missing.or(gone), false))
+            Ok::<_, Error>((dest, existing, missing.or(gone), None))
         })
         .await
         .map_err(|_| Error::Storage)?;
@@ -688,8 +688,12 @@ impl Archive {
             return Ok(Download::Pending(None));
         };
         match existing {
-            Ok(Some(file)) if kept => return Ok(Download::Kept(file)),
-            Ok(Some(file)) => return Ok(Download::Stored(file)),
+            Ok(Some(file)) => {
+                return Ok(match kept {
+                    Some(stored) => Download::Kept(file, stored),
+                    None => Download::Stored(file),
+                });
+            }
             Ok(None) => {}
             Err(_) => return Ok(Download::Pending(missing)),
         }
