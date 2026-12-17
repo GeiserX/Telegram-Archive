@@ -290,30 +290,53 @@ pub(crate) async fn transfer(
     };
     let mut refreshed;
     let mut current = original;
+    let mut timed_out = false;
     let policy = source.refresh_policy();
     // A refreshed reference must still identify the original attachment.
     for attempt in 1..=policy.max_attempts {
+        let more = attempt < policy.max_attempts;
         let save = source.save(
             &current.download,
             path,
             &options,
             config.media_flood_sleep_threshold,
         );
+        // None is a download that ran out of DOWNLOAD_TIMEOUT_SECONDS. The
+        // backup has that limit and 0 or less turns it off
+        // (telegram_backup.py:5006-5007); the live listener has none.
         let result = if config.download_timeout_seconds > 0 {
             tokio::time::timeout(
                 Duration::from_secs(config.download_timeout_seconds as u64),
                 save,
             )
             .await
-            .map_err(|_| Error::Disconnected)?
+            .ok()
         } else {
-            save.await
+            Some(save.await)
         };
         match result {
-            Ok(FileOutcome::Saved { bytes }) if bytes == size => return Ok(()),
-            Ok(FileOutcome::Saved { bytes }) if bytes < size => return Err(Error::Short),
-            Ok(_) => return Err(Error::Size),
-            Err(Error::RefreshFile) if attempt < policy.max_attempts => {
+            Some(Ok(FileOutcome::Saved { bytes })) if bytes == size => return Ok(()),
+            Some(Ok(FileOutcome::Saved { bytes })) if bytes < size => return Err(Error::Short),
+            // A timeout can stop an attempt after it published the file. The
+            // destination did not exist before the first attempt, so a whole
+            // file there now is complete. Any other file is refused.
+            Some(Ok(FileOutcome::Exists))
+                if timed_out
+                    && std::fs::symlink_metadata(path)
+                        .is_ok_and(|m| m.is_file() && m.len() == size) =>
+            {
+                return Ok(());
+            }
+            Some(Ok(_)) => return Err(Error::Size),
+            // A download that timed out or stopped short of the declared
+            // size is tried again at once with the same reference: no
+            // refresh and no wait (telegram_backup.py:4981-4992 and
+            // :5020-5036). Its staging file is already gone, so the next
+            // attempt starts clean (:4966-4967).
+            None if more => timed_out = true,
+            Some(Err(Error::Short)) if more => {}
+            None => return Err(Error::Disconnected),
+            Some(Err(Error::RefreshFile)) if more => {
                 // A refresh that misses its deadline, or fails on Telegram's
                 // side, keeps the current reference and tries the file again,
                 // as 9.x does (telegram_backup.py:4913-4915 and :5004-5018).
@@ -344,21 +367,19 @@ pub(crate) async fn transfer(
                 refreshed = file;
                 current = &refreshed;
             }
-            Err(e) => return Err(e),
+            Some(Err(e)) => return Err(e),
         }
     }
     Err(Error::RefreshFile)
 }
 
 /// The refresh failures that 9.x swallows: RPC, connection and I/O errors
-/// (telegram_backup.py:4913). Any other failure ends the transfer.
+/// (telegram_backup.py:4913). Any other failure ends the transfer. A
+/// protocol failure is not in that list: Telethon raises it as
+/// TypeNotFoundError, InvalidBufferError or SecurityError.
 fn passing(error: &Error) -> bool {
     matches!(
         error,
-        Error::Rpc { .. }
-            | Error::Flood { .. }
-            | Error::Disconnected
-            | Error::Protocol
-            | Error::File(_)
+        Error::Rpc { .. } | Error::Flood { .. } | Error::Disconnected | Error::File(_)
     )
 }
