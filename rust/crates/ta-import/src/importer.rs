@@ -426,8 +426,8 @@ fn html_pages(export: &Path) -> Result<BTreeSet<u64>> {
     Ok(numbers)
 }
 
-/// A page that cannot be read, or that has no content at all. Every page
-/// Desktop writes has at least its header, even without messages.
+/// A page that cannot be read, or that has no content at all. The parser
+/// also refuses a page with neither Desktop's header nor a message block.
 fn readable_page(export: &Path, name: &str) -> Option<String> {
     read_page(export, name)
         .ok()
@@ -487,10 +487,8 @@ fn import_html(
         }
         next = number.saturating_add(1);
         let name = page_name(number);
-        match readable_page(export, &name) {
-            Some(page) => {
-                let (records, links) = parser.page(&page);
-                drop(page);
+        match readable_page(export, &name).and_then(|page| parser.page(&page)) {
+            Some((records, links)) => {
                 rows.extend(records);
                 // Desktop links each page to the next one it wrote.
                 linked = links

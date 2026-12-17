@@ -45,8 +45,15 @@ impl Parser {
     }
 
     /// The records of one page, and the targets of its pagination links.
-    pub fn page(&mut self, page: &str) -> (Vec<Value>, Vec<String>) {
+    /// None for a page Desktop did not write: one with neither its header
+    /// nor a message block.
+    pub fn page(&mut self, page: &str) -> Option<(Vec<Value>, Vec<String>)> {
         let doc = Html::parse_document(page);
+        if doc.select(selector!(".page_header")).next().is_none()
+            && doc.select(selector!("div.message")).next().is_none()
+        {
+            return None;
+        }
         if self.title == "Unknown"
             && let Some(header) = doc
                 .select(selector!(".page_header .text.bold"))
@@ -65,7 +72,7 @@ impl Parser {
                 messages.push(message);
             }
         }
-        (messages, links)
+        Some((messages, links))
     }
 
     fn block(&mut self, block: ElementRef<'_>) -> Option<Value> {
@@ -93,10 +100,15 @@ impl Parser {
             self.gap();
             return Some(json!({"id": id}));
         };
-        let mut date = body.select(selector!(".date")).next();
-        if service && date.is_none() {
-            date = block.select(selector!(".date")).next();
-        }
+        // A regular message's date is a direct child of .body. A forward's
+        // own date sits deeper, in its origin line, and is not this date.
+        let date = if service {
+            body.select(selector!(".date"))
+                .next()
+                .or_else(|| block.select(selector!(".date")).next())
+        } else {
+            direct_div(body, "date")
+        };
         let date = date.and_then(|el| html_date(el.attr("title")?));
         if service {
             return Some(json!({
@@ -495,7 +507,9 @@ mod tests {
         let mut parser = Parser::default();
         let mut rows = Vec::new();
         for page in pages {
-            rows.extend(parser.page(page).0);
+            if let Some((records, _)) = parser.page(page) {
+                rows.extend(records);
+            }
         }
         Ok((parser.title, rows))
     }

@@ -1075,8 +1075,17 @@ fn the_largest_page_number_does_not_overflow() {
 }
 
 #[test]
-fn a_blank_page_is_unreadable_but_a_page_without_messages_is_not() {
-    for (middle, warned) in [("", true), (" \n\t", true), (HEADER, false)] {
+fn a_page_without_desktop_content_is_unreadable() {
+    // Every page Desktop writes has its header. A page with neither a
+    // header nor a message block is not one Desktop wrote.
+    let headerless = desktop(2, None, "");
+    for (middle, warned) in [
+        ("", true),
+        (" \n\t", true),
+        ("copy failed", true),
+        (HEADER, false),
+        (headerless.as_str(), false),
+    ] {
         let dir = tempdir().unwrap();
         let root = dir.path();
         fs::write(
@@ -1100,4 +1109,15 @@ fn a_blank_page_is_unreadable_but_a_page_without_messages_is_not() {
         assert_eq!(db.sync.is_empty(), warned, "{middle:?}");
         assert_eq!(db.messages[&KEY][&3].sender_name.is_none(), warned);
     }
+}
+
+#[test]
+fn a_forward_without_its_own_date_is_rejected() {
+    // 1385-1390 writes the message date as a direct child of .body. The
+    // forward's own date (1418) sits inside its origin line.
+    let forward = r#"<div class="message default clearfix" id="message1"><div class="body"><div class="from_name">Ada</div><div class="forwarded body"><div class="from_name">News<span class="date details" title="01.01.2024 09:00:00 UTC+02:00"> 01.01.2024 09:00:00</span></div><div class="text">Quoted</div></div></div></div>"#;
+    let (summary, db) = import_pages(&[("messages.html", forward.to_owned())], &[]);
+    assert_eq!(summary.details[0].skipped_messages, 1);
+    assert!(db.messages.get(&KEY).is_none_or(|rows| rows.is_empty()));
+    assert!(db.sync.is_empty());
 }
