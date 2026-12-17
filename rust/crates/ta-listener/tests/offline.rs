@@ -1334,6 +1334,58 @@ async fn a_chat_link_to_a_shared_alias_is_read_through_to_its_file() {
     );
 }
 
+// A chat link whose target is gone is restored as 9.x restores it: the file
+// is downloaded into the target under its own name, with _shared and the
+// bucket made as needed, and the row is stored before the acknowledgment.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dangling_live_link_restores_its_target() {
+    for dedup in ["true", "false"] {
+        for shared_present in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let cfg = config(&[
+                ("BACKUP_PATH", root.path().to_str().unwrap()),
+                ("DEDUPLICATE_MEDIA", dedup),
+            ]);
+            let (mut listener, pool) = setup(&cfg).await;
+            let shared = cfg.media_path.join("_shared");
+            if shared_present {
+                // _shared is there, but the link's bucket is gone.
+                std::fs::create_dir_all(shared.join("03")).unwrap();
+            }
+            std::fs::create_dir_all(cfg.media_path.join("7")).unwrap();
+            let link = cfg.media_path.join("7/12345_test.bin");
+            let target = std::path::Path::new("../_shared/ab/12345_test.bin");
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let mut feed = Feed {
+                queue: VecDeque::from([batch(vec![new(doc(12345))])]),
+                acks: 0,
+                fail_ack: false,
+                held: None,
+            };
+            assert!(
+                listener
+                    .drive(&mut feed, &mut Offline, pending())
+                    .await
+                    .is_err()
+            );
+            let case = format!("dedup {dedup}, _shared present {shared_present}");
+            assert_eq!(feed.acks, 1, "{case}");
+            assert_eq!(std::fs::read_link(&link).unwrap(), target, "{case}");
+            assert_eq!(std::fs::read(&link).unwrap(), [1, 2, 3], "{case}");
+            assert_eq!(
+                scalar(
+                    &pool,
+                    "SELECT count(*) FROM media WHERE chat_id=7 AND downloaded=1 AND file_size=3"
+                )
+                .await,
+                1,
+                "{case}"
+            );
+        }
+    }
+}
+
 // A short file at the chat path is repaired by the download, even when
 // _shared holds a whole file under the same name.
 #[tokio::test]

@@ -139,12 +139,14 @@ impl Attachment {
             if fs::symlink_metadata(&path).await.is_ok() {
                 let found = path.clone();
                 let (repair, file) = tokio::task::spawn_blocking(move || {
-                    (short(&found, expected), inspect(found, expected))
+                    let repair = short(&found, expected) || dangling(&found);
+                    (repair, inspect(found, expected))
                 })
                 .await
                 .ok()?;
                 // The shared publisher below extends a short file, also one
-                // behind a shared link, or keeps the download beside it.
+                // behind a shared link, or keeps the download beside it. It
+                // restores the target of a dangling link under its name.
                 if !repair {
                     return file;
                 }
@@ -235,6 +237,50 @@ fn target(path: &Path) -> Option<PathBuf> {
         // A missing target stays as it is: the download below restores it.
         Err(_) => Some(entry),
     }
+}
+
+// A chat link into _shared whose target is gone, as 9.x restores it
+// (message_utils.py:741-743). The target's folders are made, _shared
+// included, so the publisher can restore the target under its own name.
+// A present target is never one.
+fn dangling(path: &Path) -> bool {
+    let Ok(link) = std::fs::read_link(path) else {
+        return false;
+    };
+    if !path
+        .metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+    let Some(chat) = path.parent() else {
+        return false;
+    };
+    let Some(root) = chat.parent() else {
+        return false;
+    };
+    let shared = root.join(ta_media::layout::SHARED);
+    if std::fs::create_dir_all(&shared).is_err() {
+        return false;
+    }
+    let Ok(shared) = shared.canonicalize() else {
+        return false;
+    };
+    let target = chat.join(link);
+    let Some(folder) = target.parent() else {
+        return false;
+    };
+    if folder.canonicalize().is_ok_and(|f| f == shared) {
+        return true;
+    }
+    // Otherwise only a two-digit bucket right under _shared.
+    let bucket = folder.file_name().and_then(|b| b.to_str());
+    bucket.is_some_and(|b| b.len() == 2 && b.bytes().all(|c| c.is_ascii_hexdigit()))
+        && folder
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .is_some_and(|p| p == shared)
+        && std::fs::create_dir_all(folder).is_ok()
 }
 
 fn short(path: &Path, expected: u64) -> bool {
