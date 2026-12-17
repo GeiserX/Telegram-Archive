@@ -141,7 +141,7 @@ impl<'a> Listener<'a> {
                                 () = scope.notified() => {
                                     // A sweep changed the archived chats. Apply
                                     // them between envelopes, keeping the windows.
-                                    self.reload_scope().await?;
+                                    reload(self, &scope).await?;
                                 }
                                 batch = &mut receive => break batch.map(|_| ())?,
                             }
@@ -151,7 +151,7 @@ impl<'a> Listener<'a> {
                     // to it: the request leaves a permit.
                     tokio::select! {
                         biased;
-                        () = scope.notified() => self.reload_scope().await?,
+                        () = scope.notified() => reload(self, &scope).await?,
                         () = std::future::ready(()) => {}
                     }
                     // The source repeats the envelope until its checkpoint.
@@ -212,6 +212,17 @@ struct Status {
     account: i32,
     written: HashMap<&'static str, String>,
 }
+
+/// Apply a requested scope reload. A reload that fails is requested again,
+/// so a retry of the driver on the same listener still applies it.
+async fn reload(listener: &mut Listener<'_>, scope: &tokio::sync::Notify) -> Result<()> {
+    let result = listener.reload_scope().await;
+    if result.is_err() {
+        scope.notify_one();
+    }
+    result
+}
+
 impl Status {
     fn new(db: Database, account: i32) -> Self {
         Self {

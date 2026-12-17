@@ -1192,7 +1192,7 @@ impl Client for NoDownload {
 }
 
 // A whole file already in _shared under the same name is linked, not
-// downloaded again, as 9.x does.
+// downloaded again, when this account archived this file with those bytes.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_live_file_already_in_shared_is_linked_without_a_download() {
@@ -1202,6 +1202,7 @@ async fn a_live_file_already_in_shared_is_linked_without_a_download() {
     let shared = cfg.media_path.join("_shared/03");
     std::fs::create_dir_all(&shared).unwrap();
     std::fs::write(shared.join("12345_test.bin"), [1, 2, 3]).unwrap();
+    archived_copy(&pool, &[1, 2, 3]).await;
     let mut feed = Feed {
         queue: VecDeque::from([batch(vec![new(doc(12345))])]),
         acks: 0,
@@ -1227,6 +1228,72 @@ async fn a_live_file_already_in_shared_is_linked_without_a_download() {
         .await,
         1
     );
+}
+
+// File 12345 as an earlier message in chat 8 archived it, with these bytes.
+#[cfg(unix)]
+async fn archived_copy(pool: &SqlitePool, bytes: &[u8]) {
+    use sha2::{Digest, Sha256};
+    sqlx::raw_sql(
+        "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+             VALUES(1,8,'other','private',0);
+         INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+             VALUES(1,8,1,'1970-01-01 00:00:51.000000','old',0,0);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,file_path,
+            file_name,file_size,content_hash,downloaded)
+         VALUES (1,'8_1_document',8,1,'document','12345','8/12345_test.bin','12345_test.bin',3,$1,1)",
+    )
+    .bind(hex::encode(Sha256::digest(bytes)))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+// A shared file with this name and size but other bytes is not this file.
+// The listener fetches the file from Telegram and stores those bytes, and
+// the other shared file stays as it is.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shared_file_with_this_name_and_size_but_other_bytes_is_not_linked() {
+    use sha2::{Digest, Sha256};
+    for archived in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
+        let (mut listener, pool) = setup(&cfg).await;
+        let other = cfg.media_path.join("_shared/ab/12345_test.bin");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, [9, 9, 9]).unwrap();
+        if archived {
+            // The archive knows file 12345, with Telegram's bytes.
+            archived_copy(&pool, &[1, 2, 3]).await;
+        }
+        let mut feed = Feed {
+            queue: VecDeque::from([batch(vec![new(doc(12345))])]),
+            acks: 0,
+            fail_ack: false,
+            held: None,
+        };
+        assert!(
+            listener
+                .drive(&mut feed, &mut Offline, pending())
+                .await
+                .is_err()
+        );
+        let link = cfg.media_path.join("7/12345_test.bin");
+        assert_eq!(std::fs::read(&link).unwrap(), [1, 2, 3], "{archived}");
+        assert_eq!(std::fs::read(&other).unwrap(), [9, 9, 9], "{archived}");
+        let hash: String =
+            sqlx::query_scalar("SELECT content_hash FROM media WHERE chat_id=7 AND downloaded=1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(hash, hex::encode(Sha256::digest([1, 2, 3])), "{archived}");
+    }
 }
 
 // A short file at the chat path is repaired by the download, even when
@@ -1420,6 +1487,53 @@ async fn a_scope_change_with_the_envelope_applies_to_it() {
         held: None,
         yields: false,
     };
+    assert!(l.drive(&mut sweep, &mut Offline, pending()).await.is_err());
+    assert!(sweep.steps.is_empty());
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE chat_id=9").await,
+        1
+    );
+}
+
+// A reload that fails is not lost: the driver's retry on the same listener
+// applies it before the next envelope.
+#[tokio::test]
+async fn a_failed_scope_reload_applies_on_the_retry() {
+    let config = config(&[
+        ("INCLUDE_CHAT_IDS", "7"),
+        ("FOLLOW_CHAT_MIGRATIONS", "true"),
+    ]);
+    let (mut l, p) = setup(&config).await;
+    sqlx::query(
+        "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES(1,9,'new','private',0)",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let mut sweep = Sweep {
+        steps: VecDeque::from([Step::Envelope(batch(vec![new(msg(9, 50, "found"))]))]),
+        pool: p.clone(),
+        reload: l.scope_reload(),
+        held: None,
+        yields: false,
+    };
+    // The reload reads the followed chats from metadata; without it, it fails.
+    sqlx::query("ALTER TABLE metadata RENAME TO metadata_away")
+        .execute(&p)
+        .await
+        .unwrap();
+    sweep.reload.request();
+    assert!(l.drive(&mut sweep, &mut Offline, pending()).await.is_err());
+    assert_eq!(
+        sweep.steps.len(),
+        1,
+        "nothing is received before the reload"
+    );
+    sqlx::query("ALTER TABLE metadata_away RENAME TO metadata")
+        .execute(&p)
+        .await
+        .unwrap();
+    // The source ends with Stopped once the envelope is acknowledged.
     assert!(l.drive(&mut sweep, &mut Offline, pending()).await.is_err());
     assert!(sweep.steps.is_empty());
     assert_eq!(

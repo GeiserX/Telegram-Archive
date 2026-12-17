@@ -40,6 +40,25 @@ macro_rules! read {
         }
     }
 }
+/// Whether this account archived file `file` with exactly these bytes.
+pub(crate) async fn archived(
+    db: &Database,
+    account: i32,
+    file: &str,
+    digest: &str,
+) -> Result<bool> {
+    let row: Option<(i32,)> = read!(
+        db,
+        fetch_optional,
+        "SELECT 1 FROM media WHERE account_id=$1 AND telegram_file_id=$2 AND content_hash=$3
+         AND downloaded=1 LIMIT 1",
+        account,
+        file,
+        digest
+    );
+    Ok(row.is_some())
+}
+
 macro_rules! rows {
     ($tx:expr,$how:ident,$sql:literal $(,$arg:expr)* $(,)?)=>{
         match &mut *$tx {

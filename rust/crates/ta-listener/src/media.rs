@@ -152,9 +152,10 @@ impl Attachment {
                 }
             }
             // A whole file already in _shared under this name is linked,
-            // not downloaded again, as 9.x does. A short file at the chat
-            // path is repaired by the download below instead, and a link
-            // that cannot be made falls through to that download too.
+            // not downloaded again, only when this account archived this
+            // file with exactly those bytes. Any other file, a short file
+            // at the chat path, or a link that cannot be made goes to the
+            // download below.
             if deduplicate && !present {
                 let shared = listener
                     .config
@@ -162,8 +163,15 @@ impl Attachment {
                     .media_path
                     .join(ta_media::layout::SHARED);
                 let (name, chat) = (self.name.clone(), path.clone());
+                let (db, account, file) =
+                    (listener.db.clone(), listener.account_id(), self.id.clone());
+                let runtime = tokio::runtime::Handle::current();
                 let linked = tokio::task::spawn_blocking(move || {
-                    ta_media::download::link_shared(&shared, &name, expected, &chat)
+                    ta_media::download::link_shared(&shared, &name, expected, &chat, |digest| {
+                        runtime
+                            .block_on(crate::store::archived(&db, account, &file, digest))
+                            .unwrap_or(false)
+                    })
                 })
                 .await
                 .ok()?;

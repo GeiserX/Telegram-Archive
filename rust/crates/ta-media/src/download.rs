@@ -107,9 +107,16 @@ pub fn deduplicate_shared_file(
 }
 
 /// Link the absent chat entry `chat` to a whole shared file named `name`,
-/// instead of downloading it again, as 9.x does. False when there is no
-/// such file, or it is not `size` bytes.
-pub fn link_shared(shared: &Path, name: &str, size: u64, chat: &Path) -> io::Result<bool> {
+/// instead of downloading it again. A name and size do not prove the
+/// bytes, so `known` must accept the file's SHA-256 first. False when there
+/// is no such file, it is not `size` bytes, or `known` refuses it.
+pub fn link_shared(
+    shared: &Path,
+    name: &str,
+    size: u64,
+    chat: &Path,
+    known: impl FnOnce(&str) -> bool,
+) -> io::Result<bool> {
     let Some(blob) = resolve_shared_file_path(shared, name, None) else {
         return Ok(false);
     };
@@ -120,7 +127,7 @@ pub fn link_shared(shared: &Path, name: &str, size: u64, chat: &Path) -> io::Res
                 .metadata()
                 .is_ok_and(|m| m.is_file() && m.len() == size)
     });
-    if !whole {
+    if !whole || !known(&crate::atomic::compute_file_hash(&blob)?) {
         return Ok(false);
     }
     link_relative(&blob, chat, true)?;
