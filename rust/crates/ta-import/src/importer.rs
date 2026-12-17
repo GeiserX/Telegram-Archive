@@ -71,15 +71,15 @@ pub fn marker_key(account: i64) -> String {
 
 const PREFIX: usize = 1024 * 1024;
 
-/// Hash every byte. For files up to 1 MiB the Python fingerprint already
-/// covers the entire file. Larger exports use a distinct full-digest tag.
+/// Hash every byte. The tag keeps the value distinct from 9.x's fingerprint
+/// for every size, so 9.x never resumes from a marker this importer wrote.
 pub fn fingerprint(file: &mut File) -> io::Result<String> {
     Ok(hash_export(file, io::sink())?.0)
 }
 
-/// Return the full fingerprint and, for exports over 1 MiB, the Python
-/// fingerprint, which covers only the first MiB.
-fn hash_export(file: &mut File, mut stage: impl Write) -> io::Result<(String, Option<String>)> {
+/// Return the full fingerprint and 9.x's fingerprint: size plus a hash of
+/// the first MiB.
+fn hash_export(file: &mut File, mut stage: impl Write) -> io::Result<(String, String)> {
     file.rewind()?;
     let mut digest = Sha256::new();
     let mut prefix = Sha256::new();
@@ -98,13 +98,10 @@ fn hash_export(file: &mut File, mut stage: impl Write) -> io::Result<(String, Op
     }
     file.rewind()?;
     let len = file.metadata()?.len();
-    let hash = hex::encode(digest.finalize());
-    Ok(if len <= PREFIX as u64 {
-        (format!("{len}:{hash}"), None)
-    } else {
-        let legacy = format!("{len}:{}", hex::encode(prefix.finalize()));
-        (format!("sha256:{hash}"), Some(legacy))
-    })
+    Ok((
+        format!("sha256:{}", hex::encode(digest.finalize())),
+        format!("{len}:{}", hex::encode(prefix.finalize())),
+    ))
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -473,9 +470,7 @@ pub fn import(
         return import_html(db, export, root, options);
     }
     let mut file = open_export(export, "result.json")?;
-    let account_marker = marker_key(options.account_id);
-    let mut marker = account_marker.clone();
-    let mut python_marker = false;
+    let mut marker = marker_key(options.account_id);
     let progress = if options.dry_run {
         Progress::default()
     } else {
@@ -492,15 +487,11 @@ pub fn import(
             .metadata(&marker)?
             .and_then(|raw| serde_json::from_str::<Progress>(&raw).ok());
         let pending = current.as_ref().is_some_and(|p| !p.retry_media.is_empty());
-        // Python's marker for an export over 1 MiB hashes only the first
-        // MiB, so it cannot prove which chats the rest holds. It grants no
-        // skip or replay. Keep it intact so Python can still resume, and
-        // checkpoint this run beside it under the scoped key.
-        python_marker = legacy.is_some_and(|legacy| {
-            current
-                .as_ref()
-                .is_some_and(|p| p.fingerprint == legacy && p.retry_media.is_empty())
-        });
+        // A 9.x marker records no override and no pending attachments, so
+        // it cannot prove which source chat its started ID came from. It
+        // grants no skip or replay. Keep it intact so 9.x can still resume,
+        // and checkpoint this run beside it under the scoped key.
+        let python_marker = current.as_ref().is_some_and(|p| p.fingerprint == legacy);
         if let Some(progress) = current.filter(matches) {
             progress
         } else {
@@ -572,12 +563,8 @@ pub fn import(
             .retry_media
             .retain(|_, pending| !pending.is_empty());
         if resume.progress.retry_media.is_empty() {
+            // Never clear a 9.x marker: this run ignored it.
             run.db.set_metadata(&resume.marker, "")?;
-            // This run covered the whole export, so Python's resume point
-            // for the same file is obsolete. Python clears it the same way.
-            if python_marker {
-                run.db.set_metadata(&account_marker, "")?;
-            }
         } else {
             // Only pending copies keep this marker. Record that the export
             // finished so later runs do not treat completed chats as done

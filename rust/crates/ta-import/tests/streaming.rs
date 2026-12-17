@@ -466,7 +466,7 @@ fn fingerprint_hashes_the_whole_file_and_rewinds() {
     let mut file = fs::File::open(&path).unwrap();
     assert_eq!(
         fingerprint(&mut file).unwrap(),
-        "3:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
     assert_eq!(file.stream_position().unwrap(), 0);
     let mut bytes = vec![0; 1024 * 1024 + 1];
@@ -959,14 +959,55 @@ fn python_marker_over_one_mib_is_kept_and_grants_no_skip() {
     }
     let summary = import(&mut db, root, root, &opts).unwrap();
     assert_eq!((summary.chats_skipped, summary.total_messages), (1, 2));
-    assert!(db.metadata[&main].is_empty() && db.metadata[&scoped].is_empty());
+    // Rust never clears Python's marker, so 9.x can still resume from it.
+    assert_eq!(db.metadata[&main], python);
+    assert!(db.metadata[&scoped].is_empty());
 
-    // --merge finishes in one run and also retires Python's marker.
-    db.set_metadata(&main, &python).unwrap();
+    // A --merge run walks the whole export and still leaves it as it was.
     opts.merge = true;
     let summary = import(&mut db, root, root, &opts).unwrap();
     assert_eq!((summary.chats_imported, summary.total_messages), (2, 3));
-    assert!(db.metadata[&main].is_empty() && db.metadata[&scoped].is_empty());
+    assert_eq!(db.metadata[&main], python);
+    assert!(db.metadata[&scoped].is_empty());
     assert_eq!(db.messages[&key(101)].len(), 1);
     assert_eq!(db.messages[&key(-5)].len(), 2);
+
+    // So does a run that imports only the first chat into an explicit ID.
+    opts.chat_id_override = Some(77);
+    let summary = import(&mut db, root, root, &opts).unwrap();
+    assert_eq!((summary.chats_imported, summary.total_messages), (1, 1));
+    assert_eq!(db.metadata[&main], python);
+}
+
+#[test]
+fn short_exports_share_no_marker_with_python() {
+    use sha2::{Digest, Sha256};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    let options = setup(root);
+    let mut db = MemoryStore::default();
+    import(&mut db, root, &media, &options).unwrap();
+    let data = fs::read(root.join("result.json")).unwrap();
+    let python = format!("{}:{}", data.len(), hex::encode(Sha256::digest(&data)));
+    let marker = marker_key(options.account_id);
+
+    // 9.14.2 would resume from a marker with its own fingerprint, without
+    // the override or pending attachments only Rust records.
+    assert!(matches!(
+        import(&mut db, root, &media, &options),
+        Err(Error::AlreadyImported)
+    ));
+    let saved: Value = serde_json::from_str(&db.metadata[&marker]).unwrap();
+    assert_ne!(saved["fingerprint"], python.as_str());
+
+    // Python's marker for the same short export grants Rust no skip or
+    // replay either, and stays byte for byte for 9.x.
+    let python = json!({"fingerprint":python,"completed":[4],"started":-5}).to_string();
+    db.set_metadata(&marker, &python).unwrap();
+    assert!(matches!(
+        import(&mut db, root, &media, &options),
+        Err(Error::AlreadyImported)
+    ));
+    assert_eq!(db.metadata[&marker], python);
 }
