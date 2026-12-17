@@ -376,6 +376,8 @@ impl Tx {
             Download::Stored(file) | Download::Kept(file) => (Some(file), None, 1_i32),
             Download::Pending(path) => (None, path.as_ref().and_then(|p| p.still_missing()), 1),
             Download::Deferred => (None, None, 0),
+            // The row stays exactly as it is.
+            Download::Untouched => return Ok(()),
         };
         let file_id = media.file_id.map(|id| id.to_string());
         let kind = media.kind;
@@ -433,8 +435,9 @@ impl Tx {
                 }
             }
         };
-        // A kept file stays as its row names it: path, name, hash and the
-        // download date are not rewritten.
+        // A kept file stays as its row names it: path, name and the
+        // download date are not rewritten. Its hash is the one just verified,
+        // so a hash recorded for a shorter file is corrected.
         let kept = matches!(item.download, Download::Kept(_));
         let written = file.filter(|_| !kept);
         let path = written
@@ -468,7 +471,7 @@ impl Tx {
             AND (media.telegram_file_id=excluded.telegram_file_id OR NULLIF(media.telegram_file_id,'') IS NULL
                  OR (media.type='webpage' AND excluded.type='webpage'))",
             a,id,chat,message,kind,path,written.map(|f|f.name.as_str()).or(media.name.as_deref().filter(|_|!kept)),
-            file.map(|f|f.size).or(media.size),&media.mime,written.map(|f|&f.hash),i32::from(file.is_some()),
+            file.map(|f|f.size).or(media.size),&media.mime,file.map(|f|&f.hash),i32::from(file.is_some()),
             written.map(|_|Stamp(now)),Stamp(now),file_id,media.width,media.height,media.duration,media.skip_reason,missing,observed);
         if affected != 1 {
             return Err(Error::Database);
@@ -1127,8 +1130,9 @@ impl Archive {
         message: i64,
         file: i64,
         size: u64,
-    ) -> Result<Option<(String, Option<String>, bool)>> {
+    ) -> Result<Option<Prior>> {
         type Row = (
+            Option<String>,
             Option<String>,
             Option<String>,
             Option<String>,
@@ -1137,20 +1141,28 @@ impl Archive {
         );
         let mut tx = Tx::begin(&self.db).await?;
         let row: Option<Row> = rows!(&mut tx, fetch_optional,
-            "SELECT telegram_file_id,file_path,content_hash,file_size,COALESCE(downloaded,0) FROM media
+            "SELECT telegram_file_id,file_name,file_path,content_hash,file_size,COALESCE(downloaded,0) FROM media
              WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 ORDER BY downloaded DESC,id LIMIT 1",
             self.account,chat,message);
         tx.commit().await?;
-        let Some((id, Some(path), hash, recorded, downloaded)) = row else {
+        let Some((id, name, Some(path), hash, recorded, downloaded)) = row else {
             return Ok(None);
         };
         let whole = recorded.and_then(|r| u64::try_from(r).ok()) == Some(size);
         let hash = hash.filter(|_| whole);
+        let file = file.to_string();
         Ok(match id.filter(|id| !id.is_empty()) {
-            Some(id) if id == file.to_string() => Some((path, hash, true)),
-            // A row from before file IDs were recorded names no file to
-            // compare. Its downloaded file can still be this one.
-            None if downloaded != 0 => Some((path, hash, false)),
+            Some(id) if id == file => Some(Prior::Recorded(path, hash)),
+            // A row from before file IDs were recorded holds this file only
+            // when the ID in its file name says so. As in 9.x, that guess
+            // never certifies a row otherwise (db/adapter.py:6138-6142).
+            None if downloaded != 0 => Some(
+                if ta_messages::stored_media_file_id(None, name.as_deref()) == Some(file.as_str()) {
+                    Prior::Legacy(path, hash)
+                } else {
+                    Prior::Unproven
+                },
+            ),
             _ => None,
         })
     }
@@ -1211,4 +1223,14 @@ impl Archive {
         t.meta("stats_calculated_at", &iso(now)).await?;
         t.commit().await
     }
+}
+
+/// What a message's stored media row says about the current file.
+pub(super) enum Prior {
+    /// The row records this file's ID.
+    Recorded(String, Option<String>),
+    /// A row from before file IDs were recorded, named for this file.
+    Legacy(String, Option<String>),
+    /// A downloaded row from before file IDs, not proven to be this file.
+    Unproven,
 }

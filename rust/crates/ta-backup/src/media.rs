@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use crate::{Archive, Client, Document, Error, Prepared, Result};
+use crate::{Archive, Client, Document, Error, Prepared, Result, store::Prior};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -17,6 +17,9 @@ pub(super) enum Download {
     // The file of a row from before file IDs were recorded, kept as the
     // row names it.
     Kept(FileRecord),
+    // A downloaded row from before file IDs were recorded whose name does
+    // not prove it holds this file. It stays exactly as it is, as in 9.x.
+    Untouched,
 }
 
 pub(super) struct Missing {
@@ -495,7 +498,18 @@ impl Destination {
         if !self.deduplicate {
             match short_file(&self.path, &self.shared) {
                 Some(old) => complete(&old, &stage.path())?,
-                None => stage.publish(&self.path)?,
+                // A link from before, whose _shared file is gone, gets
+                // that file back under its old name, as `link` restores it.
+                None => match missing_target(&self.path, &self.shared)? {
+                    Some(old) => {
+                        directory(old.parent().ok_or(Error::Storage)?)?;
+                        stage.publish(&old)?;
+                        if self.path.canonicalize()? != old {
+                            return Err(Error::Storage);
+                        }
+                    }
+                    None => stage.publish(&self.path)?,
+                },
             }
             return Ok(FileRecord {
                 path: self.path,
@@ -557,9 +571,15 @@ impl Archive {
             .as_deref()
             .filter(|name| stored(name, doc))
             .map_or_else(|| filename(doc), str::to_owned);
-        let prior = self
+        let prior = match self
             .prior_file(chat, item.message.id, doc.id, doc.size)
-            .await?;
+            .await?
+        {
+            Some(Prior::Unproven) => return Ok(Download::Untouched),
+            Some(Prior::Legacy(path, hash)) => Some((path, hash, false)),
+            Some(Prior::Recorded(path, hash)) => Some((path, hash, true)),
+            None => None,
+        };
         let root = self.media.clone();
         let size = doc.size;
         let dedup = self.deduplicate;
