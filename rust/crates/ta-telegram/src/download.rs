@@ -143,9 +143,7 @@ impl Backup<'_> {
     ) -> Result<FileOutcome> {
         if source.max_bytes == 0
             || source.max_bytes > i64::MAX as u64
-            || source
-                .expected_bytes
-                .is_some_and(|n| n == 0 || n > source.max_bytes)
+            || source.expected_bytes.is_some_and(|n| n > source.max_bytes)
         {
             return Err(Error::Size);
         }
@@ -173,7 +171,9 @@ impl Backup<'_> {
         let dc = source
             .dc
             .unwrap_or(self.session.home_dc_id().map_err(|_| Error::Store)?);
-        let mut complete = None;
+        // As in 9.x, a file declared as 0 bytes is an empty file. There is
+        // nothing to read, so Telegram is not asked.
+        let mut complete = (source.expected_bytes == Some(0)).then_some(0);
         if let (Some(p), Some(size)) = (options.parallel, source.expected_bytes)
             && size >= p.min_bytes.max(MIB)
         {
@@ -202,7 +202,7 @@ impl Backup<'_> {
         if source.expected_bytes.is_some_and(|n| bytes < n) {
             return Err(Error::Short);
         }
-        if bytes == 0 {
+        if bytes == 0 && source.expected_bytes != Some(0) {
             return Err(Error::Size);
         }
         file.sync_all().await?;

@@ -687,6 +687,22 @@ async fn download_migration_and_flood_retry_resume_same_chunk_without_clobber() 
 
 // 9.x raises ShortDownloadError for any file shorter than its declared size,
 // an empty one included (message_utils.py:562-577).
+// As in 9.x, a file declared as 0 bytes is saved as an empty file. There is
+// nothing to read, so no request reaches Telegram.
+#[tokio::test]
+async fn a_file_declared_as_empty_is_saved_without_a_request() {
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("file");
+    let mock = Mock::new([]);
+    let result = mock.backup().download(&source(Some(0)), &dest).await;
+    assert!(
+        matches!(result, Ok(FileOutcome::Saved { bytes: 0 })),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::metadata(&dest).unwrap().len(), 0);
+    assert!(mock.sent.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn an_empty_transfer_of_a_known_size_is_short() {
     let root = tempfile::tempdir().unwrap();
