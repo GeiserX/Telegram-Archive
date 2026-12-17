@@ -734,3 +734,41 @@ def test_arabic_corrections() -> None:
     # An adjective after a proper name takes the article.
     assert ar["Telegram Night"] == "تيليجرام الليلي"
     assert ar["Telegram Day"] == "تيليجرام النهاري"
+
+
+def test_rtl_keeps_archived_facts_in_order_and_mirrors_direction() -> None:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    # Ids and usernames are left-to-right facts: in an RTL page an unisolated
+    # "-1001900000001" shows its minus sign at the end and "@name" as "name@".
+    assert '<bdi dir="ltr">{{ selectedChat.id }}</bdi>' in html
+    assert '<bdi dir="ltr">@{{ selectedChat.username }}</bdi>' in html
+    assert "<bdi dir=\"ltr\">{{ senderInfoMessage.sender_id ?? t('Unknown') }}</bdi>" in html
+    assert re.search(r'<span dir="auto" class="tg-fact-value[^"]*"[^>]*>\{\{ selectedChat\.description \}\}', html)
+    # Bubble tails follow the mirrored rows, so each tail stays on its sender's side.
+    assert (
+        'html[dir="rtl"] .message-bubble {\n            border-radius: var(--r-tr) var(--r-tl) var(--r-bl) var(--r-br);'
+        in html
+    )
+    for selector in (
+        'html[dir="rtl"] .message-row.run-end > .message-bubble.bubble-in::after',
+        'html[dir="rtl"] .message-row.run-end > .message-bubble.bubble-out::after',
+        'html[dir="rtl"] .change-row > .change-bubble::after',
+    ):
+        assert selector in html, selector
+    # Back arrows and the Archived Chats chevron point the other way.
+    assert 'html[dir="rtl"] .rtl-flip' in html
+    for handler in (
+        "closeChatFromHeader()",
+        "closeChangesFeed()",
+        "navigateBackToChats()",
+        "navigateBack()",
+        "closePinnedView",
+        "showMediaGallery = false",
+        "closeInfoPanel",
+        "showAdminPanel = false",
+    ):
+        start = html.index(f'@click="{handler}"')
+        svg = html[start : html.index("</svg>", start)]
+        assert re.search(r'<svg class="[^"]*\brtl-flip\b', svg), handler
+    archived = html.index("{{ t('Archived Chats') }}</h3>")
+    assert "rtl-flip" in html[archived : html.index("</svg>", archived)]
