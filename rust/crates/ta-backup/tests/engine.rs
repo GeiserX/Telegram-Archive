@@ -45,6 +45,10 @@ struct Transport {
     race_sql: Option<(sqlx::SqlitePool, &'static str)>,
     metadata: Option<ta_backup::HistoryMetadata>,
     formatting: ta_backup::Formatting,
+    /// Stop the sweep at its dialog list: set the flag, then wait forever.
+    stall: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Panic at the dialog list.
+    explode: bool,
 }
 
 impl Transport {
@@ -67,6 +71,8 @@ impl Transport {
             race_sql: None,
             metadata: None,
             formatting: ta_backup::Formatting::default(),
+            stall: None,
+            explode: false,
         }
     }
 }
@@ -83,6 +89,11 @@ impl Client for Transport {
     }
 
     async fn dialogs(&mut self, archived: bool) -> Result<Vec<User>> {
+        if let Some(reached) = &self.stall {
+            reached.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
+        assert!(!self.explode, "the transport failed");
         Ok(if archived != self.archived_only {
             vec![]
         } else {
@@ -168,6 +179,76 @@ async fn setup() -> (Database, sqlx::SqlitePool, tempfile::TempDir, Archive) {
         .await
         .unwrap();
     (db, pool, dir, archive)
+}
+
+async fn in_progress(pool: &sqlx::SqlitePool) -> String {
+    sqlx::query_scalar("SELECT value FROM metadata WHERE key='backup_in_progress'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+// 9.x clears the in-progress flag in `finally`, so a backup that is
+// cancelled still clears it. A dropped sweep must do the same.
+#[tokio::test]
+async fn a_dropped_sweep_clears_the_in_progress_flag() {
+    let (_db, pool, _dir, a) = setup().await;
+    let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut client = Transport::new(vec![]);
+    client.stall = Some(reached.clone());
+    {
+        let mut sweep = std::pin::pin!(a.sweep(&mut client, time(), 2.try_into().unwrap()));
+        std::future::poll_fn(|cx| match sweep.as_mut().poll(cx) {
+            std::task::Poll::Ready(r) => panic!("the sweep ended: {r:?}"),
+            std::task::Poll::Pending if reached.load(std::sync::atomic::Ordering::SeqCst) => {
+                std::task::Poll::Ready(())
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        })
+        .await;
+        assert_eq!(in_progress(&pool).await, "1");
+    }
+    a.settle().await;
+    assert_eq!(in_progress(&pool).await, "0");
+}
+
+// 9.x raises the backup's own error even when its `finally` cannot clear
+// the flag, so a failed reset must not hide why the sweep stopped.
+#[tokio::test]
+async fn a_failed_reset_keeps_the_sweep_error() {
+    let (_db, pool, _dir, a) = setup().await;
+    sqlx::query(
+        "CREATE TRIGGER keep_flag BEFORE UPDATE ON metadata
+         WHEN NEW.key='backup_in_progress' AND NEW.value='0' BEGIN SELECT RAISE(ABORT,'stuck'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut client = Transport::new(vec![message(7)]);
+    client.interrupt = Some(0);
+    assert!(matches!(
+        a.sweep(&mut client, time(), 2.try_into().unwrap()).await,
+        Err(Error::Interrupted)
+    ));
+    assert_eq!(in_progress(&pool).await, "1");
+}
+
+// The same holds for a sweep that panics.
+#[tokio::test]
+async fn a_panicking_sweep_clears_the_in_progress_flag() {
+    let (_db, pool, _dir, a) = setup().await;
+    let a = std::sync::Arc::new(a);
+    let mut client = Transport::new(vec![]);
+    client.explode = true;
+    let sweep = a.clone();
+    let run = tokio::spawn(async move {
+        let _ = sweep
+            .sweep(&mut client, time(), 2.try_into().unwrap())
+            .await;
+    });
+    assert!(run.await.unwrap_err().is_panic());
+    a.settle().await;
+    assert_eq!(in_progress(&pool).await, "0");
 }
 
 #[tokio::test]

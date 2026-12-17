@@ -1044,12 +1044,16 @@ impl Tx {
 
 impl Archive {
     pub(super) async fn writer(&self) -> Result<Tx> {
-        let mut t = Tx::begin(&self.db).await?;
+        Self::lock(&self.db, self.account).await
+    }
+
+    async fn lock(db: &Database, account: i32) -> Result<Tx> {
+        let mut t = Tx::begin(db).await?;
         if let Tx::Pg(c) = &mut t {
             // Serialize live and sweep decisions for this account. Never hold
             // the lock during a transport request or file transfer.
             sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
-                .bind(self.account)
+                .bind(account)
                 .fetch_one(&mut **c)
                 .await?;
         }
@@ -1071,7 +1075,10 @@ impl Archive {
         t.commit().await
     }
     pub(super) async fn finish(&self) -> Result<()> {
-        let mut t = self.writer().await?;
+        Self::clear(&self.db, self.account).await
+    }
+    pub(super) async fn clear(db: &Database, account: i32) -> Result<()> {
+        let mut t = Self::lock(db, account).await?;
         t.meta("backup_in_progress", "0").await?;
         t.commit().await
     }

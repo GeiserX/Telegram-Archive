@@ -12,6 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     num::NonZeroUsize,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 use store::Tx;
 use ta_db::Database;
@@ -252,6 +253,26 @@ pub struct Archive {
     account: i32,
     owner: i64,
     deduplicate: bool,
+    /// The flag reset of a sweep that panicked or was dropped.
+    cut: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// Clears the in-progress flag when a sweep ends without reaching its own
+/// reset. Drop cannot wait, so the runtime runs the reset.
+struct InProgress<'a>(Option<&'a Archive>);
+
+impl Drop for InProgress<'_> {
+    fn drop(&mut self) {
+        let Some(archive) = self.0 else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (db, account) = (archive.db.clone(), archive.account);
+        let task = runtime.spawn(async move {
+            let _ = Archive::clear(&db, account).await;
+        });
+        *archive.cut.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
+    }
 }
 
 /// Bound to the account and chat that prepared its file.
@@ -329,6 +350,7 @@ impl Archive {
             owner,
             account,
             deduplicate: true,
+            cut: Mutex::new(None),
         })
     }
 
@@ -349,10 +371,30 @@ impl Archive {
         now: NaiveDateTime,
         batch_size: NonZeroUsize,
     ) -> Result<()> {
-        self.start(now).await?;
-        let outcome = self.capture(client, now, batch_size.get()).await;
-        self.finish().await?;
-        outcome
+        self.settle().await;
+        // As 9.x clears the flag in `finally`, a sweep that fails, panics or
+        // is dropped still clears it. The first error wins.
+        let mut guard = InProgress(Some(self));
+        let outcome = match self.start(now).await {
+            Ok(()) => self.capture(client, now, batch_size.get()).await,
+            Err(e) => Err(e),
+        };
+        let finished = self.finish().await;
+        guard.0 = None;
+        outcome.and(finished)
+    }
+
+    /// Wait for the flag reset of a sweep that panicked or was dropped. A new
+    /// sweep waits for it first. Call it before the process exits.
+    pub async fn settle(&self) {
+        let cut = self
+            .cut
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(task) = cut {
+            let _ = task.await;
+        }
     }
 
     async fn capture(
