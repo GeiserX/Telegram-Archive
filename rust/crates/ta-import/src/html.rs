@@ -259,9 +259,16 @@ fn add_media(body: ElementRef<'_>, message: &mut Value) {
     };
 
     let inferred = folder_type(href);
-    // Desktop marks a round video with the generic video class.
+    // Desktop marks a round video, and an animation it could not preview,
+    // with the generic video class. The folder or the title tells them apart.
+    let animation = || {
+        media
+            .and_then(|el| el.select(selector!(".title")).next())
+            .is_some_and(|title| stripped(title) == "Animation")
+    };
     let kind = match media.and_then(media_type) {
         Some("video_file") if inferred == "video_message" => Some("video_message"),
+        Some("video_file") if animation() => Some("animation"),
         kind => kind,
     };
     // A generic .media under photos/ remains a file. Only a bare link
@@ -514,6 +521,21 @@ mod tests {
         let row = one(r#"<div class="media_wrap"><div class="media media_video">
             <a href="video_files/v.mp4"></a></div></div>"#);
         assert_eq!(row["media_type"], "video_file");
+    }
+
+    #[test]
+    fn animation_without_a_preview_keeps_its_type() {
+        // Telegram Desktop's pushAnimated falls back to pushGenericMedia
+        // with the generic video class and the title "Animation".
+        let generic = |title: &str, href: &str| {
+            one(&format!(
+                r#"<div class="media_wrap clearfix"><a class="media clearfix pull_left block_link media_video" href="{href}">
+                <div class="fill pull_left"></div><div class="body"><div class="title bold">{title}</div>
+                <div class="status details">1.2 MB</div></div></a></div>"#
+            ))
+        };
+        assert_eq!(generic("Animation", "video_files/a.mp4")["media_type"], "animation");
+        assert_eq!(generic("Video file", "video_files/v.mp4")["media_type"], "video_file");
     }
 
     #[test]
