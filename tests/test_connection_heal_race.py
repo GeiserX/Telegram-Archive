@@ -90,8 +90,9 @@ def _connection(tmp_path, client):
     """A real TelegramConnection that already owns ``client`` and believes it is up."""
     session_path = os.path.join(str(tmp_path), "test_session")
     # connect() copies the live session file to the golden backup on success.
+    # An empty file is a valid empty SQLite database.
     with open(session_path + ".session", "wb") as handle:
-        handle.write(b"placeholder")
+        handle.write(b"")
 
     config = MagicMock()
     config.session_path = session_path

@@ -94,6 +94,7 @@ async def test_connection_passes_proxy_kwargs():
         patch("telegram_archive.connection.TelegramClient", return_value=client) as client_cls,
         patch.object(TelegramConnection, "_session_has_auth", return_value=False),
         patch("telegram_archive.connection.shutil.copy2"),
+        patch("telegram_archive.connection.copy_live_session"),
     ):
         connection = TelegramConnection(config)
         await connection.connect()
@@ -127,6 +128,7 @@ async def test_connection_omits_proxy_when_not_configured():
         patch("telegram_archive.connection.TelegramClient", return_value=client) as client_cls,
         patch.object(TelegramConnection, "_session_has_auth", return_value=False),
         patch("telegram_archive.connection.shutil.copy2"),
+        patch("telegram_archive.connection.copy_live_session"),
     ):
         connection = TelegramConnection(config)
         await connection.connect()

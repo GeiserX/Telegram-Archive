@@ -1,0 +1,115 @@
+//! Check the crate's diagnostic output in an isolated test process.
+use std::sync::Mutex;
+
+use log::{Level, Log, Metadata, Record};
+use serde_json::json;
+use ta_notify::{event_webhook::*, realtime::*};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+struct Capture(Mutex<Vec<(Level, String)>>);
+static LOG: Capture = Capture(Mutex::new(Vec::new()));
+
+impl Log for Capture {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.target().starts_with("ta_notify")
+    }
+
+    fn log(&self, record: &Record<'_>) {
+        if self.enabled(record.metadata()) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((record.level(), record.args().to_string()));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+#[tokio::test]
+async fn sanitized_failures_and_warning_recovery() {
+    log::set_logger(&LOG).unwrap();
+    log::set_max_level(log::LevelFilter::Trace);
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    let notifier = RealtimeNotifier::new(RealtimeConfig {
+        viewer_host: addr.ip().to_string(),
+        viewer_port: addr.port(),
+        push_secret: Some("fixture-header".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut webhook = EventWebhookSender::new(WebhookConfig {
+        url: format!("http://{addr}/fixture-path"),
+        enabled: true,
+        headers: [("Authorization".into(), "fixture-header".into())].into(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mock = async {
+        for status in [500, 500, 200, 500, 404] {
+            let (mut peer, _) = server.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"}") {
+                request.push(peer.read_u8().await.unwrap());
+            }
+            let response = format!(
+                "HTTP/1.1 {status} mock\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfixture"
+            );
+            peer.write_all(response.as_bytes()).await.unwrap();
+        }
+    };
+    let deliver = async {
+        for _ in 0..4 {
+            notifier
+                .notify(
+                    NotificationType::Edit,
+                    -101,
+                    None,
+                    json!({"new_text":"fixture-text"}),
+                )
+                .await;
+        }
+        webhook.fire(&WebhookEvent {
+            event: Event::MessageDeleted,
+            account_id: 1,
+            chat_id: -101,
+            message_id: 2,
+            chat_title: None,
+            sender_id: None,
+            sender_name: None,
+            date: None,
+            text: Some("fixture-text"),
+            old_text: None,
+            new_text: None,
+            media_type: None,
+        });
+        webhook.drain().await;
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(mock, deliver);
+    })
+    .await
+    .unwrap();
+    let logs = LOG.0.lock().unwrap();
+    assert!(
+        logs.iter().all(|(_, s)| !s.contains("fixture")
+            && !s.contains("-101")
+            && !s.contains("127.0.0.1"))
+    );
+    let levels: Vec<_> = logs.iter().map(|(level, _)| *level).collect();
+    assert_eq!(
+        levels,
+        [
+            Level::Warn,
+            Level::Debug,
+            Level::Info,
+            Level::Warn,
+            Level::Warn
+        ]
+    );
+}

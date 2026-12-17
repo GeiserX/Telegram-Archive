@@ -1,0 +1,588 @@
+use serde_json::json;
+use std::{
+    fs,
+    io::{self, Write},
+    path::PathBuf,
+};
+use ta_export::{backup::*, cli::*, media::LocalMedia, *};
+
+const GOLDEN: &str = include_str!("../../../../tests/fixtures/export_json_golden.json");
+
+#[derive(Default)]
+struct Fixture {
+    messages: Vec<Value>,
+    chats: Vec<Value>,
+    chat_query: Option<ChatQuery>,
+    backup_query: Option<BackupQuery>,
+    failure: bool,
+    race: Option<PathBuf>,
+    error: Option<io::ErrorKind>,
+    staging: Option<(PathBuf, Vec<u32>)>,
+}
+impl Fixture {
+    /// Record the mode of every staging file in the watched directory. The
+    /// exporter calls this before it writes any byte to the staging file.
+    fn probe(&mut self) {
+        #[cfg(unix)]
+        if let Some((dir, modes)) = &mut self.staging {
+            use std::os::unix::fs::PermissionsExt;
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name().to_string_lossy().ends_with(".part") {
+                    modes.push(entry.metadata().unwrap().permissions().mode() & 0o777);
+                }
+            }
+        }
+    }
+}
+impl ChatSource for Fixture {
+    fn messages(&mut self, query: ChatQuery, render: bool) -> io::Result<Rows<'_>> {
+        assert!(!render);
+        self.chat_query = Some(query);
+        self.probe();
+        if let Some(kind) = self.error {
+            return Err(io::Error::from(kind));
+        }
+        if let Some(path) = &self.race {
+            fs::write(path, "different")?;
+        }
+        if self.failure {
+            return Ok(Box::new(
+                [Ok(json!({"id":1})), Err(io::Error::other("hidden"))].into_iter(),
+            ));
+        }
+        Ok(Box::new(self.messages.iter().cloned().map(Ok)))
+    }
+}
+impl ChatLookup for Fixture {
+    fn find(&mut self, by: Lookup<'_>, account: Option<i64>) -> io::Result<Vec<Value>> {
+        Ok(self
+            .chats
+            .iter()
+            .filter(|c| {
+                account.is_none_or(|n| c["account_id"] == n)
+                    && match by {
+                        Lookup::Username(name) => c["username"] == name,
+                        Lookup::Id(id) => c["id"] == id,
+                        Lookup::Ref(s) => c["ref"] == s,
+                    }
+            })
+            .cloned()
+            .collect())
+    }
+}
+impl BackupSource for Fixture {
+    fn messages(&mut self, query: BackupQuery) -> io::Result<Rows<'_>> {
+        self.backup_query = Some(query);
+        self.probe();
+        Ok(Box::new(self.messages.iter().cloned().map(Ok)))
+    }
+    fn chats(&mut self) -> io::Result<Vec<Value>> {
+        Ok(self.chats.clone())
+    }
+    fn statistics(&mut self) -> io::Result<Statistics> {
+        Ok(Statistics {
+            chats: 2,
+            messages: 5,
+            media_files: 1,
+            total_size_mb: serde_json::Number::from_f64(3.25),
+        })
+    }
+}
+fn chat() -> Value {
+    json!({"id":-3,"account_id":1,"username":"group","ref":"abc","type":"group","title":"A / B"})
+}
+
+#[test]
+fn golden_bytes_with_render_fields_excluded() {
+    let mut fixture: Value = serde_json::from_str(GOLDEN).unwrap();
+    fixture["chat"]["account_id"] = json!(1);
+    let mut db = Fixture {
+        messages: fixture["messages"].as_array().unwrap().clone(),
+        ..Fixture::default()
+    };
+    for row in &mut db.messages {
+        row["raw"] = json!({"entities":[]});
+        row["is_pinned"] = json!(false);
+        for m in row["media"].as_array_mut().unwrap() {
+            m["file_path"] = json!("internal");
+            m["downloaded"] = json!(true);
+        }
+    }
+    let mut out = Vec::new();
+    write_chat_json(
+        &mut db,
+        &fixture["chat"],
+        &ExportWindow::default(),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        GOLDEN.trim_end_matches('\n')
+    );
+    assert_eq!(db.chat_query.unwrap().account_id, 1);
+}
+
+#[test]
+fn json_partial_failure_and_writer_backpressure() {
+    let mut db = Fixture {
+        failure: true,
+        ..Fixture::default()
+    };
+    let mut out = Vec::new();
+    assert!(write_chat_json(&mut db, &chat(), &ExportWindow::default(), &mut out).is_err());
+    assert!(out.ends_with(br#"    {"id": 1}"#));
+    struct Reject;
+    impl Write for Reject {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    db.chat_query = None;
+    assert!(write_chat_json(&mut db, &chat(), &ExportWindow::default(), &mut Reject).is_err());
+    assert!(db.chat_query.is_none());
+}
+
+#[test]
+fn contradictory_scope_stops_json_before_the_bad_row() {
+    for bad in [
+        json!({"id":2,"account_id":2}),
+        json!({"id":2,"chat_id":-4}),
+        json!({"id":2,"transcripts":[{"message_id":1}]}),
+    ] {
+        let mut db = Fixture {
+            messages: vec![json!({"id":1}), bad],
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let err =
+            write_chat_json(&mut db, &chat(), &ExportWindow::default(), &mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(out.ends_with(br#"    {"id": 1}"#));
+    }
+}
+
+#[test]
+fn windows_and_archive_changes() {
+    let start = "2026-02-01";
+    let end = "2026-02-02";
+    let window = parse_export_window(
+        Some(start),
+        Some(end),
+        Some(" 2026-02-01 12:00:00.25+02:00 "),
+    )
+    .unwrap();
+    let q = window.query(&chat()).unwrap();
+    assert_eq!(
+        window.filters().unwrap(),
+        json!({"from":start,"to":end,"changed_since":"2026-02-01T10:00:00.250000"})
+    );
+    let key = MessageKey {
+        account_id: 1,
+        chat_id: -3,
+        date: parse_utc_timestamp("2026-02-02T23:59:59Z").unwrap(),
+        latest_change: q.changed_since,
+    };
+    assert!(q.matches(key));
+    assert!(!q.matches(MessageKey {
+        account_id: 2,
+        ..key
+    }));
+    assert!(!q.matches(MessageKey {
+        date: q.to.unwrap(),
+        ..key
+    }));
+    assert!(!q.matches(MessageKey {
+        latest_change: q.from,
+        ..key
+    }));
+    assert_eq!(q.to.unwrap(), parse_utc_timestamp("2026-02-03").unwrap());
+    assert_eq!(
+        parse_export_bound("9999-12-31", "to", true)
+            .unwrap()
+            .to_string(),
+        "9999-12-31T23:59:59.999999"
+    );
+    assert_eq!(
+        parse_export_bound("2026-02-02T01:00+01:00", "to", true).unwrap(),
+        parse_utc_timestamp(end).unwrap()
+    );
+    assert!(parse_export_window(Some("2026-02-03"), Some(end), None).is_err());
+    for bad in [
+        "",
+        " ",
+        "0001-01-01T00:00:00+01:00",
+        "bad",
+        "2026-13-01",
+        "2026-02-30",
+    ] {
+        assert!(parse_utc_timestamp(bad).is_err());
+    }
+    let mut out = Vec::new();
+    write_chat_json(&mut Fixture::default(), &chat(), &window, &mut out).unwrap();
+    assert!(String::from_utf8(out).unwrap().ends_with(
+        "\"changed_since\": \"2026-02-01T10:00:00.250000\"},\n  \"messages\": [\n\n  ]\n}"
+    ));
+}
+
+#[test]
+fn options_and_names() {
+    assert!(
+        parse_export_options("json", None, None, None)
+            .unwrap()
+            .is_none()
+    );
+    for s in ["", "0", "-1", "3901", "00001", "1.5", "+1"] {
+        assert!(parse_export_options("html", None, Some(s), None).is_err());
+    }
+    assert_eq!(
+        parse_export_options("html", None, None, None).unwrap(),
+        Some(HtmlExportOptions::default())
+    );
+    assert!(
+        !parse_export_options("html", Some("photo, gif, "), Some("3900"), Some("FALSE"))
+            .unwrap()
+            .unwrap()
+            .players
+    );
+    assert!(
+        parse_media_kinds(Some("gif,other"))
+            .unwrap_err()
+            .to_string()
+            .contains("'other'")
+    );
+    assert!(parse_export_options("html", None, None, Some("no")).is_err());
+    assert_eq!(export_names(&json!({"id":4,"ref":"ref"})).1, "ref");
+    assert_eq!(
+        export_filename(&export_names(&chat()).1, "html"),
+        "A  B_export.zip"
+    );
+}
+
+#[test]
+fn recovery_snapshot_counts_and_dates() {
+    let mut db = Fixture {
+        chats: vec![chat(), chat()],
+        messages: vec![
+            json!({"id":1,"account_id":1,"date":"2026-02-02 00:00:00","media":[],"versions":[{"date":"2025-01-01 00:00:00","media":[{"media_id":"older","file_path":"internal"}]}],"transcripts":[{"media_id":"older","text":"words","copied_from_id":2}],"snapshots":[{},{}]}),
+            json!({"id":1,"account_id":2,"versions":[],"media":[],"raw_data":{"geo":{}}}),
+        ],
+        ..Default::default()
+    };
+    let filters = BackupFilters {
+        chat_id: Some(-3),
+        start_date: Some("2026-02-01".into()),
+        end_date: Some("2026-02-02".into()),
+        changed_since: Some("2026-03-01T01:00+01:00".into()),
+    };
+    let mut out = Vec::new();
+    assert_eq!(write_backup(&mut db, &filters, &mut out).unwrap(), 2);
+    let q = db.backup_query.unwrap();
+    let key = MessageKey {
+        account_id: 1,
+        chat_id: -3,
+        date: q.end.unwrap(),
+        latest_change: q.changed_since,
+    };
+    assert!(q.matches(key));
+    assert!(!q.matches(MessageKey {
+        date: parse_utc_timestamp("2026-02-02T00:00:01").unwrap(),
+        ..key
+    }));
+    let data: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(out, serde_json::to_vec_pretty(&data).unwrap());
+    assert_eq!(
+        data["statistics"],
+        json!({"total_messages":2,"total_chats":1,"total_message_versions":1,"total_transcripts":1,"total_message_snapshots":2})
+    );
+    assert_eq!(data["filters"]["changed_since"], "2026-03-01T00:00:00");
+    assert_eq!(
+        data["messages"][0]["versions"][0]["media"][0],
+        json!({"media_id":"older"})
+    );
+    assert_eq!(
+        data["messages"][0]["transcripts"],
+        json!([{"media_id":"older","text":"words"}])
+    );
+    assert!(data["messages"][1].get("transcripts").is_none());
+    assert_eq!(data["messages"][1]["raw_data"], json!({"geo":{}}));
+    assert_eq!(data["chats"].as_array().unwrap().len(), 2);
+}
+
+fn run(db: &mut Fixture, argv: &[&str]) -> (i32, String, String) {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let args = ChatArgs::try_parse_from(std::iter::once("export-chat").chain(argv.iter().copied()))
+        .unwrap();
+    let code = args.run(
+        db,
+        &mut LocalMedia(None),
+        export_timezone(None),
+        "",
+        &mut out,
+        &mut err,
+    );
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+#[test]
+fn chat_lookup_and_stdout() {
+    let mut db = Fixture {
+        chats: vec![chat()],
+        ..Default::default()
+    };
+    for id in ["-3", "@group", "abc"] {
+        let (code, out, err) = run(&mut db, &["--chat", id, "-o", "-"]);
+        assert_eq!((code, err), (0, String::new()));
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap()["chat"]["id"],
+            -3
+        );
+    }
+    assert_eq!(run(&mut db, &["--chat", "unknown"]).0, 1);
+    assert_eq!(run(&mut db, &["--chat", "abc", "--media", "file"]).0, 2);
+    assert_eq!(
+        run(&mut db, &["--chat", "abc", "-o", "-", "--format", "html"]).2,
+        "Export refused: --output - writes JSON only; give a file name for --format html\n"
+    );
+    let mut second = chat();
+    second["account_id"] = json!(2);
+    db.chats.push(second);
+    assert_eq!(
+        run(&mut db, &["--chat", "@group"]).2,
+        "Export refused: accounts 1, 2 all hold that chat; pass --account.\n"
+    );
+    assert_eq!(
+        run(&mut db, &["--chat", "@group", "--account", "2", "-o", "-"]).0,
+        0
+    );
+    assert_eq!(db.chat_query.unwrap().account_id, 2);
+    db.chats[1]["account_id"] = json!(1);
+    assert!(
+        run(&mut db, &["--chat", "@group"])
+            .2
+            .contains("pass the chat id or ref")
+    );
+}
+
+#[test]
+fn atomic_output_and_races() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.json");
+    let mut db = Fixture {
+        chats: vec![chat()],
+        race: Some(path.clone()),
+        ..Default::default()
+    };
+    let args = ["--chat", "abc", "-o", path.to_str().unwrap(), "--force"];
+    assert_eq!(run(&mut db, &args[..4]).0, 2);
+    db.race = None;
+    assert_eq!(run(&mut db, &args[..4]).0, 2);
+    db.failure = true;
+    assert_eq!(run(&mut db, &args).2, "Export failed: OSError\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "different");
+    db.failure = false;
+    assert_eq!(run(&mut db, &args).0, 0);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert!(fs::read_to_string(&path).unwrap().contains("\"messages\""));
+}
+
+#[test]
+fn source_error_is_not_reported_as_an_existing_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.json");
+    let mut db = Fixture {
+        chats: vec![chat()],
+        error: Some(io::ErrorKind::AlreadyExists),
+        ..Default::default()
+    };
+    let (code, _, err) = run(&mut db, &["--chat", "abc", "-o", path.to_str().unwrap()]);
+    assert_eq!((code, err.as_str()), (1, "Export failed: OSError\n"));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn replaced_exports_keep_their_mode_and_staging_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let dir = tempfile::tempdir().unwrap();
+    // What a plain create gives under the current umask.
+    let fresh = dir.path().join("fresh");
+    fs::write(&fresh, "").unwrap();
+    let fresh = mode(&fresh);
+    let backup = dir.path().join("backup.json");
+    fs::write(&backup, "previous").unwrap();
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut db = Fixture {
+        staging: Some((dir.path().to_owned(), vec![])),
+        ..Default::default()
+    };
+    let cmd =
+        BackupArgs::try_parse_from(["backup", "export", "-o", backup.to_str().unwrap()]).unwrap();
+    assert_eq!(cmd.run(&mut db, &mut Vec::new(), &mut Vec::new()), 0);
+    assert_ne!(fs::read(&backup).unwrap(), b"previous");
+    assert_eq!(mode(&backup), 0o600);
+    // A forced chat export keeps the replaced file's mode too.
+    let out = dir.path().join("out.json");
+    fs::write(&out, "previous").unwrap();
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o640)).unwrap();
+    db.chats = vec![chat()];
+    let path = out.to_str().unwrap();
+    assert_eq!(run(&mut db, &["--chat", "abc", "-o", path, "--force"]).0, 0);
+    assert_eq!(mode(&out), 0o640);
+    // A new file gets the umask's mode.
+    let new = dir.path().join("new.json");
+    assert_eq!(
+        run(&mut db, &["--chat", "abc", "-o", new.to_str().unwrap()]).0,
+        0
+    );
+    assert_eq!(mode(&new), fresh);
+    let staged = &db.staging.unwrap().1;
+    assert_eq!(staged, &[0o600; 3]);
+}
+
+/// A forced chat export and a backup export keep the replaced file's group.
+/// Needs a second group of the test user; skipped when there is none.
+#[cfg(unix)]
+#[test]
+fn replaced_exports_keep_their_group() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let fresh = dir.path().join("fresh");
+    fs::write(&fresh, "").unwrap();
+    let default = fs::metadata(&fresh).unwrap().gid();
+    let ids = std::process::Command::new("id").arg("-G").output().unwrap();
+    let Some(other) = String::from_utf8(ids.stdout)
+        .unwrap()
+        .split_whitespace()
+        .filter_map(|g| g.parse::<u32>().ok())
+        .find(|&g| g != default)
+    else {
+        eprintln!("skipped: the test user belongs to one group only");
+        return;
+    };
+    let prepare = |name: &str| {
+        let p = dir.path().join(name);
+        fs::write(&p, "previous").unwrap();
+        std::os::unix::fs::chown(&p, None, Some(other)).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o640)).unwrap();
+        p
+    };
+    let check = |p: &std::path::Path| {
+        let m = fs::metadata(p).unwrap();
+        assert_ne!(fs::read(p).unwrap(), b"previous");
+        assert_eq!((m.gid(), m.permissions().mode() & 0o777), (other, 0o640));
+    };
+    let out = prepare("out.json");
+    let mut db = Fixture {
+        chats: vec![chat()],
+        ..Default::default()
+    };
+    let path = out.to_str().unwrap();
+    assert_eq!(run(&mut db, &["--chat", "abc", "-o", path, "--force"]).0, 0);
+    check(&out);
+    let backup = prepare("backup.json");
+    let cmd =
+        BackupArgs::try_parse_from(["backup", "export", "-o", backup.to_str().unwrap()]).unwrap();
+    assert_eq!(cmd.run(&mut db, &mut Vec::new(), &mut Vec::new()), 0);
+    check(&backup);
+}
+
+#[test]
+fn recovery_preserves_previous_file_on_misaligned_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("backup.json");
+    fs::write(&path, "previous").unwrap();
+    let mut db = Fixture {
+        messages: vec![
+            json!({"id":1,"chat_id":-3,"account_id":1}),
+            json!({"id":1,"chat_id":-3,"account_id":2,"transcripts":[{"account_id":1}]}),
+        ],
+        ..Default::default()
+    };
+    let cmd =
+        BackupArgs::try_parse_from(["backup", "export", "-o", path.to_str().unwrap()]).unwrap();
+    assert_eq!(cmd.run(&mut db, &mut Vec::new(), &mut Vec::new()), 1);
+    assert_eq!(fs::read(&path).unwrap(), b"previous");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn backup_cli() {
+    let mut db = Fixture {
+        chats: vec![
+            json!({"id":1,"type":"private","first_name":"First","last_name":"Last","updated_at":"2026-01-02T01:02:03.456"}),
+        ],
+        ..Default::default()
+    };
+    let mut execute = |args: &[&str]| {
+        let cmd = BackupArgs::try_parse_from(std::iter::once("backup").chain(args.iter().copied()))
+            .unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = cmd.run(&mut db, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    };
+    assert!(execute(&[]).1.contains("list-chats"));
+    let table = execute(&["list-chats"]).1;
+    assert!(
+        table.contains("First Last")
+            && table.contains("2026-01-02T01:02:03 ")
+            && table.ends_with("Total: 1 chats\n\n")
+    );
+    assert!(
+        execute(&["stats"])
+            .1
+            .contains("Total messages:     5\nMedia files:        1\nTotal storage:      3.25 MB")
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nested/backup.json");
+    let args = [
+        "export",
+        "-o",
+        path.to_str().unwrap(),
+        "--changed-since",
+        "bad",
+    ];
+    assert_eq!(
+        execute(&args).2,
+        "Export failed: Invalid --changed-since timestamp: 'bad'. Use ISO 8601.\n"
+    );
+    assert!(!path.exists());
+    assert!(execute(&args[..3]).2.contains("Exported 0 messages"));
+    assert!(path.exists());
+}
+
+#[test]
+fn export_day_bounds_cover_basic_dates_and_the_final_microsecond() {
+    for date in ["99991231", "9999-12-31"] {
+        let window =
+            parse_export_window(Some("9999-12-31T23:59:59.999999"), Some(date), None).unwrap();
+        assert_eq!(window.parsed_to, None);
+        assert_eq!(window.filters().unwrap()["to"], date);
+    }
+    let bound = |s| {
+        parse_export_window(None, Some(s), None)
+            .unwrap()
+            .parsed_to
+            .unwrap()
+    };
+    assert_eq!(bound("20240105"), bound("2024-01-06T00:00:00"));
+    assert_ne!(bound("20240105"), bound("20240105T00:00:00"));
+    assert_eq!(
+        bound("9999-12-31T23:59:59.999999").to_string(),
+        "9999-12-31T23:59:59.999999"
+    );
+}

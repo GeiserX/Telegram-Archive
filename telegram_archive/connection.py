@@ -14,17 +14,23 @@ Architecture:
 """
 
 import asyncio
+import errno
 import logging
 import os
 import random
 import shutil
 import sqlite3
+import tempfile
+import time
+from urllib.parse import quote
 
 from telethon import TelegramClient
 from telethon.errors import FloodPremiumWaitError, FloodWaitError
 
 from . import LOGIN_DOCS_URL
 from .config import AccountConfig, Config
+from .fs_paths import os_real_path
+from .session_lock import hold_session_lock_for
 from .update_state import remember_saved_state
 
 logger = logging.getLogger(__name__)
@@ -96,6 +102,141 @@ async def _call_with_flood_retry(coro_fn, *args, **kwargs):
                 MAX_FLOOD_RETRIES,
             )
             await asyncio.sleep(sleep_duration)
+
+
+def _sqlite_rw_uri(path: str, windows: bool = os.name == "nt") -> str:
+    """A ``file:`` URI that opens an existing database read-write, never creating it.
+
+    ``path`` must be absolute. The URI has an empty authority, so a Windows UNC
+    path ``\\\\server\\share\\x`` becomes ``file:////server/share/x``: SQLite
+    refuses a host in the authority unless it is built with
+    SQLITE_ALLOW_URI_AUTHORITY, and CPython's Windows build is not.
+    """
+    if windows:
+        if path.startswith("\\\\?\\UNC\\"):
+            path = "\\\\" + path[8:]
+        elif path.startswith("\\\\?\\"):
+            path = path[4:]
+        path = path.replace("\\", "/")
+        if not path.startswith("/"):
+            path = "/" + path  # C:/x -> /C:/x; //server/share/x stays as it is
+    return "file://" + quote(path, safe="/:") + "?mode=rw"
+
+
+# How long a session copy waits for a lock on the live session before it fails.
+COPY_LOCK_WAIT_SECONDS = 30.0
+
+
+def _give_up_after(seconds: float):
+    """A backup progress callback that ends a backup stuck on a lock.
+
+    ``Connection.backup()`` retries SQLITE_BUSY and SQLITE_LOCKED with no limit,
+    so a lock that never comes free would make the copy wait for ever.
+    """
+    deadline = time.monotonic() + seconds
+
+    def progress(status: int, remaining: int, total: int) -> None:
+        if status not in (sqlite3.SQLITE_OK, sqlite3.SQLITE_DONE) and time.monotonic() > deadline:
+            raise sqlite3.OperationalError(f"the session stayed locked for {seconds:g} s, so the copy stopped")
+
+    return progress
+
+
+def copy_live_session(source: str, target: str) -> None:
+    """Copy a session database that a running client may hold open.
+
+    A plain file copy is unsafe here. It misses committed pages that are still
+    in ``-wal``. Its close also drops every POSIX lock this process holds on the
+    file, including the locks of the open Telethon connection. A process that
+    then opens and closes the session, with SQLite 3.45 to 3.47 at least, sees
+    no other user and removes ``-wal`` and ``-shm``. The next commit of this
+    process then goes to a deleted file and is lost when the process is killed.
+
+    SQLite's online backup API reads through SQLite, so it includes the WAL and
+    keeps the locks. The copy goes to a temporary file in the target's
+    directory, is flushed to disk, and then replaces the target in one step.
+
+    Limits: the copy is one backup step, so it holds a read transaction on the
+    source until it ends. In rollback-journal mode a writer waits for it (in WAL
+    mode it does not). Windows cannot flush a directory, so there the rename is
+    not flushed separately. The source opens by the name the client uses, and
+    the target as its real path, so a target that is a symlink gets the copy at
+    the file it points to, as ``shutil.copy2`` did.
+    """
+    # The name the client uses, made absolute but not resolved: SQLite resolves
+    # it as the client's SQLite does. On Windows SQLite finds the open WAL index
+    # of a database by its name, so another name for the same file (its real
+    # path, a mapped drive, a UNC path) does not share the client's.
+    if not os.path.isabs(source):
+        source = os.path.join(os.getcwd(), source)
+    if not os.path.isfile(source):
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), source)
+    target = os_real_path(target)
+    # A target that is the source itself (a symlink, a hard link, another name)
+    # would be replaced under the open connection. shutil.copy2 refused it too.
+    if os.path.exists(target) and os.path.samefile(source, target):
+        raise shutil.SameFileError(f"{source!r} and {target!r} are the same file")
+    target_dir = os.path.dirname(target)
+    # A short fixed prefix: the target name may already be near the name limit.
+    fd, tmp = tempfile.mkstemp(prefix=".tg-session-copy-", suffix=".tmp", dir=target_dir)
+    os.close(fd)
+    try:
+        # mode=rw: never create an empty database where the source is missing.
+        src = sqlite3.connect(_sqlite_rw_uri(source), uri=True)
+        try:
+            dst = sqlite3.connect(tmp)
+            try:
+                src.backup(dst, progress=_give_up_after(COPY_LOCK_WAIT_SECONDS))
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        # Open before copystat: a read-only source (mode 0400) makes the copy
+        # read-only too, and then it could no longer be opened for writing.
+        # Windows needs write access to flush a file.
+        with open(tmp, "rb+") as f:
+            # Same metadata as shutil.copy2 gave the target: mode bits and times.
+            shutil.copystat(source, tmp)
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    if os.name != "nt":
+        dir_fd = os.open(target_dir, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+
+async def _copy_live_session_in_thread(source: str, target: str) -> None:
+    """``copy_live_session`` in a worker thread, awaited to its end even if cancelled.
+
+    The copy can wait up to ``COPY_LOCK_WAIT_SECONDS`` for a lock on the
+    session. On the event-loop thread that wait would stop every other task of
+    the loop: the listeners, the keepalive, the other accounts. A thread cannot
+    be stopped, so a cancelled caller still waits for the copy to end before
+    the cancellation goes on. The caller holds ``_connect_lock``, and no other
+    task may touch the session files while the copy runs.
+    """
+    worker = asyncio.get_running_loop().run_in_executor(None, copy_live_session, source, target)
+    cancelled = None
+    while not worker.done():
+        try:
+            await asyncio.wait([worker])
+        except asyncio.CancelledError as e:
+            cancelled = e
+    if cancelled is not None:
+        if not worker.cancelled() and worker.exception() is not None:
+            logger.warning(
+                "A session copy failed after its caller was cancelled: %s", type(worker.exception()).__name__
+            )
+        raise cancelled
+    worker.result()
 
 
 class TelegramConnection:
@@ -230,6 +371,10 @@ class TelegramConnection:
         logger.info("Connecting to Telegram...")
         logger.info(f"Using Telethon session database: {self.account.session_path}.session")
 
+        # Before either backup tier below writes a file: a second process must
+        # refuse here, not after it has overwritten the copies.
+        hold_session_lock_for(self.account.session_path)
+
         session_file = self.account.session_path + ".session"
         snapshot_file = self.account.session_path + ".session.bak"
         golden_file = self.account.session_path + ".session.authenticated"
@@ -247,7 +392,7 @@ class TelegramConnection:
 
         # Tier 2: snapshot the current state before TelegramClient can modify it.
         if self._session_has_auth(session_file):
-            shutil.copy2(session_file, snapshot_file)
+            await _copy_live_session_in_thread(session_file, snapshot_file)
 
         # Revive the SAME client object whenever we still have one. Callers hold
         # `connection.client` across long awaits — a backup keeps the client it
@@ -316,7 +461,7 @@ class TelegramConnection:
                 self._client.session._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         except Exception:
             pass
-        shutil.copy2(session_file, golden_file)
+        await _copy_live_session_in_thread(session_file, golden_file)
 
         # Deliberately anonymous: the account's name and phone are PII and must
         # not reach the logs (the same rule that keeps chat ids and message text

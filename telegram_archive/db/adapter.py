@@ -28,6 +28,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy import (
     and_,
     case,
+    cast,
     delete,
     desc,
     exists,
@@ -47,6 +48,7 @@ from sqlalchemy import (
     union_all,
     update,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -7922,6 +7924,9 @@ class DatabaseAdapter:
         offset: int = 0,
         scan_cap: int = 3000,
         fold_shared: bool = False,
+        hide_pending_media: bool = False,
+        hide_service: bool = False,
+        pending_media_max_attempts: int | None = None,
     ) -> dict[str, Any]:
         """Messages carrying ``tag`` (#hashtag / $CASHTAG) as a whole token, newest first.
 
@@ -7968,6 +7973,12 @@ class DatabaseAdapter:
         exhausted = False
 
         async with self.db_manager.async_session_factory() as session:
+            filters = []
+            if chat_id is not None and account_id is not None:
+                if hide_pending_media:
+                    filters.append(~self._pending_media_exists(pending_media_max_attempts))
+                if hide_service:
+                    filters.append(await self._service_message_flag(session) == 0)
             while len(matched) < needed and scanned < scan_cap:
                 stmt = (
                     select(
@@ -7988,7 +7999,7 @@ class DatabaseAdapter:
                         Chat.type.label("chat_type"),
                     )
                     .join(Chat, and_(Chat.account_id == Message.account_id, Chat.id == Message.chat_id))
-                    .where(Message.text.isnot(None))
+                    .where(Message.text.isnot(None), *filters)
                     .where(Message.text.ilike(f"%{escaped}%", escape="\\"))
                 )
                 if chat_id is not None:
@@ -8628,6 +8639,106 @@ class DatabaseAdapter:
             }
         return snapshots
 
+    @staticmethod
+    def _actionable_pending_media_conditions(max_attempts: int | None) -> list:
+        """The media rows that still wait for a download the backup will try.
+
+        The same definition as ``/api/status`` ``pending``
+        (``get_operator_status_counts``) and the retry pass
+        (``get_media_for_retry``): not downloaded, not declined by
+        configuration (``skip_reason``), under the retry cap, and not a
+        metadata-only type. A row with no ``type`` is never retried, so it is
+        never pending either: ``NOT IN`` on NULL is not true, and the explicit
+        ``IS NOT NULL`` says so. ``max_attempts`` None means no cap.
+        """
+        conditions = [
+            Media.downloaded == 0,
+            Media.skip_reason.is_(None),
+            Media.type.is_not(None),
+            Media.type.notin_(sorted(METADATA_ONLY_MEDIA_TYPES)),
+        ]
+        if max_attempts is not None:
+            conditions.append(func.coalesce(Media.download_attempts, 0) < max_attempts)
+        return conditions
+
+    @classmethod
+    def _pending_media_exists(cls, max_attempts: int | None):
+        """True for a message with at least one actionable pending media row.
+
+        Correlated on the message's own account, chat and id, so a message
+        with several media rows is pending when any one of them is.
+        """
+        return exists().where(
+            Media.account_id == Message.account_id,
+            Media.chat_id == Message.chat_id,
+            Media.message_id == Message.id,
+            *cls._actionable_pending_media_conditions(max_attempts),
+        )
+
+    async def _service_message_flag(self, session):
+        """1 for a service message, 0 for any other row; never an error.
+
+        A service message is one whose ``raw_data`` is valid JSON with a
+        non-empty string ``action_type``, the viewer's own rule
+        (``serviceActionType`` in index.html). The JSON is checked before it
+        is read: ``raw_data`` may hold text that is not JSON (the page reader
+        substitutes ``{}`` for it), and reading such a row raised on both
+        backends. A nested CASE is the guard, because SQL does not promise the
+        order in which the two sides of an AND are evaluated.
+
+        PostgreSQL 16 and newer check with ``pg_input_is_valid``. Older
+        servers keep all service rows visible. A text search can confuse
+        a nested field or a malformed payload with a top-level action.
+        """
+        raw = Message.raw_data
+        if self._is_sqlite:
+            action = func.json_extract(raw, "$.action_type")
+            return case(
+                (
+                    func.json_valid(raw) == 1,
+                    case((and_(func.json_type(raw, "$.action_type") == "text", action != ""), 1), else_=0),
+                ),
+                else_=0,
+            )
+        connection = await session.connection()
+        version = connection.dialect.server_version_info or ()
+        if version >= (16,):
+            doc = cast(raw, JSONB)
+            return case(
+                (
+                    func.pg_input_is_valid(raw, literal_column("'jsonb'")).is_(true()),
+                    case(
+                        (and_(func.jsonb_typeof(doc["action_type"]) == "string", doc["action_type"].astext != ""), 1),
+                        else_=0,
+                    ),
+                ),
+                else_=0,
+            )
+        return literal_column("0")
+
+    async def chat_has_actionable_pending_media(
+        self, chat_id: int, *, account_id: int | None = None, max_attempts: int | None = None
+    ) -> bool:
+        """Whether a message of this chat waits for a media download.
+
+        The viewer shows its "some messages are hidden" notice only when the
+        pending-media filter can hide something. Per chat, not per topic or
+        search. The media row must belong to a message the archive holds, on
+        the same account, as in ``_pending_media_exists``.
+        """
+        async with self.db_manager.async_session_factory() as session:
+            stmt = select(
+                exists().where(
+                    Message.chat_id == chat_id,
+                    Message.account_id == Media.account_id,
+                    Media.chat_id == Message.chat_id,
+                    Media.message_id == Message.id,
+                    *self._actionable_pending_media_conditions(max_attempts),
+                    *([Message.account_id == account_id] if account_id is not None else []),
+                )
+            )
+            return bool((await session.execute(stmt)).scalar())
+
     async def _chat_search_filters(
         self,
         session,
@@ -8640,6 +8751,9 @@ class DatabaseAdapter:
         with_transcripts: bool,
         deleted_only: bool,
         edited_only: bool,
+        hide_pending_media: bool = False,
+        hide_service: bool = False,
+        pending_media_max_attempts: int | None = None,
     ):
         """Apply the chat search's WHERE clause to ``stmt``.
 
@@ -8648,6 +8762,12 @@ class DatabaseAdapter:
         Returns ``(stmt, fts_predicate, transcript_predicate)``; both predicates
         stay None without a search, and ``transcript_predicate`` stays None on
         the ILIKE fallback and without the transcript objects.
+
+        ``hide_pending_media`` and ``hide_service`` are the viewer's two opt-in
+        display filters (both off by default): they drop the messages that
+        still wait for a media download (``_pending_media_exists``) and the
+        service messages (``_service_message_flag``). They only narrow the
+        result, so every cursor and the count keep describing one set.
         """
         if account_id is not None:
             stmt = stmt.where(Message.account_id == account_id)
@@ -8665,6 +8785,12 @@ class DatabaseAdapter:
         # The viewer's "Edited only" list: what the bubble marks as edited.
         if edited_only:
             stmt = stmt.where(self._edited_predicate())
+
+        # The viewer's opt-in display filters. Off unless the viewer asks.
+        if hide_pending_media:
+            stmt = stmt.where(~self._pending_media_exists(pending_media_max_attempts))
+        if hide_service:
+            stmt = stmt.where(await self._service_message_flag(session) == 0)
 
         # Chat search, like global search, is the UNION of two indexed key
         # sets: the message index and the transcript index reached through
@@ -8703,13 +8829,17 @@ class DatabaseAdapter:
         with_transcripts: bool = True,
         deleted_only: bool = False,
         edited_only: bool = False,
+        hide_pending_media: bool = False,
+        hide_service: bool = False,
+        pending_media_max_attempts: int | None = None,
     ) -> int:
         """Count the rows the chat search paginator would return.
 
         The same filters as ``get_messages_paginated`` (``_chat_search_filters``):
         message text or a voice transcript, the forum topic, the account,
-        deleted-only and edited-only. The viewer shows "1 of N" and Prev/Next,
-        so N must describe the same result set the page does.
+        deleted-only, edited-only and the two viewer display filters. The
+        viewer shows "1 of N" and Prev/Next, so N must describe the same
+        result set the page does.
         """
         search = (search or "").strip() or None
         async with self.db_manager.async_session_factory() as session:
@@ -8724,6 +8854,9 @@ class DatabaseAdapter:
                 with_transcripts=with_transcripts,
                 deleted_only=deleted_only,
                 edited_only=edited_only,
+                hide_pending_media=hide_pending_media,
+                hide_service=hide_service,
+                pending_media_max_attempts=pending_media_max_attempts,
             )
             return int((await session.execute(stmt)).scalar_one())
 
@@ -8742,6 +8875,9 @@ class DatabaseAdapter:
         with_transcripts: bool = True,
         deleted_only: bool = False,
         edited_only: bool = False,
+        hide_pending_media: bool = False,
+        hide_service: bool = False,
+        pending_media_max_attempts: int | None = None,
     ) -> list[dict[str, Any]]:
         """
         Get messages with user info and media info for web viewer.
@@ -8776,6 +8912,11 @@ class DatabaseAdapter:
             edited_only: Keep only the edited rows (``_edited_predicate``):
                 ``edit_date`` set, or an earlier version kept. Combines like
                 ``deleted_only``.
+            hide_pending_media: Drop the messages with a media row the backup
+                will still try to download (``_pending_media_exists``), under
+                ``pending_media_max_attempts``. Off by default.
+            hide_service: Drop the service messages (``_service_message_flag``).
+                Off by default.
 
         Returns:
             List of message dictionaries with user and media info. A row that is a
@@ -8820,6 +8961,9 @@ class DatabaseAdapter:
                 with_transcripts=with_transcripts,
                 deleted_only=deleted_only,
                 edited_only=edited_only,
+                hide_pending_media=hide_pending_media,
+                hide_service=hide_service,
+                pending_media_max_attempts=pending_media_max_attempts,
             )
 
             # Cursor-based pagination (preferred - O(1) performance)

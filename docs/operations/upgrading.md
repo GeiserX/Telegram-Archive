@@ -39,7 +39,9 @@ Migrations only go forward. You cannot downgrade to an older release. To go back
 | Tag | What it is |
 |-----|------------|
 | `9.14.2`, `v9.14.2` | A release. The two names point at the same image. The backup and viewer images publish release tags for `linux/amd64` and `linux/arm64`. |
-| `latest` | Rebuilt from pushes to `main` that touch the image's code. It can carry code that is not released yet. Do not use it. |
+| `9`, `9.14` | Follow the highest stable version in a major or minor line. A new tag creates or advances the alias only if it is the highest stable version in that line. Verify both images exist before switching. |
+| `latest` | Until both images publish their first qualifying release under this policy, this tag may still point at an unreleased main build. It then follows the highest stable release, including new majors. Pin an exact version to choose when to upgrade. |
+| `edge` | Updates on pushes to `main` that match the image workflow’s path filters. Use it only for testing. |
 | `dev` | Built from pull requests opened from the repository itself, `linux/amd64` only. It is a test image. |
 
 ## Upgrading a pip install

@@ -321,6 +321,14 @@ async fn adopt_telethon(session_path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once a discard has moved the store away from its path, while
+    /// this process still holds it and before it is deleted.
+    pub(crate) static AFTER_DISCARD: std::cell::RefCell<Option<fn(&Path)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 // A silent peer must not delay reporting a rejected identity indefinitely.
 async fn reject_login(error: Error, sign_out: impl Future) -> Error {
     if matches!(error, Error::WrongAccount) {
@@ -437,6 +445,10 @@ impl Account {
             if matches!(e, Error::WrongAccount) && account.imported {
                 let store = crate::telethon::store_dir(dir);
                 let moved = crate::telethon::discard(&store);
+                #[cfg(test)]
+                if moved.is_ok() {
+                    AFTER_DISCARD.with(|hook| hook.borrow().as_ref().map(|f| f(&store)));
+                }
                 if moved.is_err() {
                     // Only the session name, as for the import line.
                     let name = store.file_name().unwrap_or_default().to_string_lossy();

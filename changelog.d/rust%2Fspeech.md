@@ -1,0 +1,1 @@
+- Recover interrupted transcription tasks and process provider callbacks.

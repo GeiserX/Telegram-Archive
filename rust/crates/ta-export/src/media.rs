@@ -1,0 +1,1011 @@
+//! Archive media lookup and offline cards. Only generated relative names reach ZIP headers.
+use crate::{
+    HtmlExportOptions, MAX_FILE_MB_LIMIT, Value, array, flag, nonempty, string, text::esc, zip::Zip,
+};
+use regex::Regex;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::{self, Write},
+    path::{Component, Path, PathBuf},
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
+
+pub const POSTER_BUDGET: Duration = Duration::from_secs(60);
+
+/// A trusted resolver must limit reads to the archive and to the exported
+/// chat's own files. Posters are optional WebP bytes. With may_generate=false
+/// only consult the local cache.
+pub trait MediaSource {
+    fn resolve(&self, stored: &str, chat_id: i64) -> Option<PathBuf>;
+    fn poster(
+        &mut self,
+        _media: &Value,
+        _source: &Path,
+        _may_generate: bool,
+    ) -> io::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+}
+pub struct LocalMedia<'a>(pub Option<&'a Path>);
+impl MediaSource for LocalMedia<'_> {
+    fn resolve(&self, stored: &str, chat_id: i64) -> Option<PathBuf> {
+        media_source(stored, self.0?, chat_id)
+    }
+    fn poster(
+        &mut self,
+        media: &Value,
+        source: &Path,
+        _may_generate: bool,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let Some(root) = self.0 else { return Ok(None) };
+        Ok(cached_poster(media, source, root, &root.join(".thumbs")))
+    }
+}
+
+const VIDEO_EXTENSIONS: [&str; 7] = ["mp4", "mkv", "avi", "mov", "webm", "m4v", "3gp"];
+
+fn is_video_name(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| VIDEO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// The viewer's cache file stem for a media file name.
+fn poster_key(name: &str) -> String {
+    if name.len() > 250 {
+        hex::encode(Sha256::digest(name.as_bytes()))
+    } else {
+        name.into()
+    }
+}
+
+/// Consult the viewer's current cache and unambiguous legacy stills.
+/// Call this from a MediaSource with a custom cache or thumbnail generator.
+pub fn cached_poster(media: &Value, source: &Path, root: &Path, cache: &Path) -> Option<Vec<u8>> {
+    let relative = relative_path(media["file_path"].as_str()?, root)?;
+    let cache = cache.canonicalize().ok()?;
+    cached_in(
+        &relative,
+        source,
+        root.canonicalize().ok().as_deref(),
+        &cache,
+    )
+}
+
+/// `root` and `cache` are canonical. Every read stays inside `cache`.
+fn cached_in(relative: &str, source: &Path, root: Option<&Path>, cache: &Path) -> Option<Vec<u8>> {
+    let (folder, name) = relative.rsplit_once('/')?;
+    let (stem, _) = name.rsplit_once('.')?;
+    if !is_video_name(name) {
+        return None;
+    }
+    let read = |size: &str, key: &str| {
+        let path = cache
+            .join(size)
+            .join(folder)
+            .join(format!("{key}.webp"))
+            .canonicalize()
+            .ok()?;
+        if !path.starts_with(cache) || !path.is_file() {
+            return None;
+        }
+        fs::read(path).ok()
+    };
+    if let Some(still) = read("320", &poster_key(name)) {
+        return Some(still);
+    }
+    let legacy = read("400", stem)?;
+    let root = root?;
+    let prefix = format!("{stem}.");
+    // Look for a same-stem sibling where the file was found, which can be a
+    // legacy folder. The cache keys keep the stored folder.
+    let parent = source.parent()?.canonicalize().ok()?;
+    if !parent.starts_with(root) {
+        return None;
+    }
+    for item in fs::read_dir(parent).ok()? {
+        let other = item.ok()?.file_name();
+        let other = other.to_string_lossy();
+        if other != name
+            && let Some(ext) = other.strip_prefix(&prefix)
+            && matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg"
+                    | "jpeg"
+                    | "png"
+                    | "gif"
+                    | "webp"
+                    | "bmp"
+                    | "tiff"
+                    | "mp4"
+                    | "mkv"
+                    | "avi"
+                    | "mov"
+                    | "webm"
+                    | "m4v"
+                    | "3gp"
+            )
+        {
+            return None;
+        }
+    }
+    Some(legacy)
+}
+
+/// The archive's media root with the viewer's poster cache, for the CLI and
+/// the viewer. The root is canonicalized once per export. The cache is the
+/// configured dir (`THUMBNAIL_CACHE_DIR`), else `<root>/.thumbs`.
+///
+/// On a cache miss `generate` turns the video into WebP bytes. The poster is
+/// saved where the viewer would save it: a configured dir anywhere, or a
+/// `.thumbs` that resolves inside the root. Saving never follows a link
+/// below the cache, never replaces an entry, and stops after the cache
+/// refuses a write.
+pub struct ArchiveMedia<G> {
+    root: PathBuf,
+    canonical: Option<PathBuf>,
+    cache: PathBuf,
+    configured: bool,
+    readable: Option<PathBuf>,
+    writable: Option<Option<PathBuf>>,
+    generate: G,
+}
+
+impl<G: FnMut(&Path) -> Option<Vec<u8>>> ArchiveMedia<G> {
+    pub fn new(root: &Path, configured_cache: Option<&Path>, generate: G) -> Self {
+        let cache = configured_cache.map_or_else(|| root.join(".thumbs"), Path::to_owned);
+        Self {
+            root: root.to_owned(),
+            canonical: root.canonicalize().ok(),
+            readable: cache.canonicalize().ok(),
+            configured: configured_cache.is_some(),
+            cache,
+            writable: None,
+            generate,
+        }
+    }
+
+    fn writable(&mut self) -> Option<&Path> {
+        if self.writable.is_none() {
+            // Create the cache the way the viewer does; an existing one errors here.
+            let _ = if self.configured {
+                fs::create_dir_all(&self.cache)
+            } else {
+                fs::create_dir(&self.cache)
+            };
+            let dir = self.cache.canonicalize().ok().filter(|dir| {
+                dir.is_dir()
+                    && (self.configured
+                        || self.canonical.as_ref().is_some_and(|r| dir.starts_with(r)))
+            });
+            if self.readable.is_none() {
+                self.readable.clone_from(&dir);
+            }
+            self.writable = Some(dir);
+        }
+        self.writable.as_ref()?.as_deref()
+    }
+
+    fn store(&mut self, relative: &str, bytes: &[u8]) {
+        let Some((folder, name)) = relative.rsplit_once('/') else {
+            return;
+        };
+        let Some(cache) = self.writable() else { return };
+        let mut dir = cache.to_owned();
+        for part in Path::new("320").join(folder).components() {
+            let Component::Normal(part) = part else {
+                return;
+            };
+            dir.push(part);
+            if let Err(e) = fs::create_dir(&dir)
+                && e.kind() != io::ErrorKind::AlreadyExists
+            {
+                return;
+            }
+            if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+                return;
+            }
+        }
+        let dest = dir.join(format!("{}.webp", poster_key(name)));
+        if fs::symlink_metadata(&dest).is_ok() {
+            return;
+        }
+        let published = tempfile::NamedTempFile::new_in(&dir).and_then(|mut temp| {
+            temp.write_all(bytes)?;
+            temp.persist_noclobber(&dest).map(drop).map_err(|e| e.error)
+        });
+        // Another writer that published the same entry first is no refusal.
+        if published.is_err_and(|e| e.kind() != io::ErrorKind::AlreadyExists) {
+            self.writable = Some(None);
+        }
+    }
+}
+
+impl<G: FnMut(&Path) -> Option<Vec<u8>>> MediaSource for ArchiveMedia<G> {
+    fn resolve(&self, stored: &str, chat_id: i64) -> Option<PathBuf> {
+        media_source_in(stored, self.canonical.as_deref()?, &self.root, chat_id)
+    }
+
+    fn poster(
+        &mut self,
+        media: &Value,
+        source: &Path,
+        may_generate: bool,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let Some(relative) = media["file_path"]
+            .as_str()
+            .and_then(|p| relative_path(p, &self.root))
+        else {
+            return Ok(None);
+        };
+        if !is_video_name(relative.rsplit('/').next().unwrap_or_default()) {
+            return Ok(None);
+        }
+        if let Some(cache) = &self.readable
+            && let Some(bytes) = cached_in(&relative, source, self.canonical.as_deref(), cache)
+        {
+            return Ok(Some(bytes));
+        }
+        if !may_generate {
+            return Ok(None);
+        }
+        let Some(bytes) = (self.generate)(source).filter(|b| !b.is_empty()) else {
+            return Ok(None);
+        };
+        self.store(&relative, &bytes);
+        Ok(Some(bytes))
+    }
+}
+
+fn relative_path(stored: &str, root: &Path) -> Option<String> {
+    let path = stored.replace('\\', "/");
+    let drive = path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && path.as_bytes().get(1) == Some(&b':');
+    let relative = if path.starts_with('/') || drive {
+        let prefix = format!("{}/", root.display()).replace('\\', "/");
+        let anchor = format!("/{}/", root.file_name()?.to_str()?);
+        path.strip_prefix(&prefix)
+            .or_else(|| path.rsplit_once(&anchor).map(|(_, s)| s))?
+    } else {
+        &path
+    };
+    if relative.is_empty() || relative.starts_with('/') || relative.split('/').any(|p| p == "..") {
+        return None;
+    }
+    Some(relative.to_owned())
+}
+
+/// The file a row of chat `chat_id` names, inside `root`.
+pub fn media_source(stored: &str, root: &Path, chat_id: i64) -> Option<PathBuf> {
+    let relative = relative_path(stored, root)?;
+    resolve_relative(&relative, &root.canonicalize().ok()?, chat_id)
+}
+
+/// [`media_source`] with the root canonicalized once by the caller. The stored
+/// path is still matched lexically against `configured_root`.
+pub fn media_source_in(
+    stored: &str,
+    canonical_root: &Path,
+    configured_root: &Path,
+    chat_id: i64,
+) -> Option<PathBuf> {
+    resolve_relative(
+        &relative_path(stored, configured_root)?,
+        canonical_root,
+        chat_id,
+    )
+}
+
+fn resolve_relative(relative: &str, root: &Path, chat_id: i64) -> Option<PathBuf> {
+    let resolved = root.join(relative).canonicalize().ok().or_else(|| {
+        let (folder, file) = relative.split_once('/')?;
+        let other = legacy_folder(folder, chat_id)?;
+        root.join(other).join(file).canonicalize().ok()
+    })?;
+    (resolved.starts_with(root) && resolved.is_file()).then_some(resolved)
+}
+
+/// The other name of the chat's own folder, if `folder` is one of its two
+/// names. A group or channel `-X` or `-(10^12 + X)` was once stored under the
+/// old positive folder `X`; a user's folder never changed. Fallback file names
+/// repeat across chats, so any other folder could hold another chat's file.
+fn legacy_folder(folder: &str, chat_id: i64) -> Option<String> {
+    const MARK: i64 = 1_000_000_000_000;
+    if chat_id >= 0 {
+        return None;
+    }
+    let stale = if chat_id < -MARK {
+        -(chat_id + MARK)
+    } else {
+        -chat_id
+    };
+    let (current, stale) = (chat_id.to_string(), stale.to_string());
+    if folder == current {
+        Some(stale)
+    } else if folder == stale {
+        Some(current)
+    } else {
+        None
+    }
+}
+
+pub fn display_filename(name: &str) -> &str {
+    static PREFIX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:import_-?[0-9]+_[0-9]+_|[0-9]+_)").unwrap());
+    PREFIX
+        .find(name)
+        .map(|m| &name[m.end()..])
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name)
+}
+
+pub fn media_entry_name(folder: &str, id: i64, n: usize, stored: &str) -> String {
+    let mut name = format!("{folder}/{id}_{n}");
+    let base = stored.rsplit(['/', '\\']).next().unwrap_or_default();
+    if let Some((stem, ext)) = base.rsplit_once('.')
+        && !stem.trim_matches('.').is_empty()
+        && (1..=8).contains(&ext.len())
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        && !matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "html"
+                | "htm"
+                | "xhtml"
+                | "xht"
+                | "shtml"
+                | "svg"
+                | "svgz"
+                | "xml"
+                | "mht"
+                | "mhtml"
+                | "js"
+                | "mjs"
+        )
+    {
+        name.push('.');
+        name.push_str(ext);
+    }
+    name
+}
+struct Kind {
+    selector: &'static str,
+    folder: &'static str,
+    class: &'static str,
+    label: &'static str,
+}
+fn kind(ty: &str) -> Option<Kind> {
+    let (selector, folder, class, label) = match ty {
+        "photo" => ("photo", "photos", "media_photo", "Photo"),
+        "video" => ("video", "video_files", "media_video", "Video"),
+        "voice" => (
+            "voice",
+            "voice_messages",
+            "media_voice_message",
+            "Voice message",
+        ),
+        "video_note" => (
+            "video_note",
+            "round_video_messages",
+            "media_video_message",
+            "Video message",
+        ),
+        "animation" => ("gif", "animations", "media_animation", "GIF"),
+        "sticker" => ("sticker", "stickers", "media_sticker", "Sticker"),
+        "audio" => ("file", "files", "media_audio_file", "Audio file"),
+        "document" => ("file", "files", "media_file", "File"),
+        _ => return None,
+    };
+    Some(Kind {
+        selector,
+        folder,
+        class,
+        label,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Player {
+    Image,
+    Audio,
+    Video,
+}
+fn player(kind: &str, media: &Value, enabled: bool) -> Option<Player> {
+    let name = nonempty(&media["file_name"]).unwrap_or(string(&media["file_path"]));
+    let mime = mime_guess::from_path(name)
+        .first_raw()
+        .unwrap_or(string(&media["mime_type"]));
+    if mime == "image/svg+xml" {
+        return None;
+    }
+    match (kind, mime.split('/').next()?) {
+        ("photo" | "sticker" | "gif", "image") => Some(Player::Image),
+        ("video" | "video_note" | "gif" | "sticker", "video") if enabled => Some(Player::Video),
+        ("voice" | "file", "audio") if enabled => Some(Player::Audio),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd)]
+pub enum Skip {
+    NotIncluded,
+    TooLarge,
+    NotDownloaded,
+    Missing,
+}
+impl Skip {
+    pub(crate) fn label(self, options: &HtmlExportOptions) -> String {
+        match self {
+            Self::NotIncluded => "Not included in this export".into(),
+            Self::TooLarge => format!(
+                "Larger than the {} MB limit of this export",
+                options.max_file_bytes >> 20
+            ),
+            Self::NotDownloaded => "Not downloaded to the archive".into(),
+            Self::Missing => "Missing from the archive's storage".into(),
+        }
+    }
+}
+
+#[cfg(unix)]
+type Identity = (u64, u64);
+#[cfg(unix)]
+fn identity(stat: &fs::Metadata, _path: &Path) -> Identity {
+    use std::os::unix::fs::MetadataExt;
+    (stat.dev(), stat.ino())
+}
+#[cfg(not(unix))]
+type Identity = PathBuf;
+#[cfg(not(unix))]
+fn identity(_stat: &fs::Metadata, path: &Path) -> Identity {
+    path.to_owned()
+}
+
+struct Source {
+    path: PathBuf,
+    key: Identity,
+    size: u64,
+}
+pub(crate) struct Plan<'a> {
+    media: &'a Value,
+    kind: Kind,
+    name: &'a str,
+    file: Result<Source, Skip>,
+    size: Option<u64>,
+    entry: String,
+    player: Option<Player>,
+}
+impl Plan<'_> {
+    pub fn has_player(&self) -> bool {
+        matches!(self.player, Some(Player::Video | Player::Audio))
+    }
+}
+pub(crate) fn plan<'a>(
+    msg: &'a Value,
+    id: i64,
+    chat_id: i64,
+    options: &HtmlExportOptions,
+    source: &dyn MediaSource,
+) -> Vec<Plan<'a>> {
+    array(&msg["media"])
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            let kind = kind(string(&m["type"]))?;
+            let path = string(&m["file_path"]);
+            let stored = nonempty(&m["file_name"])
+                .unwrap_or_else(|| path.rsplit(['/', '\\']).next().unwrap_or_default());
+            let mut size = m["file_size"].as_u64();
+            let file = (|| {
+                if !options.media.contains(kind.selector) {
+                    return Err(Skip::NotIncluded);
+                }
+                if !flag(&m["downloaded"]) {
+                    return Err(Skip::NotDownloaded);
+                }
+                let path = nonempty(&m["file_path"])
+                    .and_then(|p| source.resolve(p, chat_id))
+                    .ok_or(Skip::Missing)?;
+                let stat = path.metadata().map_err(|_| Skip::Missing)?;
+                if !stat.is_file() {
+                    return Err(Skip::Missing);
+                }
+                size = Some(stat.len());
+                if stat.len() > options.max_file_bytes.min(MAX_FILE_MB_LIMIT << 20) {
+                    return Err(Skip::TooLarge);
+                }
+                Ok(Source {
+                    key: identity(&stat, &path),
+                    path,
+                    size: stat.len(),
+                })
+            })();
+            let player = file
+                .as_ref()
+                .ok()
+                .and_then(|_| player(kind.selector, m, options.players));
+            let entry = media_entry_name(kind.folder, id, i + 1, stored);
+            Some(Plan {
+                media: m,
+                kind,
+                name: display_filename(stored),
+                file,
+                size,
+                entry,
+                player,
+            })
+        })
+        .collect()
+}
+
+struct Written {
+    entry: String,
+    poster: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Files {
+    written: HashMap<Identity, Written>,
+    spent: Duration,
+}
+impl Files {
+    pub fn count(&self) -> usize {
+        self.written.len()
+    }
+
+    fn include(
+        &mut self,
+        plan: &Plan<'_>,
+        source: &mut dyn MediaSource,
+        zip: &mut Zip<impl Write>,
+        failed: &mut std::collections::HashSet<Identity>,
+    ) -> io::Result<Result<&Written, Skip>> {
+        use std::collections::hash_map::Entry;
+        let file = match &plan.file {
+            Err(reason) => return Ok(Err(*reason)),
+            Ok(file) if failed.contains(&file.key) => return Ok(Err(Skip::Missing)),
+            Ok(file) => file,
+        };
+        let vacant = match self.written.entry(file.key.to_owned()) {
+            Entry::Occupied(e) => return Ok(Ok(e.into_mut())),
+            Entry::Vacant(e) => e,
+        };
+        // Check the opened file still matches the plan. A failure before
+        // the entry starts is a missing card for every alias in this row.
+        let handle = File::open(&file.path).ok().filter(|h| {
+            h.metadata().is_ok_and(|m| {
+                m.is_file() && identity(&m, &file.path) == file.key && m.len() == file.size
+            })
+        });
+        let Some(handle) = handle else {
+            failed.insert(file.key.to_owned());
+            return Ok(Err(Skip::Missing));
+        };
+        zip.store(&plan.entry, handle, file.size)?;
+        let mut poster = None;
+        if plan.player == Some(Player::Video)
+            && matches!(plan.kind.selector, "video" | "video_note")
+        {
+            let start = Instant::now();
+            let data = source.poster(plan.media, &file.path, self.spent < POSTER_BUDGET);
+            self.spent += start.elapsed();
+            if let Ok(Some(data)) = data
+                && !data.is_empty()
+            {
+                let base = plan.entry.split('.').next().unwrap();
+                let name = format!("{base}_thumb.webp");
+                zip.store(&name, data.as_slice(), data.len() as u64)?;
+                poster = Some(name);
+            }
+        }
+        Ok(Ok(vacant.insert(Written {
+            entry: plan.entry.clone(),
+            poster,
+        })))
+    }
+
+    pub fn copy(
+        &mut self,
+        plans: Vec<Plan<'_>>,
+        msg: &Value,
+        options: &HtmlExportOptions,
+        source: &mut dyn MediaSource,
+        zip: &mut Zip<impl Write>,
+        skips: &mut std::collections::BTreeMap<Skip, usize>,
+    ) -> io::Result<String> {
+        let mut html = String::new();
+        let mut failed = std::collections::HashSet::new();
+        for plan in plans {
+            let (href, poster, skip) = match self.include(&plan, source, zip, &mut failed)? {
+                Ok(file) => (Some(file.entry.as_str()), file.poster.as_deref(), None),
+                Err(reason) => {
+                    *skips.entry(reason).or_default() += 1;
+                    (None, None, Some(reason.label(options)))
+                }
+            };
+            html.push_str(&plan.card(href, poster, skip));
+            if let Some(t) = array(&msg["transcripts"])
+                .iter()
+                .filter(|t| t.is_object() && t["media_id"] == plan.media["media_id"])
+                .filter_map(|t| t["text"].as_str())
+                .find(|s| !s.trim().is_empty())
+            {
+                html.push_str(&format!(
+                    r#"<div class="transcript details">{}</div>"#,
+                    esc(t)
+                ));
+            }
+        }
+        Ok(html)
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut size = bytes as f64;
+    for unit in ["KB", "MB", "GB"] {
+        size /= 1024.;
+        if size < 1024. || unit == "GB" {
+            return format!("{size:.1} {unit}");
+        }
+    }
+    unreachable!()
+}
+impl Plan<'_> {
+    fn card(&self, href: Option<&str>, poster: Option<&str>, skip: Option<String>) -> String {
+        let name = esc(self.name);
+        let ty = string(&self.media["type"]);
+        let label = self.kind.label;
+        if let (Some(h), Some(Player::Image), "photo") = (href, self.player, ty) {
+            return format!(
+                r#"<div class="media_wrap"><a class="photo_wrap" href="{h}"><img class="photo" loading="lazy" src="{h}" alt="{label}"></a></div>"#
+            );
+        }
+        let skipped = if href.is_none() { " skipped" } else { "" };
+        let mut html = format!(
+            r#"<div class="media_wrap"><div class="media {}{skipped}">"#,
+            self.kind.class
+        );
+        if let (Some(h), Some(player)) = (href, self.player) {
+            html.push_str(&match player {
+                Player::Image => {
+                    format!(r#"<img class="sticker" loading="lazy" src="{h}" alt="{label}">"#)
+                }
+                Player::Audio => format!(r#"<audio controls preload="none" src="{h}"></audio>"#),
+                Player::Video => {
+                    let attrs = match ty {
+                        "animation" | "sticker" => {
+                            r#"loop muted playsinline controls preload="metadata""#
+                        }
+                        "video_note" => r#"class="round" controls preload="none""#,
+                        _ => r#"controls preload="none""#,
+                    };
+                    let poster = poster
+                        .map(|p| format!(r#" poster="{p}""#))
+                        .unwrap_or_default();
+                    format!(r#"<video {attrs}{poster} src="{h}"></video>"#)
+                }
+            });
+        }
+        let animated = self.name.to_ascii_lowercase().ends_with(".tgs")
+            || self.media["mime_type"] == "application/x-tgsticker";
+        let title = if ty == "sticker" && animated {
+            "Animated sticker"
+        } else {
+            label
+        };
+        let mut status = Vec::new();
+        let shown = if name.is_empty() {
+            title
+        } else {
+            status.push(title.into());
+            &name
+        };
+        let mut card = format!(r#"<div class="title bold">{shown}</div>"#);
+        if let Some(t) = self.media["duration"].as_u64() {
+            let duration = if t >= 3600 {
+                format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
+            } else {
+                format!("{}:{:02}", t / 60, t % 60)
+            };
+            card.push_str(&format!(r#"<div class="description">{duration}</div>"#));
+        }
+        if let Some(size) = self.size {
+            status.push(format_size(size));
+        }
+        if let Some(skip) = skip {
+            status.push(esc(&skip));
+        }
+        card.push_str(&format!(
+            r#"<div class="status details">{}</div>"#,
+            status.join(" · ")
+        ));
+        if let Some(h) = href {
+            html.push_str(&format!(
+                r#"<a class="media_link" href="{h}" download="{name}">{card}</a>"#
+            ));
+        } else {
+            html.push_str(&format!(r#"<div class="media_card">{card}</div>"#));
+        }
+        html.push_str("</div></div>");
+        html
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn exhausted_budget_still_requests_cached_posters() {
+        struct Cached(PathBuf);
+        impl MediaSource for Cached {
+            fn resolve(&self, _: &str, _: i64) -> Option<PathBuf> {
+                Some(self.0.clone())
+            }
+            fn poster(
+                &mut self,
+                _: &Value,
+                _: &Path,
+                may_generate: bool,
+            ) -> io::Result<Option<Vec<u8>>> {
+                assert!(!may_generate);
+                Ok(Some(b"cached".to_vec()))
+            }
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut source = Cached(file.path().into());
+        let mut files = Files {
+            spent: POSTER_BUDGET,
+            ..Default::default()
+        };
+        let opts = HtmlExportOptions {
+            media: ["video"].into(),
+            ..Default::default()
+        };
+        let msg =
+            json!({"id":1,"media":[{"type":"video","file_path":"video.mp4","downloaded":true}]});
+        let plans = plan(&msg, 1, -7, &opts, &source);
+        let mut zip = Zip::new(io::sink(), "top/".into());
+        let card = files
+            .copy(
+                plans,
+                &msg,
+                &opts,
+                &mut source,
+                &mut zip,
+                &mut Default::default(),
+            )
+            .unwrap();
+        assert!(card.contains(r#"poster="video_files/1_1_thumb.webp""#));
+    }
+
+    const POSTER: &[u8] = b"RIFF\x04\0\0\0WEBP";
+
+    fn no_generator(_: &Path) -> Option<Vec<u8>> {
+        panic!("a cached or non-video row must not start ffmpeg")
+    }
+
+    /// `<base>/media/-7/clip.mp4`, with `-7` a chat folder.
+    fn archive(base: &Path, name: &str) -> (PathBuf, PathBuf, Value) {
+        let root = base.join("media");
+        fs::create_dir_all(root.join("-7")).unwrap();
+        let file = root.join("-7").join(name);
+        fs::write(&file, b"video").unwrap();
+        (root, file, json!({"file_path": format!("-7/{name}")}))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_thumbs_poster_reaches_zip_without_generating() {
+        let base = tempfile::tempdir().unwrap();
+        let (root, _, _) = archive(base.path(), "clip.mp4");
+        let thumbs = base.path().join("thumbs");
+        fs::create_dir_all(thumbs.join("320/-7")).unwrap();
+        fs::write(thumbs.join("320/-7/clip.mp4.webp"), POSTER).unwrap();
+        std::os::unix::fs::symlink(&thumbs, root.join(".thumbs")).unwrap();
+        let mut source = ArchiveMedia::new(&root, None, no_generator);
+        let opts = HtmlExportOptions {
+            media: ["video"].into(),
+            ..Default::default()
+        };
+        let msg =
+            json!({"id":1,"media":[{"type":"video","file_path":"-7/clip.mp4","downloaded":true}]});
+        let plans = plan(&msg, 1, -7, &opts, &source);
+        let mut out = Vec::new();
+        let mut zip = Zip::new(&mut out, "top/".into());
+        let card = Files::default()
+            .copy(
+                plans,
+                &msg,
+                &opts,
+                &mut source,
+                &mut zip,
+                &mut Default::default(),
+            )
+            .unwrap();
+        drop(zip);
+        assert!(card.contains(r#"poster="video_files/1_1_thumb.webp""#));
+        assert!(out.windows(26).any(|w| w == b"video_files/1_1_thumb.webp"));
+    }
+
+    #[test]
+    fn generated_poster_is_cached_and_reused_by_the_next_export() {
+        let base = tempfile::tempdir().unwrap();
+        let (root, file, media) = archive(base.path(), "clip.MP4");
+        let mut calls = 0;
+        let mut first = ArchiveMedia::new(&root, None, |_: &Path| {
+            calls += 1;
+            Some(POSTER.to_vec())
+        });
+        assert_eq!(first.poster(&media, &file, false).unwrap(), None);
+        assert_eq!(first.poster(&media, &file, true).unwrap().unwrap(), POSTER);
+        drop(first);
+        assert_eq!(calls, 1);
+        let saved = root.join(".thumbs/320/-7/clip.MP4.webp");
+        assert_eq!(fs::read(saved).unwrap(), POSTER);
+        let mut next = ArchiveMedia::new(&root, None, no_generator);
+        assert_eq!(next.poster(&media, &file, false).unwrap().unwrap(), POSTER);
+    }
+
+    #[test]
+    fn configured_cache_outside_root_is_created_and_written() {
+        let base = tempfile::tempdir().unwrap();
+        let (root, file, media) = archive(base.path(), "clip.webm");
+        let cache = base.path().join("cache/thumbs");
+        let mut source = ArchiveMedia::new(&root, Some(cache.as_path()), |_: &Path| {
+            Some(POSTER.to_vec())
+        });
+        assert!(source.poster(&media, &file, true).unwrap().is_some());
+        assert_eq!(
+            fs::read(cache.join("320/-7/clip.webm.webp")).unwrap(),
+            POSTER
+        );
+        assert!(!root.join(".thumbs").exists());
+    }
+
+    #[test]
+    fn long_names_use_the_viewer_hash_key() {
+        let base = tempfile::tempdir().unwrap();
+        let name = format!("{}.mp4", "v".repeat(250));
+        let (root, file, media) = archive(base.path(), &name);
+        let mut source = ArchiveMedia::new(&root, None, |_: &Path| Some(POSTER.to_vec()));
+        source.poster(&media, &file, true).unwrap();
+        let key = hex::encode(Sha256::digest(name.as_bytes()));
+        assert!(root.join(format!(".thumbs/320/-7/{key}.webp")).is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_never_follow_links_out_of_the_cache() {
+        use std::os::unix::fs::symlink;
+        let base = tempfile::tempdir().unwrap();
+        let (root, file, media) = archive(base.path(), "clip.mp4");
+        let outside = base.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        // A .thumbs link out of the root is read, as Python does, never written.
+        symlink(&outside, root.join(".thumbs")).unwrap();
+        let mut source = ArchiveMedia::new(&root, None, |_: &Path| Some(POSTER.to_vec()));
+        assert!(source.poster(&media, &file, true).unwrap().is_some());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        // A linked segment below a configured cache is not followed.
+        let cache = base.path().join("cache");
+        fs::create_dir_all(cache.join("320")).unwrap();
+        symlink(&outside, cache.join("320/-7")).unwrap();
+        let mut source = ArchiveMedia::new(&root, Some(cache.as_path()), |_: &Path| {
+            Some(POSTER.to_vec())
+        });
+        assert!(source.poster(&media, &file, true).unwrap().is_some());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        // An existing entry, even a dangling link, is never replaced.
+        fs::remove_file(cache.join("320/-7")).unwrap();
+        fs::create_dir(cache.join("320/-7")).unwrap();
+        let dest = cache.join("320/-7/clip.mp4.webp");
+        symlink(outside.join("target"), &dest).unwrap();
+        let mut source = ArchiveMedia::new(&root, Some(cache.as_path()), |_: &Path| {
+            Some(POSTER.to_vec())
+        });
+        assert!(source.poster(&media, &file, true).unwrap().is_some());
+        assert!(fs::symlink_metadata(&dest).unwrap().is_symlink());
+        assert!(!outside.join("target").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_write_stops_cache_writes() {
+        let base = tempfile::tempdir().unwrap();
+        let (root, file, media) = archive(base.path(), "clip.mp4");
+        let mut source = ArchiveMedia::new(&root, None, |_: &Path| Some(POSTER.to_vec()));
+        // The cache cannot publish a name with a NUL byte; the poster still reaches the export.
+        let refused = json!({"file_path": "-7/bad\0.mp4"});
+        assert!(source.poster(&refused, &file, true).unwrap().is_some());
+        assert!(source.poster(&media, &file, true).unwrap().is_some());
+        assert!(!root.join(".thumbs/320/-7/clip.mp4.webp").exists());
+        assert_eq!(
+            fs::read_dir(root.join(".thumbs/320/-7")).unwrap().count(),
+            0
+        );
+    }
+
+    #[test]
+    fn legacy_still_ambiguity_is_checked_where_the_file_was_found() {
+        let base = tempfile::tempdir().unwrap();
+        let (root, _, _) = archive(base.path(), "v.mp4");
+        // The stored folder `7` exists but holds no copy; the file resolves to `-7`.
+        fs::create_dir(root.join("7")).unwrap();
+        fs::create_dir_all(root.join(".thumbs/400/7")).unwrap();
+        fs::write(root.join(".thumbs/400/7/v.webp"), POSTER).unwrap();
+        let media = json!({"file_path": "7/v.mp4"});
+        let mut source = LocalMedia(Some(&root));
+        let file = source.resolve("7/v.mp4", -7).unwrap();
+        assert_eq!(file, root.join("-7/v.mp4").canonicalize().unwrap());
+        assert_eq!(
+            source.poster(&media, &file, false).unwrap().unwrap(),
+            POSTER
+        );
+        fs::write(root.join("-7/v.jpg"), b"photo").unwrap();
+        assert_eq!(source.poster(&media, &file, false).unwrap(), None);
+    }
+
+    #[test]
+    fn non_video_names_never_generate() {
+        let base = tempfile::tempdir().unwrap();
+        let (root, file, media) = archive(base.path(), "clip.bin");
+        let mut source = ArchiveMedia::new(&root, None, no_generator);
+        assert_eq!(source.poster(&media, &file, true).unwrap(), None);
+        assert!(!root.join(".thumbs").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_is_canonicalized_once_per_export() {
+        use std::os::unix::fs::symlink;
+        let base = tempfile::tempdir().unwrap();
+        for dir in ["one", "two"] {
+            fs::create_dir_all(base.path().join(dir).join("-7")).unwrap();
+            fs::write(base.path().join(dir).join("-7/a.jpg"), dir).unwrap();
+        }
+        let root = base.path().join("media");
+        symlink(base.path().join("one"), &root).unwrap();
+        let source = ArchiveMedia::new(&root, None, no_generator);
+        // Repointing the root mid-export does not change where rows resolve.
+        fs::remove_file(&root).unwrap();
+        symlink(base.path().join("two"), &root).unwrap();
+        for _ in 0..3 {
+            let path = source.resolve("-7/a.jpg", -7).unwrap();
+            assert_eq!(fs::read(path).unwrap(), b"one");
+        }
+        assert_eq!(
+            fs::read(media_source("-7/a.jpg", &root, -7).unwrap()).unwrap(),
+            b"two"
+        );
+    }
+
+    #[test]
+    fn missing_shared_file_counted_for_each_alias() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        let root = file.path().parent().unwrap().to_owned();
+        let mut source = LocalMedia(Some(&root));
+        let media = json!({"type":"photo","file_path":path,"downloaded":true});
+        let msg = json!({"id":1,"media":[media,media]});
+        let opts = HtmlExportOptions {
+            media: ["photo"].into(),
+            ..Default::default()
+        };
+        let plans = plan(&msg, 1, -7, &opts, &source);
+        assert!(plans.iter().all(|p| p.file.is_ok()));
+        drop(file);
+        let mut zip = Zip::new(io::sink(), "top/".into());
+        let mut skips = Default::default();
+        let card = Files::default()
+            .copy(plans, &msg, &opts, &mut source, &mut zip, &mut skips)
+            .unwrap();
+        assert_eq!(skips[&Skip::Missing], 2);
+        assert!(!card.contains("href="));
+    }
+}

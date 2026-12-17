@@ -1,0 +1,26 @@
+[package]
+name = "ta-notify"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Async event webhooks and realtime archive notifications"
+
+[dependencies]
+log = "0.4"
+percent-encoding = "2"
+regex = "1"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres"] }
+ta-db = { path = "../ta-db" }
+tokio = { version = "1", features = ["rt", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+getrandom = "0.4"
+libc = "0.2"
+tempfile = "3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net", "sync"] }

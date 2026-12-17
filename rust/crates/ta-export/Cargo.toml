@@ -1,0 +1,25 @@
+[package]
+name = "ta-export"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+flate2 = "1"
+hex = "0.4"
+jiff = "1.1"
+mime_guess = "2"
+regex = "1"
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha2 = "0.11"
+tempfile = "3"
+
+[build-dependencies]
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+[dev-dependencies]
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }

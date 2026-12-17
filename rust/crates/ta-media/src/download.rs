@@ -3,8 +3,8 @@ use crate::{
     MediaRow,
     atomic::{Staged, compute_file_hash, link_relative, place_copy, replace_prefix, sync_parents},
     layout::{
-        SHARED, basename, entry, get_shared_file_path, parent, read_shared_target, require_inside,
-        shared_candidates,
+        SHARED, basename, entry, find_shared_blob, get_shared_file_path, parent,
+        read_shared_target, require_inside,
     },
 };
 use std::{
@@ -103,12 +103,7 @@ pub fn deduplicate_shared_file(
     if row.key.account_id != account_id || !row.downloaded || row.hash()? != digest {
         return None;
     }
-    let root = shared.canonicalize().ok()?;
-    shared_candidates(shared, row.file_name.as_deref()?, Some(digest)).find(|path| {
-        path.canonicalize()
-            .is_ok_and(|real| real.starts_with(&root))
-            && compute_file_hash(path).is_ok_and(|hash| hash == digest)
-    })
+    find_shared_blob(shared, row.file_name.as_deref()?, digest)
 }
 
 fn stored(

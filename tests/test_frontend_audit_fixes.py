@@ -523,6 +523,7 @@ const ref = value => ({ value });
 let chatVersion = 0;
 const loading = ref(false);
 const messages = ref([{ id: 1 }]);
+const resetPendingMediaNotice = () => {};
 const messageSearchQuery = ref('needle');
 const messageSearchTotal = ref(0);
 const messageSearchTotalCapped = ref(false);

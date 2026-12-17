@@ -173,6 +173,7 @@ class TestViewerSendsStrings:
         chat = main_mod.ChatContext(account_id=1, chat_id=CHAT_ID, ref=ref, type="supergroup")
         user = main_mod.UserContext(username="viewer", role="viewer")
         page = await main_mod.get_messages(
+            response=main_mod.Response(),
             chat=chat,
             user=user,
             limit=50,

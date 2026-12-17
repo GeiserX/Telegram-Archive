@@ -16,7 +16,7 @@ num-bigint = "0.5"
 rsa = "0.10"
 sha1 = "0.11"
 sha2 = "0.11"
-base64 = "0.22"
+base64 = "0.23"
 grammers-client = { version = "0.12", default-features = false, features = ["proxy"] }
 grammers-session = { version = "0.12", default-features = false }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
@@ -27,6 +27,9 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sy
 tokio-socks = "0.5.3"
 url = "2"
 zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }

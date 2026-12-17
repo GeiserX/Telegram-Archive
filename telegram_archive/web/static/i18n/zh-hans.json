@@ -812,5 +812,9 @@
   "More tools and discounts": "更多工具与优惠",
   "Monthly or one-time support": "按月或一次性支持",
   "A one-time thank you": "一次性的感谢",
-  "Some links above are affiliate links: if you use them, the author may earn a small commission at no extra cost to you.": "上面的部分链接是推广链接：如果你通过它们购买，作者可能会获得少量佣金，你无需额外付费。"
+  "Some links above are affiliate links: if you use them, the author may earn a small commission at no extra cost to you.": "上面的部分链接是推广链接：如果你通过它们购买，作者可能会获得少量佣金，你无需额外付费。",
+  "Hide messages with pending media": "隐藏媒体待补录的消息",
+  "Hide service messages": "隐藏服务消息",
+  "On": "开",
+  "Some messages are hidden by your viewer settings.": "部分消息因当前视图设置而隐藏。"
 }

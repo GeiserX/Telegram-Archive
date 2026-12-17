@@ -1,12 +1,12 @@
 //! Atomic filesystem primitives. New entries never overwrite a concurrent winner.
-use crate::layout::{parent, relative_to};
+use crate::layout::{entry, parent, relative_to};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
+    fs::{self, File, Metadata},
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
-use tempfile::Builder;
+use tempfile::{Builder, NamedTempFile};
 
 #[cfg(unix)]
 pub(crate) use std::os::unix::fs::symlink;
@@ -30,7 +30,12 @@ pub(crate) fn hash_file(file: &mut File) -> io::Result<String> {
         }
         digest.update(&chunk[..read]);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    // digest 0.11 output no longer implements LowerHex.
+    Ok(digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 pub fn is_strict_prefix(old: &Path, complete: &Path) -> io::Result<bool> {
@@ -53,17 +58,42 @@ pub fn is_strict_prefix(old: &Path, complete: &Path) -> io::Result<bool> {
     }
 }
 
-#[cfg(all(test, unix))]
-thread_local! {
-    static FAIL_SYNC: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+// Process-wide, so a test can fail a sync that runs on a worker thread.
+// Paths are unique per test, so parallel tests do not see each other's.
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
+static FAIL_SYNC: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Test hook: the next sync of exactly `path` (a directory or a staged
+/// file) fails with PermissionDenied.
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
+#[doc(hidden)]
+pub fn fail_next_sync(path: &Path) {
+    let mut pending = FAIL_SYNC.lock().unwrap();
+    if !pending.iter().any(|p| p == path) {
+        pending.push(path.to_owned());
+    }
 }
 
-pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(all(test, unix))]
-    if FAIL_SYNC.with_borrow_mut(|pending| pending.take_if(|path| path.as_path() == dir).is_some())
+fn injected_failure(path: &Path) -> io::Result<()> {
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
     {
-        return Err(io::ErrorKind::PermissionDenied.into());
+        let mut pending = FAIL_SYNC.lock().unwrap();
+        if let Some(i) = pending.iter().position(|p| p == path) {
+            pending.remove(i);
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
     }
+    let _ = path;
+    Ok(())
+}
+
+fn sync_file(file: &File, path: &Path) -> io::Result<()> {
+    injected_failure(path)?;
+    file.sync_all()
+}
+
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    injected_failure(dir)?;
     // std::fs cannot open directories for flushing on Windows.
     #[cfg(unix)]
     File::open(if dir.as_os_str().is_empty() {
@@ -77,7 +107,8 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn ensure_dir(dir: &Path) -> io::Result<()> {
+/// Create `dir` and make every new entry on its path durable.
+pub fn ensure_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     sync_parents(dir)
 }
@@ -128,9 +159,15 @@ pub fn write_new(dest: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -
     ensure_dir(dir)?;
     let mut tmp = Builder::new().suffix(".part").tempfile_in(dir)?;
     write(tmp.as_file_mut())?;
-    tmp.as_file().sync_all()?;
-    tmp.persist_noclobber(dest).map_err(|e| e.error)?;
-    sync_dir(dir)
+    publish_new(tmp, dest)
+}
+
+/// Sync a file staged in the destination directory and publish it at a
+/// vacant name. The directory entry is durable when this returns Ok.
+pub fn publish_new(staged: NamedTempFile, dest: &Path) -> io::Result<()> {
+    sync_file(staged.as_file(), staged.path())?;
+    staged.persist_noclobber(dest).map_err(|e| e.error)?;
+    sync_dir(parent(dest)?)
 }
 
 fn copy_new(source: &Path, dest: &Path) -> io::Result<()> {
@@ -203,8 +240,19 @@ pub(crate) fn replace_prefix(old: &Path, complete: &Path, minimum: u64) -> io::R
             file.into_temp_path()
         }
     };
-    // Lock a stable entry shared by all publishers. Locking the old file
-    // itself would leave waiters holding a stale inode after the rename.
+    let _lock = publish_lock(dir)?;
+    let current = old.symlink_metadata()?;
+    if !current.is_file() || current.len() >= minimum || !is_strict_prefix(old, &staged)? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    staged.persist(old).map_err(|e| e.error)?;
+    sync_dir(dir)
+}
+
+// Lock a stable entry shared by all publishers that replace a file in
+// `dir`. Locking the old file itself would leave waiters holding a stale
+// inode after the rename. The lock is released when the File drops.
+fn publish_lock(dir: &Path) -> io::Result<File> {
     #[cfg(unix)]
     let lock = File::open(dir)?;
     #[cfg(windows)]
@@ -215,12 +263,130 @@ pub(crate) fn replace_prefix(old: &Path, complete: &Path, minimum: u64) -> io::R
         .truncate(false)
         .open(dir.join(".ta-publish.lock"))?;
     lock.lock()?;
-    let current = old.symlink_metadata()?;
-    if !current.is_file() || current.len() >= minimum || !is_strict_prefix(old, &staged)? {
-        return Err(io::ErrorKind::AlreadyExists.into());
+    Ok(lock)
+}
+
+#[cfg(unix)]
+fn identity(meta: &Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn identity(_: &Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+fn same_file(a: &Metadata, b: &Metadata) -> io::Result<bool> {
+    Ok(a.is_file()
+        && b.is_file()
+        && identity(a) == identity(b)
+        && a.len() == b.len()
+        && a.modified()? == b.modified()?)
+}
+
+/// Outcome of [`replace_committed`]. `E` is the commit's own error.
+#[derive(Debug)]
+pub enum Replaced<E> {
+    /// The new bytes are published, durable and committed.
+    Committed,
+    /// Nothing changed: the destination no longer matches `expected`.
+    Changed,
+    /// Nothing changed: an earlier interrupted replacement left a backup
+    /// with other bytes. It may be the only copy of the original, so it
+    /// stays for an operator.
+    BackupKept,
+    /// The commit failed and the original bytes are back in place.
+    RolledBack(E),
+    /// The commit failed and the original could not be restored safely:
+    /// another writer replaced the destination, or the platform cannot
+    /// prove ownership. Dest keeps its current file; the original stays
+    /// under [`replace_backup`].
+    NotRestored(E),
+}
+
+/// The name an interrupted [`replace_committed`] leaves beside `dest`.
+pub fn replace_backup(dest: &Path) -> PathBuf {
+    let mut backup = dest.as_os_str().to_owned();
+    backup.push(".verify-bak");
+    PathBuf::from(backup)
+}
+
+/// Replace `dest` with `staged` and run `commit`, as one step for every
+/// other publisher that replaces files in the same directory.
+///
+/// `staged` must live in `dest`'s directory. `expected` is the metadata the
+/// caller inspected; the replacement happens only while `dest` still is that
+/// file. The new entry is durable before `commit` runs. If `commit` fails,
+/// the original is restored only while `dest` is still the file this call
+/// published. The backup is a hard link, so a crash at any point leaves the
+/// original bytes under `dest` or under [`replace_backup`].
+pub fn replace_committed<E>(
+    dest: &Path,
+    staged: NamedTempFile,
+    expected: &Metadata,
+    commit: impl FnOnce() -> Result<(), E>,
+) -> io::Result<Replaced<E>> {
+    let dir = parent(dest)?;
+    // The new bytes are durable before any name points at them.
+    sync_file(staged.as_file(), staged.path())?;
+    let _lock = publish_lock(dir)?;
+    let backup = replace_backup(dest);
+    let current = dest.symlink_metadata()?;
+    match entry(&backup)? {
+        None => (),
+        // A second name for the bytes still at dest: nothing to recover.
+        // Known limit: a real attachment named `<x>.verify-bak` that is a
+        // hard link to `<x>` is taken for such a leftover. 9.x uses the
+        // same backup name.
+        Some(old) if identity(&old).is_some() && same_file(&old, &current)? => {
+            fs::remove_file(&backup)?;
+            sync_dir(dir)?;
+        }
+        Some(_) => return Ok(Replaced::BackupKept),
     }
-    staged.persist(old).map_err(|e| e.error)?;
-    sync_dir(dir)
+    if !same_file(&current, expected)? {
+        return Ok(Replaced::Changed);
+    }
+    fs::hard_link(dest, &backup)?;
+    let ours = match staged.persist(dest) {
+        Ok(file) => identity(&file.metadata()?),
+        Err(e) => {
+            let _ = fs::remove_file(&backup);
+            return Err(e.error);
+        }
+    };
+    // Known limit: a writer that renames over dest without taking the
+    // directory lock can still land between this identity check and the
+    // rename. Every publisher in this workspace takes the lock; a running
+    // 9.x must be stopped first (9.x itself restores with no check at all).
+    let restore = || -> io::Result<bool> {
+        let current = entry(dest)?.as_ref().and_then(identity);
+        if ours.is_none() || current != ours {
+            return Ok(false);
+        }
+        fs::rename(&backup, dest)?;
+        sync_dir(dir)?;
+        Ok(true)
+    };
+    // A publication that is not durable is undone like a failed commit.
+    if let Err(e) = sync_dir(dir) {
+        restore()?;
+        return Err(e);
+    }
+    if let Err(e) = commit() {
+        // When the restore does not happen, the backup can be the only copy
+        // of the original bytes. It stays beside dest for an operator.
+        return Ok(if restore()? {
+            Replaced::RolledBack(e)
+        } else {
+            Replaced::NotRestored(e)
+        });
+    }
+    // The backup holds the replaced bytes only. A crash before this removal
+    // leaves it beside a committed file; a later replacement keeps it.
+    let _ = fs::remove_file(&backup).and_then(|()| sync_dir(dir));
+    Ok(Replaced::Committed)
 }
 
 pub(crate) fn rename_new(source: &Path, dest: &Path) -> io::Result<()> {
@@ -304,10 +470,6 @@ mod tests {
         assert_eq!(fs::read(dest).unwrap(), b"winner");
     }
 
-    fn fail_next_sync(dir: &Path) {
-        FAIL_SYNC.with_borrow_mut(|pending| *pending = Some(dir.to_owned()));
-    }
-
     #[test]
     fn visible_copy_retries_directory_sync_before_either_repair_accepts_it() {
         use crate::integrity::{CheckOptions, RepairOutcome, check_media, repair_media_row};
@@ -377,6 +539,122 @@ mod tests {
         assert_eq!(scan(true, true).present, 1);
         assert_eq!(fs::read(source).unwrap(), b"verified");
         assert_eq!(fs::read(dest).unwrap(), b"verified");
+    }
+
+    fn replacement(dir: &Path, old: &[u8], new: &[u8]) -> (PathBuf, Metadata, NamedTempFile) {
+        let dest = dir.join("item");
+        fs::write(&dest, old).unwrap();
+        let mut staged = Builder::new().suffix(".part").tempfile_in(dir).unwrap();
+        staged.write_all(new).unwrap();
+        (dest.clone(), dest.symlink_metadata().unwrap(), staged)
+    }
+
+    #[test]
+    fn replacement_is_durable_before_commit_and_rolls_back_a_failed_sync() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (dest, expected, staged) = replacement(dir, b"old", b"new");
+        fail_next_sync(dir);
+        let error = replace_committed(&dest, staged, &expected, || -> Result<(), ()> {
+            panic!("commit before the new entry is durable")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        assert!(!replace_backup(&dest).exists());
+    }
+
+    #[test]
+    fn replacement_syncs_the_staged_file_before_publishing_it() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (dest, expected, staged) = replacement(dir, b"old", b"new");
+        fail_next_sync(staged.path());
+        let error = replace_committed(&dest, staged, &expected, || -> Result<(), ()> {
+            panic!("commit with bytes that are not durable")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        assert!(!replace_backup(&dest).exists());
+    }
+
+    #[test]
+    fn replacement_recovers_a_leftover_link_and_keeps_a_foreign_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        // Interrupted after the backup link, before the publication.
+        let (dest, expected, staged) = replacement(dir, b"old", b"new");
+        fs::hard_link(&dest, replace_backup(&dest)).unwrap();
+        let outcome = replace_committed(&dest, staged, &expected, || Ok::<_, ()>(())).unwrap();
+        assert!(matches!(outcome, Replaced::Committed));
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        assert!(!replace_backup(&dest).exists());
+        // Interrupted after the publication: the backup is the only original.
+        let (dest, expected, staged) = replacement(dir, b"new", b"newer");
+        fs::write(replace_backup(&dest), b"original").unwrap();
+        let outcome = replace_committed(&dest, staged, &expected, || -> Result<(), ()> {
+            panic!("commit with an unrecovered backup")
+        })
+        .unwrap();
+        assert!(matches!(outcome, Replaced::BackupKept));
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        assert_eq!(fs::read(replace_backup(&dest)).unwrap(), b"original");
+    }
+
+    #[test]
+    fn failed_commit_restores_only_after_locked_publishers_wait() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_owned();
+        let (dest, expected, staged) = replacement(&dir, b"a", b"ab");
+        let complete = dir.join("complete");
+        fs::write(&complete, b"abc").unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let mut publisher = None;
+        let outcome = replace_committed(&dest, staged, &expected, || {
+            let (dest, complete) = (dest.clone(), complete.clone());
+            publisher = Some(std::thread::spawn(move || {
+                let result = replace_prefix(&dest, &complete, 3);
+                done.send(()).unwrap();
+                result
+            }));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            // The prefix publisher must not run between publication and restore.
+            assert!(finished.try_recv().is_err());
+            Err("commit failed")
+        })
+        .unwrap();
+        assert!(matches!(outcome, Replaced::RolledBack("commit failed")));
+        publisher.unwrap().join().unwrap().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"abc");
+        assert!(!replace_backup(&dest).exists());
+    }
+
+    #[test]
+    fn failed_commit_never_restores_over_another_writer_or_a_changed_file() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (dest, expected, staged) = replacement(dir, b"old", b"new");
+        let outcome = replace_committed(&dest, staged, &expected, || {
+            fs::write(dir.join("winner"), b"winner").unwrap();
+            fs::rename(dir.join("winner"), &dest).unwrap();
+            Err(())
+        })
+        .unwrap();
+        assert!(matches!(outcome, Replaced::NotRestored(())));
+        assert_eq!(fs::read(&dest).unwrap(), b"winner");
+        // The backup is the only copy of the original left.
+        assert_eq!(fs::read(replace_backup(&dest)).unwrap(), b"old");
+        fs::remove_file(replace_backup(&dest)).unwrap();
+        let (dest, expected, staged) = replacement(dir, b"old", b"new");
+        fs::write(dir.join("other"), b"other").unwrap();
+        fs::rename(dir.join("other"), &dest).unwrap();
+        let outcome = replace_committed(&dest, staged, &expected, || -> Result<(), ()> {
+            panic!("commit over a changed file")
+        })
+        .unwrap();
+        assert!(matches!(outcome, Replaced::Changed));
+        assert_eq!(fs::read(&dest).unwrap(), b"other");
     }
 
     #[test]

@@ -27,9 +27,11 @@ unset PYTHONPATH DATABASE_URL DATABASE_PATH DATABASE_DIR DB_PATH
 export DB_TYPE=sqlite
 export BACKUP_PATH="$WORK/data/backups"
 
-"$CLI" --help | grep -q "usage: telegram-archive"
-"$CLI" --help | grep -q "migrate"
-"$PY" -m telegram_archive --help | grep -q "usage: telegram-archive"
+cli_help=$("$CLI" --help)
+module_help=$("$PY" -m telegram_archive --help)
+grep -q "usage: telegram-archive" <<< "$cli_help"
+grep -q "migrate" <<< "$cli_help"
+grep -q "usage: telegram-archive" <<< "$module_help"
 echo "CLI and python -m telegram_archive: ok"
 
 "$PY" - <<'EOF'

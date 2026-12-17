@@ -197,15 +197,21 @@ When the logs show `Session not authorized`, Telegram no longer accepts the sess
 
 ## One client per session
 
-Nothing in the code stops two processes from using the same session file at once. If two clients connect with one session, Telegram can invalidate the login.
-
-While `schedule` runs, do not run any of these against the same session:
+If two clients connect with one session, Telegram can invalidate the login. So only one of the commands below runs on a session directory at a time:
 
 - `backup`, `fill-gaps`, `backfill-topics`, `reclassify-round-videos` or `backfill-details`
 - `auth`
 - `python -m telegram_archive.listener`
 - `scripts/auth_noninteractive.py`
 - `scripts/restore_chat.py`
+
+`schedule` and each of these commands take an OS lock on `.tg-archive.lock` and keep it until they exit. The lock file sits in the folder that holds the `.session` file: `SESSION_DIR`, or its subfolder when `SESSION_NAME` names one. That is the real folder the system opens, after symlinks, so two paths to one folder share one lock. When another process holds the lock, the command stops at once with an error that says to stop the other process. The lock goes away when its process ends, even after a crash, so a leftover `.tg-archive.lock` file means nothing. If the filesystem cannot lock files, as with some network shares, the command logs one warning and runs without the lock. Then nothing stops a second process. Any other problem with the lock file, such as a file this user cannot open, stops the command with an error that names the folder.
+
+Limits of the lock:
+
+- Do not delete `.tg-archive.lock` while a command runs. The running command keeps its lock on the deleted file, and the next command creates a new file and does not see that lock.
+- On Windows, FAT drives and some network shares give no stable file ID. Two different paths to one folder may then not share one lock.
+- Volume GUID paths (`\\?\Volume{...}\`) and other `\\?\` paths are not supported as the session folder.
 
 Stop the backup service first, run the command, then start the service again. The command saves the current update state into the session, so the listener does not replay what happened while the service was stopped; those edits and deletions are recorded only if `SYNC_DELETIONS_EDITS` is on (off by default). `export`, `export-chat`, `stats`, `status` and `list-chats` never change archived data and never connect to Telegram, so they are safe while the service runs.
 

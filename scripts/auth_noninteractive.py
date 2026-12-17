@@ -23,6 +23,7 @@ import sys
 from telethon import TelegramClient
 
 from telegram_archive.config import build_telegram_client_kwargs
+from telegram_archive.session_lock import hold_session_locks_or_exit
 
 
 def _get_session_path() -> str:
@@ -49,6 +50,8 @@ async def main():
     api_hash = os.environ["TELEGRAM_API_HASH"]
     phone = os.environ["TELEGRAM_PHONE"]
     session_path = _get_session_path()
+    # A login writes the session file: never beside a running backup.
+    hold_session_locks_or_exit([session_path])
 
     client = TelegramClient(session_path, api_id, api_hash, **build_telegram_client_kwargs())
     await client.connect()

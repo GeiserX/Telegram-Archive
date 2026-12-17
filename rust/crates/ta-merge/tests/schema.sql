@@ -1,0 +1,26 @@
+-- Revision 044 columns used by the synthetic fixtures and merge logic.
+CREATE TABLE alembic_version(version_num TEXT);
+INSERT INTO alembic_version VALUES ('044');
+CREATE TABLE accounts(id INTEGER PRIMARY KEY,label TEXT,telegram_user_id BIGINT);
+CREATE TABLE users(id BIGINT PRIMARY KEY,first_name TEXT,is_bot INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE chats(account_id INTEGER,id BIGINT,ref TEXT UNIQUE NOT NULL,type TEXT NOT NULL,title TEXT,last_synced_message_id BIGINT NOT NULL DEFAULT 0,PRIMARY KEY(account_id,id));
+CREATE TABLE chat_folders(account_id INTEGER,id INTEGER,title TEXT NOT NULL,PRIMARY KEY(account_id,id));
+CREATE TABLE messages(account_id INTEGER,chat_id BIGINT,id BIGINT,sender_id BIGINT,date DATETIME NOT NULL,text TEXT,is_outgoing INTEGER NOT NULL DEFAULT 0,is_pinned INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(account_id,chat_id,id),FOREIGN KEY(account_id,chat_id) REFERENCES chats(account_id,id));
+CREATE TABLE chat_folder_members(account_id INTEGER,folder_id INTEGER,chat_id BIGINT,PRIMARY KEY(account_id,folder_id,chat_id),FOREIGN KEY(account_id,folder_id) REFERENCES chat_folders(account_id,id),FOREIGN KEY(account_id,chat_id) REFERENCES chats(account_id,id));
+CREATE TABLE forum_topics(account_id INTEGER,chat_id BIGINT,id BIGINT,title TEXT,PRIMARY KEY(account_id,chat_id,id));
+CREATE TABLE sync_status(account_id INTEGER,chat_id BIGINT,last_message_id BIGINT,full_sync_cursor BIGINT,full_sync_completed_at DATETIME,PRIMARY KEY(account_id,chat_id));
+CREATE TABLE media(account_id INTEGER,id TEXT,message_id BIGINT,chat_id BIGINT,file_path TEXT,file_name TEXT,content_hash TEXT,downloaded INTEGER,PRIMARY KEY(account_id,id),FOREIGN KEY(account_id,chat_id,message_id) REFERENCES messages(account_id,chat_id,id));
+CREATE TABLE message_versions(id INTEGER PRIMARY KEY,account_id INTEGER,message_id BIGINT,chat_id BIGINT,text TEXT);
+CREATE TABLE media_versions(id INTEGER PRIMARY KEY,account_id INTEGER,message_id BIGINT,chat_id BIGINT,file_path TEXT,content_hash TEXT,downloaded INTEGER);
+CREATE TABLE message_snapshots(id INTEGER PRIMARY KEY,account_id INTEGER,message_id BIGINT,chat_id BIGINT,payload TEXT);
+CREATE TABLE reactions(id INTEGER PRIMARY KEY,account_id INTEGER,message_id BIGINT,chat_id BIGINT,user_id BIGINT REFERENCES users(id),emoji TEXT,FOREIGN KEY(account_id,chat_id,message_id) REFERENCES messages(account_id,chat_id,id));
+CREATE TABLE reaction_history(id INTEGER PRIMARY KEY,account_id INTEGER,message_id BIGINT,chat_id BIGINT,count INTEGER);
+CREATE TABLE avatar_history(id INTEGER PRIMARY KEY,account_id INTEGER,chat_id BIGINT,photo_id BIGINT);
+CREATE TABLE media_transcripts(id INTEGER PRIMARY KEY,account_id INTEGER,media_id TEXT,copied_from_id INTEGER,diarize BOOLEAN,confidence FLOAT);
+CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT);
+CREATE TABLE custom_emoji(document_id BIGINT PRIMARY KEY,file_name TEXT,alt TEXT,downloaded INTEGER,attempts INTEGER,download_date DATETIME);
+CREATE TABLE viewer_accounts(id INTEGER PRIMARY KEY,allowed_accounts TEXT);
+CREATE TABLE viewer_sessions(id TEXT PRIMARY KEY,allowed_accounts TEXT);
+CREATE TABLE viewer_tokens(id INTEGER PRIMARY KEY,allowed_accounts TEXT);
+CREATE TABLE push_subscriptions(id INTEGER PRIMARY KEY,allowed_accounts TEXT);
+CREATE TABLE app_settings(key TEXT PRIMARY KEY);

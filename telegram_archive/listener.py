@@ -84,6 +84,7 @@ from .message_utils import (
     utcnow_naive,
 )
 from .realtime import NotificationType, RealtimeNotifier
+from .session_lock import hold_session_lock_for
 from .telegram_backup import (
     _cache_telegram_video_thumb,
     _pre_generate_thumbnail,
@@ -324,7 +325,8 @@ class TelegramListener:
     Real-time event listener for Telegram.
 
     Catches message edits and deletions as they happen and updates the database.
-    Designed to run alongside the scheduled backup process.
+    It holds the session folder while it runs, so no other process can use
+    it. For backups and live updates together, run the schedule command.
 
     RATE LIMITING PROTECTION:
     Uses a sliding window to limit deletions per chat. Edits are not limited,
@@ -588,6 +590,8 @@ class TelegramListener:
             logger.info("Connected")
         else:
             # Create new client
+            # Every client that owns a session holds its lock (library callers too).
+            hold_session_lock_for(self.account.session_path)
             logger.info(f"Using Telethon session database: {self.account.session_path}.session")
             self.client = TelegramClient(
                 self.account.session_path,
@@ -2742,6 +2746,9 @@ async def main() -> None:
     try:
         config = Config()
         setup_logging(config)
+        from .session_lock import hold_session_locks_or_exit
+
+        hold_session_locks_or_exit(account.session_path for account in config.accounts)
         config.log_summary()
         config.log_listener_summary()
 
@@ -2749,7 +2756,8 @@ async def main() -> None:
         logger.info("Telegram Archive - Real-time Listener")
         logger.info("=" * 60)
         logger.info("This mode catches message edits and deletions in real-time")
-        logger.info("Run alongside the backup scheduler for complete coverage")
+        logger.info("It holds the session folder, so no other process can use it while it runs")
+        logger.info("For backups and live updates together, run the schedule command instead")
         logger.info("=" * 60)
 
         await run_listener(config)

@@ -1,0 +1,21 @@
+[package]
+name = "ta-media-db"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+futures-util = "0.3"
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres"] }
+ta-db = { path = "../ta-db" }
+ta-media = { path = "../ta-media" }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt"] }
+url = "2"
+
+[dev-dependencies]
+ta-media = { path = "../ta-media", features = ["test-hooks"] }
+tokio = { version = "1", features = ["macros", "rt"] }
