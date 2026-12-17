@@ -18,7 +18,8 @@ pub(super) enum Download {
     // row names it.
     Kept(FileRecord),
     // A downloaded row from before file IDs were recorded whose name does
-    // not prove it holds this file. It stays exactly as it is, as in 9.x.
+    // not prove it holds this file, while that file is there and whole. It
+    // stays exactly as it is, as in 9.x.
     Untouched,
 }
 
@@ -178,6 +179,35 @@ fn inspect(path: &Path, base: &Path, expected: u64) -> Result<Option<(String, i6
         hex::encode(digest.finalize()),
         size.try_into().map_err(|_| Error::Storage)?,
     )))
+}
+
+/// A downloaded row whose name does not prove it holds this file, as in
+/// 9.x: the file stays as it is while it is there and whole, or while the
+/// media root is not visibly there. `None` leaves the row untouched.
+/// Otherwise this file downloads into its own place, never over the old
+/// file, with the evidence that the old file is gone when it is.
+fn unproven(root: &Path, stored: &str, size: u64) -> Result<Option<Option<Missing>>> {
+    let Some(root) = ta_media::integrity::visible_media_root(root) else {
+        return Ok(None);
+    };
+    let Some(old) = ta_media::layout::resolve_stored_media_path(&root, Path::new(stored)) else {
+        return Ok(Some(None));
+    };
+    let gone = Missing {
+        stored: stored.to_owned(),
+        path: old.clone(),
+    };
+    match old.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(
+            ta_media::integrity::missing_under_root(&old, &root).then_some(gone),
+        )),
+        Err(e) => Err(e.into()),
+        Ok(_) if missing_target(&old, &root.join("_shared"))?.is_some() => Ok(Some(Some(gone))),
+        Ok(_) => Ok(match old.metadata() {
+            Ok(m) if m.is_file() && m.len() < size => Some(None),
+            _ => None,
+        }),
+    }
 }
 
 // Inspect the entry itself. A shared pointer whose own backing store is
@@ -571,11 +601,24 @@ impl Archive {
             .as_deref()
             .filter(|name| stored(name, doc))
             .map_or_else(|| filename(doc), str::to_owned);
+        let mut gone = None;
         let prior = match self
             .prior_file(chat, item.message.id, doc.id, doc.size)
             .await?
         {
-            Some(Prior::Unproven) => return Ok(Download::Untouched),
+            Some(Prior::Unproven(stored)) => {
+                let (root, size) = (self.media.clone(), doc.size);
+                let check = tokio::task::spawn_blocking(move || unproven(&root, &stored, size))
+                    .await
+                    .map_err(|_| Error::Storage)?;
+                match check {
+                    Ok(Some(missing)) => gone = missing,
+                    // An unproven file that is there, or that cannot be
+                    // inspected, stays as it is.
+                    Ok(None) | Err(_) => return Ok(Download::Untouched),
+                }
+                None
+            }
             Some(Prior::Legacy(path, hash)) => Some((path, hash, false)),
             Some(Prior::Recorded(path, hash)) => Some((path, hash, true)),
             None => None,
@@ -609,7 +652,7 @@ impl Archive {
             };
             // A failed reuse must keep the evidence that the old file is gone.
             let existing = dest.existing(size);
-            Ok::<_, Error>((dest, existing, missing, false))
+            Ok::<_, Error>((dest, existing, missing.or(gone), false))
         })
         .await
         .map_err(|_| Error::Storage)?;
@@ -656,6 +699,21 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_unproven_file_downloads_only_under_a_visible_root() {
+        let root = tempfile::tempdir().unwrap();
+        // An empty root, as a mount point without its disk, is not there.
+        assert!(matches!(
+            unproven(root.path(), "44/7_scan.bin", 3),
+            Ok(None)
+        ));
+        fs::create_dir(root.path().join("44")).unwrap();
+        assert!(matches!(
+            unproven(root.path(), "44/7_scan.bin", 3),
+            Ok(Some(Some(_)))
+        ));
+    }
 
     #[test]
     fn interrupted_direct_copy_must_be_a_strict_prefix_of_the_verified_blob() {

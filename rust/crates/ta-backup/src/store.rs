@@ -1160,7 +1160,7 @@ impl Archive {
                 if ta_messages::stored_media_file_id(None, name.as_deref()) == Some(file.as_str()) {
                     Prior::Legacy(path, hash)
                 } else {
-                    Prior::Unproven
+                    Prior::Unproven(path)
                 },
             ),
             _ => None,
@@ -1231,6 +1231,7 @@ pub(super) enum Prior {
     Recorded(String, Option<String>),
     /// A row from before file IDs were recorded, named for this file.
     Legacy(String, Option<String>),
-    /// A downloaded row from before file IDs, not proven to be this file.
-    Unproven,
+    /// A downloaded row from before file IDs, not proven to be this file,
+    /// with its stored path.
+    Unproven(String),
 }

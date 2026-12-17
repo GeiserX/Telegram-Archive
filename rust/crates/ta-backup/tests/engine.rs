@@ -2530,6 +2530,70 @@ async fn a_downloaded_row_not_named_for_this_file_stays_as_it_is() {
     }
 }
 
+// As in 9.x (telegram_backup.py:5372-5385), an unproven row whose file is
+// gone or short, under a media root that is visibly there, downloads this
+// file into its own place. The row then records this file. The old short
+// file is never replaced.
+#[tokio::test]
+async fn an_unproven_row_whose_file_is_gone_or_short_downloads_this_file() {
+    for (name, current, old) in [
+        ("7_scan.bin", 123, None),
+        ("123456789012345_scan.bin", 223456789012345, None),
+        ("7_scan.bin", 123, Some(&[1][..])),
+    ] {
+        let (_, pool, dir, a) = setup().await;
+        let root = dir.path();
+        legacy_row(&a, &pool, root, name, (3, None), &[1, 2, 3]).await;
+        let file = root.join("44").join(name);
+        match old {
+            Some(bytes) => std::fs::write(&file, bytes).unwrap(),
+            None => std::fs::remove_file(&file).unwrap(),
+        }
+        let mut client = Transport::new(vec![scan(current, None)]);
+        client.downloads.push_back(Ok(vec![4, 5, 6]));
+        a.sweep(&mut client, time(), 1.try_into().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(client.transfers, 1, "{name}");
+        let new = root
+            .canonicalize()
+            .unwrap()
+            .join(format!("44/{current}_scan.bin"));
+        let row = legacy_state(&pool).await;
+        let id = current.to_string();
+        assert_eq!(
+            (row.0.as_deref(), row.5, row.6.as_deref()),
+            (new.to_str(), 1, Some(id.as_str())),
+            "{name}"
+        );
+        assert_eq!(std::fs::read(&new).unwrap(), [4, 5, 6], "{name}");
+        match old {
+            Some(bytes) => assert_eq!(std::fs::read(&file).unwrap(), bytes),
+            None => assert!(!file.exists()),
+        }
+    }
+}
+
+// While the media root is not visibly there, a missing file is no evidence
+// that it is gone. The unproven row stays as it is, with no download.
+#[tokio::test]
+async fn an_unproven_row_stays_as_it_is_while_the_media_root_is_not_there() {
+    let (_, pool, dir, a) = setup().await;
+    let root = dir.path();
+    legacy_row(&a, &pool, root, "7_scan.bin", (3, None), &[1, 2, 3]).await;
+    let before = legacy_state(&pool).await;
+    // The root cannot be listed: here a plain file stands where it was.
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::write(root, b"").unwrap();
+    let mut client = Transport::new(vec![scan(123, None)]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    std::fs::remove_file(root).unwrap();
+    assert_eq!(client.transfers, 0);
+    assert_eq!(legacy_state(&pool).await, before);
+}
+
 // An edit that names another file than the old file name's ID replaces the
 // row, as in 9.x (db/adapter.py:6127-6135). The old row and file stay in
 // media_versions; the new attachment is not marked downloaded without a file.
