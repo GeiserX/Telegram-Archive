@@ -2460,6 +2460,74 @@ async fn a_standalone_envelope_keeps_the_held_replacement() {
     assert_eq!(scalar(&p, FETCHED).await, 1);
 }
 
+/// A transport that stops at its first file transfer: it sets the flag,
+/// then waits forever.
+struct Stalled(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Client for Stalled {
+    async fn dialogs(&mut self, _: bool) -> Result<Vec<User>> {
+        panic!()
+    }
+    async fn history(&mut self, _: i64, _: i64) -> Result<()> {
+        panic!()
+    }
+    fn history_observed_at(&self) -> chrono::NaiveDateTime {
+        unreachable!("a listener never returns history rows")
+    }
+    async fn next_message(&mut self) -> Result<Option<Message>> {
+        panic!()
+    }
+    async fn pinned(&mut self, _: i64, _: usize) -> Result<Vec<i64>> {
+        panic!()
+    }
+    async fn folders(&mut self) -> Result<Vec<Folder>> {
+        panic!()
+    }
+    async fn download(&mut self, _: i64, _: i64, _: &Document) -> Result<Vec<u8>> {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        pending().await
+    }
+}
+
+// A standalone call that is dropped midway must not take the held
+// envelope's replacements with it: the retry still fetches its file.
+#[tokio::test]
+async fn a_dropped_standalone_call_keeps_the_held_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+    let (mut l, p) = replacement_fixture(&cfg).await;
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![edit(doc(12345), 55)])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 0);
+    sqlx::query("DROP TRIGGER fail_capture")
+        .execute(&p)
+        .await
+        .unwrap();
+    let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut stalled = Stalled(reached.clone());
+    let mut other = doc(999);
+    other.id = 9;
+    let envelope = batch(vec![new(other)]);
+    {
+        let mut apply = std::pin::pin!(l.apply(&mut stalled, &envelope));
+        std::future::poll_fn(|cx| match apply.as_mut().poll(cx) {
+            std::task::Poll::Ready(r) => panic!("the call ended: {r:?}"),
+            std::task::Poll::Pending if reached.load(std::sync::atomic::Ordering::SeqCst) => {
+                std::task::Poll::Ready(())
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        })
+        .await;
+    }
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 1);
+    assert_eq!(scalar(&p, FETCHED).await, 1);
+}
+
 #[tokio::test]
 async fn a_retried_standalone_envelope_keeps_its_receipt_time() {
     let cfg = config(&[]);

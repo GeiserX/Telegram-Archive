@@ -14,6 +14,7 @@ use chrono::{DateTime, NaiveDateTime as Time, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Sqlite, Transaction};
+use std::collections::HashSet;
 use ta_backup::{Client, Update, User, archive_json};
 use ta_db::{Database, Stamp};
 
@@ -457,7 +458,7 @@ impl Listener<'_> {
         peers: &Peers<'_>,
         row: &Value,
         edit: bool,
-        file: Option<&Attachment>,
+        file: Option<(&Attachment, &HashSet<String>)>,
     ) -> Result<(Outcome, Option<String>)> {
         let a = self.account_id();
         let c = msg.chat();
@@ -574,8 +575,8 @@ impl Listener<'_> {
                     i32::from(user["bot"]==true),Stamp(now),(user["deleted"]==true).then_some(Stamp(now)));
             }
         }
-        let (storage, replaced) = if let Some(file) = file {
-            self.prepare_media(&mut tx, *msg, edit && prior.is_some(), file)
+        let (storage, replaced) = if let Some((file, replacing)) = file {
+            self.prepare_media(&mut tx, *msg, edit && prior.is_some(), file, replacing)
                 .await?
         } else {
             (None, false)
@@ -738,6 +739,7 @@ impl Listener<'_> {
         msg: Message<'_>,
         edit: bool,
         file: &Attachment,
+        replacing: &HashSet<String>,
     ) -> Result<(Option<String>, bool)> {
         let (a, c, id) = (self.account_id(), msg.chat(), msg.id());
         let mut replaced = false;
@@ -813,7 +815,7 @@ impl Listener<'_> {
                 }
                 // An edit that keeps the file leaves a pending row to the
                 // backup, unless this envelope's own replacement retries.
-                if edit && !self.replacing.contains(&old) {
+                if edit && !replacing.contains(&old) {
                     return Ok((None, false));
                 }
                 storage = old;
