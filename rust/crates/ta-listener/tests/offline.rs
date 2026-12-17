@@ -516,6 +516,9 @@ async fn failure_keeps_entire_batch_for_retry_and_status_survives_restart() {
 }
 
 fn doc(id: i64) -> t::Message {
+    sized(id, 3)
+}
+fn sized(id: i64, size: i64) -> t::Message {
     let mut m = msg(7, 2, "file");
     let d = t::Document {
         id,
@@ -523,7 +526,7 @@ fn doc(id: i64) -> t::Message {
         file_reference: vec![],
         date: 40,
         mime_type: "application/octet-stream".into(),
-        size: 3,
+        size,
         thumbs: None,
         video_thumbs: None,
         dc_id: 1,
@@ -550,6 +553,51 @@ fn doc(id: i64) -> t::Message {
         .into(),
     );
     m
+}
+
+/// A transport that refuses every file transfer.
+struct NoTransfer;
+impl Client for NoTransfer {
+    async fn dialogs(&mut self, _: bool) -> Result<Vec<User>> {
+        panic!()
+    }
+    async fn history(&mut self, _: i64, _: i64) -> Result<()> {
+        panic!()
+    }
+    fn history_observed_at(&self) -> chrono::NaiveDateTime {
+        unreachable!("a listener never returns history rows")
+    }
+    async fn next_message(&mut self) -> Result<Option<Message>> {
+        panic!()
+    }
+    async fn pinned(&mut self, _: i64, _: usize) -> Result<Vec<i64>> {
+        panic!()
+    }
+    async fn folders(&mut self) -> Result<Vec<Folder>> {
+        panic!()
+    }
+    async fn download(&mut self, _: i64, _: i64, _: &Document) -> Result<Vec<u8>> {
+        panic!("a file transfer was requested")
+    }
+}
+
+// As in 9.x, a document declared as 0 bytes is stored as an empty file and
+// marked downloaded. There is nothing to transfer, so the client is not asked.
+#[tokio::test]
+async fn a_document_declared_as_empty_is_stored_without_a_transfer() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut NoTransfer, &batch(vec![new(sized(5, 0))]))
+        .await
+        .unwrap();
+    let (downloaded, path): (i64, String) =
+        sqlx::query_as("SELECT downloaded,file_path FROM media WHERE message_id=2")
+            .fetch_one(&p)
+            .await
+            .unwrap();
+    assert_eq!(downloaded, 1);
+    assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
 }
 
 #[tokio::test]
