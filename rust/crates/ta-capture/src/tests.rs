@@ -149,6 +149,9 @@ struct Fake {
     short: usize,
     /// This many first saves never finish.
     slow: usize,
+    /// The first save publishes these bytes and then never finishes, as a
+    /// timeout during its directory sync. Later saves find the file there.
+    late: Option<&'static [u8]>,
     /// The refresh fails with this error.
     refresh_error: Option<fn() -> RpcError>,
     policy: Option<RefreshPolicy>,
@@ -323,6 +326,13 @@ impl Source for Fake {
                 .await;
         }
         assert_eq!(file.expected_bytes, Some(3));
+        if let Some(bytes) = self.late {
+            if attempt > 1 {
+                return Ok(FileOutcome::Exists);
+            }
+            tokio::fs::write(path, bytes).await?;
+            std::future::pending::<()>().await;
+        }
         if attempt <= self.slow {
             std::future::pending::<()>().await;
         }
@@ -755,6 +765,31 @@ async fn short_and_timed_out_downloads_use_the_same_attempts() {
             0,
             20,
         ),
+        // A timeout after the file was published leaves a whole file: the
+        // next attempt finds it and the transfer is complete.
+        (
+            Fake {
+                late: Some(b"abc"),
+                ..Default::default()
+            },
+            "3",
+            Ok(()),
+            2,
+            0,
+            10,
+        ),
+        // A file there that is not whole is refused.
+        (
+            Fake {
+                late: Some(b"ab"),
+                ..Default::default()
+            },
+            "3",
+            Err(RpcError::Size.to_string()),
+            2,
+            0,
+            10,
+        ),
         // An expired reference and a short download draw on one budget.
         (
             Fake {
@@ -795,7 +830,11 @@ async fn short_and_timed_out_downloads_use_the_same_attempts() {
         assert_eq!(*source.saves.lock().unwrap(), saves, "case {case}");
         assert_eq!(*source.refreshes.lock().unwrap(), refreshes, "case {case}");
         assert_eq!(start.elapsed().as_secs(), seconds, "case {case}");
-        assert_eq!(path.exists(), result.is_ok(), "case {case}");
+        assert_eq!(
+            path.exists(),
+            result.is_ok() || source.late.is_some(),
+            "case {case}"
+        );
     }
 }
 

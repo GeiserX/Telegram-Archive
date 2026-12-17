@@ -290,6 +290,7 @@ pub(crate) async fn transfer(
     };
     let mut refreshed;
     let mut current = original;
+    let mut timed_out = false;
     let policy = source.refresh_policy();
     // A refreshed reference must still identify the original attachment.
     for attempt in 1..=policy.max_attempts {
@@ -316,13 +317,24 @@ pub(crate) async fn transfer(
         match result {
             Some(Ok(FileOutcome::Saved { bytes })) if bytes == size => return Ok(()),
             Some(Ok(FileOutcome::Saved { bytes })) if bytes < size => return Err(Error::Short),
+            // A timeout can stop an attempt after it published the file. The
+            // destination did not exist before the first attempt, so a whole
+            // file there now is complete. Any other file is refused.
+            Some(Ok(FileOutcome::Exists))
+                if timed_out
+                    && std::fs::symlink_metadata(path)
+                        .is_ok_and(|m| m.is_file() && m.len() == size) =>
+            {
+                return Ok(());
+            }
             Some(Ok(_)) => return Err(Error::Size),
             // A download that timed out or stopped short of the declared
             // size is tried again at once with the same reference: no
             // refresh and no wait (telegram_backup.py:4981-4992 and
             // :5020-5036). Its staging file is already gone, so the next
             // attempt starts clean (:4966-4967).
-            None | Some(Err(Error::Short)) if more => {}
+            None if more => timed_out = true,
+            Some(Err(Error::Short)) if more => {}
             None => return Err(Error::Disconnected),
             Some(Err(Error::RefreshFile)) if more => {
                 // A refresh that misses its deadline, or fails on Telegram's
