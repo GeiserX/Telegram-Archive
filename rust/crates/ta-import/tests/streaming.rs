@@ -990,6 +990,42 @@ fn finished_marker_with_pending_copy_still_restores_removed_or_merged_chats() {
 }
 
 #[test]
+fn an_earlier_empty_chat_does_not_take_a_later_chats_resume() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    fs::write(
+        root.join("result.json"),
+        r#"{"chats":{"list":[
+        {"id":4,"type":"personal_chat","messages":[]},
+        {"id":5,"type":"personal_chat","messages":[{"id":1,"date_unixtime":0,"file":"lost.bin"},{"id":2,"date_unixtime":1}]}
+    ]}}"#,
+    )
+    .unwrap();
+    let opts = Options {
+        account_id: 2,
+        batch_size: 1,
+        ..Default::default()
+    };
+    let mut db = Faults::default();
+    import(&mut db, root, &media, &opts).unwrap();
+    // The pending attachment keeps a finished checkpoint. Chat 5 loses its
+    // rows, and its replay stops after the first batch.
+    db.db.messages.remove(&key(5));
+    db.fail_batch = db.batches + 2;
+    assert!(import(&mut db, root, &media, &opts).is_err());
+    let marker: Value = serde_json::from_str(&db.db.metadata[&marker_key(2)]).unwrap();
+    assert_eq!(marker["started"], 5);
+    // Empty chat 4 waits; chat 5 keeps its permission and finishes.
+    db.fail_batch = 0;
+    let summary = import(&mut db, root, &media, &opts).unwrap();
+    assert_eq!(db.db.messages[&key(5)].len(), 2);
+    assert_eq!(summary.chats_skipped, 1);
+    let marker: Value = serde_json::from_str(&db.db.metadata[&marker_key(2)]).unwrap();
+    assert_eq!(marker["started"], Value::Null);
+}
+
+#[test]
 fn a_9x_checkpoint_over_one_mib_grants_nothing_and_is_kept() {
     use sha2::{Digest, Sha256};
     let tmp = tempdir().unwrap();

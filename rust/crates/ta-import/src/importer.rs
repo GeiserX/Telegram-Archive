@@ -178,9 +178,14 @@ impl<S: Storage> Run<'_, S> {
         {
             // A finished marker survives only for pending attachments. It
             // must not hide a merge or a chat whose rows were removed since.
+            // While another chat holds the one resume permission, a chat
+            // with removed rows waits for the next run: replaying it now
+            // would take that permission away.
             let progress = &resume.progress;
             let replay = progress.finished
-                && (options.merge || progress.started == Some(id) || !self.db.has_messages(key)?);
+                && (options.merge
+                    || progress.started == Some(id)
+                    || (progress.started.is_none() && !self.db.has_messages(key)?));
             if !replay {
                 self.summary.chats_skipped += 1;
                 if options.skip_media || !progress.retry_media.contains_key(&id) {
