@@ -11,6 +11,7 @@ struct Recorder {
     unhealthy: bool,
     rows: u64,
     migrate_warnings: Vec<String>,
+    migrate_fails: bool,
     flood: Option<u64>,
 }
 
@@ -34,6 +35,9 @@ impl Handlers for Recorder {
             "migrate {}",
             env.get("DATABASE_PATH").unwrap_or("default")
         ))?;
+        if self.migrate_fails {
+            return Err(Failure::Failed("fixture migration failed".into()));
+        }
         Ok(self.migrate_warnings.clone())
     }
     async fn reset_chat_sync_cursor(&mut self, env: &Environment, id: i64) -> HandlerResult<u64> {
@@ -273,7 +277,7 @@ fn dispatch_every_command() {
         container.handler.calls.clear();
         let (stdout, stderr) = container.expect(BIN, &args, 0);
         assert_eq!(stdout, out, "{input}");
-        let implicit = !matches!(args[0], "auth" | "migrate");
+        let implicit = writes(input);
         assert_eq!(stderr.contains("Database schema is up to date."), implicit);
         if implicit {
             f.handler.calls.insert(0, "migrate default".into());
@@ -442,32 +446,85 @@ fn data_dir_precedence_and_creation() {
     assert!(f.handler.calls.is_empty());
 }
 
+/// The commands that change the archive. Previews and reads do not.
+fn writes(input: &str) -> bool {
+    let name = input.split_whitespace().next().unwrap();
+    match name {
+        "backup" | "schedule" | "fill-gaps" | "backfill-topics" => true,
+        "import" | "merge" | "reclassify-round-videos" => !input.contains("--dry-run"),
+        "check-media" => input.contains("--repair"),
+        "backfill-details" => input.contains("--apply"),
+        _ => false,
+    }
+}
+
+#[test]
+fn launcher_migration_runs_only_before_commands_that_write() {
+    // The host cannot migrate this database. A read or a preview still
+    // runs, and nothing upgrades the schema behind it.
+    for input in [
+        "import -p ./folder --chat-id -123 --dry-run",
+        "merge --source db --dry-run",
+        "export -o -",
+        "export-chat --chat=-ref -o chat.zip",
+        "stats",
+        "status",
+        "list-chats",
+        "check-media",
+        "reclassify-round-videos --dry-run",
+        "backfill-details",
+        "import -p ./folder --chat-id -123",
+        "merge --source db",
+        "backup",
+        "fill-gaps",
+        "check-media --repair",
+        "reclassify-round-videos",
+        "backfill-details --apply",
+    ] {
+        let mut f = Fixture::new(&[LOGIN, &[("TA_CONTAINER_MIGRATE", "1")]].concat());
+        f.handler.rows = 2;
+        f.handler.migrate_fails = true;
+        let args = input.split_whitespace().collect::<Vec<_>>();
+        let (code, _, err) = f.capture(BIN, &args);
+        let migrated = f.handler.calls.first().is_some_and(|c| c.starts_with("migrate"));
+        assert_eq!(migrated, writes(input), "{input}: {:?}", f.handler.calls);
+        if writes(input) {
+            assert_eq!(code, 1, "{input}");
+            assert_eq!(f.handler.calls.len(), 1, "{input}");
+        } else {
+            // The command itself ran; its own exit code is not at issue.
+            assert!(!f.handler.calls.is_empty(), "{input}");
+            assert!(!err.contains("migration failed"), "{input}: {err}");
+            assert!(!err.contains("Database schema"), "{input}: {err}");
+        }
+    }
+}
+
 #[test]
 fn implicit_migration_requires_an_explicit_launcher_setting() {
+    let unmigrated = |f: &Fixture| f.handler.calls.len() == 1 && f.handler.calls[0].starts_with("gaps ");
     for value in ["", "0", "true"] {
-        let mut f = Fixture::new(&[("TA_CONTAINER_MIGRATE", value)]);
-        f.expect(BIN, &["stats"], 0);
-        assert_eq!(f.handler.calls, ["stats"]);
+        let mut f = Fixture::new(&[LOGIN, &[("TA_CONTAINER_MIGRATE", value)]].concat());
+        f.expect(BIN, &["fill-gaps"], 0);
+        assert!(unmigrated(&f), "{:?}", f.handler.calls);
     }
-    let mut f = Fixture::new(&[]);
+    let mut f = Fixture::new(LOGIN);
     fs::write(
         f.root.path().join(".env"),
         "TA_CONTAINER_MIGRATE=1\nDATABASE_PATH=${BACKUP_PATH}/custom.db\n",
     )
     .unwrap();
     f.env = f.env.with_dotenv_from(f.root.path());
-    f.expect(BIN, &["stats"], 0);
-    assert_eq!(f.handler.calls, ["stats"]);
+    f.expect(BIN, &["fill-gaps"], 0);
+    assert!(unmigrated(&f), "{:?}", f.handler.calls);
 
-    let mut container = Fixture::new(&[("TA_CONTAINER_MIGRATE", "1")]);
+    let mut container = Fixture::new(&[LOGIN, &[("TA_CONTAINER_MIGRATE", "1")]].concat());
     container.env = container.env.with_dotenv_from(f.root.path());
     let dir = container.root.path().join("chosen");
-    container.expect(BIN, &["--data", dir.to_str().unwrap(), "stats"], 0);
+    container.expect(BIN, &["--data", dir.to_str().unwrap(), "fill-gaps"], 0);
     let db = dir.canonicalize().unwrap().join("backups/custom.db");
-    assert_eq!(
-        container.handler.calls,
-        [format!("migrate {}", db.display()), "stats".to_owned()]
-    );
+    assert_eq!(container.handler.calls[0], format!("migrate {}", db.display()));
+    assert!(container.handler.calls[1].starts_with("gaps "));
 }
 
 #[test]

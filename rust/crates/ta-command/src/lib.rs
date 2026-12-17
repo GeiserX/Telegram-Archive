@@ -197,6 +197,32 @@ fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Resul
     Ok(())
 }
 
+/// The launcher's migration runs only before a command that changes the
+/// archive. Reads and previews promise no writes, and they keep working
+/// when the host cannot migrate.
+fn writes(cmd: &Command) -> bool {
+    match cmd {
+        Command::Backup
+        | Command::Schedule
+        | Command::Listener
+        | Command::FillGaps { .. }
+        | Command::BackfillTopics { .. } => true,
+        Command::Import(import) => !import.dry_run,
+        Command::Merge(merge) => !merge.dry_run,
+        Command::ReclassifyRoundVideos { dry_run, .. } => !dry_run,
+        Command::CheckMedia { repair, .. } => *repair,
+        Command::BackfillDetails { apply, .. } => *apply,
+        Command::Auth { .. }
+        | Command::Config
+        | Command::Migrate { .. }
+        | Command::Export(_)
+        | Command::ExportChat(_)
+        | Command::Stats
+        | Command::Status { .. }
+        | Command::ListChats => false,
+    }
+}
+
 async fn dispatch(
     mut cmd: Command,
     env: &Environment,
@@ -220,9 +246,7 @@ async fn dispatch(
         }
         _ => (),
     }
-    if env.get("TA_CONTAINER_MIGRATE") == Some("1")
-        && !matches!(cmd, Command::Auth { .. } | Command::Config)
-    {
+    if env.get("TA_CONTAINER_MIGRATE") == Some("1") && writes(&cmd) {
         for warning in handlers.migrate(env).await? {
             writeln!(err, "{warning}")?;
         }
