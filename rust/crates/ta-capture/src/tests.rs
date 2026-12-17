@@ -1983,6 +1983,68 @@ async fn the_dialog_sweep_writes_no_user_profile() {
     assert_eq!(chat, ("Example".into(), "example".into()));
 }
 
+// A deleted account sends no more messages, so 9.x records the deletion on
+// its users row from the dialog. The archived names stay, and the phone stays
+// unless the dialog carries one.
+#[tokio::test]
+async fn a_deleted_account_dialog_records_the_deletion_on_its_user_row() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let store = Store {
+        db: db.clone(),
+        account: 1,
+    };
+    let Database::Sqlite(pool) = &db else {
+        panic!()
+    };
+    sqlx::query(
+        "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES(1,42,'a','private',0);
+         INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES(1,43,'b','private',0);
+         INSERT INTO users(id,first_name,last_name,username,phone,is_bot) VALUES(42,'Ann','Lee','ann','100',0);
+         INSERT INTO users(id,first_name,phone,is_bot) VALUES(43,'Bo','100',0)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut dialog = forum_dialog();
+    (dialog.kind, dialog.forum, dialog.deleted) = (ChatKind::default(), false, true);
+    dialog.name = String::new();
+    let at = chrono::DateTime::from_timestamp(1_735_689_600, 0).unwrap();
+    let _clock = ta_clock::fix(at);
+    store.describe(42, &dialog, None).await.unwrap();
+    dialog.phone = Some("200".into());
+    store.describe(43, &dialog, None).await.unwrap();
+    type Row = (
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id,first_name,last_name,username,phone,account_deleted_at FROM users ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let stamp = Some("2025-01-01 00:00:00.000000".to_string());
+    assert_eq!(
+        rows,
+        vec![
+            (
+                42,
+                Some("Ann".into()),
+                Some("Lee".into()),
+                Some("ann".into()),
+                Some("100".into()),
+                stamp.clone()
+            ),
+            (43, Some("Bo".into()), None, None, Some("200".into()), stamp),
+        ]
+    );
+}
+
 // A link preview's photo carries no MIME type, as in 9.x. The YouTube
 // cleanup deletes only preview rows with one, the video files.
 #[tokio::test]
