@@ -720,3 +720,17 @@ def test_tools_page_text_is_translated_and_links_stay_exact() -> None:
     es = json.loads(ES.read_text(encoding="utf-8"))
     assert es["Tools & discounts"] == "Herramientas y descuentos"
     assert es["Useful tools"] == "Herramientas útiles"
+
+
+def test_arabic_corrections() -> None:
+    ar = json.loads((I18N_ROOT / "ar.json").read_text(encoding="utf-8"))
+    # Revoking a token is not cancelling a dialog: the confirm must not read
+    # like "Cancel {name}?".
+    for key in ("Revoke", "Revoke share token", "Revoke {name}", "Revoked"):
+        assert ar[key] != ar["Cancel"] and ar["Cancel"] not in ar[key], key
+    assert ar["Revoke"] == "إبطال"
+    assert ar["Revoke {name}? The link stops working; the token stays in the list."].startswith("إبطال {name}؟")
+    assert ar["Revoked"] == "مُبطَل"
+    # An adjective after a proper name takes the article.
+    assert ar["Telegram Night"] == "تيليجرام الليلي"
+    assert ar["Telegram Day"] == "تيليجرام النهاري"
