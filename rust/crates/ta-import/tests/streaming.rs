@@ -1204,3 +1204,84 @@ fn a_pending_checkpoint_survives_9x_writing_and_clearing_its_key() {
     let summary = import(&mut db, root, &media, &options).unwrap();
     assert_eq!((summary.total_messages, summary.total_media), (0, 1));
 }
+
+/// Chat 4, then chat 5, with `lost.bin` missing. The first run finishes
+/// with that attachment pending. Then chat 5 loses its rows and its
+/// replay stops after one batch, so chat 5 holds the resume permission.
+/// Last, chat 4 loses its rows and the attachment turns up.
+fn removed_while_another_chat_replays(root: &Path, file_in_chat_4: bool) -> (Faults, Options) {
+    let attachment = r#","file":"lost.bin""#;
+    let (four, five) = if file_in_chat_4 {
+        (attachment, "")
+    } else {
+        ("", attachment)
+    };
+    fs::write(
+        root.join("result.json"),
+        format!(
+            r#"{{"chats":{{"list":[
+        {{"id":4,"type":"personal_chat","messages":[{{"id":1,"date_unixtime":0{four}}},{{"id":2,"date_unixtime":1}}]}},
+        {{"id":5,"type":"personal_chat","messages":[{{"id":1,"date_unixtime":0{five}}},{{"id":2,"date_unixtime":1}}]}}
+    ]}}}}"#
+        ),
+    )
+    .unwrap();
+    let opts = Options {
+        account_id: 2,
+        batch_size: 1,
+        ..Default::default()
+    };
+    let media = root.join("media");
+    let mut db = Faults::default();
+    import(&mut db, root, &media, &opts).unwrap();
+    db.db.messages.remove(&key(5));
+    db.fail_batch = db.batches + 2;
+    assert!(import(&mut db, root, &media, &opts).is_err());
+    let marker: Value = serde_json::from_str(&db.db.metadata[&marker_key(2)]).unwrap();
+    assert_eq!(marker["started"], 5);
+    db.fail_batch = 0;
+    db.db.messages.remove(&key(4));
+    fs::write(root.join("lost.bin"), b"found").unwrap();
+    (db, opts)
+}
+
+#[test]
+fn a_waiting_chat_does_not_retry_attachments_for_its_removed_rows() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    let (mut db, opts) = removed_while_another_chat_replays(root, true);
+    // Chat 5 finishes. Chat 4 waits, and its attachment is not published
+    // while its message is gone.
+    import(&mut db, root, &media, &opts).unwrap();
+    assert_eq!(db.db.messages[&key(5)].len(), 2);
+    assert!(!db.db.messages.contains_key(&key(4)));
+    assert!(!db.db.media.contains_key(&(key(4), 1)));
+    let marker: Value = serde_json::from_str(&db.db.metadata[&marker_key(2)]).unwrap();
+    assert_eq!(marker["retry_media"], json!({"4":[1]}));
+    // The next run restores chat 4 and then its attachment.
+    let summary = import(&mut db, root, &media, &opts).unwrap();
+    assert_eq!((summary.total_messages, summary.total_media), (2, 1));
+    assert!(db.db.media.contains_key(&(key(4), 1)));
+    assert!(db.db.metadata[&marker_key(2)].is_empty());
+}
+
+#[test]
+fn a_waiting_chat_keeps_the_checkpoint_after_the_last_attachment_lands() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    let (mut db, opts) = removed_while_another_chat_replays(root, false);
+    // Chat 5's replay publishes the last pending attachment. Chat 4 still
+    // waits, so the checkpoint stays.
+    let summary = import(&mut db, root, &media, &opts).unwrap();
+    assert_eq!(summary.total_media, 1);
+    assert!(!db.db.messages.contains_key(&key(4)));
+    let marker: Value = serde_json::from_str(&db.db.metadata[&marker_key(2)]).unwrap();
+    assert_eq!(marker["started"], Value::Null);
+    // The next run restores chat 4 and skips the chat it just replayed.
+    let summary = import(&mut db, root, &media, &opts).unwrap();
+    assert_eq!(db.db.messages[&key(4)].len(), 2);
+    assert_eq!((summary.chats_imported, summary.chats_skipped), (1, 1));
+    assert!(db.db.metadata[&marker_key(2)].is_empty());
+}

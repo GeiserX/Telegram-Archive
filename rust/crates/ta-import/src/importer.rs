@@ -148,6 +148,8 @@ struct Run<'a, S> {
     resume: Option<Resume>,
     owner: Option<i64>,
     summary: Summary,
+    // A finished chat whose rows were removed is waiting for a later run.
+    deferred: bool,
 }
 
 fn effective_id(meta: &ChatMeta, options: &Options) -> Result<i64> {
@@ -191,6 +193,12 @@ impl<S: Storage> Run<'_, S> {
                     || (progress.started.is_none() && !self.db.has_messages(key)?));
             if !replay {
                 self.summary.chats_skipped += 1;
+                // A finished chat whose rows were removed waits for the
+                // next run, and so do its attachments: their messages are gone.
+                if progress.finished && !self.db.has_messages(key)? {
+                    self.deferred = true;
+                    return Ok(None);
+                }
                 if options.skip_media || !progress.retry_media.contains_key(&id) {
                     return Ok(None);
                 }
@@ -467,6 +475,7 @@ fn import_html(
         resume: None,
         owner: None,
         summary: Summary::default(),
+        deferred: false,
     };
     let mut parser = crate::html::Parser::default();
     let mut warnings = Vec::new();
@@ -560,7 +569,8 @@ fn import_html(
 /// HTML requires a nonzero chat ID override and never uses resume metadata.
 /// For interrupted JSON imports, repeat with the same options and
 /// export. Replay the started chat and retry only missing or failed copies
-/// in completed chats. A pending copy keeps the checkpoint until resolved.
+/// in completed chats. A pending copy, or a finished chat whose rows were
+/// removed while another chat held the replay, keeps the checkpoint.
 /// A refusal of a populated chat writes nothing, so a retry still needs
 /// --merge. 9.x checkpoints live under another key and are never touched.
 /// Dry runs neither read nor write storage and never create media folders.
@@ -637,6 +647,7 @@ pub fn import(
         resume: Some(Resume { marker, progress }),
         owner: None,
         summary: Summary::default(),
+        deferred: false,
     };
     let mut chat = None;
     stream_export(file, |event| {
@@ -664,12 +675,12 @@ pub fn import(
             .progress
             .retry_media
             .retain(|_, pending| !pending.is_empty());
-        if resume.progress.retry_media.is_empty() {
+        if resume.progress.retry_media.is_empty() && !run.deferred {
             run.db.set_metadata(&resume.marker, "")?;
         } else {
-            // Only pending copies keep this marker. Record that the export
-            // finished so later runs do not treat completed chats as done
-            // when they were merged or emptied since.
+            // Only pending copies and waiting restores keep this marker.
+            // Record that the export finished so later runs do not treat
+            // completed chats as done when they were merged or emptied since.
             resume.progress.finished = true;
             resume.checkpoint(run.db, None)?;
         }
