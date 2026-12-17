@@ -2,7 +2,7 @@ use crate::db::{Sql, Stamp, Tx, civil, execute, from_civil, now, rows};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use ta_import::Message;
+use ta_import::{Message, archive_json};
 
 type Object = Map<String, Value>;
 type Archived = (
@@ -40,7 +40,7 @@ pub(super) async fn upsert(tx: &mut Tx, account: i32, chat: i64, m: &Message) ->
         &m.text,
         m.reply_to_msg_id,
         edited,
-        serde_json::to_string(&m.raw_data).expect("JSON object"),
+        archive_json(&m.raw_data).expect("JSON object"),
         i32::from(m.is_outgoing.unwrap_or(false))
     );
     if inserted != 0 {
@@ -200,7 +200,7 @@ fn extras(
         out.remove("entities");
         out.remove("rich_message");
     }
-    (&out != old).then(|| serde_json::to_string(&out).expect("JSON object"))
+    (&out != old).then(|| archive_json(&out).expect("JSON object"))
 }
 
 struct Version<'a> {

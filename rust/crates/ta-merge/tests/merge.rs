@@ -388,6 +388,23 @@ async fn revision_backup_and_location_checks() {
 }
 
 #[tokio::test]
+async fn an_old_target_is_refused_and_keeps_its_revision() {
+    // Nothing migrates a merge target first: merge refuses it before any
+    // write, and the operator runs `migrate`.
+    let f = Fixture::new().await;
+    exec(&f.dst, "UPDATE alembic_version SET version_num='032'").await;
+    let accounts = f.number("SELECT count(*) FROM accounts").await;
+    f.refused("target at 032. Upgrade both installs and run migrations first")
+        .await;
+    assert_eq!(
+        f.number("SELECT count(*) FROM alembic_version WHERE version_num='032'")
+            .await,
+        1
+    );
+    assert_eq!(f.number("SELECT count(*) FROM accounts").await, accounts);
+}
+
+#[tokio::test]
 async fn failed_insert_and_failed_recount_roll_back() {
     let f = Fixture::new().await;
     write(f.media.join("-7/photo"), b"photo");
@@ -464,6 +481,7 @@ async fn reads_live_wal_and_streams_multiple_batches() {
     let mut writer = connect(&f.src).await;
     sqlx::raw_sql("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
         INSERT INTO metadata VALUES('import_progress','pending');
+        INSERT INTO metadata VALUES('import_progress_v10','pending copies');
         WITH RECURSIVE seq(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM seq WHERE i<1010)
         INSERT INTO messages(account_id,chat_id,id,date,text) SELECT 1,-7,i,'2026-01-01','bulk' FROM seq;")
         .execute(&mut writer).await.unwrap();
@@ -473,6 +491,12 @@ async fn reads_live_wal_and_streams_multiple_batches() {
         f.text("SELECT value FROM metadata WHERE key='import_progress_account_2'")
             .await,
         "pending"
+    );
+    // A pending 10.x checkpoint moves with its account, like 9.x's.
+    assert_eq!(
+        f.text("SELECT value FROM metadata WHERE key='import_progress_v10_account_2'")
+            .await,
+        "pending copies"
     );
     writer.close().await.unwrap();
 }
@@ -927,6 +951,10 @@ fn paths_and_metadata_follow_the_allowlist() {
     assert_eq!(
         remap_metadata_key("whitelist_unresolved_ids", &map).as_deref(),
         Some("whitelist_unresolved_ids_account_4")
+    );
+    assert_eq!(
+        remap_metadata_key("import_progress_v10_account_2", &map).as_deref(),
+        Some("import_progress_v10")
     );
     for key in [
         "listener_active_since",

@@ -39,13 +39,17 @@ pub struct MediaReport {
     pub restore_failed: u64,
     pub refetch_failed: u64,
     pub recover_failed: u64,
+    pub dimensions_fill_failed: u64,
 }
 
 impl MediaReport {
     pub fn failed(&self, repair: bool) -> bool {
         self.media_root_not_visible
             || if repair {
-                self.restore_failed != 0 || self.refetch_failed != 0 || self.recover_failed != 0
+                self.restore_failed != 0
+                    || self.refetch_failed != 0
+                    || self.recover_failed != 0
+                    || self.dimensions_fill_failed != 0
             } else {
                 self.broken_links != 0
                     || self.missing_files != 0
