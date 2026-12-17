@@ -142,6 +142,16 @@ struct Fake {
     expired: usize,
     /// The refresh never answers.
     stall: bool,
+    /// Errors the next refreshes return, in order.
+    refresh_errors: Mutex<Vec<RpcError>>,
+    refreshes: Mutex<usize>,
+    /// This many first saves stop short of the declared size.
+    short: usize,
+    /// This many first saves never finish.
+    slow: usize,
+    /// The first save publishes these bytes and then never finishes, as a
+    /// timeout during its directory sync. Later saves find the file there.
+    late: Option<&'static [u8]>,
     /// The refresh fails with this error.
     refresh_error: Option<fn() -> RpcError>,
     policy: Option<RefreshPolicy>,
@@ -316,18 +326,35 @@ impl Source for Fake {
                 .await;
         }
         assert_eq!(file.expected_bytes, Some(3));
+        if let Some(bytes) = self.late {
+            if attempt > 1 {
+                return Ok(FileOutcome::Exists);
+            }
+            tokio::fs::write(path, bytes).await?;
+            std::future::pending::<()>().await;
+        }
+        if attempt <= self.slow {
+            std::future::pending::<()>().await;
+        }
         if (self.refresh.is_some() && attempt == 1) || attempt <= self.expired {
             return Err(RpcError::RefreshFile);
+        }
+        if attempt <= self.short {
+            return Err(RpcError::Short);
         }
         tokio::fs::write(path, b"abc").await?;
         Ok(FileOutcome::Saved { bytes: 3 })
     }
     async fn refresh(&self, _: PeerRef, id: i32) -> Rpc<e::Message> {
+        *self.refreshes.lock().unwrap() += 1;
         if let Some(error) = self.refresh_error {
             return Err(error());
         }
         if self.stall {
             std::future::pending::<()>().await;
+        }
+        if let Some(error) = self.refresh_errors.lock().unwrap().pop() {
+            return Err(error);
         }
         let mut m = raw(id);
         m.media = Some(media(self.refresh.unwrap()));
@@ -609,6 +636,255 @@ async fn a_stalled_refresh_stops_at_its_deadline_and_the_file_is_tried_again() {
     assert!(waited >= Duration::from_secs(30) && waited < Duration::from_secs(31));
     assert_eq!(*source.saves.lock().unwrap(), 2);
     assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+}
+
+#[tokio::test]
+async fn a_failed_refresh_counts_and_tries_the_file_again_only_when_transient() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let rpc = || RpcError::Rpc {
+        code: 400,
+        name: "MSG_ID_INVALID".into(),
+        value: None,
+    };
+    // RPC, connection and I/O errors keep the old reference and use one
+    // more attempt (telegram_backup.py:4913-4915, :5004-5018).
+    let caught: [fn() -> RpcError; 4] = [
+        rpc,
+        || RpcError::Flood {
+            seconds: 4000,
+            premium: false,
+        },
+        || RpcError::Disconnected,
+        || RpcError::File(std::io::ErrorKind::Other.into()),
+    ];
+    for error in caught {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let shown = error().to_string();
+        let source = Fake {
+            expired: 1,
+            refresh_errors: Mutex::new(vec![error()]),
+            ..Default::default()
+        };
+        let result =
+            transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await;
+        assert!(result.is_ok(), "{shown}: {result:?}");
+        assert_eq!(*source.saves.lock().unwrap(), 2, "{shown}");
+        assert_eq!(*source.refreshes.lock().unwrap(), 1, "{shown}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+    }
+    // Any other refresh error ends the transfer. A protocol failure is not
+    // in 9.x's list either: Telethon raises it as TypeNotFoundError,
+    // InvalidBufferError or SecurityError, which the refresh lets through.
+    let passed: [fn() -> RpcError; 7] = [
+        || RpcError::Protocol,
+        || RpcError::Unauthorized,
+        || RpcError::CodeExpired,
+        || RpcError::Stopped,
+        || RpcError::RefreshFile,
+        || RpcError::Store,
+        || RpcError::Reply("message"),
+    ];
+    for error in passed {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let shown = error().to_string();
+        let source = Fake {
+            expired: 1,
+            refresh_errors: Mutex::new(vec![error()]),
+            ..Default::default()
+        };
+        let result =
+            transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await;
+        assert_eq!(
+            result.map_err(|e| e.to_string()),
+            Err(shown.clone()),
+            "{shown}"
+        );
+        assert_eq!(*source.saves.lock().unwrap(), 1, "{shown}");
+        assert!(!path.exists());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_and_timed_out_downloads_use_the_same_attempts() {
+    let config = Config::from_map([
+        ("DOWNLOAD_MEDIA_TYPES", "document"),
+        ("DOWNLOAD_TIMEOUT_SECONDS", "10"),
+    ])
+    .unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let short = || Err(RpcError::Short.to_string());
+    // (source, MEDIA_REFRESH_MAX_ATTEMPTS, result, saves, refreshes, seconds)
+    let cases = [
+        // A short download is tried again at once, with no refresh and no
+        // wait (telegram_backup.py:5027-5038).
+        (
+            Fake {
+                short: 2,
+                ..Default::default()
+            },
+            "3",
+            Ok(()),
+            3,
+            0,
+            0,
+        ),
+        (
+            Fake {
+                short: usize::MAX,
+                ..Default::default()
+            },
+            "3",
+            short(),
+            3,
+            0,
+            0,
+        ),
+        // So is a download that hit DOWNLOAD_TIMEOUT_SECONDS (:5066-5082).
+        (
+            Fake {
+                slow: 1,
+                ..Default::default()
+            },
+            "3",
+            Ok(()),
+            2,
+            0,
+            10,
+        ),
+        (
+            Fake {
+                slow: usize::MAX,
+                ..Default::default()
+            },
+            "2",
+            Err(RpcError::Disconnected.to_string()),
+            2,
+            0,
+            20,
+        ),
+        // A timeout after the file was published leaves a whole file: the
+        // next attempt finds it and the transfer is complete.
+        (
+            Fake {
+                late: Some(b"abc"),
+                ..Default::default()
+            },
+            "3",
+            Ok(()),
+            2,
+            0,
+            10,
+        ),
+        // A file there that is not whole is refused.
+        (
+            Fake {
+                late: Some(b"ab"),
+                ..Default::default()
+            },
+            "3",
+            Err(RpcError::Size.to_string()),
+            2,
+            0,
+            10,
+        ),
+        // An expired reference and a short download draw on one budget.
+        (
+            Fake {
+                refresh: Some(12),
+                short: 2,
+                ..Default::default()
+            },
+            "3",
+            Ok(()),
+            3,
+            1,
+            0,
+        ),
+        (
+            Fake {
+                refresh: Some(12),
+                short: 2,
+                ..Default::default()
+            },
+            "2",
+            short(),
+            2,
+            1,
+            0,
+        ),
+    ];
+    for (case, (mut source, attempts, result, saves, refreshes, seconds)) in
+        cases.into_iter().enumerate()
+    {
+        source.policy = Some(policy("MEDIA_REFRESH_MAX_ATTEMPTS", Some(attempts)));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let start = tokio::time::Instant::now();
+        let got = transport::transfer(&source, peer(), 4, &file, &path, &config.media, None)
+            .await
+            .map_err(|e| e.to_string());
+        assert_eq!(got, result, "case {case}");
+        assert_eq!(*source.saves.lock().unwrap(), saves, "case {case}");
+        assert_eq!(*source.refreshes.lock().unwrap(), refreshes, "case {case}");
+        assert_eq!(start.elapsed().as_secs(), seconds, "case {case}");
+        assert_eq!(
+            path.exists(),
+            result.is_ok() || source.late.is_some(),
+            "case {case}"
+        );
+    }
+}
+
+// Both auth errors print 9.14.2's own sentence (telegram_backup.py:1272),
+// then the login page it points to (__init__.py:25). The one-shot backup
+// prints this text as its message.
+#[test]
+fn an_auth_failure_reads_as_9x_sign_in_message() {
+    for shown in [
+        CaptureError::Unauthorized.to_string(),
+        Error::Unauthorized.to_string(),
+    ] {
+        assert!(
+            shown.starts_with("Session not authorized. Please run authentication setup."),
+            "{shown}"
+        );
+        assert!(
+            shown.ends_with(
+                "https://geiserx.github.io/Telegram-Archive/getting-started/telegram-login/"
+            ),
+            "{shown}"
+        );
+    }
+}
+
+// The gap fill stops on an auth failure in a refresh, as the sweep does:
+// it reports a sign-in problem and requests nothing more.
+#[tokio::test]
+async fn a_gap_transfer_reports_an_auth_failure_in_a_refresh() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let auth: [fn() -> RpcError; 2] = [|| RpcError::Unauthorized, || RpcError::CodeExpired];
+    for error in auth {
+        let shown = error().to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let source = Fake {
+            expired: 1,
+            refresh_error: Some(error),
+            ..Default::default()
+        };
+        let result = gap_transfer(&source, peer(), 4, &file, &config.media, &path).await;
+        assert!(
+            matches!(result, Err(Error::Unauthorized)),
+            "{shown}: {result:?}"
+        );
+        assert_eq!(*source.saves.lock().unwrap(), 1, "{shown}");
+        assert_eq!(*source.refreshes.lock().unwrap(), 1, "{shown}");
+        assert!(!path.exists(), "{shown}");
+    }
 }
 
 // 9.x swallows an RPC, connection or I/O error from the refresh and tries the
@@ -1763,4 +2039,59 @@ async fn a_youtube_preview_photo_survives_the_video_cleanup() {
         assert!(path.ends_with(".jpg"), "{path}");
         assert_eq!(std::fs::read(path).unwrap(), b"abc");
     }
+}
+
+// A photo has no MIME type, as in 9.x: it reads one only from a document.
+#[tokio::test]
+async fn a_photo_is_archived_without_a_mime_type() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let archive = Archive::open(db.clone(), root.path().join("media"), OWNER, 1, "A")
+        .await
+        .unwrap();
+    let mut m = raw(8);
+    m.media = Some(
+        t::MessageMediaPhoto {
+            spoiler: false,
+            live_photo: false,
+            ttl_seconds: None,
+            video: None,
+            photo: Some(
+                t::Photo {
+                    id: 30,
+                    has_stickers: false,
+                    access_hash: 0,
+                    file_reference: vec![],
+                    date: 0,
+                    dc_id: 1,
+                    video_sizes: None,
+                    sizes: vec![
+                        t::PhotoSize {
+                            r#type: "x".into(),
+                            w: 4,
+                            h: 3,
+                            size: 3,
+                        }
+                        .into(),
+                    ],
+                }
+                .into(),
+            ),
+        }
+        .into(),
+    );
+    let cfg = Config::from_map(std::iter::empty::<(&str, &str)>()).unwrap();
+    let mut sweep = client(scripted(vec![m.into()]), &db, archive.account_id(), &cfg);
+    assert_eq!(sweep.run(&archive).await.unwrap().downloads, 1);
+    let Database::Sqlite(pool) = &db else {
+        unreachable!()
+    };
+    let row: (String, Option<String>, String) =
+        sqlx::query_as("SELECT type,mime_type,file_path FROM media WHERE message_id=8")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!((row.0.as_str(), row.1.as_deref()), ("photo", None));
+    assert!(row.2.ends_with("30.jpg"), "{}", row.2);
 }

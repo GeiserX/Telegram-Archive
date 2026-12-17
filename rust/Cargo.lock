@@ -4548,6 +4548,7 @@ dependencies = [
  "ta-db",
  "ta-jobs",
  "ta-media",
+ "ta-media-db",
  "ta-messages",
  "ta-notify",
  "ta-telegram",
