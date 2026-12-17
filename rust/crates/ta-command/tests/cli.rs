@@ -11,6 +11,7 @@ struct Recorder {
     unhealthy: bool,
     rows: u64,
     migrate_warnings: Vec<String>,
+    migrate_fails: bool,
     flood: Option<u64>,
 }
 
@@ -34,6 +35,9 @@ impl Handlers for Recorder {
             "migrate {}",
             env.get("DATABASE_PATH").unwrap_or("default")
         ))?;
+        if self.migrate_fails {
+            return Err(Failure::Failed("fixture migration failed".into()));
+        }
         Ok(self.migrate_warnings.clone())
     }
     async fn reset_chat_sync_cursor(&mut self, env: &Environment, id: i64) -> HandlerResult<u64> {
@@ -212,6 +216,8 @@ const LOGIN: &[(&str, &str)] = &[
 fn dispatch_every_command() {
     let mut f = Fixture::new(LOGIN);
     f.handler.rows = 2;
+    let mut container = Fixture::new(&[LOGIN, &[("TA_CONTAINER_MIGRATE", "1")]].concat());
+    container.handler.rows = 2;
     for (input, expected) in [
         ("auth --qr", "auth true 1"),
         (
@@ -260,13 +266,29 @@ fn dispatch_every_command() {
         ),
     ] {
         f.handler.calls.clear();
-        let (out, err) = f.expect(BIN, &input.split_whitespace().collect::<Vec<_>>(), 0);
+        let args = input.split_whitespace().collect::<Vec<_>>();
+        let (out, err) = f.expect(BIN, &args, 0);
         assert_eq!(f.handler.calls.join(","), expected, "{input}");
         assert!(!err.contains("fixture"));
         if input == "migrate" {
             assert_eq!(out, "Database schema is up to date.\n");
         }
+
+        container.handler.calls.clear();
+        let (stdout, stderr) = container.expect(BIN, &args, 0);
+        assert_eq!(stdout, out, "{input}");
+        let implicit = writes(input);
+        assert_eq!(stderr.contains("Database schema is up to date."), implicit);
+        if implicit {
+            f.handler.calls.insert(0, "migrate default".into());
+        }
+        assert_eq!(container.handler.calls, f.handler.calls, "{input}");
     }
+    container.handler.calls.clear();
+    container.expect("telegram_archive.config", &[], 0);
+    assert!(container.handler.calls.is_empty());
+    container.expect("telegram_archive.listener", &[], 0);
+    assert_eq!(container.handler.calls, ["migrate default", "listener"]);
 }
 
 #[test]
@@ -422,6 +444,127 @@ fn data_dir_precedence_and_creation() {
     fs::write(&file, "").unwrap();
     f.expect(BIN, &["--data-dir", file.to_str().unwrap(), "migrate"], 1);
     assert!(f.handler.calls.is_empty());
+}
+
+/// The commands that change the archive. Previews and reads do not.
+fn writes(input: &str) -> bool {
+    let name = input.split_whitespace().next().unwrap();
+    match name {
+        "backup" | "schedule" | "fill-gaps" | "backfill-topics" => true,
+        "import" | "reclassify-round-videos" => !input.contains("--dry-run"),
+        "check-media" => input.contains("--repair"),
+        "backfill-details" => input.contains("--apply"),
+        _ => false,
+    }
+}
+
+#[test]
+fn launcher_migration_runs_only_before_commands_that_write() {
+    // The host cannot migrate this database. A read or a preview still
+    // runs, and nothing upgrades the schema behind it.
+    for input in [
+        "import -p ./folder --chat-id -123 --dry-run",
+        "merge --source db --dry-run",
+        "export -o -",
+        "export-chat --chat=-ref -o chat.zip",
+        "stats",
+        "status",
+        "list-chats",
+        "check-media",
+        "reclassify-round-videos --dry-run",
+        "backfill-details",
+        "import -p ./folder --chat-id -123",
+        "merge --source db",
+        "backup",
+        "fill-gaps",
+        "check-media --repair",
+        "reclassify-round-videos",
+        "backfill-details --apply",
+    ] {
+        let mut f = Fixture::new(&[LOGIN, &[("TA_CONTAINER_MIGRATE", "1")]].concat());
+        f.handler.rows = 2;
+        f.handler.migrate_fails = true;
+        let args = input.split_whitespace().collect::<Vec<_>>();
+        let (code, _, err) = f.capture(BIN, &args);
+        let migrated = f
+            .handler
+            .calls
+            .first()
+            .is_some_and(|c| c.starts_with("migrate"));
+        assert_eq!(migrated, writes(input), "{input}: {:?}", f.handler.calls);
+        if writes(input) {
+            assert_eq!(code, 1, "{input}");
+            assert_eq!(f.handler.calls.len(), 1, "{input}");
+        } else {
+            // The command itself ran; its own exit code is not at issue.
+            assert!(!f.handler.calls.is_empty(), "{input}");
+            assert!(!err.contains("migration failed"), "{input}: {err}");
+            assert!(!err.contains("Database schema"), "{input}: {err}");
+        }
+    }
+}
+
+#[test]
+fn a_short_flag_cluster_reads_on_like_argparse() {
+    // argparse reads -hoout=path as -h -o out=path, so help wins. A value
+    // given to the flag itself, or an unknown option in the cluster, is
+    // still refused.
+    let mut f = Fixture::new(LOGIN);
+    for (name, args) in [
+        (BIN, &["export", "-hoout=path"][..]),
+        ("src.export_backup", &["export", "-hoout=path"][..]),
+        (BIN, &["export", "-ho", "out"][..]),
+        // argparse 3.14 ends the cluster at an unknown letter.
+        (BIN, &["export", "-hx"][..]),
+    ] {
+        let (out, _) = f.expect(name, args, 0);
+        assert!(out.starts_with("usage: "), "{args:?}: {out}");
+    }
+    assert!(f.handler.calls.is_empty());
+    for (args, error) in [
+        (
+            &["export", "-h=value"][..],
+            "argument -h/--help: ignored explicit argument 'value'",
+        ),
+        (
+            &["export", "-ho"][..],
+            "argument -o/--output: expected one argument",
+        ),
+    ] {
+        let (_, err) = f.expect(BIN, args, 2);
+        assert!(err.contains(error), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn implicit_migration_requires_an_explicit_launcher_setting() {
+    let unmigrated =
+        |f: &Fixture| f.handler.calls.len() == 1 && f.handler.calls[0].starts_with("gaps ");
+    for value in ["", "0", "true"] {
+        let mut f = Fixture::new(&[LOGIN, &[("TA_CONTAINER_MIGRATE", value)]].concat());
+        f.expect(BIN, &["fill-gaps"], 0);
+        assert!(unmigrated(&f), "{:?}", f.handler.calls);
+    }
+    let mut f = Fixture::new(LOGIN);
+    fs::write(
+        f.root.path().join(".env"),
+        "TA_CONTAINER_MIGRATE=1\nDATABASE_PATH=${BACKUP_PATH}/custom.db\n",
+    )
+    .unwrap();
+    f.env = f.env.with_dotenv_from(f.root.path());
+    f.expect(BIN, &["fill-gaps"], 0);
+    assert!(unmigrated(&f), "{:?}", f.handler.calls);
+
+    let mut container = Fixture::new(&[LOGIN, &[("TA_CONTAINER_MIGRATE", "1")]].concat());
+    container.env = container.env.with_dotenv_from(f.root.path());
+    let dir = container.root.path().join("chosen");
+    container.expect(BIN, &["--data", dir.to_str().unwrap(), "fill-gaps"], 0);
+    let db = dir.canonicalize().unwrap().join("backups/custom.db");
+    assert_eq!(
+        container.handler.calls[0],
+        format!("migrate {}", db.display())
+    );
+    assert!(container.handler.calls[1].starts_with("gaps "));
 }
 
 #[test]
@@ -632,6 +775,11 @@ fn health_and_partial_report_exit_codes() {
     assert!(report.failed(true) && report.failed(false));
     let report = MediaReport {
         recover_failed: 1,
+        ..Default::default()
+    };
+    assert!(report.failed(true) && !report.failed(false));
+    let report = MediaReport {
+        dimensions_fill_failed: 1,
         ..Default::default()
     };
     assert!(report.failed(true) && !report.failed(false));
@@ -960,6 +1108,204 @@ fn disabled_dotenv_and_repeated_startup() {
     fs::write(&path, "DELETION_MODE=bad").unwrap();
     f.expect(BIN, &["status"], 0);
     assert_eq!(f.env.get("DELETION_MODE"), None);
+}
+
+#[test]
+fn argparse_diagnostics_use_the_failing_parser_and_original_values() {
+    const USAGE: &str = "usage: telegram-archive [-h] [--data-dir PATH] <command> ...\n";
+    let mut f = Fixture::new(&[("TELEGRAM_API_ID", "invalid")]);
+    for (args, expected) in [
+        (&["--data-d", "--help"][..], format!("{USAGE}telegram-archive: error: argument --data-dir: expected one argument\n")),
+        (&["--bad", "stats", "--late", "one", "two"], format!("{USAGE}telegram-archive: error: unrecognized arguments: --bad --late one two\n")),
+        (&["status", "--", "--help"], format!("{USAGE}telegram-archive: error: unrecognized arguments: -- --help\n")),
+        (&["export", "--unknown"], "usage: telegram-archive export [-h] -o OUTPUT [-c CHAT_ID] [-s START_DATE]\n                               [-e END_DATE] [--changed-since TIMESTAMP]\ntelegram-archive export: error: the following arguments are required: -o/--output\n".into()),
+        (&["auth", "--q=no"], "usage: telegram-archive auth [-h] [--qr]\ntelegram-archive auth: error: argument --qr: ignored explicit argument 'no'\n".into()),
+        (&["fill-gaps", "--thres=1.5"], "usage: telegram-archive fill-gaps [-h] [-c CHAT_ID] [-t THRESHOLD]\ntelegram-archive fill-gaps: error: argument -t/--threshold: invalid int value: '1.5'\n".into()),
+        (&["fill-gaps", "-t", "1.5", "-c"], "usage: telegram-archive fill-gaps [-h] [-c CHAT_ID] [-t THRESHOLD]\ntelegram-archive fill-gaps: error: argument -t/--threshold: invalid int value: '1.5'\n".into()),
+    ] {
+        let (out, err) = f.expect(BIN, args, 2);
+        assert!(out.is_empty());
+        assert_eq!(err, expected);
+    }
+    for (args, reason) in [
+        (
+            &["--f", "x", "--help"][..],
+            "ambiguous option: --f could match --format, --from, --force",
+        ),
+        (
+            &["--cha=a"],
+            "ambiguous option: --cha=a could match --chat, --changed-since",
+        ),
+        (
+            &["--chat", "a", "--format", "isn't"],
+            "argument --format: invalid choice: \"isn't\" (choose from 'json', 'html')",
+        ),
+        (
+            &["--account", "a\nb\t\r\\'\"\x01"],
+            r#"argument --account: invalid int value: 'a\nb\t\r\\\'"\x01'"#,
+        ),
+    ] {
+        let (_, err) = f.expect(BIN, &[&["export-chat"][..], args].concat(), 2);
+        assert!(
+            err.ends_with(&format!("telegram-archive export-chat: error: {reason}\n")),
+            "{err}"
+        );
+    }
+    let (help, err) = f.expect(BIN, &["backup", "--he"], 0);
+    assert_eq!(
+        help,
+        "usage: telegram-archive backup [-h]\n\nExecute a one-time backup of all configured chats.\n\noptions:\n  -h, --help  show this help message and exit\n"
+    );
+    assert!(err.is_empty());
+    assert!(f.handler.calls.is_empty());
+    assert!(!f.root.path().join("session").exists());
+}
+
+#[test]
+fn earlier_conversions_win_over_later_option_errors() {
+    let mut f = Fixture::new(&[("TELEGRAM_API_ID", "invalid")]);
+    for (entry, args, expected) in [
+        (
+            BIN,
+            &["check-media", "-c", "bad", "--repair=yes"][..],
+            "telegram-archive check-media: error: argument -c/--chat-id: invalid int value: 'bad'",
+        ),
+        (
+            BIN,
+            &["export-chat", "--acc=bad", "--account", "2", "--f"],
+            "telegram-archive export-chat: error: argument --account: invalid int value: 'bad'",
+        ),
+        (
+            BIN,
+            &["export-chat", "--format", "xml", "--force=no"],
+            "telegram-archive export-chat: error: argument --format: invalid choice: 'xml' (choose from 'json', 'html')",
+        ),
+        (
+            "telegram_archive.export_backup",
+            &["export", "-c7", "--chat-id=bad", "--ch"],
+            "python -m telegram_archive.export_backup export: error: argument -c/--chat-id: invalid int value: 'bad'",
+        ),
+        (
+            "telegram_archive.export_backup",
+            &["export", "--chat-id=bad", "-o"],
+            "python -m telegram_archive.export_backup export: error: argument -c/--chat-id: invalid int value: 'bad'",
+        ),
+        (
+            BIN,
+            &["export-chat", "--account", "2", "--force=no"],
+            "telegram-archive export-chat: error: argument --force: ignored explicit argument 'no'",
+        ),
+    ] {
+        let (out, err) = f.expect(entry, args, 2);
+        assert!(out.is_empty());
+        assert_eq!(err.lines().last(), Some(expected), "{args:?}");
+    }
+    let error = parse(["check-media", "-c", "bad", "--repair=yes"])
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+    assert!(matches!(
+        error.get(clap::error::ContextKind::InvalidValue),
+        Some(clap::error::ContextValue::String(value)) if value == "bad"
+    ));
+    assert!(f.handler.calls.is_empty());
+}
+
+#[test]
+fn short_options_with_attached_spaces_keep_their_subcommand_boundaries() {
+    let mut f = Fixture::new(&[]);
+    for entry in [BIN, "telegram_archive.export_backup"] {
+        f.expect(entry, &["export", "--out=old", "-omy file.json", "-c 7"], 0);
+        assert_eq!(
+            f.handler.calls.last().unwrap(),
+            "export my file.json Some(7) false false"
+        );
+        let (_, err) = f.expect(entry, &["export", "-c", "-omy file.json"], 2);
+        assert!(
+            err.ends_with("argument -c/--chat-id: expected one argument\n"),
+            "{err}"
+        );
+        f.expect(entry, &["export", "-o", "-unknown path"], 0);
+        assert_eq!(
+            f.handler.calls.last().unwrap(),
+            "export -unknown path None false false"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unused_non_utf8_paths_do_not_block_overrides_or_nested_help() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let path = OsString::from_vec(b"dir-\xff".to_vec());
+    let cli = parse([
+        "--data".into(),
+        path.clone(),
+        "--data-dir=chosen".into(),
+        "export".into(),
+        "--out".into(),
+        path.clone(),
+        "-ofinal".into(),
+    ])
+    .unwrap();
+    assert_eq!(cli.data_dir.as_deref(), Some("chosen"));
+    let Some(Command::Export(args)) = cli.command else {
+        panic!()
+    };
+    assert_eq!(args.output, "final");
+
+    let error = parse([
+        "--data-dir".into(),
+        path.clone(),
+        "import".into(),
+        "-p".into(),
+        path.clone(),
+        "--he".into(),
+    ])
+    .err()
+    .unwrap();
+    assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+    assert!(
+        error
+            .to_string()
+            .starts_with("usage: telegram-archive import ")
+    );
+
+    // An effective path must never silently change to one with replacement characters.
+    let error = parse(["import".into(), "-pok".into(), "--pa".into(), path])
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), clap::error::ErrorKind::InvalidUtf8);
+}
+
+#[test]
+fn decimal_ids_and_thresholds_follow_python_integer_syntax() {
+    let mut f = Fixture::new(LOGIN);
+    f.expect(BIN, &["fill-gaps", "-c", "-７_٢𝟙", "--threshold= +३ "], 0);
+    assert_eq!(f.handler.calls, ["gaps Some(-721) 3"]);
+    for bad in ["²", "①", "Ⅶ", "７__٢", "７_", "_７", "＋７", "７.0"] {
+        let (_, err) = f.expect(BIN, &["fill-gaps", "-t", bad], 2);
+        assert!(
+            err.ends_with(&format!("invalid int value: '{bad}'\n")),
+            "{err}"
+        );
+    }
+    let limit = "９".repeat(4300);
+    assert!(parse(["check-media", "-c", &limit]).is_ok());
+    assert!(parse(["check-media", "-c", &format!("{limit}0")]).is_err());
+    assert_eq!(f.handler.calls.len(), 1);
+}
+
+#[test]
+fn invalid_api_id_gives_guidance_without_echoing_input() {
+    let mut f = Fixture::new(&[("TELEGRAM_API_ID", "fixture-typo")]);
+    let (out, err) = f.expect(BIN, &["stats"], 1);
+    assert!(out.is_empty());
+    assert_eq!(
+        err,
+        "Stats failed: TELEGRAM_API_ID must be the numeric API ID from https://my.telegram.org/apps (it looks like a placeholder or typo is still in place)\n"
+    );
+    assert!(f.handler.calls.is_empty());
 }
 
 #[test]

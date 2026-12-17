@@ -169,7 +169,8 @@ fn metadata_key_account(key: &str) -> Option<(&str, i64)> {
         "followed_migrations"
         | "whitelist_unresolved_ids"
         | "reaction_resweep_cycle_done"
-        | "import_progress" => (),
+        | "import_progress"
+        | "import_progress_v10" => (),
         _ => {
             let id = base.strip_prefix("message_failures_")?;
             let digits = id.strip_prefix('-').unwrap_or(id);

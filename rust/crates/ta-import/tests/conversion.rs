@@ -229,3 +229,16 @@ fn private_and_group_name_precedence() {
         assert_eq!(patch.kind, Some("supergroup"));
     }
 }
+
+#[test]
+fn archive_json_preserves_field_order_and_escapes_unicode() {
+    let extras = json!({
+        "forward_from_name": "a: b, c \"É😀\"",
+        "contact": {"first_name": "Ada", "last_name": "Z"},
+        "array": [true, null, 3]
+    });
+    assert_eq!(
+        archive_json(&extras).unwrap(),
+        r#"{"forward_from_name": "a: b, c \"\u00c9\ud83d\ude00\"", "contact": {"first_name": "Ada", "last_name": "Z"}, "array": [true, null, 3]}"#
+    );
+}

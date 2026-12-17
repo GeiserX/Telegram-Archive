@@ -4,10 +4,11 @@
 #![forbid(unsafe_code)]
 
 mod args;
-mod decimal;
+use ta_config::decimal;
 mod environment;
 mod export;
 mod handlers;
+mod help;
 
 pub use args::{AuthAction, Cli, Command, Export, ExportChat, Format, Import, Merge, parse};
 pub use environment::Environment;
@@ -94,22 +95,11 @@ fn startup(
             let export_only = module == "export_backup";
             let parsed = match args::parse_with(export_only, args) {
                 Ok(parsed) => parsed,
-                Err(e) if e.kind() == ErrorKind::DisplayHelp => {
-                    write!(out, "{e}")?;
+                Err(e) if e.error.kind() == ErrorKind::DisplayHelp => {
+                    write!(out, "{}", e.message)?;
                     return Ok(None);
                 }
-                Err(e) => {
-                    let mut message = e.to_string();
-                    if !message.contains("Usage: ") {
-                        let usage = args::parser(export_only).render_usage();
-                        message = format!("{usage}\n{message}");
-                    }
-                    message = message.replacen("Usage: ", "usage: ", 1);
-                    if e.kind() == ErrorKind::InvalidSubcommand {
-                        message = message.replace("unrecognized subcommand", "invalid choice");
-                    }
-                    return Err(Failure::Refused(message.trim_end().to_owned()));
-                }
+                Err(e) => return Err(Failure::Refused(e.message)),
             };
             if let Some(path) = parsed.data_dir.filter(|p| !p.is_empty()) {
                 env.data_dir(&path)?;
@@ -157,7 +147,14 @@ fn config_failure(cmd: &Command, error: ConfigError) -> Failure {
         Command::ReclassifyRoundVideos { .. } => "Reclassification failed",
         _ => "Configuration error",
     };
-    Failure::Failed(format!("{prefix}: {error}"))
+    Failure::Failed(format!("{prefix}: {}", config_message(&error)))
+}
+
+fn config_message(error: &ConfigError) -> String {
+    if matches!(error, ConfigError::Invalid { name, .. } if name == "TELEGRAM_API_ID") {
+        return "TELEGRAM_API_ID must be the numeric API ID from https://my.telegram.org/apps (it looks like a placeholder or typo is still in place)".into();
+    }
+    error.to_string()
 }
 
 fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Result<()> {
@@ -200,6 +197,35 @@ fn diagnostics(config: &Config, cmd: &Command, err: &mut dyn Write) -> io::Resul
     Ok(())
 }
 
+/// The launcher's migration runs only before a command that changes the
+/// archive. Reads and previews promise no writes, and they keep working
+/// when the host cannot migrate.
+fn writes(cmd: &Command) -> bool {
+    match cmd {
+        Command::Backup
+        | Command::Schedule
+        | Command::Listener
+        | Command::FillGaps { .. }
+        | Command::BackfillTopics { .. } => true,
+        Command::Import(import) => !import.dry_run,
+        Command::ReclassifyRoundVideos { dry_run, .. } => !dry_run,
+        Command::CheckMedia { repair, .. } => *repair,
+        Command::BackfillDetails { apply, .. } => *apply,
+        // Merge refuses a target below the head revision before it writes
+        // anything, so a refusal never leaves a migrated target behind.
+        // The operator runs `migrate` first.
+        Command::Merge(_)
+        | Command::Auth { .. }
+        | Command::Config
+        | Command::Migrate { .. }
+        | Command::Export(_)
+        | Command::ExportChat(_)
+        | Command::Stats
+        | Command::Status { .. }
+        | Command::ListChats => false,
+    }
+}
+
 async fn dispatch(
     mut cmd: Command,
     env: &Environment,
@@ -207,6 +233,8 @@ async fn dispatch(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> HandlerResult {
+    // Startup has resolved the final --data-dir and loaded dotenv. Migrate
+    // this same target before any DB access, including the early cursor reset.
     match cmd {
         Command::Migrate { status: true } => {
             writeln!(out, "{}", handlers.migration_status(env).await?)?;
@@ -219,27 +247,33 @@ async fn dispatch(
             writeln!(out, "Database schema is up to date.")?;
             return Ok(());
         }
-        Command::BackfillTopics { chat_id } => {
-            // The reset commits even if configuration or capture later fails.
-            if handlers
-                .reset_chat_sync_cursor(env, narrow(&chat_id)?)
-                .await?
-                == 0
-            {
-                writeln!(
-                    out,
-                    "That chat is not in the archive yet — import or back it up first."
-                )?;
-                return Err(Failure::Reported);
-            }
-            cmd = Command::Backup;
-        }
         _ => (),
+    }
+    if env.get("TA_CONTAINER_MIGRATE") == Some("1") && writes(&cmd) {
+        for warning in handlers.migrate(env).await? {
+            writeln!(err, "{warning}")?;
+        }
+        writeln!(err, "Database schema is up to date.")?;
+    }
+    if let Command::BackfillTopics { chat_id } = cmd {
+        // The reset commits even if configuration or capture later fails.
+        if handlers
+            .reset_chat_sync_cursor(env, narrow(&chat_id)?)
+            .await?
+            == 0
+        {
+            writeln!(
+                out,
+                "That chat is not in the archive yet — import or back it up first."
+            )?;
+            return Err(Failure::Reported);
+        }
+        cmd = Command::Backup;
     }
     let mut config = match Config::from_map(env.values()) {
         Ok(config) => config,
         Err(e @ ConfigError::Invalid { .. }) if matches!(cmd, Command::Config) => {
-            writeln!(out, "Configuration error: {e}")?;
+            writeln!(out, "Configuration error: {}", config_message(&e))?;
             return Ok(());
         }
         Err(e) => return Err(config_failure(&cmd, e)),
