@@ -1163,73 +1163,6 @@ async fn listener_times_keep_six_fractional_digits() {
     }
 }
 
-// A client whose download must not be reached.
-#[cfg(unix)]
-struct NoDownload;
-#[cfg(unix)]
-impl Client for NoDownload {
-    async fn dialogs(&mut self, _: bool) -> Result<Vec<User>> {
-        panic!()
-    }
-    async fn history(&mut self, _: i64, _: i64) -> Result<()> {
-        panic!()
-    }
-    fn history_observed_at(&self) -> chrono::NaiveDateTime {
-        unreachable!("a listener never returns history rows")
-    }
-    async fn next_message(&mut self) -> Result<Option<Message>> {
-        panic!()
-    }
-    async fn pinned(&mut self, _: i64, _: usize) -> Result<Vec<i64>> {
-        panic!()
-    }
-    async fn folders(&mut self) -> Result<Vec<Folder>> {
-        panic!()
-    }
-    async fn download(&mut self, _: i64, _: i64, _: &Document) -> Result<Vec<u8>> {
-        panic!("the file was downloaded again")
-    }
-}
-
-// A whole file already in _shared under the same name is linked, not
-// downloaded again, when this account archived this file with those bytes.
-#[cfg(unix)]
-#[tokio::test]
-async fn a_live_file_already_in_shared_is_linked_without_a_download() {
-    let root = tempfile::tempdir().unwrap();
-    let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
-    let (mut listener, pool) = setup(&cfg).await;
-    let shared = cfg.media_path.join("_shared/03");
-    std::fs::create_dir_all(&shared).unwrap();
-    std::fs::write(shared.join("12345_test.bin"), [1, 2, 3]).unwrap();
-    archived_copy(&pool, &[1, 2, 3]).await;
-    let mut feed = Feed {
-        queue: VecDeque::from([batch(vec![new(doc(12345))])]),
-        acks: 0,
-        fail_ack: false,
-        held: None,
-    };
-    assert!(
-        listener
-            .drive(&mut feed, &mut NoDownload, pending())
-            .await
-            .is_err()
-    );
-    let link = cfg.media_path.join("7/12345_test.bin");
-    assert_eq!(
-        std::fs::read_link(&link).unwrap(),
-        std::path::Path::new("../_shared/03/12345_test.bin")
-    );
-    assert_eq!(
-        scalar(
-            &pool,
-            "SELECT count(*) FROM media WHERE chat_id=7 AND downloaded=1 AND file_size=3"
-        )
-        .await,
-        1
-    );
-}
-
 // File 12345 as an earlier message in chat 8 archived it, with these bytes.
 #[cfg(unix)]
 async fn archived_copy(pool: &SqlitePool, bytes: &[u8]) {
@@ -1254,9 +1187,9 @@ async fn archived_copy(pool: &SqlitePool, bytes: &[u8]) {
     .unwrap();
 }
 
-// A shared file with this name and size but other bytes is not this file.
-// The listener fetches the file from Telegram and stores those bytes, and
-// the other shared file stays as it is.
+// A shared file with this name and size is not proof of the bytes, even
+// when the archive knows this file. The listener fetches the file from
+// Telegram and stores those bytes, and the other shared file stays as it is.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_shared_file_with_this_name_and_size_but_other_bytes_is_not_linked() {
@@ -1294,6 +1227,111 @@ async fn a_shared_file_with_this_name_and_size_but_other_bytes_is_not_linked() {
                 .unwrap();
         assert_eq!(hash, hex::encode(Sha256::digest([1, 2, 3])), "{archived}");
     }
+}
+
+// A reused shared file that is a link inside _shared, as shared migration
+// keeps them, is resolved to its regular file. The chat entry links to that
+// file, and the media row is stored before the envelope is acknowledged.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_download_reuses_a_shared_alias_through_its_regular_file() {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
+    let (mut listener, pool) = setup(&cfg).await;
+    let shared = cfg.media_path.join("_shared");
+    std::fs::create_dir_all(shared.join("03")).unwrap();
+    std::fs::create_dir_all(shared.join("ab")).unwrap();
+    std::fs::write(shared.join("ab/real.bin"), [1, 2, 3]).unwrap();
+    std::os::unix::fs::symlink("../ab/real.bin", shared.join("03/99999_old.bin")).unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+             VALUES(1,8,'other','private',0);
+         INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+             VALUES(1,8,1,'1970-01-01 00:00:51.000000','old',0,0);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,file_path,
+            file_name,file_size,content_hash,downloaded)
+         VALUES (1,'8_1_document',8,1,'document','99999','8/99999_old.bin','99999_old.bin',3,$1,1)",
+    )
+    .bind(hex::encode(Sha256::digest([1, 2, 3])))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![new(doc(12345))])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(
+        listener
+            .drive(&mut feed, &mut Offline, pending())
+            .await
+            .is_err()
+    );
+    assert_eq!(feed.acks, 1);
+    let link = cfg.media_path.join("7/12345_test.bin");
+    assert_eq!(
+        link.canonicalize().unwrap(),
+        shared.join("ab/real.bin").canonicalize().unwrap()
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT count(*) FROM media WHERE chat_id=7 AND downloaded=1 AND file_size=3"
+        )
+        .await,
+        1
+    );
+}
+
+// A chat link to a shared entry that is itself a link inside _shared is
+// read through to its regular file: the media row is stored with no second
+// download.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_chat_link_to_a_shared_alias_is_read_through_to_its_file() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
+    let (mut listener, pool) = setup(&cfg).await;
+    let shared = cfg.media_path.join("_shared");
+    std::fs::create_dir_all(shared.join("03")).unwrap();
+    std::fs::create_dir_all(shared.join("ab")).unwrap();
+    std::fs::create_dir_all(cfg.media_path.join("7")).unwrap();
+    std::fs::write(shared.join("ab/real.bin"), [1, 2, 3]).unwrap();
+    std::os::unix::fs::symlink("../ab/real.bin", shared.join("03/12345_test.bin")).unwrap();
+    let link = cfg.media_path.join("7/12345_test.bin");
+    std::os::unix::fs::symlink("../_shared/03/12345_test.bin", &link).unwrap();
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![new(doc(12345))])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(
+        listener
+            .drive(&mut feed, &mut Offline, pending())
+            .await
+            .is_err()
+    );
+    assert_eq!(feed.acks, 1);
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        std::path::Path::new("../_shared/03/12345_test.bin")
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT count(*) FROM media WHERE chat_id=7 AND downloaded=1 AND file_size=3"
+        )
+        .await,
+        1
+    );
 }
 
 // A short file at the chat path is repaired by the download, even when

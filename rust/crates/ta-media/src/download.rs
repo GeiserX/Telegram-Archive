@@ -4,7 +4,7 @@ use crate::{
     atomic::{Staged, compute_file_hash, link_relative, place_copy, replace_prefix, sync_parents},
     layout::{
         SHARED, basename, entry, find_shared_blob, get_shared_file_path, parent,
-        read_shared_target, require_inside, resolve_shared_file_path,
+        read_shared_target, require_inside,
     },
 };
 use std::{
@@ -103,35 +103,11 @@ pub fn deduplicate_shared_file(
     if row.key.account_id != account_id || !row.downloaded || row.hash()? != digest {
         return None;
     }
-    find_shared_blob(shared, row.file_name.as_deref()?, digest)
-}
-
-/// Link the absent chat entry `chat` to a whole shared file named `name`,
-/// instead of downloading it again. A name and size do not prove the
-/// bytes, so `known` must accept the file's SHA-256 first. False when there
-/// is no such file, it is not `size` bytes, or `known` refuses it.
-pub fn link_shared(
-    shared: &Path,
-    name: &str,
-    size: u64,
-    chat: &Path,
-    known: impl FnOnce(&str) -> bool,
-) -> io::Result<bool> {
-    let Some(blob) = resolve_shared_file_path(shared, name, None) else {
-        return Ok(false);
-    };
-    let root = shared.canonicalize()?;
-    let whole = blob.canonicalize().is_ok_and(|real| {
-        real.starts_with(&root)
-            && real
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() == size)
-    });
-    if !whole || !known(&crate::atomic::compute_file_hash(&blob)?) {
-        return Ok(false);
-    }
-    link_relative(&blob, chat, true)?;
-    Ok(true)
+    let blob = find_shared_blob(shared, row.file_name.as_deref()?, digest)?;
+    // A link inside the shared store gives its regular file, so a chat
+    // entry never links to a link.
+    let real = blob.canonicalize().ok()?;
+    (real.starts_with(shared.canonicalize().ok()?) && real.is_file()).then_some(real)
 }
 
 fn stored(

@@ -213,14 +213,32 @@ struct Status {
     written: HashMap<&'static str, String>,
 }
 
-/// Apply a requested scope reload. A reload that fails is requested again,
-/// so a retry of the driver on the same listener still applies it.
-async fn reload(listener: &mut Listener<'_>, scope: &tokio::sync::Notify) -> Result<()> {
-    let result = listener.reload_scope().await;
-    if result.is_err() {
-        scope.notify_one();
+trait Scope {
+    async fn reload_scope(&mut self) -> Result<()>;
+}
+
+impl Scope for Listener<'_> {
+    async fn reload_scope(&mut self) -> Result<()> {
+        Listener::reload_scope(self).await
     }
-    result
+}
+
+/// Apply a requested scope reload, and then every request made while it
+/// ran, so the next envelope sees the newest scope. A reload that fails is
+/// requested again, so a retry of the driver on the same listener still
+/// applies it.
+async fn reload(listener: &mut impl Scope, scope: &tokio::sync::Notify) -> Result<()> {
+    loop {
+        if let Err(error) = listener.reload_scope().await {
+            scope.notify_one();
+            return Err(error);
+        }
+        tokio::select! {
+            biased;
+            () = scope.notified() => {}
+            () = std::future::ready(()) => return Ok(()),
+        }
+    }
 }
 
 impl Status {
@@ -392,6 +410,32 @@ pub(crate) fn digest(batch: &UpdateAndPeers) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    // A request made during a reload applies before the reload returns.
+    #[tokio::test]
+    async fn a_reload_requested_during_a_reload_applies_before_the_envelope() {
+        struct Sweep<'a> {
+            scope: &'a tokio::sync::Notify,
+            reloads: usize,
+        }
+        impl super::Scope for Sweep<'_> {
+            async fn reload_scope(&mut self) -> crate::Result<()> {
+                self.reloads += 1;
+                if self.reloads == 1 {
+                    // A sweep archives another chat while this one runs.
+                    self.scope.notify_one();
+                }
+                Ok(())
+            }
+        }
+        let scope = tokio::sync::Notify::new();
+        let mut sweep = Sweep {
+            scope: &scope,
+            reloads: 0,
+        };
+        super::reload(&mut sweep, &scope).await.unwrap();
+        assert_eq!(sweep.reloads, 2);
+    }
+
     use super::*;
     use ta_telegram::tl::{Deserializable, Serializable};
 

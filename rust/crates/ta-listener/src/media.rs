@@ -135,10 +135,8 @@ impl Attachment {
             return None;
         }
         let path = dir.join(&self.name);
-        let deduplicate = listener.config.base.deduplicate_media;
         let transfer = async {
-            let present = fs::symlink_metadata(&path).await.is_ok();
-            if present {
+            if fs::symlink_metadata(&path).await.is_ok() {
                 let found = path.clone();
                 let (repair, file) = tokio::task::spawn_blocking(move || {
                     (short(&found, expected), inspect(found, expected))
@@ -151,41 +149,12 @@ impl Attachment {
                     return file;
                 }
             }
-            // A whole file already in _shared under this name is linked,
-            // not downloaded again, only when this account archived this
-            // file with exactly those bytes. Any other file, a short file
-            // at the chat path, or a link that cannot be made goes to the
-            // download below.
-            if deduplicate && !present {
-                let shared = listener
-                    .config
-                    .base
-                    .media_path
-                    .join(ta_media::layout::SHARED);
-                let (name, chat) = (self.name.clone(), path.clone());
-                let (db, account, file) =
-                    (listener.db.clone(), listener.account_id(), self.id.clone());
-                let runtime = tokio::runtime::Handle::current();
-                let linked = tokio::task::spawn_blocking(move || {
-                    ta_media::download::link_shared(&shared, &name, expected, &chat, |digest| {
-                        runtime
-                            .block_on(crate::store::archived(&db, account, &file, digest))
-                            .unwrap_or(false)
-                    })
-                })
-                .await
-                .ok()?;
-                if let Ok(true) = linked {
-                    return tokio::task::spawn_blocking(move || inspect(path, expected))
-                        .await
-                        .ok()?;
-                }
-            }
             // Download to a private sibling. The shared publisher checks
             // for concurrent writers and only links complete files.
             let root = listener.config.base.media_path.clone();
             let account_id = i64::from(listener.account_id());
             let name = self.name.clone();
+            let deduplicate = listener.config.base.deduplicate_media;
             // Reuse a shared file with the same bytes that this account
             // already archived. The publisher asks from a blocking thread.
             let db = listener.db.clone();
@@ -247,7 +216,9 @@ impl Attachment {
 }
 
 // The backup writer publishes a relative link into the shared store.
-// Resolve only a valid link to its regular file.
+// Resolve only a valid link to its regular file. A shared entry that is
+// itself a link inside the store, as shared migration keeps them, gives
+// its regular file too.
 fn target(path: &Path) -> Option<PathBuf> {
     if !path.symlink_metadata().ok()?.is_symlink() {
         return Some(path.to_owned());
@@ -256,7 +227,14 @@ fn target(path: &Path) -> Option<PathBuf> {
     if !shared.symlink_metadata().ok()?.is_dir() {
         return None;
     }
-    ta_media::layout::shared_link_target(path, &shared)
+    let entry = ta_media::layout::shared_link_target(path, &shared)?;
+    match entry.canonicalize() {
+        Ok(real) => real
+            .starts_with(shared.canonicalize().ok()?)
+            .then_some(real),
+        // A missing target stays as it is: the download below restores it.
+        Err(_) => Some(entry),
+    }
 }
 
 fn short(path: &Path, expected: u64) -> bool {
