@@ -4848,9 +4848,10 @@
             font-weight: 600;
             color: rgb(var(--tg-ink));
         }
-        /* The back arrow and every menu chevron point the other way in RTL. */
+        /* The back arrows and the row chevrons point the other way in RTL. */
         html[dir="rtl"] .menu-page-head .tg-icon-btn svg,
-        html[dir="rtl"] .tg-row-chevron {
+        html[dir="rtl"] .tg-row-chevron,
+        html[dir="rtl"] .rtl-flip {
             transform: scaleX(-1);
         }
         .menu-footer {
@@ -5082,6 +5083,33 @@
         .message-row.run-end > .message-bubble.bubble-out::after {
             right: -8.5px;
             --tail-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 9 17'%3E%3Cpath d='M0 0v17h7.4c1.2 0 1.9-1.4 1.1-2.3C5.3 11 .7 6.6 0 0z'/%3E%3C/svg%3E");
+        }
+        /* In RTL the rows mirror: incoming bubbles sit on the right and
+           outgoing ones on the left. The corners, the squared tail corner and
+           the tail itself mirror with them, so every tail stays on the
+           sender's side. */
+        html[dir="rtl"] .message-bubble {
+            border-radius: var(--r-tr) var(--r-tl) var(--r-bl) var(--r-br);
+        }
+        /* A picture that fills the top of a bubble takes the same swapped
+           corners, or a joined corner shows the fill beside the picture. */
+        html[dir="rtl"] .message-bubble:not(.bubble-media-only) .media-block.is-edge:first-child {
+            border-radius: var(--r-tr) var(--r-tl) 0 0;
+        }
+        html[dir="rtl"] .message-row.run-end > .message-bubble.bubble-in::after,
+        html[dir="rtl"] .change-row > .change-bubble::after {
+            left: auto;
+            right: -8.5px;
+            transform: scaleX(-1);
+        }
+        html[dir="rtl"] .message-row.run-end > .message-bubble.bubble-out::after {
+            right: auto;
+            left: -8.5px;
+            transform: scaleX(-1);
+        }
+        html[dir="rtl"] .change-row {
+            padding-left: 0;
+            padding-right: 9px;
         }
         /* A kept deleted message: the tail takes the same wash as its bubble. */
         .message-row.run-end > .message-bubble.is-deleted::after {
@@ -6661,8 +6689,8 @@
             user-select: none;
             touch-action: none;
         }
-        .chat-list-pane > .pane-resize-handle { right: -5px; }
-        .info-panel > .pane-resize-handle { left: -5px; }
+        .chat-list-pane > .pane-resize-handle { inset-inline-end: -5px; }
+        .info-panel > .pane-resize-handle { inset-inline-start: -5px; }
         .pane-resize-handle:focus-visible,
         body.pane-resizing .pane-resize-handle {
             background: rgb(var(--tg-accent) / 0.25);
@@ -7487,7 +7515,7 @@
                         <div class="list-back-row">
                             <button type="button" @click="navigateBackToChats()" :aria-label="t('Back')"
                                 class="tg-icon-btn">
-                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                                <svg class="rtl-flip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
                             </button>
                             <div class="min-w-0 flex-1">
                                 <h3 class="list-back-title truncate">{{ topicsNavEntry.chatName }}</h3>
@@ -7559,7 +7587,7 @@
                         <!-- v6.2.0: Back button for archived/folder views -->
                         <div v-if="canGoBack && currentNav.type === 'chatList'" class="list-back-row">
                             <button type="button" @click="navigateBack()" :aria-label="t('Back')" class="tg-icon-btn">
-                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                                <svg class="rtl-flip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
                             </button>
                             <div class="min-w-0 flex-1">
                                 <h3 class="list-back-title truncate">{{ currentNav.filter === 'archived' ? t('Archived Chats') : t('Back') }}</h3>
@@ -7620,7 +7648,7 @@
                                     <h3 class="chat-row-title truncate text-tg-ink">{{ t('Archived Chats') }}</h3>
                                     <p class="chat-row-sub text-tg-muted truncate">{{ plural(archivedCount, '{count} chat', '{count} chats') }}</p>
                                 </div>
-                                <svg class="w-5 h-5 text-tg-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <svg class="w-5 h-5 text-tg-muted rtl-flip" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path>
                                 </svg>
                             </div>
@@ -7800,7 +7828,7 @@
                     <div class="chat-header relative bg-tg-header border-b border-tg-border flex items-center gap-2 z-10">
                         <button type="button" @click="closeChangesFeed()" :aria-label="t('Back')"
                             class="tap-target md:hidden p-2 -ml-2 text-tg-bar-icon hover:text-tg-ink">
-                            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"></path></svg>
+                            <svg class="rtl-flip w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"></path></svg>
                         </button>
                         <div class="min-w-0 flex-1">
                             <h2 id="changes-feed-title" ref="changesTitle" tabindex="-1" class="chat-header-title truncate focus:outline-none">{{ t('What changed') }}</h2>
@@ -7971,7 +7999,7 @@
                             <!-- Back Button (mobile only) -->
                             <button type="button" :aria-label="t('Back')" @click="closeChatFromHeader()"
                                 class="tap-target md:hidden p-2 -ml-2 text-tg-bar-icon hover:text-tg-ink">
-                                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <svg class="w-6 h-6 rtl-flip" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                                         d="M15 19l-7-7 7-7"></path>
                                 </svg>
@@ -8270,7 +8298,7 @@
                     <div v-if="showPinnedOnly"
                         class="chat-header bg-tg-header border-b border-tg-border flex items-center gap-2">
                         <button type="button" @click="closePinnedView" :aria-label="t('Back to the chat')" class="tg-icon-btn -ml-2">
-                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                            <svg class="rtl-flip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
                         </button>
                         <h2 class="chat-header-title truncate flex-1">{{ plural(pinnedMessages.length, '{count} pinned message', '{count} pinned messages') }}</h2>
                     </div>
@@ -8285,7 +8313,7 @@
                         <div class="chat-header md:!px-2 bg-tg-header border-b border-tg-border flex items-center shrink-0">
                             <div class="flex items-center gap-3 w-full max-w-[760px] mx-auto">
                                 <button type="button" @click="showMediaGallery = false" :aria-label="t('Back to the chat')" class="tg-icon-btn -ml-2">
-                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                                    <svg class="rtl-flip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
                                 </button>
                                 <h3 class="chat-header-title">{{ t('Shared Media') }}</h3>
                             </div>
@@ -9669,7 +9697,7 @@
                     <button ref="infoPanelCloseBtn" type="button" @click="closeInfoPanel"
                         class="tg-icon-btn -ml-2" :aria-label="t('Close chat information')" :title="t('Close')">
                         <!-- A back arrow where the panel is a page (phones), a cross where it is a column -->
-                        <svg class="md:hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                        <svg class="rtl-flip md:hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
                         <svg class="hidden md:block" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
                     </button>
                     <h2 class="chat-header-title flex-1 text-tg-ink truncate">{{ infoPanelTitle }}</h2>
@@ -9721,7 +9749,7 @@
                         <div v-if="selectedChat.description" class="tg-fact !items-start">
                             <svg class="info-fact-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
                             <div class="tg-fact-text">
-                                <span class="tg-fact-value whitespace-pre-wrap" :class="descriptionExpanded ? '' : 'line-clamp-4'">{{ selectedChat.description }}</span>
+                                <span dir="auto" class="tg-fact-value whitespace-pre-wrap" :class="descriptionExpanded ? '' : 'line-clamp-4'">{{ selectedChat.description }}</span>
                                 <button v-if="descriptionIsLong && !descriptionExpanded" type="button" @click="descriptionExpanded = true"
                                     class="hit-40 text-[15px] text-tg-accent-soft hover:underline">{{ t('Show more') }}</button>
                                 <span class="tg-fact-label">{{ selectedChat.type === 'private' ? t('Bio') : t('Description') }}</span>
@@ -9731,14 +9759,14 @@
                             <svg class="info-fact-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></svg>
                             <div class="tg-fact-text">
                                 <button type="button" @click="copyText('@' + selectedChat.username, t('Username copied'))"
-                                    class="tg-fact-value hit-40 text-left break-all text-tg-accent-soft hover:underline" :title="t('Copy username')">@{{ selectedChat.username }}</button>
+                                    class="tg-fact-value hit-40 text-start break-all text-tg-accent-soft hover:underline" :title="t('Copy username')"><bdi dir="ltr">@{{ selectedChat.username }}</bdi></button>
                                 <span class="tg-fact-label">{{ t('Username') }}</span>
                             </div>
                         </div>
                         <div class="tg-fact">
                             <svg class="info-fact-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9h16"/><path d="M4 15h16"/><path d="M10 3 8 21"/><path d="m16 3-2 18"/></svg>
                             <div class="tg-fact-text">
-                                <span class="tg-fact-value info-id">{{ selectedChat.id }}</span>
+                                <span class="tg-fact-value info-id"><bdi dir="ltr">{{ selectedChat.id }}</bdi></span>
                                 <span class="tg-fact-label">{{ t('Telegram ID') }}</span>
                             </div>
                             <button type="button" @click="copyText(String(selectedChat.id), t('Telegram ID copied'))"
@@ -10205,7 +10233,7 @@
                     </div>
                     <div class="tg-fact">
                         <div class="tg-fact-text">
-                            <span class="tg-fact-value tabular-nums">{{ senderInfoMessage.sender_id ?? t('Unknown') }}</span>
+                            <span class="tg-fact-value tabular-nums"><bdi dir="ltr">{{ senderInfoMessage.sender_id ?? t('Unknown') }}</bdi></span>
                             <span class="tg-fact-label">{{ t('Telegram ID') }}</span>
                         </div>
                         <button v-if="senderInfoMessage.sender_id != null" type="button" class="tg-icon-btn -mr-2"
@@ -10400,7 +10428,7 @@
                 <!-- Header -->
                 <div class="flex items-center gap-2 px-3 pt-3 md:px-5 md:pt-4 shrink-0">
                     <button type="button" @click="showAdminPanel = false" class="tg-icon-btn md:hidden" :aria-label="t('Back')">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                        <svg class="rtl-flip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
                     </button>
                     <h2 id="admin-title" ref="adminHeading" tabindex="-1" class="tg-dialog-title focus:outline-none">{{ t('Admin settings') }}</h2>
                     <button type="button" @click="showAdminPanel = false" class="tg-icon-btn hidden md:inline-flex -mr-2" :aria-label="t('Close admin settings')" :title="t('Close')">
@@ -11082,12 +11110,15 @@
                         localStorage.setItem(PANE_LIMITS[pane].key, String(paneWidthRef(pane).value))
                     } catch (e) { /* storage blocked: keep the width for this page only */ }
                 }
+                const isRtlLayout = () => document.documentElement?.dir === 'rtl'
                 const startPaneResize = (pane, event) => {
                     if (event.button !== 0) return
                     event.preventDefault()
                     const startX = event.clientX
                     const startWidth = paneWidthRef(pane).value
-                    const direction = pane === 'info' ? -1 : 1  // the info panel grows to the left
+                    // The info panel grows toward the messages pane, the chat list away from it;
+                    // in a right-to-left layout both sides are mirrored.
+                    const direction = (pane === 'info' ? -1 : 1) * (isRtlLayout() ? -1 : 1)
                     document.body.classList.add('pane-resizing')
                     const onMove = (moveEvent) => setPaneWidth(pane, startWidth + direction * (moveEvent.clientX - startX))
                     const stop = () => {
@@ -11105,7 +11136,8 @@
                     const step = event.key === 'ArrowRight' ? 16 : event.key === 'ArrowLeft' ? -16 : 0
                     if (!step) return
                     event.preventDefault()
-                    setPaneWidth(pane, paneWidthRef(pane).value + (pane === 'info' ? -step : step))
+                    const outward = (pane === 'info' ? -step : step) * (isRtlLayout() ? -1 : 1)
+                    setPaneWidth(pane, paneWidthRef(pane).value + outward)
                     persistPaneWidth(pane)
                 }
 

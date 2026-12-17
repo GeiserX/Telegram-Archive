@@ -51,7 +51,7 @@ def test_time_and_number_strings_have_translatable_fallbacks() -> None:
 def test_only_reviewed_dictionaries_ship() -> None:
     languages = json.loads(LANGUAGES.read_text(encoding="utf-8"))
     codes = {row["code"] for row in languages}
-    assert codes == {"es", "zh-hans", "zh-hant"}
+    assert codes == {"ar", "es", "zh-hans", "zh-hant"}
     files = {path.stem for path in I18N_ROOT.glob("*.json")} - {"en", "languages"}
     assert files == codes, f"extra={sorted(files - codes)} missing={sorted(codes - files)}"
 
@@ -76,6 +76,10 @@ def test_dictionaries_use_known_keys_and_matching_placeholders() -> None:
         data = json.loads((I18N_ROOT / f"{code}.json").read_text(encoding="utf-8"))
         unknown = sorted(set(data) - set(en))
         assert not unknown, f"{code}: unknown keys {unknown[:5]}"
+        # Every shipped dictionary is complete: English filling a gap at
+        # runtime is a safety net, not a way to ship a partial language.
+        missing = sorted(set(en) - set(data))
+        assert not missing, f"{code}: missing keys {missing[:5]}"
         for key, value in data.items():
             assert isinstance(value, str) and value.strip(), f"{code}: empty {key!r}"
             assert sorted(PLACEHOLDER.findall(value)) == sorted(PLACEHOLDER.findall(key)), (
@@ -198,7 +202,7 @@ def test_locale_aliases_cover_chinese_regions() -> None:
         """
 "use strict";
 const assert = require("node:assert/strict");
-const available = new Set(['en', 'es', 'zh-hans', 'zh-hant']);
+const available = new Set(['en', 'ar', 'es', 'zh-hans', 'zh-hant']);
 """
         + _extract_const_arrow_function(html, "resolveLocaleCode", asynchronous=False)
         + """
@@ -210,6 +214,7 @@ assert.equal(resolveLocaleCode('zh-HK', available), 'zh-hant');
 assert.equal(resolveLocaleCode('zh-Hant-TW', available), 'zh-hant');
 assert.equal(resolveLocaleCode('zh-Hans-CN', available), 'zh-hans');
 assert.equal(resolveLocaleCode('es-MX', available), 'es');
+assert.equal(resolveLocaleCode('ar-SA', available), 'ar');
 assert.equal(resolveLocaleCode('en-US', available), 'en');
 assert.equal(resolveLocaleCode('fr-FR', available), null);
 """
@@ -406,7 +411,7 @@ def test_transcription_nudge_is_one_sentence_in_every_language() -> None:
 
     html = INDEX_HTML.read_text(encoding="utf-8")
     key = "Voice messages can be transcribed automatically. Point {setting} at an {link} server."
-    for code in ("en", "es", "zh-hans", "zh-hant"):
+    for code in ("en", "ar", "es", "zh-hans", "zh-hant"):
         data = json.loads((I18N_ROOT / f"{code}.json").read_text(encoding="utf-8"))
         assert "Voice messages can be transcribed automatically. Point" not in data, code
         assert "{setting}" in data[key] and "{link}" in data[key], code
@@ -706,7 +711,7 @@ def test_tools_page_text_is_translated_and_links_stay_exact() -> None:
     assert "unraid.net/pricing?via=b4de8c" in page
 
     en = json.loads(EN.read_text(encoding="utf-8"))
-    for code in ("es", "zh-hans", "zh-hant"):
+    for code in ("ar", "es", "zh-hans", "zh-hant"):
         data = json.loads((I18N_ROOT / f"{code}.json").read_text(encoding="utf-8"))
         for key in keys:
             assert key in en, key
@@ -715,3 +720,66 @@ def test_tools_page_text_is_translated_and_links_stay_exact() -> None:
     es = json.loads(ES.read_text(encoding="utf-8"))
     assert es["Tools & discounts"] == "Herramientas y descuentos"
     assert es["Useful tools"] == "Herramientas útiles"
+
+
+def test_arabic_corrections() -> None:
+    ar = json.loads((I18N_ROOT / "ar.json").read_text(encoding="utf-8"))
+    # Revoking a token is not cancelling a dialog: the confirm must not read
+    # like "Cancel {name}?".
+    for key in ("Revoke", "Revoke share token", "Revoke {name}", "Revoked"):
+        assert ar[key] != ar["Cancel"] and ar["Cancel"] not in ar[key], key
+    assert ar["Revoke"] == "إبطال"
+    assert ar["Revoke {name}? The link stops working; the token stays in the list."].startswith("إبطال {name}؟")
+    assert ar["Revoked"] == "مُبطَل"
+    # An adjective after a proper name takes the article.
+    assert ar["Telegram Night"] == "تيليجرام الليلي"
+    assert ar["Telegram Day"] == "تيليجرام النهاري"
+
+
+def test_rtl_keeps_archived_facts_in_order_and_mirrors_direction() -> None:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    # Ids and usernames are left-to-right facts: in an RTL page an unisolated
+    # "-1001900000001" shows its minus sign at the end and "@name" as "name@".
+    assert '<bdi dir="ltr">{{ selectedChat.id }}</bdi>' in html
+    assert '<bdi dir="ltr">@{{ selectedChat.username }}</bdi>' in html
+    assert "<bdi dir=\"ltr\">{{ senderInfoMessage.sender_id ?? t('Unknown') }}</bdi>" in html
+    assert re.search(r'<span dir="auto" class="tg-fact-value[^"]*"[^>]*>\{\{ selectedChat\.description \}\}', html)
+    # Bubble tails follow the mirrored rows, so each tail stays on its sender's side.
+    assert (
+        'html[dir="rtl"] .message-bubble {\n            border-radius: var(--r-tr) var(--r-tl) var(--r-bl) var(--r-br);'
+        in html
+    )
+    incoming = {"left: auto", "right: -8.5px", "transform: scaleX(-1)"}
+    outgoing = {"right: auto", "left: -8.5px", "transform: scaleX(-1)"}
+    for selector, declarations in (
+        ('html[dir="rtl"] .message-row.run-end > .message-bubble.bubble-in::after', incoming),
+        ('html[dir="rtl"] .change-row > .change-bubble::after', incoming),
+        ('html[dir="rtl"] .message-row.run-end > .message-bubble.bubble-out::after', outgoing),
+        ('html[dir="rtl"] .change-row {', {"padding-left: 0", "padding-right: 9px"}),
+        # A picture at the top of a bubble takes the bubble's swapped corners.
+        (
+            'html[dir="rtl"] .message-bubble:not(.bubble-media-only) .media-block.is-edge:first-child {',
+            {"border-radius: var(--r-tr) var(--r-tl) 0 0"},
+        ),
+        # Back arrows and the Archived Chats chevron point the other way.
+        ('html[dir="rtl"] .rtl-flip {', {"transform: scaleX(-1)"}),
+    ):
+        start = html.index(selector)
+        body = html[html.index("{", start) + 1 : html.index("}", start)]
+        assert {line.strip() for line in body.split(";") if line.strip()} == declarations, selector
+    assert 'class="tg-fact-value hit-40 text-start break-all' in html, "the username aligns to the start edge"
+    for handler in (
+        "closeChatFromHeader()",
+        "closeChangesFeed()",
+        "navigateBackToChats()",
+        "navigateBack()",
+        "closePinnedView",
+        "showMediaGallery = false",
+        "closeInfoPanel",
+        "showAdminPanel = false",
+    ):
+        start = html.index(f'@click="{handler}"')
+        svg = html[start : html.index("</svg>", start)]
+        assert re.search(r'<svg class="[^"]*\brtl-flip\b', svg), handler
+    archived = html.index("{{ t('Archived Chats') }}</h3>")
+    assert "rtl-flip" in html[archived : html.index("</svg>", archived)]
