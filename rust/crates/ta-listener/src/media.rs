@@ -139,12 +139,14 @@ impl Attachment {
             if fs::symlink_metadata(&path).await.is_ok() {
                 let found = path.clone();
                 let (repair, file) = tokio::task::spawn_blocking(move || {
-                    (short(&found, expected), inspect(found, expected))
+                    let repair = short(&found, expected) || dangling(&found);
+                    (repair, inspect(found, expected))
                 })
                 .await
                 .ok()?;
                 // The shared publisher below extends a short file, also one
-                // behind a shared link, or keeps the download beside it.
+                // behind a shared link, or keeps the download beside it. It
+                // restores the target of a dangling link under its name.
                 if !repair {
                     return file;
                 }
@@ -155,6 +157,10 @@ impl Attachment {
             let account_id = i64::from(listener.account_id());
             let name = self.name.clone();
             let deduplicate = listener.config.base.deduplicate_media;
+            // Reuse a shared file with the same bytes that this account
+            // already archived. The publisher asks from a blocking thread.
+            let db = listener.db.clone();
+            let runtime = tokio::runtime::Handle::current();
             let temp = tempfile::tempdir_in(&dir).ok()?;
             let stage = temp.path().join("incoming");
             if let Some(tg) = listener.telegram {
@@ -187,7 +193,14 @@ impl Attachment {
                         std::fs::rename(stage, to)?;
                         Ok(None)
                     },
-                    |_, _| None,
+                    |account, digest| {
+                        runtime
+                            .block_on(ta_media_db::find_media_by_content_hash(
+                                &db, account, digest,
+                            ))
+                            .ok()
+                            .flatten()
+                    },
                 )
                 .ok()?
                 else {
@@ -205,7 +218,9 @@ impl Attachment {
 }
 
 // The backup writer publishes a relative link into the shared store.
-// Resolve only a valid link to its regular file.
+// Resolve only a valid link to its regular file. A shared entry that is
+// itself a link inside the store, as shared migration keeps them, gives
+// its regular file too.
 fn target(path: &Path) -> Option<PathBuf> {
     if !path.symlink_metadata().ok()?.is_symlink() {
         return Some(path.to_owned());
@@ -214,7 +229,58 @@ fn target(path: &Path) -> Option<PathBuf> {
     if !shared.symlink_metadata().ok()?.is_dir() {
         return None;
     }
-    ta_media::layout::shared_link_target(path, &shared)
+    let entry = ta_media::layout::shared_link_target(path, &shared)?;
+    match entry.canonicalize() {
+        Ok(real) => real
+            .starts_with(shared.canonicalize().ok()?)
+            .then_some(real),
+        // A missing target stays as it is: the download below restores it.
+        Err(_) => Some(entry),
+    }
+}
+
+// A chat link into _shared whose target is gone, as 9.x restores it
+// (message_utils.py:741-743). The target's folders are made, _shared
+// included, so the publisher can restore the target under its own name.
+// A present target is never one.
+fn dangling(path: &Path) -> bool {
+    let Ok(link) = std::fs::read_link(path) else {
+        return false;
+    };
+    if !path
+        .metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+    let Some(chat) = path.parent() else {
+        return false;
+    };
+    let Some(root) = chat.parent() else {
+        return false;
+    };
+    let shared = root.join(ta_media::layout::SHARED);
+    if std::fs::create_dir_all(&shared).is_err() {
+        return false;
+    }
+    let Ok(shared) = shared.canonicalize() else {
+        return false;
+    };
+    let target = chat.join(link);
+    let Some(folder) = target.parent() else {
+        return false;
+    };
+    if folder.canonicalize().is_ok_and(|f| f == shared) {
+        return true;
+    }
+    // Otherwise only a two-digit bucket right under _shared.
+    let bucket = folder.file_name().and_then(|b| b.to_str());
+    bucket.is_some_and(|b| b.len() == 2 && b.bytes().all(|c| c.is_ascii_hexdigit()))
+        && folder
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .is_some_and(|p| p == shared)
+        && std::fs::create_dir_all(folder).is_ok()
 }
 
 fn short(path: &Path, expected: u64) -> bool {
@@ -231,7 +297,19 @@ fn inspect(path: PathBuf, expected: u64) -> Option<File> {
         return None;
     }
     let mut hash = Sha256::new();
-    let bytes = std::io::copy(&mut std::fs::File::open(&target).ok()?, &mut hash).ok()?;
+    let mut file = std::fs::File::open(&target).ok()?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut bytes = 0;
+    loop {
+        let n = match std::io::Read::read(&mut file, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        hash.update(&buf[..n]);
+        bytes += n as u64;
+    }
     (bytes == expected).then(|| File {
         path: path.to_string_lossy().into_owned(),
         hash: hex::encode(hash.finalize()),

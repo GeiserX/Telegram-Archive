@@ -16,83 +16,129 @@ macro_rules! selector {
     }};
 }
 
-pub(crate) fn parse(pages: &[String]) -> crate::Result<(String, Vec<Value>)> {
-    let mut title = String::from("Unknown");
-    let mut messages = Vec::new();
-    let mut sender = String::new();
-    for page in pages {
+/// Reads Desktop pages one at a time, in page order. Only the chat title
+/// and what the next message inherits carry from one page to the next.
+#[derive(Default)]
+pub(crate) struct Parser {
+    /// The first page header's title. None until a page names the chat.
+    pub title: Option<String>,
+    // Desktop writes a sender (and a forward origin) only when it changes,
+    // so a joined message inherits them from the message before it.
+    sender: String,
+    origin: Option<String>,
+}
+
+impl Parser {
+    /// A missing or unreadable page, or a block the parser cannot read,
+    /// may change the sender or the forward origin. Forget both.
+    pub fn gap(&mut self) {
+        self.sender.clear();
+        self.origin = None;
+    }
+
+    /// The records of one page, and the targets of its pagination links.
+    /// None for a page Desktop did not write: one with neither its header
+    /// nor a message block.
+    pub fn page(&mut self, page: &str) -> Option<(Vec<Value>, Vec<String>)> {
         let doc = Html::parse_document(page);
-        if title == "Unknown"
+        if doc.select(selector!(".page_header")).next().is_none()
+            && doc.select(selector!("div.message")).next().is_none()
+        {
+            return None;
+        }
+        if self.title.is_none()
             && let Some(header) = doc
                 .select(selector!(".page_header .text.bold"))
                 .next()
                 .or_else(|| doc.select(selector!(".page_header .content .text")).next())
         {
-            title = stripped(header);
+            // 9.x keeps looking past a header that reads "Unknown".
+            self.title = Some(stripped(header)).filter(|title| title != "Unknown");
         }
-
+        let links = doc
+            .select(selector!("a.pagination[href]"))
+            .filter_map(|link| link.attr("href").map(str::to_owned))
+            .collect();
+        let mut messages = Vec::new();
         for block in doc.select(selector!("div.message")) {
-            let Some(suffix) = block.attr("id").filter(|id| id.starts_with("message")) else {
-                continue;
-            };
-            // A block the parser cannot read is still a message. Pass it on
-            // without a date, so the importer counts it as rejected and the
-            // sync cursor cannot move past it. A null ID holds the cursor
-            // entirely. Telegram IDs are positive: day separators have
-            // negative IDs and are never messages, with or without a body.
-            let Some(id) = message_id(suffix) else {
-                messages.push(json!({"id": null}));
-                continue;
-            };
-            if id <= 0 {
-                continue;
+            if let Some(message) = self.block(block) {
+                messages.push(message);
             }
-            let Some(body) = block.select(selector!(".body")).next() else {
-                messages.push(json!({"id": id}));
-                continue;
-            };
-            let service = has_class(block, "service");
-            let mut date = body.select(selector!(".date")).next();
-            if service && date.is_none() {
-                date = block.select(selector!(".date")).next();
-            }
-            let date = date.and_then(|el| html_date(el.attr("title")?));
-            if service {
-                messages.push(json!({
-                    "id": id, "type": "service", "date": date,
-                    "text": text_content(body, Some(" ")), "action": "custom_action",
-                }));
-                continue;
-            }
-
-            // Both joined and ordinary messages inherit across pages and service rows.
-            if let Some(name) = direct_div(body, "from_name") {
-                sender = stripped(name);
-                if let Some(pos) = sender.find(" via @").filter(|&pos| pos > 0) {
-                    sender.truncate(sender[..pos].trim_end().len());
-                }
-            }
-            let text = direct_div(body, "text")
-                .map(|el| text_content(el, None))
-                .unwrap_or_default();
-            let reply = body
-                .select(selector!(".reply_to"))
-                .next()
-                .and_then(reply_id);
-            let forwarded = body
-                .select(selector!(".forwarded"))
-                .next()
-                .and_then(|el| el.select(selector!(".from_name")).next())
-                .map(stripped);
-            let mut message = json!({
-                "id": id, "type": "message", "date": date, "from": sender, "text": text,
-                "reply_to_message_id": reply, "forwarded_from": forwarded,
-            });
-            add_media(body, &mut message);
-            messages.push(message);
         }
+        Some((messages, links))
     }
-    Ok((title, messages))
+
+    fn block(&mut self, block: ElementRef<'_>) -> Option<Value> {
+        let service = has_class(block, "service");
+        // A block the parser cannot read is still a message. Pass it on
+        // without a date, so the importer counts it as rejected and the
+        // sync cursor cannot move past it. A null ID holds the cursor
+        // entirely. Telegram IDs are positive: day separators have
+        // negative IDs (or, in old exports, none) and are never messages.
+        let Some(suffix) = block.attr("id").filter(|id| id.starts_with("message")) else {
+            if has_class(block, "default") && !service {
+                self.gap();
+                return Some(json!({"id": null}));
+            }
+            return None;
+        };
+        let Some(id) = message_id(suffix) else {
+            self.gap();
+            return Some(json!({"id": null}));
+        };
+        if id <= 0 {
+            return None;
+        }
+        let Some(body) = block.select(selector!(".body")).next() else {
+            self.gap();
+            return Some(json!({"id": id}));
+        };
+        // A regular message's date is a direct child of .body. A forward's
+        // own date sits deeper, in its origin line, and is not this date.
+        let date = if service {
+            body.select(selector!(".date"))
+                .next()
+                .or_else(|| block.select(selector!(".date")).next())
+        } else {
+            direct_div(body, "date")
+        };
+        let date = date.and_then(|el| html_date(el.attr("title")?));
+        if service {
+            return Some(json!({
+                "id": id, "type": "service", "date": date,
+                "text": text_content(body, Some(" ")), "action": "custom_action",
+            }));
+        }
+
+        // Both joined and ordinary messages inherit across pages and service rows.
+        if let Some(name) = direct_div(body, "from_name") {
+            self.sender = name_line(name);
+        }
+        // Desktop puts a forward's origin, reply, media and text inside
+        // .forwarded.body, after a separate .forwarded.userpic_wrap.
+        let inner = body.child_elements().find(|el| {
+            el.value().name() == "div" && has_class(*el, "forwarded") && has_class(*el, "body")
+        });
+        let text = direct_div(body, "text")
+            .or_else(|| inner.and_then(|el| direct_div(el, "text")))
+            .map(|el| text_content(el, None))
+            .unwrap_or_default();
+        let reply = body
+            .select(selector!(".reply_to"))
+            .next()
+            .and_then(reply_id);
+        // A joined forward from the same origin repeats no name line.
+        self.origin = inner.and_then(|el| match direct_div(el, "from_name") {
+            Some(name) => Some(name_line(name)),
+            None => self.origin.take(),
+        });
+        let mut message = json!({
+            "id": id, "type": "message", "date": date, "from": self.sender, "text": text,
+            "reply_to_message_id": reply, "forwarded_from": self.origin,
+        });
+        add_media(body, &mut message);
+        Some(message)
+    }
 }
 
 fn message_id(id: &str) -> Option<i64> {
@@ -120,6 +166,37 @@ fn direct_div<'a>(body: ElementRef<'a>, class: &str) -> Option<ElementRef<'a>> {
 
 fn stripped(el: ElementRef<'_>) -> String {
     text_content(el, Some(""))
+}
+
+/// A sender or forward origin line, without the forward's nested date
+/// and without Desktop's " via @bot" suffix.
+fn name_line(el: ElementRef<'_>) -> String {
+    let mut name = String::new();
+    for node in el.descendants() {
+        let Some(text) = node.value().as_text() else {
+            continue;
+        };
+        let hidden = node
+            .ancestors()
+            .map_while(ElementRef::wrap)
+            .take_while(|parent| parent.id() != el.id())
+            .any(|parent| {
+                has_class(parent, "date")
+                    || matches!(parent.value().name(), "script" | "style" | "template")
+            });
+        if hidden {
+            continue;
+        }
+        // Desktop appends " via @bot" right after the name.
+        match text.find(" via @") {
+            Some(pos) if pos > 0 || !name.is_empty() => {
+                name.push_str(text[..pos].trim());
+                break;
+            }
+            _ => name.push_str(text.trim()),
+        }
+    }
+    name
 }
 
 /// BeautifulSoup strips each text node separately for labels and service text.
@@ -214,6 +291,7 @@ fn folder_type(href: &str) -> &'static str {
         Some("voice_messages") => "voice_message",
         Some("round_video_messages") => "video_message",
         Some("stickers") => "sticker",
+        Some("animations") => "animation",
         _ => "",
     }
 }
@@ -245,7 +323,14 @@ fn add_media(body: ElementRef<'_>, message: &mut Value) {
     let Some(wrap) = body.select(selector!(".media_wrap")).next() else {
         return;
     };
+    if let Some(poll) = wrap.select(selector!(".media_poll")).next() {
+        message["poll"] = poll_fields(poll);
+        return;
+    }
     let media = wrap.select(selector!(".media")).next();
+    if media.is_some_and(|el| add_card(el, message)) {
+        return;
+    }
     // Desktop 5 puts the link on the .media element itself. Older layouts
     // nest it, and a bare wrap holds only the link.
     let Some(href) = media.and_then(media_href).or_else(|| {
@@ -259,21 +344,36 @@ fn add_media(body: ElementRef<'_>, message: &mut Value) {
     };
 
     let inferred = folder_type(href);
-    // Desktop marks a round video, and an animation it could not preview,
-    // with the generic video class. The folder or the title tells them apart.
-    let animation = || {
-        media
-            .and_then(|el| el.select(selector!(".title")).next())
-            .is_some_and(|title| stripped(title) == "Animation")
-    };
-    let kind = match media.and_then(media_type) {
-        Some("video_file") if inferred == "video_message" => Some("video_message"),
-        Some("video_file") if animation() => Some("animation"),
-        kind => kind,
+    // A preview layout has no .media element. Its link's class names the
+    // kind: pushAnimatedMedia, pushVideoFileMedia and pushStickerMedia.
+    let preview = media.is_none().then(|| {
+        wrap.select(selector!(
+            "a.animated_wrap, a.video_file_wrap, a.sticker_wrap"
+        ))
+        .next()
+    });
+    // Desktop's generic fallback reuses the photo and video classes for
+    // stickers, round videos and animations. The title or folder tells.
+    let title = media
+        .and_then(|el| el.select(selector!(".title")).next())
+        .map(stripped);
+    let titled = |name: &str| title.as_deref() == Some(name);
+    let kind = match preview.flatten() {
+        Some(link) if has_class(link, "animated_wrap") => Some("animation"),
+        Some(link) if has_class(link, "sticker_wrap") => Some("sticker"),
+        Some(_) => Some("video_file"),
+        None => match media.and_then(media_type) {
+            Some("video_file") if inferred == "video_message" || titled("Video message") => {
+                Some("video_message")
+            }
+            Some("video_file") if titled("Animation") => Some("animation"),
+            Some("photo") if inferred == "sticker" || titled("Sticker") => Some("sticker"),
+            kind => kind,
+        },
     };
     // A generic .media under photos/ remains a file. Only a bare link
     // can select the photo field from the folder alone.
-    if kind == Some("photo") || (media.is_none() && inferred == "photo") {
+    if kind == Some("photo") || (media.is_none() && kind.is_none() && inferred == "photo") {
         message["photo"] = href.into();
     } else {
         message["file"] = href.into();
@@ -284,20 +384,128 @@ fn add_media(body: ElementRef<'_>, message: &mut Value) {
             .into();
         message["media_type"] = kind.unwrap_or(inferred).into();
     }
-    // Desktop 5 writes the duration in the status line. Older layouts use
-    // the description, which Desktop 5 uses for the performer instead.
-    if let Some(seconds) = media.and_then(|el| {
-        [selector!(".status.details"), selector!(".description")]
+    // Desktop 5 writes the duration in the status line, or on a video
+    // preview in .video_duration. Older layouts use the description,
+    // which Desktop 5 uses for the performer instead.
+    let seconds = match media {
+        Some(el) => [selector!(".status.details"), selector!(".description")]
             .into_iter()
-            .find_map(|css| duration(&stripped(el.select(css).next()?)))
-    }) {
+            .find_map(|css| duration(&stripped(el.select(css).next()?))),
+        None => preview
+            .flatten()
+            .and_then(|link| link.select(selector!(".video_duration")).next())
+            .and_then(|el| duration(&stripped(el))),
+    };
+    if let Some(seconds) = seconds {
         message["duration_seconds"] = seconds.into();
     }
+}
+
+/// Desktop's cards without an attachment, in the JSON export's fields.
+/// A contact's vCard is not an attachment there either.
+fn add_card(media: ElementRef<'_>, message: &mut Value) -> bool {
+    let field = |css: &Selector| media.select(css).next().map(stripped).unwrap_or_default();
+    if has_class(media, "media_contact") {
+        let phone = field(selector!(".status"));
+        let phone = phone.strip_suffix(" - vCard").unwrap_or(&phone);
+        // Desktop joins the first and last name with a space.
+        message["contact_information"] = json!({
+            "first_name": field(selector!(".title")), "last_name": "", "phone_number": phone,
+        });
+    } else if has_class(media, "media_location") || has_class(media, "media_live_location") {
+        message["location_information"] = coordinates(&field(selector!(".status")));
+    } else if has_class(media, "media_venue") {
+        message["place_name"] = field(selector!(".title")).into();
+        message["address"] = field(selector!(".description")).into();
+        let query = media
+            .attr("href")
+            .and_then(|href| href.split_once("?q="))
+            .map(|(_, rest)| rest.split('&').next().unwrap_or_default());
+        message["location_information"] = coordinates(query.unwrap_or_default());
+    } else if has_class(media, "media_call") {
+        // The JSON export writes a call as a service message.
+        message["type"] = "service".into();
+        message["action"] = "phone_call".into();
+    } else {
+        return false;
+    }
+    true
+}
+
+fn coordinates(text: &str) -> Value {
+    let mut parts = text.split(',').map(|part| part.trim().parse::<f64>());
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(latitude)), Some(Ok(longitude)), None)
+            if latitude.is_finite() && longitude.is_finite() =>
+        {
+            json!({"latitude": latitude, "longitude": longitude})
+        }
+        _ => json!({}),
+    }
+}
+
+/// pushPoll: the question, "Final results" for a closed poll, one
+/// ".answer" line per option ("- text" and an optional vote count) and
+/// the total.
+fn poll_fields(poll: ElementRef<'_>) -> Value {
+    static VOTES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d+) votes?").unwrap());
+    let votes = |text: &str| -> u64 {
+        VOTES
+            .captures(text)
+            .and_then(|parts| parts[1].parse().ok())
+            .unwrap_or(0)
+    };
+    let question = poll
+        .select(selector!(".question"))
+        .next()
+        .map(stripped)
+        .unwrap_or_default();
+    let closed = direct_div(poll, "details").is_some_and(|el| stripped(el) == "Final results");
+    let answers = poll
+        .select(selector!(".answer"))
+        .map(|answer| {
+            let mut text = String::new();
+            let mut detail = String::new();
+            for child in answer.children() {
+                if let Some(el) = ElementRef::wrap(child) {
+                    if has_class(el, "details") {
+                        detail = stripped(el);
+                        continue;
+                    }
+                    text.push_str(&text_content(el, None));
+                } else if let Some(part) = child.value().as_text() {
+                    text.push_str(part);
+                }
+            }
+            let text = text.trim();
+            json!({
+                "text": text.strip_prefix("- ").unwrap_or(text).trim(),
+                "voters": votes(&detail),
+                "chosen": detail.ends_with(", chosen vote"),
+            })
+        })
+        .collect::<Vec<_>>();
+    let total = poll
+        .select(selector!(".total"))
+        .next()
+        .map_or(0, |el| votes(&stripped(el)));
+    json!({"question": question, "closed": closed, "total_voters": total, "answers": answers})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(pages: &[String]) -> crate::Result<(String, Vec<Value>)> {
+        let mut parser = Parser::default();
+        let mut rows = Vec::new();
+        for page in pages {
+            if let Some((records, _)) = parser.page(page) {
+                rows.extend(records);
+            }
+        }
+        Ok((parser.title.unwrap_or_else(|| "Unknown".into()), rows))
+    }
 
     fn one(body: &str) -> Value {
         let page = format!(
@@ -354,7 +562,7 @@ mod tests {
         assert_eq!(
             rows[0],
             json!({
-                "id": 8, "type": "message", "date": null, "from": "", "text": "",
+                "id": 8, "type": "message", "date": null, "from": "", "text": "Quoted",
                 "reply_to_message_id": null, "forwarded_from": "Source",
             })
         );

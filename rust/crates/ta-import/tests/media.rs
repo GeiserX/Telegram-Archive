@@ -400,6 +400,34 @@ fn unclaimed_truncated_copy_is_recovered_without_overwriting_the_old_path() {
 }
 
 #[test]
+fn a_missing_recovered_copy_is_restored_at_its_recorded_path() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let media = root.join("media");
+    write(root, vec![row(1)]);
+    let path = media.join("4/import_4_1_item.bin");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"te").unwrap();
+    let mut db = MemoryStore::default();
+    import(&mut db, root, &media, &Options::default()).unwrap();
+    let file = lookup(&mut db, key(), "1_video").unwrap().unwrap();
+    let recovered = media.join(&file.file_path);
+    assert_ne!(path, recovered);
+    fs::remove_file(&recovered).unwrap();
+
+    let merge = Options {
+        merge: true,
+        ..Default::default()
+    };
+    import(&mut db, root, &media, &merge).unwrap();
+    assert_eq!(fs::read(&recovered).unwrap(), b"test");
+    assert_eq!(fs::read(&path).unwrap(), b"te");
+    let restored = lookup(&mut db, key(), "1_video").unwrap().unwrap();
+    assert_eq!(restored.file_path, file.file_path);
+    assert!(restored.downloaded);
+}
+
+#[test]
 fn recovery_name_differs_when_the_stem_is_truncated() {
     // The original name already starts like a recovery name, so cutting
     // the stem to the byte budget must not give the original name back.

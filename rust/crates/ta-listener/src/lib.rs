@@ -16,7 +16,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use indexmap::IndexMap;
 use reactions::{Pending, Snapshot};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 use ta_backup::{Archive, Client, Update, User};
 use ta_config::{AccountScopedConfig, ChatKind, DeletionMode, Ids};
 use ta_db::Database;
@@ -28,6 +28,18 @@ use wire::{Message, Peers, marked};
 pub use delivery::DisabledDelivery;
 pub use driver::Source;
 pub use ta_notify::realtime::RealtimeConfig;
+
+/// Asks a running listener to reload the archived chats it follows, between
+/// envelopes, without a reconnect. The mass-deletion windows are kept. A
+/// request made while an envelope is applied waits for the next one.
+#[derive(Clone)]
+pub struct ScopeReload(Arc<tokio::sync::Notify>);
+
+impl ScopeReload {
+    pub fn request(&self) {
+        self.0.notify_one();
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -94,6 +106,7 @@ pub struct Listener<'a> {
     stats: Stats,
     delivery: Option<delivery::Delivery>,
     notify: Option<tokio::sync::broadcast::Sender<Value>>,
+    scope: Arc<tokio::sync::Notify>,
     // The envelope the source still holds after a failure, and its receipt time.
     receipt: Option<(u64, NaiveDateTime)>,
     // The media rows the current envelope replaced. Only these retry a
@@ -122,7 +135,8 @@ impl<'a> Listener<'a> {
             index,
             &config.account.label,
         )
-        .await?;
+        .await?
+        .deduplicate_media(config.base.deduplicate_media);
         let mut this = Self {
             config,
             archive,
@@ -136,6 +150,7 @@ impl<'a> Listener<'a> {
             stats: Stats::default(),
             delivery: None,
             notify: None,
+            scope: Arc::default(),
             receipt: None,
             replacing: HashSet::new(),
             standalone: None,
@@ -148,6 +163,11 @@ impl<'a> Listener<'a> {
     }
     pub fn stats(&self) -> &Stats {
         &self.stats
+    }
+
+    /// A handle that applies a scope change to this listener while it runs.
+    pub fn scope_reload(&self) -> ScopeReload {
+        ScopeReload(self.scope.clone())
     }
 
     /// Best-effort viewer events. Subscribers must enforce their own grants.
@@ -466,12 +486,14 @@ impl<'a> Listener<'a> {
                 self.emit(NotificationType::Edit, chat, data).await;
                 if self.wants(Hook::MessageEdited, chat) {
                     prior.media_type = kind.or_else(|| msg.metadata_kind()).map(str::to_owned);
+                    // 9.x sends Telegram's edit time with its UTC offset.
+                    let date = msg.edit_date().map(|d| d.format("%FT%T+00:00").to_string());
                     self.webhook(
                         Hook::MessageEdited,
                         chat,
                         id,
                         prior,
-                        row["edit_date"].as_str(),
+                        date.as_deref(),
                         new_text,
                     )
                     .await;

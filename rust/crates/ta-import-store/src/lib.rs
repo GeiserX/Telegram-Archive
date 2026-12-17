@@ -292,11 +292,19 @@ impl Storage for ImportStore {
     }
 
     fn publish_media(&mut self, key: ChatKey, row: Media) -> Result<bool> {
-        self.write(async |tx| media::publish(tx, key, &row, media::Write::Replacement).await)
+        self.write(async |tx| media::publish(tx, key, &row, media::Write::Replacement, None).await)
     }
 
     fn refresh_media(&mut self, key: ChatKey, row: Media) -> Result<bool> {
-        self.write(async |tx| media::publish(tx, key, &row, media::Write::Metadata).await)
+        self.write(async |tx| {
+            media::publish(tx, key, &row, media::Write::Metadata, Some(&row)).await
+        })
+    }
+
+    fn replace_media(&mut self, key: ChatKey, seen: &Media, row: Media) -> Result<bool> {
+        self.write(async |tx| {
+            media::publish(tx, key, &row, media::Write::Replacement, Some(seen)).await
+        })
     }
 
     fn advance_sync(&mut self, key: ChatKey, last_message_id: i64) -> Result<()> {

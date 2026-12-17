@@ -16,17 +16,32 @@ type Row = (
     Option<i32>,
     i32,
     Option<NaiveDateTime>,
+    Option<String>,
 );
 
 pub(super) async fn load(tx: &mut Tx, key: ChatKey, message_id: i64) -> Sql<Vec<Media>> {
     let found: Vec<Row> = rows!(tx, fetch_all,
-        "SELECT id,type,file_name,file_path,file_size,mime_type,width,height,duration,downloaded,download_date
+        "SELECT id,type,file_name,file_path,file_size,mime_type,width,height,duration,downloaded,download_date,
+            content_hash
          FROM media WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 ORDER BY downloaded DESC,id",
          checked::<_, i32>(key.account_id)?, key.chat_id, message_id);
     found
         .into_iter()
         .map(
-            |(id, kind, name, path, size, mime_type, width, height, duration, downloaded, date)| {
+            |(
+                id,
+                kind,
+                name,
+                path,
+                size,
+                mime_type,
+                width,
+                height,
+                duration,
+                downloaded,
+                date,
+                hash,
+            )| {
                 Ok(Media {
                     id,
                     message_id,
@@ -40,13 +55,22 @@ pub(super) async fn load(tx: &mut Tx, key: ChatKey, message_id: i64) -> Sql<Vec<
                     duration: duration.map(checked).transpose()?,
                     downloaded: downloaded != 0,
                     download_date: date.map(civil).transpose()?,
+                    content_hash: hash,
                 })
             },
         )
         .collect()
 }
 
-pub(super) async fn publish(tx: &mut Tx, key: ChatKey, row: &Media, mode: Write) -> Sql<bool> {
+/// `seen` is the row as the import read it, for a refresh or for new bytes
+/// over a file that was reusable then. It must still be the archived row.
+pub(super) async fn publish(
+    tx: &mut Tx,
+    key: ChatKey,
+    row: &Media,
+    mode: Write,
+    seen: Option<&Media>,
+) -> Sql<bool> {
     let account: i32 = checked(key.account_id)?;
     // SQLite holds BEGIN IMMEDIATE. On PostgreSQL backup's foreign key
     // takes a key-share lock on this message when inserting its media.
@@ -73,15 +97,17 @@ pub(super) async fn publish(tx: &mut Tx, key: ChatKey, row: &Media, mode: Write)
     if occupied {
         return Ok(false);
     }
-    // A refresh writes back the type and path the import verified. Backup
-    // may have changed either since, or a repair may have requeued the file;
-    // keep their values. Lock the row on PostgreSQL, since those updates
-    // need not touch the message lock.
-    if let Write::Metadata = mode {
+    // A refresh writes back the type and path the import verified, and a
+    // replacement writes new bytes there. Backup may have changed either
+    // since, a repair may have requeued or replaced the file (new size or
+    // hash), or cleanup may have removed the row; keep what they wrote.
+    // Lock the row on PostgreSQL, since those updates need not touch the
+    // message lock.
+    if let Some(seen) = seen {
         if let Tx::Pg(t) = tx {
             sqlx::query("SELECT 1 FROM media WHERE account_id=$1 AND id=$2 FOR UPDATE")
                 .bind(account)
-                .bind(&row.id)
+                .bind(&seen.id)
                 .fetch_optional(&mut **t)
                 .await?;
         }
@@ -89,13 +115,17 @@ pub(super) async fn publish(tx: &mut Tx, key: ChatKey, row: &Media, mode: Write)
             tx,
             fetch_optional,
             "SELECT type IS DISTINCT FROM $3 OR file_path IS DISTINCT FROM $4 OR downloaded<>1
+                OR COALESCE(file_size,0)<>$5 OR content_hash IS DISTINCT FROM $6
              FROM media WHERE account_id=$1 AND id=$2",
             account,
-            &row.id,
-            &row.kind,
-            &row.file_path
+            &seen.id,
+            &seen.kind,
+            &seen.file_path,
+            checked::<_, i64>(seen.file_size)?,
+            &seen.content_hash
         );
-        if changed.is_some_and(|(changed,)| changed) {
+        // A row removed since verification stays removed.
+        if changed.is_none_or(|(changed,)| changed) {
             return Ok(false);
         }
     }

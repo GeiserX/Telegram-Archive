@@ -42,12 +42,18 @@ pub enum CaptureError {
     Telegram,
     #[error("Telegram rate limit exceeded, retry after {seconds} seconds")]
     Flood { seconds: u32 },
+    /// 9.14.2's words (telegram_backup.py:1272) and its login page.
+    #[error("{}", ta_backup::SIGN_IN)]
+    Unauthorized,
 }
 
 impl From<ta_telegram::Error> for CaptureError {
     fn from(error: ta_telegram::Error) -> Self {
         match error {
             ta_telegram::Error::Flood { seconds, .. } => Self::Flood { seconds },
+            ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
+                Self::Unauthorized
+            }
             _ => Self::Telegram,
         }
     }
@@ -92,7 +98,8 @@ pub async fn sweep(
         index,
         &config.account.label,
     )
-    .await?;
+    .await?
+    .deduplicate_media(config.base.deduplicate_media);
     let store = Store {
         db,
         account: archive.account_id(),
@@ -154,9 +161,26 @@ pub async fn download_attachment_to(
     config: &ta_config::MediaConfig,
     path: &Path,
 ) -> Result<()> {
-    transport::transfer(&source, peer, message, file, path, config, None)
+    gap_transfer(&source, peer, message, file, config, path).await
+}
+
+async fn gap_transfer(
+    source: &impl Source,
+    peer: PeerRef,
+    message: i64,
+    file: &Attachment,
+    config: &ta_config::MediaConfig,
+    path: &Path,
+) -> Result<()> {
+    transport::transfer(source, peer, message, file, path, config, None)
         .await
-        .map_err(|_| Error::Client)
+        .map_err(|err| match err {
+            // As in the sweep: the session is rejected, so the fill ends.
+            ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
+                Error::Unauthorized
+            }
+            _ => Error::Client,
+        })
 }
 
 struct History {
@@ -265,6 +289,9 @@ impl<'a, S: Source> TelegramClient<'a, S> {
             && let Some(error) = self.failure.take()
         {
             return Err(error);
+        }
+        if let Err(Error::Unauthorized) = result {
+            return Err(CaptureError::Unauthorized);
         }
         result?;
         Ok(())
@@ -678,11 +705,16 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         )
         .await
         .map_err(|err| match err {
-            // An incomplete read keeps the writer's retry budget, as in 9.x.
-            ta_telegram::Error::Short => Error::ShortDownload,
             // A stop ends the sweep before the batch commits, as 9.x
-            // cancels the task.
+            // cancels the task. A short read already used the transport's
+            // attempts, as 9.x retries it in one loop, so it fails here like
+            // any other transfer.
             ta_telegram::Error::Stopped => Error::Interrupted,
+            // An auth failure cannot be fixed by another file attempt. It ends
+            // the sweep before the batch commits.
+            ta_telegram::Error::Unauthorized | ta_telegram::Error::CodeExpired => {
+                Error::Unauthorized
+            }
             err => failed(&mut self.failure, err),
         })?;
         // Count completed transfers only. The writer checks again while hashing.

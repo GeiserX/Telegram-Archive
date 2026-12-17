@@ -116,24 +116,44 @@ pub trait Storage {
     /// Serialize the check and write with backup. False means backup won.
     fn publish_media(&mut self, key: ChatKey, row: Media) -> Result<bool>;
     /// Apply the same publication guard to a verified metadata refresh.
-    /// False also means the row changed type or path, or was requeued,
-    /// after verification.
+    /// False also means the row is gone, changed type or path, was
+    /// requeued, or now records other bytes (size or hash) than the import
+    /// verified.
     /// Durable adapters must also preserve byte-specific columns outside Media.
     fn refresh_media(&mut self, key: ChatKey, mut row: Media) -> Result<bool> {
-        if let Some(old) = self
-            .media_rows(key, row.message_id)?
-            .into_iter()
-            .find(|m| m.id == row.id)
-        {
-            if old.kind != row.kind || old.file_path != row.file_path || !old.downloaded {
-                return Ok(false);
-            }
-            row.mime_type = row.mime_type.or(old.mime_type);
-            row.width = row.width.or(old.width);
-            row.height = row.height.or(old.height);
-            row.duration = row.duration.or(old.duration);
+        let Some(old) = self.unchanged_media(key, &row)? else {
+            return Ok(false);
+        };
+        row.mime_type = row.mime_type.or(old.mime_type);
+        row.width = row.width.or(old.width);
+        row.height = row.height.or(old.height);
+        row.duration = row.duration.or(old.duration);
+        self.publish_media(key, row)
+    }
+    /// Publish new bytes over a row whose file was reusable when read, as
+    /// `seen`. Apply refresh_media's guard to `seen`: false also means the
+    /// row was removed or changed since. The old hash is not kept.
+    fn replace_media(&mut self, key: ChatKey, seen: &Media, row: Media) -> Result<bool> {
+        if self.unchanged_media(key, seen)?.is_none() {
+            return Ok(false);
         }
         self.publish_media(key, row)
+    }
+    #[doc(hidden)]
+    /// The archived row, if it still has the type, path, size and hash of
+    /// `seen` and is downloaded. A row removed since stays removed.
+    fn unchanged_media(&mut self, key: ChatKey, seen: &Media) -> Result<Option<Media>> {
+        Ok(self
+            .media_rows(key, seen.message_id)?
+            .into_iter()
+            .find(|old| {
+                old.id == seen.id
+                    && old.kind == seen.kind
+                    && old.file_path == seen.file_path
+                    && old.downloaded
+                    && old.file_size == seen.file_size
+                    && old.content_hash == seen.content_hash
+            }))
     }
     /// Recount distinct archived messages even when a merge fills a gap
     /// at or below the existing cursor. Never move the cursor backwards.

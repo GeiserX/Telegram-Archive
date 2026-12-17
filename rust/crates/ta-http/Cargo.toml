@@ -1,0 +1,15 @@
+[package]
+name = "ta-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+base64 = "0.23"
+reqwest.workspace = true
+webpki-root-certs = "1"

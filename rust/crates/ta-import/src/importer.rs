@@ -15,6 +15,9 @@ use crate::{
 
 pub const BATCH_SIZE: usize = 500;
 
+/// The name of an HTML chat whose pages have no header, as in 9.x.
+const UNKNOWN: &str = "Unknown";
+
 #[derive(Debug, Clone)]
 pub struct Options {
     pub account_id: i64,
@@ -145,6 +148,8 @@ struct Run<'a, S> {
     resume: Option<Resume>,
     owner: Option<i64>,
     summary: Summary,
+    // A finished chat whose rows were removed is waiting for a later run.
+    deferred: bool,
 }
 
 fn effective_id(meta: &ChatMeta, options: &Options) -> Result<i64> {
@@ -178,11 +183,22 @@ impl<S: Storage> Run<'_, S> {
         {
             // A finished marker survives only for pending attachments. It
             // must not hide a merge or a chat whose rows were removed since.
+            // While another chat holds the one resume permission, a chat
+            // with removed rows waits for the next run: replaying it now
+            // would take that permission away.
             let progress = &resume.progress;
             let replay = progress.finished
-                && (options.merge || progress.started == Some(id) || !self.db.has_messages(key)?);
+                && (options.merge
+                    || progress.started == Some(id)
+                    || (progress.started.is_none() && !self.db.has_messages(key)?));
             if !replay {
                 self.summary.chats_skipped += 1;
+                // A finished chat whose rows were removed waits for the
+                // next run, and so do its attachments: their messages are gone.
+                if progress.finished && !self.db.has_messages(key)? {
+                    self.deferred = true;
+                    return Ok(None);
+                }
                 if options.skip_media || !progress.retry_media.contains_key(&id) {
                     return Ok(None);
                 }
@@ -406,61 +422,50 @@ fn read_page(export: &Path, name: &str) -> Result<String> {
     Ok(io::read_to_string(open_export(export, name)?)?)
 }
 
-/// Read every numbered page in the folder, not only the run before a gap.
-/// A missing or unreadable page may hide messages anywhere in the chat, so
-/// each one adds a warning and a rejected row that holds the sync cursor.
-fn read_html(export: &Path, options: &Options) -> Result<(String, Vec<Value>, Vec<String>)> {
+/// The numbered pages in the folder. Pages are read later, one at a time.
+fn html_pages(export: &Path) -> Result<BTreeSet<u64>> {
+    let entries = match std::fs::read_dir(export) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Error::MissingExport),
+        entries => entries?,
+    };
     let mut numbers = BTreeSet::new();
-    for entry in std::fs::read_dir(export)? {
+    for entry in entries {
         if let Some(number) = entry?.file_name().to_str().and_then(page_number) {
             numbers.insert(number);
         }
     }
-    if numbers.is_empty() {
-        return Err(Error::MissingExport);
-    }
-    if options.chat_id_override.unwrap_or_default() == 0 {
-        return Err(Error::MissingId);
-    }
-
-    let mut pages = Vec::with_capacity(numbers.len());
-    let mut warnings = Vec::new();
-    let mut next = 1;
-    for number in numbers {
-        if number > next {
-            let last = page_name(number - 1);
-            warnings.push(if number - 1 == next {
-                format!("{last} is missing from the export")
-            } else {
-                format!("{} to {last} are missing from the export", page_name(next))
-            });
-        }
-        next = number + 1;
-        let name = page_name(number);
-        match read_page(export, &name) {
-            Ok(page) => pages.push(page),
-            Err(_) => warnings.push(format!("{name} could not be read")),
-        }
-    }
-    if pages.is_empty() {
-        return Err(Error::MissingExport);
-    }
-    let (title, mut messages) = crate::html::parse(&pages)?;
-    messages.extend(warnings.iter().map(|_| serde_json::json!({"id": null})));
-    Ok((title, messages, warnings))
+    Ok(numbers)
 }
 
+/// A page that cannot be read, or that has no content at all. The parser
+/// also refuses a page with neither Desktop's header nor a message block.
+fn readable_page(export: &Path, name: &str) -> Option<String> {
+    read_page(export, name)
+        .ok()
+        .filter(|page| !page.trim().is_empty())
+}
+
+/// Read, parse and apply one page at a time, in page order, including
+/// every page after a gap. A missing or unreadable page may hide messages
+/// anywhere in the chat, so each one adds a warning and a rejected row
+/// that holds the sync cursor, and later messages inherit nothing across it.
 fn import_html(
     db: &mut impl Storage,
     export: &Path,
     root: &Path,
     options: &Options,
 ) -> Result<Summary> {
-    let (name, messages, warnings) = read_html(export, options)?;
-    let meta = ChatMeta {
+    let numbers = html_pages(export)?;
+    if numbers.is_empty() {
+        return Err(Error::MissingExport);
+    }
+    if options.chat_id_override.unwrap_or_default() == 0 {
+        return Err(Error::MissingId);
+    }
+    let mut meta = ChatMeta {
         id: None,
         kind: Some("html_export".into()),
-        name: Some(name),
+        name: None,
     };
     let mut run = Run {
         db,
@@ -470,11 +475,91 @@ fn import_html(
         resume: None,
         owner: None,
         summary: Summary::default(),
+        deferred: false,
     };
-    let mut chat = run.begin(meta.clone())?.ok_or(Error::MissingId)?;
-    for message in messages {
-        run.message(&mut chat, message)?;
+    let mut parser = crate::html::Parser::default();
+    let mut warnings = Vec::new();
+    // Rejected rows for gaps before the first readable page wait here.
+    let mut waiting = Vec::new();
+    let mut chat = None;
+    // This import created the chat before any page header named it.
+    let mut unnamed = false;
+    let key = ChatKey {
+        account_id: options.account_id,
+        chat_id: options.chat_id_override.unwrap_or_default(),
+    };
+    let mut linked = 0;
+    let mut next: u64 = 1;
+    let gap = serde_json::json!({"id": null});
+    for number in numbers {
+        let mut rows = Vec::new();
+        if number > next {
+            let last = page_name(number - 1);
+            warnings.push(if number - 1 == next {
+                format!("{last} is missing from the export")
+            } else {
+                format!("{} to {last} are missing from the export", page_name(next))
+            });
+            parser.gap();
+            rows.push(gap.clone());
+        }
+        next = number.saturating_add(1);
+        let name = page_name(number);
+        match readable_page(export, &name).and_then(|page| parser.page(&page)) {
+            Some((records, links)) => {
+                rows.extend(records);
+                // Desktop links each page to the next one it wrote.
+                linked = links
+                    .iter()
+                    .filter_map(|link| page_number(link))
+                    .fold(linked, u64::max);
+                if chat.is_none() {
+                    unnamed = !options.dry_run
+                        && parser.title.is_none()
+                        && run.db.chat_names(key)?.is_none();
+                    meta.name = Some(parser.title.clone().unwrap_or_else(|| UNKNOWN.into()));
+                    chat = Some(run.begin(meta.clone())?.ok_or(Error::MissingId)?);
+                }
+            }
+            None => {
+                warnings.push(format!("{name} could not be read"));
+                parser.gap();
+                rows.push(gap.clone());
+            }
+        }
+        match &mut chat {
+            Some(chat) => {
+                for row in waiting.drain(..).chain(rows) {
+                    run.message(chat, row)?;
+                }
+            }
+            None => waiting.extend(rows),
+        }
     }
+    let Some(mut chat) = chat else {
+        return Err(Error::MissingExport);
+    };
+    // A last page that links to a page the folder lacks.
+    if linked >= next {
+        warnings.push(format!("{} is missing from the export", page_name(next)));
+        run.message(&mut chat, gap)?;
+    }
+    // A later header names a chat this import created with the fallback,
+    // unless another writer named it since.
+    if unnamed
+        && let Some(title) = &parser.title
+        && run
+            .db
+            .chat_names(key)?
+            .is_some_and(|names| names.title.as_deref() == Some(UNKNOWN))
+    {
+        let patch = ChatPatch {
+            title: Some(title.clone()),
+            ..Default::default()
+        };
+        run.db.upsert_chat(key, patch)?;
+    }
+    meta.name = Some(parser.title.unwrap_or_else(|| UNKNOWN.into()));
     run.end(chat, meta)?;
     run.summary.warnings = warnings;
     Ok(run.summary)
@@ -484,7 +569,8 @@ fn import_html(
 /// HTML requires a nonzero chat ID override and never uses resume metadata.
 /// For interrupted JSON imports, repeat with the same options and
 /// export. Replay the started chat and retry only missing or failed copies
-/// in completed chats. A pending copy keeps the checkpoint until resolved.
+/// in completed chats. A pending copy, or a finished chat whose rows were
+/// removed while another chat held the replay, keeps the checkpoint.
 /// A refusal of a populated chat writes nothing, so a retry still needs
 /// --merge. 9.x checkpoints live under another key and are never touched.
 /// Dry runs neither read nor write storage and never create media folders.
@@ -561,6 +647,7 @@ pub fn import(
         resume: Some(Resume { marker, progress }),
         owner: None,
         summary: Summary::default(),
+        deferred: false,
     };
     let mut chat = None;
     stream_export(file, |event| {
@@ -588,12 +675,12 @@ pub fn import(
             .progress
             .retry_media
             .retain(|_, pending| !pending.is_empty());
-        if resume.progress.retry_media.is_empty() {
+        if resume.progress.retry_media.is_empty() && !run.deferred {
             run.db.set_metadata(&resume.marker, "")?;
         } else {
-            // Only pending copies keep this marker. Record that the export
-            // finished so later runs do not treat completed chats as done
-            // when they were merged or emptied since.
+            // Only pending copies and waiting restores keep this marker.
+            // Record that the export finished so later runs do not treat
+            // completed chats as done when they were merged or emptied since.
             resume.progress.finished = true;
             resume.checkpoint(run.db, None)?;
         }

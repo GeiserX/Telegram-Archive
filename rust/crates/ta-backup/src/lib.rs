@@ -49,7 +49,17 @@ pub enum Error {
     ShortDownload,
     #[error("client request failed")]
     Client,
+    /// Telegram rejected the session. No file attempt can fix it, so the
+    /// caller ends its pass and reports a sign-in problem.
+    #[error("{SIGN_IN}")]
+    Unauthorized,
 }
+
+/// What a rejected session tells the user: 9.14.2's sentence
+/// (telegram_backup.py:1272), then the login page it names
+/// (telegram_archive/__init__.py:25).
+pub const SIGN_IN: &str = "Session not authorized. Please run authentication setup. \
+    https://geiserx.github.io/Telegram-Archive/getting-started/telegram-login/";
 
 impl From<sqlx::Error> for Error {
     fn from(_: sqlx::Error) -> Self {
@@ -241,6 +251,7 @@ pub struct Archive {
     media: PathBuf,
     account: i32,
     owner: i64,
+    deduplicate: bool,
 }
 
 /// Bound to the account and chat that prepared its file.
@@ -317,7 +328,15 @@ impl Archive {
             media,
             owner,
             account,
+            deduplicate: true,
         })
+    }
+
+    /// DEDUPLICATE_MEDIA: share identical files through `_shared`, or keep
+    /// each file at its chat path. On by default.
+    pub fn deduplicate_media(mut self, on: bool) -> Self {
+        self.deduplicate = on;
+        self
     }
 
     pub fn account_id(&self) -> i32 {
@@ -370,7 +389,11 @@ impl Archive {
             } else {
                 "avatars/users"
             };
-            tokio::fs::create_dir_all(self.media.join(avatars)).await?;
+            // 9.x makes the avatar folder for every chat. A folder that
+            // cannot be made costs only the avatars, never the history.
+            if let Err(e) = tokio::fs::create_dir_all(self.media.join(avatars)).await {
+                eprintln!("Could not create the avatar folder: {e}");
+            }
             if forum {
                 self.refresh_topics(client, chat, now).await?;
             }
