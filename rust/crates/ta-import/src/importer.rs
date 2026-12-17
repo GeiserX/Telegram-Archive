@@ -428,6 +428,8 @@ fn read_html(export: &Path, options: &Options) -> Result<(String, Vec<Value>, Ve
     let mut next = 1;
     for number in numbers {
         if number > next {
+            // The parser drops what it inherited across the gap.
+            pages.push(None);
             let last = page_name(number - 1);
             warnings.push(if number - 1 == next {
                 format!("{last} is missing from the export")
@@ -438,11 +440,14 @@ fn read_html(export: &Path, options: &Options) -> Result<(String, Vec<Value>, Ve
         next = number + 1;
         let name = page_name(number);
         match read_page(export, &name) {
-            Ok(page) => pages.push(page),
-            Err(_) => warnings.push(format!("{name} could not be read")),
+            Ok(page) => pages.push(Some(page)),
+            Err(_) => {
+                pages.push(None);
+                warnings.push(format!("{name} could not be read"));
+            }
         }
     }
-    if pages.is_empty() {
+    if pages.iter().all(Option::is_none) {
         return Err(Error::MissingExport);
     }
     let (title, mut messages) = crate::html::parse(&pages)?;

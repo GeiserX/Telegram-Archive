@@ -213,7 +213,7 @@ fn pages_are_one_ordered_stream_of_batches_with_shared_sender_and_sync() {
     let reply = message(
         11,
         r#"<div class="reply_to"><a href="messages.html#go_to_message1">reply</a></div>
-        <div class="forwarded"><div class="from_name">Source</div></div>"#,
+        <div class="forwarded body"><div class="from_name">Source</div></div>"#,
     );
     fs::write(root.join("messages11.html"), reply).unwrap();
     let summary = import(&mut store, root, root, &options()).unwrap();
@@ -594,4 +594,374 @@ fn every_page_after_a_gap_is_read_and_the_gap_holds_the_cursor() {
     let db = store.db();
     assert!(db.messages[&KEY].contains_key(&3));
     assert!(db.sync.is_empty());
+}
+
+// Markup below follows Telegram Desktop v5.0.0,
+// Telegram/SourceFiles/export/output/export_output_html.cpp.
+
+/// pushMessage (1374-1393): a message that starts a group carries the
+/// userpic and a from_name line. A joined one has neither.
+fn desktop(id: i64, sender: Option<&str>, inner: &str) -> String {
+    let (class, head) = match sender {
+        Some(name) => (
+            "message default clearfix",
+            format!(
+                r#"<div class="pull_left userpic_wrap"><div class="userpic userpic1" style="width: 42px; height: 42px"><div class="initials" style="line-height: 42px">A</div></div></div>"#
+            ) + &format!(
+                r#"<div class="body"><div class="pull_right date details" title="15.01.2024 10:00:0{id} UTC+02:00">10:00</div><div class="from_name">{name}</div>"#
+            ),
+        ),
+        None => (
+            "message default clearfix joined",
+            format!(
+                r#"<div class="body"><div class="pull_right date details" title="15.01.2024 10:00:0{id} UTC+02:00">10:00</div>"#
+            ),
+        ),
+    };
+    format!(r#"<div class="{class}" id="message{id}">{head}{inner}</div></div>"#)
+}
+
+/// pushGenericMedia (1574-1622).
+fn generic(
+    classes: &str,
+    href: Option<&str>,
+    title: &str,
+    description: &str,
+    status: &str,
+) -> String {
+    let open = match href {
+        Some(href) => {
+            format!(r#"<a class="media clearfix pull_left block_link {classes}" href="{href}">"#)
+        }
+        None => format!(r#"<div class="media clearfix pull_left {classes}">"#),
+    };
+    let close = if href.is_some() { "</a>" } else { "</div>" };
+    let line = |class: &str, text: &str| {
+        if text.is_empty() {
+            String::new()
+        } else {
+            format!(r#"<div class="{class}">{text}</div>"#)
+        }
+    };
+    format!(
+        r#"<div class="media_wrap clearfix">{open}<div class="fill pull_left"></div><div class="body">{}{}{}</div>{close}</div>"#,
+        line("title bold", title),
+        line("description", description),
+        line("status details", status),
+    )
+}
+
+fn import_pages(pages: &[(&str, String)], files: &[&str]) -> (Summary, MemoryStore) {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    for (name, body) in pages {
+        fs::write(root.join(name), format!("{HEADER}{body}")).unwrap();
+    }
+    for path in files {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), path).unwrap();
+    }
+    let mut store = HtmlStore {
+        archive: Some(MemoryStore::default()),
+        ..Default::default()
+    };
+    let summary = import(&mut store, root, &root.join("media"), &options()).unwrap();
+    (summary, store.archive.take().unwrap())
+}
+
+#[test]
+fn desktop_5_forwards_keep_their_text_and_origin() {
+    // 1403-1425: the forward's own userpic comes first, then
+    // .forwarded.body with the origin, its date and via line, the reply,
+    // the media and the text. A joined forward repeats no origin line.
+    let first = desktop(
+        1,
+        Some("Ada"),
+        r##"<div class="pull_left forwarded userpic_wrap"><div class="userpic userpic2"><div class="initials">N</div></div></div><div class="forwarded body"><div class="from_name">News <b>Desk</b> via @helperbot<span class="date details" title="01.01.2024 09:00:00 UTC+02:00"> 01.01.2024 09:00:00</span></div><div class="reply_to details">In reply to <a href="#go_to_message9" onclick="return GoToMessage(9)">this message</a></div><div class="text">Quoted <b>text</b></div></div>"##,
+    );
+    let joined = desktop(
+        2,
+        None,
+        r#"<div class="forwarded body"><div class="text">More</div></div>"#,
+    );
+    let plain = desktop(3, None, r#"<div class="text">Own words</div>"#);
+    let (_, db) = import_pages(&[("messages.html", [first, joined, plain].concat())], &[]);
+    let rows = &db.messages[&KEY];
+    assert_eq!(rows[&1].text, "Quoted text");
+    assert_eq!(rows[&1].raw_data["forward_from_name"], "NewsDesk");
+    assert_eq!(rows[&1].reply_to_msg_id, Some(9));
+    assert_eq!(rows[&2].text, "More");
+    assert_eq!(rows[&2].raw_data["forward_from_name"], "NewsDesk");
+    assert_eq!(rows[&3].text, "Own words");
+    assert!(rows[&3].raw_data.get("forward_from_name").is_none());
+    for id in 1..=3 {
+        assert_eq!(rows[&id].sender_name.as_deref(), Some("Ada"));
+    }
+}
+
+#[test]
+fn desktop_5_previews_and_fallbacks_keep_their_kind_and_duration() {
+    let rows = [
+        // pushAnimatedMedia (1703-1726). DocumentFolder puts a GIF that is
+        // also a video file under video_files/.
+        desktop(
+            1,
+            Some("Ada"),
+            r#"<div class="media_wrap clearfix"><a class="animated_wrap clearfix pull_left" href="video_files/gif.mp4"><div class="video_play_bg"><div class="gif_play">GIF</div></div><img class="animated" style="width: 128px; height: 96px" src="video_files/gif.mp4_thumb.jpg"></a></div>"#,
+        ),
+        // pushVideoFileMedia (1760-1787).
+        desktop(
+            2,
+            None,
+            r#"<div class="media_wrap clearfix"><a class="video_file_wrap clearfix pull_left" href="video_files/clip.mp4"><div class="video_play_bg"><div class="video_play"></div></div><div class="video_duration">1:02</div><img class="video_file" style="width: 128px; height: 96px" src="video_files/clip.mp4_thumb.jpg"></a></div>"#,
+        ),
+        // pushStickerMedia's fallback (1638-1653) reuses media_photo.
+        desktop(
+            3,
+            None,
+            &generic(
+                "media_photo",
+                Some("stickers/sticker.webp"),
+                "Sticker",
+                "",
+                "🙂",
+            ),
+        ),
+        // pushStickerMedia (1655-1676).
+        desktop(
+            4,
+            None,
+            r#"<div class="media_wrap clearfix"><a class="sticker_wrap clearfix pull_left" href="stickers/other.webp"><img class="sticker" style="width: 128px; height: 128px" src="stickers/other.webp_thumb.png"></a></div>"#,
+        ),
+        // pushAnimatedMedia's fallback (1694-1701) under animations/.
+        desktop(
+            5,
+            None,
+            &generic(
+                "media_video",
+                Some("animations/loop.mp4"),
+                "Animation",
+                "",
+                "1.2 MB",
+            ),
+        ),
+        // prepareMediaData's video message (1995-2002).
+        desktop(
+            6,
+            None,
+            &generic(
+                "media_video",
+                Some("round_video_messages/r.mp4"),
+                "Video message",
+                "",
+                "0:09",
+            ),
+        ),
+        // pushPhotoMedia's fallback (1804-1816) stays a photo.
+        desktop(
+            7,
+            None,
+            &generic(
+                "media_photo",
+                Some("photos/photo.jpg"),
+                "Photo",
+                "",
+                "1280x720",
+            ),
+        ),
+    ];
+    let (summary, db) = import_pages(
+        &[("messages.html", rows.concat())],
+        &[
+            "video_files/gif.mp4",
+            "video_files/clip.mp4",
+            "stickers/sticker.webp",
+            "stickers/other.webp",
+            "animations/loop.mp4",
+            "round_video_messages/r.mp4",
+            "photos/photo.jpg",
+        ],
+    );
+    assert_eq!(summary.total_media, 7);
+    let row = |id: i64| {
+        let row = &db.media[&(KEY, id)][0];
+        (row.kind.as_str(), row.duration)
+    };
+    assert_eq!(row(1), ("animation", None));
+    assert_eq!(row(2), ("video", Some(62)));
+    assert_eq!(row(3), ("sticker", None));
+    assert_eq!(row(4), ("sticker", None));
+    assert_eq!(row(5), ("animation", None));
+    assert_eq!(row(6), ("video_note", Some(9)));
+    assert_eq!(row(7), ("photo", None));
+}
+
+#[test]
+fn desktop_5_cards_keep_polls_places_contacts_and_calls() {
+    let rows = [
+        // pushPoll (1842-1888).
+        desktop(
+            1,
+            Some("Ada"),
+            r#"<div class="media_wrap clearfix"><div class="media_poll"><div class="question bold">Lunch?</div><div class="details">Final results</div><div class="answer">- Soup <span class="details">2 votes, chosen vote</span></div><div class="answer">- Salad <span class="details">1 vote</span></div><div class="answer">- None</div><div class="total details	">3 votes</div></div></div>"#,
+        ),
+        // prepareMediaData's location and live location (2039-2058).
+        desktop(
+            2,
+            None,
+            &generic(
+                "media_location",
+                Some("https://maps.google.com/maps?q=40.4,-3.7&ll=40.4,-3.7&z=16"),
+                "Location",
+                "",
+                "40.4, -3.7",
+            ),
+        ),
+        desktop(
+            3,
+            None,
+            &generic("media_live_location", None, "Live location", "", ""),
+        ),
+        // The venue (2059-2072) keeps its coordinates only in the link.
+        desktop(
+            4,
+            None,
+            &generic(
+                "media_venue",
+                Some("https://maps.google.com/maps?q=28.1,-15.4&ll=28.1,-15.4&z=16"),
+                "Museo",
+                "Calle 1",
+                "",
+            ),
+        ),
+        // The contact (2031-2038). Its vCard is not an attachment.
+        desktop(
+            5,
+            None,
+            &generic(
+                "media_contact",
+                Some("contacts/contact_1.vcard"),
+                "Bea Ruiz",
+                "",
+                "+34 600 000 000 - vCard",
+            ),
+        ),
+        // The call (1944-1966) is a default message with a media_call card.
+        desktop(
+            6,
+            None,
+            &generic(
+                "media_call success",
+                None,
+                "Ada",
+                "",
+                "Outgoing (12 seconds)",
+            ),
+        ),
+        // A game (2073-2087) and an invoice (2088-2092) have no file.
+        desktop(
+            7,
+            None,
+            &generic(
+                "media_game",
+                Some("https://t.me/somebot?game=g"),
+                "Game",
+                "Play",
+                "https://t.me/somebot?game=g",
+            ),
+        ),
+        desktop(
+            8,
+            None,
+            &generic("media_invoice", None, "Order", "Item", "€1.00"),
+        ),
+    ];
+    let (summary, db) = import_pages(
+        &[("messages.html", rows.concat())],
+        &["contacts/contact_1.vcard"],
+    );
+    assert_eq!((summary.total_messages, summary.total_media), (8, 0));
+    let rows = &db.messages[&KEY];
+    let poll = &rows[&1].raw_data["poll"];
+    assert_eq!(poll["question"], "Lunch?");
+    assert_eq!(poll["closed"], true);
+    assert_eq!(poll["answers"][0]["text"], "Soup");
+    assert_eq!(poll["answers"][2]["text"], "None");
+    assert_eq!(poll["results"]["total_voters"], 3);
+    assert_eq!(poll["results"]["results"][0]["voters"], 2);
+    assert_eq!(poll["results"]["results"][0]["chosen"], true);
+    assert_eq!(poll["results"]["results"][1]["chosen"], false);
+    assert_eq!(
+        rows[&2].raw_data["geo"],
+        serde_json::json!({"lat": 40.4, "long": -3.7})
+    );
+    assert_eq!(rows[&3].raw_data["geo"], serde_json::json!({}));
+    assert_eq!(
+        rows[&4].raw_data["venue"],
+        serde_json::json!({"lat": 28.1, "long": -15.4, "title": "Museo", "address": "Calle 1"})
+    );
+    assert_eq!(
+        rows[&5].raw_data["contact"],
+        serde_json::json!({"first_name": "Bea Ruiz", "last_name": "", "phone_number": "+34 600 000 000"})
+    );
+    assert_eq!(rows[&6].text, "Ada made a phone call");
+    assert!(rows[&6].raw_data.is_empty());
+    assert!(db.media.is_empty());
+}
+
+#[test]
+fn a_sender_is_not_carried_across_a_gap() {
+    let first = desktop(1, Some("Ada"), "");
+    let joined = desktop(3, None, r#"<div class="text">later</div>"#);
+    let bodyless = r#"<div class="message default clearfix" id="message2"></div>"#;
+    // A missing page, an unreadable page and an unreadable block may each
+    // hide a new sender. Without a gap the joined message inherits.
+    for (pages, inherits) in [
+        (
+            vec![
+                ("messages.html", first.clone()),
+                ("messages3.html", joined.clone()),
+            ],
+            false,
+        ),
+        (
+            vec![
+                ("messages.html", first.clone()),
+                ("messages2.html", String::new()),
+                ("messages3.html", joined.clone()),
+            ],
+            false,
+        ),
+        (
+            vec![(
+                "messages.html",
+                [first.as_str(), bodyless, &joined].concat(),
+            )],
+            false,
+        ),
+        (
+            vec![
+                ("messages.html", first.clone()),
+                ("messages2.html", joined.clone()),
+            ],
+            true,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        for (name, body) in &pages {
+            if body.is_empty() {
+                fs::write(root.join(name), [0xff]).unwrap();
+            } else {
+                fs::write(root.join(name), format!("{HEADER}{body}")).unwrap();
+            }
+        }
+        let mut store = HtmlStore {
+            archive: Some(MemoryStore::default()),
+            ..Default::default()
+        };
+        import(&mut store, root, root, &options()).unwrap();
+        let sender = store.db().messages[&KEY][&3].sender_name.clone();
+        assert_eq!(sender.is_some(), inherits, "{pages:?}");
+    }
 }
