@@ -400,6 +400,37 @@ async fn exercise(url: &str) {
     );
     assert_eq!(rows, 0);
 
+    // New bytes over the row the import read as reusable replace it and
+    // drop its old hash. A row changed or removed since stays as it is.
+    let mut store = ImportStore::new(db.clone(), Handle::current());
+    let replaced = tokio::task::spawn_blocking(move || {
+        let seen = store.media_rows(key, 1).unwrap().remove(0);
+        let new = media::Media {
+            content_hash: None,
+            ..seen.clone()
+        };
+        let first = store.replace_media(key, &seen, new.clone()).unwrap();
+        let again = store.replace_media(key, &seen, new).unwrap();
+        let mut gone = seen;
+        gone.id = "import_-5_4".into();
+        gone.message_id = 4;
+        let removed = store.replace_media(key, &gone.clone(), gone).unwrap();
+        (first, again, removed)
+    })
+    .await
+    .unwrap();
+    assert_eq!(replaced, (true, false, false));
+    let (hash, rows): (Option<String>, i64) = one!(
+        db,
+        "SELECT (SELECT content_hash FROM media WHERE id='import_-5_1' AND account_id=2),
+            (SELECT count(*) FROM media WHERE id='import_-5_4' AND account_id=2)"
+    );
+    assert_eq!((hash, rows), (None, 0));
+    run!(
+        db,
+        "UPDATE media SET content_hash='keep' WHERE id='import_-5_1' AND account_id=2"
+    );
+
     // A rejected version rolls back even earlier writes in the same batch.
     run!(
         db,

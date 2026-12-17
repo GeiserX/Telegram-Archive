@@ -277,7 +277,8 @@ impl Pending {
         root: &Path,
         dry_run: bool,
     ) -> Result<Outcome> {
-        let mut reusable = false;
+        // The archived row as read, when its file was reusable then.
+        let mut seen = None;
         let mut unclaimed = false;
         if !dry_run {
             let rows = db.media_rows(key, self.row.message_id)?;
@@ -287,7 +288,7 @@ impl Pending {
             }
             if let Some(existing) = rows.first() {
                 // A sweep may have adopted and reclassified this opaque id.
-                reusable = existing.reusable(root);
+                let reusable = existing.reusable(root);
                 if reusable
                     && (existing.kind != self.row.kind || existing.file_path != self.row.file_path)
                 {
@@ -301,6 +302,9 @@ impl Pending {
                 if !reusable && existing.file_path == path {
                     self.row.file_path = path;
                     self.row.file_name = name;
+                }
+                if reusable {
+                    seen = Some(existing.clone());
                 }
             }
         }
@@ -352,9 +356,20 @@ impl Pending {
             return Ok(Outcome::Retry);
         };
         self.row.download_date = Some(TimeZone::UTC.to_datetime(Timestamp::now()));
+        self.publish(db, key, root, &dir, seen, created)
+    }
+
+    fn publish(
+        mut self,
+        db: &mut impl Storage,
+        key: ChatKey,
+        root: &Path,
+        dir: &Path,
+        seen: Option<Media>,
+        created: Option<File>,
+    ) -> Result<Outcome> {
         // A verified replay of the archived file only refreshes metadata.
-        // A new link at that same path still replaces the old bytes.
-        if reusable && created.is_none() {
+        if seen.is_some() && created.is_none() {
             return Ok(if db.refresh_media(key, self.row)? {
                 Outcome::Saved
             } else {
@@ -363,9 +378,16 @@ impl Pending {
         }
         // New bytes: the archive's old hash does not describe them.
         self.row.content_hash = None;
-        // A storage error can mean the commit succeeded. Only undo a
-        // definite loss, and never unlink a file the winner adopted.
-        if db.publish_media(key, self.row.clone())? {
+        // A new link at a path that was reusable when read replaces the
+        // old bytes only if the row is still the one read: cleanup may
+        // have removed both. A storage error can mean the commit
+        // succeeded. Only undo a definite loss, and never unlink a file
+        // the winner adopted.
+        let published = match &seen {
+            Some(seen) => db.replace_media(key, seen, self.row.clone())?,
+            None => db.publish_media(key, self.row.clone())?,
+        };
+        if published {
             return Ok(Outcome::Saved);
         }
         if let Some(file) = created
@@ -374,7 +396,7 @@ impl Pending {
                     && resolve_stored_media_path(root, &m.file_path)
                         == resolve_stored_media_path(root, &self.row.file_path)
             })
-            && let Err(err) = remove_created(&file, &dir, &self.row.file_name)
+            && let Err(err) = remove_created(&file, dir, &self.row.file_name)
             && err.kind() != io::ErrorKind::NotFound
         {
             return Err(err.into());
@@ -579,4 +601,41 @@ fn header_size(file: &File) -> Option<(u64, u64)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemoryStore;
+
+    #[test]
+    fn a_new_link_over_a_row_removed_since_it_was_read_is_undone() {
+        // Cleanup removed the row and its file after the import read the
+        // row as reusable, so the copy made a new link at the same path.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let key = ChatKey {
+            account_id: 2,
+            chat_id: -5,
+        };
+        let msg = serde_json::json!({"file": "item.bin"});
+        let pending = Pending::new(key, 3, &msg, 143).unwrap();
+        let dir = root.join(directory(key));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(&pending.row.file_name);
+        fs::write(&path, b"bytes").unwrap();
+        let created = File::open(&path).unwrap();
+        let seen = Media {
+            file_size: 5,
+            content_hash: Some("old".into()),
+            ..pending.row.clone()
+        };
+        let mut db = MemoryStore::default();
+        let outcome = pending
+            .publish(&mut db, key, root, &dir, Some(seen), Some(created))
+            .unwrap();
+        assert!(outcome == Outcome::Skipped);
+        assert!(db.media.is_empty());
+        assert!(!path.exists());
+    }
 }
