@@ -109,11 +109,19 @@ pub struct Listener<'a> {
     scope: Arc<tokio::sync::Notify>,
     // The envelope the source still holds after a failure, and its receipt time.
     receipt: Option<(u64, NaiveDateTime)>,
-    // The media rows the current envelope replaced. Only these retry a
+    // The media rows the driven envelope replaced. Only these retry a
     // transfer on an edit; any other pending row stays with the backup, as in 9.x.
+    // A standalone call passes its own set instead, so this one never leaves.
     replacing: HashSet<String>,
     // A failed standalone envelope: its digest, receipt time and replacements.
     standalone: Option<(u64, NaiveDateTime, HashSet<String>)>,
+}
+
+/// What the envelope of one message collects: its reactions and, for a
+/// standalone call, its own replacements. None uses the driven envelope's.
+struct Envelope<'a> {
+    pending: &'a mut Pending,
+    own: Option<&'a mut HashSet<String>>,
 }
 
 impl<'a> Listener<'a> {
@@ -312,9 +320,10 @@ impl<'a> Listener<'a> {
         msg: Message<'_>,
         edit: bool,
         peers: &Peers<'_>,
-        pending: &mut Pending,
+        envelope: Envelope<'_>,
         at: NaiveDateTime,
     ) -> Result<()> {
+        let Envelope { pending, own } = envelope;
         let cfg = &self.config.base.listener;
         let chat = msg.chat();
         let service = matches!(msg, Message::Service(_));
@@ -371,14 +380,22 @@ impl<'a> Listener<'a> {
             self.config.base.media.max_filename_bytes.max(1) as usize,
         );
         let kind = file.as_ref().map(|f| f.kind);
+        let replacing = own.as_deref().unwrap_or(&self.replacing);
         let (outcome, storage) = self
-            .save(client, &msg, peers, &row, edit, file.as_ref())
+            .save(
+                client,
+                &msg,
+                peers,
+                &row,
+                edit,
+                file.as_ref().map(|f| (f, replacing)),
+            )
             .await?;
         let replacement = storage
             .clone()
             .filter(|_| edit && matches!(outcome, store::Outcome::Applied { .. }));
         if let Some(storage) = &replacement {
-            self.replacing.insert(storage.clone());
+            own.unwrap_or(&mut self.replacing).insert(storage.clone());
         }
         let mut failure = None;
         if let (Some(file), Some(storage)) = (file, storage) {
@@ -511,13 +528,13 @@ impl<'a> Listener<'a> {
     /// The envelope that a driven source holds keeps its own state.
     pub async fn apply(&mut self, client: &mut impl Client, batch: &UpdateAndPeers) -> Result<()> {
         let id = driver::digest(batch);
-        let (at, replacing) = match self.standalone.take() {
+        let (at, mut replacing) = match self.standalone.take() {
             Some((held, at, replacing)) if held == id => (at, replacing),
             _ => (Utc::now().naive_utc(), HashSet::new()),
         };
-        let driven = std::mem::replace(&mut self.replacing, replacing);
-        let result = self.apply_envelope(client, batch, at, None).await;
-        let replacing = std::mem::replace(&mut self.replacing, driven);
+        let result = self
+            .apply_envelope(client, batch, at, None, Some(&mut replacing))
+            .await;
         if result.is_err() {
             self.standalone = Some((id, at, replacing));
         }
@@ -530,9 +547,10 @@ impl<'a> Listener<'a> {
         batch: &UpdateAndPeers,
         at: NaiveDateTime,
         window: Option<&mut Pending>,
+        own: Option<&mut HashSet<String>>,
     ) -> Result<()> {
         let before = self.stats.clone();
-        if let Err(e) = self.dispatch(client, batch, at, window).await {
+        if let Err(e) = self.dispatch(client, batch, at, window, own).await {
             self.stats = Stats {
                 // A capacity drain can commit older, checkpointed work
                 // even when the current envelope then fails.
@@ -556,6 +574,7 @@ impl<'a> Listener<'a> {
         batch: &UpdateAndPeers,
         at: NaiveDateTime,
         mut window: Option<&mut Pending>,
+        mut own: Option<&mut HashSet<String>>,
     ) -> Result<()> {
         let peers = Peers::new(&batch.1, &batch.2);
         let mut pending = IndexMap::new();
@@ -564,16 +583,46 @@ impl<'a> Listener<'a> {
             let cfg = &self.config.base.listener;
             match classify(update) {
                 Event::New(tl::Message::Message(m)) => {
-                    self.message(client, Message::Regular(m), false, &peers, &mut pending, at)
-                        .await?
+                    self.message(
+                        client,
+                        Message::Regular(m),
+                        false,
+                        &peers,
+                        Envelope {
+                            pending: &mut pending,
+                            own: own.as_deref_mut(),
+                        },
+                        at,
+                    )
+                    .await?
                 }
                 Event::Edit(tl::Message::Message(m)) => {
-                    self.message(client, Message::Regular(m), true, &peers, &mut pending, at)
-                        .await?
+                    self.message(
+                        client,
+                        Message::Regular(m),
+                        true,
+                        &peers,
+                        Envelope {
+                            pending: &mut pending,
+                            own: own.as_deref_mut(),
+                        },
+                        at,
+                    )
+                    .await?
                 }
                 Event::Service(m) => {
-                    self.message(client, Message::Service(m), false, &peers, &mut pending, at)
-                        .await?
+                    self.message(
+                        client,
+                        Message::Service(m),
+                        false,
+                        &peers,
+                        Envelope {
+                            pending: &mut pending,
+                            own: own.as_deref_mut(),
+                        },
+                        at,
+                    )
+                    .await?
                 }
                 Event::Delete { channel, ids } => {
                     let chat = channel
