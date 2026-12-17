@@ -1078,7 +1078,7 @@ async fn independent_receiver_opens_record_and_checks_vapid_signature() {
     use p256::{
         PublicKey, SecretKey,
         ecdsa::{Signature, VerifyingKey, signature::Verifier},
-        elliptic_curve::sec1::ToEncodedPoint,
+        elliptic_curve::{Generate, sec1::ToSec1Point},
     };
     use ring::{aead, hkdf};
     let (app, _) = fixture().await;
@@ -1101,8 +1101,8 @@ async fn independent_receiver_opens_record_and_checks_vapid_signature() {
     assert_eq!(claims["aud"], "https://example.invalid");
     assert_eq!(claims["sub"], "mailto:viewer@example.invalid");
 
-    let peer = SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
-    let client = peer.public_key().to_encoded_point(false);
+    let peer = SecretKey::generate();
+    let client = peer.public_key().to_sec1_point(false);
     let auth = [42u8; 16];
     let mut body = vapid::encrypt(&b64.encode(client), &b64.encode(auth), b"example").unwrap();
     assert_eq!(body[16..21], [0, 0, 16, 0, 65]);
@@ -1548,9 +1548,9 @@ async fn vapid_key_load_retries_after_a_database_error() {
             .is_ok()
     );
 
-    use p256::pkcs8::EncodePrivateKey;
+    use p256::{elliptic_curve::Generate, pkcs8::EncodePrivateKey};
     let (app, pool) = fixture().await;
-    let pem = p256::SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng)
+    let pem = p256::SecretKey::generate()
         .to_pkcs8_pem(p256::pkcs8::LineEnding::LF)
         .unwrap();
     sqlx::query(
@@ -1569,9 +1569,10 @@ async fn vapid_key_load_retries_after_a_database_error() {
 #[tokio::test]
 async fn a_missing_public_key_is_rebuilt_from_a_base64_private_key() {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
+    use p256::elliptic_curve::Generate;
     use p256::pkcs8::EncodePrivateKey;
     let (app, pool) = fixture().await;
-    let secret = p256::SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+    let secret = p256::SecretKey::generate();
     let der = b64.encode(secret.to_pkcs8_der().unwrap().as_bytes());
     sqlx::query("INSERT INTO metadata(key,value) VALUES('vapid_private_key',$1)")
         .bind(&der)
@@ -1579,11 +1580,8 @@ async fn a_missing_public_key_is_rebuilt_from_a_base64_private_key() {
         .await
         .unwrap();
     let public = app.keys().await.expect("push keys").public.clone();
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
-    assert_eq!(
-        public,
-        b64.encode(secret.public_key().to_encoded_point(false))
-    );
+    use p256::elliptic_curve::sec1::ToSec1Point;
+    assert_eq!(public, b64.encode(secret.public_key().to_sec1_point(false)));
     let stored: (String, String) = sqlx::query_as(
         "SELECT a.value,b.value FROM metadata a, metadata b
          WHERE a.key='vapid_private_key' AND b.key='vapid_public_key'",
@@ -1599,9 +1597,12 @@ async fn a_missing_public_key_is_rebuilt_from_a_base64_private_key() {
 #[test]
 fn a_stored_private_key_may_carry_surrounding_whitespace() {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
-    use p256::{elliptic_curve::sec1::ToEncodedPoint, pkcs8::EncodePrivateKey};
-    let secret = p256::SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
-    let public = b64.encode(secret.public_key().to_encoded_point(false));
+    use p256::{
+        elliptic_curve::{Generate, sec1::ToSec1Point},
+        pkcs8::EncodePrivateKey,
+    };
+    let secret = p256::SecretKey::generate();
+    let public = b64.encode(secret.public_key().to_sec1_point(false));
     let pem = secret.to_pkcs8_pem(p256::pkcs8::LineEnding::LF).unwrap();
     let der = b64.encode(secret.to_pkcs8_der().unwrap().as_bytes());
     for stored in [

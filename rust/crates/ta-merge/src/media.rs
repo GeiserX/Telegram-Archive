@@ -68,8 +68,17 @@ pub(crate) fn emoji_file(root: &Path, name: &str) -> Option<PathBuf> {
 fn hash(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)?;
     let mut digest = Sha256::new();
-    io::copy(&mut file, &mut digest)?;
-    Ok(format!("{:x}", digest.finalize()))
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = match std::io::Read::read(&mut file, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
+        digest.update(&buf[..n]);
+    }
+    Ok(hex::encode(digest.finalize()))
 }
 
 fn same_content(path: &Path, expected: &str) -> bool {

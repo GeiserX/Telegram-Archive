@@ -146,7 +146,7 @@ fn stem(p: &t::GeoPoint) -> String {
         coordinate(p.lat),
         coordinate(p.long)
     );
-    let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
+    let digest = hex::encode(Sha256::digest(key.as_bytes()));
     format!("map_{}", &digest[..16])
 }
 
