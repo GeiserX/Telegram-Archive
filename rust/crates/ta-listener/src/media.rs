@@ -126,7 +126,7 @@ impl Attachment {
             return None;
         }
         let expected = self.download.expected_bytes?;
-        if expected == 0 || expected > cfg.get_max_media_size_bytes() as u64 {
+        if expected > cfg.get_max_media_size_bytes() as u64 {
             return None;
         }
         let dir = listener.config.base.media_path.join(chat.to_string());
@@ -163,7 +163,11 @@ impl Attachment {
             let runtime = tokio::runtime::Handle::current();
             let temp = tempfile::tempdir_in(&dir).ok()?;
             let stage = temp.path().join("incoming");
-            if let Some(tg) = listener.telegram {
+            // As in 9.x, a file declared as 0 bytes is an empty file.
+            // There is nothing to transfer, so Telegram is not asked.
+            if expected == 0 {
+                fs::write(&stage, b"").await.ok()?;
+            } else if let Some(tg) = listener.telegram {
                 tg.download(&self.download, &stage).await.ok()?;
             } else {
                 let doc = self.document.as_ref()?;

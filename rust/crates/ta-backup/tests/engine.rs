@@ -724,6 +724,32 @@ async fn replacement_preserves_history_and_survives_a_short_download() {
     assert_eq!(current, ("44_7_document_v2".into(), "62".into(), 1, 2));
 }
 
+// As in 9.x, a document declared as 0 bytes is stored as an empty file and
+// marked downloaded. There is nothing to transfer, so the client is not asked.
+#[tokio::test]
+async fn a_document_declared_as_empty_is_stored_without_a_transfer() {
+    let (_, pool, dir, a) = setup().await;
+    let mut m = message(7);
+    m.document = Some(Document {
+        id: 99,
+        name: "empty.txt".into(),
+        size: 0,
+        mime_type: "text/plain".into(),
+    });
+    let mut client = Transport::new(vec![m]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(client.transfers, 0);
+    let (downloaded, path): (i64, String) =
+        sqlx::query_as("SELECT downloaded,file_path FROM media WHERE message_id=7")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(downloaded, 1);
+    assert_eq!(std::fs::metadata(dir.path().join(path)).unwrap().len(), 0);
+}
+
 #[tokio::test]
 async fn rejected_media_version_leaves_the_original_intact() {
     let (_, pool, _dir, a) = setup().await;
@@ -1950,6 +1976,61 @@ async fn recovery_keeps_history_metadata_and_rejects_another_scope() {
     .await
     .unwrap();
     assert_eq!(row, (Some(3), "Profiled".into()));
+}
+
+// As 9.x does, a sender profile that drops a field clears it, and a deleted
+// profile keeps the archived identity.
+#[tokio::test]
+async fn a_sender_profile_clears_a_removed_field_and_a_deleted_one_keeps_it() {
+    let (_, pool, _dir, a) = setup().await;
+    let mut client = Transport::new(vec![]);
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let name = |v: &str| Some(v.to_owned());
+    let full = ta_backup::SenderProfile {
+        first: name("Example"),
+        last: name("Person"),
+        username: name("example"),
+        phone: name("100"),
+        ..Default::default()
+    };
+    let deleted = ta_backup::SenderProfile {
+        deleted: true,
+        ..Default::default()
+    };
+    let partial = ta_backup::SenderProfile {
+        first: name("Example"),
+        ..Default::default()
+    };
+    let read = async || -> (String, Option<String>, Option<String>, Option<String>) {
+        sqlx::query_as("SELECT first_name,last_name,username,phone FROM users WHERE id=44")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    for (id, profile) in [(7, full), (8, deleted), (9, partial)] {
+        client.metadata = Some(ta_backup::HistoryMetadata {
+            raw: serde_json::json!({"entities": []}),
+            sender: Some(profile),
+            ..Default::default()
+        });
+        let prepared = a
+            .prepare_recovery(44, message(id), &mut client)
+            .await
+            .unwrap();
+        a.recover(44, &[prepared], time()).await.unwrap();
+        let expected = match id {
+            9 => ("Example".into(), None, None, None),
+            _ => (
+                "Example".into(),
+                name("Person"),
+                name("example"),
+                name("100"),
+            ),
+        };
+        assert_eq!(read().await, expected, "after message {id}");
+    }
 }
 
 #[tokio::test]

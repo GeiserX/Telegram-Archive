@@ -145,7 +145,10 @@ fn directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn inspect(path: &Path, base: &Path, expected: u64) -> Result<Option<(String, i64)>> {
+/// Hash a file under `base`. With an expected size the file must have
+/// exactly that size, which can be 0. Without one any size is taken, and the
+/// caller compares the hash.
+fn inspect(path: &Path, base: &Path, expected: Option<u64>) -> Result<Option<(String, i64)>> {
     let target = match path.canonicalize() {
         Ok(p) => p,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -155,7 +158,9 @@ fn inspect(path: &Path, base: &Path, expected: u64) -> Result<Option<(String, i6
         return Err(Error::Storage);
     }
     let mut file = fs::File::open(target)?;
-    if expected != 0 && file.metadata()?.len() != expected {
+    if let Some(n) = expected
+        && file.metadata()?.len() != n
+    {
         return Ok(None);
     }
     // sha2 0.11 no longer implements io::Write, so feed the hasher by hand.
@@ -172,7 +177,7 @@ fn inspect(path: &Path, base: &Path, expected: u64) -> Result<Option<(String, i6
         digest.update(&buf[..n]);
         size += n as u64;
     }
-    if size == 0 || (expected != 0 && size != expected) {
+    if expected.is_some_and(|n| size != n) {
         return Ok(None);
     }
     Ok(Some((
@@ -373,7 +378,13 @@ impl Stage {
     ) -> Result<(Self, String, i64)> {
         let stage = Self::new(shared)?;
         let path = stage.path();
-        client.download_to(chat, message, doc, &path).await?;
+        // As in 9.x, a document declared as 0 bytes is an empty file.
+        // There is nothing to transfer, so Telegram is not asked.
+        if doc.size == 0 {
+            fs::write(&path, b"")?;
+        } else {
+            client.download_to(chat, message, doc, &path).await?;
+        }
         let expected = doc.size;
         // Keep the directory guard in this future so cancellation unlinks
         // the payload even if the blocking read hasn't finished.
@@ -381,7 +392,7 @@ impl Stage {
             if !path.symlink_metadata()?.is_file() {
                 return Err(Error::Storage);
             }
-            inspect(&path, path.parent().ok_or(Error::Storage)?, expected)?
+            inspect(&path, path.parent().ok_or(Error::Storage)?, Some(expected))?
                 .ok_or(Error::ShortDownload)
         })
         .await
@@ -492,7 +503,7 @@ impl Destination {
 
     fn whole(&self, size: u64) -> Result<Option<FileRecord>> {
         let root = self.shared.parent().ok_or(Error::Storage)?;
-        Ok(inspect(&self.path, root, size)?
+        Ok(inspect(&self.path, root, Some(size))?
             .filter(|(hash, _)| self.accepts(hash))
             .map(|(hash, size)| FileRecord {
                 path: self.path.clone(),
@@ -521,7 +532,7 @@ impl Destination {
         folders.push(self.shared.clone());
         for folder in folders {
             let candidate = folder.join(&self.name);
-            if let Some((hash, size)) = inspect(&candidate, &self.shared, size)?
+            if let Some((hash, size)) = inspect(&candidate, &self.shared, Some(size))?
                 && self.accepts(&hash)
             {
                 link(&self.path, &self.shared, &candidate.canonicalize()?)?;
@@ -579,7 +590,7 @@ impl Destination {
         let reuse = duplicate
             .and_then(|p| fs::canonicalize(p).ok())
             .filter(|p| p.starts_with(&self.shared))
-            .filter(|p| matches!(inspect(p,&self.shared,0),Ok(Some((h,_))) if h==hash));
+            .filter(|p| matches!(inspect(p,&self.shared,None),Ok(Some((h,_))) if h==hash));
         let target = if let Some(target) = reuse {
             target
         } else {
@@ -588,7 +599,7 @@ impl Destination {
             let target = folder.join(&self.name);
             // Never replace an unrelated blob in a conflicting archive.
             if stage.publish(&target).is_err()
-                && !matches!(inspect(&target,&self.shared,0)?,Some((h,_)) if h==hash)
+                && !matches!(inspect(&target,&self.shared,None)?,Some((h,_)) if h==hash)
             {
                 return Err(Error::Storage);
             }
@@ -620,7 +631,6 @@ impl Archive {
         }
         if media.file_id != Some(doc.id)
             || media.size.and_then(|v| u64::try_from(v).ok()) != Some(doc.size)
-            || doc.size == 0
         {
             return Ok(Download::Pending(None));
         }

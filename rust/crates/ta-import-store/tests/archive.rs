@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 use ta_db::Database;
-use ta_import::{ChatKey, Error, Storage, media};
+use ta_import::{ChatKey, ChatPatch, Error, Storage, media};
 use ta_import_store::{
     ImportStore, Options, backfill_is_outgoing, ensure_account, import, reset_chat_sync_cursor,
 };
@@ -430,6 +430,36 @@ async fn exercise(url: &str) {
         db,
         "UPDATE media SET content_hash='keep' WHERE id='import_-5_1' AND account_id=2"
     );
+
+    // A later HTML header replaces only the placeholder title, in one
+    // statement. A title another writer set first is kept.
+    let mut store = ImportStore::new(db.clone(), Handle::current());
+    let titles = tokio::task::spawn_blocking(move || {
+        let (placeholder, named) = (
+            ChatKey {
+                account_id: 2,
+                chat_id: -77,
+            },
+            ChatKey {
+                account_id: 2,
+                chat_id: -78,
+            },
+        );
+        for (key, name) in [(placeholder, "Unknown"), (named, "Renamed")] {
+            let patch = ChatPatch {
+                title: Some(name.into()),
+                ..Default::default()
+            };
+            store.upsert_chat(key, patch).unwrap();
+            store
+                .replace_placeholder_title(key, "Unknown", "Room")
+                .unwrap();
+        }
+        [placeholder, named].map(|key| store.chat_names(key).unwrap().unwrap().title)
+    })
+    .await
+    .unwrap();
+    assert_eq!(titles, [Some("Room".into()), Some("Renamed".into())]);
 
     // A rejected version rolls back even earlier writes in the same batch.
     run!(
