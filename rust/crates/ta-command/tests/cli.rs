@@ -451,7 +451,7 @@ fn writes(input: &str) -> bool {
     let name = input.split_whitespace().next().unwrap();
     match name {
         "backup" | "schedule" | "fill-gaps" | "backfill-topics" => true,
-        "import" | "merge" | "reclassify-round-videos" => !input.contains("--dry-run"),
+        "import" | "reclassify-round-videos" => !input.contains("--dry-run"),
         "check-media" => input.contains("--repair"),
         "backfill-details" => input.contains("--apply"),
         _ => false,

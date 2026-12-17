@@ -388,6 +388,23 @@ async fn revision_backup_and_location_checks() {
 }
 
 #[tokio::test]
+async fn an_old_target_is_refused_and_keeps_its_revision() {
+    // Nothing migrates a merge target first: merge refuses it before any
+    // write, and the operator runs `migrate`.
+    let f = Fixture::new().await;
+    exec(&f.dst, "UPDATE alembic_version SET version_num='032'").await;
+    let accounts = f.number("SELECT count(*) FROM accounts").await;
+    f.refused("target at 032. Upgrade both installs and run migrations first")
+        .await;
+    assert_eq!(
+        f.number("SELECT count(*) FROM alembic_version WHERE version_num='032'")
+            .await,
+        1
+    );
+    assert_eq!(f.number("SELECT count(*) FROM accounts").await, accounts);
+}
+
+#[tokio::test]
 async fn failed_insert_and_failed_recount_roll_back() {
     let f = Fixture::new().await;
     write(f.media.join("-7/photo"), b"photo");

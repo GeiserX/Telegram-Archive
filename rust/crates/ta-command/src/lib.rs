@@ -208,11 +208,14 @@ fn writes(cmd: &Command) -> bool {
         | Command::FillGaps { .. }
         | Command::BackfillTopics { .. } => true,
         Command::Import(import) => !import.dry_run,
-        Command::Merge(merge) => !merge.dry_run,
         Command::ReclassifyRoundVideos { dry_run, .. } => !dry_run,
         Command::CheckMedia { repair, .. } => *repair,
         Command::BackfillDetails { apply, .. } => *apply,
-        Command::Auth { .. }
+        // Merge refuses a target below the head revision before it writes
+        // anything, so a refusal never leaves a migrated target behind.
+        // The operator runs `migrate` first.
+        Command::Merge(_)
+        | Command::Auth { .. }
         | Command::Config
         | Command::Migrate { .. }
         | Command::Export(_)
