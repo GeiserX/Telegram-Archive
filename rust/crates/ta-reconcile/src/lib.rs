@@ -126,12 +126,22 @@ async fn run(
                 }
                 below = ids.last().copied();
                 // A failed write rolls back its own batch only. As in 9.x the
-                // scan goes on, and the next read stops it if the database is gone.
-                match sync_batch(store, source, peer, &ids, cfg, &mut changes, &mut rich).await {
-                    Ok(BatchStatus::Continue) => {}
-                    Ok(BatchStatus::Flood) | Err(_) => changes.failed_batches += 1,
-                }
-                if ids.len() < 100 {
+                // scan goes on, and the next read stops it if the database is
+                // gone, so a failed last batch still gets that read.
+                let failed =
+                    match sync_batch(store, source, peer, &ids, cfg, &mut changes, &mut rich).await
+                    {
+                        Ok(BatchStatus::Continue) => false,
+                        Ok(BatchStatus::Flood) => {
+                            changes.failed_batches += 1;
+                            false
+                        }
+                        Err(_) => {
+                            changes.failed_batches += 1;
+                            true
+                        }
+                    };
+                if ids.len() < 100 && !failed {
                     break;
                 }
             }

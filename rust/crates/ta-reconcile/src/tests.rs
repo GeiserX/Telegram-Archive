@@ -23,6 +23,8 @@ struct Synthetic {
     updates: RefCell<VecDeque<ReadResult<e::Updates>>>,
     access: RefCell<VecDeque<ReadResult<bool>>>,
     requests: RefCell<Vec<Vec<i32>>>,
+    /// Close this pool at the next lookup: the database is gone.
+    lost: RefCell<Option<SqlitePool>>,
 }
 
 impl Synthetic {
@@ -45,6 +47,10 @@ impl Source for Synthetic {
     }
     async fn lookup(&self, _: PeerRef, ids: &[i32], _: bool) -> ReadResult<Messages> {
         self.requests.borrow_mut().push(ids.to_vec());
+        let lost = self.lost.borrow_mut().take();
+        if let Some(pool) = lost {
+            pool.close().await;
+        }
         self.lookups
             .borrow_mut()
             .pop_front()
@@ -755,6 +761,18 @@ async fn legacy_photo_replaced_with_caption_does_not_keep_the_old_file_current()
     .await
     .unwrap();
     assert_eq!(kept, ["kept.jpg"]);
+}
+
+// A failed write skips its batch, and the next read stops the pass if the
+// database is gone. The last, short batch must get that read too.
+#[tokio::test]
+async fn a_database_lost_on_the_last_batch_fails_the_pass() {
+    let (db, p) = fixture().await;
+    let store = Store::new(&db, 1, 10).await.unwrap();
+    let s = Synthetic::default();
+    s.reply(vec![message(1, "after").into()]);
+    *s.lost.borrow_mut() = Some(p);
+    assert!(run(&store, &s, &config(), vec![42], false).await.is_err());
 }
 
 #[tokio::test]

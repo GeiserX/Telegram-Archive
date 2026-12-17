@@ -1051,20 +1051,65 @@ impl Tx {
 
 impl Archive {
     pub(super) async fn writer(&self) -> Result<Tx> {
-        let mut t = Tx::begin(&self.db).await?;
+        Self::lock(&self.db, self.account).await
+    }
+
+    async fn lock(db: &Database, account: i32) -> Result<Tx> {
+        let mut t = Tx::begin(db).await?;
         if let Tx::Pg(c) = &mut t {
             // Serialize live and sweep decisions for this account. Never hold
             // the lock during a transport request or file transfer.
             sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
-                .bind(self.account)
+                .bind(account)
                 .fetch_one(&mut **c)
                 .await?;
         }
         Ok(t)
     }
 
-    pub(super) async fn start(&self, now: Time) -> Result<()> {
+    /// Mark a sweep as running. `stamp` receives the start time written with
+    /// the flag before the commit, so a reset can tell this sweep's flag from
+    /// a newer one's. Each stamp is later than the stored one, so no two
+    /// sweeps ever share one.
+    pub(super) async fn start(&self, now: Time, stamp: &mut Option<String>) -> Result<()> {
         let mut t = self.writer().await?;
+        let stored: Option<(String,)> = match &mut t {
+            // Two accounts lock different rows, so lock the stamp too. With
+            // no stored stamp FOR UPDATE locks nothing, so make the row
+            // first. Its empty value never parses as a stamp, and this
+            // transaction replaces it before the commit.
+            Tx::Pg(c) => {
+                sqlx::query(
+                    "INSERT INTO metadata(key,value) VALUES('last_backup_time','')
+                     ON CONFLICT(key) DO NOTHING",
+                )
+                .execute(&mut **c)
+                .await?;
+                sqlx::query_as("SELECT value FROM metadata WHERE key='last_backup_time' FOR UPDATE")
+                    .fetch_optional(&mut **c)
+                    .await?
+            }
+            // BEGIN IMMEDIATE already serializes every SQLite writer.
+            Tx::Lite(c) => {
+                sqlx::query_as("SELECT value FROM metadata WHERE key='last_backup_time'")
+                    .fetch_optional(&mut **c)
+                    .await?
+            }
+        };
+        let mut started = now;
+        if let Some((v,)) = &stored
+            && let Ok(last) = Time::parse_from_str(v.trim_end_matches('Z'), "%FT%T%.f")
+        {
+            started = started.max(last + chrono::TimeDelta::microseconds(1));
+        }
+        // A stored value that does not parse is still never reused.
+        while stored
+            .as_ref()
+            .is_some_and(|(v,)| *v == format!("{}Z", iso(started)))
+        {
+            started += chrono::TimeDelta::microseconds(1);
+        }
+        let started = format!("{}Z", iso(started));
         t.meta("owner_id", &self.owner.to_string()).await?;
         run!(
             &mut t,
@@ -1072,14 +1117,29 @@ impl Archive {
             self.account,
             self.owner
         );
-        t.meta("last_backup_time", &format!("{}Z", iso(now)))
-            .await?;
+        t.meta("last_backup_time", &started).await?;
         t.meta("backup_in_progress", "1").await?;
+        *stamp = Some(started);
         t.commit().await
     }
     pub(super) async fn finish(&self) -> Result<()> {
-        let mut t = self.writer().await?;
+        Self::clear(&self.db, self.account).await
+    }
+    pub(super) async fn clear(db: &Database, account: i32) -> Result<()> {
+        let mut t = Self::lock(db, account).await?;
         t.meta("backup_in_progress", "0").await?;
+        t.commit().await
+    }
+    /// Clear the flag only while the sweep that wrote `stamp` owns it. A
+    /// newer sweep writes its own stamp with its flag.
+    pub(super) async fn clear_own(db: &Database, account: i32, stamp: &str) -> Result<()> {
+        let mut t = Self::lock(db, account).await?;
+        run!(
+            &mut t,
+            "UPDATE metadata SET value='0' WHERE key='backup_in_progress'
+            AND EXISTS(SELECT 1 FROM metadata WHERE key='last_backup_time' AND value=$1)",
+            stamp
+        );
         t.commit().await
     }
 
