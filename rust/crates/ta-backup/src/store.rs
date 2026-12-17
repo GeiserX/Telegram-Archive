@@ -1074,12 +1074,22 @@ impl Archive {
     pub(super) async fn start(&self, now: Time, stamp: &mut Option<String>) -> Result<()> {
         let mut t = self.writer().await?;
         let stored: Option<(String,)> = match &mut t {
-            // Two accounts lock different rows, so lock the stamp too.
+            // Two accounts lock different rows, so lock the stamp too. With
+            // no stored stamp FOR UPDATE locks nothing, so make the row
+            // first. Its empty value never parses as a stamp, and this
+            // transaction replaces it before the commit.
             Tx::Pg(c) => {
+                sqlx::query(
+                    "INSERT INTO metadata(key,value) VALUES('last_backup_time','')
+                     ON CONFLICT(key) DO NOTHING",
+                )
+                .execute(&mut **c)
+                .await?;
                 sqlx::query_as("SELECT value FROM metadata WHERE key='last_backup_time' FOR UPDATE")
                     .fetch_optional(&mut **c)
                     .await?
             }
+            // BEGIN IMMEDIATE already serializes every SQLite writer.
             Tx::Lite(c) => {
                 sqlx::query_as("SELECT value FROM metadata WHERE key='last_backup_time'")
                     .fetch_optional(&mut **c)

@@ -875,7 +875,93 @@ async fn postgres_capture() {
     .unwrap();
     assert_eq!(remaining, (0, 0));
     late_reset_after_three_starts(&db, &a).await;
+    first_starts_without_a_stored_stamp(&db, &socket).await;
     db.close().await;
+}
+
+/// Two accounts start on a database with no stored stamp. The test holds a
+/// row that each start writes later, so both are inside their start
+/// transactions at once. They still get different stamps, and the older
+/// sweep's late reset leaves the newer sweep's flag.
+#[cfg(unix)]
+async fn first_starts_without_a_stored_stamp(db: &Database, media: &std::path::Path) {
+    let Database::Postgres(pool) = db else {
+        unreachable!()
+    };
+    sqlx::query("DELETE FROM metadata WHERE key IN ('last_backup_time','backup_in_progress')")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO metadata(key,value) VALUES('owner_id','33') ON CONFLICT(key) DO NOTHING",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let older = Arc::new(
+        Archive::open(db.clone(), media.join("older"), 33, 1, "Synthetic")
+            .await
+            .unwrap(),
+    );
+    let newer = Arc::new(
+        Archive::open(db.clone(), media.join("newer"), 34, 1, "Other")
+            .await
+            .unwrap(),
+    );
+    let at = time() + TimeDelta::hours(2);
+    let waiting = |n: i64| async move {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let blocked: i64 =
+                sqlx::query_scalar("SELECT count(DISTINCT pid) FROM pg_locks WHERE NOT granted")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            if blocked >= n {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the starts never met");
+            tokio::task::yield_now().await;
+        }
+    };
+    let sweep = |archive: &Arc<Archive>, reached: &Arc<AtomicBool>| {
+        let (archive, mut client) = (archive.clone(), Transport::new(vec![]));
+        client.stall = Some(reached.clone());
+        tokio::spawn(async move {
+            let _ = archive.sweep(&mut client, at, 2.try_into().unwrap()).await;
+        })
+    };
+    let (older_reached, newer_reached) = (Arc::default(), Arc::default());
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT value FROM metadata WHERE key='owner_id' FOR UPDATE")
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    let first = sweep(&older, &older_reached);
+    waiting(1).await;
+    let second = sweep(&newer, &newer_reached);
+    waiting(2).await;
+    hold.commit().await.unwrap();
+    while !(older_reached.load(Ordering::SeqCst) && newer_reached.load(Ordering::SeqCst)) {
+        tokio::task::yield_now().await;
+    }
+    let stamp: String =
+        sqlx::query_scalar("SELECT value FROM metadata WHERE key='last_backup_time'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stamp,
+        format!("{}Z", (at + TimeDelta::microseconds(1)).format("%FT%T%.6f"))
+    );
+    first.abort();
+    let _ = first.await;
+    older.settle().await;
+    assert_eq!(flag(db).await, "1");
+    second.abort();
+    let _ = second.await;
+    newer.settle().await;
+    assert_eq!(flag(db).await, "0");
 }
 
 #[tokio::test]
