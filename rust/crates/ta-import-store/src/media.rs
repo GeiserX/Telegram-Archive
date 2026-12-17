@@ -114,7 +114,8 @@ pub(super) async fn publish(tx: &mut Tx, key: ChatKey, row: &Media, mode: Write)
             checked::<_, i64>(row.file_size)?,
             &row.content_hash
         );
-        if changed.is_some_and(|(changed,)| changed) {
+        // A row removed since verification stays removed.
+        if changed.is_none_or(|(changed,)| changed) {
             return Ok(false);
         }
     }

@@ -53,6 +53,7 @@ struct Faults {
     reclassify_on_refresh: bool,
     requeue_on_refresh: bool,
     replace_on_refresh: bool,
+    delete_on_refresh: bool,
     change_export: Option<(std::path::PathBuf, String)>,
 }
 
@@ -117,6 +118,12 @@ impl Storage for Faults {
             moved.kind = "document".into();
             moved.file_path = "elsewhere/item.bin".into();
             self.db.upsert_media(k, moved)?;
+        }
+        if self.delete_on_refresh {
+            // Cleanup removes the row and its file after verification.
+            for rows in self.db.media.values_mut() {
+                rows.retain(|row| row.id != m.id);
+            }
         }
         if self.replace_on_refresh {
             // A verification repair commits new bytes at the same path.
@@ -183,6 +190,39 @@ fn refresh_keeps_a_replacement_committed_after_verification() {
         (rows[0].file_size, rows[0].content_hash.as_deref()),
         (size + 5, Some("replaced"))
     );
+}
+
+#[test]
+fn refresh_does_not_recreate_a_row_removed_after_verification() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut opts = setup(root);
+    let media = root.join("media");
+    let mut faults = Faults::default();
+    import(&mut faults, root, &media, &opts).unwrap();
+    opts.merge = true;
+    faults.delete_on_refresh = true;
+    import(&mut faults, root, &media, &opts).unwrap();
+    assert!(faults.db.media.values().all(Vec::is_empty));
+}
+
+#[test]
+fn a_replacement_copy_does_not_keep_the_old_hash() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut opts = setup(root);
+    let media = root.join("media");
+    let mut db = MemoryStore::default();
+    import(&mut db, root, &media, &opts).unwrap();
+    // The archived file is gone; its row still names the old bytes.
+    let row = db.media.values_mut().flatten().next().unwrap();
+    row.content_hash = Some("old bytes".into());
+    fs::remove_file(media.join(&row.file_path)).unwrap();
+    opts.merge = true;
+    import(&mut db, root, &media, &opts).unwrap();
+    let row = db.media.values().flatten().next().unwrap();
+    assert!(media.join(&row.file_path).is_file());
+    assert_eq!(row.content_hash, None);
 }
 
 #[test]

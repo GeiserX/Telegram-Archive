@@ -361,6 +361,8 @@ impl Pending {
                 Outcome::Skipped
             });
         }
+        // New bytes: the archive's old hash does not describe them.
+        self.row.content_hash = None;
         // A storage error can mean the commit succeeded. Only undo a
         // definite loss, and never unlink a file the winner adopted.
         if db.publish_media(key, self.row.clone())? {

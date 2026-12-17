@@ -375,10 +375,30 @@ async fn exercise(url: &str) {
         db,
         "UPDATE media SET content_hash='keep' WHERE id='import_-5_1' AND account_id=2"
     );
-    let refreshed = tokio::task::spawn_blocking(move || store.refresh_media(key, seen).unwrap())
+    let mut gone = seen.clone();
+    let (mut store, refreshed) = tokio::task::spawn_blocking(move || {
+        let refreshed = store.refresh_media(key, seen).unwrap();
+        (store, refreshed)
+    })
+    .await
+    .unwrap();
+    assert!(refreshed);
+    // Cleanup removed the verified row: the refresh must not recreate it.
+    run!(
+        db,
+        "DELETE FROM media WHERE id='import_-5_4' AND account_id=2"
+    );
+    gone.id = "import_-5_4".into();
+    gone.message_id = 4;
+    let refreshed = tokio::task::spawn_blocking(move || store.refresh_media(key, gone).unwrap())
         .await
         .unwrap();
-    assert!(refreshed);
+    assert!(!refreshed);
+    let (rows,): (i64,) = one!(
+        db,
+        "SELECT count(*) FROM media WHERE id='import_-5_4' AND account_id=2"
+    );
+    assert_eq!(rows, 0);
 
     // A rejected version rolls back even earlier writes in the same batch.
     run!(

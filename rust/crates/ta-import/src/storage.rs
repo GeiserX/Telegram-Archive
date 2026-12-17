@@ -116,28 +116,31 @@ pub trait Storage {
     /// Serialize the check and write with backup. False means backup won.
     fn publish_media(&mut self, key: ChatKey, row: Media) -> Result<bool>;
     /// Apply the same publication guard to a verified metadata refresh.
-    /// False also means the row changed type or path, was requeued, or
-    /// now records other bytes (size or hash) than the import verified.
+    /// False also means the row is gone, changed type or path, was
+    /// requeued, or now records other bytes (size or hash) than the import
+    /// verified.
     /// Durable adapters must also preserve byte-specific columns outside Media.
     fn refresh_media(&mut self, key: ChatKey, mut row: Media) -> Result<bool> {
-        if let Some(old) = self
+        // A row removed since verification stays removed.
+        let Some(old) = self
             .media_rows(key, row.message_id)?
             .into_iter()
             .find(|m| m.id == row.id)
+        else {
+            return Ok(false);
+        };
+        if old.kind != row.kind
+            || old.file_path != row.file_path
+            || !old.downloaded
+            || old.file_size != row.file_size
+            || old.content_hash != row.content_hash
         {
-            if old.kind != row.kind
-                || old.file_path != row.file_path
-                || !old.downloaded
-                || old.file_size != row.file_size
-                || old.content_hash != row.content_hash
-            {
-                return Ok(false);
-            }
-            row.mime_type = row.mime_type.or(old.mime_type);
-            row.width = row.width.or(old.width);
-            row.height = row.height.or(old.height);
-            row.duration = row.duration.or(old.duration);
+            return Ok(false);
         }
+        row.mime_type = row.mime_type.or(old.mime_type);
+        row.width = row.width.or(old.width);
+        row.height = row.height.or(old.height);
+        row.duration = row.duration.or(old.duration);
         self.publish_media(key, row)
     }
     /// Recount distinct archived messages even when a merge fills a gap
