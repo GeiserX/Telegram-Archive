@@ -1,6 +1,6 @@
 use crate::{Provider, languages};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -233,7 +233,7 @@ pub fn options_tag(options: &Value) -> String {
             write!(ascii, "\\u{unit:04x}").unwrap()
         }
     }
-    format!("{:x}", Sha256::digest(ascii.as_bytes()))[..12].to_owned()
+    hex::encode(Sha256::digest(ascii.as_bytes()))[..12].to_owned()
 }
 
 pub fn attempt_key(hash: &str, earlier: usize, options: Option<&Value>) -> String {

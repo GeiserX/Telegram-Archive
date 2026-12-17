@@ -299,7 +299,10 @@ pub(super) async fn serve(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
-    let etag = format!("\"{:x}\"", Md5::digest(format!("{stamp:?}-{len}")));
+    let etag = format!(
+        "\"{}\"",
+        hex::encode(Md5::digest(format!("{stamp:?}-{len}")))
+    );
     let mut response = Response::builder()
         .header(CACHE_CONTROL, cache)
         .header(ETAG, &etag);

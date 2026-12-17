@@ -231,7 +231,17 @@ fn inspect(path: PathBuf, expected: u64) -> Option<File> {
         return None;
     }
     let mut hash = Sha256::new();
-    let bytes = std::io::copy(&mut std::fs::File::open(&target).ok()?, &mut hash).ok()?;
+    let mut file = std::fs::File::open(&target).ok()?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut bytes = 0;
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        bytes += n as u64;
+    }
     (bytes == expected).then(|| File {
         path: path.to_string_lossy().into_owned(),
         hash: hex::encode(hash.finalize()),
