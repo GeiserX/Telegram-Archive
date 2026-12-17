@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
@@ -378,7 +378,7 @@ fn client(server: &MockServer) -> TranscriptionClient {
 async fn restart_reconciles_the_persisted_job_then_copies_without_resubmitting() {
     let mut a = Archive::new().await;
     let server = MockServer::start().await;
-    let digest = format!("{:x}", Sha256::digest(AUDIO));
+    let digest = hex::encode(Sha256::digest(AUDIO));
     a.seed(1, 10, "original", "voice", None).await;
     fs::write(a.file(1, "original"), AUDIO).unwrap();
     let settings = DrainSettings {
@@ -515,7 +515,7 @@ async fn synchronous_file_refusal_preserves_engine_identity() {
 async fn repair_restores_verified_twins_and_only_refetches_when_permitted() {
     let a = Archive::new().await;
     let r = a.runner();
-    let digest = format!("{:x}", Sha256::digest(AUDIO));
+    let digest = hex::encode(Sha256::digest(AUDIO));
     a.seed(1, 1, "missing", "voice", Some(&digest)).await;
     a.seed(2, 2, "missing", "voice", Some(&digest)).await;
     let media = r

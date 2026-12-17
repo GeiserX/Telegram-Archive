@@ -12,7 +12,7 @@ use openidconnect::{
         CoreClientAuthMethod, CoreGenderClaim, CoreJsonWebKeySet,
         CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm,
     },
-    http, reqwest,
+    http,
     url::Url,
 };
 use serde::{Deserialize, Serialize};
@@ -99,21 +99,10 @@ impl Discovery {
         let client = self
             .http
             .get_or_init(|| {
-                let mut builder = reqwest::Client::builder();
-                if let Some(path) =
-                    ta_config::environment::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty())
-                {
-                    let bytes = std::fs::read(path).ok()?;
-                    let certs = reqwest::Certificate::from_pem_bundle(&bytes).ok()?;
-                    if certs.is_empty() {
-                        return None;
-                    }
-                    builder = builder.tls_built_in_root_certs(false);
-                    for cert in certs {
-                        builder = builder.add_root_certificate(cert);
-                    }
-                }
-                builder
+                let ca = ta_config::environment::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty());
+                let tls = ta_http::tls_config(ca.as_deref().map(std::path::Path::new))?;
+                reqwest::Client::builder()
+                    .tls_backend_preconfigured(tls)
                     .https_only(true)
                     .redirect(reqwest::redirect::Policy::none())
                     .timeout(Duration::from_secs(10))

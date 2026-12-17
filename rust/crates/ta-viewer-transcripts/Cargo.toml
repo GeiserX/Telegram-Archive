@@ -20,8 +20,8 @@ tokio = { version = "1", features = ["sync"] }
 url = "2"
 
 [dev-dependencies]
-base64 = "0.22"
-hmac = "0.12"
-sha2 = "0.10"
+base64 = "0.23"
+hmac = "0.13"
+sha2 = "0.11"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tower = { version = "0.5", features = ["util"] }
