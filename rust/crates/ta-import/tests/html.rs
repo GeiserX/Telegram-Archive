@@ -451,3 +451,103 @@ fn day_separators_and_non_positive_ids_do_not_block_the_cursor() {
         }
     }
 }
+
+#[test]
+fn desktop_5_attachments_keep_their_file_duration_and_round_video_kind() {
+    // Telegram Desktop 5 writes the attachment link on the .media element
+    // itself and the duration in its status line.
+    let attachment = |kind: &str, href: &str, status: &str| {
+        format!(
+            r#"<div class="media_wrap clearfix"><a class="media clearfix pull_left block_link {kind}" href="{href}">
+            <div class="fill pull_left"></div><div class="body"><div class="title bold">Title</div>
+            <div class="description">Performer</div><div class="status details">{status}</div></div></a></div>"#
+        )
+    };
+    let rows = [
+        message(
+            1,
+            &attachment(
+                "media_voice_message",
+                "voice_messages/audio_1.ogg",
+                "00:07, 12.3 KB",
+            ),
+        ),
+        message(
+            2,
+            &attachment("media_audio_file", "files/song.mp3", "03:25, 4.1 MB"),
+        ),
+        message(3, &attachment("media_file", "files/report.pdf", "12.3 KB")),
+        message(
+            4,
+            &attachment(
+                "media_video",
+                "round_video_messages/file_1.mp4",
+                "00:05, 300.0 KB",
+            ),
+        ),
+    ];
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let media = root.join("media");
+    fs::write(
+        root.join("messages.html"),
+        format!("{HEADER}{}", rows.concat()),
+    )
+    .unwrap();
+    for path in [
+        "voice_messages/audio_1.ogg",
+        "files/song.mp3",
+        "files/report.pdf",
+        "round_video_messages/file_1.mp4",
+    ] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), path).unwrap();
+    }
+    let mut store = HtmlStore {
+        archive: Some(MemoryStore::default()),
+        ..Default::default()
+    };
+    let summary = import(&mut store, root, &media, &options()).unwrap();
+    assert_eq!((summary.total_messages, summary.total_media), (4, 4));
+    let db = store.db();
+    let row = |id: i64| {
+        let row = &db.media[&(KEY, id)][0];
+        (row.kind.as_str(), row.duration)
+    };
+    assert_eq!(row(1), ("voice", Some(7)));
+    assert_eq!(row(2), ("audio", Some(205)));
+    assert_eq!(row(3), ("document", None));
+    assert_eq!(row(4), ("video_note", Some(5)));
+}
+
+#[test]
+fn an_unreadable_message_block_holds_the_cursor() {
+    let bodyless = r#"<div class="message default" id="message2"></div>"#;
+    let unparsed = r#"<div class="message default" id="message2x"><div class="body">
+        <div class="date" title="15.01.2024 10:00:00 UTC+02:00"></div></div></div>"#;
+    // A day separator has a negative ID and still never holds the cursor.
+    let separator = r#"<div class="message service" id="message-1"></div>"#;
+    for (middle, skipped, cursor) in [
+        (bodyless, 1, None),
+        (unparsed, 1, None),
+        (separator, 0, Some(3)),
+    ] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let rows = [
+            HEADER.to_owned(),
+            message(1, ""),
+            middle.to_owned(),
+            message(3, ""),
+        ];
+        fs::write(root.join("messages.html"), rows.concat()).unwrap();
+        let mut store = HtmlStore {
+            archive: Some(MemoryStore::default()),
+            ..Default::default()
+        };
+        let summary = import(&mut store, root, root, &options()).unwrap();
+        assert_eq!(summary.total_messages, 2);
+        assert_eq!(summary.details[0].skipped_messages, skipped);
+        assert_eq!(store.db().sync.get(&KEY).map(|s| s.last_message_id), cursor);
+    }
+}

@@ -1,1 +1,2 @@
 - Import multi-page Desktop HTML exports with an explicit chat ID, and resume an interrupted JSON import with the same command. Only the version that started an import resumes it: 9.x and 10.x do not resume each other's imports, and neither clears the other's progress. To finish with the other version, run the same command with `--merge`.
+- HTML imports from Telegram Desktop 5 keep attachments, voice and audio durations and round videos, and a message the importer can't read no longer lets backup skip past it.
