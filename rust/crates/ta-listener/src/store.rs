@@ -511,43 +511,52 @@ impl Listener<'_> {
             && user["phone"].is_null()
             && user["bot"] != true
         {
-            // As 9.x does, a removed name is cleared. This chat and sender
-            // carry no username, phone or chat last name, so those go. The
-            // backup writer then sets the first names.
-            write!(
+            // The backup writer sets only the first names. As 9.x does, a
+            // removed name is cleared, so a stored name this envelope lacks
+            // takes the wider insert, which clears it with the message.
+            let chat: Option<(Option<String>, Option<String>)> = rows!(
                 &mut tx,
-                "UPDATE chats SET username=NULL,last_name=NULL WHERE account_id=$1 AND id=$2",
-                a, c
+                fetch_optional,
+                "SELECT username,last_name FROM chats WHERE account_id=$1 AND id=$2",
+                a,
+                c
             );
-            write!(
+            let stored: Option<(Option<String>, Option<String>, Option<String>)> = rows!(
                 &mut tx,
-                "UPDATE users SET username=NULL,phone=NULL,last_name=$2 WHERE id=$1",
-                sender_id,
-                user["last_name"].as_str().filter(|s| !s.trim().is_empty())
+                fetch_optional,
+                "SELECT username,phone,last_name FROM users WHERE id=$1",
+                sender_id
             );
-            tx.commit().await?;
-            let peer = User {
-                id: c,
-                first_name: first.into(),
-            };
-            let m = ta_backup::Message {
-                id,
-                date: msg.date(),
-                sender: User {
-                    id: sender_id,
-                    first_name: name.into(),
-                },
-                text: text.into(),
-                reply_to: reply,
-                edit_date: msg.edit_date(),
-                document: None,
-                reactions: None,
-            };
-            self.archive
-                .listener()
-                .dispatch(client, &peer, Update::New(m), now)
-                .await?;
-            return Ok((Outcome::Inserted, None));
+            let last = user["last_name"].as_str().filter(|s| !s.trim().is_empty());
+            let current = chat.is_none_or(|(u, l)| u.is_none() && l.is_none())
+                && stored.map_or(last.is_none(), |(u, p, l)| {
+                    u.is_none() && p.is_none() && l.as_deref() == last
+                });
+            if current {
+                tx.commit().await?;
+                let peer = User {
+                    id: c,
+                    first_name: first.into(),
+                };
+                let m = ta_backup::Message {
+                    id,
+                    date: msg.date(),
+                    sender: User {
+                        id: sender_id,
+                        first_name: name.into(),
+                    },
+                    text: text.into(),
+                    reply_to: reply,
+                    edit_date: msg.edit_date(),
+                    document: None,
+                    reactions: None,
+                };
+                self.archive
+                    .listener()
+                    .dispatch(client, &peer, Update::New(m), now)
+                    .await?;
+                return Ok((Outcome::Inserted, None));
+            }
         }
         if !edit || prior.is_none() {
             let kind = peers.kind(c).map(|k| {
