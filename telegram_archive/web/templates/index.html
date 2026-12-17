@@ -5091,6 +5091,11 @@
         html[dir="rtl"] .message-bubble {
             border-radius: var(--r-tr) var(--r-tl) var(--r-bl) var(--r-br);
         }
+        /* A picture that fills the top of a bubble takes the same swapped
+           corners, or a joined corner shows the fill beside the picture. */
+        html[dir="rtl"] .message-bubble:not(.bubble-media-only) .media-block.is-edge:first-child {
+            border-radius: var(--r-tr) var(--r-tl) 0 0;
+        }
         html[dir="rtl"] .message-row.run-end > .message-bubble.bubble-in::after,
         html[dir="rtl"] .change-row > .change-bubble::after {
             left: auto;

@@ -515,6 +515,9 @@ def test_the_template_wires_the_panel_the_way_the_functions_expect() -> None:
     )
 
     assert html.count('class="pane-resize-handle hidden lg:block"') == 2, "one handle per pane, both desktop only"
+    # Logical edges: each handle stays on its pane's inner edge in a right-to-left layout.
+    assert ".chat-list-pane > .pane-resize-handle { inset-inline-end: -5px; }" in html
+    assert ".info-panel > .pane-resize-handle { inset-inline-start: -5px; }" in html
     assert 'class="chat-list-pane relative bg-tg-sidebar' in html, "the chat list width is a CSS variable"
     assert "'--chat-list-width': chatListWidth + 'px'" in html
     assert '@click="selectMessage(msg, $event)"' in html

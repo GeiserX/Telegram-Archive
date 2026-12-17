@@ -749,14 +749,25 @@ def test_rtl_keeps_archived_facts_in_order_and_mirrors_direction() -> None:
         'html[dir="rtl"] .message-bubble {\n            border-radius: var(--r-tr) var(--r-tl) var(--r-bl) var(--r-br);'
         in html
     )
-    for selector in (
-        'html[dir="rtl"] .message-row.run-end > .message-bubble.bubble-in::after',
-        'html[dir="rtl"] .message-row.run-end > .message-bubble.bubble-out::after',
-        'html[dir="rtl"] .change-row > .change-bubble::after',
+    incoming = {"left: auto", "right: -8.5px", "transform: scaleX(-1)"}
+    outgoing = {"right: auto", "left: -8.5px", "transform: scaleX(-1)"}
+    for selector, declarations in (
+        ('html[dir="rtl"] .message-row.run-end > .message-bubble.bubble-in::after', incoming),
+        ('html[dir="rtl"] .change-row > .change-bubble::after', incoming),
+        ('html[dir="rtl"] .message-row.run-end > .message-bubble.bubble-out::after', outgoing),
+        ('html[dir="rtl"] .change-row {', {"padding-left: 0", "padding-right: 9px"}),
+        # A picture at the top of a bubble takes the bubble's swapped corners.
+        (
+            'html[dir="rtl"] .message-bubble:not(.bubble-media-only) .media-block.is-edge:first-child {',
+            {"border-radius: var(--r-tr) var(--r-tl) 0 0"},
+        ),
+        # Back arrows and the Archived Chats chevron point the other way.
+        ('html[dir="rtl"] .rtl-flip {', {"transform: scaleX(-1)"}),
     ):
-        assert selector in html, selector
-    # Back arrows and the Archived Chats chevron point the other way.
-    assert 'html[dir="rtl"] .rtl-flip' in html
+        start = html.index(selector)
+        body = html[html.index("{", start) + 1 : html.index("}", start)]
+        assert {line.strip() for line in body.split(";") if line.strip()} == declarations, selector
+    assert 'class="tg-fact-value hit-40 text-start break-all' in html, "the username aligns to the start edge"
     for handler in (
         "closeChatFromHeader()",
         "closeChangesFeed()",
