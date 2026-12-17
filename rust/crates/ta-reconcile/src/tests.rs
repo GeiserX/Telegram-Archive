@@ -12,6 +12,8 @@ use ta_telegram::{
 };
 
 mod edits;
+#[cfg(unix)]
+mod postgres;
 
 #[derive(Default)]
 struct Synthetic {

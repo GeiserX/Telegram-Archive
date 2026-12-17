@@ -116,13 +116,18 @@ pub trait Storage {
     /// Serialize the check and write with backup. False means backup won.
     fn publish_media(&mut self, key: ChatKey, row: Media) -> Result<bool>;
     /// Apply the same publication guard to a verified metadata refresh.
+    /// False also means the row changed type or path, or was requeued,
+    /// after verification.
     /// Durable adapters must also preserve byte-specific columns outside Media.
     fn refresh_media(&mut self, key: ChatKey, mut row: Media) -> Result<bool> {
         if let Some(old) = self
             .media_rows(key, row.message_id)?
             .into_iter()
-            .find(|m| m.id == row.id && m.file_path == row.file_path)
+            .find(|m| m.id == row.id)
         {
+            if old.kind != row.kind || old.file_path != row.file_path || !old.downloaded {
+                return Ok(false);
+            }
             row.mime_type = row.mime_type.or(old.mime_type);
             row.width = row.width.or(old.width);
             row.height = row.height.or(old.height);

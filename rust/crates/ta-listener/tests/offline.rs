@@ -900,6 +900,8 @@ async fn topic_creation_and_channel_deletion_use_separate_gates() {
 
 #[path = "offline/delivery.rs"]
 mod delivery;
+#[path = "offline/postgres.rs"]
+mod postgres;
 #[path = "offline/reactions.rs"]
 mod reactions;
 
@@ -1137,7 +1139,7 @@ async fn listener_times_keep_six_fractional_digits() {
     let at = chrono::DateTime::from_timestamp(1_735_689_600, 123_456_789)
         .unwrap()
         .naive_utc();
-    let _clock = ta_backup::fix_clock(at);
+    let _clock = ta_clock::fix(at.and_utc());
     let cfg = config(&[("LISTEN_DELETIONS", "true")]);
     let (mut l, p) = setup(&cfg).await;
     l.apply(
@@ -1665,7 +1667,7 @@ async fn rows(l: &mut Listener<'_>, ids: std::ops::RangeInclusive<i32>) {
 }
 
 async fn a_denial_survives_a_restart(db: Database) {
-    let _clock = ta_backup::fix_clock(instant(0));
+    let _clock = ta_clock::fix(instant(0).and_utc());
     let cfg = guarded("1");
     let mut l = reopen(&db, &cfg).await;
     rows(&mut l, 2..=3).await;
@@ -1697,7 +1699,7 @@ async fn a_denial_survives_a_restart(db: Database) {
 }
 
 async fn charges_survive_a_restart(db: Database) {
-    let _clock = ta_backup::fix_clock(instant(0));
+    let _clock = ta_clock::fix(instant(0).and_utc());
     let cfg = guarded("1");
     let mut l = reopen(&db, &cfg).await;
     rows(&mut l, 2..=3).await;
@@ -1734,7 +1736,7 @@ async fn deletion_charges_survive_a_restart() {
 
 #[tokio::test]
 async fn two_listeners_charge_one_window() {
-    let _clock = ta_backup::fix_clock(instant(0));
+    let _clock = ta_clock::fix(instant(0).and_utc());
     let cfg = guarded("2");
     let (mut a, p) = setup(&cfg).await;
     let db = Database::Sqlite(p);
@@ -1770,7 +1772,7 @@ async fn an_expired_denial_is_decided_again() {
     let cfg = guarded("1");
     let (mut l, p) = setup(&cfg).await;
     {
-        let _clock = ta_backup::fix_clock(instant(0));
+        let _clock = ta_clock::fix(instant(0).and_utc());
         rows(&mut l, 2..=5).await;
         sqlx::query("CREATE TRIGGER fail_edit BEFORE UPDATE OF text ON messages WHEN NEW.id=5 BEGIN SELECT RAISE(ABORT,'retry'); END")
             .execute(&p)
@@ -1788,7 +1790,7 @@ async fn an_expired_denial_is_decided_again() {
         1
     );
     // Another envelope after the window decides afresh.
-    let _clock = ta_backup::fix_clock(instant(31));
+    let _clock = ta_clock::fix(instant(31).and_utc());
     l.apply(&mut Offline, &batch(vec![delete(&[3])]))
         .await
         .unwrap();
@@ -1800,7 +1802,7 @@ async fn an_expired_denial_is_decided_again() {
 
 #[tokio::test]
 async fn an_unreadable_limiter_row_is_replaced() {
-    let _clock = ta_backup::fix_clock(instant(0));
+    let _clock = ta_clock::fix(instant(0).and_utc());
     let cfg = guarded("1");
     let (mut l, p) = setup(&cfg).await;
     rows(&mut l, 2..=2).await;
@@ -1823,7 +1825,7 @@ async fn an_unreadable_limiter_row_is_replaced() {
 
 #[tokio::test]
 async fn a_failed_deletion_leaves_no_charge() {
-    let _clock = ta_backup::fix_clock(instant(0));
+    let _clock = ta_clock::fix(instant(0).and_utc());
     let cfg = guarded("1");
     let (mut l, p) = setup(&cfg).await;
     rows(&mut l, 2..=2).await;
@@ -1851,7 +1853,7 @@ async fn a_failed_deletion_leaves_no_charge() {
 // count in the stats until its transaction commits.
 #[tokio::test]
 async fn a_rolled_back_trip_is_not_counted() {
-    let _clock = ta_backup::fix_clock(instant(0));
+    let _clock = ta_clock::fix(instant(0).and_utc());
     let cfg = guarded("1");
     let (mut l, p) = setup(&cfg).await;
     rows(&mut l, 2..=3).await;
@@ -2044,7 +2046,7 @@ async fn postgres(name: &str) -> Database {
 #[tokio::test]
 #[ignore = "requires an empty disposable PostgreSQL database on a dedicated Unix socket"]
 async fn postgres_a_charge_waits_for_another_writer_of_its_row() {
-    let _clock = ta_backup::fix_clock(instant(0));
+    let _clock = ta_clock::fix(instant(0).and_utc());
     let db = postgres("listener_concurrent").await;
     let cfg = guarded("2");
     let mut l = reopen(&db, &cfg).await;

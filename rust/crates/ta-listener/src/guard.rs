@@ -22,7 +22,7 @@ fn parse(text: &str) -> Option<DateTime<Utc>> {
 
 /// The limiter clock, at the precision that a row stores.
 pub(crate) fn clock() -> DateTime<Utc> {
-    ta_backup::now().and_utc().trunc_subsecs(6)
+    ta_clock::now().trunc_subsecs(6)
 }
 
 /// The stored row: the active block, then each charge as (message, time, denied).

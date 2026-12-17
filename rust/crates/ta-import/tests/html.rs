@@ -1,5 +1,4 @@
 use std::fs;
-use std::io::ErrorKind;
 use ta_import::{media::Media, *};
 use tempfile::tempdir;
 
@@ -46,14 +45,15 @@ fn json_wins_even_when_invalid_and_needs_no_html_override() {
 }
 
 #[test]
-fn require_nonzero_override_before_decoding_and_read_all_pages_before_writes() {
+fn require_nonzero_override_before_decoding_and_report_unreadable_pages() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let mut db = MemoryStore::default();
+    // Desktop never writes messages1.html, so it is not a page.
     fs::write(root.join("messages1.html"), HEADER).unwrap();
     fs::write(root.join("messages3.html"), [0xff]).unwrap();
     assert!(matches!(
-        import(&mut db, root, root, &Options::default()),
+        import(&mut db, root, root, &options()),
         Err(Error::MissingExport)
     ));
     fs::write(root.join("messages2.html"), message(1, "")).unwrap();
@@ -69,16 +69,22 @@ fn require_nonzero_override_before_decoding_and_read_all_pages_before_writes() {
             assert!(error.to_string().contains("--chat-id"));
         }
     }
-    assert!(matches!(
-        import(&mut db, root, root, &options()),
-        Err(Error::Io(e)) if e.kind() == ErrorKind::InvalidData
-    ));
     assert!(db.chats.is_empty());
+    let summary = import(&mut db, root, root, &options()).unwrap();
+    assert_eq!(summary.total_messages, 1);
+    assert_eq!(
+        summary.warnings,
+        [
+            "messages.html is missing from the export",
+            "messages3.html could not be read"
+        ]
+    );
+    assert!(db.sync.is_empty());
     assert!(db.metadata.is_empty());
 }
 
 #[test]
-fn page_two_can_start_a_chat_and_the_first_gap_ends_it() {
+fn page_two_can_start_a_chat_and_later_pages_still_count() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let mut db = MemoryStore::default();
@@ -88,6 +94,15 @@ fn page_two_can_start_a_chat_and_the_first_gap_ends_it() {
     fs::write(root.join("messages4.html"), [0xff]).unwrap();
     let summary = import(&mut db, root, root, &options()).unwrap();
     assert_eq!((summary.chats_imported, summary.total_messages), (1, 0));
+    assert_eq!(summary.details[0].skipped_messages, 3);
+    assert_eq!(
+        summary.warnings,
+        [
+            "messages.html is missing from the export",
+            "messages3.html is missing from the export",
+            "messages4.html could not be read"
+        ]
+    );
     assert_eq!(summary.details[0].chat_id, KEY.chat_id);
     assert_eq!(db.chats[&KEY].0, None);
     assert_eq!(db.chats[&KEY].1.title.as_deref(), Some("Café"));
@@ -97,7 +112,7 @@ fn page_two_can_start_a_chat_and_the_first_gap_ends_it() {
 
 #[cfg(unix)]
 #[test]
-fn symlinked_controls_are_absent_and_a_rejected_number_ends_the_sequence() {
+fn symlinked_pages_are_unreadable_and_later_pages_still_count() {
     use std::os::unix::fs::symlink;
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -114,6 +129,7 @@ fn symlinked_controls_are_absent_and_a_rejected_number_ends_the_sequence() {
     fs::write(root.join("messages2.html"), message(8, "")).unwrap();
     let summary = import(&mut db, root, root, &options()).unwrap();
     assert_eq!(summary.total_messages, 1);
+    assert_eq!(summary.warnings.len(), 3);
     assert_eq!(summary.details[0].chat_name.as_deref(), Some("Unknown"));
     assert!(db.sync.is_empty());
 }
@@ -396,7 +412,8 @@ fn day_separators_and_non_positive_ids_do_not_block_the_cursor() {
     let dated = r#"<div class="message service" id="message-3"><div class="body details">
         <div class="date" title="15.01.2024 09:00:00"></div>Day</div></div>"#;
     let invalid = message(2, "").replace("15.01.2024", "31.02.2024");
-    for (rows, accepted, cursor) in [
+    // A separator is never a message, even with a body and a valid date.
+    for (rows, accepted, skipped, cursor) in [
         (
             vec![
                 separator(1),
@@ -406,19 +423,22 @@ fn day_separators_and_non_positive_ids_do_not_block_the_cursor() {
                 dated.to_owned(),
                 message(3, ""),
             ],
-            4,
+            3,
+            0,
             Some(3),
         ),
         // A rejected positive ID inside the range still holds the cursor.
         (
             vec![separator(1), message(1, ""), invalid, message(3, "")],
             2,
+            1,
             None,
         ),
         // A dated non-positive row does not prove that the head is present.
         (
             vec![dated.to_owned(), message(2, ""), message(3, "")],
-            3,
+            2,
+            0,
             None,
         ),
     ] {
@@ -428,7 +448,6 @@ fn day_separators_and_non_positive_ids_do_not_block_the_cursor() {
             archive: Some(MemoryStore::default()),
             ..Default::default()
         };
-        let skipped = rows.len() - accepted;
         fs::write(
             root.join("messages.html"),
             format!("{HEADER}{}", rows.concat()),
@@ -439,6 +458,7 @@ fn day_separators_and_non_positive_ids_do_not_block_the_cursor() {
         assert_eq!(summary.details[0].skipped_messages, skipped);
         let db = store.db();
         assert_eq!(db.messages[&KEY].len(), accepted);
+        assert!(db.messages[&KEY].keys().all(|id| *id > 0));
         match cursor {
             Some(last) => assert_eq!(
                 db.sync[&KEY],
@@ -450,4 +470,128 @@ fn day_separators_and_non_positive_ids_do_not_block_the_cursor() {
             None => assert!(db.sync.is_empty()),
         }
     }
+}
+
+#[test]
+fn desktop_5_attachments_keep_their_file_duration_and_round_video_kind() {
+    // Telegram Desktop 5 writes the attachment link on the .media element
+    // itself and the duration in its status line.
+    let attachment = |kind: &str, href: &str, status: &str| {
+        format!(
+            r#"<div class="media_wrap clearfix"><a class="media clearfix pull_left block_link {kind}" href="{href}">
+            <div class="fill pull_left"></div><div class="body"><div class="title bold">Title</div>
+            <div class="description">Performer</div><div class="status details">{status}</div></div></a></div>"#
+        )
+    };
+    let rows = [
+        message(
+            1,
+            &attachment(
+                "media_voice_message",
+                "voice_messages/audio_1.ogg",
+                "00:07, 12.3 KB",
+            ),
+        ),
+        message(
+            2,
+            &attachment("media_audio_file", "files/song.mp3", "03:25, 4.1 MB"),
+        ),
+        message(3, &attachment("media_file", "files/report.pdf", "12.3 KB")),
+        message(
+            4,
+            &attachment(
+                "media_video",
+                "round_video_messages/file_1.mp4",
+                "00:05, 300.0 KB",
+            ),
+        ),
+    ];
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let media = root.join("media");
+    fs::write(
+        root.join("messages.html"),
+        format!("{HEADER}{}", rows.concat()),
+    )
+    .unwrap();
+    for path in [
+        "voice_messages/audio_1.ogg",
+        "files/song.mp3",
+        "files/report.pdf",
+        "round_video_messages/file_1.mp4",
+    ] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), path).unwrap();
+    }
+    let mut store = HtmlStore {
+        archive: Some(MemoryStore::default()),
+        ..Default::default()
+    };
+    let summary = import(&mut store, root, &media, &options()).unwrap();
+    assert_eq!((summary.total_messages, summary.total_media), (4, 4));
+    let db = store.db();
+    let row = |id: i64| {
+        let row = &db.media[&(KEY, id)][0];
+        (row.kind.as_str(), row.duration)
+    };
+    assert_eq!(row(1), ("voice", Some(7)));
+    assert_eq!(row(2), ("audio", Some(205)));
+    assert_eq!(row(3), ("document", None));
+    assert_eq!(row(4), ("video_note", Some(5)));
+}
+
+#[test]
+fn an_unreadable_message_block_holds_the_cursor() {
+    let bodyless = r#"<div class="message default" id="message2"></div>"#;
+    let unparsed = r#"<div class="message default" id="message2x"><div class="body">
+        <div class="date" title="15.01.2024 10:00:00 UTC+02:00"></div></div></div>"#;
+    // A day separator has a negative ID and still never holds the cursor.
+    let separator = r#"<div class="message service" id="message-1"></div>"#;
+    for (middle, skipped, cursor) in [
+        (bodyless, 1, None),
+        (unparsed, 1, None),
+        (separator, 0, Some(3)),
+    ] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let rows = [
+            HEADER.to_owned(),
+            message(1, ""),
+            middle.to_owned(),
+            message(3, ""),
+        ];
+        fs::write(root.join("messages.html"), rows.concat()).unwrap();
+        let mut store = HtmlStore {
+            archive: Some(MemoryStore::default()),
+            ..Default::default()
+        };
+        let summary = import(&mut store, root, root, &options()).unwrap();
+        assert_eq!(summary.total_messages, 2);
+        assert_eq!(summary.details[0].skipped_messages, skipped);
+        assert_eq!(store.db().sync.get(&KEY).map(|s| s.last_message_id), cursor);
+    }
+}
+
+#[test]
+fn every_page_after_a_gap_is_read_and_the_gap_holds_the_cursor() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("messages.html"),
+        format!("{HEADER}{}", message(1, "")),
+    )
+    .unwrap();
+    fs::write(root.join("messages3.html"), message(3, "")).unwrap();
+    let mut store = HtmlStore {
+        archive: Some(MemoryStore::default()),
+        ..Default::default()
+    };
+    let summary = import(&mut store, root, root, &options()).unwrap();
+    assert_eq!(summary.total_messages, 2);
+    assert_eq!(summary.details[0].skipped_messages, 1);
+    assert_eq!(summary.warnings.len(), 1);
+    assert!(summary.warnings[0].contains("messages2.html"));
+    let db = store.db();
+    assert!(db.messages[&KEY].contains_key(&3));
+    assert!(db.sync.is_empty());
 }

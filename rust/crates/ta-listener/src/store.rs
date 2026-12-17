@@ -432,7 +432,7 @@ impl Listener<'_> {
         }
         for (kind, state) in &plan.rows {
             write!(&mut tx,"INSERT INTO message_snapshots(account_id,chat_id,message_id,kind,payload,observed_at,source)
-                     VALUES($1,$2,$3,$4,$5,$6,'listener')",a,c,id,*kind,state.to_string(),Stamp(ta_backup::now()));
+                     VALUES($1,$2,$3,$4,$5,$6,'listener')",a,c,id,*kind,state.to_string(),Stamp(ta_clock::now().naive_utc()));
         }
         tx.commit().await?;
         Ok(plan.rows.len() as u64)
@@ -462,7 +462,7 @@ impl Listener<'_> {
         let a = self.account_id();
         let c = msg.chat();
         let id = msg.id();
-        let now = ta_backup::now();
+        let now = ta_clock::now().naive_utc();
         let mut tx = self.writer().await?;
         let prior: Option<Prior> = rows!(
             &mut tx,
@@ -700,7 +700,7 @@ impl Listener<'_> {
         }
         write!(tx,"INSERT INTO message_versions(account_id,chat_id,message_id,text,date,change_hash,captured_at,entities,rich_message,source)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'listener') ON CONFLICT(account_id,change_hash) DO NOTHING",
-            a,c,id,old.as_deref(),Stamp(since),hash,Stamp(ta_backup::now()),entities,rich);
+            a,c,id,old.as_deref(),Stamp(since),hash,Stamp(ta_clock::now().naive_utc()),entities,rich);
         write!(
             tx,
             "UPDATE messages SET text=$4,edit_date=$5,edit_hide=$6 WHERE account_id=$1 AND chat_id=$2 AND id=$3",
@@ -775,7 +775,7 @@ impl Listener<'_> {
                 } else {
                     stamp.unwrap_or(date)
                 };
-                let now = ta_backup::now();
+                let now = ta_clock::now().naive_utc();
                 write!(tx,"INSERT INTO media_versions(account_id,chat_id,message_id,media_id,type,telegram_file_id,
                     file_path,file_name,file_size,mime_type,width,height,duration,content_hash,downloaded,download_date,
                     skip_reason,first_seen,date,captured_at,source)
@@ -883,7 +883,7 @@ impl Listener<'_> {
             ON CONFLICT(account_id,id) DO UPDATE SET type=$5,telegram_file_id=$6,file_path=$7,file_name=$8,file_size=$9,
             mime_type=$10,width=$11,height=$12,duration=$13,content_hash=$14,downloaded=1,download_date=$15,skip_reason=NULL
             WHERE media.chat_id=$3 AND media.message_id=$4 AND (media.telegram_file_id IS NULL OR media.telegram_file_id=$6) AND media.downloaded=0 RETURNING id",
-            a,storage,c,id,file.kind,&file.id,&saved.path,&file.name,saved.bytes,file.attrs["mime_type"].as_str(),attr("width"),attr("height"),attr("duration"),&saved.hash,Stamp(ta_backup::now()));
+            a,storage,c,id,file.kind,&file.id,&saved.path,&file.name,saved.bytes,file.attrs["mime_type"].as_str(),attr("width"),attr("height"),attr("duration"),&saved.hash,Stamp(ta_clock::now().naive_utc()));
         tx.commit().await?;
         if saved_id.is_none() {
             return Ok(None);

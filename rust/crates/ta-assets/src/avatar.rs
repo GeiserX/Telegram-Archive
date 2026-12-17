@@ -312,13 +312,13 @@ impl Capture<'_> {
             Database::Sqlite(p) => record!(
                 p.begin_with("BEGIN IMMEDIATE").await?,
                 "",
-                ta_db::Stamp(ta_backup::now())
+                ta_db::Stamp(ta_clock::now().naive_utc())
             ),
             Database::Postgres(p) => {
                 record!(
                     p.begin().await?,
                     " FOR UPDATE",
-                    ta_db::Stamp(ta_backup::now())
+                    ta_db::Stamp(ta_clock::now().naive_utc())
                 )
             }
         }

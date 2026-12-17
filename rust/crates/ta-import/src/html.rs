@@ -32,10 +32,23 @@ pub(crate) fn parse(pages: &[String]) -> crate::Result<(String, Vec<Value>)> {
         }
 
         for block in doc.select(selector!("div.message")) {
-            let Some(id) = block.attr("id").and_then(message_id) else {
+            let Some(suffix) = block.attr("id").filter(|id| id.starts_with("message")) else {
                 continue;
             };
+            // A block the parser cannot read is still a message. Pass it on
+            // without a date, so the importer counts it as rejected and the
+            // sync cursor cannot move past it. A null ID holds the cursor
+            // entirely. Telegram IDs are positive: day separators have
+            // negative IDs and are never messages, with or without a body.
+            let Some(id) = message_id(suffix) else {
+                messages.push(json!({"id": null}));
+                continue;
+            };
+            if id <= 0 {
+                continue;
+            }
             let Some(body) = block.select(selector!(".body")).next() else {
+                messages.push(json!({"id": id}));
                 continue;
             };
             let service = has_class(block, "service");
@@ -233,17 +246,31 @@ fn add_media(body: ElementRef<'_>, message: &mut Value) {
         return;
     };
     let media = wrap.select(selector!(".media")).next();
-    let Some(href) = media
-        .unwrap_or(wrap)
-        .select(selector!("a[href]"))
-        .next()
-        .and_then(media_href)
-    else {
+    // Desktop 5 puts the link on the .media element itself. Older layouts
+    // nest it, and a bare wrap holds only the link.
+    let Some(href) = media.and_then(media_href).or_else(|| {
+        media
+            .unwrap_or(wrap)
+            .select(selector!("a[href]"))
+            .next()
+            .and_then(media_href)
+    }) else {
         return;
     };
 
-    let kind = media.and_then(media_type);
     let inferred = folder_type(href);
+    // Desktop marks a round video, and an animation it could not preview,
+    // with the generic video class. The folder or the title tells them apart.
+    let animation = || {
+        media
+            .and_then(|el| el.select(selector!(".title")).next())
+            .is_some_and(|title| stripped(title) == "Animation")
+    };
+    let kind = match media.and_then(media_type) {
+        Some("video_file") if inferred == "video_message" => Some("video_message"),
+        Some("video_file") if animation() => Some("animation"),
+        kind => kind,
+    };
     // A generic .media under photos/ remains a file. Only a bare link
     // can select the photo field from the folder alone.
     if kind == Some("photo") || (media.is_none() && inferred == "photo") {
@@ -257,9 +284,13 @@ fn add_media(body: ElementRef<'_>, message: &mut Value) {
             .into();
         message["media_type"] = kind.unwrap_or(inferred).into();
     }
-    if let Some(desc) = media.and_then(|el| el.select(selector!(".description")).next())
-        && let Some(seconds) = duration(&stripped(desc))
-    {
+    // Desktop 5 writes the duration in the status line. Older layouts use
+    // the description, which Desktop 5 uses for the performer instead.
+    if let Some(seconds) = media.and_then(|el| {
+        [selector!(".status.details"), selector!(".description")]
+            .into_iter()
+            .find_map(|css| duration(&stripped(el.select(css).next()?)))
+    }) {
         message["duration_seconds"] = seconds.into();
     }
 }
@@ -285,7 +316,7 @@ mod tests {
             <div class="message" id="message1x"><div class="body"></div></div>
             <div class="message" id="message1"></div>
             <div class="message service" id="message2"></div>
-            <div class="message" id="message0"><div class="body">
+            <div class="message" id="message8"><div class="body">
                 <span class="from_name">Ignore</span>
                 <div class="forwarded body"><div class="from_name">Source</div>
                     <div class="text">Quoted</div></div>
@@ -293,7 +324,8 @@ mod tests {
             <div class="message" id="message9"><div class="body">
                 <div class="from_name"> Ada  via @Example </div>
             </div></div>
-            <div class="message service" id="message-3">
+            <div class="message service" id="message-3"><div class="body">Separator</div></div>
+            <div class="message service" id="message3">
                 <span class="date" title="31.01.2024 19:00:00 UTC-05:00"></span>
                 <div class="body details"><b class="from_name"> Ben </b> joined<br> today
                     <a class="photo_wrap" href="photos/ignored.jpg"></a></div>
@@ -311,11 +343,18 @@ mod tests {
             <div class="message" id="message5"><div class="body"></div></div>"#;
         let (title, rows) = parse(&[first.into(), second.into()]).unwrap();
         assert_eq!(title, "A&B");
+        // Unreadable blocks come through without a date, so the importer
+        // rejects them. The block without any ID is not a message.
+        let (rejected, rows) = rows.split_at(3);
+        assert_eq!(
+            rejected,
+            [json!({"id": null}), json!({"id": 1}), json!({"id": 2})]
+        );
         assert_eq!(rows.len(), 5);
         assert_eq!(
             rows[0],
             json!({
-                "id": 0, "type": "message", "date": null, "from": "", "text": "",
+                "id": 8, "type": "message", "date": null, "from": "", "text": "",
                 "reply_to_message_id": null, "forwarded_from": "Source",
             })
         );
@@ -324,7 +363,7 @@ mod tests {
         assert_eq!(
             rows[2],
             json!({
-                "id": -3, "type": "service", "date": "2024-01-31T19:00:00-05:00",
+                "id": 3, "type": "service", "date": "2024-01-31T19:00:00-05:00",
                 "text": "Ben joined today", "action": "custom_action",
             })
         );
@@ -428,7 +467,8 @@ mod tests {
     fn css_priority_and_duration_prefixes() {
         for (classes, kind) in [
             ("media_video media_photo", "photo"),
-            ("media_voice_message media_video", "video_file"),
+            // The folder names a round video; the generic class does not.
+            ("media_voice_message media_video", "video_message"),
             ("media_voice_message", "voice_message"),
             ("media_audio_file", "audio_file"),
             ("media_video_message", "video_message"),
@@ -461,6 +501,50 @@ mod tests {
     }
 
     #[test]
+    fn status_line_duration_and_round_video_folder() {
+        let row = one(
+            r#"<div class="media_wrap"><div class="media media_voice_message">
+            <a href="voice_messages/a.ogg"></a><div class="description">Performer</div>
+            <div class="status details">00:07, 12.3 KB</div></div></div>"#,
+        );
+        assert_eq!(row["duration_seconds"], 7);
+        // The older description line still works when the status has none.
+        let row = one(
+            r#"<div class="media_wrap"><div class="media media_audio_file">
+            <a href="files/a.mp3"></a><div class="status details">4.1 MB</div>
+            <span class="description">01:02</span></div></div>"#,
+        );
+        assert_eq!(row["duration_seconds"], 62);
+        let row = one(r#"<div class="media_wrap"><div class="media media_video">
+            <a href="round_video_messages/v.mp4"></a></div></div>"#);
+        assert_eq!(row["media_type"], "video_message");
+        let row = one(r#"<div class="media_wrap"><div class="media media_video">
+            <a href="video_files/v.mp4"></a></div></div>"#);
+        assert_eq!(row["media_type"], "video_file");
+    }
+
+    #[test]
+    fn animation_without_a_preview_keeps_its_type() {
+        // Telegram Desktop's pushAnimated falls back to pushGenericMedia
+        // with the generic video class and the title "Animation".
+        let generic = |title: &str, href: &str| {
+            one(&format!(
+                r#"<div class="media_wrap clearfix"><a class="media clearfix pull_left block_link media_video" href="{href}">
+                <div class="fill pull_left"></div><div class="body"><div class="title bold">{title}</div>
+                <div class="status details">1.2 MB</div></div></a></div>"#
+            ))
+        };
+        assert_eq!(
+            generic("Animation", "video_files/a.mp4")["media_type"],
+            "animation"
+        );
+        assert_eq!(
+            generic("Video file", "video_files/v.mp4")["media_type"],
+            "video_file"
+        );
+    }
+
+    #[test]
     fn bare_links_and_rejected_first_matches() {
         for (path, kind) in [
             ("video_files/v", "video_file"),
@@ -482,7 +566,6 @@ mod tests {
             r#"<a href=""></a>"#,
             r#"<div class="media"><a href="https:external"></a></div>"#,
             r#"<a href="files/outside"></a><div class="media"></div>"#,
-            r#"<a class="media" href="files/self"></a>"#,
         ] {
             let row = one(&format!(
                 r#"<div class="media_wrap">{links}</div>

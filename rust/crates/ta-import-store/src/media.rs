@@ -73,6 +73,32 @@ pub(super) async fn publish(tx: &mut Tx, key: ChatKey, row: &Media, mode: Write)
     if occupied {
         return Ok(false);
     }
+    // A refresh writes back the type and path the import verified. Backup
+    // may have changed either since, or a repair may have requeued the file;
+    // keep their values. Lock the row on PostgreSQL, since those updates
+    // need not touch the message lock.
+    if let Write::Metadata = mode {
+        if let Tx::Pg(t) = tx {
+            sqlx::query("SELECT 1 FROM media WHERE account_id=$1 AND id=$2 FOR UPDATE")
+                .bind(account)
+                .bind(&row.id)
+                .fetch_optional(&mut **t)
+                .await?;
+        }
+        let changed: Option<(bool,)> = rows!(
+            tx,
+            fetch_optional,
+            "SELECT type IS DISTINCT FROM $3 OR file_path IS DISTINCT FROM $4 OR downloaded<>1
+             FROM media WHERE account_id=$1 AND id=$2",
+            account,
+            &row.id,
+            &row.kind,
+            &row.file_path
+        );
+        if changed.is_some_and(|(changed,)| changed) {
+            return Ok(false);
+        }
+    }
     save(tx, key, row, mode).await?;
     Ok(true)
 }

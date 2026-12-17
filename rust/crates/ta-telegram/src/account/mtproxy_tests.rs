@@ -85,7 +85,7 @@ async fn account_pool_reconnects_through_mtproxy_and_never_dials_dc() {
     let backup = account.backup().with_retry(Retry::ONCE);
     let mut previous = None;
     for _ in 0..2 {
-        let (result, header) = timeout(Duration::from_secs(5), async {
+        let (result, header) = timeout(crate::HANG_GUARD, async {
             tokio::join!(
                 backup.read_in(42, &tl::functions::help::GetConfig {}),
                 synthetic_peer(&endpoint, 42)
