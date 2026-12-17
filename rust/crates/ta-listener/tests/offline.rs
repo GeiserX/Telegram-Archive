@@ -1229,6 +1229,43 @@ async fn a_live_file_already_in_shared_is_linked_without_a_download() {
     );
 }
 
+// A short file at the chat path is repaired by the download, even when
+// _shared holds a whole file under the same name.
+#[tokio::test]
+async fn a_short_live_file_is_repaired_when_shared_has_the_whole_file() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
+    let (mut listener, pool) = setup(&cfg).await;
+    let shared = cfg.media_path.join("_shared/03");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("12345_test.bin"), [1, 2, 3]).unwrap();
+    let chat = cfg.media_path.join("7");
+    std::fs::create_dir_all(&chat).unwrap();
+    std::fs::write(chat.join("12345_test.bin"), [1]).unwrap();
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![new(doc(12345))])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(
+        listener
+            .drive(&mut feed, &mut Offline, pending())
+            .await
+            .is_err()
+    );
+    assert_eq!(feed.acks, 1);
+    assert_eq!(std::fs::read(chat.join("12345_test.bin")).unwrap(), [1, 2, 3]);
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT count(*) FROM media WHERE chat_id=7 AND downloaded=1 AND file_size=3"
+        )
+        .await,
+        1
+    );
+}
+
 // A live download whose bytes this account already archived under another
 // name links that shared file and publishes no second copy.
 #[cfg(unix)]
@@ -1290,6 +1327,8 @@ struct Sweep {
     pool: SqlitePool,
     reload: ScopeReload,
     held: Option<u64>,
+    /// Yield after the reload request, before the envelope is returned.
+    yields: bool,
 }
 impl Source for Sweep {
     async fn batch(&mut self) -> ta_telegram::Result<&UpdateAndPeers> {
@@ -1304,7 +1343,9 @@ impl Source for Sweep {
             .unwrap();
             self.reload.request();
             // Give the listener its turn: the reload comes before this envelope.
-            tokio::task::yield_now().await;
+            if self.yields {
+                tokio::task::yield_now().await;
+            }
         }
         match self.steps.front() {
             Some(Step::Envelope(b)) => {
@@ -1344,6 +1385,7 @@ async fn a_scope_change_applies_in_place_and_keeps_the_deletion_window() {
         pool: p.clone(),
         reload: l.scope_reload(),
         held: None,
+        yields: true,
     };
     // The source ends with Stopped once every envelope is acknowledged.
     assert!(l.drive(&mut sweep, &mut Offline, pending()).await.is_err());
@@ -1357,6 +1399,30 @@ async fn a_scope_change_applies_in_place_and_keeps_the_deletion_window() {
         1
     );
     assert_eq!(l.stats().operations_discarded, 1);
+}
+
+// A reload requested while the envelope arrives, in the same poll, still
+// applies to that envelope.
+#[tokio::test]
+async fn a_scope_change_with_the_envelope_applies_to_it() {
+    let config = config(&[("INCLUDE_CHAT_IDS", "7")]);
+    let (mut l, p) = setup(&config).await;
+    let mut sweep = Sweep {
+        steps: VecDeque::from([
+            Step::NewChat(9),
+            Step::Envelope(batch(vec![new(msg(9, 50, "found"))])),
+        ]),
+        pool: p.clone(),
+        reload: l.scope_reload(),
+        held: None,
+        yields: false,
+    };
+    assert!(l.drive(&mut sweep, &mut Offline, pending()).await.is_err());
+    assert!(sweep.steps.is_empty());
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE chat_id=9").await,
+        1
+    );
 }
 
 #[tokio::test]
