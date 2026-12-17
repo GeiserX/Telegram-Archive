@@ -59,7 +59,7 @@ When it finishes, the command prints `Import complete:` with the number of chats
 
 ### What the importer does
 
-- It uses `result.json` when the folder has one. Otherwise it reads `messages.html`, `messages2.html` and the rest. When neither exists it stops with `No result.json or messages.html found in <path>. Expected a Telegram Desktop export directory.`
+- It uses `result.json` when the folder has one. Otherwise it reads `messages.html`, `messages2.html` and the rest. 9.x stops at the first missing page. 10.x reads every numbered page in the folder, warns about each missing or unreadable page, and then leaves the sync cursor where it was, so backup still fetches what those pages held. When neither exists it stops with `No result.json or messages.html found in <path>. Expected a Telegram Desktop export directory.`
 - For a JSON export it derives the marked id from the chat type. Private chats, bot chats and Saved Messages keep the raw id. Basic groups become `-id`. Supergroups and channels become `-(1000000000000 + id)`, the form that starts with `-100`.
 - It streams `result.json` one message at a time, so memory use stays flat on a large export.
 - If a JSON import stops partway, run the same command on the same file again. The importer skips the chats it finished and replays the interrupted one. You do not need `--merge` for this. Use the same version that started the import: 9.x and 10.x do not resume each other's imports. To finish it with the other version, run the same command with `--merge`. An HTML import does not resume.

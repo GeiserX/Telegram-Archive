@@ -48,6 +48,9 @@ pub struct Summary {
     pub total_messages: usize,
     pub total_media: usize,
     pub details: Vec<ChatSummary>,
+    /// Problems the caller must show, such as a missing HTML page.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
@@ -393,31 +396,75 @@ fn is_control(export: &Path, name: &str) -> Result<bool> {
     }
 }
 
-fn read_html(export: &Path, options: &Options) -> Result<(String, Vec<Value>)> {
-    let mut names = Vec::new();
-    if is_control(export, "messages.html")? {
-        names.push("messages.html".to_owned());
+/// The page number of `messages.html` (1) or `messagesN.html` (N >= 2).
+fn page_number(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("messages")?.strip_suffix(".html")?;
+    if digits.is_empty() {
+        return Some(1);
     }
-    // Page two can start an export. Later gaps end the sequence.
-    for index in 2usize.. {
-        let name = format!("messages{index}.html");
-        if !is_control(export, &name)? {
-            break;
+    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|n| *n >= 2)
+}
+
+fn page_name(number: u64) -> String {
+    if number == 1 {
+        "messages.html".to_owned()
+    } else {
+        format!("messages{number}.html")
+    }
+}
+
+fn read_page(export: &Path, name: &str) -> Result<String> {
+    if !is_control(export, name)? {
+        return Err(Error::MissingExport);
+    }
+    Ok(io::read_to_string(open_export(export, name)?)?)
+}
+
+/// Read every numbered page in the folder, not only the run before a gap.
+/// A missing or unreadable page may hide messages anywhere in the chat, so
+/// each one adds a warning and a rejected row that holds the sync cursor.
+fn read_html(export: &Path, options: &Options) -> Result<(String, Vec<Value>, Vec<String>)> {
+    let mut numbers = BTreeSet::new();
+    for entry in std::fs::read_dir(export)? {
+        if let Some(number) = entry?.file_name().to_str().and_then(page_number) {
+            numbers.insert(number);
         }
-        names.push(name);
     }
-    if names.is_empty() {
+    if numbers.is_empty() {
         return Err(Error::MissingExport);
     }
     if options.chat_id_override.unwrap_or_default() == 0 {
         return Err(Error::MissingId);
     }
 
-    let mut pages = Vec::with_capacity(names.len());
-    for name in names {
-        pages.push(io::read_to_string(open_export(export, &name)?)?);
+    let mut pages = Vec::with_capacity(numbers.len());
+    let mut warnings = Vec::new();
+    let mut next = 1;
+    for number in numbers {
+        if number > next {
+            let last = page_name(number - 1);
+            warnings.push(if number - 1 == next {
+                format!("{last} is missing from the export")
+            } else {
+                format!("{} to {last} are missing from the export", page_name(next))
+            });
+        }
+        next = number + 1;
+        let name = page_name(number);
+        match read_page(export, &name) {
+            Ok(page) => pages.push(page),
+            Err(_) => warnings.push(format!("{name} could not be read")),
+        }
     }
-    crate::html::parse(&pages)
+    if pages.is_empty() {
+        return Err(Error::MissingExport);
+    }
+    let (title, mut messages) = crate::html::parse(&pages)?;
+    messages.extend(warnings.iter().map(|_| serde_json::json!({"id": null})));
+    Ok((title, messages, warnings))
 }
 
 fn import_html(
@@ -426,7 +473,7 @@ fn import_html(
     root: &Path,
     options: &Options,
 ) -> Result<Summary> {
-    let (name, messages) = read_html(export, options)?;
+    let (name, messages, warnings) = read_html(export, options)?;
     let meta = ChatMeta {
         id: None,
         kind: Some("html_export".into()),
@@ -446,6 +493,7 @@ fn import_html(
         run.message(&mut chat, message)?;
     }
     run.end(chat, meta)?;
+    run.summary.warnings = warnings;
     Ok(run.summary)
 }
 

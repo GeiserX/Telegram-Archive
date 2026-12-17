@@ -1,5 +1,4 @@
 use std::fs;
-use std::io::ErrorKind;
 use ta_import::{media::Media, *};
 use tempfile::tempdir;
 
@@ -46,14 +45,15 @@ fn json_wins_even_when_invalid_and_needs_no_html_override() {
 }
 
 #[test]
-fn require_nonzero_override_before_decoding_and_read_all_pages_before_writes() {
+fn require_nonzero_override_before_decoding_and_report_unreadable_pages() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let mut db = MemoryStore::default();
+    // Desktop never writes messages1.html, so it is not a page.
     fs::write(root.join("messages1.html"), HEADER).unwrap();
     fs::write(root.join("messages3.html"), [0xff]).unwrap();
     assert!(matches!(
-        import(&mut db, root, root, &Options::default()),
+        import(&mut db, root, root, &options()),
         Err(Error::MissingExport)
     ));
     fs::write(root.join("messages2.html"), message(1, "")).unwrap();
@@ -69,16 +69,22 @@ fn require_nonzero_override_before_decoding_and_read_all_pages_before_writes() {
             assert!(error.to_string().contains("--chat-id"));
         }
     }
-    assert!(matches!(
-        import(&mut db, root, root, &options()),
-        Err(Error::Io(e)) if e.kind() == ErrorKind::InvalidData
-    ));
     assert!(db.chats.is_empty());
+    let summary = import(&mut db, root, root, &options()).unwrap();
+    assert_eq!(summary.total_messages, 1);
+    assert_eq!(
+        summary.warnings,
+        [
+            "messages.html is missing from the export",
+            "messages3.html could not be read"
+        ]
+    );
+    assert!(db.sync.is_empty());
     assert!(db.metadata.is_empty());
 }
 
 #[test]
-fn page_two_can_start_a_chat_and_the_first_gap_ends_it() {
+fn page_two_can_start_a_chat_and_later_pages_still_count() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let mut db = MemoryStore::default();
@@ -88,6 +94,15 @@ fn page_two_can_start_a_chat_and_the_first_gap_ends_it() {
     fs::write(root.join("messages4.html"), [0xff]).unwrap();
     let summary = import(&mut db, root, root, &options()).unwrap();
     assert_eq!((summary.chats_imported, summary.total_messages), (1, 0));
+    assert_eq!(summary.details[0].skipped_messages, 3);
+    assert_eq!(
+        summary.warnings,
+        [
+            "messages.html is missing from the export",
+            "messages3.html is missing from the export",
+            "messages4.html could not be read"
+        ]
+    );
     assert_eq!(summary.details[0].chat_id, KEY.chat_id);
     assert_eq!(db.chats[&KEY].0, None);
     assert_eq!(db.chats[&KEY].1.title.as_deref(), Some("Café"));
@@ -97,7 +112,7 @@ fn page_two_can_start_a_chat_and_the_first_gap_ends_it() {
 
 #[cfg(unix)]
 #[test]
-fn symlinked_controls_are_absent_and_a_rejected_number_ends_the_sequence() {
+fn symlinked_pages_are_unreadable_and_later_pages_still_count() {
     use std::os::unix::fs::symlink;
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -114,6 +129,7 @@ fn symlinked_controls_are_absent_and_a_rejected_number_ends_the_sequence() {
     fs::write(root.join("messages2.html"), message(8, "")).unwrap();
     let summary = import(&mut db, root, root, &options()).unwrap();
     assert_eq!(summary.total_messages, 1);
+    assert_eq!(summary.warnings.len(), 3);
     assert_eq!(summary.details[0].chat_name.as_deref(), Some("Unknown"));
     assert!(db.sync.is_empty());
 }
@@ -554,4 +570,24 @@ fn an_unreadable_message_block_holds_the_cursor() {
         assert_eq!(summary.details[0].skipped_messages, skipped);
         assert_eq!(store.db().sync.get(&KEY).map(|s| s.last_message_id), cursor);
     }
+}
+
+#[test]
+fn every_page_after_a_gap_is_read_and_the_gap_holds_the_cursor() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("messages.html"), format!("{HEADER}{}", message(1, ""))).unwrap();
+    fs::write(root.join("messages3.html"), message(3, "")).unwrap();
+    let mut store = HtmlStore {
+        archive: Some(MemoryStore::default()),
+        ..Default::default()
+    };
+    let summary = import(&mut store, root, root, &options()).unwrap();
+    assert_eq!(summary.total_messages, 2);
+    assert_eq!(summary.details[0].skipped_messages, 1);
+    assert_eq!(summary.warnings.len(), 1);
+    assert!(summary.warnings[0].contains("messages2.html"));
+    let db = store.db();
+    assert!(db.messages[&KEY].contains_key(&3));
+    assert!(db.sync.is_empty());
 }
