@@ -418,6 +418,7 @@ impl Subscription {
         let body = vapid::encrypt(&self.p256dh, &self.auth, payload)?;
         let (url, addresses) = endpoint(&self.endpoint).await?;
         let client = reqwest::Client::builder()
+            .tls_backend_preconfigured(ta_http::tls_config(None)?)
             .no_proxy()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
