@@ -1042,7 +1042,10 @@ fn a_next_link_to_a_missing_last_page_holds_the_cursor() {
     let next = r#"<a class="pagination block_link" href="messages2.html">Next messages</a>"#;
     for (link, warned) in [(next, true), ("", false)] {
         let (summary, db) = import_pages(
-            &[("messages.html", format!("{}{link}", desktop(1, Some("Ada"), "")))],
+            &[(
+                "messages.html",
+                format!("{}{link}", desktop(1, Some("Ada"), "")),
+            )],
             &[],
         );
         assert_eq!(

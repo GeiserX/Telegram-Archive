@@ -522,8 +522,14 @@ fn a_short_flag_cluster_reads_on_like_argparse() {
     }
     assert!(f.handler.calls.is_empty());
     for (args, error) in [
-        (&["export", "-h=value"][..], "argument -h/--help: ignored explicit argument 'value'"),
-        (&["export", "-ho"][..], "argument -o/--output: expected one argument"),
+        (
+            &["export", "-h=value"][..],
+            "argument -h/--help: ignored explicit argument 'value'",
+        ),
+        (
+            &["export", "-ho"][..],
+            "argument -o/--output: expected one argument",
+        ),
     ] {
         let (_, err) = f.expect(BIN, args, 2);
         assert!(err.contains(error), "{args:?}: {err}");
