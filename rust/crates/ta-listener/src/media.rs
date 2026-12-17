@@ -235,10 +235,12 @@ fn inspect(path: PathBuf, expected: u64) -> Option<File> {
     let mut buf = [0u8; 64 * 1024];
     let mut bytes = 0;
     loop {
-        let n = std::io::Read::read(&mut file, &mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
+        let n = match std::io::Read::read(&mut file, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
         hash.update(&buf[..n]);
         bytes += n as u64;
     }

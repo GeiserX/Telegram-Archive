@@ -6,13 +6,13 @@ version = "0.1.0"
 publish = false
 
 [dependencies]
-hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 tokio = { version = "1", features = ["process", "rt", "time"] }
 turbojpeg = { version = "1.6", default-features = false, features = ["cmake"] }
 webpx = { version = "0.4", default-features = false, features = ["std", "encode"] }
 
 [dev-dependencies]
+hex = "0.4"
 sha2 = "0.11"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }

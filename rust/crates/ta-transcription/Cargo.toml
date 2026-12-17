@@ -12,7 +12,8 @@ bytes = "1"
 hmac = "0.13"
 hex = "0.4"
 mime_guess = "2"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart", "stream"] }
+ta-http = { path = "../ta-http" }
+reqwest = { workspace = true, features = ["json", "multipart", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

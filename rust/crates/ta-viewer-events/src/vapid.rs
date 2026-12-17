@@ -161,8 +161,7 @@ pub fn encrypt(p256dh: &str, auth: &str, data: &[u8]) -> Option<Vec<u8>> {
     Hkdf::<Sha256>::new(Some(&auth), secret.raw_secret_bytes())
         .expand_multi_info(&[b"WebPush: info\0", &client, server.as_bytes()], &mut ikm)
         .ok()?;
-    let mut salt = [0; 16];
-    getrandom::fill(&mut salt).ok()?;
+    let salt = <[u8; 16]>::generate();
     let hkdf = Hkdf::<Sha256>::new(Some(&salt), &ikm);
     let mut cek = [0; 16];
     let mut nonce = [0; 12];

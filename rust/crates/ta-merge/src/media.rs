@@ -70,10 +70,12 @@ fn hash(path: &Path) -> Result<String> {
     let mut digest = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = std::io::Read::read(&mut file, &mut buf)?;
-        if n == 0 {
-            break;
-        }
+        let n = match std::io::Read::read(&mut file, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
         digest.update(&buf[..n]);
     }
     Ok(hex::encode(digest.finalize()))
