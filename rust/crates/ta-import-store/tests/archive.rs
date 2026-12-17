@@ -272,12 +272,27 @@ async fn exercise(url: &str) {
         moved.kind = "document".into();
         moved.file_path = "elsewhere/item.bin".into();
         store.upsert_media(key, moved).unwrap();
-        assert!(!store.refresh_media(key, verified).unwrap());
+        assert!(!store.refresh_media(key, verified.clone()).unwrap());
         let rows = store.media_rows(key, 4).unwrap();
         assert_eq!(
             (rows[0].kind.as_str(), rows[0].file_path.as_str()),
             ("document", "elsewhere/item.bin")
         );
+        // A repair requeues the verified row but keeps its type and path.
+        // The refresh must leave it pending for backup to fetch again.
+        let verified = rows[0].clone();
+        assert!(verified.downloaded);
+        store
+            .upsert_media(
+                key,
+                media::Media {
+                    downloaded: false,
+                    ..verified.clone()
+                },
+            )
+            .unwrap();
+        assert!(!store.refresh_media(key, verified).unwrap());
+        assert!(!store.media_rows(key, 4).unwrap()[0].downloaded);
         // Simulate another writer committing between preflight and publish.
         assert!(store.media_rows(key, 3).unwrap().is_empty());
         let mut competing = loaded.clone();

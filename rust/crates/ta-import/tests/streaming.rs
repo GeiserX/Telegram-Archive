@@ -51,6 +51,7 @@ struct Faults {
     backup_path: Option<&'static str>,
     fail_publication: bool,
     reclassify_on_refresh: bool,
+    requeue_on_refresh: bool,
     change_export: Option<(std::path::PathBuf, String)>,
 }
 
@@ -116,6 +117,16 @@ impl Storage for Faults {
             moved.file_path = "elsewhere/item.bin".into();
             self.db.upsert_media(k, moved)?;
         }
+        if self.requeue_on_refresh {
+            // A repair marks the file for refetch and keeps type and path.
+            self.db.upsert_media(
+                k,
+                Media {
+                    downloaded: false,
+                    ..m.clone()
+                },
+            )?;
+        }
         self.db.refresh_media(k, m)
     }
     fn advance_sync(&mut self, k: ChatKey, s: i64) -> Result<()> {
@@ -140,6 +151,23 @@ fn refresh_keeps_a_reclassification_made_after_verification() {
         (rows[0].kind.as_str(), rows[0].file_path.as_str()),
         ("document", "elsewhere/item.bin")
     );
+}
+
+#[test]
+fn refresh_leaves_a_repair_requeue_pending() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut opts = setup(root);
+    let media = root.join("media");
+    let mut faults = Faults::default();
+    import(&mut faults, root, &media, &opts).unwrap();
+    opts.merge = true;
+    faults.requeue_on_refresh = true;
+    let summary = import(&mut faults, root, &media, &opts).unwrap();
+    assert_eq!(summary.total_media, 0);
+    let rows: Vec<_> = faults.db.media.values().flatten().collect();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].downloaded);
 }
 
 #[test]
