@@ -504,7 +504,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "MEDIA_REFRESH_MAX_ATTEMPTS",
         Some("3"),
-        "Attempts per file while messages are archived, the first included. The retry pass at the end of a run has its own budget of 3 attempts.",
+        "Attempts per file, the first included, while messages are archived, in the retry pass at the end of a run and when VERIFY_MEDIA downloads a file again.",
     )
     .backup(),
     row(
