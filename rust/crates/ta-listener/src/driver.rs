@@ -397,13 +397,29 @@ impl Listener<'_> {
     }
 }
 
-/// The complete tree of the same message at the same edit, as 9.x requires.
+/// The complete tree of the same message at the same edit, whose text starts
+/// with the text that arrived, as 9.x requires (telegram_backup.py:816-826).
 /// A later edit's text must not take this event's edit date.
 fn whole(m: &types::Message, event: Message<'_>) -> bool {
+    let Message::Regular(arrived) = event else {
+        return false;
+    };
     i64::from(m.id) == event.id()
         && marked(&m.peer_id) == event.chat()
         && Message::Regular(m).edit_date() == event.edit_date()
         && matches!(&m.rich_message, Some(enums::RichMessage::Message(r)) if !r.part)
+        && plain(m).starts_with(&plain(arrived))
+}
+
+/// The wire text, or the rendered tree when that is empty, as 9.x's
+/// `message_plain_text` reads a message (message_utils.py:2022-2044).
+fn plain(m: &types::Message) -> String {
+    if !m.message.is_empty() {
+        return m.message.clone();
+    }
+    m.rich_message.as_ref().map_or_else(String::new, |tree| {
+        ta_messages::render_rich_message(&ta_capture::rich_message(tree)).0
+    })
 }
 
 /// Identify a standalone envelope by its updates. A driven one has its
@@ -448,11 +464,16 @@ mod tests {
     use ta_telegram::tl::{Deserializable, Serializable};
 
     fn message(edit: i32, part: bool) -> types::Message {
+        text_message(edit, part, "", "")
+    }
+
+    // `wire` is the message's wire text, `words` a paragraph in its tree.
+    fn text_message(edit: i32, part: bool, wire: &str, words: &str) -> types::Message {
         let mut raw = vec![0; 8];
         raw.extend(2_i32.to_bytes());
         raw.extend(enums::Peer::from(PeerId::user(7).unwrap()).to_bytes());
         raw.extend(10_i32.to_bytes());
-        raw.extend(String::new().to_bytes());
+        raw.extend(wire.to_string().to_bytes());
         let mut m = types::Message::from_bytes(&raw).unwrap();
         m.edit_date = Some(edit);
         m.rich_message = Some(
@@ -461,7 +482,16 @@ mod tests {
                 part,
                 photos: vec![],
                 documents: vec![],
-                blocks: vec![],
+                blocks: if words.is_empty() {
+                    vec![]
+                } else {
+                    vec![
+                        types::PageBlockParagraph {
+                            text: types::TextPlain { text: words.into() }.into(),
+                        }
+                        .into(),
+                    ]
+                },
             }
             .into(),
         );
@@ -475,5 +505,28 @@ mod tests {
         assert!(whole(&message(50, false), event));
         assert!(!whole(&message(51, false), event));
         assert!(!whole(&message(50, true), event));
+    }
+
+    // 9.x takes the fetched copy only when its plain text starts with the text
+    // that arrived (telegram_backup.py:816-826, `complete_rich_message` at
+    // :775, called by listener.py:1628 and :1926). The plain text is the wire
+    // text, or the rendered tree when that is empty (message_utils.py:2022).
+    #[test]
+    fn a_completed_rich_message_must_start_with_the_text_that_arrived() {
+        let queued = text_message(50, true, "", "The north");
+        let event = Message::Regular(&queued);
+        assert!(whole(&text_message(50, false, "", "The north lot."), event));
+        assert!(!whole(
+            &text_message(50, false, "", "The south lot."),
+            event
+        ));
+    }
+
+    #[test]
+    fn a_completed_message_with_wire_text_must_start_with_that_text() {
+        let queued = text_message(50, true, "The north", "");
+        let event = Message::Regular(&queued);
+        assert!(whole(&text_message(50, false, "The north lot.", ""), event));
+        assert!(!whole(&text_message(50, false, "A north lot.", ""), event));
     }
 }
