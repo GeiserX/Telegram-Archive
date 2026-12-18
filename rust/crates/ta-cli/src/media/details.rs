@@ -288,7 +288,8 @@ impl Pass<'_> {
                         self.edit(chat, id, &date, msg).await?;
                     }
                     for item in std::mem::take(&mut work.items) {
-                        self.fill(chat, id, &mut work, &item, msg, source).await?;
+                        self.fill(chat, id, &mut work, &item, msg, refused, source)
+                            .await?;
                         if self.report.flood.is_some() {
                             return Ok(());
                         }
@@ -365,6 +366,7 @@ impl Pass<'_> {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fill(
         &mut self,
         chat: i64,
@@ -372,6 +374,7 @@ impl Pass<'_> {
         work: &mut Work,
         item: &Item,
         msg: Option<&t::Message>,
+        refused: bool,
         source: &impl maps::Maps,
     ) -> HandlerResult {
         let kind = &item.kind;
@@ -392,7 +395,11 @@ impl Pass<'_> {
                 self.report.kinds.entry(kind.clone()).or_default().missing += 1;
             }
         }
-        if item.map && work.data.get(kind).is_some() {
+        // As 9.14.2: a chat Telegram refused is counted, and its maps stay
+        // pending for a run that can read it again. No marker is written.
+        if item.map && refused && work.data.get(kind).is_some() {
+            self.report.not_served += 1;
+        } else if item.map && work.data.get(kind).is_some() {
             let point = msg
                 .and_then(|m| m.media.as_ref())
                 .and_then(payload::geo)

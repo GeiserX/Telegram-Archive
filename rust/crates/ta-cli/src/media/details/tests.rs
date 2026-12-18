@@ -9,12 +9,20 @@ use std::{cell::Cell, fs};
 #[derive(Default)]
 struct Read {
     flood: bool,
+    private: bool,
     pictures: Cell<usize>,
 }
 
 impl Source for Read {
     async fn lookup(&self, chat: i64, ids: &[i32]) -> ta_telegram::Result<Replies> {
         assert_eq!(chat, 7);
+        if self.private {
+            return Err(Error::Rpc {
+                code: 400,
+                name: "CHANNEL_PRIVATE".into(),
+                value: None,
+            });
+        }
         if self.flood {
             return Err(Error::Flood {
                 seconds: 17,
@@ -198,4 +206,47 @@ async fn an_upgraded_location_with_an_empty_path_links_its_map() {
     let (name,): (Option<String>,) =
         rows!(&db, fetch_one, "SELECT file_name FROM media WHERE id='map'").unwrap();
     assert!(name.as_deref().is_some_and(is_map_preview_name), "{name:?}");
+}
+
+/// As 9.14.2: a chat Telegram no longer serves is counted, and its maps stay
+/// pending, so they are fetched once the account can read the chat again.
+#[tokio::test]
+async fn a_refused_chat_leaves_its_maps_pending() {
+    let (dir, db) = fixture().await;
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join("7")).unwrap();
+    sql(
+        &db,
+        r#"INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned,raw_data) VALUES
+        (1,7,3,CURRENT_TIMESTAMP,0,0,'{"geo":{"lat":0.0,"long":1.0}}');
+        INSERT INTO media(chat_id,message_id,id,type,downloaded) VALUES (7,3,'map','geo',0);"#,
+    )
+    .await;
+    let mut report = Report::default();
+    let source = Read {
+        private: true,
+        ..Read::default()
+    };
+    Pass {
+        db: &db,
+        account: 1,
+        apply: true,
+        root: Some(root.clone()),
+        download: true,
+        skip: Ids::new(),
+        attempts: 0,
+        requested: false,
+        report: &mut report,
+    }
+    .scan(Some(7), &source)
+    .await
+    .unwrap();
+    assert_eq!((report.unavailable, report.not_served), (1, 1));
+    let (reason,): (Option<String>,) = rows!(
+        &db,
+        fetch_one,
+        "SELECT skip_reason FROM media WHERE id='map'"
+    )
+    .unwrap();
+    assert_eq!(reason, None);
 }
