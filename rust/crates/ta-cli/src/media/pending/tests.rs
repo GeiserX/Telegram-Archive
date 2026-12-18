@@ -686,7 +686,7 @@ async fn repair_completes_cut_files_and_preserves_unrelated_bytes() {
             fs::write(&chat, &cut).unwrap();
         }
         sql(&db, "DELETE FROM media WHERE account_id<>1 OR id<>'v'").await;
-        let hash = format!("{:x}", Sha256::digest(&cut));
+        let hash = hex::encode(Sha256::digest(&cut));
         execute!(
             &db,
             "UPDATE media SET file_name='41_old.mp4',file_path='7/41_old.mp4',
@@ -719,7 +719,7 @@ async fn repair_completes_cut_files_and_preserves_unrelated_bytes() {
             (
                 1,
                 movie.0.len() as i64,
-                format!("{:x}", Sha256::digest(&movie.0)),
+                hex::encode(Sha256::digest(&movie.0)),
                 0
             )
         );
@@ -738,7 +738,7 @@ async fn repair_completes_cut_files_and_preserves_unrelated_bytes() {
 async fn pending_still_checks_a_hash_recorded_at_the_declared_size() {
     let (dir, db) = fixture().await;
     let cfg = config(&dir);
-    let hash = format!("{:x}", Sha256::digest(b"xyz"));
+    let hash = hex::encode(Sha256::digest(b"xyz"));
     execute!(
         &db,
         "UPDATE media SET downloaded=0,content_hash=$1 WHERE account_id=1 AND id='v'",
