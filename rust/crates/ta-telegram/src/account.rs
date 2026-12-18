@@ -449,6 +449,16 @@ impl Account {
             let stopped = trial.shutdown().await;
             checked?;
             stopped?;
+            #[cfg(test)]
+            AFTER_TRIAL.with(|hook| hook.get().map(|f| f()));
+            // A stop during the trial's shutdown publishes nothing either.
+            let late = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(stop.as_mut().poll(cx).is_ready())
+            })
+            .await;
+            if late {
+                return Err(Error::Cancelled);
+            }
             match staged.publish() {
                 Ok(imported) => report_import(dir, imported),
                 // Another start published the same import first.
@@ -907,4 +917,11 @@ mod tests {
             assert!(!dir.exists());
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once a first-start import's trial client has shut down.
+    pub(crate) static AFTER_TRIAL: std::cell::Cell<Option<fn()>> =
+        const { std::cell::Cell::new(None) };
 }

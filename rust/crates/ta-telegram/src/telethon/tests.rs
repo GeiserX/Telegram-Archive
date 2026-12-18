@@ -1999,6 +1999,45 @@ async fn a_start_waiting_for_the_same_import_ends_on_stop() {
     first.await.unwrap().expect("the first start resumes");
 }
 
+thread_local! {
+    /// The stop of a start, set by the AFTER_TRIAL hook.
+    static LATE_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A stop that arrives once the import's identity check has passed, while
+/// its trial client shuts down, publishes nothing.
+#[tokio::test]
+async fn a_stop_after_the_import_check_publishes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let (port, _seen) = mock::start(key, mock::Reply::Authorized { phone: "15550100" }).await;
+    let dir = mock_session(root.path(), "late81", port, &key, None).await;
+    let before = fs81_tree(root.path());
+    crate::account::AFTER_TRIAL.with(|hook| hook.set(Some(|| LATE_STOP.with(|s| s.set(true)))));
+    let stop = std::future::poll_fn(|_| {
+        if LATE_STOP.with(std::cell::Cell::get) {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    });
+    let result = crate::Account::resume_until(&dir, crate::Options::new(1), "15550100", stop)
+        .await
+        .err();
+    crate::account::AFTER_TRIAL.with(|hook| hook.set(None));
+    assert!(
+        LATE_STOP.with(std::cell::Cell::get),
+        "the trial never shut down"
+    );
+    assert!(matches!(result, Some(Error::Cancelled)), "{result:?}");
+    assert!(
+        !dir.exists(),
+        "a start stopped after its check published the import"
+    );
+    assert!(fs81_leftovers(root.path()).is_empty());
+    assert_eq!(fs81_tree(root.path()), before);
+}
+
 /// A live file this process cannot read stops the start with that error. It
 /// is not damage, so the 9.x backups are not tried.
 #[cfg(unix)]
