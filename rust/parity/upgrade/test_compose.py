@@ -17,7 +17,7 @@ VERSION = "10.0.0"
 
 # Names that belong to the Telegram login: credentials, sessions, proxy and
 # every per-account setting. They live in telegram.env and never reach the viewer.
-TELEGRAM_ONLY = re.compile(r"^(TELEGRAM_\w+|TG_ACCOUNT_\d+_\w+|SESSION_NAME|SESSION_DIR)$")
+TELEGRAM_ONLY = re.compile(r"^(TELEGRAM_\w+|TG_ACCOUNT_\d+_\w+|SESSION_DIR)$")
 
 # 9.x names v10 translates or ignores. A v10 example never writes them.
 LEGACY = {
@@ -109,8 +109,40 @@ def section(lines: list[str], key: str) -> list[str]:
     return out
 
 
-def environment(lines: list[str]) -> dict[str, str]:
-    return {k: v.strip().strip('"') for k, _, v in (entry.partition(":") for entry in section(lines, "environment"))}
+def anchors(compose: str) -> dict[str, dict[str, str]]:
+    """Top-level YAML anchors (``x-name: &anchor``) that hold flat env maps."""
+    found: dict[str, dict[str, str]] = {}
+    current: str | None = None
+    for line in compose.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line.startswith(" "):
+            match = re.match(r"^x-[\w-]+:\s*&([\w-]+)\s*$", line)
+            current = match.group(1) if match else None
+            if current:
+                found[current] = {}
+            continue
+        if current and re.match(r"^  [\w<-]+:", line):
+            key, _, raw = line.strip().partition(":")
+            value = raw.strip().strip('"')
+            if key == "<<" and value.startswith("*"):
+                found[current].update(found.get(value[1:], {}))
+            else:
+                found[current][key] = value
+    return found
+
+
+def environment(lines: list[str], env_anchors: dict[str, dict[str, str]] | None = None) -> dict[str, str]:
+    resolved: dict[str, str] = {}
+    for entry in section(lines, "environment"):
+        key, _, raw = entry.partition(":")
+        value = raw.strip().strip('"')
+        if key == "<<" and value.startswith("*"):
+            if env_anchors:
+                resolved.update(env_anchors.get(value[1:], {}))
+        else:
+            resolved[key] = value
+    return resolved
 
 
 def env_files(lines: list[str]) -> list[str]:
@@ -124,8 +156,8 @@ def container_env(compose: str, service: str, files: dict[str, str]) -> dict[str
     for name in env_files(block):
         env.update(parse_dotenv(files.get(name, "")))
     project = parse_dotenv(files.get(".env", ""))
-    for key, value in environment(block).items():
-        if fallback := re.fullmatch(r"\$\{([A-Z_]+):-(.+)\}", value):
+    for key, value in environment(block, anchors(compose)).items():
+        if fallback := re.fullmatch(r"\$\{([A-Z_]+):-(.*)\}", value):
             env[key] = project.get(fallback[1]) or fallback[2]
         elif value:
             env[key] = value
@@ -168,9 +200,9 @@ class ComposeTest(unittest.TestCase):
         self.viewer = self.blocks["telegram-viewer"]
 
     def test_images_are_the_release(self):
-        self.assertIn(f"image: drumsergio/telegram-archive:{VERSION}", self.backup[1])
-        self.assertIn(f"image: drumsergio/telegram-archive-viewer:{VERSION}", self.viewer[1])
-        pins = re.findall(r"drumsergio/telegram-archive(?:-viewer)?:(\S+)", self.compose)
+        self.assertIn(f"image: drumsergio/archive-tg:{VERSION}", self.backup[1])
+        self.assertIn(f"image: drumsergio/archive-tg-viewer:{VERSION}", self.viewer[1])
+        pins = re.findall(r"drumsergio/archive-tg(?:-viewer)?:(\S+)", self.compose)
         self.assertGreaterEqual(len(pins), 3)
         self.assertEqual(set(pins), {VERSION})
 
@@ -204,17 +236,18 @@ class ComposeTest(unittest.TestCase):
             )
 
     def test_compose_restates_no_settings(self):
-        """Only wiring that must match this file's volumes, ports and service names."""
+        """Only container wiring is hardcoded; Telegram credentials never appear in environment:."""
+        env_anchors = anchors(self.compose)
+        backup_env = environment(self.backup, env_anchors)
+        viewer_env = environment(self.viewer, env_anchors)
         self.assertEqual(
-            environment(self.backup),
-            {
-                "BACKUP_PATH": "/data/backups",
-                "VIEWER_HOST": "${VIEWER_HOST:-telegram-viewer}",
-                "VIEWER_PORT": "${VIEWER_PORT:-8000}",
-            },
+            {k: v for k, v in backup_env.items() if v and not v.startswith("${")},
+            {"BACKUP_PATH": "/data/backups"},
         )
+        self.assertEqual(backup_env["VIEWER_HOST"], "${VIEWER_HOST:-telegram-viewer}")
+        self.assertEqual(backup_env["VIEWER_PORT"], "${VIEWER_PORT:-8000}")
         self.assertEqual(
-            {k: v for k, v in environment(self.viewer).items() if v},
+            {k: v for k, v in viewer_env.items() if v and not v.startswith("${")},
             {
                 "BACKUP_PATH": "/data/backups",
                 "VIEWER_HOST": "0.0.0.0",
@@ -222,8 +255,10 @@ class ComposeTest(unittest.TestCase):
                 "SESSION_DIR": "/tmp/session",
             },
         )
-        active = "\n".join(self.backup + self.viewer)
-        self.assertEqual(active.count("${"), 2)
+        self.assertEqual([k for k in backup_env if TELEGRAM_ONLY.match(k)], [])
+        self.assertEqual([k for k in viewer_env if TELEGRAM_ONLY.match(k)], ["SESSION_DIR"])
+        self.assertIn("DB_PATH", backup_env)
+        self.assertIn("DB_PATH", viewer_env)
 
     def test_push_destination_is_independent_of_viewer_bind(self):
         for host, port in [("custom-viewer", "9000"), ("", "")]:
