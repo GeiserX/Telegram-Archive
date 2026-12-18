@@ -1,3 +1,4 @@
+use clap::CommandFactory;
 use futures_executor::block_on;
 use std::{
     fs,
@@ -321,25 +322,13 @@ fn help_and_legacy_aliases_are_lazy() {
             usize::from(name.starts_with("src"))
         );
     }
-    for cmd in [
-        "auth",
-        "backup",
-        "schedule",
-        "export",
-        "export-chat",
-        "stats",
-        "status",
-        "check-media",
-        "list-chats",
-        "import",
-        "fill-gaps",
-        "backfill-topics",
-        "migrate",
-        "merge",
-        "reclassify-round-videos",
-        "backfill-details",
-    ] {
-        assert!(root.contains(cmd));
+    for command in Cli::command().get_subcommands() {
+        let cmd = command.get_name();
+        assert!(
+            root.lines()
+                .any(|line| line.split_whitespace().next() == Some(cmd)),
+            "missing command in help: {cmd}"
+        );
         for flag in ["-h", "--help"] {
             let (out, err) = f.expect(BIN, &[cmd, flag], 0);
             assert!(out.contains(&format!("usage: archive-tg {cmd}")), "{out}");
@@ -350,6 +339,21 @@ fn help_and_legacy_aliases_are_lazy() {
     assert!(err.contains("invalid choice"), "{err}");
     assert!(!f.root.path().join("backups").exists());
     assert!(f.handler.calls.is_empty());
+}
+
+#[test]
+fn help_describes_native_commands_and_docker_setup() {
+    let mut f = Fixture::new(&[]);
+    let (help, _) = f.expect(BIN, &["--help"], 0);
+    for item in [
+        "archive-tg auth import-telethon --from",
+        "--env-file .env --env-file telegram.env",
+        "drumsergio/archive-tg:10.0.0 archive-tg auth",
+        "drumsergio/archive-tg:10.0.0 archive-tg schedule",
+    ] {
+        assert!(help.contains(item), "missing from top-level help: {item}");
+    }
+    assert!(!help.contains("python -m"));
 }
 
 #[test]

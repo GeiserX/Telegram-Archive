@@ -103,6 +103,22 @@ def observe(case: Case, initial: Path, candidate: Path | None = None) -> Result:
     return result
 
 
+_REFERENCE_ROOT_HELP_SHA256 = "429b0e5b8dd3a2bebb2661812740997d21b3c9a50069389e705a73372975115e"
+
+
+def _load_v10_root_help() -> bytes:
+    """Read the top-level help text from ta-command/src/help.rs so parity cannot drift from it."""
+    rust = (ROOT / "rust/crates/ta-command/src/help.rs").read_text(encoding="utf-8")
+    entry = rust.split('(false, "archive-tg") => {', 1)[1]
+    body = entry.split('r#"', 1)[1].split('"#', 1)[0].encode("utf-8")
+    if b"usage: archive-tg" not in body or b"archive-tg auth import-telethon" not in body:
+        raise RuntimeError("cannot read the v10 top-level help from ta-command/src/help.rs")
+    return body
+
+
+_V10_ROOT_HELP = _load_v10_root_help()
+
+
 def expected_native(case: Case, reference: Result) -> Result:
     """Require the approved migration notices without discarding any candidate diagnostics."""
     notices = {
@@ -111,6 +127,10 @@ def expected_native(case: Case, reference: Result) -> Result:
         "path-long": ("DATABASE_DIR", "DATABASE_PATH"),
         "path-dir": ("DATABASE_DIR",),
     }
+    if case.name in {"root", "help", "data-only"}:
+        if hashlib.sha256(reference.stdout).hexdigest() != _REFERENCE_ROOT_HELP_SHA256:
+            raise AssertionError("9.x top-level help changed")
+        return replace(reference, stdout=_V10_ROOT_HELP)
     if case.name == "bad-config":
         original = (
             b"Stats failed: TELEGRAM_API_ID must be the numeric API ID from https://my.telegram.org/apps "
