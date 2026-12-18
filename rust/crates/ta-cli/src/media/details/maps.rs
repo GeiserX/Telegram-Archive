@@ -43,19 +43,33 @@ impl Maps for Reader<'_> {
             Err(e @ Error::Flood { .. }) => return Err(e),
             Err(_) => 4,
         };
-        let mut data = Vec::new();
+        let (mut data, mut total) = (Vec::new(), None);
         loop {
             // map_chunk validates each page and the 4 MiB response limit.
             let file = self
                 .source
                 .map_chunk(dc, &location, data.len() as i32)
                 .await?;
-            data.extend(file.bytes);
-            if data.len() == file.size as usize {
+            if join(&mut data, &mut total, file.size, file.bytes)? {
                 return Ok(data);
             }
         }
     }
+}
+
+/// Add one page and say whether the picture is complete. The first page
+/// fixes the total; a later page naming another total is rejected.
+fn join(
+    data: &mut Vec<u8>,
+    total: &mut Option<i32>,
+    size: i32,
+    bytes: Vec<u8>,
+) -> ta_telegram::Result<bool> {
+    if *total.get_or_insert(size) != size {
+        return Err(ta_telegram::Error::Size);
+    }
+    data.extend(bytes);
+    Ok(data.len() == size as usize)
 }
 
 fn existing(dir: &Path, stem: &str) -> io::Result<Option<Picture>> {
@@ -119,4 +133,22 @@ pub(super) async fn fetch(
         result => result?,
     }
     existing(&dir, &stem)?.ok_or(Error::Size)
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+
+    #[test]
+    fn a_page_that_changes_the_total_is_rejected() {
+        let (mut data, mut total) = (Vec::new(), None);
+        assert!(!join(&mut data, &mut total, 1001, vec![0; 1000]).unwrap());
+        assert!(matches!(
+            join(&mut data, &mut total, 1002, vec![0; 2]),
+            Err(ta_telegram::Error::Size)
+        ));
+        let (mut data, mut total) = (Vec::new(), None);
+        assert!(!join(&mut data, &mut total, 1001, vec![0; 1000]).unwrap());
+        assert!(join(&mut data, &mut total, 1001, vec![0; 1]).unwrap());
+    }
 }
