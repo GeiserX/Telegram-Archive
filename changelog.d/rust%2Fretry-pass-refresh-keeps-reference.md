@@ -1,0 +1,1 @@
+- In the media retry pass, a refresh that fails or finds no message no longer gives up on the file. The pass tries the file again with the link it has, within `MEDIA_REFRESH_MAX_ATTEMPTS`, as 9.x does.

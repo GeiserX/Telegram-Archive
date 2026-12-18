@@ -173,7 +173,7 @@ A file is downloaded first while its messages are archived. The backup makes up 
 The [retry pass](#across-runs) at the end of the same run makes up to `MEDIA_REFRESH_MAX_ATTEMPTS` attempts per pending file:
 
 - A timeout or a short file is retried at once.
-- When the download link has expired, the backup fetches the message again and retries. Fetching the message is limited to `MEDIA_REFRESH_TIMEOUT_SECONDS`.
+- When the download link has expired, the backup fetches the message again and retries. Fetching the message is limited to `MEDIA_REFRESH_TIMEOUT_SECONDS`. When the fetch fails or finds no message, the backup retries with the link it has.
 - Any other failure, or a file that still fails after the last attempt, stays pending for the next run.
 
 Two settings limit the time spent on one file:
