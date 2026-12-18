@@ -161,3 +161,41 @@ async fn details_preserve_ambiguous_files_and_edits_and_resume_without_overwrite
     assert_eq!(n, 3);
     assert!(root.join("7/card").is_file());
 }
+
+/// A 9.x row upgraded with an empty file path still gets its map picture:
+/// the stored '' and the missing path name the same row.
+#[tokio::test]
+async fn an_upgraded_location_with_an_empty_path_links_its_map() {
+    let (dir, db) = fixture().await;
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join("7")).unwrap();
+    sql(
+        &db,
+        r#"INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned) VALUES
+        (1,7,3,CURRENT_TIMESTAMP,0,0);
+        INSERT INTO media(chat_id,message_id,id,type,file_path,downloaded) VALUES
+          (7,3,'map','geo','',0);"#,
+    )
+    .await;
+    let mut report = Report::default();
+    let source = Read::default();
+    Pass {
+        db: &db,
+        account: 1,
+        apply: true,
+        root: Some(root.clone()),
+        download: true,
+        skip: Ids::new(),
+        attempts: 0,
+        requested: false,
+        report: &mut report,
+    }
+    .scan(Some(7), &source)
+    .await
+    .unwrap();
+    assert_eq!(source.pictures.get(), 1);
+    assert_eq!(report.saved, 1);
+    let (name,): (Option<String>,) =
+        rows!(&db, fetch_one, "SELECT file_name FROM media WHERE id='map'").unwrap();
+    assert!(name.as_deref().is_some_and(is_map_preview_name), "{name:?}");
+}

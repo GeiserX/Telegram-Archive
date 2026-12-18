@@ -468,7 +468,7 @@ impl Pass<'_> {
                     let changed = execute!(self.db,
                         "UPDATE media SET file_name=$6,file_path=$7,file_size=$8,mime_type=$9,width=640,height=480,
                          downloaded=1,download_date=CURRENT_TIMESTAMP,skip_reason=NULL WHERE account_id=$1 AND chat_id=$2
-                         AND id=$3 AND type=$4 AND file_name IS NOT DISTINCT FROM $5 AND file_path IS NOT DISTINCT FROM $10",
+                         AND id=$3 AND type=$4 AND file_name IS NOT DISTINCT FROM $5 AND COALESCE(file_path,'')=COALESCE($10,'')",
                         self.account, chat, &item.id, &item.kind, &item.name, pic.path.file_name().and_then(|s|s.to_str()),
                         pic.path.to_str().ok_or_else(||Failure::failed("Invalid map path."))?, pic.size, pic.mime, &item.path)
                         .map_err(database_error)?;
@@ -494,7 +494,7 @@ impl Pass<'_> {
         }
         if self.apply {
             execute!(self.db, "UPDATE media SET skip_reason='map_not_served' WHERE account_id=$1 AND chat_id=$2 AND id=$3
-                AND type=$4 AND file_name IS NOT DISTINCT FROM $5 AND file_path IS NOT DISTINCT FROM $6",
+                AND type=$4 AND file_name IS NOT DISTINCT FROM $5 AND COALESCE(file_path,'')=COALESCE($6,'')",
                 self.account, chat, &item.id, &item.kind, &item.name, &item.path).map_err(database_error)?;
         }
         Ok(false)
