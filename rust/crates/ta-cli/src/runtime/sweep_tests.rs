@@ -23,14 +23,16 @@ impl Drop for Fake {
     }
 }
 
-/// Account `refuses`, if any, fails to resume, and every account in `fails`
-/// fails its sweep. Everything else succeeds.
+/// Account `refuses`, if any, fails to resume, account `held`, if any, finds
+/// its session held by another process, and every account in `fails` fails
+/// its sweep. Everything else succeeds.
 /// With `reports`, each sweep writes a line to the process stderr through the
 /// shared helper, as the media sweep and a first-start import do.
 #[derive(Default)]
 struct Recorder {
     log: Log,
     refuses: Option<usize>,
+    held: Option<usize>,
     fails: Vec<usize>,
     reports: bool,
 }
@@ -45,9 +47,12 @@ impl Recorder {
 impl Sweeps for Recorder {
     type Client = Fake;
 
-    async fn resume(&self, index: usize) -> JobResult<Fake> {
+    async fn resume(&self, index: usize) -> Result<Fake, Unresumed> {
         if self.refuses == Some(index) {
-            return Err(JobError);
+            return Err(Unresumed::Failed);
+        }
+        if self.held == Some(index) {
+            return Err(Unresumed::Held);
         }
         Ok(Fake {
             index,
@@ -111,7 +116,7 @@ impl std::io::Write for Closed {
 #[tokio::test]
 async fn a_refusal_with_a_closed_stderr_shuts_down_every_held_client() {
     let sweeps = Recorder {
-        refuses: Some(3),
+        held: Some(3),
         ..Default::default()
     };
     let result = sweep_with(&sweeps, &[1, 2, 3], Some(5), &mut Vec::new(), &mut Closed).await;
@@ -154,6 +159,44 @@ async fn a_backup_fails_only_when_every_account_failed() {
             indexes.len() - usize::from(refuses.is_some())
         );
     }
+}
+
+/// As 9.14.2's run_backup, which backfill-topics runs: an account that cannot
+/// resume is reported and the others still run; the run fails only when every
+/// account failed.
+#[tokio::test]
+async fn a_topic_backfill_continues_past_an_account_that_cannot_resume() {
+    let sweeps = Recorder {
+        refuses: Some(1),
+        ..Default::default()
+    };
+    let mut err = Vec::new();
+    let result = sweep_with(&sweeps, &[1, 2, 3], Some(5), &mut Vec::new(), &mut err).await;
+    let err = String::from_utf8(err).unwrap();
+    assert!(result.is_ok(), "{err}");
+    assert_eq!(sweeps.log(), ["shutdown 2", "shutdown 3"]);
+    assert_eq!(err.matches("Account 1: ").count(), 1, "{err}");
+    let sweeps = Recorder {
+        refuses: Some(1),
+        ..Default::default()
+    };
+    let result = sweep_with(&sweeps, &[1], Some(5), &mut Vec::new(), &mut Vec::new()).await;
+    assert!(result.is_err());
+    // Another process on a session still stops the whole run.
+    let sweeps = Recorder {
+        held: Some(2),
+        ..Default::default()
+    };
+    let result = sweep_with(
+        &sweeps,
+        &[1, 2, 3],
+        Some(5),
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(sweeps.log(), ["shutdown 1"]);
 }
 
 /// A diagnostic nobody reads must not end the run: the next account still

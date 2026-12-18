@@ -61,11 +61,27 @@ async fn resume_until(
     index: usize,
     stop: impl std::future::Future<Output = ()>,
 ) -> JobResult<Client> {
-    let account = cfg.account(index).ok_or(JobError)?;
+    try_resume(cfg, index, stop).await.map_err(|_| JobError)
+}
+
+/// Why an account did not resume. Another process holding its session
+/// stops a whole run; any other failure is that account's alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unresumed {
+    Held,
+    Failed,
+}
+
+async fn try_resume(
+    cfg: &Config,
+    index: usize,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<Client, Unresumed> {
+    let account = cfg.account(index).ok_or(Unresumed::Failed)?;
     Client::resume_until(
         &account.session_path,
-        options(cfg, index)?,
-        account.phone.as_deref().ok_or(JobError)?,
+        options(cfg, index).map_err(|_| Unresumed::Failed)?,
+        account.phone.as_deref().ok_or(Unresumed::Failed)?,
         stop,
     )
     .await
@@ -74,8 +90,10 @@ async fn resume_until(
         // other accounts' clients.
         if matches!(e, ta_telegram::Error::StoreHeld(_)) {
             ta_say::err!("Account {index}: {STORE_HELD}");
+            Unresumed::Held
+        } else {
+            Unresumed::Failed
         }
-        JobError
     })
 }
 
@@ -165,7 +183,7 @@ async fn sweep_accounts(ctx: Context<'_>, topic: Option<i64>) -> HandlerResult<b
 #[async_trait(?Send)]
 trait Sweeps {
     type Client;
-    async fn resume(&self, index: usize) -> JobResult<Self::Client>;
+    async fn resume(&self, index: usize) -> Result<Self::Client, Unresumed>;
     async fn reset(&self, chat_id: i64) -> Result<u64, ()>;
     async fn maintain(&self, err: &mut dyn std::io::Write) -> HandlerResult;
     async fn sweep(
@@ -187,8 +205,8 @@ struct Live<'a> {
 impl Sweeps for Live<'_> {
     type Client = Client;
 
-    async fn resume(&self, index: usize) -> JobResult<Client> {
-        resume(self.cfg, index).await
+    async fn resume(&self, index: usize) -> Result<Client, Unresumed> {
+        try_resume(self.cfg, index, std::future::pending()).await
     }
 
     async fn reset(&self, chat_id: i64) -> Result<u64, ()> {
@@ -244,11 +262,15 @@ async fn sweep_held<S: Sweeps>(
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
 ) -> HandlerResult<bool> {
+    // Accounts that already failed to resume, reported once.
+    let mut unresumed = vec![false; indexes.len()];
     if let Some(chat_id) = topic {
-        for &i in indexes {
+        for (n, &i) in indexes.iter().enumerate() {
             match sweeps.resume(i).await {
                 Ok(client) => held.push(Some(client)),
-                Err(_) => {
+                // Another process holds this session: the run stops, as 9.x
+                // refuses to run beside another process.
+                Err(Unresumed::Held) => {
                     // Shut the held clients down before reporting.
                     shutdown_all(sweeps, held).await;
                     // Best effort: a closed stderr must not change the outcome.
@@ -258,7 +280,19 @@ async fn sweep_held<S: Sweeps>(
                     );
                     return Err(Failure::Reported);
                 }
+                // As 9.14.2's run_backup: this account fails, the others run.
+                Err(Unresumed::Failed) => {
+                    let _ = writeln!(
+                        err,
+                        "Account {i}: could not resume an authorized Telegram account."
+                    );
+                    unresumed[n] = true;
+                    held.push(None);
+                }
             }
+        }
+        if !unresumed.is_empty() && unresumed.iter().all(|&u| u) {
+            return Err(Failure::Reported);
         }
         match sweeps.reset(chat_id).await {
             Ok(rows) if rows > 0 => {}
@@ -275,6 +309,10 @@ async fn sweep_held<S: Sweeps>(
     for (n, &i) in indexes.iter().enumerate() {
         let client = match held.get_mut(n).and_then(Option::take) {
             Some(client) => client,
+            None if unresumed[n] => {
+                failed += 1;
+                continue;
+            }
             None => match sweeps.resume(i).await {
                 Ok(client) => client,
                 Err(_) => {
