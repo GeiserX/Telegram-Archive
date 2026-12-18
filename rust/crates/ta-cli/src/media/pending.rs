@@ -66,6 +66,9 @@ type Fields = (
     Option<String>,
     Option<String>,
     Option<String>,
+    // The stored message, when there is one, and its forum topic.
+    Option<i64>,
+    Option<i64>,
 );
 
 fn filtered(cfg: &MediaConfig, kind: &str, mime: Option<&str>, name: Option<&str>) -> bool {
@@ -105,11 +108,16 @@ impl Pass<'_> {
         let mut cursor = String::new();
         let cfg = &self.cfg.media;
         loop {
-            let page: Vec<Fields> = rows!(self.db, fetch_all,
-                "SELECT id,chat_id,message_id,type,downloaded,download_attempts,skip_reason,
-                 mime_type,file_name,file_size,telegram_file_id,file_path,content_hash FROM media
-                 WHERE account_id=$1 AND id>$2 AND type IS NOT NULL
-                 AND (downloaded=0 OR skip_reason IN ('oversize','filtered')) ORDER BY id LIMIT 512",
+            let page: Vec<Fields> =
+                rows!(self.db, fetch_all,
+                "SELECT md.id,md.chat_id,md.message_id,md.type,md.downloaded,md.download_attempts,
+                 md.skip_reason,md.mime_type,md.file_name,md.file_size,md.telegram_file_id,
+                 md.file_path,md.content_hash,ms.id,ms.reply_to_top_id FROM media md
+                 LEFT JOIN messages ms ON ms.account_id=md.account_id AND ms.chat_id=md.chat_id
+                 AND ms.id=md.message_id
+                 WHERE md.account_id=$1 AND md.id>$2 AND md.type IS NOT NULL
+                 AND (md.downloaded=0 OR md.skip_reason IN ('oversize','filtered'))
+                 ORDER BY md.id LIMIT 512",
                 self.account, &cursor)?;
             let Some(last) = page.last() else { break };
             cursor.clone_from(&last.0);
@@ -127,6 +135,8 @@ impl Pass<'_> {
                 file,
                 path,
                 hash,
+                stored,
+                topic,
             ) in page
             {
                 if ta_messages::METADATA_ONLY_MEDIA_TYPES.contains(&kind.as_str()) {
@@ -163,6 +173,15 @@ impl Pass<'_> {
                 }
                 if i64::from(attempts) >= cfg.max_media_download_attempts {
                     report.capped += 1;
+                    continue;
+                }
+                // A topic SKIP_TOPIC_IDS skips, known from the stored message:
+                // the row must not take a place an eligible row needs.
+                // `process` still checks the live message.
+                if let (Some(chat), Some(_)) = (chat, stored)
+                    && self.cfg.should_skip_topic(chat, topic)
+                {
+                    report.skipped += 1;
                     continue;
                 }
                 let (Some(chat), Some(message)) = (

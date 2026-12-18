@@ -160,6 +160,40 @@ impl Transfer for Missing {
     }
 }
 
+/// Rows of a topic SKIP_TOPIC_IDS skips, known from the stored message, do
+/// not take the queue's 1,000 places, so an eligible row still gets one.
+#[tokio::test]
+async fn skipped_topic_rows_leave_room_for_eligible_ones() {
+    let (dir, db) = fixture().await;
+    sql(
+        &db,
+        "INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned,reply_to_top_id)
+          VALUES (1,7,2,CURRENT_TIMESTAMP,0,0,5);
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1001)
+        INSERT INTO media(chat_id,message_id,id,type,file_size,downloaded)
+        SELECT 7,2,'a'||i,'photo',1,0 FROM n;
+        INSERT INTO media(chat_id,message_id,id,type,file_size,downloaded)
+        VALUES (7,1,'z','photo',1,0);",
+    )
+    .await;
+    let cfg = Config::from_map([
+        ("BACKUP_PATH", dir.path().to_str().unwrap()),
+        ("SKIP_TOPIC_IDS", "7:5"),
+    ])
+    .unwrap();
+    let mut r = Report::default();
+    let work = pass(&db, &cfg).queue(&mut r).await.unwrap();
+    assert!(work.iter().any(|v| v.id == "z"), "{}", work.len());
+    assert!(work.iter().all(|v| !v.id.starts_with('a')));
+    let (attempts,): (i64,) = rows!(
+        &db,
+        fetch_one,
+        "SELECT sum(download_attempts) FROM media WHERE id LIKE 'a%'"
+    )
+    .unwrap();
+    assert_eq!(attempts, 0);
+}
+
 #[tokio::test]
 async fn explicit_deletion_and_vanished_attachment_charge_once_unknown_and_batch_errors_do_not() {
     let (dir, db) = fixture().await;
