@@ -265,6 +265,9 @@ pub(crate) fn parse_accounts(
         if let Some(problem) = crate::session_name_problem(dir, &legacy.session_name) {
             return Err(ConfigError::invalid("SESSION_NAME", problem));
         }
+        if crate::names_lock_file(&legacy.session_name) {
+            return Err(ConfigError::invalid("SESSION_NAME", crate::LOCK_NAME));
+        }
         accounts.push(legacy.clone());
     }
     if let Some(orphan) = overrides.keys().find(|&&idx| idx > accounts.len()) {

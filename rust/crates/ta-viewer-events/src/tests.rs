@@ -319,6 +319,11 @@ async fn channels(pool: &SqlitePool) -> i64 {
         .unwrap()
 }
 
+// Sessions are stored under the hashed cookie, as the access layer writes them.
+fn sid(cookie: &str) -> String {
+    ta_scope::viewer_session_id(cookie)
+}
+
 fn share(name: &str) -> Principal {
     Principal {
         role: "token".into(),
@@ -528,6 +533,7 @@ async fn a_long_share_label_keeps_its_push_channel() {
     )
     .bind(ta_scope::viewer_session_id("long"))
     .bind(&name)
+    .bind(sid("long"))
     .execute(&pool)
     .await
     .unwrap();

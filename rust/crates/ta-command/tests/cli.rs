@@ -1,9 +1,12 @@
 use futures_executor::block_on;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use ta_command::*;
 use tempfile::{TempDir, tempdir};
 
-const BIN: &str = "telegram-archive";
+const BIN: &str = "archive-tg";
 
 #[derive(Default)]
 struct Recorder {
@@ -300,9 +303,12 @@ fn dispatch_every_command() {
 fn help_and_legacy_aliases_are_lazy() {
     let mut f = Fixture::new(&[("TELEGRAM_API_ID", "malformed")]);
     let (root, err) = f.expect(BIN, &[], 0);
-    assert!(root.contains("usage: telegram-archive"), "{root}");
+    assert!(root.contains("usage: archive-tg"), "{root}");
+    assert!(root.contains("Archive-TG"));
+    assert!(root.contains("telegram-archive"));
     assert!(err.is_empty());
     for name in [
+        "telegram-archive",
         "telegram_archive",
         "telegram_archive.__main__",
         "src",
@@ -336,10 +342,7 @@ fn help_and_legacy_aliases_are_lazy() {
         assert!(root.contains(cmd));
         for flag in ["-h", "--help"] {
             let (out, err) = f.expect(BIN, &[cmd, flag], 0);
-            assert!(
-                out.contains(&format!("usage: telegram-archive {cmd}")),
-                "{out}"
-            );
+            assert!(out.contains(&format!("usage: archive-tg {cmd}")), "{out}");
             assert!(err.is_empty());
         }
     }
@@ -433,7 +436,7 @@ fn data_dir_precedence_and_creation() {
     f.expect(BIN, &["--data-dir", text, "import"], 2);
     assert!(!f.root.path().join("nested").exists());
     f.expect(BIN, &["--data", text], 0);
-    let resolved = f.root.path().canonicalize().unwrap().join("nested/data");
+    let resolved = resolved(f.root.path()).join("nested/data");
     for (key, sub) in [("BACKUP_PATH", "backups"), ("SESSION_DIR", "session")] {
         assert_eq!(Path::new(f.env.get(key).unwrap()), resolved.join(sub));
         assert!(resolved.join(sub).is_dir());
@@ -600,8 +603,8 @@ FALLBACK=${UNSET:-yes}
     assert_eq!(
         f.handler.calls,
         [format!(
-            "migrate {}/backups/db name.sqlite",
-            dir.canonicalize().unwrap().display()
+            "migrate {}/db name.sqlite",
+            resolved(&dir).join("backups").display()
         )]
     );
     f.expect(BIN, &["stats"], 1);

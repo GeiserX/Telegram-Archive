@@ -2,6 +2,8 @@
 
 This page covers one-off jobs on an archive that is already running.
 
+For the [Rust services](../getting-started/docker.md#rust-services), pass the [command](../reference/cli.md#rust-commands) directly, for example `docker compose run --rm telegram-backup check-media`. The entrypoint can migrate the database before the command runs. Use a copy for dry runs. The Python examples and repository scripts below require the Python installation.
+
 ## Ground rules
 
 Stop the backup service before any command that connects to Telegram, and start it again afterwards. See [One client per session](../getting-started/telegram-login.md#one-client-per-session).
@@ -11,7 +13,7 @@ The container's root filesystem is read-only. Any file a command writes must go 
 Without Docker, run the same commands with the `telegram-archive` command and point it at your data directory:
 
 ```bash
-telegram-archive --data-dir ./data fill-gaps
+archive-tg --data-dir ./data fill-gaps
 ```
 
 ## Import a Telegram Desktop export
@@ -231,7 +233,7 @@ The command checks everything before it writes, and stops with `Merge refused: <
 - The source or the target is not a SQLite or PostgreSQL database.
 - The target's records say one of its backups is running, or, on SQLite, another process is writing to the target database. Stop the target install. If it is already stopped and the backup flag stays set, a run was cut off: start the target, let one backup finish, stop it and try again.
 - The source database file, the target database file or the `--source-media` folder does not exist.
-- Either archive is not at this release's newest schema revision. Upgrade both installs to the same release and start each once, or run `telegram-archive migrate` against it.
+- Either archive is not at this release's newest schema revision. Upgrade both installs to the same release and start each once, or run `archive-tg migrate` against it.
 - The source has no account, or `--account` matches none, or two source accounts share the label you passed.
 - An account on either side has never logged in, so it has no Telegram user id yet. Start that install once.
 - A source account is the same Telegram account as one in the target. Two archives of one account are not merged.
@@ -325,7 +327,7 @@ The rows that point at them are then copied as they are. The report and the dry 
 
 ## Maintenance scripts
 
-The repository's `scripts/` folder ships in the backup image under `/app/scripts`. It is not part of the PyPI package. Run a script in the backup container from `/app`. When a script has `--dry-run`, always run it with that flag first:
+The repository's `scripts/` folder ships in the Python backup image under `/app/scripts`. It is not part of the PyPI package. Run a script in the backup container from `/app`. When a script has `--dry-run`, always run it with that flag first:
 
 ```bash
 docker compose run --rm telegram-backup python scripts/detect_albums.py --dry-run

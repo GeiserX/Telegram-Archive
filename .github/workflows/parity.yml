@@ -8,6 +8,11 @@ on:
     paths:
       - 'rust/**'
       - 'telegram_archive/**'
+      - '.env.example'
+      - 'telegram.env.example'
+      - 'docker-compose.yml'
+      - '.gitignore'
+      - '.dockerignore'
       - 'pyproject.toml'
       - 'uv.lock'
       - '.github/workflows/parity.yml'
@@ -40,6 +45,8 @@ jobs:
           test -x "$pg_bin/pg_ctl"
           test -f "$(pg_config --sharedir)/extension/pg_trgm.control"
           echo "$pg_bin" >> "$GITHUB_PATH"
+      - name: Check native wheel contents and release notes
+        run: uv run --no-sync python -m unittest discover -s rust/packaging/tests -v
       - name: Reject known differences
         run: uv run --no-sync python -m pytest -q -rs rust/parity
       - name: Compare independent Python backup replays
@@ -89,11 +96,7 @@ jobs:
       - name: Verify settings and database identity without modifying an archive
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked --bin telegram-archive
-          if [ -d rust/docker ]; then
-            export TA_UPGRADE_ENTRYPOINTS="$PWD/rust/docker"
-          else
-            echo "::warning::rust/docker is not on this branch; the legacy entry point tests are skipped"
-          fi
+          export TA_UPGRADE_ENTRYPOINTS="$PWD/rust/docker"
           export TA_UPGRADE_CLI="$PWD/rust/target/debug/telegram-archive"
           bash rust/ci/check-revision.sh "$TA_UPGRADE_CLI"
           uv run --no-sync python -m unittest -v rust.parity.upgrade.test_v10_config

@@ -1,4 +1,4 @@
-//! Typed Telegram Archive CLI. Call [run] with the launcher or module name,
+//! Typed Archive-TG CLI. Call [run] with the launcher or module name,
 //! arguments **after** that name, an [Environment] and the host's [Handlers].
 //! Use [parse] for side-effect-free unified argument parsing.
 #![forbid(unsafe_code)]
@@ -13,7 +13,7 @@ mod handlers;
 mod help;
 
 pub use args::{AuthAction, Cli, Command, Export, ExportChat, Format, Import, Merge, parse};
-pub use environment::Environment;
+pub use environment::{Environment, data_dir_paths};
 pub use export::{Html, Window};
 pub use handlers::{Context, Failure, Handlers, MediaReport, Result as HandlerResult};
 /// As in argparse, numeric options are independent of database column widths.
@@ -84,7 +84,7 @@ fn startup(
     match package {
         "src" => writeln!(err, "{DEPRECATED}")?,
         "telegram_archive" => (),
-        "telegram-archive" if module.is_empty() => (),
+        "archive-tg" | "telegram-archive" if module.is_empty() => (),
         _ => return Err(unknown()),
     }
     // These modules invoke main directly and do not parse argv.
