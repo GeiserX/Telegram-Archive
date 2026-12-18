@@ -315,7 +315,21 @@ pub(crate) async fn transfer(
             Some(save.await)
         };
         match result {
-            Some(Ok(FileOutcome::Saved { bytes })) if bytes == size => return Ok(()),
+            // 9.x checks each attempt's file inside its one loop
+            // (telegram_backup.py:4964-4985). A file shorter on disk than the
+            // size this attempt reported is short, and uses the same attempts.
+            Some(Ok(FileOutcome::Saved { bytes })) if bytes == size => {
+                if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == size) {
+                    return Ok(());
+                }
+                match std::fs::remove_file(path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
+                }
+                if !more {
+                    return Err(Error::Short);
+                }
+            }
             Some(Ok(FileOutcome::Saved { bytes })) if bytes < size => return Err(Error::Short),
             // A timeout can stop an attempt after it published the file. The
             // destination did not exist before the first attempt, so a whole
