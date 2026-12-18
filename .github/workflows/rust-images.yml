@@ -1,0 +1,214 @@
+name: Rust candidate images
+run-name: >-
+  ${{ inputs.publish && 'Publish' || 'Check' }}
+  ${{ inputs.version || 'candidate images' }} from ${{ github.ref_name }}
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/rust-images.yml'
+      - '.dockerignore'
+      - 'Dockerfile'
+      - 'rust/**'
+      - 'pyproject.toml'
+      - 'telegram_archive/web/**'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Candidate version, e.g. v10.0.0-rc.1'
+        type: string
+        required: true
+      publish:
+        description: Publish both tested images to Docker Hub
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-images-${{ github.event_name }}-${{ github.event.pull_request.number || inputs.version }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require an RC version for manual runs
+        env:
+          VERSION: ${{ inputs.version }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then exit 0; fi
+          if [[ $PUBLISH == true && $GITHUB_REF != refs/heads/main ]]; then
+            echo '::error::Select main when publishing a release candidate'
+            exit 1
+          fi
+          number='(0|[1-9][0-9]*)'
+          pattern="^v${number}\\.${number}\\.${number}-rc\\.[1-9][0-9]*$"
+          if (( ${#VERSION} > 128 )) || [[ ! $VERSION =~ $pattern ]]; then
+            echo '::error::Expected vX.Y.Z-rc.N with a positive candidate number'
+            exit 1
+          fi
+
+  test:
+    # The Rust workflow already runs the workspace suite on pull requests.
+    if: github.event_name == 'workflow_dispatch'
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test locked Rust workspace and media encoders
+        working-directory: rust
+        env:
+          CARGO_PROFILE_TEST_DEBUG: 0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          rustup update stable --no-self-update
+          cargo +stable test --locked --workspace
+          cargo +stable test --locked -p ta-demo --test generator playable_media -- --ignored
+
+  build:
+    needs: validate
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      BACKUP: localhost/telegram-archive:${{ matrix.arch }}
+      VIEWER: localhost/telegram-archive-viewer:${{ matrix.arch }}
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      # 'true' only when both secrets exist; the token itself stays out of the job env.
+      DOCKERHUB_LOGIN: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Docker Hub refuses many anonymous pulls from hosted runners. Sign in
+      # before buildx pulls its builder and the base images. Fork pull
+      # requests have no secrets and pull anonymously.
+      - name: Sign in to Docker Hub for pulls
+        if: env.DOCKERHUB_LOGIN == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Set the candidate version in the disposable build context
+        env:
+          RC_TAG: ${{ inputs.version || 'v10.0.0-rc.1' }}
+        run: |
+          # The release branch can still ship Python 9.x while testing Rust 10.x.
+          # Only this job's checkout changes. No Git tag or commit is created.
+          version="${RC_TAG#v}"
+          sed -E "s/^version = \"[^\"]+\"$/version = \"$version\"/" pyproject.toml > pyproject.toml.rc
+          mv pyproject.toml.rc pyproject.toml
+          grep -Fx "version = \"$version\"" pyproject.toml
+          echo "EXPECTED_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Build both image targets from one Dockerfile on native Linux runners
+        run: |
+          docker buildx build --platform "linux/$ARCH" --load --provenance=false \
+            --file Dockerfile --target backup --tag "$BACKUP" .
+          docker buildx build --platform "linux/$ARCH" --load --provenance=false \
+            --file Dockerfile --target viewer --tag "$VIEWER" .
+      - name: Check one binary, both roles, entrypoints and generated archive through the viewer
+        run: bash rust/docker/smoke.sh
+      - name: Verify both binaries report the requested release candidate
+        run: |
+          for image in "$BACKUP" "$VIEWER"; do
+            test "$(docker run --rm --network none "$image" --version)" = "Archive-TG $EXPECTED_VERSION"
+          done
+      - name: Save the tested images for publication
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        run: |
+          for image in telegram-archive telegram-archive-viewer; do
+            docker save "localhost/$image:$ARCH" | gzip -1 > "$image-$ARCH.tar.gz"
+          done
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        with:
+          name: images-${{ matrix.arch }}
+          path: telegram-archive*-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: images-*
+          merge-multiple: true
+      - name: Assemble both manifests from the tested images
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman skopeo
+          for image in telegram-archive telegram-archive-viewer; do
+            podman manifest create "localhost/$image:$VERSION"
+            for arch in amd64 arm64; do
+              podman load --input "$image-$arch.tar.gz"
+              podman manifest add "localhost/$image:$VERSION" "containers-storage:localhost/$image:$arch"
+            done
+          done
+      # Same names rule as the release workflows: 9.x only under the old
+      # names, 10.x under both, 11+ only under the new names. The first name is
+      # pushed once; every other name is a digest-preserving copy of it, and
+      # each name is read back and must hash to that one digest.
+      - name: Publish only the candidate tags and verify every registry manifest
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          number='(0|[1-9][0-9]*)'
+          if [[ ! $VERSION =~ ^v$number\.$number\.$number-rc\.[1-9][0-9]*$ ]]; then
+            echo '::error::Expected vX.Y.Z-rc.N'
+            exit 1
+          fi
+          major=${BASH_REMATCH[1]}
+          # podman and skopeo both read this one login.
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/registry-auth.json"
+          printf '%s' "$DOCKERHUB_TOKEN" | podman login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
+          trap 'podman logout docker.io' EXIT
+          for image in telegram-archive telegram-archive-viewer; do
+            suffix=${image#telegram-archive}
+            names=()
+            if (( major >= 10 )); then names+=("drumsergio/archive-tg$suffix"); fi
+            if (( major <= 10 )); then names+=("drumsergio/telegram-archive$suffix"); fi
+            primary="docker://docker.io/${names[0]}"
+            podman manifest push --all --digestfile "$image.digest" "localhost/$image:$VERSION" "$primary:$VERSION"
+            digest=$(<"$image.digest")
+            [[ $digest == sha256:* ]]
+            for name in "${names[@]:1}"; do
+              skopeo copy --all --preserve-digests "$primary@$digest" "docker://docker.io/$name:$VERSION"
+            done
+            for name in "${names[@]}"; do
+              target="docker://docker.io/$name:$VERSION"
+              skopeo inspect --raw "$target" > manifest.json
+              actual="sha256:$(sha256sum manifest.json | cut -d ' ' -f 1)"
+              if [[ $actual != "$digest" ]]; then
+                echo "::error::$target is $actual, expected $digest"
+                exit 1
+              fi
+              jq -e '
+                [.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64", "linux/arm64"]
+              ' manifest.json
+            done
+          done

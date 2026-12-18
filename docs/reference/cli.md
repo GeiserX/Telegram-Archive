@@ -1,31 +1,68 @@
 # Command line and Python API
 
-This page lists every `telegram-archive` command with its flags, output and exit codes. It also covers the other entry points, the scripts shipped in the backup image and the supported Python API.
+Use `archive-tg` from the [native wheel](../getting-started/pip.md), a local build or the [Docker images](../getting-started/docker.md). The viewer runs as `archive-tg viewer`. The `telegram-archive` alias works through 10.x.
+
+## Rust binaries
+
+Build on Linux from the repository root with a current stable Rust toolchain, Cargo, a C compiler and CMake. Keep FFmpeg and ffprobe on the runtime `PATH` for media processing. This example installs both command names and the matching web files in a dedicated directory under your home directory.
+
+```bash
+prefix="$HOME/.local/telegram-archive-rust"
+cargo build --manifest-path rust/Cargo.toml --locked --release \
+  --target-dir rust/target --bin telegram-archive
+install -d "$prefix/bin" "$prefix/web"
+install -m 755 rust/target/release/telegram-archive \
+  "$prefix/bin/archive-tg"
+ln -sf archive-tg "$prefix/bin/telegram-archive"
+cp -R telegram_archive/web/templates telegram_archive/web/static "$prefix/web/"
+"$prefix/bin/archive-tg" --help
+```
+
+For a **new SQLite archive**, start from a clean environment with no database overrides. These commands disable automatic `.env` loading. Keep the shell variable `prefix` from the install step. Supply [account settings](../getting-started/telegram-login.md#credentials) privately to the backup process. Keep this directory separate from any Python data.
+
+```bash
+export BACKUP_PATH="$HOME/telegram-archive-rust/backups"
+export SESSION_DIR="$HOME/telegram-archive-rust/session-native"
+export VIEWER_HOST=127.0.0.1 VIEWER_PORT=8000
+umask 077
+mkdir -p "$BACKUP_PATH" "$SESSION_DIR"
+"$prefix/bin/archive-tg" migrate
+```
+
+After [owner approval](../getting-started/telegram-login.md#rust-login), run `"$prefix/bin/archive-tg" auth`, then `"$prefix/bin/archive-tg" backup`. Check each account before starting `"$prefix/bin/archive-tg" schedule`. For an existing archive, follow [Upgrade in place](../operations/upgrading.md#moving-to-rust) first.
+
+Start the viewer separately in a clean shell. Supply `VIEWER_USERNAME` and `VIEWER_PASSWORD` privately. Give it the same database and media path. Leave out Telegram settings. A separate shell alone does not isolate files, so use service permissions or [separate mounts](../getting-started/docker.md#rust-services) to keep the login store private.
+
+```bash
+export BACKUP_PATH="$HOME/telegram-archive-rust/backups"
+export VIEWER_WEB_DIR="$HOME/.local/telegram-archive-rust/web"
+export VIEWER_HOST=127.0.0.1 VIEWER_PORT=8000
+"$HOME/.local/telegram-archive-rust/bin/archive-tg" viewer
+```
+
+## Rust commands
+
+Use `archive-tg [--env-file PATH] [viewer] config check` to validate a service. Add `--strict` to fail on warnings or `--for 9` for rollback diagnostics. `config show --all --json` shows the resolved settings and their sources with secrets masked. `config migrate` prints proposed environment files without changing them. `config docs` prints the reference. `migrate --status` prints the existing database revision without applying migrations.
+
+Use `archive-tg [--data-dir PATH] COMMAND` or pass `COMMAND` directly to the Rust backup image. See `archive-tg COMMAND --help` for flags. Put `--data-dir` before the command. It sets both `PATH/backups` and `PATH/session`, replacing a custom `SESSION_DIR` but leaving database overrides in effect. The viewer uses environment variables.
+
+| Task | Commands |
+|---|---|
+| Prepare storage | `migrate` with exclusive access before starting either executable. The backup container also runs it before most commands, including `stats`. |
+| Connect to Telegram | `backup` and `schedule` import existing 9.x logins. Use `auth` or `auth --qr` only for a new login. |
+| Inspect the archive | `list-chats`, `stats` (cached totals), `status`, `status --json` and `check-media` without `--repair`. |
+| Transfer data | `export`, `export-chat`, `import` and `merge`. Rehearse imports and merges with `--dry-run` on a copy. |
+| Maintain an archive | `check-media --repair`, `fill-gaps`, `backfill-topics`, `reclassify-round-videos` and `backfill-details`. Stop the scheduler first and keep a recovery copy. |
+
+The backup entrypoint sets `TA_CONTAINER_MIGRATE=1`. The CLI parses arguments and resolves the database before automatically migrating it. Help, parse errors, `auth` and `check-health` skip migration. Explicit `migrate` runs once. The wrapper translates legacy `python -m telegram_archive` and `python -m src` prefixes. Both `python -m telegram_archive.setup_auth` and `python -m src.setup_auth` run `auth`. Use the entrypoint for sign-in. See [other entry points](#other-entry-points) for the supported aliases.
+
+In the container, specify a writable output such as `export-chat --chat @example_channel -o /data/backups/chat.json` or use `-o -` for JSON on stdout. The default output directory `/app` is unwritable by UID 1000.
+
+With the [Rust Compose example](../getting-started/docker.md#rust-services), use `docker compose exec telegram-backup archive-tg stats` to query the running installation without rerunning the entrypoint. The backup image's `check-heartbeat` is an alias for `archive-tg check-health`. The viewer image's `check-viewer` probes `/api/health`. Check the backup logs for individual account failures.
 
 ## Ways to run it
 
-`telegram-archive` and `python -m telegram_archive` are the same command line. Every command reads its configuration from environment variables, listed in [Environment variables](environment-variables.md).
-
-=== "pip"
-
-    ```bash
-    telegram-archive --data-dir ./data list-chats
-    python -m telegram_archive --data-dir ./data list-chats
-    ```
-
-=== "Docker"
-
-    The images do not install the `telegram-archive` console script. Use `python -m telegram_archive` in the backup image. The viewer image carries no command line.
-
-    ```bash
-    # Commands that talk to Telegram or write the database
-    docker compose run --rm telegram-backup python -m telegram_archive <command>
-
-    # Read-only commands, inside the running container
-    docker compose exec telegram-backup python -m telegram_archive stats
-    ```
-
-    The container's root filesystem is read-only. Write any output file under `/data`, which is the `./data` folder on the host.
+For a one-off command, run `docker compose run --rm telegram-backup COMMAND`. For a running container, use `docker compose exec telegram-backup archive-tg COMMAND`. Replace `COMMAND` with the command and arguments you need. Use `archive-tg COMMAND` outside Docker. The images translate [selected 9.x commands](#other-entry-points) until v11.
 
 ### Global option
 
@@ -35,11 +72,11 @@ This page lists every `telegram-archive` command with its flags, output and exit
 
 `--data-dir` must come before the subcommand. It does not override `DATABASE_URL`, `DATABASE_PATH`, `DATABASE_DIR` or `DB_PATH` when one of them is set. Without it, `BACKUP_PATH` defaults to `/data/backups` and the session directory to `/data/session`.
 
-Running `telegram-archive` with no arguments prints help and exits 0. Running it with `--data-dir` and no subcommand creates the directories, prints help and exits 0. A missing required flag or an unknown option prints the usage and exits 2.
+Running `archive-tg` with no arguments prints help and exits 0. Running it with `--data-dir` and no subcommand creates the directories, prints help and exits 0. A missing required flag or an unknown option prints the usage and exits 2.
 
 ### Which commands need Telegram
 
-| Needs an authorized Telegram session | Database only, no Telegram credentials |
+| Connects to Telegram | Database only, no Telegram credentials |
 |--------------------------------------|----------------------------------------|
 | `auth`, `backup`, `schedule`, `fill-gaps`, `backfill-topics`, `reclassify-round-videos`, `backfill-details` | `migrate`, `export`, `export-chat`, `stats`, `status`, `check-media`, `list-chats`, `import`, `merge` |
 
@@ -52,23 +89,18 @@ Running `telegram-archive` with no arguments prints help and exits 0. Running it
 ## auth { #auth }
 
 ```text
-telegram-archive [--data-dir PATH] auth [--qr]
+archive-tg [--data-dir PATH] auth [--qr]
+archive-tg [--data-dir PATH] auth import-telethon --from PATH [--account N]
 ```
 
-| Flag | What it does |
-|------|--------------|
-| `--qr` | Asks for no code. It prints a QR code to scan from a Telegram app that is already logged in, under Settings > Devices > Link Desktop Device. A new code replaces the old one about every 30 seconds, and the command gives up after ten. When two-step verification is on, it asks for the password without showing it. The phone number check and the exit codes are the same as without the flag. |
+With an existing 9.x login, stop 9.x and keep the session files in place. The first `backup` or `schedule` imports them automatically. Use `auth import-telethon` for a custom location. With several accounts, select the configured account number with `--account N`. Import never overwrites an existing store.
 
-Logs in to Telegram interactively and saves the session file. It walks every configured account in turn and skips accounts whose session is already authorized. For each login it prompts `Enter verification code (or qr): `. Typing `qr` there switches to the QR login. When two-step verification is on, it also prompts `Enter your 2FA password: `. It then checks that the logged-in phone number matches the configured one and fails if they differ. A failure stops the walk, so the accounts after it are not tried. Fix that account and run `auth` again. It does not touch the database. See [Log in to Telegram](../getting-started/telegram-login.md) and [The code never arrives](../getting-started/telegram-login.md#the-code-never-arrives).
-
-It prints progress lines, then a blank line and one of two endings. On success it prints `✓ Setup completed successfully!` followed by a short "Next steps" block. On failure it prints `✗ Setup failed. Please check the errors above.` On a permission error it prints how to give the container's user, uid 1000, write access to the data directory.
-
-It exits 0 when every account is authorized and 1 on any failure.
+For a new login, use `auth` for a code or `auth --qr` for a QR code. Each configured account needs a fresh directory. To retry, configure only the affected account with an unused session name. See [Telegram login](../getting-started/telegram-login.md#rust-login).
 
 ## backup { #backup }
 
 ```text
-telegram-archive [--data-dir PATH] backup
+archive-tg [--data-dir PATH] backup
 ```
 
 Takes no flags.
@@ -82,7 +114,7 @@ It exits 0 on success. A configuration error, a session that is not authorized o
 ## schedule { #schedule }
 
 ```text
-telegram-archive [--data-dir PATH] schedule
+archive-tg [--data-dir PATH] schedule
 ```
 
 Takes no flags.
@@ -94,19 +126,15 @@ It prints log lines only. It runs until stopped. A configuration error or a fata
 ## migrate { #migrate }
 
 ```text
-telegram-archive [--data-dir PATH] migrate
+archive-tg [--data-dir PATH] migrate [--status]
 ```
 
-Takes no flags.
-
-Runs `alembic upgrade head` with the Alembic configuration bundled in the package. It finds the database through the same variables as every other command, and creates the SQLite directory when it is missing. Unlike the image's entrypoint, it does not stamp a database that has tables but no migration history. See [SQLite and PostgreSQL](../configuration/database.md#migrations).
-
-On success it prints `Database schema is up to date.` and exits 0. On failure it prints `Migration failed: <error>` on stderr and exits 1.
+`migrate --status` prints the current database revision without applying migrations. Without `--status`, the command creates or upgrades the schema. Stop other writers and the viewer before applying changes. See [SQLite and PostgreSQL](../configuration/database.md#migrations).
 
 ## export { #export }
 
 ```text
-telegram-archive [--data-dir PATH] export -o FILE [-c CHAT_ID] [-s YYYY-MM-DD] [-e YYYY-MM-DD]
+archive-tg [--data-dir PATH] export -o FILE [-c CHAT_ID] [-s YYYY-MM-DD] [-e YYYY-MM-DD]
                                    [--changed-since TIMESTAMP]
 ```
 
@@ -167,7 +195,7 @@ The first run exports without the flag. Each later run, with GNU `date`:
 ```bash
 # This run's start time, minus a 10-second overlap.
 next=$(date -u -d '10 seconds ago' +%Y-%m-%dT%H:%M:%SZ)
-telegram-archive export -o "changes-$next.json" --changed-since "$(cat last-export-start)" \
+archive-tg export -o "changes-$next.json" --changed-since "$(cat last-export-start)" \
   && echo "$next" > last-export-start
 ```
 
@@ -176,7 +204,7 @@ The stored time only moves when the export succeeds, so a failed run is covered 
 ## export-chat { #export-chat }
 
 ```text
-telegram-archive [--data-dir PATH] export-chat --chat CHAT [--account N] [--format json|html]
+archive-tg [--data-dir PATH] export-chat --chat CHAT [--account N] [--format json|html]
                                    [--media KINDS] [--max-file-mb N] [--no-players]
                                    [--from DATE] [--to DATE] [--changed-since TIMESTAMP]
                                    [-o PATH] [--force]
@@ -199,17 +227,17 @@ telegram-archive [--data-dir PATH] export-chat --chat CHAT [--account N] [--form
 Exports one chat to the same file the viewer's **Export chat** downloads, without the viewer running. JSON is the viewer's JSON export byte for byte, with the fields listed in [Export](api.md#export). HTML is the viewer's ZIP of pages that open offline, described in [Export as HTML](../viewer/using-the-viewer.md#export-as-html). Media files are read from the archive's media folder, `BACKUP_PATH/media`, and the timezone of the pages is `VIEWER_TIMEZONE`. The options and their limits are the viewer's, and a refused option gets the same message.
 
 ```bash
-telegram-archive export-chat --chat @example_channel --format html --media photo,video,voice
+archive-tg export-chat --chat @example_channel --format html --media photo,video,voice
 ```
 
-In Docker, write the file under `/data`, for example `-o /data/chat.zip`, because the container's root filesystem is read-only.
+In Docker, write the file under `/data/backups`, for example `-o /data/backups/chat.zip`, because the container's root filesystem is read-only.
 
 It prints `Exported to <path>` on stderr and exits 0. An existing file is kept: the command prints `Export refused: <path> exists; pass --force to replace it.` and exits 2. A refused option prints `Export refused: <reason>` and exits 2, and so does a chat id or username that more than one account holds, until `--account` names one. A username that two chats of the same account carry is refused too; pass that chat's id or ref instead. A chat the archive does not hold prints `Chat not found.` and exits 1. Any other failure prints `Export failed: <error type>` on stderr and exits 1. The file is written under a hidden `.<name>.….part` name in the same folder and moved into place only when it is complete, so a failed run never leaves a partial file under the output name and never removes the file `--force` was going to replace. A run killed by a signal can leave the `.part` file behind; delete it. It needs no Telegram session and no web viewer.
 
 ## stats { #stats }
 
 ```text
-telegram-archive [--data-dir PATH] stats
+archive-tg [--data-dir PATH] stats
 ```
 
 Takes no flags.
@@ -234,7 +262,7 @@ It exits 0 on success. On failure it prints `Stats failed: <error>` on stderr an
 ## status { #status }
 
 ```text
-telegram-archive [--data-dir PATH] status [--json]
+archive-tg [--data-dir PATH] status [--json]
 ```
 
 | Short | Long | Argument | Required | Meaning |
@@ -288,7 +316,7 @@ It exits 0 when the archive is healthy and 1 when it is unhealthy. When the conf
 ## check-media { #check-media }
 
 ```text
-telegram-archive [--data-dir PATH] check-media [--repair] [-c CHAT_ID]
+archive-tg [--data-dir PATH] check-media [--repair] [-c CHAT_ID]
 ```
 
 | Short | Long | Argument | Required | Meaning |
@@ -325,7 +353,7 @@ When the media folder is missing, unreadable or empty, it prints `Media check: t
 ## list-chats { #list-chats }
 
 ```text
-telegram-archive [--data-dir PATH] list-chats
+archive-tg [--data-dir PATH] list-chats
 ```
 
 Takes no flags.
@@ -337,7 +365,7 @@ It exits 0 on success. On failure it prints `List chats failed: <error>` on stde
 ## import { #import }
 
 ```text
-telegram-archive [--data-dir PATH] import -p DIR [-c CHAT_ID] [--dry-run] [--skip-media] [--merge]
+archive-tg [--data-dir PATH] import -p DIR [-c CHAT_ID] [--dry-run] [--skip-media] [--merge]
 ```
 
 | Short | Long | Argument | Required | Meaning |
@@ -357,7 +385,7 @@ It exits 0 on success. On failure it prints `Import failed: <error>` on stderr a
 ## merge { #merge }
 
 ```text
-telegram-archive [--data-dir PATH] merge --source SOURCE [--source-media DIR] [--account LABEL_OR_ID] [--add-missing-parents] [--dry-run]
+archive-tg [--data-dir PATH] merge --source SOURCE [--source-media DIR] [--account LABEL_OR_ID] [--add-missing-parents] [--dry-run]
 ```
 
 | Short | Long | Argument | Required | Meaning |
@@ -379,7 +407,7 @@ It exits 0 on success. When a check fails, it prints `Merge refused: <reason>` o
 ## fill-gaps { #fill-gaps }
 
 ```text
-telegram-archive [--data-dir PATH] fill-gaps [-c CHAT_ID] [-t THRESHOLD]
+archive-tg [--data-dir PATH] fill-gaps [-c CHAT_ID] [-t THRESHOLD]
 ```
 
 | Short | Long | Argument | Required | Meaning |
@@ -408,7 +436,7 @@ It exits 0 on success. On failure it prints `Gap-fill failed: <error>` on stderr
 ## backfill-topics { #backfill-topics }
 
 ```text
-telegram-archive [--data-dir PATH] backfill-topics -c CHAT_ID
+archive-tg [--data-dir PATH] backfill-topics -c CHAT_ID
 ```
 
 | Short | Long | Argument | Required | Meaning |
@@ -425,7 +453,7 @@ When the chat is not in the archive, it prints one line saying the chat is not i
 ## reclassify-round-videos { #reclassify-round-videos }
 
 ```text
-telegram-archive [--data-dir PATH] reclassify-round-videos [-c CHAT_ID] [--dry-run]
+archive-tg [--data-dir PATH] reclassify-round-videos [-c CHAT_ID] [--dry-run]
 ```
 
 | Short | Long | Argument | Required | Meaning |
@@ -453,7 +481,7 @@ It exits 0 on success. On failure it prints `Reclassification failed: <error>` o
 ## backfill-details { #backfill-details }
 
 ```text
-telegram-archive [--data-dir PATH] backfill-details [-c CHAT_ID] [--apply]
+archive-tg [--data-dir PATH] backfill-details [-c CHAT_ID] [--apply]
 ```
 
 | Short | Long | Argument | Required | Meaning |
@@ -514,36 +542,30 @@ It exits 0 on success. When a FloodWait stops the run before the end, it prints 
 
 ## Other entry points
 
-| Command | What it does |
-|---------|--------------|
-| `python -m telegram_archive.setup_auth` | The same login as `auth`. |
-| `python -m telegram_archive.export_backup COMMAND` | A separate command line for three read commands: `export`, `list-chats` and `stats`. It takes the same `export` flags. It has no `--data-dir`. On failure it logs `Export failed: <error>` and exits 1. |
-| `python -m telegram_archive.listener` | Starts the real-time listener on its own, with its own Telegram client. See [Real-time listener](../configuration/listener.md) and [One client per session](../getting-started/telegram-login.md#one-client-per-session). |
-| `python -m telegram_archive.telegram_backup` | The same as `backup`, without `--data-dir`. A failure ends in a traceback. |
-| `python -m telegram_archive.scheduler` | The same as `schedule`, without `--data-dir`. |
-| `python -m telegram_archive.config` | Builds the configuration and logs a short self-check: the API id, whether a phone number is set, the schedule and the chat types. It never prints the phone number. On an invalid value it prints `Configuration error: <error>` and still exits 0, so read the output. Like every command except `migrate`, it creates the data directories. |
-| `uvicorn telegram_archive.web.main:app --host 127.0.0.1 --port 8000` | Runs the viewer without Docker. See [Install from PyPI](../getting-started/pip.md). |
-| `alembic -c telegram_archive/alembic.ini upgrade head` | Runs the migrations from a repository checkout. Inside the backup image a bare `alembic`, such as `alembic current`, works because the image sets `ALEMBIC_CONFIG`. |
-| `./telegram-archive` | A script at the repository root that runs the command line from a checkout without installing the package. The dependencies must already be installed in the Python it runs with. See [Install from PyPI](../getting-started/pip.md#from-a-git-checkout). |
+The 10.0 images translate the supported 9.x commands below. For new scripts, use the native commands. The images contain no Python interpreter.
+
+| 9.x command | 10.0 equivalent |
+| --- | --- |
+| `python -m telegram_archive COMMAND` | `archive-tg COMMAND` in the backup image. Use the entrypoint for `auth`. |
+| `python -m telegram_archive.setup_auth` | `archive-tg auth` for new logins only. |
+| `python -m telegram_archive.telegram_backup` or `python -m telegram_archive.scheduler` | `archive-tg backup` or `archive-tg schedule`. The module forms take no arguments. |
+| `python -m telegram_archive.export_backup COMMAND` | `archive-tg export`, `list-chats` or `stats`. |
+| `python -m telegram_archive.listener` | The backup image translates this exact command to the standalone listener. For scheduled capture with a listener, use `archive-tg schedule` with `ENABLE_LISTENER=true`. |
+| `python -m telegram_archive.config` | The backup image translates this exact command to the legacy settings summary. For validation use `archive-tg config check`. |
+| `uvicorn telegram_archive.web.main:app` | The viewer image translates the stock app with optional `--host` and `--port`. Use `archive-tg viewer` with `VIEWER_HOST` and `VIEWER_PORT`. |
+| `alembic current` or `alembic upgrade head` | `archive-tg migrate --status` or `archive-tg migrate`. Replace checkout commands that include `-c` yourself. |
+
+The listener and config module aliases accept no arguments. Remove custom Uvicorn options such as `--workers` or `--root-path` before startup. A bare legacy Uvicorn command defaults to loopback. Check the bind address and port before replacing it.
 
 ### Health checks
 
-The images run these as their Docker health checks. Both exit 0 when healthy and 1 when not.
-
-| Script | Checks | Variables |
-|--------|--------|-----------|
-| `/app/scripts/healthcheck_backup.py` | The heartbeat file that `schedule` rewrites every 30 seconds is younger than the maximum age. A missing file is unhealthy. | `HEARTBEAT_FILE`, default `/tmp/telegram-archive.heartbeat`. `HEARTBEAT_MAX_AGE_SECONDS`, default 180. |
-| `/app/scripts/healthcheck_viewer.py` | `GET` on the viewer's health URL, with a 5 second timeout, answers 200 with `status` set to `ok`. | `HEALTHCHECK_URL`, default `http://127.0.0.1:8000/api/health`. |
+The backup image runs `archive-tg check-health`. The `check-heartbeat` alias runs the same check. The viewer runs `check-viewer` against `/api/health`. Both commands exit zero on success.
 
 The backup check does not prove that backups succeed. See [Monitoring and troubleshooting](../operations/troubleshooting.md).
 
 ## Repository scripts { #repository-scripts }
 
-These scripts ship in the backup image under `/app/scripts` and in the repository. They are not in the PyPI package. Run them in the backup container:
-
-```bash
-docker compose run --rm telegram-backup python scripts/<name>.py [flags]
-```
+The Python maintenance scripts below are for **9.x only**. Use a matching 9.x checkout or Python backup image with the 9.x archive stopped. The 10.0 image cannot run `python scripts/<name>.py`. Keep a backup before using any script that changes the archive.
 
 Most of them find the database through the same variables as the application. `migrate_media_paths.py` does not. It tries `DATABASE_URL` first, then `DB_TYPE=postgresql` with the `POSTGRES_*` variables, then `$BACKUP_PATH/telegram_backup.db`. It ignores `DATABASE_PATH`, `DATABASE_DIR` and `DB_PATH`. Pass `--db-url` when the database lives elsewhere. `deduplicate_media.py` and `cleanup_legacy_avatars.py` only touch files.
 
@@ -592,75 +614,27 @@ The session is `SESSION_PATH` when set. Otherwise it is `SESSION_DIR` joined wit
 
 ## Python API
 
-The package exposes four names:
-
-```python
-from telegram_archive import Config, TelegramBackup, run_backup, __version__
-```
-
-`Config`, `TelegramBackup` and `run_backup` load on first use, so `import telegram_archive` works where telethon is not installed, as in the viewer image. Every other module is internal.
-
-Before you call the API, you need:
-
-- the environment variables the command line reads
-- a database migrated with [`migrate`](#migrate) using those variables
-- an authorized session from [`auth`](#auth)
-
-### Config
-
-`Config()` reads every setting from the environment when it is built. It creates `BACKUP_PATH`, the session directory, the database directory and, when `DOWNLOAD_MEDIA` is on, the media directory. An invalid value raises at construction. For example, a non-numeric `TELEGRAM_API_ID` raises `ValueError`.
-
-`config.validate_credentials()` raises `ValueError` when `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` or `TELEGRAM_PHONE` is missing in single-account mode.
+The 10.0 binary wheel exposes `__version__` and one asynchronous wrapper. See [Upgrading to 10.0](../operations/upgrading.md#upgrading-to-100) for the retirement of the Python application.
 
 ### run_backup
 
 ```python
-await run_backup(config, client=None, *, account_id=None)
-```
-
-A coroutine that returns `None`.
-
-- Without `client`, it backs up every configured account in turn, each with its own session file. Each session's lock is taken first, as the commands do ([One client per session](../getting-started/telegram-login.md#one-client-per-session)). While another process holds it, the account fails with `SessionLockHeld`. With one account, an error propagates. With several, it logs a failing account by its index and continues with the others. It raises `RuntimeError("all N configured accounts failed to back up")` only when every account failed.
-- With `client`, an already connected and authorized Telethon `TelegramClient`, it backs up only that client's account.
-
-Unlike the `backup` command, it does not run the one-time move of `media/_shared`. It runs no gap-fill and starts no listener.
-
-A complete script:
-
-```python
 import asyncio
-import os
+from telegram_archive import run_backup
 
-os.environ.setdefault("BACKUP_PATH", "./data/backups")
-
-from telegram_archive import Config, run_backup
-
-asyncio.run(run_backup(Config()))
+asyncio.run(run_backup(env_file=".env"))
 ```
 
-`TELEGRAM_API_ID`, `TELEGRAM_API_HASH` and `TELEGRAM_PHONE` come from the environment. With `BACKUP_PATH=./data/backups`, the session directory defaults to `./data/session` and the SQLite database to `./data/backups/telegram_backup.db`.
+The wrapper invokes the binary once. It accepts an optional mapping of environment variables. A failing process raises `RuntimeError`.
+
+### Config
+
+Use environment variables and `config check`. Importing the old `Config` class requires a pinned 9.x environment.
 
 ### TelegramBackup
 
-`TelegramBackup` is the class `run_backup` drives. It is lower level: prefer `run_backup` unless you need to control the steps.
-
-```python
-backup = await TelegramBackup.create(config, client=None, *, account_id=None, account=None, account_resolver=None)
-```
-
-`create()` opens its own database connection. It needs either `account_id` or `account_resolver`. `account_id` is the archive's row id for the account. `account_resolver` is an async callable. After the client connects, `create()` calls it with the client and the database, and it returns that id. Without either it raises `ValueError`.
-
-The lifecycle is:
-
-1. `await backup.connect()`
-2. `await backup.backup_all()`
-3. `await backup.disconnect()`
-4. `await backup.db.close()`
-
-`disconnect()` only disconnects a client the instance created. A client passed in stays connected.
+Use the CLI for backups. The old class and injected clients require 9.x.
 
 ### The viewer as an ASGI app
 
-`telegram_archive.web.main:app` is a standard ASGI application. It builds `Config` when it is imported, so an invalid value stops it from starting. Until viewer access is configured, it answers requests with 503. See [Logins, viewer accounts and share links](../viewer/access.md).
-
-The HTTP routes are documented in [HTTP API](api.md). A running viewer also serves the machine-readable route list at `/openapi.json`.
+Start `archive-tg viewer` as a separate process. The 10.0 wheel has no ASGI application.

@@ -50,6 +50,12 @@ impl Fixture {
             }
         }
     }
+    async fn path_of(&self, sql: &'static str) -> String {
+        match &self.db {
+            Database::Sqlite(pool) => sqlx::query_scalar(sql).fetch_one(pool).await.unwrap(),
+            Database::Postgres(pool) => sqlx::query_scalar(sql).fetch_one(pool).await.unwrap(),
+        }
+    }
     async fn count(&self, sql: &'static str) -> i64 {
         match &self.db {
             Database::Sqlite(pool) => sqlx::query_scalar(sql).fetch_one(pool).await.unwrap(),
@@ -224,6 +230,16 @@ async fn saved_hash_recovers_across_accounts_but_dedup_is_current_and_scoped() {
     );
 }
 
+/// The repaired row's path. The repair joins with the platform separator,
+/// as 9.14.2's os.path.join does, so Windows stores `7\sample.jpg`.
+fn repaired_path() -> String {
+    Path::new("7/sample.jpg.22.1234")
+        .with_file_name("sample.jpg")
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
 #[tokio::test]
 async fn extension_repair_retries_failed_repoint_and_honors_marker() {
     let f = Fixture::new().await;
@@ -240,9 +256,9 @@ async fn extension_repair_retries_failed_repoint_and_honors_marker() {
     assert!(report.marker_written);
     assert_eq!(report.repaired, 1);
     assert_eq!(
-        f.count("SELECT COUNT(*) FROM media WHERE file_path='7/sample.jpg' AND account_id=1")
+        f.path_of("SELECT file_path FROM media WHERE account_id=1")
             .await,
-        1
+        repaired_path()
     );
     assert_eq!(
         f.count("SELECT COUNT(*) FROM media WHERE file_path='7/different' AND account_id=2")
@@ -278,9 +294,9 @@ async fn extension_repair_defers_a_repoint_that_changes_no_row() {
     let report = repair_media_extensions(&f.db, f.root()).await.unwrap();
     assert!(report.marker_written);
     assert_eq!(
-        f.count("SELECT COUNT(*) FROM media WHERE file_path='7/sample.jpg'")
+        f.path_of("SELECT file_path FROM media WHERE account_id=1")
             .await,
-        1
+        repaired_path()
     );
 }
 

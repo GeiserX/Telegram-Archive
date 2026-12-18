@@ -1,0 +1,1 @@
+- Compose keeps the backup and viewer on the same database after a 9.x upgrade. It honors chat filters from the shell and restores defaults for blank session, PostgreSQL and viewer settings.

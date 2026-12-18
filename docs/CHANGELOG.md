@@ -2,9 +2,27 @@
 
 All notable changes to this project are documented here.
 
-For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
+See [Upgrading](operations/upgrading.md) for the steps for each release.
 
 ## [Unreleased]
+
+## [10.0.0]
+
+[Upgrade to 10.0](operations/upgrading.md#upgrading-to-100)
+
+Archive-TG runs the backup and viewer as one native program. Use `drumsergio/archive-tg` and `drumsergio/archive-tg-viewer`. The old image names receive the same digests through 10.x and retire in v11. SQLite and PostgreSQL stay at archive revision 044.
+
+**Unraid:** to stay on 9.x, open Docker, click the container, choose Edit and set Repository to `:9` for the archiver and every viewer. To move to 10.0, set `:10`. An install on `:latest` moves to 10.0 on its next update.
+
+The Community Applications templates now pin `:9`, but Unraid keeps each installed container's saved template, so that change only affects new installs. See [Unraid](operations/upgrading.md#unraid-100).
+
+### Changed
+
+- Pin both images to `:9` until you are ready. Back up the archive and stop 9.x by hand. The first 10.0 backup imports existing Telegram logins automatically. Keep `./data/session` and skip `auth`. 10.0 takes a session lock on `.tg-archive.lock` in the session folder. If the file system cannot lock files, 10.0 prints a warning and runs without the lock.
+- Upgrade all viewers together. [Rolling back](operations/upgrading.md#rollback-100) with a database that 10.0 wrote signs everyone out of the viewer.
+- Run `archive-tg config check` before starting either service. Use `config migrate` to preview the shared and backup-only environment files. The 9.x command aliases and renamed settings print a notice until v11.
+- The viewer returns UTC timestamps and JSON booleans. Update API clients before switching the server.
+- PyPI publishes the same native CLI and viewer as `archive-tg` and `telegram-archive` throughout 10.x. Upgrade an existing installation under its current name. Applications that import the old Python classes or supply a Telethon client must stay on 9.x or call the CLI.
 
 ## [9.14.2] - 2026-12-11
 
@@ -387,14 +405,14 @@ The viewer looks like Telegram. It follows the system light or dark setting by d
 
 ## [8.17.0] - 2026-09-29
 
-Telegram Archive is on PyPI, transcription works with any provider, and the documentation moved to [its own site](https://geiserx.github.io/Telegram-Archive/). Upgrading runs migration 033 automatically. Docker deployments need no changes, and the old `python -m src` name keeps working.
+Telegram Archive is on PyPI, transcription works with any provider, and the documentation moved to [its own site](https://geiserx.github.io/Archive-TG/). Upgrading runs migration 033 automatically. Docker deployments need no changes, and the old `python -m src` name keeps working.
 
 ### Added
 - **Install with pip.** `pip install telegram-archive` gives the `telegram-archive` command and `python -m telegram_archive`. The templates, static files and every database migration ship inside the package. ([#492](https://github.com/GeiserX/Telegram-Archive/issues/492))
 - **`telegram-archive migrate`** runs `alembic upgrade head` to create or upgrade the database schema. It is meant for pip installs and fresh databases. Run it before the first backup and after each upgrade. The Docker image still migrates on start and still detects older schemas.
 - **A small Python API.** `from telegram_archive import Config, TelegramBackup, run_backup`, then `asyncio.run(run_backup(Config()))` runs one backup of every configured account. The names load lazily, so the viewer image, which has no telethon, can still import the package.
 - **Transcription with any provider.** `TRANSCRIPTION_PROVIDER` picks akou, any OpenAI-compatible endpoint, Deepgram, AssemblyAI or ElevenLabs. The default, `auto`, behaves as before. `TRANSCRIPTION_MODEL` replaces the fixed `whisper-1` model name, and `TRANSCRIPTION_HOTWORDS` now fills the prompt field. ([#489](https://github.com/GeiserX/Telegram-Archive/pull/489))
-- **A documentation site** at [geiserx.github.io/Telegram-Archive](https://geiserx.github.io/Telegram-Archive/), written from the code: every setting with its default, every command, the viewer, upgrading and troubleshooting. The README is now a short overview. ([#494](https://github.com/GeiserX/Telegram-Archive/pull/494), [#495](https://github.com/GeiserX/Telegram-Archive/pull/495))
+- **A documentation site** at [geiserx.github.io/Archive-TG](https://geiserx.github.io/Archive-TG/), written from the code: every setting with its default, every command, the viewer, upgrading and troubleshooting. The README is now a short overview. ([#494](https://github.com/GeiserX/Telegram-Archive/pull/494), [#495](https://github.com/GeiserX/Telegram-Archive/pull/495))
 - **PyPI publishing.** Each release tag builds the package, checks that the tag matches the version, and uploads it with PyPI trusted publishing. A new Package check builds and installs the wheel on every pull request.
 
 ### Changed

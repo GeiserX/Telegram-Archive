@@ -1,4 +1,4 @@
-//! SQLx access to Python Telegram Archive databases. Opening and schema
+//! SQLx access to Python Archive-TG databases. Opening and schema
 //! inspection never run migrations. Call [Database::migrate] explicitly.
 
 mod connect;

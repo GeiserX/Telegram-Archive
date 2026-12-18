@@ -121,7 +121,7 @@ impl Summary {
             ),
             r#"<div class="page_body index">"#.into(),
             format!(
-                "<p>Exported {} UTC by Telegram-Archive {}.</p>",
+                "<p>Exported {} UTC by Archive-TG {}.</p>",
                 at.strftime("%Y-%m-%d %H:%M:%S"),
                 esc(version)
             ),

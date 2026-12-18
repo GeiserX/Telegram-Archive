@@ -432,7 +432,8 @@ impl Staged {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        File::open(&path)?.sync_all()?;
+        // Windows flushes only a handle opened for writing.
+        File::options().write(true).open(&path)?.sync_all()?;
         Ok(Self { _dir: dir, path })
     }
 }

@@ -112,7 +112,9 @@ The viewer accepts a WebSocket from the same origin as the page. A socket from a
 
 With `off`, a browser that already granted permission for this origin still shows a basic notification for the open chat while the tab is hidden. Revoke the permission in the browser to stop them.
 
-The `PUSH_NOTIFICATIONS` value is lowercased but not trimmed. Any other value, including one with a stray space, silently becomes `basic`. `ENABLE_NOTIFICATIONS` is an older switch and is not needed. Setting it to `true` while `PUSH_NOTIFICATIONS=off` turns the notifications switch and basic notifications back on. Under the stock compose file the viewer does not receive it. Add it to the viewer's `environment` block if you want that.
+Use only `PUSH_NOTIFICATIONS` in 10.0. The viewer ignores case. Unrecognised values, including a mode with a stray space, fall back to `basic`.
+
+The legacy `ENABLE_NOTIFICATIONS=true` still makes the viewer report notifications as enabled even when the mode is `off`. Remove the legacy setting and keep only `PUSH_NOTIFICATIONS=off` to disable notifications. If you relied on that combination for browser notifications in 9.x, keep only `PUSH_NOTIFICATIONS=basic`.
 
 When notifications are on and the browser has not decided yet, the top of the chat list shows a row, **Turn on notifications**. Click it and allow notifications when the browser asks, or dismiss it with its cross; the browser remembers either.
 

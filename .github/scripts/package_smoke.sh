@@ -3,7 +3,7 @@
 # the CLI, "python -m telegram_archive", the Python API import, and
 # "telegram-archive migrate" against a throwaway SQLite database.
 #
-# Usage: .github/scripts/package_smoke.sh dist/telegram_archive-<version>-py3-none-any.whl
+# Usage: .github/scripts/package_smoke.sh dist/archive_tg-<version>-py3-none-any.whl
 set -euo pipefail
 
 if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
@@ -12,13 +12,14 @@ if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
 fi
 
 WHEEL="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+PROBE="$(cd "$(dirname "$0")" && pwd)/rollback_probe.py"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 uv venv --quiet --python 3.14 "$WORK/venv"
 uv pip install --quiet --python "$WORK/venv/bin/python" "$WHEEL"
 PY="$WORK/venv/bin/python"
-CLI="$WORK/venv/bin/telegram-archive"
+CLI="$WORK/venv/bin/archive-tg"
 
 # An empty working directory and no PYTHONPATH, so a checkout's
 # telegram_archive/ can never stand in for the installed package.
@@ -29,9 +30,9 @@ export BACKUP_PATH="$WORK/data/backups"
 
 cli_help=$("$CLI" --help)
 module_help=$("$PY" -m telegram_archive --help)
-grep -q "usage: telegram-archive" <<< "$cli_help"
+grep -q "usage: archive-tg" <<< "$cli_help"
 grep -q "migrate" <<< "$cli_help"
-grep -q "usage: telegram-archive" <<< "$module_help"
+grep -q "usage: archive-tg" <<< "$module_help"
 echo "CLI and python -m telegram_archive: ok"
 
 "$PY" - <<'EOF'
@@ -52,6 +53,13 @@ else:
     sys.exit("the wheel must not ship the src compatibility package")
 print(f"Python API {telegram_archive.__version__}: ok")
 EOF
+
+# Exercise the installed Python adapter path in isolation. No native CLI,
+# checkout on sys.path, Telegram account or network connection is needed.
+env -i HOME="$WORK" PATH=/usr/bin:/bin PYTHON_DOTENV_DISABLED=1 \
+  BACKUP_PATH="$WORK/probe/backups" SESSION_DIR="$WORK/probe/session" \
+  TELEGRAM_API_ID=17 TELEGRAM_API_HASH=synthetic-only TELEGRAM_PHONE=+10001 \
+  "$PY" -I "$PROBE"
 
 "$CLI" migrate
 

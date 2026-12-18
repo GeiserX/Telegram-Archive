@@ -162,18 +162,24 @@ Before 7.11.3, a download could keep a temporary suffix, so a file was saved as 
 
 ### Within a run
 
-A single file gets up to `MEDIA_REFRESH_MAX_ATTEMPTS` attempts in one run, `3` by default, including the first. This covers:
+10.0 uses fixed retry limits. It accepts `MEDIA_REFRESH_MAX_ATTEMPTS` and `MEDIA_REFRESH_TIMEOUT_SECONDS` from 9.x but does not use their values yet.
 
-- When Telegram's download link for the file has expired, the backup fetches the message again and retries at once.
-- When Telegram reports that the file is stored elsewhere, the backup fetches the message again and retries after a wait that grows with each try.
-- When a download times out, the backup retries it.
+A file is downloaded first while its messages are archived:
 
-Three settings limit the time spent on one file:
+- When Telegram's download link for the file has expired, the backup fetches the message again and retries, up to 3 attempts including the first.
+- Any other failure, such as a timeout or a short file, leaves the file pending for the retry pass.
+
+The [retry pass](#across-runs) at the end of the same run makes up to 3 attempts per pending file:
+
+- A timeout or a short file is retried at once.
+- When the download link has expired, the backup fetches the message again and retries. Fetching the message has a fixed limit of 120 seconds.
+- Any other failure, or a file that still fails after 3 attempts, stays pending for the next run.
+
+Two settings limit the time spent on one file:
 
 | Variable | Default | Effect |
 |----------|---------|--------|
 | `DOWNLOAD_TIMEOUT_SECONDS` | `3600` | Limit for one download attempt. `0` disables it. |
-| `MEDIA_REFRESH_TIMEOUT_SECONDS` | `120` | Limit for fetching the message again. |
 | `MEDIA_FLOOD_SLEEP_THRESHOLD` | `60` | The backup waits out a FloodWait of up to this many seconds without stopping the transfer. |
 
 Time spent waiting out a FloodWait during a download counts toward `DOWNLOAD_TIMEOUT_SECONDS`. If your account hits FloodWaits often, raise both together.
@@ -272,4 +278,4 @@ The listener saves new messages as they arrive and downloads their media at once
 
 ## Round videos in older archives
 
-Archives captured before 8.5.0 stored round video messages as ordinary videos. The `telegram-archive reclassify-round-videos` command corrects them in place without downloading anything. See [Import and maintenance tasks](../operations/maintenance.md).
+Archives captured before 8.5.0 stored round video messages as ordinary videos. The `archive-tg reclassify-round-videos` command corrects them in place without downloading anything. See [Import and maintenance tasks](../operations/maintenance.md).

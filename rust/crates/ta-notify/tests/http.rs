@@ -347,8 +347,13 @@ async fn external_webhook_uses_deployment_proxy() {
     let server = bind().await;
     let port = server.local_addr().unwrap().port();
     let child = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .env_clear()
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.env_clear();
+        // Windows sockets cannot start without SystemRoot.
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", root);
+        }
+        command
             .env("HTTP_PROXY", format!("http://127.0.0.1:{port}"))
             .env("TA_NOTIFY_TEST_DELIVER", "1")
             .args(["--exact", "proxy_delivery_child"])
