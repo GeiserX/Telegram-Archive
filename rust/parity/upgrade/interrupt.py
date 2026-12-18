@@ -60,9 +60,34 @@ V10_INDEXES = v10_indexes()
 V10_INDEX_LINE = re.compile(r"^(?:[a-z-]+ )?schema \('index', '([^']+)'")
 
 
+# v10's migrate publishes the database identity in BACKUP_PATH under this
+# name (ta_db::identity MARKER). 9.x never writes it.
+V10_MARKER = ".telegram-archive-database.json"
+
+
+def is_v10_marker(line: str) -> bool:
+    """A file line for the identity record, in this module's or the backup driver's format."""
+    body = line.removeprefix("tree ")
+    if body.startswith("file "):
+        name = body.split(" ")[1]
+    else:
+        try:
+            entry = json.loads(body)
+        except ValueError:
+            return False
+        if not (isinstance(entry, list) and len(entry) == 3 and entry[0] == "sha256"):
+            return False
+        name = entry[1]
+    return Path(name).name == V10_MARKER
+
+
 def without_v10_indexes(state: list[str]) -> list[str]:
-    """The candidate's state without the v10 indexes it may add; anything else still differs."""
-    return [line for line in state if (m := V10_INDEX_LINE.match(line)) is None or m[1] not in V10_INDEXES]
+    """The candidate's state without the v10 indexes and identity record it may add; anything else still differs."""
+    return [
+        line
+        for line in state
+        if ((m := V10_INDEX_LINE.match(line)) is None or m[1] not in V10_INDEXES) and not is_v10_marker(line)
+    ]
 
 
 ACCOUNT = 1
@@ -580,6 +605,8 @@ def run_case(base: Path, source: Path, case: str, candidate: list[str], report: 
                 print(*difflib.unified_diff(before, after, "before", "after", n=0, lineterm=""), sep="\n")
                 failures += 1
         tree = fingerprint(root, archive=False)
+        if label != "python":
+            tree = [line for line in tree if not is_v10_marker(line)]
         if tree != media:
             print(f"{label} migrate changed media:")
             print(*difflib.unified_diff(media, tree, "source", label, n=0, lineterm=""), sep="\n")

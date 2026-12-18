@@ -16,9 +16,11 @@ from rust.parity.upgrade.interrupt import (
     clone,
     compare,
     fingerprint,
+    is_v10_marker,
     lock,
     migrate_blank,
     unlock,
+    without_v10_indexes,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -187,3 +189,18 @@ def test_clone_keeps_bytes_and_links_and_lock_holds(tmp_path):
             (source / "a/file.bin").write_bytes(b"")
     finally:
         unlock(source)
+
+
+def test_only_the_v10_identity_record_is_allowed_as_an_extra_file():
+    marker = "data/backups/.telegram-archive-database.json"
+    state = [
+        f"tree file {marker} 172 " + "a" * 64,
+        f"file {marker} 172 " + "a" * 64,
+        'tree ["sha256", "backup/.telegram-archive-database.json", "' + "b" * 64 + '"]',
+        "tree file data/backups/.telegram-archive-database.json.tmp 3 " + "c" * 64,
+        "tree file data/backups/media/telegram-archive-database.json 3 " + "d" * 64,
+        'tree ["directory", "backup/.telegram-archive-database.json"]',
+        "python status | .telegram-archive-database.json",
+    ]
+    assert [is_v10_marker(line) for line in state] == [True, True, True, False, False, False, False]
+    assert without_v10_indexes(state) == state[3:]
