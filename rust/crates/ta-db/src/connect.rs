@@ -73,6 +73,12 @@ fn encoded_userinfo(rest: &str) -> Result<String> {
             None => return Ok(rest.to_owned()),
         },
     };
+    // `db.invalid?sslmode=require&application_name=a@other.example` reads
+    // both as a host and query, and as a user on another host. A raw `?` in
+    // the user is refused, with or without a password.
+    if user.contains('?') {
+        return Err(Error::AmbiguousUrl);
+    }
     // `make_url` would read a later raw `@` as part of the host name, which
     // no server has, so 9.x could not connect with such a URL either.
     if host[..host.find(['/', '?']).unwrap_or(host.len())].contains('@') {
@@ -341,6 +347,50 @@ fn a_port_followed_by_any_query_with_an_at_sign_is_refused() {
 #[test]
 fn a_numeric_password_with_a_question_mark_is_refused() {
     refused_as_ambiguous("postgresql://user:1234?x@db.invalid/db");
+}
+
+// With a raw `?` before the `@`, a host and query also read as a user on
+// another host, with or without a password.
+#[test]
+fn a_query_read_as_a_user_name_is_refused() {
+    refused_as_ambiguous(
+        "postgresql://db.invalid?sslmode=require&application_name=a@other.example",
+    );
+}
+
+#[test]
+fn a_query_read_as_a_user_name_and_password_is_refused() {
+    refused_as_ambiguous("postgresql://db.invalid?application_name=a:b@other.example");
+}
+
+#[test]
+fn a_database_path_before_the_query_keeps_host_and_tls_mode() {
+    use sqlx::postgres::PgSslMode;
+    let opts = postgres_options(
+        "postgresql://db.invalid/archive?sslmode=require&application_name=a@other.example",
+    )
+    .unwrap();
+    assert_eq!(
+        (opts.get_host(), opts.get_database()),
+        ("db.invalid", Some("archive"))
+    );
+    assert!(matches!(opts.get_ssl_mode(), PgSslMode::Require));
+    assert_eq!(opts.get_application_name(), Some("a@other.example"));
+}
+
+#[test]
+fn a_login_with_a_port_and_a_query_keeps_host_and_tls_mode() {
+    use sqlx::postgres::PgSslMode;
+    let opts = postgres_options(
+        "postgresql://user:pw@db.invalid:5432?sslmode=require&application_name=a@b",
+    )
+    .unwrap();
+    assert_eq!(
+        (opts.get_username(), opts.get_host(), opts.get_port()),
+        ("user", "db.invalid", 5432)
+    );
+    assert!(matches!(opts.get_ssl_mode(), PgSslMode::Require));
+    assert_eq!(opts.get_application_name(), Some("a@b"));
 }
 
 #[test]

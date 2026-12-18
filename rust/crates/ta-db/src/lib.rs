@@ -65,7 +65,7 @@ pub enum Error {
     #[error("invalid archive database URL")]
     InvalidUrl,
     #[error(
-        "ambiguous archive database URL: the text after the colon reads both as a port and as a password. Percent-encode the password: ? as %3F and @ as %40"
+        "ambiguous archive database URL: it reads both as a host with a query and as a login on another host. Percent-encode the user name and password: ? as %3F and @ as %40"
     )]
     AmbiguousUrl,
     #[error(
