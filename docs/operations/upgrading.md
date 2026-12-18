@@ -66,7 +66,7 @@ Start on [9.14.2](#python-releases-before-100). Until you are ready, pin both im
 
 **Stop 9.x by hand.** No released 9.x, up to 9.14.2, takes a session lock, so 10.0 cannot detect a running 9.x. 10.0 takes `.tg-archive.lock`, the lock file 9.x development builds take, only while it imports a 9.x login. The import stops while another process holds it. Never run 9.x on the original and 10.0 on a copy at the same time, because Telegram can invalidate the shared login.
 
-While it runs, 10.0 locks its own session store in `SESSION_DIR/SESSION_NAME/`. If the file system cannot lock files, 10.0 prints a warning and runs without the lock. Then nothing stops a second client, so make sure only one runs.
+While it runs, 10.0 locks its own session store in the folder `SESSION_DIR/<name>/`, where the name is `SESSION_NAME` without a `.session` ending. If the file system cannot lock files, 10.0 prints a warning and runs without the lock. Then nothing stops a second client, so make sure only one runs.
 
 1. Record your image tags, mounts, permissions, restart policies, sync positions and sample search results. Before stopping the 9.14.2 backup, record its schema revision, status and counts.
 

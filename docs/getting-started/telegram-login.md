@@ -46,7 +46,7 @@ At the 10.0 `Login code:` prompt, typing `qr` sends it as a code. To switch to Q
 
 `auth` stops at the first failed login. Keep the completed stores. Retry with only the failed account configured and an unused session name. Then run `auth` separately for each account that came after it, using a fresh name for each. For each run, use the single-account settings or index the account as `TG_ACCOUNT_1_*`. Restore the full list with the working session names before running `backup` or `schedule`.
 
-Keep each `SESSION_DIR/SESSION_NAME/` directory private (mode `0700`) and its files, including `session.sqlite`, at `0600`. Omit `--data-dir` when using a custom `SESSION_DIR`.
+Keep each session store directory, `SESSION_DIR/<name>/` with `SESSION_NAME` minus a `.session` ending, private (mode `0700`) and its files, including `session.sqlite`, at `0600`. Omit `--data-dir` when using a custom `SESSION_DIR`.
 
 ## Run the login
 
@@ -229,7 +229,7 @@ For 10.0, follow [Create a login](#create-a-login) with an unused name. On 9.x, 
 
 Two clients using the same login can cause Telegram to invalidate it. Stop the scheduler before running any command that connects to Telegram. This includes `auth`, `backup`, `fill-gaps`, `backfill-topics`, `reclassify-round-videos` and `backfill-details`.
 
-While it runs, 10.0 locks its own session store in `SESSION_DIR/SESSION_NAME/`. A second 10.0 process that uses the same session stops with an error. If the file system cannot lock files, 10.0 prints a warning and runs without the lock. Then nothing stops a second client, so make sure only one runs.
+While it runs, 10.0 locks its own session store in the folder `SESSION_DIR/<name>/`. The name is `SESSION_NAME` without a `.session` ending: with `SESSION_NAME=work.session`, the store is `SESSION_DIR/work/`, and `SESSION_DIR/work.session` is the 9.x Telethon file. A second 10.0 process that uses the same session stops with an error. If the file system cannot lock files, 10.0 prints a warning and runs without the lock. Then nothing stops a second client, so make sure only one runs.
 
 10.0 takes the 9.x lock file `.tg-archive.lock` only while it imports a 9.x login. No released 9.x version through 9.14.2 takes a session lock. Stop the scheduler, standalone listeners and Python scripts yourself. Separate copies of a session can share the same Telegram login even when they have different paths.
 
