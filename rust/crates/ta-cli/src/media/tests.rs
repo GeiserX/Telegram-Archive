@@ -365,3 +365,22 @@ async fn one_account_failing_does_not_skip_the_other_accounts() {
         assert!(result.is_err(), "{command}");
     }
 }
+
+/// A flood wait stops the remaining accounts even when the shutdown after it
+/// failed, and the failed shutdown is still reported.
+#[test]
+fn a_flood_stops_the_accounts_even_when_shutdown_fails() {
+    let mut err = Vec::new();
+    let turn = settle(1, &mut err, false, Ok(true), true);
+    assert!(matches!(turn, Ok(Turn::Stop)));
+    let text = String::from_utf8(err).unwrap();
+    assert!(
+        text.contains("Account 1: Account shutdown failed."),
+        "{text}"
+    );
+    let mut err = Vec::new();
+    assert!(matches!(
+        settle(1, &mut err, false, Ok(true), false),
+        Err(Failure::Failed(_))
+    ));
+}

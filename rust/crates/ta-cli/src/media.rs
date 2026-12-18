@@ -430,6 +430,28 @@ async fn turns(
     Ok(())
 }
 
+/// How one account's turn ends. A flood wait stops the remaining accounts
+/// even when the shutdown after it failed; that failure is still reported.
+fn settle(
+    i: usize,
+    err: &mut dyn std::io::Write,
+    shut: bool,
+    result: HandlerResult<bool>,
+    flooded: bool,
+) -> HandlerResult<Turn> {
+    if flooded {
+        if !shut {
+            let _ = writeln!(err, "Account {i}: Account shutdown failed.");
+        }
+        result?;
+        return Ok(Turn::Stop);
+    }
+    if !shut {
+        return Err(Failure::failed("Account shutdown failed."));
+    }
+    Ok(Turn::Ran(result?))
+}
+
 async fn each_account(
     ctx: &mut Context<'_>,
     chat: Option<i64>,
@@ -463,15 +485,9 @@ async fn each_account(
                 Ok(true)
             }
             .await;
-            client
-                .shutdown()
-                .await
-                .map_err(|_| Failure::failed("Account shutdown failed."))?;
-            let archived = result?;
-            if matches!(op, Operation::Details{report,..} if report.flood.is_some()) {
-                return Ok(Turn::Stop);
-            }
-            Ok(Turn::Ran(archived))
+            let shut = client.shutdown().await.is_ok();
+            let flooded = matches!(op, Operation::Details{report,..} if report.flood.is_some());
+            settle(i, err, shut, result, flooded)
         })
         .await
     })
