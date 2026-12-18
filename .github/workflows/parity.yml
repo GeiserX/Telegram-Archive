@@ -89,7 +89,11 @@ jobs:
       - name: Verify settings and database identity without modifying an archive
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked --bin telegram-archive
-          export TA_UPGRADE_ENTRYPOINTS="$PWD/rust/docker"
+          if [ -d rust/docker ]; then
+            export TA_UPGRADE_ENTRYPOINTS="$PWD/rust/docker"
+          else
+            echo "::warning::rust/docker is not on this branch; the legacy entry point tests are skipped"
+          fi
           export TA_UPGRADE_CLI="$PWD/rust/target/debug/telegram-archive"
           bash rust/ci/check-revision.sh "$TA_UPGRADE_CLI"
           uv run --no-sync python -m unittest -v rust.parity.upgrade.test_v10_config

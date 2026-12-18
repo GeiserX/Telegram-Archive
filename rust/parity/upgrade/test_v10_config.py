@@ -1141,7 +1141,8 @@ class LegacyCommands(Case):
     def script(self, name):
         path = Path(ENTRYPOINTS) / name
         if not path.is_file():
-            self.skipTest(f"{path} not found")
+            # A wrong TA_UPGRADE_ENTRYPOINTS must not pass as skipped tests.
+            self.fail(f"{path} not found; TA_UPGRADE_ENTRYPOINTS must name the directory with {name}")
         return path
 
     def entry(self, script, args, env, alias=None, **kwargs):
