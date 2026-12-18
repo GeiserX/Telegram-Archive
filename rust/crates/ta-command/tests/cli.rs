@@ -1129,16 +1129,16 @@ fn disabled_dotenv_and_repeated_startup() {
 
 #[test]
 fn argparse_diagnostics_use_the_failing_parser_and_original_values() {
-    const USAGE: &str = "usage: telegram-archive [-h] [--data-dir PATH] <command> ...\n";
+    const USAGE: &str = "usage: archive-tg [-h] [--data-dir PATH] <command> ...\n";
     let mut f = Fixture::new(&[("TELEGRAM_API_ID", "invalid")]);
     for (args, expected) in [
-        (&["--data-d", "--help"][..], format!("{USAGE}telegram-archive: error: argument --data-dir: expected one argument\n")),
-        (&["--bad", "stats", "--late", "one", "two"], format!("{USAGE}telegram-archive: error: unrecognized arguments: --bad --late one two\n")),
-        (&["status", "--", "--help"], format!("{USAGE}telegram-archive: error: unrecognized arguments: -- --help\n")),
-        (&["export", "--unknown"], "usage: telegram-archive export [-h] -o OUTPUT [-c CHAT_ID] [-s START_DATE]\n                               [-e END_DATE] [--changed-since TIMESTAMP]\ntelegram-archive export: error: the following arguments are required: -o/--output\n".into()),
-        (&["auth", "--q=no"], "usage: telegram-archive auth [-h] [--qr]\ntelegram-archive auth: error: argument --qr: ignored explicit argument 'no'\n".into()),
-        (&["fill-gaps", "--thres=1.5"], "usage: telegram-archive fill-gaps [-h] [-c CHAT_ID] [-t THRESHOLD]\ntelegram-archive fill-gaps: error: argument -t/--threshold: invalid int value: '1.5'\n".into()),
-        (&["fill-gaps", "-t", "1.5", "-c"], "usage: telegram-archive fill-gaps [-h] [-c CHAT_ID] [-t THRESHOLD]\ntelegram-archive fill-gaps: error: argument -t/--threshold: invalid int value: '1.5'\n".into()),
+        (&["--data-d", "--help"][..], format!("{USAGE}archive-tg: error: argument --data-dir: expected one argument\n")),
+        (&["--bad", "stats", "--late", "one", "two"], format!("{USAGE}archive-tg: error: unrecognized arguments: --bad --late one two\n")),
+        (&["status", "--", "--help"], format!("{USAGE}archive-tg: error: unrecognized arguments: -- --help\n")),
+        (&["export", "--unknown"], "usage: archive-tg export [-h] -o OUTPUT [-c CHAT_ID] [-s START_DATE]\n                         [-e END_DATE] [--changed-since TIMESTAMP]\narchive-tg export: error: the following arguments are required: -o/--output\n".into()),
+        (&["auth", "--q=no"], "usage: archive-tg auth [-h] [--qr]\narchive-tg auth: error: argument --qr: ignored explicit argument 'no'\n".into()),
+        (&["fill-gaps", "--thres=1.5"], "usage: archive-tg fill-gaps [-h] [-c CHAT_ID] [-t THRESHOLD]\narchive-tg fill-gaps: error: argument -t/--threshold: invalid int value: '1.5'\n".into()),
+        (&["fill-gaps", "-t", "1.5", "-c"], "usage: archive-tg fill-gaps [-h] [-c CHAT_ID] [-t THRESHOLD]\narchive-tg fill-gaps: error: argument -t/--threshold: invalid int value: '1.5'\n".into()),
     ] {
         let (out, err) = f.expect(BIN, args, 2);
         assert!(out.is_empty());
@@ -1164,14 +1164,14 @@ fn argparse_diagnostics_use_the_failing_parser_and_original_values() {
     ] {
         let (_, err) = f.expect(BIN, &[&["export-chat"][..], args].concat(), 2);
         assert!(
-            err.ends_with(&format!("telegram-archive export-chat: error: {reason}\n")),
+            err.ends_with(&format!("archive-tg export-chat: error: {reason}\n")),
             "{err}"
         );
     }
     let (help, err) = f.expect(BIN, &["backup", "--he"], 0);
     assert_eq!(
         help,
-        "usage: telegram-archive backup [-h]\n\nExecute a one-time backup of all configured chats.\n\noptions:\n  -h, --help  show this help message and exit\n"
+        "usage: archive-tg backup [-h]\n\nExecute a one-time backup of all configured chats.\n\noptions:\n  -h, --help  show this help message and exit\n"
     );
     assert!(err.is_empty());
     assert!(f.handler.calls.is_empty());
@@ -1185,17 +1185,17 @@ fn earlier_conversions_win_over_later_option_errors() {
         (
             BIN,
             &["check-media", "-c", "bad", "--repair=yes"][..],
-            "telegram-archive check-media: error: argument -c/--chat-id: invalid int value: 'bad'",
+            "archive-tg check-media: error: argument -c/--chat-id: invalid int value: 'bad'",
         ),
         (
             BIN,
             &["export-chat", "--acc=bad", "--account", "2", "--f"],
-            "telegram-archive export-chat: error: argument --account: invalid int value: 'bad'",
+            "archive-tg export-chat: error: argument --account: invalid int value: 'bad'",
         ),
         (
             BIN,
             &["export-chat", "--format", "xml", "--force=no"],
-            "telegram-archive export-chat: error: argument --format: invalid choice: 'xml' (choose from 'json', 'html')",
+            "archive-tg export-chat: error: argument --format: invalid choice: 'xml' (choose from 'json', 'html')",
         ),
         (
             "telegram_archive.export_backup",
@@ -1210,7 +1210,7 @@ fn earlier_conversions_win_over_later_option_errors() {
         (
             BIN,
             &["export-chat", "--account", "2", "--force=no"],
-            "telegram-archive export-chat: error: argument --force: ignored explicit argument 'no'",
+            "archive-tg export-chat: error: argument --force: ignored explicit argument 'no'",
         ),
     ] {
         let (out, err) = f.expect(entry, args, 2);
@@ -1282,11 +1282,7 @@ fn unused_non_utf8_paths_do_not_block_overrides_or_nested_help() {
     .err()
     .unwrap();
     assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
-    assert!(
-        error
-            .to_string()
-            .starts_with("usage: telegram-archive import ")
-    );
+    assert!(error.to_string().starts_with("usage: archive-tg import "));
 
     // An effective path must never silently change to one with replacement characters.
     let error = parse(["import".into(), "-pok".into(), "--pa".into(), path])

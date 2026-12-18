@@ -2660,7 +2660,7 @@ async fn fs81_session(path: &Path, key: &[u8; 256]) {
 }
 
 /// A 9.x that holds its session lock (9.x PR #716): a `python3` process with
-/// `flock(LOCK_EX | LOCK_NB)` on `.tg-archive.lock` in `folder`, the call 9.x
+/// `flock(LOCK_EX | LOCK_NB)` on `.telegram-archive.lock` in `folder`, the call 9.x
 /// makes. The lock ends with the process, on drop. The test fails, never
 /// skips, without `python3`.
 #[cfg(unix)]
@@ -2718,6 +2718,17 @@ thread_local! {
 #[cfg(unix)]
 fn fs81_count_any_copy(_: &Path) {
     FS81_ANY_COPIES.with(|n| n.set(n.get() + 1));
+}
+
+#[cfg(unix)]
+#[test]
+fn import_respects_an_existing_legacy_session_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let _holder = Fs81Lock::hold_named(root.path(), ".tg-archive.lock");
+    assert!(matches!(
+        session_lock(&root.path().join("legacy.session")),
+        Err(Error::Invalid(LOCK_HELD))
+    ));
 }
 
 #[cfg(unix)]

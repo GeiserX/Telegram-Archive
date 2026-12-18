@@ -1,4 +1,4 @@
-//! `telegram-archive config check|show|migrate|docs`.
+//! `archive-tg config check|show|migrate|docs`.
 //!
 //! These commands read only the [`Report`] the loader already built and the
 //! static settings registry. They never read the environment, a file or the
@@ -23,7 +23,7 @@ pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_IO: i32 = 74;
 
 const USAGE: &str = "\
-usage: telegram-archive config <command>
+usage: archive-tg config <command>
 
 commands:
   check [--strict] [--for 9]   validate the settings of this container's role
@@ -732,7 +732,7 @@ fn migrate(reg: &Registry, report: &Report) -> Output {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "# Printed by `telegram-archive config migrate` from the {} settings.",
+        "# Printed by `archive-tg config migrate` from the {} settings.",
         role_name(report.role)
     );
     out.push_str(

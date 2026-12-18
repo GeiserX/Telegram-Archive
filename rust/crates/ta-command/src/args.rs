@@ -4,10 +4,7 @@ use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use std::ffi::OsString;
 
 #[derive(Parser)]
-#[command(
-    name = "telegram-archive",
-    about = "Telegram Archive - Automated Telegram Backup"
-)]
+#[command(name = "archive-tg", about = "Archive-TG - Automated Telegram Backup")]
 pub struct Cli {
     /// Base data directory (default /data). Sets BACKUP_PATH and SESSION_DIR.
     #[arg(long, value_name = "PATH")]
@@ -20,7 +17,7 @@ pub struct Cli {
 pub enum AuthAction {
     /// Reuse a 9.x Telethon session file without logging in again
     #[command(
-        long_about = "Reuse a 9.x Telethon session file without logging in again. Stop 9.x first. A 9.x that holds its session lock (.tg-archive.lock) is refused. For an older 9.x, a file that shows signs of a running or crashed 9.x is refused as a best-effort guard, but that guard cannot see every running 9.x. The file is only read, so 9.x can be started again after the import. Normal starts do this once by themselves when SESSION_DIR holds <SESSION_NAME>.session and no new session exists yet. Refuses to replace an existing session."
+        long_about = "Reuse a 9.x Telethon session file without logging in again. Stop 9.x first. A 9.x that holds its session lock (.telegram-archive.lock) is refused. For an older 9.x, a file that shows signs of a running or crashed 9.x is refused as a best-effort guard, but that guard cannot see every running 9.x. The file is only read, so 9.x can be started again after the import. Normal starts do this once by themselves when SESSION_DIR holds <SESSION_NAME>.session and no new session exists yet. Refuses to replace an existing session."
     )]
     ImportTelethon {
         /// Telethon session file, for example data/session/telegram_backup.session
