@@ -1933,6 +1933,72 @@ async fn a_stop_during_the_import_check_publishes_nothing_and_the_next_start_imp
     assert_eq!(seen.requests, [get_users, get_users, get_state, get_users]);
 }
 
+/// First starts of sessions in different folders do not wait for each other:
+/// the second account finishes while the first one's identity check is held.
+#[tokio::test]
+async fn an_import_in_another_folder_does_not_wait_for_a_held_check() {
+    let root = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let (reply, held, release) = mock::hold_first("15550100");
+    let (port, _seen) = mock::start(key, reply).await;
+    for folder in ["a", "b"] {
+        fs::create_dir(root.path().join(folder)).unwrap();
+    }
+    let a = mock_session(&root.path().join("a"), "one", port, &key, None).await;
+    let b = mock_session(&root.path().join("b"), "two", port, &key, None).await;
+    let first = tokio::spawn(async move {
+        let account = crate::Account::resume(&a, crate::Options::new(1), "15550100").await?;
+        account.shutdown().await
+    });
+    held.notified().await;
+    let second = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let account = crate::Account::resume(&b, crate::Options::new(1), "15550100").await?;
+        account.shutdown().await
+    })
+    .await;
+    release.notify_one();
+    let second = second.expect("the second account waited for the first one's check");
+    second.expect("the second account resumes");
+    first.await.unwrap().expect("the first account resumes");
+}
+
+/// A start that waits for another import of the same session ends on stop
+/// instead of waiting for that import's identity check.
+#[tokio::test]
+async fn a_start_waiting_for_the_same_import_ends_on_stop() {
+    let root = tempfile::tempdir().unwrap();
+    let key = random_key();
+    let (reply, held, release) = mock::hold_first("15550100");
+    let (port, _seen) = mock::start(key, reply).await;
+    let dir = mock_session(root.path(), "wait81", port, &key, None).await;
+    let first = {
+        let dir = dir.clone();
+        tokio::spawn(async move {
+            let account = crate::Account::resume(&dir, crate::Options::new(1), "15550100").await?;
+            account.shutdown().await
+        })
+    };
+    held.notified().await;
+    let second = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::Account::resume_until(
+            &dir,
+            crate::Options::new(1),
+            "15550100",
+            std::future::ready(()),
+        ),
+    )
+    .await;
+    release.notify_one();
+    let second = second.expect("a stopped start kept waiting for the import lock");
+    assert!(
+        matches!(second, Err(Error::Cancelled)),
+        "{:?}",
+        second.err()
+    );
+    first.await.unwrap().expect("the first start resumes");
+}
+
 /// A live file this process cannot read stops the start with that error. It
 /// is not damage, so the 9.x backups are not tried.
 #[cfg(unix)]

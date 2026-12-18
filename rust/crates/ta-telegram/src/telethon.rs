@@ -14,11 +14,12 @@ use grammers_session::{
 };
 use sqlx::{ConnectOptions, Connection, Row, SqliteConnection, sqlite::SqliteConnectOptions};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::OsString,
     fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
     path::{Path, PathBuf},
+    sync::{Arc, Weak},
 };
 use zeroize::Zeroizing;
 
@@ -94,7 +95,7 @@ pub fn telethon_files(session_path: &Path) -> [PathBuf; 3] {
 /// or there is nothing to import, and `Error::Unauthorized` when every
 /// Telethon file there is logged out. Safe to call on every start.
 pub async fn import_if_missing(session_path: &Path) -> Result<Option<Imported>> {
-    match stage_if_missing(session_path).await? {
+    match stage_if_missing(session_path, std::future::pending()).await? {
         None => Ok(None),
         Some(staged) => match staged.publish() {
             Ok(imported) => Ok(Some(imported)),
@@ -109,7 +110,12 @@ pub async fn import_if_missing(session_path: &Path) -> Result<Option<Imported>> 
 /// built in its private staging directory and nothing exists at its path
 /// yet. The import and session locks stay held until the returned
 /// [`Staged`] is published or dropped; a drop deletes the staged store.
-pub(crate) async fn stage_if_missing(session_path: &Path) -> Result<Option<Staged>> {
+/// `stop` ends only the wait for another import of the same session folder,
+/// with `Error::Cancelled`.
+pub(crate) async fn stage_if_missing(
+    session_path: &Path,
+    stop: impl Future<Output = ()>,
+) -> Result<Option<Staged>> {
     let store_dir = &store_dir(session_path);
     if exists(store_dir)? {
         return Ok(None);
@@ -131,7 +137,12 @@ pub(crate) async fn stage_if_missing(session_path: &Path) -> Result<Option<Stage
     // One lock for every candidate, taken before any is chosen and held
     // until the store is published or the import gives up: no 9.x can start
     // between the live file and its backups.
-    let one = IMPORTS.lock().await;
+    let folder = lock_folder(&files[0])?;
+    let one = tokio::select! {
+        biased;
+        one = import_lock(folder) => one,
+        () = stop => return Err(Error::Cancelled),
+    };
     let live = session_lock(&files[0])?;
     let (mut damaged, mut keyless) = (None, false);
     for source in &files {
@@ -200,9 +211,36 @@ fn busy(e: &Error) -> bool {
 /// folder of its session for as long as it runs.
 const LOCK_FILE: &str = ".tg-archive.lock";
 
-/// One import at a time in this process: a second handle on the same lock
-/// file would find it held and refuse as if 9.x were running.
-static IMPORTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// One import at a time per folder 9.x locks, in this process: a second
+/// handle on the same lock file would find it held and refuse as if 9.x were
+/// running. Sessions in other folders import side by side, so a slow identity
+/// check of one account never holds up another.
+static IMPORTS: std::sync::Mutex<BTreeMap<PathBuf, Weak<tokio::sync::Mutex<()>>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// The folder whose `.tg-archive.lock` 9.x takes for `session`.
+fn lock_folder(session: &Path) -> Result<PathBuf> {
+    let real = resolve_live(session)?;
+    Ok(real.parent().unwrap_or(&real).to_owned())
+}
+
+async fn import_lock(folder: PathBuf) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut locks = IMPORTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        match locks.get(&folder).and_then(Weak::upgrade) {
+            Some(lock) => lock,
+            None => {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(folder, Arc::downgrade(&lock));
+                lock
+            }
+        }
+    };
+    lock.lock_owned().await
+}
 
 /// The account's live Telethon file while the import holds its lock.
 struct Live {
@@ -296,8 +334,9 @@ pub async fn import(source: &Path, session_path: &Path) -> Result<Imported> {
     if exists(store_dir)? {
         return Err(already_exists());
     }
-    let _one = IMPORTS.lock().await;
-    let live = session_lock(&telethon_files(session_path)[0])?;
+    let session = &telethon_files(session_path)[0];
+    let _one = import_lock(lock_folder(session)?).await;
+    let live = session_lock(session)?;
     import_watching(source, store_dir, &live).await
 }
 
@@ -326,7 +365,7 @@ pub(crate) struct Staged {
     stage: Stage,
     store_dir: PathBuf,
     live: Live,
-    _one: tokio::sync::MutexGuard<'static, ()>,
+    _one: tokio::sync::OwnedMutexGuard<()>,
 }
 
 impl Staged {

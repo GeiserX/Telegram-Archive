@@ -437,7 +437,7 @@ impl Account {
     ) -> Result<Self> {
         Self::check(&options, phone)?;
         let mut stop = std::pin::pin!(stop);
-        if let Some(staged) = crate::telethon::stage_if_missing(dir).await? {
+        if let Some(staged) = crate::telethon::stage_if_missing(dir, stop.as_mut()).await? {
             // The trial client never outlives this block. It runs on the
             // staged store, which cannot move while open.
             let mut trial = Self::start(&staged.path(), &options, false).await?;
