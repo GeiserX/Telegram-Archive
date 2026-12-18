@@ -156,6 +156,20 @@ async fn a_backup_fails_only_when_every_account_failed() {
     }
 }
 
+/// A diagnostic nobody reads must not end the run: the next account still
+/// runs, and the run fails only when every account failed.
+#[tokio::test]
+async fn a_closed_stderr_does_not_skip_the_next_account() {
+    let sweeps = Recorder {
+        refuses: Some(1),
+        fails: vec![2],
+        ..Default::default()
+    };
+    let result = sweep_with(&sweeps, &[1, 2, 3], None, &mut Vec::new(), &mut Closed).await;
+    assert!(result.is_ok());
+    assert_eq!(sweeps.log(), ["shutdown 2", "shutdown 3"]);
+}
+
 #[tokio::test]
 async fn a_closed_stdout_after_the_first_sweep_shuts_down_every_held_client() {
     let sweeps = Recorder::default();

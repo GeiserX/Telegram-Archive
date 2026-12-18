@@ -251,10 +251,11 @@ async fn sweep_held<S: Sweeps>(
                 Err(_) => {
                     // Shut the held clients down before reporting.
                     shutdown_all(sweeps, held).await;
-                    writeln!(
+                    // Best effort: a closed stderr must not change the outcome.
+                    let _ = writeln!(
                         err,
                         "Account {i}: could not resume an authorized Telegram account."
-                    )?;
+                    );
                     return Err(Failure::Reported);
                 }
             }
@@ -277,10 +278,11 @@ async fn sweep_held<S: Sweeps>(
             None => match sweeps.resume(i).await {
                 Ok(client) => client,
                 Err(_) => {
-                    writeln!(
+                    // Best effort: a closed stderr must not change the outcome.
+                    let _ = writeln!(
                         err,
                         "Account {i}: could not resume an authorized Telegram account."
-                    )?;
+                    );
                     failed += 1;
                     continue;
                 }
@@ -289,13 +291,13 @@ async fn sweep_held<S: Sweeps>(
         let result = sweeps.sweep(&client, i).await;
         let mut account_failed = false;
         if sweeps.shutdown(client).await.is_err() {
-            writeln!(err, "Account {i}: shutdown failed.")?;
+            let _ = writeln!(err, "Account {i}: shutdown failed.");
             account_failed = true;
         }
         match result {
             Ok(r) => {
                 if sweeps.after_backup(i64::from(r.account_id)).await.is_err() {
-                    writeln!(err, "Account {i}: transcription drain failed.")?;
+                    let _ = writeln!(err, "Account {i}: transcription drain failed.");
                 }
                 writeln!(
                     out,
@@ -304,7 +306,7 @@ async fn sweep_held<S: Sweeps>(
                 )?;
             }
             Err(e) => {
-                writeln!(err, "Account {i}: backup failed: {e}.")?;
+                let _ = writeln!(err, "Account {i}: backup failed: {e}.");
                 account_failed = true;
             }
         }
