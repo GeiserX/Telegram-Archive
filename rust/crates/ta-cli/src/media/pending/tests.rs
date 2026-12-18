@@ -12,11 +12,21 @@ fn config(dir: &tempfile::TempDir) -> Config {
 }
 
 fn pass<'a>(db: &'a Database, cfg: &'a Config) -> Pass<'a> {
+    static DEFAULT: std::sync::OnceLock<RefreshPolicy> = std::sync::OnceLock::new();
+    refreshing(
+        db,
+        cfg,
+        DEFAULT.get_or_init(|| RefreshPolicy::from_lookup(|_| None)),
+    )
+}
+
+fn refreshing<'a>(db: &'a Database, cfg: &'a Config, refresh: &'a RefreshPolicy) -> Pass<'a> {
     Pass {
         db,
         account: 1,
         cfg,
         skip: &cfg.accounts[0].filters.skip_media_chat_ids,
+        refresh,
     }
 }
 
@@ -629,4 +639,115 @@ async fn changed_attachment_on_reference_refresh_is_not_published_or_charged() {
     assert_eq!(src.0.load(Ordering::Relaxed), 2);
     let work = p.queue(&mut Report::default()).await.unwrap();
     assert_eq!((work[0].file.as_deref(), work[0].attempts), (Some("41"), 0));
+}
+
+// The download link of the same attachment keeps expiring. `stall` makes
+// every refresh after the first lookup hang.
+struct Expiring {
+    saves: AtomicUsize,
+    lookups: AtomicUsize,
+    stall: bool,
+}
+impl Source for Expiring {
+    async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+        if self.lookups.fetch_add(1, Ordering::Relaxed) > 0 && self.stall {
+            std::future::pending::<()>().await;
+        }
+        Ok([(1, Some(document(41, 3)))].into())
+    }
+}
+impl Transfer for Expiring {
+    async fn save(
+        &self,
+        _: &Download,
+        _: &Path,
+        _: &DownloadOptions<'_>,
+    ) -> ta_telegram::Result<FileOutcome> {
+        self.saves.fetch_add(1, Ordering::Relaxed);
+        Err(Error::RefreshFile)
+    }
+}
+
+fn refresh_policy(key: &'static str, value: Option<&'static str>) -> RefreshPolicy {
+    RefreshPolicy::from_lookup(|name| (name == key).then_some(value).flatten().map(Into::into))
+}
+
+// The retry pass tries a file MEDIA_REFRESH_MAX_ATTEMPTS times, as 9.x's
+// pass does through `_process_media` (telegram_backup.py:3052, :4962-4964).
+// Each attempt but the last fetches the message again first.
+#[tokio::test]
+async fn the_retry_pass_tries_a_file_media_refresh_max_attempts_times() {
+    for (value, saves, lookups) in [
+        (None, 3, 3),
+        (Some("5"), 5, 5),
+        (Some("1"), 1, 1),
+        (Some("0"), 0, 1),
+    ] {
+        let (dir, db) = fixture().await;
+        pending(&db).await;
+        let cfg = config(&dir);
+        let refresh = refresh_policy("MEDIA_REFRESH_MAX_ATTEMPTS", value);
+        let p = refreshing(&db, &cfg, &refresh);
+        let source = Expiring {
+            saves: AtomicUsize::new(0),
+            lookups: AtomicUsize::new(0),
+            stall: false,
+        };
+        let report = p.drain(&source, 1).await.unwrap();
+        let seen = (
+            source.saves.load(Ordering::Relaxed),
+            source.lookups.load(Ordering::Relaxed),
+            report.failed,
+        );
+        assert_eq!(
+            seen,
+            (saves, lookups, 1),
+            "MEDIA_REFRESH_MAX_ATTEMPTS={value:?}"
+        );
+        let work = p.queue(&mut Report::default()).await.unwrap();
+        assert_eq!(work[0].attempts, 1, "MEDIA_REFRESH_MAX_ATTEMPTS={value:?}");
+    }
+}
+
+// A refresh in the retry pass stops at MEDIA_REFRESH_TIMEOUT_SECONDS, as
+// 9.x's `_refresh_message_for_media` does (telegram_backup.py:4898-4902).
+#[tokio::test]
+async fn a_stalled_refresh_in_the_retry_pass_stops_at_media_refresh_timeout_seconds() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let refresh = refresh_policy("MEDIA_REFRESH_TIMEOUT_SECONDS", Some("30"));
+    let p = refreshing(&db, &cfg, &refresh);
+    let source = Expiring {
+        saves: AtomicUsize::new(0),
+        // The pass has already read the message once.
+        lookups: AtomicUsize::new(1),
+        stall: true,
+    };
+    let row = p.queue(&mut Report::default()).await.unwrap().remove(0);
+    // The scope `drain` builds for the pass.
+    let mut mapping = cfg.clone();
+    mapping.media.download_media = true;
+    mapping.media.max_media_size_mb = 0;
+    mapping.media.download_media_types.clear();
+    mapping.media.download_document_mime_types.clear();
+    let scope = mapping.for_account(1).unwrap();
+    let live = observe(&scope, &cfg.media, &row, &document(41, 3)).unwrap();
+    let path = dir.path().join("file");
+    // Only the transfer runs on the paused clock. The database is not used.
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let done = tokio::time::timeout(
+        Duration::from_secs(3600),
+        p.transfer(&source, &scope, &row, &live, &path),
+    )
+    .await;
+    let waited = start.elapsed();
+    assert!(matches!(done, Ok(Err(Error::RefreshFile))), "{done:?}");
+    // Tokio rounds a deadline up to its next millisecond tick.
+    assert!(
+        waited >= Duration::from_secs(30) && waited < Duration::from_secs(31),
+        "{waited:?}"
+    );
+    assert_eq!(source.saves.load(Ordering::Relaxed), 1);
 }

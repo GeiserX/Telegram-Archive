@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{io, path::Path, time::Duration};
 use ta_backup::Error as ArchiveError;
-use ta_capture::{Attachment, CaptureError};
+use ta_capture::{Attachment, CaptureError, RefreshPolicy};
 use ta_config::{Config, MediaConfig};
 use ta_media::download::{self, DeclaredSize, DownloadOutcome, StoredFile};
 use ta_telegram::{Download, DownloadOptions, FileOutcome, Options, Parallel, Retry};
@@ -50,6 +50,10 @@ struct Pass<'a> {
     account: i32,
     cfg: &'a Config,
     skip: &'a Ids,
+    // MEDIA_REFRESH_MAX_ATTEMPTS and MEDIA_REFRESH_TIMEOUT_SECONDS. 9.x's
+    // retry pass (telegram_backup.py:3052) reaches the same download loop
+    // as the archive pass (:5416, :5471 -> :4962-4964, refresh at :4901).
+    refresh: &'a RefreshPolicy,
 }
 
 type Fields = (
@@ -585,7 +589,8 @@ impl Pass<'_> {
         };
         let mut fresh;
         let mut request = &live.file.download;
-        for attempt in 1..=3 {
+        let tries = self.refresh.max_attempts;
+        for attempt in 1..=tries {
             let save = source.save(request, path, &options);
             let result = if policy.download_timeout_seconds > 0 {
                 let limit = Duration::from_secs(policy.download_timeout_seconds as u64);
@@ -599,9 +604,9 @@ impl Pass<'_> {
             match result {
                 Ok(FileOutcome::Saved { bytes }) if bytes == live.size as u64 => return Ok(()),
                 Err(Error::Size) => continue,
-                Err(Error::RefreshFile) if attempt < 3 => {
+                Err(Error::RefreshFile) if attempt < tries => {
                     let mut reply = tokio::time::timeout(
-                        Duration::from_secs(120),
+                        self.refresh.timeout,
                         source.lookup(row.chat, &[row.message]),
                     )
                     .await
@@ -942,6 +947,7 @@ pub(super) async fn run(
         account,
         cfg,
         skip,
+        refresh: RefreshPolicy::from_env(),
     };
     let r = pass.drain(&reader, index).await?;
     if r.oversize + r.filtered + r.cleared > 0 {

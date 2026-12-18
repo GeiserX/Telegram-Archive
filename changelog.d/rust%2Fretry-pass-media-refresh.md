@@ -1,0 +1,1 @@
+- The media retry pass at the end of a run reads `MEDIA_REFRESH_MAX_ATTEMPTS` and `MEDIA_REFRESH_TIMEOUT_SECONDS`, as 9.x does. It no longer uses fixed limits of 3 attempts and 120 seconds.
