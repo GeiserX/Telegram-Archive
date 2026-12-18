@@ -43,53 +43,40 @@ options:
 
 GETTING STARTED:
 
-  1. First time setup (authenticate with Telegram):
-     archive-tg auth
-     archive-tg auth --qr      # When the code never arrives
+  Sign in with a code or scan a QR code.
+    archive-tg auth
+    archive-tg auth --qr
 
-  2. Installed with pip? Create the database schema, and again after upgrades
-     (the Docker image does this itself on start):
-     archive-tg migrate
+  To reuse a 9.x session instead, stop 9.x first. For multiple accounts,
+  add --account N to select the account.
+    archive-tg auth import-telethon --from ./data/session/telegram_backup.session
 
-  3. Run backup:
-     archive-tg backup       # One-time manual backup
-     archive-tg schedule     # Continuous scheduled backups (recommended)
+  Prepare the database, then run one backup or start the scheduler.
+    archive-tg migrate
+    archive-tg backup
+    archive-tg schedule
 
-  4. View and export data:
-     archive-tg list-chats   # List all backed up chats
-     archive-tg stats        # Show backup statistics
-     archive-tg status       # Is the archive healthy? (exit code 1 if not)
-     archive-tg check-media  # Any media file missing? (--repair fixes them)
-     archive-tg export -o file.json  # Export to JSON
-     archive-tg export-chat --chat @name --format html --media photo,video  # One chat, as the viewer exports it
-
-  5. Import Telegram Desktop exports:
-     archive-tg import -p /path/to/export              # JSON (full account export)
-     archive-tg import -p /path/to/export -c -1001234567890 --merge
-     archive-tg import -p /path/to/chat_folder -c 123  # HTML (per-chat export)
-
-LOCAL DEVELOPMENT:
-
-  Use --data-dir to specify an alternative data location (default: /data):
+  Inspect the archive, export messages or import a Telegram Desktop export.
     archive-tg --data-dir ./data list-chats
-    archive-tg --data-dir ~/telegram-data backup
-
-  Or use the Python module directly:
-    python -m telegram_archive --data-dir ./data list-chats
+    archive-tg stats
+    archive-tg status
+    archive-tg check-media
+    archive-tg export -o file.json
+    archive-tg export-chat --chat @name --format html --media photo,video
+    archive-tg import -p ./export
+    archive-tg import -p ./chat -c -1001234567890 --merge
 
 DOCKER USAGE:
 
-  Authentication (first time only):
-    docker run -it --rm --env-file .env \
-      -v ./data:/data \
-      drumsergio/archive-tg:<version> \
-      python -m telegram_archive auth
+  Keep Telegram credentials in telegram.env for the backup container only.
+  Sign in once, then start the scheduler with the same data volume.
+    docker run --rm -it --env-file .env --env-file telegram.env \
+      -v ./data:/data drumsergio/archive-tg:10.0.0 archive-tg auth
+    docker run -d --env-file .env --env-file telegram.env \
+      -v ./data:/data drumsergio/archive-tg:10.0.0 archive-tg schedule
 
-  Start scheduled backups:
-    docker run -d --env-file .env \
-      -v ./data:/data \
-      drumsergio/archive-tg:<version> \
-      python -m telegram_archive schedule
+  The v10 image wrapper translates supported 9.x Python module invocations
+  to native archive-tg commands.
 
 For more information, visit: https://github.com/GeiserX/Archive-TG
 "#
