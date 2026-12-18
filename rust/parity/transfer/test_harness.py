@@ -147,3 +147,17 @@ def test_overlap_counts_must_distinguish_replayed_rows(tmp_path, blank):
     check_reference(tmp_path, step, stored_count=True)
     with pytest.raises(ValueError, match="message_count"):
         check_reference(tmp_path, step)
+
+
+def test_v10_checkpoint_maps_only_its_name_and_fingerprint(tmp_path):
+    export = tmp_path / "result.json"
+    export.write_bytes(b"0123456789")
+    marker = '{"fingerprint": "%s:abc", "completed": [101], "started": -5}'
+    row = {"key": "import_progress_v10", "value": marker % "sha256"}
+    driver.v10_progress(row, export)
+    assert row == {"key": "import_progress", "value": marker % "10"}
+    other = {"key": "import_progress_v10", "value": marker.replace("[101]", "[]") % "sha256"}
+    driver.v10_progress(other, export)
+    assert other["value"] != marker % "10"
+    with pytest.raises(ValueError, match="9.x import checkpoint"):
+        driver.v10_progress({"key": "import_progress", "value": ""}, export)

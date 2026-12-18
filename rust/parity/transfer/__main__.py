@@ -89,7 +89,25 @@ class Generated:
             row[column] = ("generated", self.stamps[key][1])
 
 
-def rows(path, generated, step, start, end, *, recount_overlap=False):
+def v10_progress(row, export):
+    """Read a 10.x JSON import checkpoint as the 9.x row it stands for.
+
+    10.x keeps its own checkpoint under ``import_progress_v10`` and names the
+    fingerprint's hash ``sha256:`` instead of the file length. 9.x and 10.x do
+    not read each other's progress (changelog.d/rust%2Fimport-resume.md:1,
+    docs/operations/maintenance.md:65). The chats it records must still match.
+    """
+    if row["key"] == "import_progress":
+        raise ValueError("candidate wrote the 9.x import checkpoint")
+    if row["key"] != "import_progress_v10":
+        return
+    row["key"] = "import_progress"
+    if row["value"]:
+        size = len(export.read_bytes())
+        row["value"] = row["value"].replace('"fingerprint": "sha256:', f'"fingerprint": "{size}:', 1)
+
+
+def rows(path, generated, step, start, end, *, recount_overlap=False, export=None):
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"expected regular database {path}")
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
@@ -106,6 +124,8 @@ def rows(path, generated, step, start, end, *, recount_overlap=False):
                 row = dict(zip(columns, values, strict=True))
                 if generated:
                     generated.normalize(table, row, step, start, end)
+                if export and table == "metadata":
+                    v10_progress(row, export)
                 if recount_overlap and table == "sync_status" and (row["account_id"], row["chat_id"]) == (1, GROUP):
                     # 9.14.2 adds the three overlapping messages twice. Preserve
                     # that exact reference expectation and independently require
@@ -166,13 +186,23 @@ def disk(root, databases, exports, step, start, end):
                 yield f"file {name} {data!r}"
 
 
-def snapshot(root, case, step, result, start, end, generated, exports, *, recount_overlap=False):
+def snapshot(root, case, step, result, start, end, generated, exports, *, recount_overlap=False, v10=False):
     databases = (DB, SOURCE) if case == "merge" else (DB,)
     state = [f"exit {result.returncode}"]
     for path in databases:
         state.extend(
             f"{path} {line}"
-            for line in sorted(rows(root / path, generated, step, start, end, recount_overlap=recount_overlap))
+            for line in sorted(
+                rows(
+                    root / path,
+                    generated,
+                    step,
+                    start,
+                    end,
+                    recount_overlap=recount_overlap,
+                    export=root / "desktop/result.json" if v10 else None,
+                )
+            )
         )
     state.extend(disk(root, databases, exports, step, start, end))
     return state
@@ -213,6 +243,7 @@ def compare(base: Path, blank: Path, case: str, candidate: list[str]) -> int:
                     generated,
                     exports,
                     recount_overlap=overlap and root.name == "python",
+                    v10=candidate != PYTHON and root.name == "candidate",
                 )
             )
         if states[0] != states[1]:

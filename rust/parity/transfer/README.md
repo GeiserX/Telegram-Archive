@@ -38,3 +38,7 @@ A different exit status, row, file or link produces a unified diff and a nonzero
 One intentional difference is reported at the HTML merge and the following JSON selection. Python 9.14.2 adds the two batch sizes (3 + 4) even though they share three messages. Rust reports the four distinct rows stored for the account and chat. The driver requires the exact Python value of seven, checks the four messages independently on each side, and requires the candidate counter to equal four. Only the reference counter for that chat and those two steps is restated as the row count for the remaining comparison. Python self-comparisons retain the raw values.
 
 The HTML fixture includes a day separator with a negative ID. Only positive message IDs can establish a complete history starting at message 1. The importer recounts stored rows on merge, even if it only filled an earlier gap. Later backups can still increment the counter. The viewer counts messages from the rows themselves.
+
+## Import checkpoints
+
+A second intentional difference: 9.x and 10.x keep separate JSON import checkpoints. Neither version reads or clears the other's progress (`changelog.d/rust%2Fimport-resume.md`). 10.x writes `import_progress_v10` and starts the fingerprint with `sha256:` in place of the export's length. On the candidate side only, the driver reads that row as the 9.x `import_progress` row, with the export's length in the fingerprint. The recorded chats and the hash must still match. A candidate that writes the 9.x row fails. Python self-comparisons keep the raw values.
