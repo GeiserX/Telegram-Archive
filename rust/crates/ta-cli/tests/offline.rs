@@ -812,7 +812,7 @@ fn check_health_as_an_option_value_does_not_load_heartbeat_settings() {
         ]),
         0,
     );
-    assert!(out.contains("Usage"), "{out}");
+    assert!(out.starts_with("usage: telegram-archive"), "{out}");
 }
 
 /// 9.x module entry points such as `telegram_archive.listener` never read
