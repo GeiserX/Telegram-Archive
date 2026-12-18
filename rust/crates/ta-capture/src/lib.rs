@@ -118,16 +118,6 @@ pub async fn sweep(
     client.run(&archive).await
 }
 
-/// Apply the legacy topic, quote, edit and media fields to a recovered gap batch.
-pub async fn enrich(db: &Database, account: i32, chat: i64, rows: &[Extra]) -> Result<()> {
-    Store {
-        db: db.clone(),
-        account,
-    }
-    .enrich(chat, rows)
-    .await
-}
-
 /// Transfer a gap attachment with reference checks and the media parallel policy.
 pub async fn download_attachment(
     source: ta_telegram::Backup<'_>,

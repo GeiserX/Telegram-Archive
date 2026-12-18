@@ -356,9 +356,8 @@ impl<S: Source> Scan<'_, S> {
         let count = batch.rows.len();
         if count > 0 {
             self.archive
-                .recover(chat, &batch.rows, Utc::now().naive_utc())
+                .recover_enriched(chat, &batch.rows, &batch.extras, Utc::now().naive_utc())
                 .await?;
-            ta_capture::enrich(self.db, self.archive.account_id(), chat, &batch.extras).await?;
             batch.rows.clear();
             batch.extras.clear();
         }
