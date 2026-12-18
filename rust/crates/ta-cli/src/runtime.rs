@@ -23,6 +23,7 @@ use ta_schedule::{
 use ta_telegram::{Account as Client, Options};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
+mod handoff;
 mod jobs;
 mod live;
 mod slot;
@@ -97,11 +98,12 @@ async fn try_resume(
     })
 }
 
-/// A resume running on its own task. Dropping `stop` ends it, and `task`
-/// finishes only once every client it started has shut down.
-struct Starting {
-    stop: oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<()>,
+/// Shuts a client down for the start and retire tasks. The old pool has
+/// quit either way, so a failed flush is not an error here.
+fn shut_down(client: Client) -> futures_util::future::BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let _ = client.shutdown().await;
+    })
 }
 
 pub(crate) async fn check_schema(db: &Database) -> HandlerResult {
@@ -410,6 +412,7 @@ pub async fn schedule(ctx: Context<'_>) -> HandlerResult {
             drain: AsyncMutex::new(None),
             slots: cfg.accounts.iter().map(|_| Slot::default()).collect(),
             starting: cfg.accounts.iter().map(|_| Default::default()).collect(),
+            retiring: cfg.accounts.iter().map(|_| Default::default()).collect(),
         };
         runtime::run_forever(&jobs, &settings, Utc::now, shutdown)
             .await
@@ -429,7 +432,9 @@ struct Jobs<'a> {
     env: &'a Environment,
     drain: AsyncMutex<Option<jobs::Drain>>,
     slots: Vec<Slot>,
-    starting: Vec<std::sync::Mutex<Option<Starting>>>,
+    starting: Vec<std::sync::Mutex<Option<handoff::Starting<Client>>>>,
+    /// Shutdowns of replaced clients, joined by `disconnect`.
+    retiring: Vec<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl Jobs<'_> {
@@ -442,36 +447,14 @@ impl Jobs<'_> {
     /// stops that task and joins it, and a client it finishes with nobody
     /// waiting is shut down there.
     async fn start(&self, i: usize) -> JobResult<Client> {
-        let (stop, stopped) = oneshot::channel::<()>();
-        let (done, result) = oneshot::channel();
         let cfg = self.cfg.clone();
-        let task = tokio::spawn(async move {
-            let resumed = resume_until(&cfg, i, async {
+        let resume = move |stopped: oneshot::Receiver<()>| async move {
+            resume_until(&cfg, i, async {
                 let _ = stopped.await;
             })
-            .await;
-            if let Err(Ok(client)) = done.send(resumed) {
-                let _ = client.shutdown().await;
-            }
-        });
-        let previous = self.starting[i - 1]
-            .lock()
-            .unwrap()
-            .replace(Starting { stop, task });
-        debug_assert!(previous.is_none(), "one start at a time per account");
-        let resumed = result.await.unwrap_or(Err(JobError));
-        // The task has handed its client over and only returns from here on.
-        self.starting[i - 1].lock().unwrap().take();
-        resumed
-    }
-
-    /// Stop and join a start an interrupted caller left running.
-    async fn stop_start(&self, i: usize) {
-        let started = self.starting[i - 1].lock().unwrap().take();
-        if let Some(Starting { stop, task }) = started {
-            drop(stop);
-            let _ = task.await;
-        }
+            .await
+        };
+        handoff::start(&self.starting[i - 1], resume, shut_down).await
     }
 
     /// Replace a spent or stopped client under its lock. Join this account's
@@ -486,7 +469,7 @@ impl Jobs<'_> {
         if let Some(old) = slot.release(client)? {
             // The old pool has quit either way; a failed flush must not keep
             // the account offline.
-            let _ = old.shutdown().await;
+            handoff::retire(&self.retiring[i - 1], old, shut_down).await;
         }
         let fresh = self.start(i).await?;
         slot.install(client, fresh);
@@ -672,7 +655,8 @@ impl BackupJobs for Jobs<'_> {
     }
 
     async fn disconnect(&self, i: usize) -> JobResult {
-        self.stop_start(i).await;
+        handoff::stop_start(&self.starting[i - 1], shut_down).await;
+        handoff::join_retired(&self.retiring[i - 1]).await;
         let slot = self.slot(i);
         let mut client = slot.client.lock().await;
         if let Some(client) = slot.release(&mut client)? {
@@ -909,6 +893,12 @@ pub async fn standalone(ctx: Context<'_>) -> HandlerResult {
                 .map(|_| Slot::default())
                 .collect(),
             starting: ctx
+                .config
+                .accounts
+                .iter()
+                .map(|_| Default::default())
+                .collect(),
+            retiring: ctx
                 .config
                 .accounts
                 .iter()

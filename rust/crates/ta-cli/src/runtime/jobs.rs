@@ -241,6 +241,7 @@ mod tests {
                 drain: Mutex::new(None),
                 slots: vec![],
                 starting: vec![],
+                retiring: vec![],
             }
         }
     }
