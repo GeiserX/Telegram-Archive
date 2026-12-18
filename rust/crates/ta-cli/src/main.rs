@@ -115,15 +115,23 @@ fn main() -> ExitCode {
     // Keep help and liveness probes independent of archive and credential settings.
     // A 9.x entry point such as `telegram_archive.listener` runs its command
     // with no arguments, so it loads the settings like any other command.
+    // The other 9.x modules ignore argv, so `--help` there runs the command.
+    let reads_argv = ta_cli::entry_point().is_none_or(|e| {
+        matches!(
+            e.split_once('.'),
+            Some((_, "" | "__main__" | "export_backup"))
+        )
+    });
+    let check_health = args
+        .iter()
+        .enumerate()
+        .any(|(i, arg)| arg == "check-health" && ta_cli::is_command_prefix(&args[..i]));
     let early = role == Role::Backup
         && ((args.is_empty() && ta_cli::entry_point().is_none())
-            || ta_command::parse(&args).is_err_and(|error| error.exit_code() == 0)
-            || args
-                .iter()
-                .enumerate()
-                .any(|(i, arg)| arg == "check-health" && ta_cli::is_command_prefix(&args[..i])));
+            || (reads_argv && ta_command::parse(&args).is_err_and(|error| error.exit_code() == 0))
+            || check_health);
     let env = if early {
-        let settings = if args.iter().any(|a| a == "check-health") {
+        let settings = if check_health {
             match Loaded::heartbeat(file.as_deref()) {
                 Ok(values) => values,
                 Err(error) => {

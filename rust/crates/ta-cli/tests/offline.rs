@@ -796,3 +796,51 @@ fn a_closed_stdout_ends_the_command_quietly() {
         assert!(!err.contains("I/O error"), "{args:?}: {err}");
     }
 }
+
+/// `check-health` as the value of `--data-dir` is not the liveness probe, so
+/// help for that line must not read the heartbeat settings first.
+#[test]
+fn check_health_as_an_option_value_does_not_load_heartbeat_settings() {
+    let f = Fixture::new();
+    let (out, _) = invoke(
+        f.base_command().args([
+            "--env-file",
+            "missing.env",
+            "--data-dir",
+            "check-health",
+            "--help",
+        ]),
+        0,
+    );
+    assert!(out.contains("Usage"), "{out}");
+}
+
+/// 9.x module entry points such as `telegram_archive.listener` never read
+/// argv, so `--help` there starts the listener with the normal settings
+/// instead of printing help with an empty environment.
+#[cfg(unix)]
+#[test]
+fn a_legacy_listener_entry_point_ignores_help() {
+    let f = Fixture::new();
+    let listener = f.0.path().join("telegram_archive.listener");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_telegram-archive"), &listener).unwrap();
+    let run = |extra: &[&str]| {
+        let output = Command::new(&listener)
+            .args(extra)
+            .env_clear()
+            .current_dir(f.0.path())
+            .env("PYTHON_DOTENV_DISABLED", "1")
+            .env("TZ", "UTC")
+            .env("BACKUP_PATH", f.0.path().join("backups"))
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let plain = run(&[]);
+    assert_ne!(plain.0, Some(0), "{plain:?}");
+    assert_eq!(run(&["--help"]), plain);
+}
