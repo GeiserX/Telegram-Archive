@@ -398,37 +398,18 @@ def _load_v10_docs_html() -> dict[str, bytes]:
 
     api_dir = Path(__file__).resolve().parents[2] / "crates/ta-viewer/api"
     swagger = (api_dir / "swagger.html").read_bytes() + b"    "
-    redoc = (
-        b"\n"
-        b"    <!DOCTYPE html>\n"
-        b"    <html>\n"
-        b"    <head>\n"
-        b"    <title>Telegram Archive - ReDoc</title>\n"
-        b"    <!-- needed for adaptive design -->\n"
-        b'    <meta charset="utf-8"/>\n'
-        b'    <meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        b"    \n"
-        b'    <link rel="shortcut icon" href="/static/favicon.ico">\n'
-        b"    <!--\n"
-        b"    ReDoc doesn't change outer page styles\n"
-        b"    -->\n"
-        b"    <style>\n"
-        b"      body {\n"
-        b"        margin: 0;\n"
-        b"        padding: 0;\n"
-        b"      }\n"
-        b"    </style>\n"
-        b"    </head>\n"
-        b"    <body>\n"
-        b"    <noscript>\n"
-        b"        ReDoc requires Javascript to function. Please enable it to browse the documentation.\n"
-        b"    </noscript>\n"
-        b'    <redoc spec-url="/openapi.json"></redoc>\n'
-        b'    <script src="/docs/assets/redoc.standalone.js"></script>\n'
-        b"    </body>\n"
-        b"    </html>\n"
-        b"    "
-    )
+    # The viewer builds the ReDoc page from string pieces in docs.rs. Read
+    # them from there so the title and spacing never drift from the binary.
+    rust = (api_dir.parent / "src/docs.rs").read_text(encoding="utf-8")
+    pieces = rust.split("const REDOC: &str = concat!(", 1)[1].split("\n);", 1)[0]
+    redoc = "".join(
+        raw if raw is not None else cooked.encode().decode("unicode_escape")
+        for raw, cooked in (
+            match.group(1, 2) for match in re.finditer(r'r#"(.*?)"#|"((?:[^"\\]|\\.)*)"', pieces, re.S)
+        )
+    ).encode()
+    if b"<title>" not in redoc or not redoc.endswith(b"</html>\n    "):
+        raise RuntimeError("cannot read the ReDoc page from ta-viewer/src/docs.rs")
     return {"/docs": swagger, "/redoc": redoc}
 
 
