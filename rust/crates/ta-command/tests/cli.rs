@@ -583,10 +583,7 @@ fn implicit_migration_requires_an_explicit_launcher_setting() {
     container.expect(BIN, &["--data", dir.to_str().unwrap(), "fill-gaps"], 0);
     // The dotenv value joins with `/`, so the data directory must be plain.
     let db = format!("{}/custom.db", resolved(&dir).join("backups").display());
-    assert_eq!(
-        container.handler.calls[0],
-        format!("migrate {db}")
-    );
+    assert_eq!(container.handler.calls[0], format!("migrate {db}"));
     assert!(container.handler.calls[1].starts_with("gaps "));
 }
 

@@ -1053,10 +1053,7 @@ mod tests {
         );
         backup.errors.push("an error".into());
         let (_, out, _) = call(&backup, &["check"]);
-        assert!(
-            out.contains("run `archive-tg config check` again"),
-            "{out}"
-        );
+        assert!(out.contains("run `archive-tg config check` again"), "{out}");
         // The hint cannot know the selected file, so it names the option.
         assert!(
             out.contains("again with the same `--env-file PATH` if you gave one"),

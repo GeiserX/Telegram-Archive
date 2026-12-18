@@ -43,7 +43,7 @@ impl Handlers for Commands {
         with_db(env, async |db| {
             let migrated = db.migrate_report().await.map_err(db_error)?;
             if db.record_backup_database(&root).await.is_err() {
-                eprintln!("warning: Cannot record the backup database identity for the viewer.");
+                ta_say::err!("warning: Cannot record the backup database identity for the viewer.");
             }
             Ok(migrated.warning().into_iter().collect())
         })
