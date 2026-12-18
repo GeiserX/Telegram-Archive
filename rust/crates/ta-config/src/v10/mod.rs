@@ -337,6 +337,16 @@ impl Loaded {
         file: Option<&Path>,
         arguments: impl IntoIterator<Item = (String, String)>,
     ) -> Result<BTreeMap<String, String>, String> {
+        let mut vars = Self::variables();
+        vars.extend(arguments);
+        Self::heartbeat_from(vars, file, Self::in_container())
+    }
+
+    fn heartbeat_from(
+        vars: Values,
+        file: Option<&Path>,
+        container: bool,
+    ) -> Result<BTreeMap<String, String>, String> {
         let mut report = Report {
             role: Role::Backup,
             values: Values::new(),
@@ -346,9 +356,7 @@ impl Loaded {
             rollback: vec![],
             from_file: Default::default(),
         };
-        let mut vars = Self::variables();
-        vars.extend(arguments);
-        let mut input = Self::inputs(vars, file, Self::in_container(), &mut report);
+        let mut input = Self::inputs(vars, file, container, &mut report);
         if let Some(error) = report.errors.into_iter().next() {
             return Err(error);
         }

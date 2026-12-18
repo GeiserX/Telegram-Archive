@@ -143,9 +143,10 @@ fn main() -> ExitCode {
         };
         ta_command::Environment::from_map(&settings)
     } else {
+        // A 9.x module that ignores argv also ignores a --data-dir there.
         let parsed = ta_command::parse(&args)
             .ok()
-            .filter(|_| role == Role::Backup);
+            .filter(|_| role == Role::Backup && reads_argv);
         let migrate = parsed.as_ref().is_some_and(|parsed| {
             matches!(parsed.command, Some(ta_command::Command::Migrate { .. }))
         });

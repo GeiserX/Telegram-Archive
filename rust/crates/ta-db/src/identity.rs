@@ -181,6 +181,21 @@ impl Database {
         Ok(())
     }
 
+    /// `migrate` may run against another database than the running backup.
+    /// Record this database only when the root has no marker yet, or when
+    /// the marker names this database at another revision. Never replace the
+    /// record of another database.
+    pub async fn record_migrated_database(&self, root: &Path) -> Result<()> {
+        if let Some(mut saved) = read(root) {
+            let actual = self.location().await?.ok_or(Error::Open)?;
+            saved["revision"] = actual["revision"].clone();
+            if same(&saved, &actual) != Some(true) {
+                return Ok(());
+            }
+        }
+        self.record_backup_database(root).await
+    }
+
     /// Whether this connection's database is the one the backup last recorded.
     /// A match is best-effort: the revision comes from the backup's open
     /// connection, but the SQLite file identity comes from the path when the
@@ -319,6 +334,53 @@ mod tests {
             second.backup_database_matches(dir.path()).await.unwrap(),
             cfg!(unix).then_some(true)
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_migration_never_replaces_another_databases_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |name: &str| {
+            let url = format!("sqlite:///{}", dir.path().join(name).display());
+            async move { Database::connect(&url).await.unwrap() }
+        };
+        let backup = open("backup.db").await;
+        backup.migrate().await.unwrap();
+        backup.record_backup_database(dir.path()).await.unwrap();
+        let other = open("other.db").await;
+        other.migrate().await.unwrap();
+        other.record_migrated_database(dir.path()).await.unwrap();
+        let root = dir.path();
+        assert_eq!(
+            backup.backup_database_matches(root).await.unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            other.backup_database_matches(root).await.unwrap(),
+            Some(false)
+        );
+        // The same database at an older revision is updated.
+        let mut stale = read(dir.path()).unwrap();
+        stale["revision"] = "001".into();
+        fs::write(dir.path().join(MARKER), stale.to_string()).unwrap();
+        assert_eq!(
+            backup.backup_database_matches(root).await.unwrap(),
+            Some(false)
+        );
+        backup.record_migrated_database(dir.path()).await.unwrap();
+        assert_eq!(
+            backup.backup_database_matches(root).await.unwrap(),
+            Some(true)
+        );
+        // Without a marker, a migration publishes one.
+        fs::remove_file(dir.path().join(MARKER)).unwrap();
+        other.record_migrated_database(dir.path()).await.unwrap();
+        assert_eq!(
+            other.backup_database_matches(root).await.unwrap(),
+            Some(true)
+        );
+        backup.close().await;
+        other.close().await;
     }
 
     #[test]

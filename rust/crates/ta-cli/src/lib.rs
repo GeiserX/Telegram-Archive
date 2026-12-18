@@ -42,7 +42,10 @@ impl Handlers for Commands {
             .map_err(|_| Failure::failed("Invalid BACKUP_PATH."))?;
         with_db(env, async |db| {
             let migrated = db.migrate_report().await.map_err(db_error)?;
-            if db.record_backup_database(&root).await.is_err() {
+            // `migrate` returns before the root is created. A failure here
+            // leaves the migration's result unchanged.
+            let _ = std::fs::create_dir_all(&root);
+            if db.record_migrated_database(&root).await.is_err() {
                 ta_say::err!("warning: Cannot record the backup database identity for the viewer.");
             }
             Ok(migrated.warning().into_iter().collect())

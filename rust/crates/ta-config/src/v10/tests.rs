@@ -1029,9 +1029,11 @@ fn the_probe_and_the_scheduler_read_one_heartbeat_path() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("settings.env");
     fs::write(&file, "HEARTBEAT_FILE=${BACKUP_PATH}/beat\n").unwrap();
-    let folders = || [("BACKUP_PATH".to_owned(), "/selected/backups".to_owned())];
-    let scheduler = Loaded::from_arguments(Role::Backup, Some(&file), folders(), false);
-    let probe = Loaded::heartbeat(Some(&file), folders()).unwrap();
+    // Inject the inputs: a HEARTBEAT_FILE in the test process must not
+    // decide the result.
+    let folders = || Values::from([("BACKUP_PATH".to_owned(), "/selected/backups".to_owned())]);
+    let scheduler = Loaded::read(Role::Backup, folders(), Some(&file), false);
+    let probe = Loaded::heartbeat_from(folders(), Some(&file), false).unwrap();
     assert_eq!(
         scheduler.get("HEARTBEAT_FILE").map(String::as_str),
         Some("/selected/backups/beat")

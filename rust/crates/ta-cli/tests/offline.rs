@@ -82,6 +82,51 @@ async fn a_migrated_archive_is_verified_before_the_first_backup() {
     );
 }
 
+#[test]
+fn migration_creates_a_missing_backup_root_for_the_marker() {
+    let f = Fixture::new();
+    let backups = f.0.path().join("missing/backups");
+    let db = f.0.path().join("elsewhere.db");
+    let (_, err) = invoke(
+        f.base_command()
+            .env("BACKUP_PATH", &backups)
+            .env("DB_PATH", &db)
+            .arg("migrate"),
+        0,
+    );
+    assert!(!err.contains("Cannot record"), "{err}");
+    assert_eq!(
+        viewer_check(&[
+            ("BACKUP_PATH", backups.to_str().unwrap()),
+            ("DB_PATH", db.to_str().unwrap()),
+        ]),
+        cfg!(unix).then_some(true)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn migrating_another_database_keeps_the_backup_record() {
+    let f = Fixture::new();
+    f.migrate();
+    let backups = f.0.path().join("backups");
+    let backups = backups.to_str().unwrap();
+    let other = f.0.path().join("other.db");
+    let other = other.to_str().unwrap();
+    invoke(
+        f.base_command()
+            .env("BACKUP_PATH", backups)
+            .env("DB_PATH", other)
+            .arg("migrate"),
+        0,
+    );
+    assert_eq!(viewer_check(&[("BACKUP_PATH", backups)]), Some(true));
+    assert_eq!(
+        viewer_check(&[("BACKUP_PATH", backups), ("DB_PATH", other)]),
+        Some(false)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn migration_normalizes_the_marker_root_like_the_viewer() {
@@ -915,6 +960,31 @@ fn check_health_as_an_option_value_does_not_load_heartbeat_settings() {
 /// 9.x module entry points such as `telegram_archive.listener` never read
 /// argv, so `--help` there starts the listener with the normal settings
 /// instead of printing help with an empty environment.
+#[cfg(unix)]
+#[test]
+fn a_legacy_listener_entry_point_ignores_a_data_dir_argument() {
+    let f = Fixture::new();
+    let listener = f.0.path().join("telegram_archive.listener");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_telegram-archive"), &listener).unwrap();
+    let output = Command::new(&listener)
+        .args(["--data-dir", "other"])
+        .env_clear()
+        .current_dir(f.0.path())
+        .env("PYTHON_DOTENV_DISABLED", "1")
+        .env("TZ", "UTC")
+        .env("TA_CONTAINER_MIGRATE", "1")
+        .env("BACKUP_PATH", f.0.path().join("backups"))
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    // The launcher migrates the configured archive, not the argv folder.
+    assert!(
+        f.0.path().join("backups/telegram_backup.db").is_file(),
+        "{log}"
+    );
+    assert!(!f.0.path().join("other").exists(), "{log}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_legacy_listener_entry_point_ignores_help() {
