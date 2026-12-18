@@ -162,7 +162,7 @@ Before 7.11.3, a download could keep a temporary suffix, so a file was saved as 
 
 ### Within a run
 
-10.0 reads `MEDIA_REFRESH_MAX_ATTEMPTS` and `MEDIA_REFRESH_TIMEOUT_SECONDS`, as 9.x does. Both the download while messages are archived and the retry pass at the end of the run use them.
+10.0 reads `MEDIA_REFRESH_MAX_ATTEMPTS` and `MEDIA_REFRESH_TIMEOUT_SECONDS`, as 9.x does. The download while messages are archived, the retry pass at the end of the run and the re-download of `VERIFY_MEDIA` all use them.
 
 A file is downloaded first while its messages are archived. The backup makes up to `MEDIA_REFRESH_MAX_ATTEMPTS` attempts, the first included. The default is `3`.
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::super::{
     Replies,
-    tests::{fixture, message, sql},
+    tests::{document, fixture, message, sql},
 };
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -232,28 +232,6 @@ async fn explicit_deletion_and_vanished_attachment_charge_once_unknown_and_batch
     let untouched: Vec<(i32,i64)> = rows!(&db,fetch_all,
        "SELECT account_id,message_id FROM media WHERE downloaded=0 AND download_attempts=0 ORDER BY account_id,message_id").unwrap();
     assert_eq!(untouched, [(1, 2), (1, 101), (2, 1)]);
-}
-
-fn document(id: i64, size: i64) -> t::Message {
-    let mut m = message(1);
-    let mut media = t::MessageMediaDocument::from_bytes(&[0; 4]).unwrap();
-    media.document = Some(
-        t::Document {
-            id,
-            access_hash: 0,
-            file_reference: vec![],
-            date: 1,
-            mime_type: "text/plain".into(),
-            size,
-            thumbs: None,
-            video_thumbs: None,
-            dc_id: 1,
-            attributes: vec![],
-        }
-        .into(),
-    );
-    m.media = Some(media.into());
-    m
 }
 
 enum Action<'a> {

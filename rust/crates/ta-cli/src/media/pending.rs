@@ -248,7 +248,7 @@ fn stop(error: &Error) -> bool {
     )
 }
 
-trait Transfer: Source {
+pub(super) trait Transfer: Source {
     async fn save(
         &self,
         file: &Download,
