@@ -77,6 +77,7 @@ fn read_zip(zip: &Path, entry: &str) -> Vec<u8> {
         let mut file = archive.by_index(i).unwrap();
         if file
             .name()
+            .unwrap()
             .split_once('/')
             .is_some_and(|(_, rest)| rest == entry)
         {
