@@ -51,7 +51,8 @@ pub(super) fn viewer(cfg: &Config, env: &Environment) -> JobResult<RealtimeConfi
     let config = RealtimeConfig {
         database_url: match env.get("DATABASE_URL").filter(|url| !url.is_empty()) {
             Some(url) => url.to_owned(),
-            None => ta_db::sqlite_url(&cfg.database_path).map_err(|_| JobError)?,
+            // The viewer keys its push secret on this exact form.
+            None => format!("sqlite:///{}", cfg.database_path.display()),
         },
         viewer_host: env.get("VIEWER_HOST").unwrap_or("localhost").into(),
         viewer_port: env
@@ -144,6 +145,27 @@ mod tests {
         Mock, MockServer, Request, ResponseTemplate,
         matchers::{header, method, path},
     };
+
+    /// The viewer names its SQLite file without escaping it, and the secret
+    /// resolver does not decode the URL. `%`, `?` and `#` in BACKUP_PATH must
+    /// still lead both sides to the same `.push-secret`.
+    #[cfg(unix)]
+    #[test]
+    fn push_secret_dir_matches_the_viewer_for_an_unusual_backup_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("archive%fixture");
+        fs::create_dir(&backup).unwrap();
+        let env = Environment::from_map([("BACKUP_PATH", backup.to_str().unwrap())]);
+        let cfg = Config::from_map(env.values()).unwrap();
+        let ours = viewer(&cfg, &env).unwrap().database_url;
+        let theirs = format!("sqlite:///{}", cfg.database_path.display());
+        let token = ta_notify::realtime::resolve_internal_push_secret(&ours, None);
+        assert!(token.is_some());
+        assert_eq!(
+            token,
+            ta_notify::realtime::resolve_internal_push_secret(&theirs, None)
+        );
+    }
 
     // The worker deliberately skips ticks during any other process-local drain.
     static SERIAL: Mutex<()> = Mutex::const_new(());
