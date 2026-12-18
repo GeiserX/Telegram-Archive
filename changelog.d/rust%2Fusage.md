@@ -1,2 +1,2 @@
 - Match command help, numeric arguments and the original formatting of cached statistics.
-- In the container, only commands that change the archive upgrade the database schema first. Dry runs of `import` and `merge`, exports and other read-only commands run on the schema as it is, and they keep working when the upgrade would fail. `merge` never upgrades its target first: it refuses a target below the current schema before writing anything, so run `migrate` before a merge.
+- In the container, every command but `auth` upgrades the database schema first, as 9.x does. A read on a fresh volume creates the archive at the current schema with its version recorded, so 9.x can open it after a rollback.

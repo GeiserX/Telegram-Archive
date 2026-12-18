@@ -190,13 +190,13 @@ async fn container_migrates_only_the_selected_archive_and_preserves_json() {
                 .args(prefix);
             cmd
         };
-        // Status only reads, so it never migrates, even in the container.
+        // Every command migrates the selected archive first in the
+        // container, a read included, as 9.14.2's entrypoint does.
         let (out, err) = invoke(container().args(["status", "--json"]), 1);
         let report: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(report["healthy"], false);
-        assert!(!err.contains("Database schema is up to date."), "{err}");
-        assert_eq!(stamp(&f).await, None);
-        // A command that writes migrates the selected archive first.
+        assert!(err.contains("Database schema is up to date."), "{err}");
+        assert_eq!(stamp(&f).await.as_deref(), Some(ta_db::HEAD));
         fs::create_dir(f.0.path().join("export")).unwrap();
         fs::write(
             f.0.path().join("export/result.json"),
@@ -228,6 +228,26 @@ async fn container_migrates_only_the_selected_archive_and_preserves_json() {
         // The archives the other flags name are never created or stamped.
         assert!(!f.0.path().join("default").exists());
         assert!(!f.0.path().join("first").exists());
+    }
+}
+
+/// 9.14.2's entrypoint creates a fresh SQLite archive with Alembic, so it is
+/// at head with alembic_version written (scripts/entrypoint.sh:378-382).
+/// A 9.x image rolled back onto the volume reads that stamp.
+#[tokio::test]
+async fn a_read_in_the_container_creates_a_fresh_archive_at_head() {
+    for args in [&["stats"][..], &["list-chats"], &["status", "--json"]] {
+        let f = Fixture::new();
+        let mut cmd = f.command();
+        cmd.env("TA_CONTAINER_MIGRATE", "1").args(args);
+        let status = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&status.stderr);
+        assert_eq!(
+            stamp(&f).await.as_deref(),
+            Some(ta_db::HEAD),
+            "{args:?}: {err}"
+        );
+        assert!(err.contains("Database schema is up to date."), "{args:?}");
     }
 }
 

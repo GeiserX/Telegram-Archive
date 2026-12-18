@@ -285,7 +285,7 @@ fn dispatch_every_command() {
         container.handler.calls.clear();
         let (stdout, stderr) = container.expect(BIN, &args, 0);
         assert_eq!(stdout, out, "{input}");
-        let implicit = writes(input);
+        let implicit = !matches!(args[0], "auth" | "migrate");
         assert_eq!(stderr.contains("Database schema is up to date."), implicit);
         if implicit {
             f.handler.calls.insert(0, "migrate default".into());
@@ -454,22 +454,11 @@ fn data_dir_precedence_and_creation() {
     assert!(f.handler.calls.is_empty());
 }
 
-/// The commands that change the archive. Previews and reads do not.
-fn writes(input: &str) -> bool {
-    let name = input.split_whitespace().next().unwrap();
-    match name {
-        "backup" | "schedule" | "fill-gaps" | "backfill-topics" => true,
-        "import" | "reclassify-round-videos" => !input.contains("--dry-run"),
-        "check-media" => input.contains("--repair"),
-        "backfill-details" => input.contains("--apply"),
-        _ => false,
-    }
-}
-
 #[test]
-fn launcher_migration_runs_only_before_commands_that_write() {
-    // The host cannot migrate this database. A read or a preview still
-    // runs, and nothing upgrades the schema behind it.
+fn launcher_migration_runs_before_every_command_but_auth() {
+    // 9.14.2's entrypoint migrates before every command but auth, and a
+    // failed migration stops the command (scripts/entrypoint.sh:17-23,
+    // :585-588). Reads and previews are no exception.
     for input in [
         "import -p ./folder --chat-id -123 --dry-run",
         "merge --source db --dry-run",
@@ -493,22 +482,10 @@ fn launcher_migration_runs_only_before_commands_that_write() {
         f.handler.rows = 2;
         f.handler.migrate_fails = true;
         let args = input.split_whitespace().collect::<Vec<_>>();
-        let (code, _, err) = f.capture(BIN, &args);
-        let migrated = f
-            .handler
-            .calls
-            .first()
-            .is_some_and(|c| c.starts_with("migrate"));
-        assert_eq!(migrated, writes(input), "{input}: {:?}", f.handler.calls);
-        if writes(input) {
-            assert_eq!(code, 1, "{input}");
-            assert_eq!(f.handler.calls.len(), 1, "{input}");
-        } else {
-            // The command itself ran; its own exit code is not at issue.
-            assert!(!f.handler.calls.is_empty(), "{input}");
-            assert!(!err.contains("migration failed"), "{input}: {err}");
-            assert!(!err.contains("Database schema"), "{input}: {err}");
-        }
+        let (code, _, _) = f.capture(BIN, &args);
+        assert_eq!(code, 1, "{input}");
+        assert_eq!(f.handler.calls.len(), 1, "{input}: {:?}", f.handler.calls);
+        assert!(f.handler.calls[0].starts_with("migrate"), "{input}");
     }
 }
 
