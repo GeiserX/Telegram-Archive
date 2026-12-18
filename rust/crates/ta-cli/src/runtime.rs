@@ -499,10 +499,14 @@ impl BackupJobs for Jobs<'_> {
         let dead = match client.as_deref() {
             None => true,
             Some(_) if slot.flooded() => false,
-            Some(c) => stopped(c).await,
+            Some(c) => stopped(slot, c).await,
         };
         if dead {
             self.reopen(i, &mut client).await?;
+        }
+        // A flood the probe met: no sweep or restart until the wait ends.
+        if slot.flooded() {
+            return Err(JobError);
         }
         Ok(())
     }
@@ -538,7 +542,7 @@ impl BackupJobs for Jobs<'_> {
                 // Retry once, on a fresh client, only when the sender pool
                 // itself stopped mid-sweep. Other failures wait for a tick.
                 Err(ta_capture::CaptureError::Telegram) if !healed => {
-                    if !stopped(client.as_deref().ok_or(JobError)?).await {
+                    if !stopped(slot, client.as_deref().ok_or(JobError)?).await {
                         return Err(JobError);
                     }
                     self.reopen(i, &mut client).await?;
@@ -679,15 +683,25 @@ fn report(event: &Event) {
 
 /// A stopped pool fails every request at once with `Stopped`, so one cheap
 /// read tells it apart from a transient disconnect without waiting.
-async fn stopped(client: &Client) -> bool {
-    matches!(
-        client
-            .backup()
-            .with_retry(ta_telegram::Retry::ONCE)
-            .dialog_filters()
-            .await,
-        Err(ta_telegram::Error::Stopped)
-    )
+async fn stopped(slot: &Slot, client: &Client) -> bool {
+    let probe = client
+        .backup()
+        .with_retry(ta_telegram::Retry::ONCE)
+        .dialog_filters()
+        .await;
+    probed(slot, probe)
+}
+
+/// A flood from the probe holds the slot until the wait ends.
+fn probed<C, T>(slot: &slot::Slot<C>, probe: Result<T, ta_telegram::Error>) -> bool {
+    match probe {
+        Err(ta_telegram::Error::Stopped) => true,
+        Err(ta_telegram::Error::Flood { seconds, .. }) => {
+            slot.defer(seconds);
+            false
+        }
+        _ => false,
+    }
 }
 
 fn show_qr(uri: &str) -> bool {
@@ -973,3 +987,24 @@ mod resume_tests;
 mod standalone_tests;
 #[cfg(test)]
 mod sweep_tests;
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    /// A flood from the connection probe holds the slot until the wait ends,
+    /// so no sweep or listener restart contacts Telegram before then.
+    #[tokio::test]
+    async fn a_flooded_probe_records_its_wait() {
+        let held = slot::Slot::<()>::default();
+        let flood = ta_telegram::Error::Flood {
+            seconds: 300,
+            premium: false,
+        };
+        assert!(!probed(&held, Err::<(), _>(flood)));
+        assert!(held.flooded());
+        let fresh = slot::Slot::<()>::default();
+        assert!(probed(&fresh, Err::<(), _>(ta_telegram::Error::Stopped)));
+        assert!(!probed(&fresh, Ok(())));
+        assert!(!fresh.flooded());
+    }
+}
