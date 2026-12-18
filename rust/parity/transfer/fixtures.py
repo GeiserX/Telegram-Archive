@@ -119,7 +119,10 @@ def html_pages(folder: Path, *, merged: bool) -> None:
 </body></html>""",
         encoding="utf-8",
     )
-    # The first message on page two inherits the sender from page one.
+    # The first message on page two inherits the sender from page one. Its
+    # forward uses Telegram Desktop's own markup, a `.forwarded.body` block with
+    # the origin's `.from_name` (Telegram/SourceFiles/export/output/
+    # export_output_html.cpp, Desktop v5.0.0, as in ta-import/tests/html.rs).
     extra = ""
     if merged:
         extra = """<div class="message default" id="message4"><div class="body">
@@ -131,7 +134,7 @@ def html_pages(folder: Path, *, merged: bool) -> None:
 <div class="message default joined" id="message3"><div class="body">
   <div class="date" title="04.03.2024 07:31:00 UTC-05:00"></div>
   <div class="reply_to"><a href="#go_to_message2">reply</a></div>
-  <div class="forwarded"><div class="from_name">Origin</div><div class="text">nested</div></div>
+  <div class="forwarded body"><div class="from_name">Origin</div><div class="text">nested</div></div>
   <div class="media_wrap"><div class="media media_file"><a href="files/sample.bin">file</a></div></div>
   <div class="text">Caption</div>
 </div></div>
