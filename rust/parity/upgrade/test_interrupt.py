@@ -16,6 +16,7 @@ from rust.parity.upgrade.interrupt import (
     clone,
     compare,
     fingerprint,
+    is_thumbnail_cache,
     is_v10_marker,
     lock,
     migrate_blank,
@@ -204,3 +205,22 @@ def test_only_the_v10_identity_record_is_allowed_as_an_extra_file():
     ]
     assert [is_v10_marker(line) for line in state] == [True, True, True, False, False, False, False]
     assert without_v10_indexes(state) == state[3:]
+
+
+def test_identity_record_is_recognised_under_any_state_label():
+    record = '["sha256", "backup/.telegram-archive-database.json", "' + "e" * 64 + '"]'
+    for label in ("resume", "no-repeats", "tree"):
+        assert is_v10_marker(f"{label} {record}")
+    assert not is_v10_marker('resume ["directory", "backup/.telegram-archive-database.json"]')
+    assert not is_v10_marker("python status | " + record)
+
+
+def test_only_the_media_thumbnail_cache_is_ignored():
+    assert is_thumbnail_cache('resume ["directory", "backup/media/.thumbs"]')
+    assert is_thumbnail_cache('tree ["directory", "backup/media/.thumbs/320/7"]')
+    assert is_thumbnail_cache('tree ["sha256", "backup/media/.thumbs/320/7/a.jpg.webp", "' + "f" * 64 + '"]')
+    assert is_thumbnail_cache("tree file data/backups/media/.thumbs/320/7/a.webp 9 " + "f" * 64)
+    assert not is_thumbnail_cache('tree ["sha256", "backup/media/7/a.jpg", "' + "f" * 64 + '"]')
+    assert not is_thumbnail_cache('tree ["directory", "backup/.thumbs"]')
+    assert not is_thumbnail_cache('tree ["directory", "backup/media/7/.thumbs.d"]')
+    assert not is_thumbnail_cache("after-reopen media/.thumbs row")
