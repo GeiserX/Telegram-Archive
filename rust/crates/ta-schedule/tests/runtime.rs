@@ -104,6 +104,8 @@ struct Fake {
     // Account 1 dies once, then its reattach waits forever on its client.
     stall1: bool,
     attach_bumps: bool,
+    // Account 1's first listener start never becomes ready.
+    hang_start1: bool,
 }
 impl Fake {
     fn record(&self, s: String) {
@@ -233,6 +235,10 @@ impl BackupJobs for Fake {
     }
     async fn start_listener(&self, a: Account) -> JobResult {
         self.scoped("start", a);
+        if self.hang_start1 && a.index == 1 && self.state.lock().unwrap().starts[1] == 0 {
+            self.state.lock().unwrap().starts[1] += 1;
+            std::future::pending::<()>().await;
+        }
         let mut s = self.state.lock().unwrap();
         s.starts[a.index] += 1;
         if a.index == 1 {
@@ -612,6 +618,19 @@ async fn one_accounts_blocked_restart_never_stalls_another() {
     assert_eq!(count(&e, "attach1"), 2, "{e:?}");
     assert_eq!(count(&e, "start1"), 1);
     assert_eq!(count(&e, "start2"), 2, "{e:?}");
+}
+
+/// The first listener starts run side by side as well: one account whose
+/// listener never becomes ready does not delay another account's listener.
+#[tokio::test(start_paused = true)]
+async fn one_accounts_hung_first_start_never_stalls_another() {
+    let fake = Fake {
+        hang_start1: true,
+        ..Default::default()
+    };
+    fake.run(2, true, false, 30).await.unwrap();
+    let e = fake.events();
+    assert_eq!(count(&e, "start2"), 1, "{e:?}");
 }
 
 #[tokio::test(start_paused = true)]
