@@ -208,6 +208,28 @@ def snapshot(root, case, step, result, start, end, generated, exports, *, recoun
     return state
 
 
+# 10.x does not mark a refused chat as started, so rerunning a finished import
+# stays refused until --merge (changelog.d/rust%2Fimport-resume.md:1,
+# docs/operations/maintenance.md:65). 9.14.2 records the refused chat in its
+# checkpoint, resumes it on the next run and succeeds on the third rerun.
+REFUSALS = ("refuse", "retry-first", "retry-second")
+REFUSED = (b"chat already has messages", b"--merge")
+MARKER = re.compile(r"(metadata \{'key': 'import_progress', 'value': )'.+'\}$")
+
+
+def refused(load: list[str], python: list[str], step) -> list[str]:
+    """State the 9.x reference as 10.x must leave it after a refusal.
+
+    At the first refusal 9.x changes only its checkpoint, so that row is the
+    only one restated and everything else is still compared. After it, 9.x
+    imports on the strength of that checkpoint, so 10.x must still exit 1 and
+    leave the archive exactly as the 9.x load left it.
+    """
+    if step.name == "refuse":
+        return [MARKER.sub(r"\1''}", line) for line in python]
+    return ["exit 1", *load[1:]]
+
+
 def compare(base: Path, blank: Path, case: str, candidate: list[str]) -> int:
     template = base / "seed"
     seed(template, blank, case)
@@ -217,15 +239,21 @@ def compare(base: Path, blank: Path, case: str, candidate: list[str]) -> int:
         shutil.copytree(template, root, symlinks=True)
         sides.append((root, command, Generated() if case in ("import", "resume", "html") else None, {}))
     failures = 0
+    load = None
     for step in CASES[case]:
         print(f"{case}/{step.name}  {shlex.join(step.args)}", flush=True)
+        refusal = candidate != PYTHON and case == "import" and step.name in REFUSALS
         states = []
         for root, command, generated, exports in sides:
             prepare_step(root, step)
             result, start, end = invoke(root, command, step.args)
-            if result.returncode != step.status:
-                print(f"{root.name} returned {result.returncode}, expected {step.status}")
+            status = 1 if refusal and root.name == "candidate" else step.status
+            if result.returncode != status:
+                print(f"{root.name} returned {result.returncode}, expected {status}")
                 print((result.stdout + result.stderr).decode(errors="replace"))
+                failures += 1
+            if refusal and root.name == "candidate" and not all(part in result.stderr for part in REFUSED):
+                print(f"candidate did not refuse with --merge: {result.stderr.decode(errors='replace')!r}")
                 failures += 1
             if root.name == "python" and result.returncode == step.status:
                 check_reference(root, step)
@@ -246,6 +274,11 @@ def compare(base: Path, blank: Path, case: str, candidate: list[str]) -> int:
                     v10=candidate != PYTHON and root.name == "candidate",
                 )
             )
+        if step.name == "load":
+            load = states[0]
+        if refusal:
+            print(f"{step.name} known difference: 9.x resumes a refused chat, 10.x refuses until --merge")
+            states[0] = refused(load, states[0], step)
         if states[0] != states[1]:
             print(*difflib.unified_diff(*states, "python", "candidate", n=0, lineterm=""), sep="\n")
             failures += 1

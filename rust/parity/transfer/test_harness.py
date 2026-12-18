@@ -2,6 +2,7 @@
 """Prove the driver accepts independent Python runs and detects real durable differences."""
 
 import sqlite3
+import subprocess
 import sys
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -161,3 +162,50 @@ def test_v10_checkpoint_maps_only_its_name_and_fingerprint(tmp_path):
     assert other["value"] != marker % "10"
     with pytest.raises(ValueError, match="9.x import checkpoint"):
         driver.v10_progress({"key": "import_progress", "value": ""}, export)
+
+
+def refusing(monkeypatch, plant=None):
+    """Run the Python CLI as a 10.x candidate: v10 checkpoint, refusals without --merge."""
+    steps = {step.name: step for step in CASES["import"]}
+    monkeypatch.setitem(CASES, "import", [steps[name] for name in ("load", *driver.REFUSALS)])
+    invoke = driver.invoke
+    runs = []
+
+    def candidate(root, command, args):
+        if root.name != "candidate":
+            return invoke(root, command, args)
+        runs.append(args)
+        if len(runs) > 1:
+            status = 0 if plant == "exit" and len(runs) == 4 else 1
+            if plant == "archive" and len(runs) == 3:
+                with closing(sqlite3.connect(root / DB)) as db, db:
+                    db.execute("UPDATE messages SET text='planted difference' WHERE chat_id=101")
+            stderr = b"Import failed: chat already has messages. Use --merge to import into it\n"
+            now = datetime.now(UTC)
+            return subprocess.CompletedProcess(args, status, b"", stderr), now, now
+        result = invoke(root, command, args)
+        with closing(sqlite3.connect(root / DB)) as db, db:
+            db.execute("UPDATE metadata SET key='import_progress_v10' WHERE key='import_progress'")
+        return result
+
+    monkeypatch.setattr(driver, "invoke", candidate)
+
+
+def test_refusal_allowance_accepts_only_an_unchanged_refusal(tmp_path, blank, monkeypatch, capsys):
+    refusing(monkeypatch)
+    assert compare(tmp_path, blank, "import", [sys.executable, "-m", "telegram_archive"]) == 0
+    assert "retry-second known difference" in capsys.readouterr().out
+
+
+def test_refusal_allowance_rejects_a_changed_archive(tmp_path, blank, monkeypatch, capsys):
+    refusing(monkeypatch, plant="archive")
+    assert compare(tmp_path, blank, "import", [sys.executable, "-m", "telegram_archive"]) > 0
+    assert "planted difference" in capsys.readouterr().out
+
+
+def test_refusal_allowance_rejects_a_successful_retry(tmp_path, blank, monkeypatch, capsys):
+    refusing(monkeypatch, plant="exit")
+    assert compare(tmp_path, blank, "import", [sys.executable, "-m", "telegram_archive"]) > 0
+    output = capsys.readouterr().out
+    assert "candidate returned 0, expected 1" in output
+    assert "+exit 0" in output
