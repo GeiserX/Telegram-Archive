@@ -10,7 +10,7 @@ Stop the backup service before any command that connects to Telegram, and start 
 
 The container's root filesystem is read-only. Any file a command writes must go under `/data`, which is the `./data` folder on the host.
 
-Without Docker, run the same commands with the `telegram-archive` command and point it at your data directory:
+Without Docker, run the same commands with the `archive-tg` command and point it at your data directory:
 
 ```bash
 archive-tg --data-dir ./data fill-gaps
@@ -51,8 +51,8 @@ Always start with a dry run. It parses and checks the export without writing to 
 === "Without Docker"
 
     ```bash
-    telegram-archive --data-dir ./data import -p ./data/import/<folder> --dry-run
-    telegram-archive --data-dir ./data import -p ./data/import/<folder>
+    archive-tg --data-dir ./data import -p ./data/import/<folder> --dry-run
+    archive-tg --data-dir ./data import -p ./data/import/<folder>
     ```
 
 `-p` names the export folder. For an HTML export, pass the chat id in marked form with `-c`, for example `-1001234567890` for a supergroup or channel. With a multi-chat JSON export, `-c` imports only the first chat, under that id. For every flag, see [import](../reference/cli.md#import).
