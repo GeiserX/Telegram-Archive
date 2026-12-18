@@ -424,15 +424,6 @@ impl<J: BackupJobs> Runtime<'_, J> {
         }
     }
 
-    async fn listeners(&self, restart: bool) {
-        if !self.settings.listener {
-            return;
-        }
-        // Side by side, as in the watchdog: one account's slow start never
-        // delays another's, or the first sweep after this pass.
-        join_all(self.entries.iter().map(|e| self.revive(e, restart))).await;
-    }
-
     /// One loop per account, running alongside the initial sweep. A long
     /// sweep, or a reconnect waiting for one account's client, never delays
     /// another account's listener, or this one's after its own sweep step.
@@ -442,6 +433,9 @@ impl<J: BackupJobs> Runtime<'_, J> {
                 return;
             }
             join_all(self.entries.iter().map(|e| async move {
+                // Keep startup and restarts in the same per-account loop.
+                // A pending start must never trigger a second attach.
+                self.revive(e, false).await;
                 loop {
                     sleep(Duration::from_secs(1)).await;
                     self.revive(e, true).await;
@@ -449,7 +443,9 @@ impl<J: BackupJobs> Runtime<'_, J> {
             }))
             .await;
         };
-        tokio::join!(self.sweep(true), guards);
+        // Give each listener a chance to attach before the first sweep
+        // without waiting for every account to finish catching up.
+        tokio::join!(biased; guards, self.sweep(true));
     }
 
     async fn drains(&self) {
@@ -517,10 +513,7 @@ impl<J: BackupJobs> Runtime<'_, J> {
         }
         // Startup database failure is retried at each unresolved use.
         self.resolve().await;
-        tokio::join!(biased; self.scheduled(now), async {
-            self.listeners(false).await;
-            tokio::join!(biased; self.drains(), self.watchdog());
-        });
+        tokio::join!(biased; self.scheduled(now), self.drains(), self.watchdog());
         Ok(())
     }
 
