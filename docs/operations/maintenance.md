@@ -86,6 +86,8 @@ docker compose start telegram-backup
 
 `backfill-topics` makes every account forget how far it had backed up that chat, then reads the whole chat again from Telegram. This pass downloads no media, does not sync edits or deletions, and does not verify media. It refuses a chat that is not in the archive yet, so import or back up the chat first. If an account has its own `TG_ACCOUNT_<N>_CHAT_IDS`, that account re-reads the chats in that list, not the chat you passed with `-c`.
 
+If `backfill-topics` refuses because another process is using an account, it changes no chat. An account it already started may still have copied its verified 9.x Telethon session into its v10 session store. That copy is the same login, and the Telethon file is left as it was.
+
 ## Fill gaps in message history
 
 `fill-gaps` looks for holes in the message ids of archived chats and fetches the missing messages from Telegram.
