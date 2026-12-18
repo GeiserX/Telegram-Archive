@@ -1849,6 +1849,8 @@ async fn firststart81_a_second_start_during_a_wrong_check_keeps_its_own_store() 
     fs81_sentinels(root.path(), &dir);
     let before = fs81_tree(root.path());
 
+    let waiting = std::sync::Arc::new(tokio::sync::Notify::new());
+    super::LOCK_WAIT.with(|wait| *wait.borrow_mut() = Some(waiting.clone()));
     let first = {
         let dir = dir.clone();
         tokio::spawn(async move {
@@ -1857,7 +1859,9 @@ async fn firststart81_a_second_start_during_a_wrong_check_keeps_its_own_store() 
                 .err()
         })
     };
-    held.notified().await;
+    tokio::time::timeout(crate::HANG_GUARD, held.notified())
+        .await
+        .expect("the first start never reached its identity check");
     // The first start's check is in flight on its staged store.
     assert!(!dir.exists());
     let second = {
@@ -1868,13 +1872,20 @@ async fn firststart81_a_second_start_during_a_wrong_check_keeps_its_own_store() 
             fs::write(dir.join(FS81_SECOND_MARK), b"second").map_err(Error::from)
         })
     };
-    // On this single-threaded runtime, one turn runs the second start up to
-    // the import lock the first start holds.
-    tokio::task::yield_now().await;
+    tokio::time::timeout(crate::HANG_GUARD, waiting.notified())
+        .await
+        .expect("the second start never waited for the import lock");
     assert!(!second.is_finished());
     release.notify_one();
-    assert!(matches!(first.await.unwrap(), Some(Error::WrongAccount)));
-    second.await.unwrap().expect("the second start resumes");
+    let first = tokio::time::timeout(crate::HANG_GUARD, first)
+        .await
+        .expect("the first start hung");
+    assert!(matches!(first.unwrap(), Some(Error::WrongAccount)));
+    tokio::time::timeout(crate::HANG_GUARD, second)
+        .await
+        .expect("the second start hung")
+        .unwrap()
+        .expect("the second start resumes");
     // The second start's store is at its path, whole, with the key.
     assert!(dir.join(FS81_SECOND_MARK).is_file());
     let (_, dcs, _, _store) = native(&dir).await;
@@ -1906,9 +1917,12 @@ async fn a_stop_during_the_import_check_publishes_nothing_and_the_next_start_imp
     let dir = mock_session(root.path(), "stop81", port, &key, None).await;
     let before = fs81_tree(root.path());
 
-    let stopped =
-        crate::Account::resume_until(&dir, crate::Options::new(1), "15550100", held.notified())
-            .await;
+    let stopped = tokio::time::timeout(
+        crate::HANG_GUARD,
+        crate::Account::resume_until(&dir, crate::Options::new(1), "15550100", held.notified()),
+    )
+    .await
+    .expect("a stop during the identity check did not end the start");
     assert!(
         matches!(stopped, Err(Error::Cancelled)),
         "{:?}",

@@ -239,7 +239,26 @@ async fn import_lock(folder: PathBuf) -> tokio::sync::OwnedMutexGuard<()> {
             }
         }
     };
-    lock.lock_owned().await
+    match lock.clone().try_lock_owned() {
+        Ok(one) => one,
+        Err(_) => {
+            #[cfg(test)]
+            LOCK_WAIT.with(|wait| {
+                if let Some(wait) = wait.borrow().as_ref() {
+                    wait.notify_one();
+                }
+            });
+            lock.lock_owned().await
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Notified when a start begins to wait for an import lock another
+    /// start holds.
+    pub(crate) static LOCK_WAIT: std::cell::RefCell<Option<std::sync::Arc<tokio::sync::Notify>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The account's live Telethon file while the import holds its lock.
