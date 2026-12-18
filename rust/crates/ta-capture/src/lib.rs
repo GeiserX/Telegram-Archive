@@ -442,6 +442,12 @@ fn failed(slot: &mut Option<CaptureError>, err: ta_telegram::Error) -> Error {
 }
 
 impl<S: Source> Client for TelegramClient<'_, S> {
+    // The transport runs 9.x's one loop of MEDIA_REFRESH_MAX_ATTEMPTS, short
+    // files included, so the writer adds no attempts of its own.
+    fn download_tries(&self) -> usize {
+        1
+    }
+
     async fn dialogs(&mut self, archived: bool) -> Result<Vec<User>> {
         let list = self.catalog.list(archived, &self.config);
         // The backup captures an archived-only selection too, so its

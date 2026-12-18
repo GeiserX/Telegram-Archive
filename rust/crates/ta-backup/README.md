@@ -92,9 +92,13 @@ or oversize attachment keeps its metadata and skip reason without a transfer.
 A history poll or preview received before the newest stored state of that
 kind adds no snapshot.
 
-History and gap recovery allow three attempts for incomplete bytes or
-`Error::ShortDownload`. Live updates allow one. The transport owns RPC and
-reference refresh retries. During a history sweep, a download reporting `Error::Client` or
+History and gap recovery ask a client for a file up to
+`Client::download_tries` times when it comes back incomplete or as
+`Error::ShortDownload`. The default is three, the 9.x default of
+`MEDIA_REFRESH_MAX_ATTEMPTS`. The Telegram client returns one, because its
+transport already runs the 9.x loop of `MEDIA_REFRESH_MAX_ATTEMPTS` for RPC
+errors, reference refreshes, timeouts and short files. Live updates allow
+one. During a history sweep, a download reporting `Error::Client` or
 `Error::Storage`, an exhausted size retry or a file publication failure
 leaves a pending row. The message and history cursor can still commit.
 For a new live message the listener records the attachment only after
