@@ -18,7 +18,7 @@ The Community Applications templates now pin `:9`, but Unraid keeps each install
 
 ### Changed
 
-- Pin both images to `:9` until you are ready. Back up the archive and stop 9.x by hand. The first 10.0 backup imports existing Telegram logins automatically. Keep `./data/session` and skip `auth`. 10.0 takes a session lock on `.tg-archive.lock` in the session folder. If the file system cannot lock files, 10.0 prints a warning and runs without the lock.
+- Pin both images to `:9` until you are ready. Back up the archive and stop 9.x by hand. The first 10.0 backup imports existing Telegram logins automatically. Keep `./data/session` and skip `auth`. While it runs, 10.0 locks its own session store in `SESSION_DIR/SESSION_NAME/`. It takes the 9.x lock file `.tg-archive.lock` only while it imports a 9.x login. If the file system cannot lock files, 10.0 prints a warning and runs without the lock.
 - Upgrade all viewers together. [Rolling back](operations/upgrading.md#rollback-100) with a database that 10.0 wrote signs everyone out of the viewer.
 - Run `archive-tg config check` before starting either service. Use `config migrate` to preview the shared and backup-only environment files. The 9.x command aliases and renamed settings print a notice until v11.
 - The viewer returns UTC timestamps and JSON booleans. Update API clients before switching the server.
