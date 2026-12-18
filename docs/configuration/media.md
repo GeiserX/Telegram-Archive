@@ -173,7 +173,7 @@ A file is downloaded first while its messages are archived. The backup makes up 
 The [retry pass](#across-runs) at the end of the same run makes up to `MEDIA_REFRESH_MAX_ATTEMPTS` attempts per pending file:
 
 - A timeout or a short file is retried at once.
-- When the download link has expired, the backup fetches the message again and retries. Fetching the message is limited to `MEDIA_REFRESH_TIMEOUT_SECONDS`.
+- When the download link has expired, the backup fetches the message again and retries. Fetching the message is limited to `MEDIA_REFRESH_TIMEOUT_SECONDS`. When the fetch fails or finds no message, the backup retries with the link it has.
 - Any other failure, or a file that still fails after the last attempt, stays pending for the next run.
 
 Two settings limit the time spent on one file:
@@ -195,7 +195,7 @@ The run logs a warning with the number of files that gave up. Archive status in 
 
 `VERIFY_MEDIA=true` checks every downloaded file after the retry pass:
 
-- A file that is missing, empty, or more than 1% off its recorded size is downloaded again.
+- A file that is missing, empty, or more than 1% off its recorded size is downloaded again, within `MEDIA_REFRESH_MAX_ATTEMPTS`. When a later fetch of the message fails or finds no message, the backup retries with the link it has.
 - A missing file, a broken link included, is first restored from a copy on disk. See [A missing shared file](#a-missing-shared-file).
 - A symlink into `_shared` whose shared file is gone is a missing file. Other symlinks are trusted and not checked.
 - A damaged file is moved aside to `.verify-bak` and put back if the new download fails.

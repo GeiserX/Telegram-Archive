@@ -607,16 +607,26 @@ impl Pass<'_> {
                 Ok(FileOutcome::Saved { bytes }) if bytes == live.size as u64 => return Ok(()),
                 Err(Error::Size) => continue,
                 Err(Error::RefreshFile) if attempt < tries => {
-                    let mut reply = tokio::time::timeout(
+                    // A refresh that misses its deadline, fails on Telegram's
+                    // side or finds no message keeps the current reference,
+                    // and the file is tried again within the same attempts,
+                    // as 9.x does (telegram_backup.py:4913-4918, :5004-5019).
+                    let Ok(reply) = tokio::time::timeout(
                         self.refresh.timeout,
                         source.lookup(row.chat, &[row.message]),
                     )
                     .await
-                    .map_err(|_| Error::RefreshFile)??;
-                    let m = reply
-                        .remove(&row.message)
-                        .flatten()
-                        .ok_or(Error::RefreshFile)?;
+                    else {
+                        continue;
+                    };
+                    let mut reply = match reply {
+                        Ok(reply) => reply,
+                        Err(e) if ta_capture::refresh_failure_passes(&e) => continue,
+                        Err(e) => return Err(e),
+                    };
+                    let Some(m) = reply.remove(&row.message).flatten() else {
+                        continue;
+                    };
                     fresh = observe(scope, policy, row, &m).ok_or(Error::RefreshFile)?;
                     if m.id != row.message
                         || fresh.file.id != live.file.id
@@ -628,8 +638,9 @@ impl Pass<'_> {
                     }
                     request = &fresh.file.download;
                 }
-                // Exhausted retries with the same confirmed attachment are
-                // a transfer failure. A missing or changed refresh above is not.
+                // Exhausted retries are a transfer failure, as in 9.x, also
+                // when no refresh found the message. A changed attachment
+                // above is not.
                 Err(Error::RefreshFile) => return Err(Error::Size),
                 Err(err) => return Err(err),
                 Ok(_) => return Err(Error::Size),

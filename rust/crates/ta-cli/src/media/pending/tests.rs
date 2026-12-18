@@ -689,6 +689,8 @@ async fn the_retry_pass_tries_a_file_media_refresh_max_attempts_times() {
 
 // A refresh in the retry pass stops at MEDIA_REFRESH_TIMEOUT_SECONDS, as
 // 9.x's `_refresh_message_for_media` does (telegram_backup.py:4898-4902).
+// The file is then tried again with the reference it has (:4913-4915,
+// :5004-5019): 3 attempts and 2 stalled refreshes.
 #[tokio::test]
 async fn a_stalled_refresh_in_the_retry_pass_stops_at_media_refresh_timeout_seconds() {
     let (dir, db) = fixture().await;
@@ -721,12 +723,112 @@ async fn a_stalled_refresh_in_the_retry_pass_stops_at_media_refresh_timeout_seco
     )
     .await;
     let waited = start.elapsed();
-    assert!(matches!(done, Ok(Err(Error::RefreshFile))), "{done:?}");
-    // Tokio rounds a deadline up to its next millisecond tick.
+    assert!(matches!(done, Ok(Err(Error::Size))), "{done:?}");
+    // Tokio rounds each deadline up to its next millisecond tick.
     assert!(
-        waited >= Duration::from_secs(30) && waited < Duration::from_secs(31),
+        waited >= Duration::from_secs(60) && waited < Duration::from_secs(61),
         "{waited:?}"
     );
+    assert_eq!(source.saves.load(Ordering::Relaxed), 3);
+}
+
+// What every refresh after the pass's first lookup returns.
+enum Refresh {
+    Missing,
+    Deleted,
+    Fails(fn() -> Error),
+}
+struct Unrefreshed {
+    refresh: Refresh,
+    saves: AtomicUsize,
+    lookups: AtomicUsize,
+}
+impl Source for Unrefreshed {
+    async fn lookup(&self, _: i64, _: &[i32]) -> ta_telegram::Result<Replies> {
+        if self.lookups.fetch_add(1, Ordering::Relaxed) == 0 {
+            return Ok([(1, Some(document(41, 3)))].into());
+        }
+        match &self.refresh {
+            Refresh::Missing => Ok(Replies::new()),
+            Refresh::Deleted => Ok([(1, None)].into()),
+            Refresh::Fails(error) => Err(error()),
+        }
+    }
+}
+impl Transfer for Unrefreshed {
+    async fn save(
+        &self,
+        _: &Download,
+        _: &Path,
+        _: &DownloadOptions<'_>,
+    ) -> ta_telegram::Result<FileOutcome> {
+        self.saves.fetch_add(1, Ordering::Relaxed);
+        Err(Error::RefreshFile)
+    }
+}
+
+// 9.x's refresh returns None when it finds no message or Telegram fails it
+// (telegram_backup.py:4913-4918), and the file is tried again with the old
+// reference until MEDIA_REFRESH_MAX_ATTEMPTS runs out (:5004-5019). The
+// last failure records the file as not downloaded and spends an attempt.
+#[tokio::test]
+async fn a_refresh_without_a_message_keeps_the_reference_in_the_retry_pass() {
+    let cases: [(&str, Refresh); 5] = [
+        ("missing", Refresh::Missing),
+        ("deleted", Refresh::Deleted),
+        (
+            "rpc",
+            Refresh::Fails(|| Error::Rpc {
+                code: 400,
+                name: "MSG_ID_INVALID".into(),
+                value: None,
+            }),
+        ),
+        ("disconnected", Refresh::Fails(|| Error::Disconnected)),
+        (
+            "flood",
+            Refresh::Fails(|| Error::Flood {
+                seconds: 4000,
+                premium: false,
+            }),
+        ),
+    ];
+    for (name, refresh) in cases {
+        let (dir, db) = fixture().await;
+        pending(&db).await;
+        let cfg = config(&dir);
+        let p = pass(&db, &cfg);
+        let source = Unrefreshed {
+            refresh,
+            saves: AtomicUsize::new(0),
+            lookups: AtomicUsize::new(0),
+        };
+        let report = p.drain(&source, 1).await.unwrap();
+        let seen = (
+            source.saves.load(Ordering::Relaxed),
+            source.lookups.load(Ordering::Relaxed),
+            report.failed,
+            report.skipped,
+        );
+        assert_eq!(seen, (3, 3, 1, 0), "{name}");
+        let work = p.queue(&mut Report::default()).await.unwrap();
+        assert_eq!(work[0].attempts, 1, "{name}");
+    }
+}
+
+// Any other refresh failure still ends the transfer at once.
+#[tokio::test]
+async fn a_refresh_that_fails_otherwise_still_stops_the_retry_pass() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let p = pass(&db, &cfg);
+    let source = Unrefreshed {
+        refresh: Refresh::Fails(|| Error::Invalid("protocol")),
+        saves: AtomicUsize::new(0),
+        lookups: AtomicUsize::new(0),
+    };
+    let _ = p.drain(&source, 1).await;
     assert_eq!(source.saves.load(Ordering::Relaxed), 1);
 }
 

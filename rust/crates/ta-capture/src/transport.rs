@@ -397,7 +397,7 @@ pub(crate) async fn transfer(
 /// (telegram_backup.py:4913). Any other failure ends the transfer. A
 /// protocol failure is not in that list: Telethon raises it as
 /// TypeNotFoundError, InvalidBufferError or SecurityError.
-fn passing(error: &Error) -> bool {
+pub fn passing(error: &Error) -> bool {
     matches!(
         error,
         Error::Rpc { .. } | Error::Flood { .. } | Error::Disconnected | Error::File(_)
