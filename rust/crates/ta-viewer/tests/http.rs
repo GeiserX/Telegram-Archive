@@ -123,7 +123,14 @@ async fn repository_assets_are_served_verbatim() {
                 dirs.push(path);
                 continue;
             }
-            let uri = format!("/{}", path.strip_prefix(WEB).unwrap().display());
+            // A URL takes `/` between parts, also on Windows.
+            let segments: Vec<_> = path
+                .strip_prefix(WEB)
+                .unwrap()
+                .iter()
+                .map(|part| part.to_str().unwrap())
+                .collect();
+            let uri = format!("/{}", segments.join("/"));
             let (parts, body) = request(&app, "GET", &uri, &[]).await;
             assert_eq!(parts.status, 200, "{uri}");
             assert_eq!(parts.headers["content-length"], body.len().to_string());

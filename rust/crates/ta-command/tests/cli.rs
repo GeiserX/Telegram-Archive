@@ -544,6 +544,20 @@ fn a_short_flag_cluster_reads_on_like_argparse() {
     }
 }
 
+/// A data directory as the launcher sets it: canonical, and on Windows in the
+/// plain form 9.14.2's `Path.resolve()` gives, without the `\\?\` prefix.
+fn resolved(dir: &Path) -> PathBuf {
+    let canonical = dir.canonicalize().unwrap();
+    let path = canonical.to_str().unwrap();
+    if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    match path.strip_prefix(r"\\?\") {
+        Some(plain) => PathBuf::from(plain),
+        None => canonical,
+    }
+}
+
 #[test]
 fn implicit_migration_requires_an_explicit_launcher_setting() {
     let unmigrated =
@@ -567,10 +581,11 @@ fn implicit_migration_requires_an_explicit_launcher_setting() {
     container.env = container.env.with_dotenv_from(f.root.path());
     let dir = container.root.path().join("chosen");
     container.expect(BIN, &["--data", dir.to_str().unwrap(), "fill-gaps"], 0);
-    let db = dir.canonicalize().unwrap().join("backups/custom.db");
+    // The dotenv value joins with `/`, so the data directory must be plain.
+    let db = format!("{}/custom.db", resolved(&dir).join("backups").display());
     assert_eq!(
         container.handler.calls[0],
-        format!("migrate {}", db.display())
+        format!("migrate {db}")
     );
     assert!(container.handler.calls[1].starts_with("gaps "));
 }
