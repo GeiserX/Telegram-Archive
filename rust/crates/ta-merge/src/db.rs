@@ -54,7 +54,9 @@ impl Location {
                 let options =
                     ta_db::postgres_options(&format!("postgresql://{rest}")).map_err(|error| {
                         match error {
-                            ta_db::Error::InvalidSsl => refused(error.to_string()),
+                            ta_db::Error::InvalidSsl | ta_db::Error::AmbiguousUrl => {
+                                refused(error.to_string())
+                            }
                             _ => MergeError::Database,
                         }
                     })?;

@@ -24,7 +24,7 @@ pub fn postgres_options(url: &str) -> Result<PgConnectOptions> {
     ) {
         return Err(Error::InvalidUrl);
     }
-    let rest = &recognized_query(rest)?;
+    let rest = &recognized_query(&encoded_userinfo(rest)?)?;
     // The URL crate rejects userinfo without a hostname. SQLAlchemy allows
     // this for Unix sockets. Only fill that syntactic gap if SQLx really
     // selected a socket, so a bad path cannot silently fall back to TCP.
@@ -40,6 +40,87 @@ pub fn postgres_options(url: &str) -> Result<PgConnectOptions> {
         return Ok(opts);
     }
     PgConnectOptions::from_str(&format!("postgresql://{rest}")).map_err(|_| Error::InvalidUrl)
+}
+
+/// Split the userinfo the way 9.x did, through SQLAlchemy 2.0's `make_url`
+/// (engine/url.py `_parse_url`). Its pattern starts with
+/// `(?:(?P<username>[^:/]*)(?::(?P<password>[^@]*))?@)?`, so a password may
+/// hold a raw `?`, `#` or `/` and ends at the first `@`. With no password,
+/// the user ends at the last `@` before the first `:` or `/`. Both are
+/// percent-decoded once, as `unquote` does, then encoded again, so SQLx reads
+/// the same user and password and an encoded value is not encoded twice.
+fn encoded_userinfo(rest: &str) -> Result<String> {
+    use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+    let end = rest.find([':', '/']).unwrap_or(rest.len());
+    let (user, password, host) = match rest[end..].strip_prefix(':') {
+        Some(after) if after.contains('@') => {
+            let (password, host) = after.split_once('@').unwrap_or_default();
+            // `host:5433?sslmode=require&application_name=a@b` reads both as
+            // a port and query, and as a password up to the `@`. Never guess
+            // the target: digits up to the first `/` or `?` of a password that
+            // holds a `?` are refused.
+            let head = &password[..password.find(['/', '?']).unwrap_or(password.len())];
+            if password.contains('?')
+                && !head.is_empty()
+                && head.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(Error::AmbiguousUrl);
+            }
+            (&rest[..end], Some(password), host)
+        }
+        _ => match rest[..end].rfind('@') {
+            Some(at) => (&rest[..at], None, &rest[at + 1..]),
+            None => return Ok(rest.to_owned()),
+        },
+    };
+    // `db.invalid?sslmode=require&application_name=a@other.example` reads
+    // both as a host and query, and as a user on another host. A raw `?` in
+    // the user is refused, with or without a password.
+    if user.contains('?') {
+        return Err(Error::AmbiguousUrl);
+    }
+    // `make_url` would read a later raw `@` as part of the host name, which
+    // no server has, so 9.x could not connect with such a URL either.
+    if host[..host.find(['/', '?']).unwrap_or(host.len())].contains('@') {
+        return Err(Error::InvalidUrl);
+    }
+    let encode = |raw: &str| {
+        let decoded = percent_decode_str(raw).decode_utf8_lossy();
+        utf8_percent_encode(&decoded, NON_ALPHANUMERIC).to_string()
+    };
+    let mut out = encode(user);
+    if let Some(password) = password {
+        out.push(':');
+        out.push_str(&encode(password));
+    }
+    out.push('@');
+    out.push_str(host);
+    Ok(out)
+}
+
+/// The query keys SQLx reads (sqlx-postgres 0.9 options/parse.rs).
+fn sqlx_option(key: &str) -> bool {
+    matches!(
+        key,
+        "sslmode"
+            | "ssl-mode"
+            | "sslrootcert"
+            | "ssl-root-cert"
+            | "ssl-ca"
+            | "sslcert"
+            | "ssl-cert"
+            | "sslkey"
+            | "ssl-key"
+            | "statement-cache-capacity"
+            | "host"
+            | "hostaddr"
+            | "port"
+            | "dbname"
+            | "user"
+            | "password"
+            | "application_name"
+            | "options"
+    ) || (key.starts_with("options[") && key.ends_with(']'))
 }
 
 /// asyncpg's `ssl` values (`SSLMode` in its connect_utils.py). 9.x passed
@@ -67,9 +148,9 @@ fn recognized_query(rest: &str) -> Result<String> {
     let Some((base, query)) = rest.split_once('?') else {
         return Ok(rest.to_owned());
     };
-    // SQLAlchemy ends the userinfo at the last `@` before the host, so a raw
-    // `?` in a password moves the rest of the password past this split. A key
-    // that starts before that `@` may be password text: never log it.
+    // A URL that ta-db could not read as SQLAlchemy does may still hold
+    // password text before its last `@`. A key that starts there may be
+    // password text: never log it.
     let userinfo = rest
         .rfind('@')
         .map_or(0, |at| at.saturating_sub(base.len() + 1));
@@ -99,27 +180,7 @@ fn recognized_query(rest: &str) -> Result<String> {
     };
     let mut kept = url::form_urlencoded::Serializer::new(String::new());
     for (key, value, private) in &pairs {
-        let known = matches!(
-            &**key,
-            "sslmode"
-                | "ssl-mode"
-                | "sslrootcert"
-                | "ssl-root-cert"
-                | "ssl-ca"
-                | "sslcert"
-                | "ssl-cert"
-                | "sslkey"
-                | "ssl-key"
-                | "statement-cache-capacity"
-                | "host"
-                | "hostaddr"
-                | "port"
-                | "dbname"
-                | "user"
-                | "password"
-                | "application_name"
-                | "options"
-        ) || (key.starts_with("options[") && key.ends_with(']'));
+        let known = sqlx_option(key);
         let replaced = ssl.is_some() && matches!(&**key, "sslmode" | "ssl-mode");
         if key == "ssl" || replaced {
             continue;
@@ -199,6 +260,165 @@ fn asyncpg_ssl_values_still_choose_the_tls_mode() {
             "{value:?}"
         );
     }
+}
+
+#[test]
+fn passwords_split_as_sqlalchemy_make_url_splits_them() {
+    let login = |url: &str| {
+        postgres_options(url).map(|opts| {
+            (
+                opts.get_username().to_owned(),
+                format!("{opts:?}"),
+                opts.get_host().to_owned(),
+                opts.get_port(),
+                opts.get_database().map(str::to_owned),
+            )
+        })
+    };
+    // make_url reads the password up to the first `@`, raw delimiters and all.
+    for (url, password) in [
+        (
+            "postgresql://user:prefix?secret@db.invalid/db",
+            "prefix?secret",
+        ),
+        ("postgresql://user:a#b/c?d@db.invalid/db", "a#b/c?d"),
+        ("postgresql://user:p%40ss@db.invalid/db", "p@ss"),
+        // Decoded once, as `unquote` does, never twice.
+        ("postgresql://user:p%3Fw%2525d@db.invalid/db", "p?w%25d"),
+    ] {
+        let (user, debug, host, port, db) = login(url).unwrap();
+        assert_eq!(
+            (&*user, &*host, port),
+            ("user", "db.invalid", 5432),
+            "{url}"
+        );
+        assert_eq!(db.as_deref(), Some("db"), "{url}");
+        assert!(
+            debug.contains(&format!("password: Some({password:?})")),
+            "{url}: {debug}"
+        );
+    }
+    let (.., db) = login("postgresql://user:a?b@db.invalid:5433/db?sslmode=disable").unwrap();
+    assert_eq!(db.as_deref(), Some("db"));
+    // With no password, the user ends at the last `@` before the host.
+    let (user, debug, host, port, _) = login("postgresql://us@er@db.invalid:5433/db").unwrap();
+    assert_eq!((&*user, &*host, port), ("us@er", "db.invalid", 5433));
+    assert!(debug.contains("password: None"), "{debug}");
+    for url in [
+        "postgresql://role@db.invalid/archive",
+        "postgresql://db.invalid:5433/archive",
+        "postgresql://role:pw@[::1]:5433/archive",
+        "postgresql://role@[::1]/archive",
+    ] {
+        assert!(login(url).is_ok(), "{url}");
+    }
+    // make_url would make `b@db.invalid` the host name, which 9.x could not
+    // reach either.
+    assert!(postgres_options("postgresql://user:a@b@db.invalid/db").is_err());
+}
+
+// A URL that reads both as `host:port?query` and as `user:password@host`
+// is refused, and never connects to a guessed target.
+#[cfg(test)]
+fn refused_as_ambiguous(url: &str) {
+    let error = postgres_options(url).unwrap_err();
+    assert!(matches!(error, Error::AmbiguousUrl), "{url}: {error}");
+    let text = error.to_string();
+    assert!(text.contains("%3F") && text.contains("%40"), "{text}");
+    assert!(
+        !text.contains("db.invalid") && !text.contains("a@b"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_port_followed_by_a_query_with_an_at_sign_is_refused() {
+    refused_as_ambiguous("postgresql://db.invalid:5433?sslmode=require&application_name=a@b");
+    refused_as_ambiguous("postgresql://db.invalid:5433/archive?ssl=require&application_name=a@b");
+}
+
+#[test]
+fn a_port_followed_by_any_query_with_an_at_sign_is_refused() {
+    refused_as_ambiguous(
+        "postgresql://db.invalid:5433?extra=x&sslmode=require&application_name=a@b",
+    );
+}
+
+#[test]
+fn a_numeric_password_with_a_question_mark_is_refused() {
+    refused_as_ambiguous("postgresql://user:1234?x@db.invalid/db");
+}
+
+// With a raw `?` before the `@`, a host and query also read as a user on
+// another host, with or without a password.
+#[test]
+fn a_query_read_as_a_user_name_is_refused() {
+    refused_as_ambiguous(
+        "postgresql://db.invalid?sslmode=require&application_name=a@other.example",
+    );
+}
+
+#[test]
+fn a_query_read_as_a_user_name_and_password_is_refused() {
+    refused_as_ambiguous("postgresql://db.invalid?application_name=a:b@other.example");
+}
+
+#[test]
+fn a_database_path_before_the_query_keeps_host_and_tls_mode() {
+    use sqlx::postgres::PgSslMode;
+    let opts = postgres_options(
+        "postgresql://db.invalid/archive?sslmode=require&application_name=a@other.example",
+    )
+    .unwrap();
+    assert_eq!(
+        (opts.get_host(), opts.get_database()),
+        ("db.invalid", Some("archive"))
+    );
+    assert!(matches!(opts.get_ssl_mode(), PgSslMode::Require));
+    assert_eq!(opts.get_application_name(), Some("a@other.example"));
+}
+
+#[test]
+fn a_login_with_a_port_and_a_query_keeps_host_and_tls_mode() {
+    use sqlx::postgres::PgSslMode;
+    let opts = postgres_options(
+        "postgresql://user:pw@db.invalid:5432?sslmode=require&application_name=a@b",
+    )
+    .unwrap();
+    assert_eq!(
+        (opts.get_username(), opts.get_host(), opts.get_port()),
+        ("user", "db.invalid", 5432)
+    );
+    assert!(matches!(opts.get_ssl_mode(), PgSslMode::Require));
+    assert_eq!(opts.get_application_name(), Some("a@b"));
+}
+
+#[test]
+fn a_password_holding_a_query_keeps_the_9x_split() {
+    let opts = postgres_options("postgresql://user:pw?sslmode=require@db.invalid/archive").unwrap();
+    assert_eq!(
+        (opts.get_username(), opts.get_host(), opts.get_database()),
+        ("user", "db.invalid", Some("archive"))
+    );
+    assert!(format!("{opts:?}").contains(r#"password: Some("pw?sslmode=require")"#));
+    // A port-like password with no `?` reads as no query, so it splits as 9.x did.
+    let opts = postgres_options("postgresql://user:1234/abc@db.invalid/db").unwrap();
+    assert!(format!("{opts:?}").contains(r#"password: Some("1234/abc")"#));
+}
+
+#[test]
+fn a_plain_url_keeps_its_port_and_tls_mode() {
+    use sqlx::postgres::PgSslMode;
+    let opts = postgres_options("postgresql://user:pw@db.invalid:5432/db?sslmode=require").unwrap();
+    assert_eq!((opts.get_host(), opts.get_port()), ("db.invalid", 5432));
+    assert!(matches!(opts.get_ssl_mode(), PgSslMode::Require));
+}
+
+#[test]
+fn a_question_mark_in_a_word_password_keeps_the_9x_split() {
+    let opts = postgres_options("postgresql://user:p?ss@db.invalid/db").unwrap();
+    assert_eq!(opts.get_host(), "db.invalid");
+    assert!(format!("{opts:?}").contains(r#"password: Some("p?ss")"#));
 }
 
 #[test]
@@ -828,8 +1048,7 @@ mod tests {
             "{:?}",
             RECORDS.lock().unwrap_or_else(|e| e.into_inner())
         );
-        // A raw `?` in a password puts the rest of it after the query split.
-        // The second URL still has a valid base, `archive:5432`.
+        // A raw `?` in a password is password text, never a query key.
         for prefix in ["prefix", "5432"] {
             let suffix = &format!("sfx{prefix}-{}", std::process::id());
             let _ = postgres_options(&format!(
@@ -838,6 +1057,23 @@ mod tests {
             assert!(
                 !seen(suffix),
                 "{prefix}: {:?}",
+                RECORDS.lock().unwrap_or_else(|e| e.into_inner())
+            );
+        }
+        // Userinfo that ta-db cannot read as SQLAlchemy does still keeps
+        // the text before its last `@` out of the log.
+        for (n, url) in [
+            "postgresql://user/name:prefix?{}@db.invalid/archive",
+            "postgresql://user:p@ss/word?{}@db.invalid/archive",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let secret = &format!("hidden{n}-{}", std::process::id());
+            let _ = postgres_options(&url.replace("{}", secret));
+            assert!(
+                !seen(secret),
+                "{url}: {:?}",
                 RECORDS.lock().unwrap_or_else(|e| e.into_inner())
             );
         }

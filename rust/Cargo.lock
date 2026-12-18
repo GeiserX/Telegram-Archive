@@ -4345,6 +4345,7 @@ dependencies = [
  "fs2",
  "getrandom 0.4.4",
  "log",
+ "percent-encoding",
  "serde_json",
  "sqlx",
  "ta-config",
