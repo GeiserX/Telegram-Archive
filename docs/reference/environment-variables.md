@@ -61,7 +61,7 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `FLOOD_WAIT_LOG_THRESHOLD` | `10` | backup |  | <span id="flood_wait_log_threshold"></span>While fetching history, a first flood wait shorter than this many seconds is not logged. |
 | `FOLLOW_CHAT_MIGRATIONS` | `false` | backup |  | <span id="follow_chat_migrations"></span>When a tracked group becomes a supergroup, archive the supergroup too. |
 | `GAP_THRESHOLD` | `50` | backup |  | <span id="gap_threshold"></span>A gap is a jump between stored message ids larger than this. |
-| `GLOBAL_EXCLUDE_CHAT_IDS` | empty | backup | list, `_FILE` | <span id="global_exclude_chat_ids"></span><span id="exclude_chat_ids"></span>Never archive these chats. Checked before every other rule. |
+| `GLOBAL_EXCLUDE_CHAT_IDS` | empty | backup | list, `_FILE` | <span id="global_exclude_chat_ids"></span><span id="exclude_chat_ids"></span>Never archive these chats. Checked before every other rule, except that CHAT_IDS alone decides when it is set. |
 | `GLOBAL_INCLUDE_CHAT_IDS` | empty | backup | list, `_FILE` | <span id="global_include_chat_ids"></span><span id="include_chat_ids"></span>When set, archive only these chats of any type, plus the members of GLOBAL_INCLUDE_FOLDER_IDS. |
 | `GLOBAL_INCLUDE_FOLDER_IDS` | empty | backup | list, `_FILE` | <span id="global_include_folder_ids"></span><span id="include_folder_ids"></span>Telegram folders whose chats are included as GLOBAL_INCLUDE_CHAT_IDS chats are. |
 | `GROUPS_EXCLUDE_CHAT_IDS` | empty | backup | list, `_FILE` | <span id="groups_exclude_chat_ids"></span>Exclude list for groups and supergroups. |
@@ -93,8 +93,8 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `MEDIA_OPEN_CMD` | empty | viewer |  | <span id="media_open_cmd"></span>Shell command behind the master-only Open button. Empty hides the button. |
 | `MEDIA_OPEN_PATH_CMD` | empty | viewer |  | <span id="media_open_path_cmd"></span>Shell command behind the master-only Show in folder button. Empty hides the button. |
 | `MEDIA_PATH` | unset | backup |  | <span id="media_path"></span>Media folder for the media path repair command. Prefer its flag. Unset means BACKUP_PATH/media. |
-| `MEDIA_REFRESH_MAX_ATTEMPTS` | `3` | backup |  | <span id="media_refresh_max_attempts"></span>Accepted for 9.x compatibility. 10.0 ignores it and makes up to 3 download attempts per file within one run. |
-| `MEDIA_REFRESH_TIMEOUT_SECONDS` | `120` | backup |  | <span id="media_refresh_timeout_seconds"></span>Accepted for 9.x compatibility. 10.0 ignores it. |
+| `MEDIA_REFRESH_MAX_ATTEMPTS` | `3` | backup |  | <span id="media_refresh_max_attempts"></span>Attempts per file within one run, the first included. |
+| `MEDIA_REFRESH_TIMEOUT_SECONDS` | `120` | backup |  | <span id="media_refresh_timeout_seconds"></span>Time limit for re-fetching one message to refresh its file reference. |
 | `OIDC_ADMIN_USERS` | empty | viewer | list | <span id="oidc_admin_users"></span>Claim values that get the master role. |
 | `OIDC_CLIENT_ID` | empty | viewer |  | <span id="oidc_client_id"></span>Client id registered for the viewer at the provider. |
 | `OIDC_CLIENT_SECRET` | empty | viewer | secret, `_FILE` | <span id="oidc_client_secret"></span>OIDC client secret. |

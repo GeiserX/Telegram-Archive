@@ -109,7 +109,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "CHECKPOINT_INTERVAL",
         Some("1"),
-        "Save a chat's progress every N batches.",
+        "Accepted for 9.x compatibility. 10.0 ignores it and saves a chat's progress after every batch.",
     )
     .backup(),
     row(
