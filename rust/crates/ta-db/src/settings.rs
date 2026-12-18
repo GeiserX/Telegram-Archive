@@ -59,7 +59,7 @@ pub(crate) fn archive_url(file: &Path, get: impl Fn(&str) -> Option<String>) -> 
 /// literal: `a%20b.db` is a file with `%20` in its name. SQLx percent-decodes
 /// the filename, so `%` is escaped and the same file opens. Refusing it would
 /// break an archive that works under 9.x. The query and other URLs are kept.
-fn literal_sqlite_name(url: String) -> String {
+pub fn literal_sqlite_name(url: String) -> String {
     let Some((scheme, rest)) = url.split_once(':') else {
         return url;
     };

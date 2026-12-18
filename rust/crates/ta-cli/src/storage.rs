@@ -14,8 +14,9 @@ pub enum Target {
 impl Target {
     pub fn resolve(env: &Environment) -> HandlerResult<Self> {
         let value = |key| env.get(key).filter(|s| !s.is_empty());
+        // The same file the viewer and 9.x open: a SQLite filename stays literal.
         if let Some(url) = value("DATABASE_URL") {
-            return Ok(Self::Url(url.into()));
+            return Ok(Self::Url(ta_db::literal_sqlite_name(url.into())));
         }
         if matches!(
             env.get("DB_TYPE")
@@ -153,12 +154,32 @@ pub(crate) use rows;
 mod tests {
     use super::*;
 
+    /// 9.x read DATABASE_URL with SQLAlchemy, which keeps `%20` in a SQLite
+    /// filename. The viewer does the same, so every command opens that file.
     #[test]
     fn merge_preserves_sqlite_filename_and_rejects_read_only_target() {
-        let target = Target::Url("sqlite+aiosqlite:///test%20archive.db?mode=rw".into());
+        let env = Environment::from_map([(
+            "DATABASE_URL",
+            "sqlite+aiosqlite:///test%20archive.db?mode=rw",
+        )]);
         assert_eq!(
-            PathBuf::from(target.merge_location().unwrap()),
-            std::path::absolute("test archive.db").unwrap()
+            PathBuf::from(Target::resolve(&env).unwrap().merge_location().unwrap()),
+            std::path::absolute("test%20archive.db").unwrap()
+        );
+        let url = Target::resolve(&env).unwrap().database_url().unwrap();
+        let opts = url
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim_start_matches("///")
+            .split_once('?')
+            .unwrap()
+            .0
+            .parse::<sqlx::sqlite::SqliteConnectOptions>()
+            .unwrap();
+        assert_eq!(
+            opts.get_filename(),
+            std::path::Path::new("test%20archive.db")
         );
         assert!(
             Target::Url("sqlite:///archive.db?mode=ro".into())
