@@ -146,8 +146,13 @@ impl Loaded {
     }
     /// For `config check` only. 9.x parses SCHEDULE only in the scheduler and
     /// in status, so other commands start with an invalid value.
+    /// It reads the resolved value, so an invalid account does not hide it.
     pub fn schedule_error(&self) -> Option<String> {
-        let schedule = &self.config()?.listener.schedule;
+        let schedule = self
+            .report
+            .values
+            .get("SCHEDULE")
+            .filter(|v| !v.is_empty())?;
         crate::cron::Fields::parse(schedule)
             .err()
             .map(|e| format!("SCHEDULE: {e}."))

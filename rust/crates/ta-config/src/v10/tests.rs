@@ -468,6 +468,16 @@ fn a_schedule_the_scheduler_rejects_fails_the_check() {
             "{schedule:?}"
         );
     }
+    // An invalid account must not hide the schedule error from the check.
+    let loaded = read(
+        Role::Backup,
+        &[("SCHEDULE", "not-a-cron"), ("TG_ACCOUNT_1_LABEL", "only")],
+    );
+    assert!(loaded.config().is_none());
+    assert_eq!(
+        loaded.schedule_error().as_deref(),
+        Some("SCHEDULE: Wrong number of fields; got 1, expected 5.")
+    );
     // An unset value uses the default, and a valid one keeps its weekday hint.
     let loaded = read(Role::Backup, &[("SCHEDULE", "")]);
     assert_eq!(loaded.schedule_error(), None);
