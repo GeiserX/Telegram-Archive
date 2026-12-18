@@ -3058,6 +3058,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
 
 [[package]]
+name = "qrcode"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3307,6 +3313,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpassword"
+version = "7.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa2c5d9304b618df61ff17f3d3485c6e1854a3d94902a49abbb8d43dfbe0464"
+dependencies = [
+ "libc",
+ "rtoolbox",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rsa"
 version = "0.9.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3345,6 +3362,16 @@ dependencies = [
  "signature 3.0.0",
  "spki 0.8.1",
  "zeroize",
+]
+
+[[package]]
+name = "rtoolbox"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a1efe12a1469752d0e6ff5ebec0b6ef4924cc5c4c71046b0ec730040535819d"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4233,6 +4260,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "ta-cli"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "futures-util",
+ "hex",
+ "jiff 1.1.1",
+ "qrcode",
+ "rpassword",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "ta-assets",
+ "ta-backup",
+ "ta-capture",
+ "ta-command",
+ "ta-config",
+ "ta-db",
+ "ta-export",
+ "ta-import",
+ "ta-import-store",
+ "ta-jobs",
+ "ta-listener",
+ "ta-media",
+ "ta-media-db",
+ "ta-merge",
+ "ta-messages",
+ "ta-notify",
+ "ta-reconcile",
+ "ta-say",
+ "ta-schedule",
+ "ta-telegram",
+ "ta-thumbnails",
+ "ta-viewer",
+ "ta-viewer-stats",
+ "tempfile",
+ "tokio",
+ "url",
+ "wiremock",
+ "zip",
+]
+
+[[package]]
 name = "ta-clock"
 version = "0.1.0"
 dependencies = [
@@ -4249,6 +4320,7 @@ dependencies = [
  "regex",
  "ta-config",
  "ta-messages",
+ "ta-say",
  "tempfile",
  "time",
 ]
@@ -4530,6 +4602,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ta-say"
+version = "0.1.0"
+
+[[package]]
 name = "ta-schedule"
 version = "0.1.0"
 dependencies = [
@@ -4581,6 +4657,7 @@ dependencies = [
  "sha2 0.11.3",
  "sqlx",
  "ta-config",
+ "ta-say",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

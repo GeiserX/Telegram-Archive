@@ -7,18 +7,19 @@
 //! running 9.x. Neither is copied. The native store is built in that staging
 //! directory and renamed into place once complete, so a crash leaves either
 //! no store or a whole one. Rolling back to 9.x keeps using the old file.
-use crate::{Error, Result, store};
+use crate::{Error, Result, store, store::locking_unsupported};
 use grammers_session::{
     Session,
     types::{ChannelState, DcOption, PeerAuth, PeerId, PeerInfo, UpdatesState},
 };
 use sqlx::{ConnectOptions, Connection, Row, SqliteConnection, sqlite::SqliteConnectOptions};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::OsString,
     fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
     path::{Path, PathBuf},
+    sync::{Arc, Weak},
 };
 use zeroize::Zeroizing;
 
@@ -94,6 +95,27 @@ pub fn telethon_files(session_path: &Path) -> [PathBuf; 3] {
 /// or there is nothing to import, and `Error::Unauthorized` when every
 /// Telethon file there is logged out. Safe to call on every start.
 pub async fn import_if_missing(session_path: &Path) -> Result<Option<Imported>> {
+    match stage_if_missing(session_path, std::future::pending()).await? {
+        None => Ok(None),
+        Some(staged) => match staged.publish() {
+            Ok(imported) => Ok(Some(imported)),
+            // Another process finished the same import first.
+            Err(Error::File(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(e),
+        },
+    }
+}
+
+/// [`import_if_missing`] up to, but not including, the publish: the store is
+/// built in its private staging directory and nothing exists at its path
+/// yet. The import and session locks stay held until the returned
+/// [`Staged`] is published or dropped; a drop deletes the staged store.
+/// `stop` ends only the wait for another import of the same session folder,
+/// with `Error::Cancelled`.
+pub(crate) async fn stage_if_missing(
+    session_path: &Path,
+    stop: impl Future<Output = ()>,
+) -> Result<Option<Staged>> {
     let store_dir = &store_dir(session_path);
     if exists(store_dir)? {
         return Ok(None);
@@ -115,7 +137,12 @@ pub async fn import_if_missing(session_path: &Path) -> Result<Option<Imported>> 
     // One lock for every candidate, taken before any is chosen and held
     // until the store is published or the import gives up: no 9.x can start
     // between the live file and its backups.
-    let _one = IMPORTS.lock().await;
+    let folder = lock_folder(&files[0])?;
+    let one = tokio::select! {
+        biased;
+        one = import_lock(folder) => one,
+        () = stop => return Err(Error::Cancelled),
+    };
     let live = session_lock(&files[0])?;
     let (mut damaged, mut keyless) = (None, false);
     for source in &files {
@@ -126,8 +153,15 @@ pub async fn import_if_missing(session_path: &Path) -> Result<Option<Imported>> 
         tests::BEFORE_CANDIDATE.with(|hook| hook.borrow().as_ref().map(|f| f(&files[0])));
         // 9.x only ever opens the live file, so it stays watched while a
         // backup is imported.
-        match import_watching(source, store_dir, &live).await {
-            Ok(imported) => return Ok(Some(imported)),
+        match stage_watching(source, store_dir, &live).await {
+            Ok(stage) => {
+                return Ok(Some(Staged {
+                    stage,
+                    store_dir: store_dir.clone(),
+                    live,
+                    _one: one,
+                }));
+            }
             // Signs of a running 9.x are not damage: stop, never fall back
             // to an older backup while 9.x may still be running.
             Err(e) if busy(&e) => return Err(e),
@@ -177,9 +211,55 @@ fn busy(e: &Error) -> bool {
 /// folder of its session for as long as it runs.
 const LOCK_FILE: &str = ".tg-archive.lock";
 
-/// One import at a time in this process: a second handle on the same lock
-/// file would find it held and refuse as if 9.x were running.
-static IMPORTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// One import at a time per folder 9.x locks, in this process: a second
+/// handle on the same lock file would find it held and refuse as if 9.x were
+/// running. Sessions in other folders import side by side, so a slow identity
+/// check of one account never holds up another.
+static IMPORTS: std::sync::Mutex<BTreeMap<PathBuf, Weak<tokio::sync::Mutex<()>>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// The folder whose `.tg-archive.lock` 9.x takes for `session`.
+fn lock_folder(session: &Path) -> Result<PathBuf> {
+    let real = resolve_live(session)?;
+    Ok(real.parent().unwrap_or(&real).to_owned())
+}
+
+async fn import_lock(folder: PathBuf) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut locks = IMPORTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        match locks.get(&folder).and_then(Weak::upgrade) {
+            Some(lock) => lock,
+            None => {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(folder, Arc::downgrade(&lock));
+                lock
+            }
+        }
+    };
+    match lock.clone().try_lock_owned() {
+        Ok(one) => one,
+        Err(_) => {
+            #[cfg(test)]
+            LOCK_WAIT.with(|wait| {
+                if let Some(wait) = wait.borrow().as_ref() {
+                    wait.notify_one();
+                }
+            });
+            lock.lock_owned().await
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Notified when a start begins to wait for an import lock another
+    /// start holds.
+    pub(crate) static LOCK_WAIT: std::cell::RefCell<Option<std::sync::Arc<tokio::sync::Notify>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// The account's live Telethon file while the import holds its lock.
 struct Live {
@@ -240,7 +320,7 @@ fn session_lock(session: &Path) -> Result<Live> {
         Ok(()) => Some(file),
         Err(fs::TryLockError::WouldBlock) => return Err(Error::Invalid(LOCK_HELD)),
         Err(fs::TryLockError::Error(e)) if locking_unsupported(&e) => {
-            eprintln!(
+            ta_say::err!(
                 "The session folder cannot lock files, so only best-effort checks can tell whether 9.x is running. Make sure 9.x is stopped."
             );
             None
@@ -259,28 +339,6 @@ fn session_lock(session: &Path) -> Result<Live> {
     })
 }
 
-/// The errors 9.x also treats as "this file system cannot lock": then it runs
-/// without the lock. Any other error refuses.
-fn locking_unsupported(e: &std::io::Error) -> bool {
-    let Some(code) = e.raw_os_error() else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        [libc::ENOLCK, libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS].contains(&code)
-    }
-    // ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED.
-    #[cfg(windows)]
-    {
-        code == 1 || code == 50
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = code;
-        false
-    }
-}
-
 /// Build a new native store for the configured `session_path` (at
 /// [`store_dir`]) from the Telethon file `source`, which may sit anywhere.
 /// The lock and the `-wal` check cover the account's live Telethon file as
@@ -295,14 +353,55 @@ pub async fn import(source: &Path, session_path: &Path) -> Result<Imported> {
     if exists(store_dir)? {
         return Err(already_exists());
     }
-    let _one = IMPORTS.lock().await;
-    let live = session_lock(&telethon_files(session_path)[0])?;
+    let session = &telethon_files(session_path)[0];
+    let _one = import_lock(lock_folder(session)?).await;
+    let live = session_lock(session)?;
     import_watching(source, store_dir, &live).await
 }
 
 /// Build the store from `source`, also watching `live`, the file 9.x would
 /// open. `live` holds the session lock until this returns.
 async fn import_watching(source: &Path, store_dir: &Path, live: &Live) -> Result<Imported> {
+    let stage = stage_watching(source, store_dir, live).await?;
+    stage.publish(store_dir, live)
+}
+
+/// A store built in private staging, not yet at its path.
+struct Stage {
+    holder: tempfile::TempDir,
+    parent: PathBuf,
+    /// For the test hook before the publish.
+    #[cfg(test)]
+    source: PathBuf,
+    watched: Watched,
+    copied: Stamps,
+    imported: Imported,
+}
+
+/// A staged import that still holds the import and session locks. Publish it
+/// once its login is verified; drop it to delete the staged store.
+pub(crate) struct Staged {
+    stage: Stage,
+    store_dir: PathBuf,
+    live: Live,
+    _one: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Staged {
+    /// The staged store, to open and check before it is published.
+    pub(crate) fn path(&self) -> PathBuf {
+        self.stage.holder.path().join("store")
+    }
+
+    /// Rename the staged store into place. Refuses with
+    /// `ErrorKind::AlreadyExists` when another start published first.
+    pub(crate) fn publish(self) -> Result<Imported> {
+        self.stage.publish(&self.store_dir, &self.live)
+    }
+}
+
+/// Build the store from `source` in private staging, also watching `live`.
+async fn stage_watching(source: &Path, store_dir: &Path, live: &Live) -> Result<Stage> {
     if exists(store_dir)? {
         return Err(already_exists());
     }
@@ -313,33 +412,46 @@ async fn import_watching(source: &Path, store_dir: &Path, live: &Live) -> Result
     // Private staging on the same file system, so the final rename is atomic
     // and the copied key never lands in a shared temporary directory.
     let holder = staging(&parent)?;
-    let source = &real_path(source);
-    let watched = Watched::new(source, &live.real);
-    let (session, copied) = read(source, &watched, holder.path()).await?;
+    let source = real_path(source);
+    let watched = Watched::new(&source, &live.real);
+    let (session, copied) = read(&source, &watched, holder.path()).await?;
     // The live file must still be as the lock found it. A change means a
     // 9.x older than the lock wrote or restored it; a 9.x that takes the
     // lock cannot. The live file is the last watched path.
     if copied.last() != Some(&live.seen) {
         return Err(Error::Invalid(CHANGED));
     }
-    let staged = holder.path().join("store");
-    let imported = write(&session, &staged).await?;
-    #[cfg(test)]
-    tests::BEFORE_PUBLISH.with(|hook| hook.borrow().as_ref().map(|f| f(source)));
-    // 9.x resolves the folder it locks once, when it starts. If the live
-    // path now resolves elsewhere, a 9.x starting now locks another folder.
-    if resolve_live(&live.given)? != live.real {
-        return Err(Error::Invalid(CHANGED));
+    let imported = write(&session, &holder.path().join("store")).await?;
+    Ok(Stage {
+        holder,
+        parent,
+        #[cfg(test)]
+        source,
+        watched,
+        copied,
+        imported,
+    })
+}
+
+impl Stage {
+    fn publish(self, store_dir: &Path, live: &Live) -> Result<Imported> {
+        #[cfg(test)]
+        tests::BEFORE_PUBLISH.with(|hook| hook.borrow().as_ref().map(|f| f(&self.source)));
+        // 9.x resolves the folder it locks once, when it starts. If the live
+        // path now resolves elsewhere, a 9.x starting now locks another folder.
+        if resolve_live(&live.given)? != live.real {
+            return Err(Error::Invalid(CHANGED));
+        }
+        // A last look before the rename, for a 9.x that started meanwhile.
+        // Metadata cannot prove that no process holds the file: this narrows
+        // the window, it does not close it.
+        self.watched.no_wal()?;
+        if self.watched.stamps()? != self.copied {
+            return Err(Error::Invalid(CHANGED));
+        }
+        publish(&self.holder.path().join("store"), store_dir, &self.parent)?;
+        Ok(self.imported)
     }
-    // A last look before the rename, for a 9.x that started meanwhile.
-    // Metadata cannot prove that no process holds the file: this narrows
-    // the window, it does not close it.
-    watched.no_wal()?;
-    if watched.stamps()? != copied {
-        return Err(Error::Invalid(CHANGED));
-    }
-    publish(&staged, store_dir, &parent)?;
-    Ok(imported)
 }
 
 fn staging(parent: &Path) -> Result<tempfile::TempDir> {
@@ -351,20 +463,6 @@ fn staging(parent: &Path) -> Result<tempfile::TempDir> {
         builder.permissions(fs::Permissions::from_mode(0o700));
     }
     Ok(builder.tempdir_in(parent)?)
-}
-
-/// Move a store this process holds open out of its path, into a private
-/// directory beside it that is deleted on drop. Call it while the store's
-/// lock is still held, so no other start can open the store by its path
-/// before the deletion. On error nothing moves.
-pub(crate) fn discard(store_dir: &Path) -> Result<tempfile::TempDir> {
-    let parent = match store_dir.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let holder = staging(parent)?;
-    fs::rename(store_dir, holder.path().join("store"))?;
-    Ok(holder)
 }
 
 fn exists(path: &Path) -> Result<bool> {
@@ -775,12 +873,20 @@ fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
             result => return result.map_err(Into::into),
         }
     }
-    // Only where the flag is missing: a directory created between this
-    // check and the rename can still be replaced.
+    // Where the flag is missing. On Unix an empty directory created between
+    // this check and the rename can still be replaced. Windows never renames a
+    // directory over an existing one, so there the rename itself refuses and
+    // the check after it only gives that error its kind.
     match to.symlink_metadata() {
         Ok(_) => return Err(std::io::ErrorKind::AlreadyExists.into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    fs::rename(from, to)
+    fs::rename(from, to).map_err(|e| {
+        if cfg!(windows) && to.symlink_metadata().is_ok() {
+            std::io::ErrorKind::AlreadyExists.into()
+        } else {
+            e
+        }
+    })
 }

@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+use std::fs;
+use ta_config::Config;
+use ta_telegram::tl::{Deserializable, Serializable};
+use tempfile::TempDir;
+
+pub(super) async fn fixture() -> (TempDir, Database) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    sql(&db,"UPDATE accounts SET telegram_user_id=22 WHERE id=1;
+        INSERT INTO accounts(id,telegram_user_id) VALUES(2,11);
+        INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES
+          (1,7,'a','private',0),(1,8,'b','private',0),(2,7,'c','private',0);
+        INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned) VALUES
+          (1,7,1,CURRENT_TIMESTAMP,0,0),(1,8,1,CURRENT_TIMESTAMP,0,0),(2,7,1,CURRENT_TIMESTAMP,0,0);
+        INSERT INTO media(account_id,chat_id,message_id,id,type,file_name,file_path,file_size,downloaded,telegram_file_id) VALUES
+          (1,7,1,'v','video','video','7/video',3,1,'41'),
+          (1,8,1,'w','video','other','8/other',3,1,'41'),
+          (2,7,1,'v','video','video','7/video',3,1,'41');").await;
+    (dir, db)
+}
+
+pub(super) async fn sql(db: &Database, statement: &'static str) {
+    let Database::Sqlite(pool) = db else {
+        unreachable!()
+    };
+    sqlx::raw_sql(statement).execute(pool).await.unwrap();
+}
+
+pub(super) fn message(id: i32) -> t::Message {
+    let mut bytes = vec![0; 8];
+    bytes.extend(id.to_bytes());
+    bytes.extend(e::Peer::from(PeerId::user(7).unwrap()).to_bytes());
+    bytes.extend(51_i32.to_bytes());
+    bytes.extend(String::new().to_bytes());
+    t::Message::from_bytes(&bytes).unwrap()
+}
+
+struct Videos;
+impl Source for Videos {
+    async fn lookup(&self, chat: i64, ids: &[i32]) -> ta_telegram::Result<Replies> {
+        assert_eq!(chat, 7);
+        assert!(!ids.is_empty() && ids.len() <= 100);
+        let mut result = Replies::new();
+        for &id in ids {
+            let mut msg = message(id);
+            let mut video = t::DocumentAttributeVideo::from_bytes(&[0; 20]).unwrap();
+            video.round_message = id != 2;
+            video.w = 320;
+            video.h = 320;
+            let doc = t::Document {
+                id: 41,
+                access_hash: 0,
+                file_reference: vec![],
+                date: 1,
+                mime_type: "video/mp4".into(),
+                size: 3,
+                thumbs: None,
+                video_thumbs: None,
+                dc_id: 1,
+                attributes: vec![video.into()],
+            };
+            let mut media = t::MessageMediaDocument::from_bytes(&[0; 4]).unwrap();
+            media.document = Some(doc.into());
+            msg.media = Some(media.into());
+            result.insert(id, Some(msg));
+        }
+        Ok(result)
+    }
+}
+
+#[tokio::test]
+async fn rounds_page_without_rekeying_and_preserve_changed_attachments() {
+    let (_dir, db) = fixture().await;
+    sql(
+        &db,
+        "WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<101)
+        INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned)
+        SELECT 1,7,i,CURRENT_TIMESTAMP,0,0 FROM n;
+        INSERT INTO media(chat_id,message_id,id,type,downloaded,telegram_file_id)
+        SELECT 7,id,'v'||id,'video',0,CASE WHEN id=3 THEN '42' ELSE '41' END
+        FROM messages WHERE chat_id=7 AND account_id=1 AND id>1;",
+    )
+    .await;
+    assert_eq!(owner(&db, 11).await.unwrap(), Some(2));
+    let mut dry = RoundReport::default();
+    rounds(&db, &Videos, 1, Some(7), true, &mut dry)
+        .await
+        .unwrap();
+    assert_eq!((dry.chats, dry.found, dry.changed), (1, 100, 0));
+    let mut apply = RoundReport::default();
+    rounds(&db, &Videos, 1, Some(7), false, &mut apply)
+        .await
+        .unwrap();
+    assert_eq!((apply.chats, apply.found, apply.changed), (1, 100, 99));
+    let untouched: Vec<(i32, i64, i64)> = rows!(&db, fetch_all,
+        "SELECT account_id,chat_id,message_id FROM media WHERE type='video' ORDER BY account_id,chat_id,message_id").unwrap();
+    assert_eq!(untouched, [(1, 7, 2), (1, 7, 3), (1, 8, 1), (2, 7, 1)]);
+    let preserved: (String, String, i32) = rows!(
+        &db,
+        fetch_one,
+        "SELECT file_path,file_name,downloaded FROM media WHERE id='v' AND account_id=1"
+    )
+    .unwrap();
+    assert_eq!(preserved, ("7/video".into(), "video".into(), 1));
+}
+
+#[tokio::test]
+async fn cleanup_is_opt_in_and_account_scoped() {
+    let (dir, db) = fixture().await;
+    fs::create_dir_all(dir.path().join("media/7")).unwrap();
+    fs::write(dir.path().join("media/7/video"), b"abc").unwrap();
+    for (enabled, expected) in [("false", 3), ("true", 2)] {
+        let cfg = Config::from_map([
+            ("BACKUP_PATH", dir.path().to_str().unwrap()),
+            ("SKIP_MEDIA_CHAT_IDS", "7"),
+            ("SKIP_MEDIA_DELETE_EXISTING", enabled),
+        ])
+        .unwrap();
+        let report = ta_capture::Report {
+            account_id: 1,
+            completed: vec![7],
+            ..Default::default()
+        };
+        let scope = cfg.for_account(1).unwrap();
+        cleanup(&db, &cfg, &report, &scope.skip_media_chat_ids)
+            .await
+            .unwrap();
+        let (count,): (i64,) = rows!(&db, fetch_one, "SELECT count(*) FROM media").unwrap();
+        assert_eq!(count, expected);
+    }
+    let left: Vec<(i32, i64)> = rows!(
+        &db,
+        fetch_all,
+        "SELECT account_id,chat_id FROM media ORDER BY account_id"
+    )
+    .unwrap();
+    assert_eq!(left, [(1, 8), (2, 7)]);
+    assert!(dir.path().join("media/7/video").is_file());
+}
+
+#[tokio::test]
+async fn emoji_rearm_is_limited_to_referenced_retryable_rows() {
+    let (_dir, db) = fixture().await;
+    sql(
+        &db,
+        r#"UPDATE messages SET raw_data='{"entities":[{"type":"custom_emoji","document_id":1}]}'
+        WHERE account_id=1 AND chat_id=7;
+        INSERT INTO reactions(account_id,chat_id,message_id,emoji,count) VALUES
+           (1,7,1,'custom_2',1),(1,8,1,'custom_3',1),(2,7,1,'custom_4',1),(1,7,1,'custom_0',1);
+        INSERT INTO message_versions(account_id,chat_id,message_id,date,change_hash,entities)
+           VALUES(1,7,1,CURRENT_TIMESTAMP,'old','[{"type":"custom_emoji","document_id":5}]');
+        INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,observed_at,source)
+           VALUES(1,7,1,'custom_6',1,CURRENT_TIMESTAMP,'test');
+        INSERT INTO custom_emoji(document_id,attempts,skip_reason) VALUES
+           (1,3,'failed'),(2,2,NULL),(5,0,'unsupported');"#,
+    )
+    .await;
+    let dry = emoji::prepare(&db, 1, Some(7), false).await.unwrap();
+    assert_eq!((dry.collected, dry.saved), (4, 3));
+    let (attempts,): (i32,) = rows!(
+        &db,
+        fetch_one,
+        "SELECT attempts FROM custom_emoji WHERE document_id=1"
+    )
+    .unwrap();
+    assert_eq!(attempts, 3);
+    emoji::prepare(&db, 1, Some(7), true).await.unwrap();
+    let rows: Vec<(i64, i32, Option<String>)> = rows!(
+        &db,
+        fetch_all,
+        "SELECT document_id,attempts,skip_reason FROM custom_emoji ORDER BY document_id"
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (1, 0, None),
+            (2, 2, None),
+            (5, 0, Some("unsupported".into())),
+            (6, 0, None)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn startup_leaves_empty_mount_alone_and_runs_both_passes_before_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = ta_command::Environment::from_map([("BACKUP_PATH", dir.path().to_str().unwrap())]);
+    let config = Config::from_map(env.values()).unwrap();
+    let root = &config.media_path;
+    fs::create_dir(root).unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    maintenance(Context {
+        config: &config,
+        env: &env,
+        out: &mut out,
+        err: &mut err,
+    })
+    .await
+    .unwrap();
+    assert!(ta_media::integrity::visible_media_root(root).is_none());
+    with_db(&env, async |db| {
+        db.migrate().await.unwrap();
+        sql(
+            db,
+            "INSERT INTO media(id,type,file_path,file_name,downloaded)
+            VALUES('sample','photo','7/example.jpg.21.4567','example.jpg',1)",
+        )
+        .await;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    fs::create_dir(root.join("_shared")).unwrap();
+    fs::create_dir(root.join("7")).unwrap();
+    fs::write(root.join("7/example.jpg.21.4567"), b"photo").unwrap();
+    fs::write(root.join("_shared/blob"), b"blob").unwrap();
+    for _ in 0..2 {
+        maintenance(Context {
+            config: &config,
+            env: &env,
+            out: &mut out,
+            err: &mut err,
+        })
+        .await
+        .unwrap();
+    }
+    assert!(err.is_empty());
+    assert!(root.join("_shared/.sharded").is_file());
+    assert!(root.join("_shared/.repaired-175-v2").is_file());
+    assert!(!root.join("_shared/blob").exists());
+    assert_eq!(fs::read(root.join("7/example.jpg")).unwrap(), b"photo");
+    let report = check(
+        Context {
+            config: &config,
+            env: &env,
+            out: &mut out,
+            err: &mut err,
+        },
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!report.failed(false));
+    assert!(!String::from_utf8(out).unwrap().contains("example.jpg"));
+}
+
+#[tokio::test]
+async fn skip_cleanup_preserves_media_outside_capture() {
+    let (dir, db) = fixture().await;
+    let cfg = Config::from_map([
+        ("BACKUP_PATH", dir.path().to_str().unwrap()),
+        ("CHAT_IDS", "7"),
+        ("SKIP_MEDIA_CHAT_IDS", "7,8"),
+        ("SKIP_MEDIA_DELETE_EXISTING", "true"),
+    ])
+    .unwrap();
+    let path = cfg.media_path.join("8/other");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"abc").unwrap();
+    sql(
+        &db,
+        "INSERT INTO media_versions(account_id,chat_id,message_id,media_id,downloaded,date,captured_at)
+         VALUES (1,8,1,'older',0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+         INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at)
+         VALUES (1,'w','queued',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);",
+    )
+    .await;
+    let scope = cfg.for_account(1).unwrap();
+    for completed in [vec![], vec![7]] {
+        let report = ta_capture::Report {
+            account_id: 1,
+            completed,
+            ..Default::default()
+        };
+        cleanup(&db, &cfg, &report, &scope.skip_media_chat_ids)
+            .await
+            .unwrap();
+    }
+    let kept: (i64, i64, i64) = rows!(
+        &db,
+        fetch_one,
+        "SELECT (SELECT count(*) FROM media WHERE account_id=1 AND chat_id=8),
+                (SELECT count(*) FROM media_versions),
+                (SELECT count(*) FROM media_transcripts)"
+    )
+    .unwrap();
+    assert_eq!(kept, (1, 1, 1));
+    assert_eq!(fs::read(path).unwrap(), b"abc");
+}
+
+/// As 9.14.2's run_reclassify_round_videos (telegram_backup.py:6393-6422)
+/// and run_backfill_details (:6466-6490): with several accounts, one account
+/// failing does not skip the others, the command fails only when every
+/// account failed, and each failed account is reported by its index. One
+/// account's failure still fails the command. Both commands walk their
+/// accounts through `turns`.
+#[tokio::test]
+async fn one_account_failing_does_not_skip_the_other_accounts() {
+    for (command, failure) in [
+        (
+            "reclassify-round-videos",
+            "Media database operation failed.",
+        ),
+        ("backfill-details", "Account shutdown failed."),
+    ] {
+        let mut ran = vec![];
+        let mut err = Vec::new();
+        let result = turns(
+            &[1, 2],
+            &mut err,
+            async |i: usize, _: &mut dyn std::io::Write| -> HandlerResult<Turn> {
+                ran.push(i);
+                if i == 1 {
+                    Err(Failure::failed(failure))
+                } else {
+                    Ok(Turn::Ran(true))
+                }
+            },
+        )
+        .await;
+        let text = String::from_utf8(err).unwrap();
+        assert!(result.is_ok(), "{command}: {text}");
+        assert_eq!(ran, [1, 2], "{command}");
+        assert!(
+            text.contains(&format!("Account 1: {failure}")),
+            "{command}: {text}"
+        );
+
+        let mut err = Vec::new();
+        let result = turns(
+            &[1, 2],
+            &mut err,
+            async |i: usize, _: &mut dyn std::io::Write| -> HandlerResult<Turn> {
+                if i == 1 {
+                    Ok(Turn::Unresumed)
+                } else {
+                    Err(Failure::failed(failure))
+                }
+            },
+        )
+        .await;
+        let text = String::from_utf8(err).unwrap();
+        assert!(result.is_err(), "{command}: {text}");
+        assert!(text.contains("Account 1: "), "{command}: {text}");
+        assert!(
+            text.contains(&format!("Account 2: {failure}")),
+            "{command}: {text}"
+        );
+
+        let mut err = Vec::new();
+        let result = turns(
+            &[1],
+            &mut err,
+            async |_: usize, _: &mut dyn std::io::Write| -> HandlerResult<Turn> {
+                Err(Failure::failed(failure))
+            },
+        )
+        .await;
+        assert!(result.is_err(), "{command}");
+    }
+}
+
+/// A flood wait stops the remaining accounts even when the shutdown after it
+/// failed, and the failed shutdown is still reported.
+#[test]
+fn a_flood_stops_the_accounts_even_when_shutdown_fails() {
+    let mut err = Vec::new();
+    let turn = settle(1, &mut err, false, Ok(true), true);
+    assert!(matches!(turn, Ok(Turn::Stop)));
+    let text = String::from_utf8(err).unwrap();
+    assert!(
+        text.contains("Account 1: Account shutdown failed."),
+        "{text}"
+    );
+    let mut err = Vec::new();
+    assert!(matches!(
+        settle(1, &mut err, false, Ok(true), false),
+        Err(Failure::Failed(_))
+    ));
+}

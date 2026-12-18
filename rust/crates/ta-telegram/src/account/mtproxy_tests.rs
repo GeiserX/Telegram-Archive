@@ -80,7 +80,7 @@ async fn account_pool_reconnects_through_mtproxy_and_never_dials_dc() {
     let options = Options::new(1)
         .with_proxy(cfg.telegram_proxy.as_ref().unwrap())
         .unwrap();
-    let account = Account::start(&dir, options, "123", false).await.unwrap();
+    let account = Account::start(&dir, &options, false).await.unwrap();
     assert!(account.validate_cdn_route(&Options::new(1)).is_err());
     let backup = account.backup().with_retry(Retry::ONCE);
     let mut previous = None;

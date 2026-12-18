@@ -47,9 +47,16 @@ jobs:
       - name: Compare independent Python viewers
         run: uv run --no-sync python -m rust.parity.viewer --self-check --inventory
       - name: Replay backup and listener traffic through the Rust writer
+        shell: bash
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked --bin rust-replay
-          uv run --no-sync python -m rust.parity.backup --candidate rust/target/debug/rust-replay --all --backend both --handoff
+          uv run --no-sync python -m rust.parity.backup --candidate rust/target/debug/rust-replay --all --backend both --handoff | tee "$RUNNER_TEMP/replay.log"
+          # Only a handoff replay prints these. Fail if a merge drops the flag.
+          for first in rust python; do
+            for backend in sqlite postgres; do
+              grep -Ex "Handoff starting with $first $backend replay, [0-9]+ checkpoints, 0 different, 0 skipped" "$RUNNER_TEMP/replay.log"
+            done
+          done
       - name: Replay live updates through both production listeners
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked -p ta-listener --example listener-replay
@@ -70,3 +77,23 @@ jobs:
           uv run --no-sync python -m rust.parity.rendered --binary rust/target/debug/telegram-archive-viewer --demo "$work/reference" --demo "$work/sample"
           uv run --no-sync python -m rust.parity.rendered.planted --demo "$work/reference"
           uv run --no-sync python -m rust.parity.rendered.planted --demo "$work/sample"
+      - name: Replay live updates through both production listeners
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked -p ta-listener --example listener-replay
+          uv run --no-sync python -m rust.parity.listener --candidate rust/target/debug/examples/listener-replay --backend both
+      - name: Compare the native commands, exports and interrupted imports
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked --bin telegram-archive
+          uv run --no-sync python -m rust.parity.commands --candidate rust/target/debug/telegram-archive
+          uv run --no-sync python -m rust.parity.transfer --candidate rust/target/debug/telegram-archive
+      - name: Verify settings and database identity without modifying an archive
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked --bin telegram-archive
+          if [ -d rust/docker ]; then
+            export TA_UPGRADE_ENTRYPOINTS="$PWD/rust/docker"
+          else
+            echo "::warning::rust/docker is not on this branch; the legacy entry point tests are skipped"
+          fi
+          export TA_UPGRADE_CLI="$PWD/rust/target/debug/telegram-archive"
+          bash rust/ci/check-revision.sh "$TA_UPGRADE_CLI"
+          uv run --no-sync python -m unittest -v rust.parity.upgrade.test_v10_config

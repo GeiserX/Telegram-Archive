@@ -1,0 +1,52 @@
+[package]
+name = "ta-cli"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "telegram-archive"
+path = "src/main.rs"
+
+[dependencies]
+ta-say = { path = "../ta-say" }
+ta-viewer = { path = "../ta-viewer" }
+ta-assets = { path = "../ta-assets" }
+async-trait = "0.1"
+chrono = "0.4"
+futures-util = "0.3"
+hex = "0.4"
+jiff = "1.1"
+qrcode = { version = "0.15", default-features = false }
+rpassword = "7"
+serde_json = "1"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "chrono"] }
+ta-backup = { path = "../ta-backup" }
+ta-capture = { path = "../ta-capture" }
+ta-command = { path = "../ta-command" }
+ta-config = { path = "../ta-config" }
+ta-db = { path = "../ta-db" }
+ta-export = { path = "../ta-export" }
+ta-import = { path = "../ta-import" }
+ta-import-store = { path = "../ta-import-store" }
+ta-jobs = { path = "../ta-jobs" }
+ta-notify = { path = "../ta-notify" }
+ta-listener = { path = "../ta-listener" }
+ta-media = { path = "../ta-media" }
+ta-media-db = { path = "../ta-media-db" }
+ta-messages = { path = "../ta-messages" }
+ta-merge = { path = "../ta-merge" }
+ta-reconcile = { path = "../ta-reconcile" }
+ta-schedule = { path = "../ta-schedule" }
+ta-telegram = { path = "../ta-telegram" }
+ta-thumbnails = { path = "../ta-thumbnails" }
+ta-viewer-stats = { path = "../ta-viewer-stats" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "process", "rt", "signal", "sync", "time"] }
+url = "2"
+
+[dev-dependencies]
+wiremock = "0.6"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }

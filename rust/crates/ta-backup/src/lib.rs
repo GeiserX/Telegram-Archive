@@ -593,10 +593,21 @@ impl Archive {
     /// Commit one batch without updating the incremental sweep cursor.
     /// Reject the whole batch if any row was prepared for another account or chat.
     pub async fn recover(&self, chat: i64, batch: &[Prepared], now: NaiveDateTime) -> Result<()> {
-        self.write_batch(chat, batch, now, true)
-            .await?
-            .commit()
-            .await
+        self.recover_enriched(chat, batch, &[], now).await
+    }
+
+    /// Commit a recovered batch and its legacy topic, quote, edit and media
+    /// fields, so a failed enrichment leaves the rows eligible for recovery.
+    pub async fn recover_enriched(
+        &self,
+        chat: i64,
+        batch: &[Prepared],
+        extras: &[Extra],
+        now: NaiveDateTime,
+    ) -> Result<()> {
+        let mut tx = self.write_batch(chat, batch, now, true).await?;
+        tx.enrich(self.account, chat, extras).await?;
+        tx.commit().await
     }
 
     async fn write_batch(
@@ -657,6 +668,15 @@ impl Archive {
             pending: IndexMap::new(),
         }
     }
+}
+
+/// Fields the legacy capture stored beside a recovered message.
+pub struct Extra {
+    pub id: i64,
+    pub top: Option<i64>,
+    pub quote: Option<String>,
+    pub hidden: bool,
+    pub media: Option<(&'static str, i64)>,
 }
 
 pub enum Update {

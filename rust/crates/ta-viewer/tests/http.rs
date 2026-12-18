@@ -770,6 +770,11 @@ async fn push_subscriptions_survive_only_a_clean_restart_of_the_binary() {
         let stderr = viewer.0.stderr.take().unwrap();
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                // No backup ran on this archive, so the viewer warns that it
+                // cannot verify the backup's database. Count the other lines.
+                if line.starts_with("warning: The backup database location") {
+                    continue;
+                }
                 let _ = tx.send(line);
             }
         });
@@ -885,6 +890,11 @@ async fn a_failed_start_keeps_the_clean_stop_record() {
         let stderr = viewer.0.stderr.take().unwrap();
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                // No backup ran on this archive, so the viewer warns that it
+                // cannot verify the backup's database. Count the other lines.
+                if line.starts_with("warning: The backup database location") {
+                    continue;
+                }
                 let _ = tx.send(line);
             }
         });

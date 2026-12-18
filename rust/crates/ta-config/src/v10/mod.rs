@@ -144,6 +144,19 @@ impl Loaded {
     pub fn config(&self) -> Option<&Config> {
         self.config.as_ref()
     }
+    /// For `config check` only. 9.x parses SCHEDULE only in the scheduler and
+    /// in status, so other commands start with an invalid value.
+    /// It reads the resolved value, so an invalid account does not hide it.
+    pub fn schedule_error(&self) -> Option<String> {
+        let schedule = self
+            .report
+            .values
+            .get("SCHEDULE")
+            .filter(|v| !v.is_empty())?;
+        crate::cron::Fields::parse(schedule)
+            .err()
+            .map(|e| format!("SCHEDULE: {e}."))
+    }
     /// The viewer owns one immutable snapshot, shared across worker threads.
     pub fn install(mut self) -> Result<&'static Self, &'static str> {
         if self.config.is_none() {

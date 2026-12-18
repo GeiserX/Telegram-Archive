@@ -19,6 +19,9 @@ pub enum Failure {
     Refused(String),
     /// The handler already reported the problem.
     Reported,
+    /// A write failed because its reader went away, as with `| head`. The
+    /// command ends quietly with `ta_say::CLOSED`.
+    Closed,
 }
 
 impl Failure {
@@ -73,11 +76,16 @@ pub trait Handlers {
     async fn migrate(&mut self, _env: &Environment) -> Result<Vec<String>> {
         unavailable()
     }
-    /// Commit the cursor reset and return the number of matching chat rows.
-    async fn reset_chat_sync_cursor(&mut self, _env: &Environment, _chat_id: i64) -> Result<u64> {
+    /// Re-sweep one chat text-only. Take the store of every configured
+    /// account first, then reset the chat's cursor, run the shared media
+    /// maintenance and run the backup with those accounts. Return `false`,
+    /// after changing nothing, when the chat is not in the archive. A run
+    /// refused because a store is held changes nothing, media included.
+    async fn backfill_topics(&mut self, _ctx: Context<'_>, _chat_id: i64) -> Result<bool> {
         unavailable()
     }
-    /// Called before a one-shot backup or scheduler starts.
+    /// Called before a one-shot backup or scheduler starts. backfill-topics
+    /// runs the same maintenance itself, after it holds the stores.
     async fn migrate_shared_media(&mut self, _ctx: Context<'_>) -> Result {
         unavailable()
     }
