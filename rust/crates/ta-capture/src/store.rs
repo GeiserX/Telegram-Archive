@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Account-scoped discovery, profile enrichment and gap recovery.
-use crate::{dialogs::Dialog, mapping::Extra, migrations};
+use crate::{dialogs::Dialog, migrations};
 use ta_backup::Result;
 use ta_config::Ids;
 use ta_db::Database;
@@ -176,42 +176,6 @@ impl Store {
                     updated_at=CURRENT_TIMESTAMP")
                     .bind(chat).bind(&d.name).bind(&d.last).bind(&d.username).bind(&d.phone)
                     .bind(i32::from(d.kind.is_bot)).bind(deleted.map(Stamp)).execute(&mut *tx).await?;
-            }
-            tx.commit().await?;
-        });
-        Ok(())
-    }
-
-    pub async fn enrich(&self, chat: i64, rows: &[Extra]) -> Result<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        with_pool!(self.db, p, {
-            let mut tx = p.begin().await?;
-            for r in rows {
-                if r.top.is_some() || r.quote.is_some() || r.hidden {
-                    sqlx::query(
-                        "UPDATE messages SET reply_to_top_id=COALESCE(reply_to_top_id,$4),
-                         reply_to_text=COALESCE(reply_to_text,$5),
-                         edit_hide=CASE WHEN $6=1 THEN 1 ELSE edit_hide END
-                         WHERE account_id=$1 AND chat_id=$2 AND id=$3",
-                    )
-                    .bind(self.account)
-                    .bind(chat)
-                    .bind(r.id)
-                    .bind(r.top)
-                    .bind(&r.quote)
-                    .bind(i32::from(r.hidden))
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                if let Some((kind, file)) = r.media {
-                    sqlx::query(
-                        "UPDATE media SET type=$4 WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
-                         AND telegram_file_id=$5 AND type='document' AND id=$6"
-                    ).bind(self.account).bind(chat).bind(r.id).bind(kind).bind(file.to_string())
-                     .bind(format!("{chat}_{}_document",r.id)).execute(&mut *tx).await?;
-                }
             }
             tx.commit().await?;
         });

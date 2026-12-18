@@ -3478,3 +3478,44 @@ async fn an_empty_metadata_mime_keeps_the_document_type() {
         .unwrap();
     assert_eq!(mime.as_deref(), Some("application/octet-stream"));
 }
+
+#[tokio::test]
+async fn a_failed_enrichment_leaves_the_recovered_rows_unstored() {
+    let (_, pool, _dir, a) = setup().await;
+    let mut client = Transport::new(vec![message(10)]);
+    a.sweep(&mut client, time(), 2.try_into().unwrap())
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER no_topic BEFORE UPDATE OF reply_to_top_id ON messages
+         BEGIN SELECT RAISE(ABORT, 'enrichment failed'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let prepared = a
+        .prepare_recovery(44, message(7), &mut client)
+        .await
+        .unwrap();
+    let extra = ta_backup::Extra {
+        id: 7,
+        top: Some(5),
+        quote: None,
+        hidden: false,
+        media: None,
+    };
+    assert!(
+        a.recover_enriched(44, &[prepared], &[extra], time())
+            .await
+            .is_err()
+    );
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM messages WHERE account_id=1 AND chat_id=44 AND id=7")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        count, 0,
+        "message 7 must stay eligible for the next gap fill"
+    );
+}

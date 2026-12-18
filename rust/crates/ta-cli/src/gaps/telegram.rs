@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use std::path::Path;
+use ta_backup::{Client, Document, Error, Folder, Message, Result, User};
+use ta_capture::{Attachment, Names};
+use ta_config::MediaConfig;
+use ta_telegram::{
+    Backup, PeerId, PeerRef,
+    tl::enums::{self as e, messages::Messages},
+};
+
+pub(super) struct Entity {
+    pub peer: PeerRef,
+    pub name: String,
+}
+
+pub(super) struct Page {
+    pub received: chrono::NaiveDateTime,
+    pub messages: Vec<e::Message>,
+    pub names: Names,
+    pub next: Option<i32>,
+}
+
+pub(super) trait Source: Sync {
+    async fn resolve(&self, chat: i64) -> Result<Option<Entity>>;
+    async fn page(&self, peer: PeerRef, after: i32, before: i32) -> Result<Page>;
+    fn download_to(
+        &self,
+        peer: PeerRef,
+        id: i64,
+        file: &Attachment,
+        config: &MediaConfig,
+        path: &Path,
+    ) -> impl Future<Output = Result<()>> + Send;
+}
+
+impl Source for Backup<'_> {
+    async fn resolve(&self, chat: i64) -> Result<Option<Entity>> {
+        let id = PeerId::from_bot_api_dialog_id(chat).ok_or(Error::Invalid)?;
+        let peer = self
+            .peer(id)
+            .await
+            .map_err(|_| Error::Client)?
+            .ok_or(Error::Client)?;
+        let e::messages::PeerDialogs::Dialogs(reply) = match self.peer_dialogs(&[peer]).await {
+            Ok(reply) => reply,
+            Err(ta_telegram::Error::Rpc { name, .. })
+                if matches!(
+                    name.as_str(),
+                    "CHANNEL_PRIVATE" | "CHAT_FORBIDDEN" | "USER_BANNED_IN_CHANNEL"
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(_) => return Err(Error::Client),
+        };
+        for user in reply.users {
+            if let e::User::User(u) = user
+                && PeerId::user(u.id) == Some(id)
+            {
+                let mut name = u.first_name.unwrap_or_default();
+                if let Some(last) = u.last_name.filter(|s| !s.is_empty()) {
+                    name.push_str(&format!(" {last}"));
+                }
+                if let Some(username) = u.username.filter(|s| !s.is_empty()) {
+                    name.push_str(&format!(" (@{username})"));
+                }
+                if name.is_empty() {
+                    name = format!("User {}", u.id);
+                }
+                return Ok(Some(Entity { peer, name }));
+            }
+        }
+        for c in reply.chats {
+            let (bare, title) = match c {
+                e::Chat::Chat(c) if PeerId::chat(c.id) == Some(id) => (c.id, c.title),
+                e::Chat::Channel(c) if PeerId::channel(c.id) == Some(id) => (c.id, c.title),
+                e::Chat::Forbidden(c) if PeerId::chat(c.id) == Some(id) => return Ok(None),
+                e::Chat::ChannelForbidden(c) if PeerId::channel(c.id) == Some(id) => {
+                    return Ok(None);
+                }
+                _ => continue,
+            };
+            let name = if title.is_empty() {
+                format!("Chat {bare}")
+            } else {
+                title
+            };
+            return Ok(Some(Entity { peer, name }));
+        }
+        Err(Error::Client)
+    }
+
+    async fn page(&self, peer: PeerRef, after: i32, before: i32) -> Result<Page> {
+        // ta-telegram applies its read retry policy and verifies peer, bounds
+        // and ascending order even when the server ignores min_id/max_id.
+        let history = self
+            .history(peer, after, Some(before), 100)
+            .await
+            .map_err(|_| Error::Client)?;
+        let received = chrono::Utc::now().naive_utc();
+        let (users, chats) = match history.raw() {
+            Messages::Messages(p) => (&p.users, &p.chats),
+            Messages::Slice(p) => (&p.users, &p.chats),
+            Messages::ChannelMessages(p) => (&p.users, &p.chats),
+            Messages::NotModified(_) => return Err(Error::Client),
+        };
+        Ok(Page {
+            received,
+            messages: history.messages().cloned().collect(),
+            names: ta_capture::names(users, chats),
+            next: history.next_after,
+        })
+    }
+
+    async fn download_to(
+        &self,
+        peer: PeerRef,
+        id: i64,
+        file: &Attachment,
+        config: &MediaConfig,
+        path: &Path,
+    ) -> Result<()> {
+        ta_capture::download_attachment_to(*self, peer, id, file, config, path).await
+    }
+}
+
+/// The writer can reuse an existing local file or request the one attachment
+/// on this row. It must never open unbounded history or perform a sweep.
+pub(super) struct DownloadOnly<'a, S> {
+    pub received: chrono::NaiveDateTime,
+    pub source: &'a S,
+    pub peer: PeerRef,
+    pub message: i64,
+    pub file: Option<Attachment>,
+    pub config: &'a MediaConfig,
+}
+
+impl<S: Source> Client for DownloadOnly<'_, S> {
+    fn history_observed_at(&self) -> chrono::NaiveDateTime {
+        self.received
+    }
+
+    async fn download(&mut self, chat: i64, id: i64, doc: &Document) -> Result<Vec<u8>> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("payload");
+        self.download_to(chat, id, doc, &path).await?;
+        let bytes = tokio::fs::read(path).await?;
+        if bytes.len() as u64 != doc.size {
+            return Err(Error::ShortDownload);
+        }
+        Ok(bytes)
+    }
+
+    async fn download_to(&mut self, chat: i64, id: i64, doc: &Document, path: &Path) -> Result<()> {
+        let file = self.file.as_ref().ok_or(Error::Invalid)?;
+        if Some(chat) != self.peer.id.bot_api_dialog_id()
+            || self.message != id
+            || doc.id != file.id
+            || file.download.expected_bytes != Some(doc.size)
+        {
+            return Err(Error::Invalid);
+        }
+        self.source
+            .download_to(self.peer, id, file, self.config, path)
+            .await
+    }
+
+    async fn dialogs(&mut self, _: bool) -> Result<Vec<User>> {
+        Err(Error::Client)
+    }
+    async fn history(&mut self, _: i64, _: i64) -> Result<()> {
+        Err(Error::Client)
+    }
+    async fn next_message(&mut self) -> Result<Option<Message>> {
+        Err(Error::Client)
+    }
+    async fn pinned(&mut self, _: i64, _: usize) -> Result<Vec<i64>> {
+        Err(Error::Client)
+    }
+    async fn folders(&mut self) -> Result<Vec<Folder>> {
+        Err(Error::Client)
+    }
+}

@@ -65,13 +65,7 @@ pub struct Mapped {
     pub extra: Option<Extra>,
 }
 
-pub struct Extra {
-    pub id: i64,
-    pub top: Option<i64>,
-    pub quote: Option<String>,
-    pub hidden: bool,
-    pub media: Option<(&'static str, i64)>,
-}
+pub use ta_backup::Extra;
 
 pub struct Attachment {
     pub id: i64,

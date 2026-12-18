@@ -4,15 +4,26 @@ use crate::cron::Cron;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use std::{
-    future::{Future, pending},
+    future::{Future, pending, poll_fn},
     num::NonZeroUsize,
+    pin::Pin,
     sync::OnceLock,
+    task::Poll,
     time::Duration,
 };
 use thiserror::Error;
-use tokio::{sync::Mutex, time::sleep};
+use tokio::{
+    sync::Mutex,
+    time::{Instant, sleep},
+};
 
 pub const MISFIRE_GRACE: TimeDelta = TimeDelta::hours(1);
+/// The reference watchdog pause before a listener restart.
+pub const RESTART_PAUSE: Duration = Duration::from_secs(5);
+/// Upper bound of the extra wait after repeated listener failures. A restart
+/// opens a new connection and rescans dialogs, unlike the reference, so
+/// consecutive failures back off instead of retrying every few seconds.
+pub const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
 pub const DEFAULT_HEARTBEAT_FILE: &str = "/tmp/telegram-archive.heartbeat";
 
 /// File-backed implementation for [BackupJobs::heartbeat]. Supply the
@@ -191,6 +202,13 @@ pub trait BackupJobs: Sync {
     /// Return the number of gap-fill errors.
     async fn fill_gaps(&self, account: Account) -> JobResult<u64>;
     fn listener(&self, index: usize) -> Listener;
+    /// The earliest instant a listener restart may contact Telegram again,
+    /// such as the end of a flood wait. The watchdog skips the index until then.
+    fn listener_retry_at(&self, _index: usize) -> Option<Instant> {
+        None
+    }
+    /// Attach may replace a client that can no longer host a listener. The
+    /// runtime compares generations after attach, so that costs no reattach.
     async fn attach(&self, account: Account) -> JobResult;
     /// Catch up and launch the background listener on the attached client.
     async fn start_listener(&self, account: Account) -> JobResult;
@@ -216,6 +234,67 @@ pub struct Settings {
 struct Entry {
     index: usize,
     row: OnceLock<i64>,
+    // Per account, so resolving one never waits on another account's client.
+    resolving: Mutex<()>,
+    restart: std::sync::Mutex<Restart>,
+}
+
+/// Consecutive listener failures of one account.
+#[derive(Default)]
+struct Restart {
+    failures: u32,
+    not_before: Option<Instant>,
+    started: Option<Instant>,
+}
+
+impl Restart {
+    fn failed(&mut self, now: Instant) {
+        // A listener that ran for a whole backoff period starts a new series.
+        if self
+            .started
+            .take()
+            .is_some_and(|t| now.duration_since(t) >= RESTART_BACKOFF_MAX)
+        {
+            self.failures = 0;
+        }
+        self.failures = self.failures.saturating_add(1);
+        // The first retry keeps the reference cadence. Later ones double.
+        let delay = match self.failures {
+            0 | 1 => Duration::ZERO,
+            n => RESTART_PAUSE
+                .saturating_mul(1 << (n - 1).min(16))
+                .min(RESTART_BACKOFF_MAX),
+        };
+        self.not_before = Some(now + delay);
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.not_before.is_none_or(|t| now >= t)
+    }
+}
+
+/// Poll every future on this task until all finish, without detaching any.
+async fn join_all<F: Future<Output = ()>>(futures: impl IntoIterator<Item = F>) {
+    let mut futures: Vec<Option<Pin<Box<F>>>> =
+        futures.into_iter().map(|f| Some(Box::pin(f))).collect();
+    poll_fn(|cx| {
+        let mut pending = false;
+        for slot in &mut futures {
+            if let Some(f) = slot {
+                if f.as_mut().poll(cx).is_ready() {
+                    *slot = None;
+                } else {
+                    pending = true;
+                }
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await
 }
 impl Entry {
     fn account(&self) -> Option<Account> {
@@ -230,28 +309,31 @@ struct Runtime<'a, J> {
     jobs: &'a J,
     entries: Vec<Entry>,
     settings: &'a Settings,
-    resolving: Mutex<()>,
     sweeping: Mutex<()>,
 }
 
 impl<J: BackupJobs> Runtime<'_, J> {
-    async fn resolve(&self) {
-        let _guard = self.resolving.lock().await;
-        for entry in &self.entries {
-            if entry.row.get().is_none() && self.jobs.connection(entry.index).identified {
-                match self.jobs.resolve_row(entry.index).await {
-                    Ok(id) => {
-                        entry.row.get_or_init(|| id);
-                    }
-                    Err(_) => self.jobs.event(Event::ResolutionFailed(entry.index)),
+    async fn resolve_one(&self, entry: &Entry) {
+        let _guard = entry.resolving.lock().await;
+        if entry.row.get().is_none() && self.jobs.connection(entry.index).identified {
+            match self.jobs.resolve_row(entry.index).await {
+                Ok(id) => {
+                    entry.row.get_or_init(|| id);
                 }
+                Err(_) => self.jobs.event(Event::ResolutionFailed(entry.index)),
             }
+        }
+    }
+
+    async fn resolve(&self) {
+        for entry in &self.entries {
+            self.resolve_one(entry).await;
         }
     }
 
     async fn resolved(&self, entry: &Entry) -> JobResult<Account> {
         if entry.row.get().is_none() {
-            self.resolve().await;
+            self.resolve_one(entry).await;
         }
         entry.account().ok_or(JobError)
     }
@@ -284,15 +366,17 @@ impl<J: BackupJobs> Runtime<'_, J> {
 
     async fn start_listener(&self, entry: &Entry, restart: bool) -> JobResult {
         let i = entry.index;
-        let before = self.jobs.connection(i).generation;
-        let existing = before.is_some() && entry.row.get().is_some();
+        let existing = self.jobs.connection(i).generation.is_some() && entry.row.get().is_some();
+        // Attach first whenever a client and resolved row are already
+        // available, so events during the watchdog delay are kept. Take the
+        // baseline after attach: it may have replaced a spent client.
+        let mut attached = None;
         if existing {
             self.jobs.attach(self.resolved(entry).await?).await?;
+            attached = self.jobs.connection(i).generation;
         }
-        // A sweep could reconnect during the watchdog delay. Attach first
-        // whenever a client and resolved row are already available.
         if restart {
-            sleep(Duration::from_secs(5)).await;
+            sleep(RESTART_PAUSE).await;
         }
         let _ = self.jobs.ensure_connected(i).await;
         let after = self.jobs.connection(i);
@@ -300,10 +384,11 @@ impl<J: BackupJobs> Runtime<'_, J> {
             return Err(JobError);
         }
         let account = self.resolved(entry).await?;
-        if existing && before != after.generation {
+        // A sweep healed the client during the delay. Move to the new one.
+        if attached.is_some() && attached != after.generation {
             self.jobs.close_listener(i).await?;
         }
-        if !existing || before != after.generation {
+        if attached != after.generation {
             self.jobs.attach(account).await?;
         }
         self.jobs.start_listener(account).await
@@ -315,31 +400,56 @@ impl<J: BackupJobs> Runtime<'_, J> {
         }
     }
 
+    /// Close a dead listener and start an absent one, unless this account is
+    /// backing off or waiting out a flood. Awaits only this account's jobs.
+    async fn revive(&self, e: &Entry, restart: bool) {
+        let i = e.index;
+        if self.jobs.listener(i) == Listener::Dead && self.jobs.close_listener(i).await.is_err() {
+            self.jobs.event(Event::CloseListenerFailed(i));
+            e.restart.lock().unwrap().failed(Instant::now());
+        }
+        let now = Instant::now();
+        if self.jobs.listener(i) != Listener::Absent
+            || !e.restart.lock().unwrap().due(now)
+            || self.jobs.listener_retry_at(i).is_some_and(|t| t > now)
+        {
+            return;
+        }
+        if self.start_listener(e, restart).await.is_ok() {
+            e.restart.lock().unwrap().started = Some(Instant::now());
+        } else {
+            self.jobs.event(Event::ListenerFailed(i));
+            self.close_listener(i).await;
+            e.restart.lock().unwrap().failed(Instant::now());
+        }
+    }
+
     async fn listeners(&self, restart: bool) {
         if !self.settings.listener {
             return;
         }
-        for e in &self.entries {
-            if self.jobs.listener(e.index) == Listener::Dead {
-                self.close_listener(e.index).await;
-            }
-        }
-        for e in &self.entries {
-            if self.jobs.listener(e.index) == Listener::Absent
-                && self.start_listener(e, restart).await.is_err()
-            {
-                self.jobs.event(Event::ListenerFailed(e.index));
-                self.close_listener(e.index).await;
-            }
-        }
+        // Side by side, as in the watchdog: one account's slow start never
+        // delays another's, or the first sweep after this pass.
+        join_all(self.entries.iter().map(|e| self.revive(e, restart))).await;
     }
 
+    /// One loop per account, running alongside the initial sweep. A long
+    /// sweep, or a reconnect waiting for one account's client, never delays
+    /// another account's listener, or this one's after its own sweep step.
     async fn watchdog(&self) {
-        self.sweep(true).await;
-        loop {
-            sleep(Duration::from_secs(1)).await;
-            self.listeners(true).await;
-        }
+        let guards = async {
+            if !self.settings.listener {
+                return;
+            }
+            join_all(self.entries.iter().map(|e| async move {
+                loop {
+                    sleep(Duration::from_secs(1)).await;
+                    self.revive(e, true).await;
+                }
+            }))
+            .await;
+        };
+        tokio::join!(self.sweep(true), guards);
     }
 
     async fn drains(&self) {
@@ -456,9 +566,10 @@ pub async fn run_forever<J: BackupJobs>(
             .map(|index| Entry {
                 index,
                 row: OnceLock::new(),
+                resolving: Mutex::new(()),
+                restart: Default::default(),
             })
             .collect(),
-        resolving: Mutex::new(()),
         sweeping: Mutex::new(()),
     };
     let result = tokio::select! {

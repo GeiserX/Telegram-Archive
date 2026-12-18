@@ -40,13 +40,18 @@ impl Handlers for Recorder {
         }
         Ok(self.migrate_warnings.clone())
     }
-    async fn reset_chat_sync_cursor(&mut self, env: &Environment, id: i64) -> HandlerResult<u64> {
+    async fn backfill_topics(&mut self, ctx: Context<'_>, id: i64) -> HandlerResult<bool> {
         for key in ["DOWNLOAD_MEDIA", "SYNC_DELETIONS_EDITS", "VERIFY_MEDIA"] {
-            assert_eq!(env.get(key), Some("false"));
+            assert_eq!(ctx.env.get(key), Some("false"));
         }
-        assert_eq!(env.get("CHAT_IDS").unwrap(), id.to_string());
+        assert_eq!(ctx.env.get("CHAT_IDS").unwrap(), id.to_string());
         self.record(format!("reset {id}"))?;
-        Ok(self.rows)
+        if self.rows == 0 {
+            return Ok(false);
+        }
+        self.record("layout")?;
+        self.backup(ctx).await?;
+        Ok(true)
     }
     async fn migrate_shared_media(&mut self, _: Context<'_>) -> HandlerResult {
         self.record("layout")
@@ -683,19 +688,28 @@ fn validate_credentials_only_on_telegram_paths() {
     assert!(missing.handler.calls.is_empty());
 }
 
+// 9.x #716: a refused run changes nothing. The cursor reset is the handler's
+// last step before its backup, after the settings and credentials were
+// checked; the handler holds every account's store before it resets.
 #[test]
-fn topic_reset_is_before_validation_and_stops_on_no_match() {
-    let mut f = Fixture::new(&[
-        ("VERIFY_MEDIA", "true"),
-        ("DOWNLOAD_MEDIA", "true"),
-        ("BATCH_SIZE", "bad"),
-    ]);
+fn topic_reset_waits_for_valid_settings_and_stops_on_no_match() {
+    let topics = [("VERIFY_MEDIA", "true"), ("DOWNLOAD_MEDIA", "true")];
+    let mut invalid = Fixture::new(&[&topics[..], LOGIN, &[("BATCH_SIZE", "bad")]].concat());
+    invalid.handler.rows = 1;
+    let (_, err) = invalid.expect(BIN, &["backfill-topics", "-c", "-6"], 1);
+    assert!(
+        err.contains("Topic backfill failed") && err.contains("BATCH_SIZE"),
+        "{err}"
+    );
+    assert!(invalid.handler.calls.is_empty());
+    let mut anonymous = Fixture::new(&topics);
+    anonymous.handler.rows = 1;
+    anonymous.expect(BIN, &["backfill-topics", "-c", "-6"], 1);
+    assert!(anonymous.handler.calls.is_empty());
+    let mut f = Fixture::new(&[&topics[..], LOGIN].concat());
     let (out, _) = f.expect(BIN, &["backfill-topics", "-c", "-5"], 1);
     assert!(out.contains("not in the archive"));
-    f.handler.rows = 1;
-    let (_, err) = f.expect(BIN, &["backfill-topics", "-c", "-6"], 1);
-    assert!(err.contains("BATCH_SIZE"));
-    assert_eq!(f.handler.calls, ["reset -5", "reset -6"]);
+    assert_eq!(f.handler.calls, ["reset -5"]);
     assert_eq!(f.env.get("CHAT_IDS"), None);
     assert_eq!(f.env.get("DOWNLOAD_MEDIA"), Some("true"));
 }

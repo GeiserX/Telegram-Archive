@@ -119,6 +119,44 @@ impl Tx {
         }
         Ok(())
     }
+    pub(super) async fn enrich(
+        &mut self,
+        account: i32,
+        chat: i64,
+        rows: &[crate::Extra],
+    ) -> Result<()> {
+        for r in rows {
+            if r.top.is_some() || r.quote.is_some() || r.hidden {
+                run!(
+                    self,
+                    "UPDATE messages SET reply_to_top_id=COALESCE(reply_to_top_id,$4),
+                     reply_to_text=COALESCE(reply_to_text,$5),
+                     edit_hide=CASE WHEN $6=1 THEN 1 ELSE edit_hide END
+                     WHERE account_id=$1 AND chat_id=$2 AND id=$3",
+                    account,
+                    chat,
+                    r.id,
+                    r.top,
+                    &r.quote,
+                    i32::from(r.hidden)
+                );
+            }
+            if let Some((kind, file)) = r.media {
+                run!(
+                    self,
+                    "UPDATE media SET type=$4 WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
+                     AND telegram_file_id=$5 AND type='document' AND id=$6",
+                    account,
+                    chat,
+                    r.id,
+                    kind,
+                    file.to_string(),
+                    format!("{chat}_{}_document", r.id)
+                );
+            }
+        }
+        Ok(())
+    }
     pub(super) async fn resolve(db: &Database, owner: i64, index: u32, label: &str) -> Result<i32> {
         let mut t = Self::begin(db).await?;
         // No unique constraint on accounts.telegram_user_id.

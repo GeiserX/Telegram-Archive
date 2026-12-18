@@ -1,6 +1,8 @@
 //! Account-scoped Telegram reads and update batches for Telegram Archive.
 //! See the crate README for store ownership and checkpoint rules.
 #![forbid(unsafe_code)]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+#![cfg_attr(test, allow(clippy::print_stdout, clippy::print_stderr))]
 
 mod account;
 mod download;
@@ -45,6 +47,10 @@ pub enum Error {
     Reply(&'static str),
     #[error("cannot access the account store")]
     Store,
+    /// Another process holds the account store's lock. Only one process can
+    /// use a session at a time; stop the other one or run it through it.
+    #[error("the session file {} is in use by another process", .0.display())]
+    StoreHeld(std::path::PathBuf),
     #[error("authorization required")]
     Unauthorized,
     #[error("account identity did not match")]

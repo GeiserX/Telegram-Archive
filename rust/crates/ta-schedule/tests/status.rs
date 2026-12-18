@@ -138,6 +138,11 @@ fn heartbeat_boundaries() {
         limit
     ));
     assert!(!heartbeat_fresh(None, t, limit));
+    assert!(!heartbeat_fresh(
+        Some(t + Duration::nanoseconds(1)),
+        t,
+        limit
+    ));
     assert!(!listener_is_running(None, Some(&stamp), t));
     assert!(!listener_is_running(Some(""), Some(&stamp), t));
     for bad in [

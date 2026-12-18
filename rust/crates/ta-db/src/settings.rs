@@ -7,11 +7,20 @@ impl Database {
     /// DATABASE_URL takes priority over DB_TYPE. The config parser has already
     /// resolved DATABASE_PATH, DATABASE_DIR, DB_PATH and BACKUP_PATH in order.
     pub async fn from_config(config: &ta_config::Config) -> Result<Self> {
-        let url = archive_url(&config.database_path, |key| {
-            config.database_option(key).map(str::to_owned)
-        })?;
-        crate::connect::with_timeout(&url, config.database_timeout).await
+        crate::connect::with_timeout(&configured_url(config)?, config.database_timeout).await
     }
+
+    /// Parse the database settings as [`Database::from_config`] does, without
+    /// opening, creating or connecting to anything.
+    pub fn check_config(config: &ta_config::Config) -> Result<()> {
+        crate::connect::target(&configured_url(config)?).map(drop)
+    }
+}
+
+fn configured_url(config: &ta_config::Config) -> Result<String> {
+    archive_url(&config.database_path, |key| {
+        config.database_option(key).map(str::to_owned)
+    })
 }
 
 pub(crate) fn archive_url(file: &Path, get: impl Fn(&str) -> Option<String>) -> Result<String> {
@@ -50,7 +59,7 @@ pub(crate) fn archive_url(file: &Path, get: impl Fn(&str) -> Option<String>) -> 
 /// literal: `a%20b.db` is a file with `%20` in its name. SQLx percent-decodes
 /// the filename, so `%` is escaped and the same file opens. Refusing it would
 /// break an archive that works under 9.x. The query and other URLs are kept.
-fn literal_sqlite_name(url: String) -> String {
+pub fn literal_sqlite_name(url: String) -> String {
     let Some((scheme, rest)) = url.split_once(':') else {
         return url;
     };

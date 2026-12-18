@@ -1,0 +1,540 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Archive-wide offline passes and account-scoped Telegram maintenance.
+use crate::storage::{rows, with_db};
+use std::collections::BTreeMap;
+use ta_command::{Context, Failure, HandlerResult, MediaReport};
+use ta_config::{AccountScopedConfig, Ids};
+use ta_db::Database;
+use ta_media_db::{CheckOptions, CleanupPolicy};
+use ta_telegram::{
+    Account, Backup, DialogCursor, Error, Folder, Observation, PeerId,
+    tl::{enums as e, types as t},
+};
+
+macro_rules! execute {
+    ($db:expr, $sql:expr $(, $arg:expr)* $(,)?) => {
+        match $db {
+            Database::Sqlite(pool) => sqlx::query($sql)$(.bind($arg))*.execute(pool).await.map(|r|r.rows_affected()),
+            Database::Postgres(pool) => sqlx::query($sql)$(.bind($arg))*.execute(pool).await.map(|r|r.rows_affected()),
+        }
+    };
+}
+
+mod details;
+mod emoji;
+mod pending;
+#[cfg(test)]
+mod tests;
+mod verify;
+
+fn database_error(_: sqlx::Error) -> Failure {
+    Failure::failed("Media database operation failed.")
+}
+
+pub async fn check(
+    ctx: Context<'_>,
+    repair: bool,
+    chat_id: Option<i64>,
+) -> HandlerResult<MediaReport> {
+    let report = with_db(ctx.env, async |db| {
+        ta_media_db::check_media(db, &ctx.config.media_path, CheckOptions { repair, chat_id })
+            .await
+            .map_err(|_| Failure::failed("Media inspection failed."))
+    })
+    .await?;
+    for line in ta_media_db::format_media_check(&report, repair) {
+        writeln!(ctx.out, "{line}")?;
+    }
+    Ok(MediaReport {
+        media_root_not_visible: report.media_root_not_visible != 0,
+        broken_links: report.broken_links as u64,
+        missing_files: report.missing_files as u64,
+        recoverable: report.recoverable as u64,
+        truncated: report.truncated as u64,
+        restore_failed: report.restore_failed as u64,
+        refetch_failed: report.refetch_failed as u64,
+        recover_failed: report.recover_failed as u64,
+        dimensions_fill_failed: report.dimensions_fill_failed as u64,
+    })
+}
+
+pub async fn maintenance(ctx: Context<'_>) -> HandlerResult {
+    let root = &ctx.config.media_path;
+    // Do not let a completion marker turn an empty mount point into a
+    // seemingly visible archive for the verification pass.
+    if ta_media::integrity::visible_media_root(root).is_none() {
+        return Ok(());
+    }
+    with_db(ctx.env, async |db| {
+        crate::runtime::check_schema(db).await?;
+        maintain(db, root, ctx.err).await
+    })
+    .await
+}
+
+/// Shard the shared media folder and repair file extensions. Callers hold
+/// whatever the run needs first; backfill-topics holds every store.
+pub(crate) async fn maintain(
+    db: &Database,
+    root: &std::path::Path,
+    err: &mut dyn std::io::Write,
+) -> HandlerResult {
+    if ta_media::integrity::visible_media_root(root).is_none() {
+        return Ok(());
+    }
+    let migration = ta_media_db::migrate_shared_media(root)
+        .await
+        .map_err(|_| Failure::failed("Shared media migration failed."))?;
+    let extensions = ta_media_db::repair_media_extensions(db, root)
+        .await
+        .map_err(|_| Failure::failed("Media extension repair failed."))?;
+    for (pass, count) in [
+        ("Shared media migration", migration.deferred),
+        ("Media extension repair", extensions.deferred),
+    ] {
+        if count != 0 {
+            writeln!(err, "{pass} deferred {count} item(s).")?;
+        }
+    }
+    Ok(())
+}
+
+async fn skipped(db: &Database, account: i32, mut ids: Ids) -> Result<Ids, sqlx::Error> {
+    if !ids.is_empty() {
+        let chats: Vec<(i64,)> = rows!(
+            db,
+            fetch_all,
+            "SELECT id FROM chats WHERE account_id=$1",
+            account
+        )?;
+        ta_config::normalize_chat_ids(&mut ids, &chats.into_iter().map(|(id,)| id).collect());
+    }
+    Ok(ids)
+}
+
+async fn cleanup(
+    db: &Database,
+    cfg: &ta_config::Config,
+    report: &ta_capture::Report,
+    skip: &Ids,
+) -> ta_backup::Result<()> {
+    if !cfg.media.skip_media_delete_existing || skip.is_empty() {
+        return Ok(());
+    }
+    // Capture already applied the account's filters. Defer inaccessible
+    // dialogs until a sweep can actually read them.
+    let policy = CleanupPolicy {
+        skip_media_chat_ids: report
+            .completed
+            .iter()
+            .copied()
+            .filter(|id| skip.contains(id))
+            .collect(),
+        skip_media_delete_existing: true,
+        ..Default::default()
+    };
+    let mut failed = 0;
+    for &chat in &policy.skip_media_chat_ids {
+        failed += ta_media_db::cleanup_skipped_chat(
+            db,
+            &cfg.media_path,
+            report.account_id.into(),
+            chat,
+            &policy,
+        )
+        .await
+        .map_err(|_| ta_backup::Error::Storage)?
+        .failed;
+    }
+    if failed > 0 {
+        ta_say::err!("Media cleanup could not remove {failed} item(s).");
+    }
+    Ok(())
+}
+
+// Both one-shot and scheduled backups enter here with the same borrowed
+// account as capture. Never use a configuration index as an archive ID.
+pub async fn sweep(
+    db: Database,
+    client: &Account,
+    scope: AccountScopedConfig<'_>,
+) -> Result<ta_capture::Report, ta_capture::CaptureError> {
+    let cfg = scope.base;
+    let media = &cfg.media;
+    if media.youtube_videos_delete_existing
+        && !media.download_youtube_videos
+        && let Some(account) = owner(&db, client.me().id())
+            .await
+            .map_err(ta_backup::Error::from)?
+    {
+        let policy = CleanupPolicy {
+            youtube_videos_delete_existing: true,
+            ..Default::default()
+        };
+        let failed =
+            ta_media_db::cleanup_youtube_videos(&db, &cfg.media_path, account.into(), &policy)
+                .await
+                .map_err(|_| ta_backup::Error::Storage)?
+                .failed;
+        if failed > 0 {
+            ta_say::err!("Media cleanup could not remove {failed} item(s).");
+        }
+    }
+    let index = scope.account.index;
+    let skip = scope.skip_media_chat_ids.clone();
+    let mut report = ta_reconcile::sweep(db.clone(), client, scope).await?;
+    let root = &cfg.media_path;
+    let skip = skipped(&db, report.account_id, skip)
+        .await
+        .map_err(ta_backup::Error::from)?;
+    cleanup(&db, cfg, &report, &skip).await?;
+    if report.dialogs != 0 {
+        report.downloads += pending::run(&db, client, cfg, index, report.account_id, &skip).await?;
+        let _ = ta_assets::emoji::drain(&db, root, client.backup(), ta_assets::emoji::Pass::Backup)
+            .await;
+    }
+    if cfg.verify_media {
+        let r = verify::run(&db, client, cfg, report.account_id, skip).await?;
+        if r.media_root_not_visible {
+            ta_say::err!("Media verification skipped because the media directory is unavailable.");
+        } else {
+            ta_say::err!(
+                "Media verification checked {}, restored {}, downloaded {}, failed {}, queued {}, queue errors {}.",
+                r.checked,
+                r.restored,
+                r.redownloaded,
+                r.failed,
+                r.refetch,
+                r.refetch_failed
+            );
+        }
+    }
+    Ok(report)
+}
+
+async fn owner(db: &Database, user: i64) -> Result<Option<i32>, sqlx::Error> {
+    let row: Option<(i32,)> = rows!(
+        db,
+        fetch_optional,
+        "SELECT id FROM accounts WHERE telegram_user_id=$1 ORDER BY id LIMIT 1",
+        user
+    )?;
+    Ok(row.map(|(id,)| id))
+}
+
+// A deleted message was explicitly answered. An ambiguous lookup stays
+// absent from the map so a transient failure never authorizes a write.
+type Replies = BTreeMap<i32, Option<t::Message>>;
+trait Source {
+    async fn lookup(&self, chat: i64, ids: &[i32]) -> ta_telegram::Result<Replies>;
+}
+
+struct Reader<'a> {
+    source: Backup<'a>,
+    refreshed: tokio::sync::OnceCell<()>,
+}
+
+impl<'a> Reader<'a> {
+    fn new(source: Backup<'a>) -> Self {
+        Self {
+            source,
+            refreshed: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    async fn resolve(&self, chat: i64) -> ta_telegram::Result<ta_telegram::PeerRef> {
+        let peer = PeerId::from_bot_api_dialog_id(chat).ok_or(Error::Invalid("chat"))?;
+        // Non-channel GetMessages takes IDs only. The lookup still validates
+        // the peer on each returned message before exposing an observation.
+        if chat > -1_000_000_000_000 {
+            return Ok(peer.to_ambient_ref());
+        }
+        if let Some(reference) = self.source.peer(peer).await? {
+            return Ok(reference);
+        }
+        // A newly authorized store may not have cached channel references.
+        // Populate the cache at most once for this account's maintenance pass.
+        self.refreshed
+            .get_or_try_init(|| async {
+                for folder in [Folder::Main, Folder::Archived] {
+                    let mut next = Some(DialogCursor::first(folder));
+                    while let Some(cursor) = next {
+                        next = self.source.dialogs(cursor).await?.next;
+                    }
+                }
+                Ok::<_, Error>(())
+            })
+            .await?;
+        self.source
+            .peer(peer)
+            .await?
+            .ok_or(Error::Invalid("unresolved peer"))
+    }
+}
+
+impl Source for Reader<'_> {
+    async fn lookup(&self, chat: i64, ids: &[i32]) -> ta_telegram::Result<Replies> {
+        let reply = self.source.lookup(self.resolve(chat).await?, ids).await?;
+        Ok(reply
+            .observations()
+            .filter_map(|(id, state)| match state {
+                Observation::Present(e::Message::Message(m)) => Some((id, Some(m.clone()))),
+                Observation::Present(_) | Observation::Deleted => Some((id, None)),
+                Observation::Unknown => None,
+            })
+            .collect())
+    }
+}
+
+#[derive(Default)]
+struct RoundReport {
+    chats: usize,
+    found: usize,
+    changed: u64,
+    errors: usize,
+}
+
+async fn rounds(
+    db: &Database,
+    source: &impl Source,
+    account: i32,
+    chat_id: Option<i64>,
+    dry: bool,
+    report: &mut RoundReport,
+) -> HandlerResult {
+    let chats: Vec<(i64,)> = rows!(
+        db,
+        fetch_all,
+        "SELECT DISTINCT chat_id FROM media WHERE account_id=$1 AND type='video'
+         AND chat_id IS NOT NULL AND (CAST($2 AS BIGINT) IS NULL OR chat_id=$2) ORDER BY chat_id",
+        account,
+        chat_id
+    )
+    .map_err(database_error)?;
+    for (chat,) in chats {
+        report.chats += 1;
+        let mut cursor = 0_i64;
+        loop {
+            let ids: Vec<(i64,)> = rows!(db, fetch_all,
+                "SELECT DISTINCT message_id FROM media WHERE account_id=$1 AND chat_id=$2
+                 AND type='video' AND message_id>$3 AND message_id<=2147483647 ORDER BY message_id LIMIT 100",
+                account, chat, cursor).map_err(database_error)?;
+            let Some(&(last,)) = ids.last() else { break };
+            cursor = last;
+            let ids: Vec<_> = ids.into_iter().map(|(id,)| id as i32).collect();
+            let replies = match source.lookup(chat, &ids).await {
+                Ok(r) => r,
+                Err(Error::Flood { .. }) => {
+                    return Err(Failure::failed(
+                        "Round-video lookup rate limited. Retry later.",
+                    ));
+                }
+                Err(_) => {
+                    report.errors += 1;
+                    break;
+                }
+            };
+            for id in ids {
+                let Some(Some(message)) = replies.get(&id) else {
+                    continue;
+                };
+                let Some(e::MessageMedia::Document(media)) = &message.media else {
+                    continue;
+                };
+                let Some(e::Document::Document(doc)) = &media.document else {
+                    continue;
+                };
+                if !doc
+                    .attributes
+                    .iter()
+                    .any(|a| matches!(a, e::DocumentAttribute::Video(v) if v.round_message))
+                {
+                    continue;
+                }
+                report.found += 1;
+                if !dry {
+                    report.changed += execute!(db,
+                        "UPDATE media SET type='video_note' WHERE account_id=$1 AND chat_id=$2 AND message_id=$3
+                         AND type='video' AND (telegram_file_id IS NULL OR telegram_file_id='' OR telegram_file_id=$4)",
+                        account, chat, i64::from(id), doc.id.to_string()).map_err(database_error)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+enum Operation<'a> {
+    Round {
+        dry: bool,
+        report: &'a mut RoundReport,
+    },
+    Details {
+        apply: bool,
+        report: &'a mut details::Report,
+    },
+}
+
+/// One account's turn in `each_account`.
+enum Turn {
+    /// The account could not be resumed.
+    Unresumed,
+    /// It ran. `true` when it had an archive to work on.
+    Ran(bool),
+    /// It ran, and the remaining accounts must wait, as after a flood wait.
+    Stop,
+}
+
+/// Give each configured account its turn, in order. As 9.14.2 does, one
+/// account's failure fails the command, and with several accounts each
+/// failed account is reported by its index and the command fails only when
+/// every account failed.
+async fn turns(
+    indexes: &[usize],
+    err: &mut dyn std::io::Write,
+    mut turn: impl AsyncFnMut(usize, &mut dyn std::io::Write) -> HandlerResult<Turn>,
+) -> HandlerResult {
+    let (mut completed, mut failed) = (0, 0);
+    for &i in indexes {
+        match turn(i, &mut *err).await {
+            Ok(Turn::Unresumed) => {
+                writeln!(
+                    err,
+                    "Account {i}: could not resume an authorized Telegram account."
+                )?;
+                failed += 1;
+            }
+            Ok(Turn::Ran(archived)) => completed += usize::from(archived),
+            Ok(Turn::Stop) => {
+                completed += 1;
+                break;
+            }
+            Err(Failure::Closed) => return Err(Failure::Closed),
+            Err(failure) if indexes.len() == 1 => return Err(failure),
+            Err(Failure::Failed(message) | Failure::Refused(message)) => {
+                writeln!(err, "Account {i}: {message}")?;
+                failed += 1;
+            }
+            Err(_) => {
+                writeln!(err, "Account {i}: failed.")?;
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 && failed == indexes.len() {
+        return Err(Failure::Reported);
+    }
+    if completed == 0 {
+        return Err(Failure::failed("No authorized archive account available."));
+    }
+    Ok(())
+}
+
+/// How one account's turn ends. A flood wait stops the remaining accounts
+/// even when the shutdown after it failed; that failure is still reported.
+fn settle(
+    i: usize,
+    err: &mut dyn std::io::Write,
+    shut: bool,
+    result: HandlerResult<bool>,
+    flooded: bool,
+) -> HandlerResult<Turn> {
+    if flooded {
+        if !shut {
+            let _ = writeln!(err, "Account {i}: Account shutdown failed.");
+        }
+        result?;
+        return Ok(Turn::Stop);
+    }
+    if !shut {
+        return Err(Failure::failed("Account shutdown failed."));
+    }
+    Ok(Turn::Ran(result?))
+}
+
+async fn each_account(
+    ctx: &mut Context<'_>,
+    chat: Option<i64>,
+    op: &mut Operation<'_>,
+) -> HandlerResult {
+    let config = ctx.config;
+    let indexes: Vec<usize> = config.accounts.iter().map(|a| a.index).collect();
+    let err = &mut *ctx.err;
+    with_db(ctx.env, async |db| {
+        crate::runtime::check_schema(db).await?;
+        turns(&indexes, err, async |i, err| {
+            let Ok(client) = crate::runtime::resume(config, i).await else {
+                return Ok(Turn::Unresumed);
+            };
+            let result: HandlerResult<bool> = async {
+                let Some(account) = owner(db, client.me().id()).await.map_err(database_error)?
+                else {
+                    writeln!(err, "No archive for an authorized account.")?;
+                    return Ok(false);
+                };
+                let source = client.backup();
+                match op {
+                    Operation::Round { dry, report } => {
+                        rounds(db, &Reader::new(source), account, chat, *dry, report).await?
+                    }
+                    Operation::Details { apply, report } => {
+                        let scope = config.for_account(i).expect("configured index");
+                        details::run(db, account, chat, source, scope, *apply, report).await?;
+                    }
+                }
+                Ok(true)
+            }
+            .await;
+            let shut = client.shutdown().await.is_ok();
+            let flooded = matches!(op, Operation::Details{report,..} if report.flood.is_some());
+            settle(i, err, shut, result, flooded)
+        })
+        .await
+    })
+    .await
+}
+
+pub async fn reclassify_round_videos(
+    mut ctx: Context<'_>,
+    chat_id: Option<i64>,
+    dry: bool,
+) -> HandlerResult {
+    let mut report = RoundReport::default();
+    each_account(
+        &mut ctx,
+        chat_id,
+        &mut Operation::Round {
+            dry,
+            report: &mut report,
+        },
+    )
+    .await?;
+    let prefix = if dry { "[DRY RUN] " } else { "" };
+    writeln!(ctx.out, "\n{prefix}Round-video reclassification complete:")?;
+    writeln!(ctx.out, "  Chats scanned:      {}", report.chats)?;
+    writeln!(ctx.out, "  Round videos found: {}", report.found)?;
+    writeln!(ctx.out, "  Rows re-typed:      {}", report.changed)?;
+    if report.errors != 0 {
+        writeln!(ctx.out, "  Chats with errors:  {}", report.errors)?;
+    }
+    Ok(())
+}
+
+pub async fn backfill_details(
+    mut ctx: Context<'_>,
+    chat_id: Option<i64>,
+    apply: bool,
+) -> HandlerResult<Option<u64>> {
+    let mut report = details::Report::default();
+    each_account(
+        &mut ctx,
+        chat_id,
+        &mut Operation::Details {
+            apply,
+            report: &mut report,
+        },
+    )
+    .await?;
+    report.render(ctx.out, apply)?;
+    Ok(report.flood.map(u64::from))
+}

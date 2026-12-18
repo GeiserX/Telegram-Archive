@@ -442,16 +442,37 @@ pub async fn connect(url: &str) -> Result<Database> {
     with_timeout(url, timeout.trim().parse().unwrap_or(60.0)).await
 }
 
-pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
+/// What [`with_timeout`] would open, parsed without opening anything.
+pub(crate) enum Target<'a> {
+    Sqlite(&'a str, Box<SqliteConnectOptions>),
+    Postgres(Box<PgConnectOptions>),
+}
+
+pub(crate) fn target(url: &str) -> Result<Target<'_>> {
     let (scheme, rest) = url.split_once(':').ok_or(Error::InvalidUrl)?;
-    let db = match scheme {
-        "sqlite" | "sqlite+aiosqlite" => sqlite(rest, timeout).await,
+    match scheme {
+        "sqlite" | "sqlite+aiosqlite" => {
+            let target = sqlite_target(rest);
+            let path = target.split_once('?').map_or(target, |(path, _)| path);
+            if path.is_empty() {
+                return Err(Error::InvalidUrl);
+            }
+            let options = SqliteConnectOptions::from_str(target).map_err(|_| Error::InvalidUrl)?;
+            Ok(Target::Sqlite(target, Box::new(options)))
+        }
         "postgres" | "postgresql" | "postgresql+asyncpg" | "postgres+asyncpg"
             if rest.starts_with("//") =>
         {
-            postgres(postgres_options(url)?.disable_statement_logging(), ACQUIRE).await
+            Ok(Target::Postgres(Box::new(postgres_options(url)?)))
         }
         _ => Err(Error::InvalidUrl),
+    }
+}
+
+pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
+    let db = match target(url)? {
+        Target::Sqlite(target, options) => sqlite(target, *options, timeout).await,
+        Target::Postgres(opts) => postgres(opts.disable_statement_logging(), ACQUIRE).await,
     }?;
     match &db {
         Database::Sqlite(pool) => {
@@ -482,14 +503,9 @@ pub(crate) async fn with_timeout(url: &str, timeout: f64) -> Result<Database> {
     Ok(db)
 }
 
-async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
-    let target = sqlite_target(rest);
-    let (path, params) = target.split_once('?').unwrap_or((target, ""));
-    if path.is_empty() {
-        return Err(Error::InvalidUrl);
-    }
-    let mut options = SqliteConnectOptions::from_str(target)
-        .map_err(|_| Error::InvalidUrl)?
+async fn sqlite(target: &str, options: SqliteConnectOptions, timeout: f64) -> Result<Database> {
+    let (_, params) = target.split_once('?').unwrap_or((target, ""));
+    let mut options = options
         .disable_statement_logging()
         .busy_timeout(busy_timeout(timeout))
         .pragma("cache_size", "-64000");
@@ -546,7 +562,15 @@ async fn sqlite(rest: &str, timeout: f64) -> Result<Database> {
     pool.connect_with(options)
         .await
         .map(Database::Sqlite)
-        .map_err(|error| open_failed(target, sqlx_cause(&error)))
+        .map_err(|error| {
+            // SQLITE_NOTADB stays its own error: status reports such a file
+            // with the 9.x diagnostic.
+            if crate::sqlite_code(&error).map(|code| code & 0xff) == Some(26) {
+                Error::NotDatabase
+            } else {
+                open_failed(target, sqlx_cause(&error))
+            }
+        })
 }
 
 /// A missing file, or an empty one an installer made, has no journal mode yet.
@@ -728,6 +752,20 @@ async fn read_stamp_inner(url: &str, limit: Duration) -> Result<Option<String>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn distinguish_invalid_sqlite_from_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let url = format!("sqlite:///{}?mode=rw", path.display());
+        assert!(matches!(
+            connect(&url).await.unwrap_err(),
+            Error::OpenAt { .. }
+        ));
+        std::fs::write(&path, b"invalid SQLite fixture").unwrap();
+        assert_eq!(connect(&url).await.unwrap_err(), Error::NotDatabase);
+        assert_eq!(std::fs::read(path).unwrap(), b"invalid SQLite fixture");
+    }
 
     #[tokio::test]
     async fn a_sqlite_open_error_names_the_path_and_the_cause() {

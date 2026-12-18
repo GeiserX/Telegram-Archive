@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Per-account client and listener bookkeeping for the scheduler adapter.
+//!
+//! A Telegram client hands out its update receiver once, so a listener
+//! restart needs a fresh client. Closing a listener therefore only joins its
+//! task and marks the client as spent. The next attach replaces it under the
+//! client lock, after any sweep on that account has finished with it.
+use futures_util::future::{BoxFuture, FutureExt, Shared};
+use std::{
+    future::Future,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use ta_schedule::runtime::{Connection, JobError, JobResult, Listener};
+use tokio::{
+    sync::{Mutex as AsyncMutex, oneshot},
+    task::AbortHandle,
+    time::Instant,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Failure {
+    /// Telegram asked for this many seconds before the next request.
+    Flood(u32),
+    Other,
+}
+
+pub(super) type Outcome = Result<(), Failure>;
+
+/// Serialize replacement and sweeps per account. Status reads stay
+/// synchronous, so the watchdog never waits on a sweep to see a dead listener.
+pub(super) struct Slot<C> {
+    pub(super) client: AsyncMutex<Option<Arc<C>>>,
+    state: Mutex<State>,
+}
+
+impl<C> Default for Slot<C> {
+    fn default() -> Self {
+        Self {
+            client: AsyncMutex::new(None),
+            state: Mutex::new(State::default()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    generation: u64,
+    connected: bool,
+    /// The current client already gave its update receiver to a listener.
+    spent: bool,
+    worker: Option<Worker>,
+    retry_after: Option<Instant>,
+}
+
+struct Worker {
+    stop: Option<oneshot::Sender<()>>,
+    ready: Option<oneshot::Receiver<()>>,
+    // Joinable by reference: a cancelled close leaves the worker reachable
+    // for teardown, so its client reference is never detached.
+    done: Shared<BoxFuture<'static, Outcome>>,
+    handle: AbortHandle,
+    scope: Vec<(i64,)>,
+    generation: u64,
+    listened: Arc<AtomicBool>,
+    requested: bool,
+}
+
+impl<C> Slot<C> {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    pub(super) fn connection(&self) -> Connection {
+        let state = self.state();
+        Connection {
+            generation: state.connected.then_some(state.generation),
+            connected: state.connected,
+            identified: state.connected,
+        }
+    }
+
+    pub(super) fn listener(&self) -> Listener {
+        match &self.state().worker {
+            None => Listener::Absent,
+            Some(w) if w.handle.is_finished() => Listener::Dead,
+            Some(_) => Listener::Running,
+        }
+    }
+
+    pub(super) fn retry_at(&self) -> Option<Instant> {
+        self.state()
+            .retry_after
+            .filter(|&until| until > Instant::now())
+    }
+
+    pub(super) fn flooded(&self) -> bool {
+        self.retry_at().is_some()
+    }
+
+    /// Never shorten a server-mandated wait that is already pending.
+    pub(super) fn defer(&self, seconds: u32) {
+        let until = Instant::now() + Duration::from_secs(seconds.into());
+        let mut state = self.state();
+        state.retry_after = Some(state.retry_after.map_or(until, |t| t.max(until)));
+    }
+
+    pub(super) fn spent(&self) -> bool {
+        self.state().spent
+    }
+
+    /// Call with the client lock held and the slot empty.
+    pub(super) fn install(&self, guard: &mut Option<Arc<C>>, client: C) {
+        *guard = Some(Arc::new(client));
+        let mut state = self.state();
+        state.generation += 1;
+        state.connected = true;
+        state.spent = false;
+    }
+
+    /// Take the client for shutdown only when nothing else holds it. On
+    /// refusal the slot keeps the client, so no second client can open on
+    /// the same session while the first still runs.
+    pub(super) fn release(&self, guard: &mut Option<Arc<C>>) -> JobResult<Option<C>> {
+        let client = match guard.take().map(Arc::try_unwrap) {
+            None => None,
+            Some(Ok(client)) => Some(client),
+            Some(Err(shared)) => {
+                *guard = Some(shared);
+                return Err(JobError);
+            }
+        };
+        let mut state = self.state();
+        state.connected = false;
+        state.spent = false;
+        Ok(client)
+    }
+
+    /// Call with the client lock held, after cloning the client for `task`.
+    pub(super) fn spawn(
+        &self,
+        task: impl Future<Output = Outcome> + Send + 'static,
+        stop: oneshot::Sender<()>,
+        ready: oneshot::Receiver<()>,
+        scope: Vec<(i64,)>,
+        listened: Arc<AtomicBool>,
+    ) -> JobResult {
+        let mut state = self.state();
+        if state.worker.is_some() {
+            return Err(JobError);
+        }
+        let task = tokio::spawn(task);
+        let handle = task.abort_handle();
+        let done = task
+            .map(|joined| joined.unwrap_or(Err(Failure::Other)))
+            .boxed()
+            .shared();
+        state.worker = Some(Worker {
+            stop: Some(stop),
+            ready: Some(ready),
+            done,
+            handle,
+            scope,
+            generation: state.generation,
+            listened,
+            requested: false,
+        });
+        Ok(())
+    }
+
+    pub(super) fn take_ready(&self) -> Option<oneshot::Receiver<()>> {
+        self.state().worker.as_mut().and_then(|w| w.ready.take())
+    }
+
+    /// A listener reads its tracked chats once, at open. Ask it to stop when
+    /// the scope changed; the watchdog reopens it and it is not a failure.
+    pub(super) fn reload(&self, scope: &[(i64,)]) {
+        if let Some(w) = &mut self.state().worker
+            && w.scope != scope
+        {
+            w.requested = true;
+            drop(w.stop.take());
+        }
+    }
+
+    /// Stop and join the listener without the client lock, so a dead
+    /// listener is cleared even while a sweep holds this account's client.
+    /// A listener that ended before any stop request is a failure. A flood
+    /// during its setup defers the next attempt.
+    pub(super) async fn close(&self) -> JobResult {
+        let (done, requested) = {
+            let mut state = self.state();
+            let Some(w) = state.worker.as_mut() else {
+                return Ok(());
+            };
+            w.requested |= !w.handle.is_finished();
+            drop(w.stop.take());
+            (w.done.clone(), w.requested)
+        };
+        let outcome = done.clone().await;
+        {
+            let mut state = self.state();
+            if state.worker.as_ref().is_some_and(|w| w.done.ptr_eq(&done)) {
+                let w = state.worker.take().expect("checked above");
+                if w.generation == state.generation && w.listened.load(Ordering::Acquire) {
+                    state.spent = true;
+                }
+            }
+        }
+        match outcome {
+            Ok(()) if requested => Ok(()),
+            Err(Failure::Flood(seconds)) => {
+                self.defer(seconds);
+                Err(JobError)
+            }
+            _ => Err(JobError),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake;
+
+    /// Spawn a worker that holds its own client reference, like live::run.
+    async fn worker<F>(slot: &Slot<Fake>, listened: bool, body: F) -> oneshot::Sender<()>
+    where
+        F: FnOnce(oneshot::Receiver<()>) -> BoxFuture<'static, Outcome>,
+    {
+        let held = slot.client.lock().await.clone().unwrap();
+        let (stop, rx) = oneshot::channel();
+        let (ready_tx, ready) = oneshot::channel();
+        let (gate_tx, gate) = oneshot::channel::<()>();
+        let body = body(rx);
+        slot.spawn(
+            async move {
+                let _ = gate.await;
+                let outcome = body.await;
+                drop((held, ready_tx));
+                outcome
+            },
+            stop,
+            ready,
+            vec![(1,)],
+            Arc::new(AtomicBool::new(listened)),
+        )
+        .unwrap();
+        gate_tx
+    }
+
+    async fn connected() -> Slot<Fake> {
+        let slot = Slot::default();
+        slot.install(&mut *slot.client.lock().await, Fake);
+        slot
+    }
+
+    async fn settle(slot: &Slot<Fake>) {
+        while slot.listener() == Listener::Running {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dead_listener_closes_while_a_sweep_holds_the_client() {
+        let slot = connected().await;
+        worker(&slot, true, |_| async { Err(Failure::Other) }.boxed())
+            .await
+            .send(())
+            .unwrap();
+        settle(&slot).await;
+        assert_eq!(slot.listener(), Listener::Dead);
+        let sweep = slot.client.lock().await;
+        let closed = tokio::time::timeout(Duration::from_secs(5), slot.close()).await;
+        assert_eq!(
+            closed.expect("close must not wait for the sweep"),
+            Err(JobError)
+        );
+        assert_eq!(slot.listener(), Listener::Absent);
+        // The sweep keeps its client; only the next attach replaces it.
+        assert!(sweep.is_some());
+        assert!(slot.connection().connected);
+        assert!(slot.spent());
+    }
+
+    #[tokio::test]
+    async fn failed_setup_keeps_the_client_and_defers_on_flood() {
+        let slot = connected().await;
+        worker(&slot, false, |_| async { Err(Failure::Flood(300)) }.boxed())
+            .await
+            .send(())
+            .unwrap();
+        settle(&slot).await;
+        assert_eq!(slot.close().await, Err(JobError));
+        assert!(!slot.spent(), "no receiver was taken, so no reconnect");
+        let until = slot.retry_at().expect("flood must defer the restart");
+        assert!(until >= Instant::now() + Duration::from_secs(299));
+        slot.defer(10);
+        assert_eq!(slot.retry_at(), Some(until), "a shorter wait never wins");
+    }
+
+    #[tokio::test]
+    async fn release_refuses_while_a_listener_holds_the_client() {
+        let slot = connected().await;
+        let gate = worker(&slot, true, |stop| {
+            async move {
+                let _ = stop.await;
+                Ok(())
+            }
+            .boxed()
+        })
+        .await;
+        {
+            let mut guard = slot.client.lock().await;
+            assert!(slot.release(&mut guard).is_err());
+            assert!(guard.is_some(), "the slot keeps the client");
+            assert!(slot.connection().connected);
+        }
+        drop(gate);
+        assert_eq!(slot.close().await, Ok(()));
+        let mut guard = slot.client.lock().await;
+        assert!(slot.release(&mut guard).unwrap().is_some());
+        assert!(guard.is_none());
+        assert!(!slot.connection().connected);
+    }
+
+    #[tokio::test]
+    async fn scope_reload_is_a_clean_stop_and_a_self_ended_listener_is_not() {
+        let slot = connected().await;
+        worker(&slot, true, |_| async { Ok(()) }.boxed())
+            .await
+            .send(())
+            .unwrap();
+        settle(&slot).await;
+        assert_eq!(slot.close().await, Err(JobError), "ended without a request");
+
+        let gate = worker(&slot, true, |stop| {
+            async move {
+                let _ = stop.await;
+                Ok(())
+            }
+            .boxed()
+        })
+        .await;
+        gate.send(()).unwrap();
+        slot.reload(&[(1,)]);
+        assert_eq!(slot.listener(), Listener::Running, "same scope keeps it");
+        slot.reload(&[(1,), (2,)]);
+        settle(&slot).await;
+        assert_eq!(slot.close().await, Ok(()));
+        assert_eq!(slot.listener(), Listener::Absent);
+    }
+
+    #[tokio::test]
+    async fn cancelled_close_leaves_the_listener_reachable() {
+        let slot = connected().await;
+        let (finish, hold) = oneshot::channel::<()>();
+        // Finish a started write before honouring the stop request.
+        let gate = worker(&slot, true, |_| {
+            async move {
+                let _ = hold.await;
+                Ok(())
+            }
+            .boxed()
+        })
+        .await;
+        gate.send(()).unwrap();
+        let first = tokio::time::timeout(Duration::from_millis(20), slot.close()).await;
+        assert!(first.is_err(), "close is still joining");
+        assert_ne!(slot.listener(), Listener::Absent);
+        {
+            let mut guard = slot.client.lock().await;
+            assert!(slot.release(&mut guard).is_err(), "the task still holds it");
+        }
+        finish.send(()).unwrap();
+        assert_eq!(slot.close().await, Ok(()));
+        assert_eq!(slot.listener(), Listener::Absent);
+        let mut guard = slot.client.lock().await;
+        assert!(slot.release(&mut guard).unwrap().is_some());
+    }
+}

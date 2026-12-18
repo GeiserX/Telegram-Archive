@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
+#![recursion_limit = "256"]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+#![cfg_attr(test, allow(clippy::print_stdout, clippy::print_stderr))]
+
+mod export;
+mod gaps;
+mod media;
+mod runtime;
+mod status;
+mod storage;
+
+pub use runtime::backup_account;
+
+use chrono::{Duration, Utc};
+use std::{env, ffi::OsString, io, process::ExitCode};
+use storage::{Target, db_error, with_db};
+use ta_command::{
+    Context, Environment, Failure, HandlerResult, Handlers, Import, Merge, optional_id,
+};
+use ta_schedule::{runtime::DEFAULT_HEARTBEAT_FILE, status::heartbeat_file_fresh};
+
+struct Commands;
+
+impl Handlers for Commands {
+    async fn migration_status(&mut self, env: &Environment) -> HandlerResult<String> {
+        let url = Target::resolve(env)?.database_url().map_err(db_error)?;
+        let stamp = ta_db::read_stamp(&url).await.map_err(db_error)?;
+        Ok(match stamp {
+            Some(current) if current == ta_db::HEAD => format!("{current} (head)"),
+            Some(current) => current,
+            None => "unstamped".to_owned(),
+        })
+    }
+
+    async fn migrate(&mut self, env: &Environment) -> HandlerResult<Vec<String>> {
+        with_db(env, async |db| {
+            let migrated = db.migrate_report().await.map_err(db_error)?;
+            Ok(migrated.warning().into_iter().collect())
+        })
+        .await
+    }
+
+    async fn backfill_topics(&mut self, ctx: Context<'_>, chat_id: i64) -> HandlerResult<bool> {
+        runtime::backfill_topics(ctx, chat_id).await
+    }
+
+    async fn migrate_shared_media(&mut self, ctx: Context<'_>) -> HandlerResult {
+        media::maintenance(ctx).await
+    }
+
+    async fn reclassify_round_videos(
+        &mut self,
+        ctx: Context<'_>,
+        chat_id: Option<i64>,
+        dry_run: bool,
+    ) -> HandlerResult {
+        media::reclassify_round_videos(ctx, chat_id, dry_run).await
+    }
+
+    async fn backfill_details(
+        &mut self,
+        ctx: Context<'_>,
+        chat_id: Option<i64>,
+        apply: bool,
+    ) -> HandlerResult<Option<u64>> {
+        media::backfill_details(ctx, chat_id, apply).await
+    }
+
+    async fn check_media(
+        &mut self,
+        ctx: Context<'_>,
+        repair: bool,
+        chat_id: Option<i64>,
+    ) -> HandlerResult<ta_command::MediaReport> {
+        media::check(ctx, repair, chat_id).await
+    }
+
+    async fn import_telethon(
+        &mut self,
+        ctx: Context<'_>,
+        from: String,
+        account: Option<usize>,
+    ) -> HandlerResult {
+        runtime::import_telethon(ctx, from, account).await
+    }
+
+    async fn auth(&mut self, ctx: Context<'_>, qr: bool) -> HandlerResult {
+        runtime::auth(ctx, qr).await
+    }
+
+    async fn backup(&mut self, ctx: Context<'_>) -> HandlerResult {
+        runtime::backup(ctx).await
+    }
+
+    async fn fill_gaps(&mut self, ctx: Context<'_>, chat_id: Option<i64>) -> HandlerResult {
+        gaps::run(ctx, chat_id).await
+    }
+
+    async fn export(
+        &mut self,
+        ctx: Context<'_>,
+        args: ta_command::Export,
+        _window: ta_command::Window,
+    ) -> HandlerResult {
+        export::backup(ctx, args).await
+    }
+    async fn export_chat(
+        &mut self,
+        ctx: Context<'_>,
+        args: ta_command::ExportChat,
+        _window: ta_command::Window,
+        _html: Option<ta_command::Html>,
+    ) -> HandlerResult {
+        export::chat(ctx, args).await
+    }
+
+    async fn listener(&mut self, ctx: Context<'_>) -> HandlerResult {
+        runtime::standalone(ctx).await
+    }
+
+    async fn schedule(&mut self, ctx: Context<'_>) -> HandlerResult {
+        runtime::schedule(ctx).await
+    }
+
+    async fn status(&mut self, ctx: Context<'_>, json: bool) -> HandlerResult<bool> {
+        status::status(ctx, json).await
+    }
+
+    async fn stats(&mut self, ctx: Context<'_>) -> HandlerResult {
+        status::stats(ctx).await
+    }
+
+    async fn list_chats(&mut self, ctx: Context<'_>) -> HandlerResult {
+        status::chats(ctx).await
+    }
+
+    async fn merge(&mut self, ctx: Context<'_>, args: Merge) -> HandlerResult {
+        let options = ta_merge::MergeOptions {
+            source: args.source,
+            source_media: args.source_media.map(Into::into),
+            account: args.account,
+            add_missing_parents: args.add_missing_parents,
+            dry_run: args.dry_run,
+            target_url: Target::resolve(ctx.env)?.merge_location()?,
+            target_media: ctx.config.media_path.clone(),
+        };
+        let report = ta_merge::merge_archives(&options)
+            .await
+            .map_err(|e| match e {
+                ta_merge::MergeError::Refused(reason) => {
+                    Failure::Failed(format!("Merge refused: {reason}"))
+                }
+                _ => Failure::Failed(format!("Merge failed: {e}.")),
+            })?;
+        for line in ta_merge::format_report(&report) {
+            writeln!(ctx.out, "{line}")?;
+        }
+        Ok(())
+    }
+
+    async fn import(&mut self, ctx: Context<'_>, args: Import) -> HandlerResult {
+        let options = ta_import_store::Options {
+            chat_id_override: optional_id(args.chat_id.as_ref())?,
+            merge: args.merge,
+            skip_media: args.skip_media,
+            dry_run: args.dry_run,
+            max_filename_bytes: ctx
+                .config
+                .media
+                .max_filename_bytes
+                .try_into()
+                .map_err(|_| Failure::failed("Invalid filename length."))?,
+            ..Default::default()
+        };
+        let summary = with_db(ctx.env, async |db| {
+            ta_import_store::import(db, args.path.as_ref(), &ctx.config.media_path, &options)
+                .await
+                .map_err(|e| match e {
+                    ta_import::Error::Io(_) | ta_import::Error::Storage(_) => {
+                        Failure::failed("Import failed while reading or storing the export.")
+                    }
+                    _ => Failure::Failed(format!("Import failed: {e}")),
+                })
+        })
+        .await?;
+        // A missing or unreadable HTML page must never pass silently.
+        for warning in &summary.warnings {
+            writeln!(ctx.err, "warning: {warning}")?;
+        }
+        let prefix = if args.dry_run { "[DRY RUN] " } else { "" };
+        writeln!(ctx.out, "\n{prefix}Import complete:")?;
+        writeln!(ctx.out, "  Chats: {}", summary.chats_imported)?;
+        writeln!(ctx.out, "  Messages: {}", summary.total_messages)?;
+        writeln!(ctx.out, "  Media files: {}", summary.total_media)?;
+        for detail in summary.details {
+            writeln!(
+                ctx.out,
+                "  - {} (ID {}): {} messages, {} media",
+                detail.chat_name.as_deref().unwrap_or("None"),
+                detail.chat_id,
+                detail.messages,
+                detail.media,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn heartbeat(env: &Environment) -> &str {
+    env.get("HEARTBEAT_FILE").unwrap_or(DEFAULT_HEARTBEAT_FILE)
+}
+
+// Liveness must work even when the archive or configuration is unavailable.
+// Like the container probe, use only process settings and the file's mtime.
+fn check_health(env: &Environment, args: &[OsString]) -> u8 {
+    if matches!(args, [opt] if opt == "-h" || opt == "--help") {
+        return ta_say::status(ta_say::out!(
+            "usage: telegram-archive check-health\nCheck the scheduler heartbeat file."
+        ));
+    }
+    if !args.is_empty() {
+        ta_say::err!("usage: telegram-archive check-health");
+        return 2;
+    }
+    let Some(age) = env
+        .get("HEARTBEAT_MAX_AGE_SECONDS")
+        .unwrap_or("180")
+        .trim()
+        .parse()
+        .ok()
+        .and_then(Duration::try_seconds)
+        .filter(|age| *age > Duration::zero())
+    else {
+        ta_say::err!("Invalid HEARTBEAT_MAX_AGE_SECONDS.");
+        return 1;
+    };
+    u8::from(!heartbeat_file_fresh(heartbeat(env), Utc::now(), age))
+}
+
+/// Recognize a legacy command after the same leading options in both
+/// the configuration loader and the command dispatcher.
+pub fn is_command_prefix(prefix: &[OsString]) -> bool {
+    let prefix = prefix
+        .strip_suffix(&[OsString::from("--")])
+        .unwrap_or(prefix);
+    ta_command::parse(prefix).is_ok_and(|cli| cli.command.is_none())
+}
+
+/// The 9.x module entry point this process was started as, such as
+/// `telegram_archive.listener`, or `None` for the plain executable.
+pub fn entry_point() -> Option<String> {
+    let argv0 = env::args_os().next()?;
+    std::path::Path::new(&argv0)
+        .file_name()
+        .and_then(|v| v.to_str())
+        .filter(|v| v.starts_with("telegram_archive.") || v.starts_with("src."))
+        .map(str::to_owned)
+}
+
+/// Execute the native command selected by this process's argument vector.
+pub async fn run(mut env: Environment, mut args: Vec<OsString>) -> ExitCode {
+    // Validate the prefix with the real parser, without applying --data-dir
+    // or loading dotenv for a probe. An alias can itself be an option value.
+    for i in 0..args.len() {
+        let Some(name @ ("check-health" | "run" | "scheduler")) = args[i].to_str() else {
+            continue;
+        };
+        if !is_command_prefix(&args[..i]) {
+            continue;
+        }
+        if name == "check-health" {
+            return check_health(&env, &args[i + 1..]).into();
+        }
+        args[i] = if name == "run" { "backup" } else { "schedule" }.into();
+        break;
+    }
+    let entry = entry_point();
+    let code = ta_command::run(
+        entry.as_deref().unwrap_or("telegram-archive"),
+        args,
+        &mut env,
+        &mut Commands,
+        &mut io::stdout(),
+        &mut io::stderr(),
+    )
+    .await;
+    code.into()
+}
