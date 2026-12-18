@@ -65,20 +65,40 @@ V10_INDEX_LINE = re.compile(r"^(?:[a-z-]+ )?schema \('index', '([^']+)'")
 V10_MARKER = ".telegram-archive-database.json"
 
 
+# A state line may carry one label ("tree", "resume", "no-repeats") before
+# the entry, in this module's format or the backup driver's JSON one.
+ENTRY_LINE = re.compile(r"^(?:[a-z-]+ )?(?:(?P<kind>file|directory|link) (?P<name>\S+)|(?P<json>\[.*\]))")
+
+
+def entry_of(line: str) -> tuple[str, str] | None:
+    """The (kind, name) a tree line describes, or None for any other state line."""
+    m = ENTRY_LINE.match(line)
+    if m is None:
+        return None
+    if m["kind"]:
+        return m["kind"], m["name"]
+    try:
+        entry = json.loads(m["json"])
+    except ValueError:
+        return None
+    if not (isinstance(entry, list) and len(entry) >= 2 and all(isinstance(e, str) for e in entry[:2])):
+        return None
+    return {"sha256": "file", "symlink": "link"}.get(entry[0], entry[0]), entry[1]
+
+
 def is_v10_marker(line: str) -> bool:
-    """A file line for the identity record, in this module's or the backup driver's format."""
-    body = line.removeprefix("tree ")
-    if body.startswith("file "):
-        name = body.split(" ")[1]
-    else:
-        try:
-            entry = json.loads(body)
-        except ValueError:
-            return False
-        if not (isinstance(entry, list) and len(entry) == 3 and entry[0] == "sha256"):
-            return False
-        name = entry[1]
-    return Path(name).name == V10_MARKER
+    """A file line for the identity record."""
+    entry = entry_of(line)
+    return entry is not None and entry[0] == "file" and Path(entry[1]).name == V10_MARKER
+
+
+def is_thumbnail_cache(line: str) -> bool:
+    """An entry under media/.thumbs: a cache 9.x fills after each download and v10 on first view."""
+    entry = entry_of(line)
+    if entry is None:
+        return False
+    parts = Path(entry[1]).parts
+    return any(parts[i : i + 2] == ("media", ".thumbs") for i in range(len(parts) - 1))
 
 
 def without_v10_indexes(state: list[str]) -> list[str]:
