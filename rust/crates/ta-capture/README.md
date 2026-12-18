@@ -5,7 +5,9 @@ the matching authorized user account, migrated database and a Tokio runtime
 with I/O and time enabled. Await the result before starting the next account.
 The caller owns login, shutdown and scheduling. Backup progress keys are
 global. `Report` counts observed messages and completed transfers, excluding
-files reused from disk. Respect the delay in `CaptureError::Flood`.
+media files reused from disk. A map picture counts once for each message that
+gets one, also when it reuses the picture of an earlier message. Respect the
+delay in `CaptureError::Flood`.
 
 ## Live history
 
@@ -13,7 +15,7 @@ files reused from disk. Respect the delay in `CaptureError::Flood`.
   duplicates. Priority chats come first. Direct mode uses the peer cache,
   a bounded scan and a second lookup. An exact match wins and ambiguous
   bare IDs stay unresolved. Migration reconciliation requires a nonempty
-  primary selection. A complete scan records unresolved configured IDs per
+  selection in either dialog list. A complete scan records unresolved configured IDs per
   account and scan limit. A new missing ID or a higher limit allows another
   scan. The five-minute deadline covers regular and archived dialogs together.
 - Outside whitelist mode, `EXCLUDE_DELETE_EXISTING=true` applies to explicitly

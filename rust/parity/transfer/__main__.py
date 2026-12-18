@@ -89,7 +89,25 @@ class Generated:
             row[column] = ("generated", self.stamps[key][1])
 
 
-def rows(path, generated, step, start, end, *, recount_overlap=False):
+def v10_progress(row, export):
+    """Read a 10.x JSON import checkpoint as the 9.x row it stands for.
+
+    10.x keeps its own checkpoint under ``import_progress_v10`` and names the
+    fingerprint's hash ``sha256:`` instead of the file length. 9.x and 10.x do
+    not read each other's progress (changelog.d/rust%2Fimport-resume.md:1,
+    docs/operations/maintenance.md:65). The chats it records must still match.
+    """
+    if row["key"] == "import_progress":
+        raise ValueError("candidate wrote the 9.x import checkpoint")
+    if row["key"] != "import_progress_v10":
+        return
+    row["key"] = "import_progress"
+    if row["value"]:
+        size = len(export.read_bytes())
+        row["value"] = row["value"].replace('"fingerprint": "sha256:', f'"fingerprint": "{size}:', 1)
+
+
+def rows(path, generated, step, start, end, *, recount_overlap=False, export=None):
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"expected regular database {path}")
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
@@ -106,6 +124,8 @@ def rows(path, generated, step, start, end, *, recount_overlap=False):
                 row = dict(zip(columns, values, strict=True))
                 if generated:
                     generated.normalize(table, row, step, start, end)
+                if export and table == "metadata":
+                    v10_progress(row, export)
                 if recount_overlap and table == "sync_status" and (row["account_id"], row["chat_id"]) == (1, GROUP):
                     # 9.14.2 adds the three overlapping messages twice. Preserve
                     # that exact reference expectation and independently require
@@ -166,16 +186,48 @@ def disk(root, databases, exports, step, start, end):
                 yield f"file {name} {data!r}"
 
 
-def snapshot(root, case, step, result, start, end, generated, exports, *, recount_overlap=False):
+def snapshot(root, case, step, result, start, end, generated, exports, *, recount_overlap=False, v10=False):
     databases = (DB, SOURCE) if case == "merge" else (DB,)
     state = [f"exit {result.returncode}"]
     for path in databases:
         state.extend(
             f"{path} {line}"
-            for line in sorted(rows(root / path, generated, step, start, end, recount_overlap=recount_overlap))
+            for line in sorted(
+                rows(
+                    root / path,
+                    generated,
+                    step,
+                    start,
+                    end,
+                    recount_overlap=recount_overlap,
+                    export=root / "desktop/result.json" if v10 else None,
+                )
+            )
         )
     state.extend(disk(root, databases, exports, step, start, end))
     return state
+
+
+# 10.x does not mark a refused chat as started, so rerunning a finished import
+# stays refused until --merge (changelog.d/rust%2Fimport-resume.md:1,
+# docs/operations/maintenance.md:65). 9.14.2 records the refused chat in its
+# checkpoint, resumes it on the next run and succeeds on the third rerun.
+REFUSALS = ("refuse", "retry-first", "retry-second")
+REFUSED = (b"chat already has messages", b"--merge")
+MARKER = re.compile(r"(metadata \{'key': 'import_progress', 'value': )'.+'\}$")
+
+
+def refused(load: list[str], python: list[str], step) -> list[str]:
+    """State the 9.x reference as 10.x must leave it after a refusal.
+
+    At the first refusal 9.x changes only its checkpoint, so that row is the
+    only one restated and everything else is still compared. After it, 9.x
+    imports on the strength of that checkpoint, so 10.x must still exit 1 and
+    leave the archive exactly as the 9.x load left it.
+    """
+    if step.name == "refuse":
+        return [MARKER.sub(r"\1''}", line) for line in python]
+    return ["exit 1", *load[1:]]
 
 
 def compare(base: Path, blank: Path, case: str, candidate: list[str]) -> int:
@@ -187,15 +239,21 @@ def compare(base: Path, blank: Path, case: str, candidate: list[str]) -> int:
         shutil.copytree(template, root, symlinks=True)
         sides.append((root, command, Generated() if case in ("import", "resume", "html") else None, {}))
     failures = 0
+    load = None
     for step in CASES[case]:
         print(f"{case}/{step.name}  {shlex.join(step.args)}", flush=True)
+        refusal = candidate != PYTHON and case == "import" and step.name in REFUSALS
         states = []
         for root, command, generated, exports in sides:
             prepare_step(root, step)
             result, start, end = invoke(root, command, step.args)
-            if result.returncode != step.status:
-                print(f"{root.name} returned {result.returncode}, expected {step.status}")
+            status = 1 if refusal and root.name == "candidate" else step.status
+            if result.returncode != status:
+                print(f"{root.name} returned {result.returncode}, expected {status}")
                 print((result.stdout + result.stderr).decode(errors="replace"))
+                failures += 1
+            if refusal and root.name == "candidate" and not all(part in result.stderr for part in REFUSED):
+                print(f"candidate did not refuse with --merge: {result.stderr.decode(errors='replace')!r}")
                 failures += 1
             if root.name == "python" and result.returncode == step.status:
                 check_reference(root, step)
@@ -213,8 +271,14 @@ def compare(base: Path, blank: Path, case: str, candidate: list[str]) -> int:
                     generated,
                     exports,
                     recount_overlap=overlap and root.name == "python",
+                    v10=candidate != PYTHON and root.name == "candidate",
                 )
             )
+        if step.name == "load":
+            load = states[0]
+        if refusal:
+            print(f"{step.name} known difference: 9.x resumes a refused chat, 10.x refuses until --merge")
+            states[0] = refused(load, states[0], step)
         if states[0] != states[1]:
             print(*difflib.unified_diff(*states, "python", "candidate", n=0, lineterm=""), sep="\n")
             failures += 1

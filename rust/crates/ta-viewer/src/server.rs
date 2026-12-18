@@ -24,7 +24,7 @@ pub fn serve() -> ExitCode {
 async fn run() -> Result<(), String> {
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
-    let (listener, app) = tokio::select! {
+    let (listener, app, stopping) = tokio::select! {
         biased;
         result = &mut shutdown => return result.map_err(str::to_owned),
         result = start() => result?,
@@ -50,10 +50,38 @@ async fn run() -> Result<(), String> {
     let _ = stop.send(());
     // Both parity drivers allow five seconds, including runtime teardown.
     match tokio::time::timeout(Duration::from_secs(3), server).await {
-        Ok(result) => result.map_err(|_| "Viewer server failed".to_owned()),
+        Ok(result) => result.map_err(|_| "Viewer server failed".to_owned())?,
         Err(_) => {
             eprintln!("Viewer shutdown timed out while draining requests");
-            Ok(())
+            return Ok(());
+        }
+    }
+    stopping.finish().await;
+    Ok(())
+}
+
+/// What a clean stop does once the requests have drained. Anything that
+/// does not finish in time leaves no record, so the next start clears the
+/// stored push subscriptions.
+struct Stopping {
+    db: ta_db::Database,
+    delivery: ta_viewer_events::Delivery,
+}
+
+impl Stopping {
+    async fn finish(self) {
+        const NOT_RECORDED: &str =
+            "Clean stop not recorded: stored push subscriptions will be cleared at the next start";
+        if !self.delivery.stop(Duration::from_millis(500)).await {
+            eprintln!("{NOT_RECORDED}");
+            return;
+        }
+        let record = ta_viewer_events::clean_stop::record(&self.db);
+        if !matches!(
+            tokio::time::timeout(Duration::from_millis(500), record).await,
+            Ok(Ok(()))
+        ) {
+            eprintln!("{NOT_RECORDED}");
         }
     }
 }
@@ -78,7 +106,7 @@ async fn shutdown_signal() -> Result<(), &'static str> {
         .map_err(|_| "Cannot listen for viewer shutdown")
 }
 
-async fn start() -> Result<(TcpListener, axum::Router), String> {
+async fn start() -> Result<(TcpListener, axum::Router, Stopping), String> {
     ta_config::environment::load().map_err(|_| "Invalid archive settings")?;
     let host = ta_config::environment::var("VIEWER_HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let port: u16 = ta_config::environment::var("VIEWER_PORT")
@@ -107,17 +135,30 @@ async fn start() -> Result<(TcpListener, axum::Router), String> {
         ),
         Err(_) => eprintln!("warning: Could not check the backup database identity."),
     }
-    if ta_viewer_stats::initialize(&db, settings.backup_path.clone())
+    // Everything that can still fail runs before the start check, so a failed
+    // start keeps the record of the last clean stop. The address is bound but
+    // nothing is served until the check has committed.
+    let transcripts = ta_viewer_transcripts::router(db.clone())?;
+    let transcript_callback = ta_viewer_transcripts::public_router(db.clone())?;
+    let listener = TcpListener::bind((host.trim(), port))
         .await
-        .is_err()
-    {
-        eprintln!("Initial statistics unavailable");
+        .map_err(|_| "Cannot bind viewer address")?;
+    // Committed before push delivery starts and before any request is answered.
+    let cleared = ta_viewer_events::clean_stop::settle(&db)
+        .await
+        .map_err(|_| "Could not check push subscriptions. Check database write permissions.")?;
+    if cleared > 0 {
+        eprintln!(
+            "Cleared {cleared} stored push subscriptions at start. \
+             Browsers subscribe again when the app is opened."
+        );
     }
+    start_statistics(&db, &settings).await;
     config.database = Some(match &db {
         ta_db::Database::Sqlite(pool) => crate::DatabaseProbe::Sqlite(pool.clone()),
         ta_db::Database::Postgres(pool) => crate::DatabaseProbe::Postgres(pool.clone()),
     });
-    let (events, internal, push, updates) =
+    let (events, internal, push, updates, delivery) =
         ta_viewer_events::split_routes(db.clone(), &settings.database_path).await;
     let (changes, mut incoming) =
         tokio::sync::broadcast::channel::<ta_viewer_transcripts::TranscriptChange>(128);
@@ -154,19 +195,106 @@ async fn start() -> Result<(TcpListener, axum::Router), String> {
             ta_viewer_stats::router(db.clone())
                 .layer(axum::Extension(ta_viewer_stats::PushEnabled(push))),
         )
-        .merge(ta_viewer_transcripts::router(db.clone())?)
+        .merge(transcripts)
         .merge(events)
         .merge(ta_viewer_media::router(db.clone()));
     let app = router(
         config,
         ta_viewer_access::router(db.clone(), protected)
             .merge(internal)
-            .merge(
-                ta_viewer_transcripts::public_router(db.clone())?.layer(axum::Extension(changes)),
-            ),
+            .merge(transcript_callback.layer(axum::Extension(changes))),
     );
-    let listener = TcpListener::bind((host.trim(), port))
+    Ok((listener, app, Stopping { db, delivery }))
+}
+
+async fn start_statistics(db: &ta_db::Database, settings: &ta_config::Config) {
+    if ta_viewer_stats::initialize(db, settings.backup_path.clone())
         .await
-        .map_err(|_| "Cannot bind viewer address")?;
-    Ok((listener, app))
+        .is_err()
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "Initial statistics unavailable");
+    }
+    tokio::spawn(ta_viewer_stats::daily(
+        db.clone(),
+        settings.backup_path.clone(),
+        settings.viewer.clone(),
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daily_statistics_refresh_at_the_configured_local_hour() {
+        for delay in [Duration::ZERO, Duration::from_millis(250)] {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap()
+                .block_on(check_daily_refresh(delay));
+        }
+    }
+
+    async fn check_daily_refresh(delay: Duration) {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = ta_config::Config::from_map([
+            ("BACKUP_PATH", dir.path().to_str().unwrap()),
+            ("VIEWER_TIMEZONE", "Europe/Madrid"),
+            ("STATS_CALCULATION_HOUR", "7"),
+        ])
+        .unwrap();
+        let db = ta_db::Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let ta_db::Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let _before = ta_clock::fix("2026-07-01T04:59:00Z".parse().unwrap());
+        start_statistics(&db, &settings).await;
+        sqlx::query(
+            "INSERT INTO chats (account_id,id,ref,type,last_synced_message_id)
+             VALUES (1,41,'a','private',0)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let chats = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT json_extract(value,'$.chats') FROM metadata WHERE key='cached_stats'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        };
+        tokio::time::pause();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(59)).await;
+        tokio::time::resume();
+        assert_eq!(chats().await, 0);
+        // The refresh is the next write on the in-memory pool's only connection.
+        let committed = std::sync::Arc::new(tokio::sync::Notify::new());
+        let signal = committed.clone();
+        let mut conn = pool.acquire().await.unwrap();
+        conn.lock_handle().await.unwrap().set_commit_hook(move || {
+            signal.notify_one();
+            true
+        });
+        drop(conn);
+
+        // Queue the directory walk behind another job while SQLite can still serve reads.
+        let busy = tokio::task::spawn_blocking(move || std::thread::sleep(delay));
+        let _at = ta_clock::fix("2026-07-01T05:00:00Z".parse().unwrap());
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            committed.notified().await;
+            assert_eq!(chats().await, 1);
+        })
+        .await
+        .expect("daily statistics did not commit at the configured hour");
+        busy.await.unwrap();
+    }
 }

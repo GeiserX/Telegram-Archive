@@ -111,7 +111,7 @@ mod tests {
             let mut png = Cursor::new(Vec::new());
             pixels.write_to(&mut png, ImageFormat::Png).unwrap();
             let bytes = render(png.get_ref()).unwrap();
-            assert_eq!(format!("{:x}", Sha256::digest(bytes)), expected, "{w}x{h}");
+            assert_eq!(hex::encode(Sha256::digest(bytes)), expected, "{w}x{h}");
         }
     }
 

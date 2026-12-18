@@ -64,6 +64,10 @@ jobs:
               grep -Ex "Handoff starting with $first $backend replay, [0-9]+ checkpoints, 0 different, 0 skipped" "$RUNNER_TEMP/replay.log"
             done
           done
+      - name: Replay live updates through both production listeners
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --locked -p ta-listener --example listener-replay
+          uv run --no-sync python -m rust.parity.listener --candidate rust/target/debug/examples/listener-replay --backend both
       - name: Install media encoders
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list

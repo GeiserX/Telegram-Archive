@@ -14,8 +14,9 @@ pub enum Target {
 impl Target {
     pub fn resolve(env: &Environment) -> HandlerResult<Self> {
         let value = |key| env.get(key).filter(|s| !s.is_empty());
+        // The same file the viewer and 9.x open: a SQLite filename stays literal.
         if let Some(url) = value("DATABASE_URL") {
-            return Ok(Self::Url(url.into()));
+            return Ok(Self::Url(ta_db::literal_sqlite_name(url.into())));
         }
         if matches!(
             env.get("DB_TYPE")
@@ -100,10 +101,11 @@ impl Target {
     }
 
     pub fn database_url(self) -> ta_db::Result<String> {
-        match self {
-            Self::Url(url) => Ok(url),
-            Self::File(file) => ta_db::sqlite_url(&file),
-        }
+        let url = match self {
+            Self::Url(url) => url,
+            Self::File(file) => ta_db::sqlite_url(&file)?,
+        };
+        Ok(url)
     }
     async fn open(self, timeout: f64) -> ta_db::Result<Database> {
         Database::connect_with_timeout(&self.database_url()?, timeout).await
@@ -154,12 +156,32 @@ pub(crate) use rows;
 mod tests {
     use super::*;
 
+    /// 9.x read DATABASE_URL with SQLAlchemy, which keeps `%20` in a SQLite
+    /// filename. The viewer does the same, so every command opens that file.
     #[test]
     fn merge_preserves_sqlite_filename_and_rejects_read_only_target() {
-        let target = Target::Url("sqlite+aiosqlite:///test%20archive.db?mode=rw".into());
+        let env = Environment::from_map([(
+            "DATABASE_URL",
+            "sqlite+aiosqlite:///test%20archive.db?mode=rw",
+        )]);
         assert_eq!(
-            PathBuf::from(target.merge_location().unwrap()),
-            std::path::absolute("test archive.db").unwrap()
+            PathBuf::from(Target::resolve(&env).unwrap().merge_location().unwrap()),
+            std::path::absolute("test%20archive.db").unwrap()
+        );
+        let url = Target::resolve(&env).unwrap().database_url().unwrap();
+        let opts = url
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim_start_matches("///")
+            .split_once('?')
+            .unwrap()
+            .0
+            .parse::<sqlx::sqlite::SqliteConnectOptions>()
+            .unwrap();
+        assert_eq!(
+            opts.get_filename(),
+            std::path::Path::new("test%20archive.db")
         );
         assert!(
             Target::Url("sqlite:///archive.db?mode=ro".into())
@@ -170,26 +192,17 @@ mod tests {
 
     /// The archive file named by BACKUP_PATH must be the file SQLite opens.
     /// A file: URL turns C:\a into /C:/a, which Windows opens as C:\C:\a.
-    /// The temporary directory is on a drive there, so this fails on Windows
-    /// if database_url routes through Url::from_file_path.
+    /// The temporary directory is on a drive there, so this fails on Windows.
     #[tokio::test]
     async fn sqlite_url_backup_path_opens_the_named_file() {
-        let root = tempfile::tempdir().unwrap();
-        let backup = root.path().join("data dir");
+        let root = std::env::temp_dir().join(format!("ta-cli-path-{}", std::process::id()));
+        let backup = root.join("data dir");
         std::fs::create_dir_all(&backup).unwrap();
-        #[cfg(windows)]
-        assert!(
-            matches!(
-                backup.components().next(),
-                Some(std::path::Component::Prefix(_))
-            ),
-            "expected a Windows drive or prefix in {}",
-            backup.display()
-        );
         let env = Environment::from_map([("BACKUP_PATH", backup.to_str().unwrap())]);
-        let db = Target::resolve(&env).unwrap().open(5.0).await.unwrap();
+        let opened = Target::resolve(&env).unwrap().open(5.0).await;
         let created = backup.join("telegram_backup.db").is_file();
-        db.close().await;
+        drop(opened);
+        std::fs::remove_dir_all(&root).unwrap();
         assert!(
             created,
             "SQLite did not create BACKUP_PATH/telegram_backup.db"

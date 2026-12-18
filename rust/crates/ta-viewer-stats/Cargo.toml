@@ -9,16 +9,16 @@ publish = false
 ta-config = { path = "../ta-config" }
 ta-clock = { path = "../ta-clock" }
 axum = "0.8"
-base64 = "0.22"
+base64 = "0.23"
 chrono = "0.4"
-jiff = "0.2"
+jiff = "1.1"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "chrono", "derive"] }
 ta-db = { path = "../ta-db" }
 ta-scope = { path = "../ta-scope" }
-tokio = { version = "1", features = ["rt", "sync", "fs"] }
+tokio = { version = "1", features = ["rt", "sync", "fs", "time"] }
 
 [dev-dependencies]
 tempfile = "3"

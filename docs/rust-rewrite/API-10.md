@@ -27,7 +27,7 @@ We use `Z` and not `+00:00` so a timestamp can go back into a query string as it
 
 **Booleans.** Every field the table marks `boolean` is `true` or `false`. A field that was `0` or `1` becomes `false` or `true`. A field that was already a boolean is listed too, so the harness checks it stays one.
 
-**Nulls and missing fields.** A null stays null, and a field that 9.14.2 left out stays out. `edit_hide` keeps its three states: `true`, `false`, and null when the source did not report it.
+**Nulls and missing fields.** A null stays null, and a field that 9.14.2 left out stays out. On message routes, `edit_hide` stays an integer (`0`, `1`, or null) to keep compatibility with iOS v0.2.6.
 
 ## What does not change
 
@@ -92,7 +92,6 @@ The fourth column is the field's kind in v10. The last column is what 9.14.2 sen
 | `GET` | `/api/chats/{chat_ref}/messages` | `[].is_outgoing` | boolean | `0` or `1` |
 | `GET` | `/api/chats/{chat_ref}/messages` | `[].is_pinned` | boolean | `0` or `1` |
 | `GET` | `/api/chats/{chat_ref}/messages` | `[].is_deleted` | boolean | `0` or `1` |
-| `GET` | `/api/chats/{chat_ref}/messages` | `[].edit_hide` | boolean | `0`, `1` or null |
 | `GET` | `/api/chats/{chat_ref}/messages` | `[].text_may_be_truncated` | boolean | not sent |
 | `GET` | `/api/chats/{chat_ref}/messages` | `[].media.downloaded` | boolean | boolean |
 | `GET` | `/api/chats/{chat_ref}/messages` | `[].media.no_download` | boolean | boolean |
@@ -115,7 +114,6 @@ The fourth column is the field's kind in v10. The last column is what 9.14.2 sen
 | `GET` | `/api/chats/{chat_ref}/pinned` | `[].is_outgoing` | boolean | `0` or `1` |
 | `GET` | `/api/chats/{chat_ref}/pinned` | `[].is_pinned` | boolean | `0` or `1` |
 | `GET` | `/api/chats/{chat_ref}/pinned` | `[].is_deleted` | boolean | `0` or `1` |
-| `GET` | `/api/chats/{chat_ref}/pinned` | `[].edit_hide` | boolean | `0`, `1` or null |
 | `GET` | `/api/chats/{chat_ref}/pinned` | `[].text_may_be_truncated` | boolean | not sent |
 | `GET` | `/api/chats/{chat_ref}/pinned` | `[].media.downloaded` | boolean | boolean |
 | `GET` | `/api/chats/{chat_ref}/pinned` | `[].media.no_download` | boolean | boolean |
@@ -138,7 +136,6 @@ The fourth column is the field's kind in v10. The last column is what 9.14.2 sen
 | `GET` | `/api/chats/{chat_ref}/messages/by-date` | `is_outgoing` | boolean | `0` or `1` |
 | `GET` | `/api/chats/{chat_ref}/messages/by-date` | `is_pinned` | boolean | `0` or `1` |
 | `GET` | `/api/chats/{chat_ref}/messages/by-date` | `is_deleted` | boolean | `0` or `1` |
-| `GET` | `/api/chats/{chat_ref}/messages/by-date` | `edit_hide` | boolean | `0`, `1` or null |
 | `GET` | `/api/chats/{chat_ref}/messages/by-date` | `text_may_be_truncated` | boolean | not sent |
 | `GET` | `/api/chats/{chat_ref}/messages/by-date` | `media.downloaded` | boolean | boolean |
 | `GET` | `/api/chats/{chat_ref}/messages/by-date` | `media.no_download` | boolean | boolean |
@@ -248,7 +245,6 @@ The fourth column is the field's kind in v10. The last column is what 9.14.2 sen
 | `WS` | `/ws/updates new_message` | `message.is_outgoing` | boolean | `0` or `1` |
 | `WS` | `/ws/updates new_message` | `message.is_pinned` | boolean | not sent |
 | `WS` | `/ws/updates new_message` | `message.is_deleted` | boolean | not sent |
-| `WS` | `/ws/updates new_message` | `message.edit_hide` | boolean | `0` or `1` |
 | `WS` | `/ws/updates new_message` | `message.text_may_be_truncated` | boolean | boolean |
 | `WS` | `/ws/updates new_message` | `message.media.downloaded` | boolean | boolean |
 | `WS` | `/ws/updates new_message` | `message.media.no_download` | boolean | boolean |
@@ -284,9 +280,9 @@ These apply to the viewer's own page and to any other client of the API, such as
 
 1. **Parse timestamps as RFC 3339 with an optional fraction.** A parser that requires a fraction, or forbids one, fails on half the values. Apple's `ISO8601DateFormatter` needs two passes, one with `.withFractionalSeconds` and one without. JavaScript's `Date.parse` and moment's `moment.utc` read both forms.
 2. **Stop adding a `Z` or an offset yourself.** Code that appends `Z` to a value with no offset produces `...ZZ` on v10 and fails to parse. Code that reads a value with no offset as local time gets the right time now.
-3. **Decode the flags as booleans.** `is_outgoing`, `is_pinned`, `is_deleted`, `is_forum`, `is_archived`, the topic flags, `is_active`, `is_revoked`, `no_download` and `edit_hide` change type. A check like `msg.is_outgoing === 1` is false for every v10 message. Swift's `Codable` fails to decode `0` into a `Bool` and `true` into an `Int`. Decode `edit_hide` as an optional boolean: null means unknown and counts as shown.
+3. **Decode the flags as booleans.** `is_outgoing`, `is_pinned`, `is_deleted`, `is_forum`, `is_archived`, the topic flags, `is_active`, `is_revoked` and `no_download` change type. A check like `msg.is_outgoing === 1` is false for every v10 message. Swift's `Codable` fails to decode `0` into a `Bool` and `true` into an `Int`. On message routes, `edit_hide` stays an integer (`0`, `1`, or null) for iOS v0.2.6 compatibility.
 4. **Send cursors back as you got them, URL-encoded.** Pass a message's `date` as `before_date` and `next_before` as `before`. Encoding them stays correct for any value.
 5. **Accept both forms during the move.** A rollback to 9.14.2 is supported, so a client that talks to both versions should accept a value with or without an offset and a flag as `0`/`1` or a boolean. It can stop accepting the 9.x forms after v11.
-6. **Compare instants, not strings.** Sorting timestamps as text works within one version, because each field has one form. It breaks when a client mixes values cached from 9.14.2 with values from v10.
+6. **Compare instants, not strings.** Text order is not time order, even within v10: because zero microseconds are omitted (`YYYY-MM-DDTHH:MM:SS[.ffffff]Z`), `2026-01-02T03:04:05.500000Z` sorts before `2026-01-02T03:04:05Z` as text although it is later. Parse timestamps to instants before comparing or sorting them.
 
 Request bodies need no change. The routes accept the same input as before.

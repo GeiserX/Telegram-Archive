@@ -288,7 +288,8 @@ impl Pass<'_> {
                         self.edit(chat, id, &date, msg).await?;
                     }
                     for item in std::mem::take(&mut work.items) {
-                        self.fill(chat, id, &mut work, &item, msg, source).await?;
+                        self.fill(chat, id, &mut work, &item, msg, refused, source)
+                            .await?;
                         if self.report.flood.is_some() {
                             return Ok(());
                         }
@@ -365,6 +366,7 @@ impl Pass<'_> {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fill(
         &mut self,
         chat: i64,
@@ -372,6 +374,7 @@ impl Pass<'_> {
         work: &mut Work,
         item: &Item,
         msg: Option<&t::Message>,
+        refused: bool,
         source: &impl maps::Maps,
     ) -> HandlerResult {
         let kind = &item.kind;
@@ -392,7 +395,11 @@ impl Pass<'_> {
                 self.report.kinds.entry(kind.clone()).or_default().missing += 1;
             }
         }
-        if item.map && work.data.get(kind).is_some() {
+        // As 9.14.2: a chat Telegram refused is counted, and its maps stay
+        // pending for a run that can read it again. No marker is written.
+        if item.map && refused && work.data.get(kind).is_some() {
+            self.report.not_served += 1;
+        } else if item.map && work.data.get(kind).is_some() {
             let point = msg
                 .and_then(|m| m.media.as_ref())
                 .and_then(payload::geo)
@@ -468,7 +475,7 @@ impl Pass<'_> {
                     let changed = execute!(self.db,
                         "UPDATE media SET file_name=$6,file_path=$7,file_size=$8,mime_type=$9,width=640,height=480,
                          downloaded=1,download_date=CURRENT_TIMESTAMP,skip_reason=NULL WHERE account_id=$1 AND chat_id=$2
-                         AND id=$3 AND type=$4 AND file_name IS NOT DISTINCT FROM $5 AND file_path IS NOT DISTINCT FROM $10",
+                         AND id=$3 AND type=$4 AND file_name IS NOT DISTINCT FROM $5 AND COALESCE(file_path,'')=COALESCE($10,'')",
                         self.account, chat, &item.id, &item.kind, &item.name, pic.path.file_name().and_then(|s|s.to_str()),
                         pic.path.to_str().ok_or_else(||Failure::failed("Invalid map path."))?, pic.size, pic.mime, &item.path)
                         .map_err(database_error)?;
@@ -494,7 +501,7 @@ impl Pass<'_> {
         }
         if self.apply {
             execute!(self.db, "UPDATE media SET skip_reason='map_not_served' WHERE account_id=$1 AND chat_id=$2 AND id=$3
-                AND type=$4 AND file_name IS NOT DISTINCT FROM $5 AND file_path IS NOT DISTINCT FROM $6",
+                AND type=$4 AND file_name IS NOT DISTINCT FROM $5 AND COALESCE(file_path,'')=COALESCE($6,'')",
                 self.account, chat, &item.id, &item.kind, &item.name, &item.path).map_err(database_error)?;
         }
         Ok(false)

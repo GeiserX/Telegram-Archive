@@ -36,6 +36,8 @@ pub struct Report {
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
     pub rollback: Vec<String>,
+    /// Settings whose value came from a NAME_FILE input, after renames.
+    pub(crate) from_file: std::collections::BTreeSet<String>,
 }
 
 pub struct Loaded {
@@ -45,6 +47,9 @@ pub struct Loaded {
     // Retain only enough to render the other role's migration lines. Never
     // open that role's files or expose these values to running services.
     migration: Values,
+    // Transport names read from the settings file, with that source. The
+    // report drops sources without a value, so keep them for migrate.
+    transport_files: Values,
 }
 
 static STARTUP: OnceLock<Loaded> = OnceLock::new();
@@ -72,7 +77,14 @@ impl Loaded {
             warnings: vec![],
             errors: vec![],
             rollback: vec![],
+            from_file: Default::default(),
         };
+        // Transport settings from the settings file are not part of the
+        // report. Name them so the operator copies them; never print them.
+        for (key, source) in std::mem::take(&mut self.transport_files) {
+            self.report.values.insert(key.clone(), String::new());
+            self.report.sources.insert(key, source);
+        }
         if let Some(selection) = self.migration.remove("CHAT_TYPES") {
             // The typed parser uses the empty 9.x spelling internally.
             self.report.values.insert("CHAT_TYPES".into(), selection);
@@ -98,6 +110,32 @@ impl Loaded {
             }
         }
         viewer.individual();
+        // The typed parser also checks what the per-name checks cannot, such as
+        // chat ids. Report each name once, and keep going after an error.
+        let mut checking = Env(viewer.values.clone());
+        while let Err(crate::ConfigError::Invalid { name, reason }) =
+            crate::viewer::ViewerConfig::parse(&checking, &mut vec![])
+        {
+            if checking.0.remove(&name).is_none() {
+                break;
+            }
+            let named = |e: &String| {
+                e.strip_prefix(name.as_str())
+                    .is_some_and(|rest| rest.starts_with([':', '=', ' ']))
+            };
+            if !viewer.errors.iter().any(named) {
+                viewer.errors.push(format!("{name}: {reason}."));
+            }
+        }
+        // The parser's own fallbacks, such as an unknown time zone, are
+        // warnings that only it reports.
+        let mut fallbacks = vec![];
+        let _ = crate::viewer::ViewerConfig::parse(&checking, &mut fallbacks);
+        for warning in fallbacks {
+            if !viewer.warnings.iter().any(|w| w == warning) {
+                viewer.warnings.push(warning.to_owned());
+            }
+        }
         self.report.errors.extend(viewer.errors);
         self.report.warnings.extend(viewer.warnings);
         self.report.values.extend(viewer.values);
@@ -105,6 +143,19 @@ impl Loaded {
     }
     pub fn config(&self) -> Option<&Config> {
         self.config.as_ref()
+    }
+    /// For `config check` only. 9.x parses SCHEDULE only in the scheduler and
+    /// in status, so other commands start with an invalid value.
+    /// It reads the resolved value, so an invalid account does not hide it.
+    pub fn schedule_error(&self) -> Option<String> {
+        let schedule = self
+            .report
+            .values
+            .get("SCHEDULE")
+            .filter(|v| !v.is_empty())?;
+        crate::cron::Fields::parse(schedule)
+            .err()
+            .map(|e| format!("SCHEDULE: {e}."))
     }
     /// The viewer owns one immutable snapshot, shared across worker threads.
     pub fn install(mut self) -> Result<&'static Self, &'static str> {
@@ -187,28 +238,52 @@ impl Loaded {
             warnings: vec![],
             errors: vec![],
             rollback: vec![],
+            from_file: Default::default(),
         };
         let mut input = Self::inputs(vars, file, container, &mut report);
         // Private launcher controls come only from the process, never dotenv.
-        let controls = [
+        let from_process = |key: &str| report.sources.get(key).is_some_and(|s| s == "environment");
+        let mut controls = [
             "TA_CONTAINER_MIGRATE",
             "TA_CONTAINER",
             "VIEWER_WEB_DIR",
+            "PARITY_EPOCH",
+        ]
+        .into_iter()
+        .filter(|key| from_process(key))
+        .filter_map(|name| input.remove(name).map(|v| (name.to_owned(), v)))
+        .collect::<Values>();
+        let mut transport_files = Values::new();
+        // Transport settings also come from the selected .env. A process value
+        // in either spelling hides the file's values for that variable.
+        for name in [
             "HTTP_PROXY",
             "HTTPS_PROXY",
             "ALL_PROXY",
             "NO_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-            "no_proxy",
             "SSL_CERT_FILE",
-            "PARITY_EPOCH",
-        ]
-        .into_iter()
-        .filter(|key| report.sources.get(*key).is_some_and(|s| s == "environment"))
-        .filter_map(|name| input.remove(name).map(|v| (name.to_owned(), v)))
-        .collect::<Values>();
+        ] {
+            let lower = name.to_ascii_lowercase();
+            let both = [name, lower.as_str()];
+            let spellings = if name == "SSL_CERT_FILE" {
+                &both[..1]
+            } else {
+                &both[..]
+            };
+            let process = spellings.iter().any(|key| from_process(key));
+            for key in spellings {
+                if let Some(value) = input.remove(*key)
+                    && (from_process(key) || !process)
+                {
+                    if !from_process(key)
+                        && let Some(source) = report.sources.get(*key)
+                    {
+                        transport_files.insert((*key).to_owned(), source.clone());
+                    }
+                    controls.insert((*key).to_owned(), value);
+                }
+            }
+        }
         if database_only {
             input.retain(|name, _| {
                 name == "BACKUP_PATH"
@@ -237,7 +312,8 @@ impl Loaded {
         if role == Role::Backup
             && input
                 .get("CHAT_TYPES")
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case("none"))
+                // Compose replaces an empty CHAT_TYPES= with every type.
+                .is_some_and(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("none"))
         {
             migration.insert("CHAT_TYPES".into(), "none".into());
         }
@@ -249,6 +325,7 @@ impl Loaded {
             config,
             controls,
             migration,
+            transport_files,
         }
     }
 
@@ -260,6 +337,16 @@ impl Loaded {
         file: Option<&Path>,
         arguments: impl IntoIterator<Item = (String, String)>,
     ) -> Result<BTreeMap<String, String>, String> {
+        let mut vars = Self::variables();
+        vars.extend(arguments);
+        Self::heartbeat_from(vars, file, Self::in_container())
+    }
+
+    fn heartbeat_from(
+        vars: Values,
+        file: Option<&Path>,
+        container: bool,
+    ) -> Result<BTreeMap<String, String>, String> {
         let mut report = Report {
             role: Role::Backup,
             values: Values::new(),
@@ -267,10 +354,9 @@ impl Loaded {
             warnings: vec![],
             errors: vec![],
             rollback: vec![],
+            from_file: Default::default(),
         };
-        let mut vars = Self::variables();
-        vars.extend(arguments);
-        let mut input = Self::inputs(vars, file, Self::in_container(), &mut report);
+        let mut input = Self::inputs(vars, file, container, &mut report);
         if let Some(error) = report.errors.into_iter().next() {
             return Err(error);
         }
@@ -289,7 +375,7 @@ impl Loaded {
             );
             if let Some(skipped) = legacy_dotenv(dirs, Path::new(".env")) {
                 report.warnings.push(format!("Skipped a 9.x checkout file at {}. Use --env-file PATH before the command to select it.",skipped.display()));
-            } else if !Path::new(".env").exists() {
+            } else if !Path::new(".env").exists() && upgrade_hint(&env.0) {
                 report.warnings.push("No local .env found. For a native 9.x upgrade, select the checkout file with --env-file PATH.".to_owned());
             }
         }
@@ -321,6 +407,14 @@ impl Loaded {
         }
         input
     }
+}
+
+// Without a local .env, point at --env-file only when the environment does
+// not already configure the archive in v10 names.
+fn upgrade_hint(vars: &Values) -> bool {
+    let names = || vars.keys().map(|k| k.strip_suffix("_FILE").unwrap_or(k));
+    names().any(|k| registry::lookup(k).is_none() && setting(k).is_some())
+        || !names().any(|k| registry::lookup(k).is_some_and(|s| !s.ignored))
 }
 
 // Look for the old checkout, never read a second file implicitly.
@@ -437,6 +531,7 @@ impl Report {
                     Ok(contents) => {
                         self.values.insert(name.into(), contents);
                         self.sources.insert(name.into(), key.clone());
+                        self.from_file.insert(name.into());
                     }
                     Err(error) => self
                         .errors
@@ -462,6 +557,7 @@ impl Report {
                 continue;
             };
             let source = self.sources.remove(old).unwrap_or_default();
+            let file = self.from_file.remove(old);
             let db = new == "DB_PATH";
             if (db && value.is_empty())
                 || (!db && self.values.get(new).is_some_and(|v| !v.is_empty()))
@@ -477,6 +573,9 @@ impl Report {
                     .into_owned();
             }
             self.values.insert(new.into(), value);
+            if file {
+                self.from_file.insert(new.into());
+            }
             self.sources
                 .insert(new.into(), format!("{old} (renamed, {source})"));
             self.warnings.push(format!(

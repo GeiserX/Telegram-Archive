@@ -2,7 +2,7 @@ use std::{env, fs, io};
 
 fn main() {
     const MANIFEST: &str = "../../../pyproject.toml";
-    const BUNDLED_VERSION: &str = "9.14.2";
+    const BUNDLED_VERSION: &str = env!("CARGO_PKG_VERSION");
     println!("cargo:rerun-if-env-changed=TA_APP_VERSION");
     let version = match fs::read_to_string(MANIFEST) {
         Ok(text) => {

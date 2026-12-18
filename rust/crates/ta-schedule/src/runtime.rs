@@ -428,9 +428,9 @@ impl<J: BackupJobs> Runtime<'_, J> {
         if !self.settings.listener {
             return;
         }
-        for e in &self.entries {
-            self.revive(e, restart).await;
-        }
+        // Side by side, as in the watchdog: one account's slow start never
+        // delays another's, or the first sweep after this pass.
+        join_all(self.entries.iter().map(|e| self.revive(e, restart))).await;
     }
 
     /// One loop per account, running alongside the initial sweep. A long

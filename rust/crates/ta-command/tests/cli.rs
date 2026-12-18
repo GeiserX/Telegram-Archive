@@ -13,6 +13,8 @@ struct Recorder {
     calls: Vec<String>,
     unhealthy: bool,
     rows: u64,
+    migrate_warnings: Vec<String>,
+    migrate_fails: bool,
     flood: Option<u64>,
 }
 
@@ -24,19 +26,35 @@ impl Recorder {
 }
 
 impl Handlers for Recorder {
-    async fn migrate(&mut self, env: &Environment) -> HandlerResult {
+    async fn migration_status(&mut self, env: &Environment) -> HandlerResult<String> {
+        self.record(format!(
+            "migration-status {}",
+            env.get("DATABASE_PATH").unwrap_or("default")
+        ))?;
+        Ok("Database schema revision: 001".into())
+    }
+    async fn migrate(&mut self, env: &Environment) -> HandlerResult<Vec<String>> {
         self.record(format!(
             "migrate {}",
             env.get("DATABASE_PATH").unwrap_or("default")
-        ))
-    }
-    async fn reset_chat_sync_cursor(&mut self, env: &Environment, id: i64) -> HandlerResult<u64> {
-        for key in ["DOWNLOAD_MEDIA", "SYNC_DELETIONS_EDITS", "VERIFY_MEDIA"] {
-            assert_eq!(env.get(key), Some("false"));
+        ))?;
+        if self.migrate_fails {
+            return Err(Failure::Failed("fixture migration failed".into()));
         }
-        assert_eq!(env.get("CHAT_IDS").unwrap(), id.to_string());
+        Ok(self.migrate_warnings.clone())
+    }
+    async fn backfill_topics(&mut self, ctx: Context<'_>, id: i64) -> HandlerResult<bool> {
+        for key in ["DOWNLOAD_MEDIA", "SYNC_DELETIONS_EDITS", "VERIFY_MEDIA"] {
+            assert_eq!(ctx.env.get(key), Some("false"));
+        }
+        assert_eq!(ctx.env.get("CHAT_IDS").unwrap(), id.to_string());
         self.record(format!("reset {id}"))?;
-        Ok(self.rows)
+        if self.rows == 0 {
+            return Ok(false);
+        }
+        self.record("layout")?;
+        self.backup(ctx).await?;
+        Ok(true)
     }
     async fn migrate_shared_media(&mut self, _: Context<'_>) -> HandlerResult {
         self.record("layout")
@@ -436,6 +454,73 @@ fn data_dir_precedence_and_creation() {
     assert!(f.handler.calls.is_empty());
 }
 
+#[test]
+fn launcher_migration_runs_before_every_command_but_auth() {
+    // 9.14.2's entrypoint migrates before every command but auth, and a
+    // failed migration stops the command (scripts/entrypoint.sh:17-23,
+    // :585-588). Reads and previews are no exception.
+    for input in [
+        "import -p ./folder --chat-id -123 --dry-run",
+        "merge --source db --dry-run",
+        "export -o -",
+        "export-chat --chat=-ref -o chat.zip",
+        "stats",
+        "status",
+        "list-chats",
+        "check-media",
+        "reclassify-round-videos --dry-run",
+        "backfill-details",
+        "import -p ./folder --chat-id -123",
+        "merge --source db",
+        "backup",
+        "fill-gaps",
+        "check-media --repair",
+        "reclassify-round-videos",
+        "backfill-details --apply",
+    ] {
+        let mut f = Fixture::new(&[LOGIN, &[("TA_CONTAINER_MIGRATE", "1")]].concat());
+        f.handler.rows = 2;
+        f.handler.migrate_fails = true;
+        let args = input.split_whitespace().collect::<Vec<_>>();
+        let (code, _, _) = f.capture(BIN, &args);
+        assert_eq!(code, 1, "{input}");
+        assert_eq!(f.handler.calls.len(), 1, "{input}: {:?}", f.handler.calls);
+        assert!(f.handler.calls[0].starts_with("migrate"), "{input}");
+    }
+}
+
+#[test]
+fn a_short_flag_cluster_reads_on_like_argparse() {
+    // argparse reads -hoout=path as -h -o out=path, so help wins. A value
+    // given to the flag itself, or an unknown option in the cluster, is
+    // still refused.
+    let mut f = Fixture::new(LOGIN);
+    for (name, args) in [
+        (BIN, &["export", "-hoout=path"][..]),
+        ("src.export_backup", &["export", "-hoout=path"][..]),
+        (BIN, &["export", "-ho", "out"][..]),
+        // argparse 3.14 ends the cluster at an unknown letter.
+        (BIN, &["export", "-hx"][..]),
+    ] {
+        let (out, _) = f.expect(name, args, 0);
+        assert!(out.starts_with("usage: "), "{args:?}: {out}");
+    }
+    assert!(f.handler.calls.is_empty());
+    for (args, error) in [
+        (
+            &["export", "-h=value"][..],
+            "argument -h/--help: ignored explicit argument 'value'",
+        ),
+        (
+            &["export", "-ho"][..],
+            "argument -o/--output: expected one argument",
+        ),
+    ] {
+        let (_, err) = f.expect(BIN, args, 2);
+        assert!(err.contains(error), "{args:?}: {err}");
+    }
+}
+
 /// A data directory as the launcher sets it: canonical, and on Windows in the
 /// plain form 9.14.2's `Path.resolve()` gives, without the `\\?\` prefix.
 fn resolved(dir: &Path) -> PathBuf {
@@ -452,31 +537,31 @@ fn resolved(dir: &Path) -> PathBuf {
 
 #[test]
 fn implicit_migration_requires_an_explicit_launcher_setting() {
+    let unmigrated =
+        |f: &Fixture| f.handler.calls.len() == 1 && f.handler.calls[0].starts_with("gaps ");
     for value in ["", "0", "true"] {
-        let mut f = Fixture::new(&[("TA_CONTAINER_MIGRATE", value)]);
-        f.expect(BIN, &["stats"], 0);
-        assert_eq!(f.handler.calls, ["stats"]);
+        let mut f = Fixture::new(&[LOGIN, &[("TA_CONTAINER_MIGRATE", value)]].concat());
+        f.expect(BIN, &["fill-gaps"], 0);
+        assert!(unmigrated(&f), "{:?}", f.handler.calls);
     }
-    let mut f = Fixture::new(&[]);
+    let mut f = Fixture::new(LOGIN);
     fs::write(
         f.root.path().join(".env"),
         "TA_CONTAINER_MIGRATE=1\nDATABASE_PATH=${BACKUP_PATH}/custom.db\n",
     )
     .unwrap();
     f.env = f.env.with_dotenv_from(f.root.path());
-    f.expect(BIN, &["stats"], 0);
-    assert_eq!(f.handler.calls, ["stats"]);
+    f.expect(BIN, &["fill-gaps"], 0);
+    assert!(unmigrated(&f), "{:?}", f.handler.calls);
 
-    let mut container = Fixture::new(&[("TA_CONTAINER_MIGRATE", "1")]);
+    let mut container = Fixture::new(&[LOGIN, &[("TA_CONTAINER_MIGRATE", "1")]].concat());
     container.env = container.env.with_dotenv_from(f.root.path());
     let dir = container.root.path().join("chosen");
-    container.expect(BIN, &["--data", dir.to_str().unwrap(), "stats"], 0);
+    container.expect(BIN, &["--data", dir.to_str().unwrap(), "fill-gaps"], 0);
     // The dotenv value joins with `/`, so the data directory must be plain.
     let db = format!("{}/custom.db", resolved(&dir).join("backups").display());
-    assert_eq!(
-        container.handler.calls,
-        [format!("migrate {db}"), "stats".to_owned()]
-    );
+    assert_eq!(container.handler.calls[0], format!("migrate {db}"));
+    assert!(container.handler.calls[1].starts_with("gaps "));
 }
 
 #[test]
@@ -595,19 +680,28 @@ fn validate_credentials_only_on_telegram_paths() {
     assert!(missing.handler.calls.is_empty());
 }
 
+// 9.x #716: a refused run changes nothing. The cursor reset is the handler's
+// last step before its backup, after the settings and credentials were
+// checked; the handler holds every account's store before it resets.
 #[test]
-fn topic_reset_is_before_validation_and_stops_on_no_match() {
-    let mut f = Fixture::new(&[
-        ("VERIFY_MEDIA", "true"),
-        ("DOWNLOAD_MEDIA", "true"),
-        ("BATCH_SIZE", "bad"),
-    ]);
+fn topic_reset_waits_for_valid_settings_and_stops_on_no_match() {
+    let topics = [("VERIFY_MEDIA", "true"), ("DOWNLOAD_MEDIA", "true")];
+    let mut invalid = Fixture::new(&[&topics[..], LOGIN, &[("BATCH_SIZE", "bad")]].concat());
+    invalid.handler.rows = 1;
+    let (_, err) = invalid.expect(BIN, &["backfill-topics", "-c", "-6"], 1);
+    assert!(
+        err.contains("Topic backfill failed") && err.contains("BATCH_SIZE"),
+        "{err}"
+    );
+    assert!(invalid.handler.calls.is_empty());
+    let mut anonymous = Fixture::new(&topics);
+    anonymous.handler.rows = 1;
+    anonymous.expect(BIN, &["backfill-topics", "-c", "-6"], 1);
+    assert!(anonymous.handler.calls.is_empty());
+    let mut f = Fixture::new(&[&topics[..], LOGIN].concat());
     let (out, _) = f.expect(BIN, &["backfill-topics", "-c", "-5"], 1);
     assert!(out.contains("not in the archive"));
-    f.handler.rows = 1;
-    let (_, err) = f.expect(BIN, &["backfill-topics", "-c", "-6"], 1);
-    assert!(err.contains("BATCH_SIZE"));
-    assert_eq!(f.handler.calls, ["reset -5", "reset -6"]);
+    assert_eq!(f.handler.calls, ["reset -5"]);
     assert_eq!(f.env.get("CHAT_IDS"), None);
     assert_eq!(f.env.get("DOWNLOAD_MEDIA"), Some("true"));
 }
@@ -953,6 +1047,21 @@ fn failed_dotenv_discovery_is_retried() {
     );
 }
 
+// A read-only archive at the head migrates without its optional indexes and
+// says so on stderr, while stdout keeps its one line.
+#[test]
+fn migrate_writes_its_warnings_to_stderr() {
+    let mut f = Fixture::new(&[]);
+    let warning = "read-only archive: skipping 4 optional indexes; queries on the change feed will be slower (a, b, c, d)";
+    f.handler.migrate_warnings = vec![warning.into()];
+    let (out, err) = f.expect(BIN, &["migrate"], 0);
+    assert_eq!(out, "Database schema is up to date.\n");
+    assert_eq!(err.matches(warning).count(), 1, "{err}");
+    f.handler.migrate_warnings.clear();
+    let (_, err) = f.expect(BIN, &["migrate"], 0);
+    assert!(!err.contains("read-only archive"), "{err}");
+}
+
 // Review 4898419348 and 6312756210 (environment.rs:117): an `=` in a comment
 // is not an assignment, and padding never lets an unmatched quote through.
 #[test]
@@ -1199,4 +1308,15 @@ fn invalid_api_id_gives_guidance_without_echoing_input() {
         "Stats failed: TELEGRAM_API_ID must be the numeric API ID from https://my.telegram.org/apps (it looks like a placeholder or typo is still in place)\n"
     );
     assert!(f.handler.calls.is_empty());
+}
+
+#[test]
+fn migrate_status_reports_the_stamp_without_migrating() {
+    let mut f = Fixture::new(&[]);
+    let (out, _) = f.expect(BIN, &["migrate", "--status"], 0);
+    assert_eq!(out, "Database schema revision: 001\n");
+    assert_eq!(f.handler.calls, ["migration-status default"]);
+    f.handler.calls.clear();
+    f.expect(BIN, &["migrate"], 0);
+    assert_eq!(f.handler.calls, ["migrate default"]);
 }

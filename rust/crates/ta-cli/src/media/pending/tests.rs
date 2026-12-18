@@ -20,6 +20,65 @@ fn pass<'a>(db: &'a Database, cfg: &'a Config) -> Pass<'a> {
     }
 }
 
+// 9.x adapter.py _document_mime_condition: a row its SQL keeps is never
+// marked filtered, even where the exact predicate would decline it.
+#[test]
+fn document_filter_marks_only_what_the_9x_sql_declines() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from_map([
+        ("BACKUP_PATH", dir.path().to_str().unwrap()),
+        ("DOWNLOAD_DOCUMENT_MIME_TYPES", "application/pdf"),
+    ])
+    .unwrap();
+    for (mime, name, declined) in [
+        // Kept by the SQL, declined by the predicate.
+        (None, Some(".pdf"), false),
+        (Some("application/pdfx; a=b"), None, false),
+        // Kept by both.
+        (None, None, false),
+        (None, Some("REPORT.PDF"), false),
+        (Some("Application/PDF ; charset=utf-8"), None, false),
+        (Some("text/plain"), Some("notes.pdf"), false),
+        // Declined by both.
+        (Some("text/plain"), None, true),
+        (Some("text/plain"), Some("x.txt"), true),
+        (None, Some("pdf"), true),
+    ] {
+        assert_eq!(
+            filtered(&cfg.media, "document", mime, name),
+            declined,
+            "{mime:?} {name:?}"
+        );
+    }
+    assert!(!filtered(&cfg.media, "photo", Some("text/plain"), None));
+}
+
+// 9.x runs that check in SQLite, whose LOWER and LIKE fold ASCII only. A
+// KELVIN SIGN (U+212A) lowercases to `k` in Unicode but not there.
+#[test]
+fn document_filter_folds_case_like_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from_map([
+        ("BACKUP_PATH", dir.path().to_str().unwrap()),
+        ("DOWNLOAD_DOCUMENT_MIME_TYPES", "video/x-matroska"),
+    ])
+    .unwrap();
+    assert!(cfg.media.download_document_mime_extensions.contains(".mkv"));
+    for (mime, name, declined) in [
+        (None, Some("FILM.MKV"), false),
+        (None, Some("FILM.M\u{212A}V"), true),
+        (Some("VIDEO/X-MATROSKA"), None, false),
+        (Some("VIDEO/X-MATROS\u{212A}A"), None, true),
+        (Some("VIDEO/X-MATROS\u{212A}A; codecs=x"), None, true),
+    ] {
+        assert_eq!(
+            filtered(&cfg.media, "document", mime, name),
+            declined,
+            "{mime:?} {name:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn filters_precede_limit_and_reclassify_even_capped_and_downloaded_rows() {
     let (dir, db) = fixture().await;
@@ -99,6 +158,40 @@ impl Transfer for Missing {
     ) -> ta_telegram::Result<FileOutcome> {
         panic!("no transferable attachment")
     }
+}
+
+/// Rows of a topic SKIP_TOPIC_IDS skips, known from the stored message, do
+/// not take the queue's 1,000 places, so an eligible row still gets one.
+#[tokio::test]
+async fn skipped_topic_rows_leave_room_for_eligible_ones() {
+    let (dir, db) = fixture().await;
+    sql(
+        &db,
+        "INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned,reply_to_top_id)
+          VALUES (1,7,2,CURRENT_TIMESTAMP,0,0,5);
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1001)
+        INSERT INTO media(chat_id,message_id,id,type,file_size,downloaded)
+        SELECT 7,2,'a'||i,'photo',1,0 FROM n;
+        INSERT INTO media(chat_id,message_id,id,type,file_size,downloaded)
+        VALUES (7,1,'z','photo',1,0);",
+    )
+    .await;
+    let cfg = Config::from_map([
+        ("BACKUP_PATH", dir.path().to_str().unwrap()),
+        ("SKIP_TOPIC_IDS", "7:5"),
+    ])
+    .unwrap();
+    let mut r = Report::default();
+    let work = pass(&db, &cfg).queue(&mut r).await.unwrap();
+    assert!(work.iter().any(|v| v.id == "z"), "{}", work.len());
+    assert!(work.iter().all(|v| !v.id.starts_with('a')));
+    let (attempts,): (i64,) = rows!(
+        &db,
+        fetch_one,
+        "SELECT sum(download_attempts) FROM media WHERE id LIKE 'a%'"
+    )
+    .unwrap();
+    assert_eq!(attempts, 0);
 }
 
 #[tokio::test]
@@ -226,6 +319,53 @@ async fn live_mime_and_size_are_saved_without_spending_attempts_and_relaxation_r
         .await
         .unwrap();
     assert_eq!((r.cleared, r.downloaded), (1, 1));
+}
+
+fn rich(text: &str, part: bool) -> e::RichMessage {
+    t::RichMessage {
+        rtl: false,
+        part,
+        photos: vec![],
+        documents: vec![],
+        blocks: vec![
+            t::PageBlockParagraph {
+                text: t::TextPlain { text: text.into() }.into(),
+            }
+            .into(),
+        ],
+    }
+    .into()
+}
+
+/// As 9.14.2's _apply_edit: a replacement whose rich caption is complete
+/// takes that caption, even with empty wire text. A partial tree still keeps
+/// the archived caption.
+#[tokio::test]
+async fn a_replacement_with_a_complete_rich_caption_takes_it() {
+    for (part, caption) in [(false, "next caption"), (true, "prior")] {
+        let (dir, db) = fixture().await;
+        pending(&db).await;
+        sql(
+            &db,
+            "UPDATE messages SET text='prior',raw_data='{}' WHERE account_id=1 AND chat_id=7;",
+        )
+        .await;
+        let cfg = config(&dir);
+        let mut m = document(42, 3);
+        m.edit_date = Some(120);
+        m.message = String::new();
+        m.rich_message = Some(rich("next caption", part));
+        let p = pass(&db, &cfg);
+        let _ = p.drain(&Fake(m, Action::Stop), 1).await;
+        let (text, raw): (String, String) = rows!(
+            &db,
+            fetch_one,
+            "SELECT text,raw_data FROM messages WHERE account_id=1 AND chat_id=7 AND id=1"
+        )
+        .unwrap();
+        assert_eq!(text, caption, "part={part}");
+        assert_eq!(raw.contains("rich_message"), !part, "part={part}: {raw}");
+    }
 }
 
 #[tokio::test]

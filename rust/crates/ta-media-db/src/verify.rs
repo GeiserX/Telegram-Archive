@@ -325,11 +325,15 @@ fn stage(
     // still requires the old digest, so a concurrent writer wins.
     let damaged =
         row.hash() == Some(EMPTY_DIGEST) || before.as_ref().is_some_and(|(_, damaged)| *damaged);
+    // A document Telegram declares empty is complete with no bytes, and 9.x
+    // stores its re-download like any other (telegram_backup.py
+    // `_verify_and_redownload_media`). Any other row still refuses them.
+    let declared_empty = size == 0 && row.file_size == Some(0);
     let rejected = match row.hash() {
         Some(stored) if !damaged => stored != hash,
-        _ => suspect(size, row.file_size),
+        _ => !declared_empty && suspect(size, row.file_size),
     };
-    if size == 0 || rejected {
+    if (size == 0 && !declared_empty) || rejected {
         return Ok(Fetch::Failed);
     }
     let Some((before, _)) = before else {

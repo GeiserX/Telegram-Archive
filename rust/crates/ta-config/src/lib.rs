@@ -5,13 +5,14 @@
 #![forbid(unsafe_code)]
 
 mod accounts;
+pub mod cron;
 /// Numeric syntax shared with the command line.
 pub mod decimal;
 mod env;
 
 /// Read resolved defaults after calling `Config::from_env`.
 pub mod environment {
-    pub use crate::env::{var, var_os};
+    pub use crate::env::{first_var, var, var_os};
 
     /// Load dotenv defaults before validating launch arguments, without opening storage.
     pub fn load() -> crate::Result<()> {
@@ -134,14 +135,9 @@ impl fmt::Debug for Config {
 // 9.x appends `.session` to the name as a string. Unless the name ends in a
 // file name, that lands inside a directory (`name/`) or changes how the path
 // resolves (`.`, `..`), and no store path could sit beside the file.
-pub(crate) const FILE_NAME: &str = "must end in a file name";
-
 // An empty name is refused too: 9.x then used `<dir>/.session`, which no
 // store path can sit beside.
-pub(crate) fn ends_in_file_name(name: &str) -> bool {
-    let last = name.rsplit(std::path::is_separator).next().unwrap_or("");
-    !matches!(last, "" | "." | "..")
-}
+pub(crate) const FILE_NAME: &str = "must end in a file name";
 
 /// Join a session name to its folder as Python's `os.path.join` does. On
 /// Windows, `Path::join` replaces the folder with a drive-relative name such
@@ -177,16 +173,82 @@ pub(crate) fn join_same_drive(dir: &str, name: &str) -> Option<String> {
     Some(joined)
 }
 
+/// The name as written must end in a file name too: under a verbatim
+/// `\\?\` folder, `Path::join` drops a final `.` and resolves `..`.
+pub(crate) fn name_shape_problem(name: &str, windows: bool) -> Option<&'static str> {
+    let name = if windows {
+        &name[windows_drive_len(name)..]
+    } else {
+        name
+    };
+    let last = name
+        .rsplit(|c| c == '/' || (windows && c == '\\'))
+        .next()
+        .unwrap_or("");
+    matches!(last, "" | "." | "..").then_some(FILE_NAME)
+}
+
 pub(crate) const LOCK_NAME: &str = "must not name the session lock file .tg-archive.lock";
 
-// The process lock is `.tg-archive.lock` in the session folder. The store of
-// `x` and of `x.session` is `x`, so either spelling would put the store on
-// the lock file. Compare without case for case-insensitive file systems.
-pub(crate) fn names_lock_file(name: &str) -> bool {
-    let last = name.rsplit(std::path::is_separator).next().unwrap_or("");
-    last.strip_suffix(".session")
-        .unwrap_or(last)
-        .eq_ignore_ascii_case(".tg-archive.lock")
+/// Why `name` cannot name a session store in `dir`, if it cannot. Judge the
+/// joined path, not the name, so a drive prefix or separator in the name
+/// cannot hide what the store path really ends in.
+pub(crate) fn session_name_problem(dir: &Path, name: &str) -> Option<&'static str> {
+    name_shape_problem(name, cfg!(windows))
+        .or_else(|| store_name_problem(&session_join(dir, name).to_string_lossy(), cfg!(windows)))
+}
+
+/// The rule on a joined store path, read with Windows rules when `windows`
+/// is set. Pure string logic, so the Windows cases are tested everywhere.
+pub(crate) fn store_name_problem(joined: &str, windows: bool) -> Option<&'static str> {
+    let path = if windows {
+        &joined[windows_drive_len(joined)..]
+    } else {
+        joined
+    };
+    let last = path
+        .rsplit(|c| c == '/' || (windows && c == '\\'))
+        .next()
+        .unwrap_or("");
+    if matches!(last, "" | "." | "..") {
+        return Some(FILE_NAME);
+    }
+    // Windows drops trailing dots and spaces from a name when it resolves a
+    // path, except in a verbatim `\\?\` path. A name that is all dots and
+    // spaces then resolves to the folder itself.
+    let trimmed = windows && !joined.starts_with(r"\\?\");
+    if trimmed && last.trim_end_matches(['.', ' ']).is_empty() {
+        return Some(FILE_NAME);
+    }
+    // The process lock is `.tg-archive.lock` in the session folder. The store
+    // of `x` and of `x.session` is `x`, so either spelling would put the store
+    // on the lock file. Compare without case for case-insensitive file systems.
+    let store = last.strip_suffix(".session").unwrap_or(last);
+    let store = if trimmed {
+        store.trim_end_matches(['.', ' '])
+    } else {
+        store
+    };
+    if store.eq_ignore_ascii_case(".tg-archive.lock") {
+        return Some(LOCK_NAME);
+    }
+    None
+}
+
+/// The session folder and the single-account SESSION_NAME, as [`Config`]
+/// reads them.
+pub(crate) fn session_location(env: &Env) -> Result<(PathBuf, String)> {
+    let dir = match env.get("SESSION_DIR") {
+        Some(v) => absolute(v)?,
+        None => absolute(
+            backup_path(env.get("BACKUP_PATH"))?
+                .parent()
+                .unwrap_or(Path::new(""))
+                .join("session"),
+        )?,
+    };
+    let name = env.get("SESSION_NAME").unwrap_or("telegram_backup");
+    Ok((dir, name.to_owned()))
 }
 
 /// Resolve the archive root even for commands that run before full validation.
@@ -248,7 +310,8 @@ impl Config {
     /// Read the process environment on every call. Discover the nearest .env
     /// from the working directory once and create storage directories.
     pub fn from_env() -> Result<Self> {
-        if let Some(config) = v10::startup().and_then(v10::Loaded::config) {
+        if let Some(config) = Self::installed(v10::Role::Backup)? {
+            config.ensure_directories()?;
             return Ok(config.clone());
         }
         let (env, warnings) = Env::process()?;
@@ -258,11 +321,23 @@ impl Config {
     /// Resolve process and dotenv settings without preparing capture directories.
     /// The viewer initializes only the storage its selected database needs.
     pub fn viewer_from_env() -> Result<Self> {
-        if let Some(config) = v10::startup().and_then(v10::Loaded::config) {
+        if let Some(config) = Self::installed(v10::Role::Viewer)? {
             return Ok(config.clone());
         }
         let (env, warnings) = Env::process()?;
         Self::parse(&env, false, warnings)
+    }
+
+    /// The installed snapshot. It holds one program's typed settings only,
+    /// so the other program gets an error instead of the wrong values.
+    fn installed(role: v10::Role) -> Result<Option<&'static Self>> {
+        match v10::startup() {
+            Some(loaded) if loaded.report.role != role => Err(ConfigError::invalid(
+                "configuration",
+                "the installed settings were loaded for the other program",
+            )),
+            loaded => Ok(loaded.and_then(v10::Loaded::config)),
+        }
     }
 
     /// Parse only the supplied values. Does not read dotenv or create directories.
@@ -290,11 +365,6 @@ impl Config {
         let whitelist_resolve_dialog_limit = env.int("WHITELIST_RESOLVE_DIALOG_LIMIT", 1000)?;
         let exclude_delete_existing = env.flag("EXCLUDE_DELETE_EXISTING", false)?;
         let skip_topic_ids = TopicSkips::parse(env.raw("SKIP_TOPIC_IDS"))?;
-        let session_name = env
-            .get("SESSION_NAME")
-            .unwrap_or("telegram_backup")
-            .to_owned();
-
         let telegram_proxy = TelegramProxy::parse(env)?;
         let telegram_device_model = match env.trimmed("TELEGRAM_DEVICE_MODEL") {
             "" => "Telegram Archive",
@@ -310,15 +380,7 @@ impl Config {
             _ => LogLevel::Info,
         };
         let log_chat_titles = env.flag("LOG_CHAT_TITLES", false)?;
-        let session_dir = match env.get("SESSION_DIR") {
-            Some(v) => absolute(v)?,
-            None => absolute(
-                backup_path
-                    .parent()
-                    .unwrap_or(Path::new(""))
-                    .join("session"),
-            )?,
-        };
+        let (session_dir, session_name) = session_location(env)?;
         let legacy = AccountConfig {
             index: 1,
             api_id,
@@ -621,6 +683,37 @@ impl Config {
     }
 }
 
+/// The length of the drive part of a Windows path, as Python's
+/// `ntpath.splitdrive` finds it: `X:`, a `\\server\share` or
+/// `\\?\UNC\server\share` root, or a device such as `\\?\X:` or `\\.\X:`.
+/// Either slash counts. A root with a missing part is all drive.
+fn windows_drive_len(path: &str) -> usize {
+    let b = path.as_bytes();
+    let sep = |i: usize| matches!(b.get(i), Some(b'\\' | b'/'));
+    if sep(0) && sep(1) {
+        let unc = b.len() >= 8
+            && b[2] == b'?'
+            && sep(3)
+            && b[4..7].eq_ignore_ascii_case(b"UNC")
+            && sep(7);
+        let next = |from: usize| (from..b.len()).find(|&i| sep(i));
+        let Some(first) = next(if unc { 8 } else { 2 }) else {
+            return b.len();
+        };
+        return next(first + 1).unwrap_or(b.len());
+    }
+    // A rooted path such as `\:x` has no drive.
+    if sep(0) {
+        return 0;
+    }
+    // `X:`, where X is any one character, as in Python.
+    let mut chars = path.chars();
+    match (chars.next(), chars.next()) {
+        (Some(first), Some(':')) => first.len_utf8() + 1,
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod join_tests {
     use super::join_same_drive;
@@ -658,5 +751,150 @@ mod join_tests {
         ] {
             assert_eq!(join_same_drive(dir, name), None, "{dir} + {name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod store_name_tests {
+    use super::{FILE_NAME, LOCK_NAME, store_name_problem};
+
+    #[test]
+    fn the_joined_path_decides_on_every_platform() {
+        // What Windows `Path::join` gives for a drive-relative name.
+        for (joined, problem) in [
+            ("C:.tg-archive.lock", Some(LOCK_NAME)),
+            ("C:.tg-archive.lock.session", Some(LOCK_NAME)),
+            ("c:.TG-Archive.LOCK", Some(LOCK_NAME)),
+            (r"C:\data\session\.tg-archive.lock", Some(LOCK_NAME)),
+            ("C:", Some(FILE_NAME)),
+            ("C:.", Some(FILE_NAME)),
+            ("C:..", Some(FILE_NAME)),
+            (r"C:\data\session\", Some(FILE_NAME)),
+            (r"C:\data\session\..", Some(FILE_NAME)),
+            ("C:archive", None),
+            (r"\\?\C:", Some(FILE_NAME)),
+            (r"\\?\C:.tg-archive.lock", Some(FILE_NAME)),
+            (r"\\.\C:.tg-archive.lock", Some(FILE_NAME)),
+            (r"\\server\share", Some(FILE_NAME)),
+            (r"\\?\UNC\server\share", Some(FILE_NAME)),
+            ("//server/share", Some(FILE_NAME)),
+            (r"\\server\share\", Some(FILE_NAME)),
+            (r"\\?\C:\data\.tg-archive.lock", Some(LOCK_NAME)),
+            (r"\\?\UNC\server\share\.tg-archive.lock", Some(LOCK_NAME)),
+            (r"\\server\share\work", None),
+            (r"\\?\C:\data\work", None),
+            (r"\\?\UNC\server\share\work", None),
+            // Expected values are Python's ntpath.splitdrive.
+            (r"\:", None),
+            (r"\:.tg-archive.lock", None),
+            ("/:x", None),
+            ("é:", Some(FILE_NAME)),
+            ("é:.tg-archive.lock", Some(LOCK_NAME)),
+            (r"é:\data\work", None),
+            ("α:x", None),
+            (r"C:\data\session\telegram_backup", None),
+            // Windows drops trailing dots and spaces, except in verbatim paths.
+            (r"C:\data\session\.tg-archive.lock.", Some(LOCK_NAME)),
+            (r"C:\data\session\.tg-archive.lock .", Some(LOCK_NAME)),
+            (r"C:\data\session\.tg-archive.lock.session", Some(LOCK_NAME)),
+            (r"C:\data\session\.TG-Archive.LOCK. ", Some(LOCK_NAME)),
+            // Only the 9.x lock name is reserved.
+            (r"C:\data\session\.telegram-archive.lock", None),
+            (r"\\?\C:\data\.tg-archive.lock.", None),
+            (r"C:\data\session\.tg-archive.locks", None),
+        ] {
+            assert_eq!(store_name_problem(joined, true), problem, "{joined}");
+        }
+        // On POSIX a colon and a backslash are ordinary file name bytes.
+        for (joined, problem) in [
+            ("/data/session/C:.tg-archive.lock", None),
+            (r"/data/session/a\.tg-archive.lock", None),
+            ("/data/session/.tg-archive.lock", Some(LOCK_NAME)),
+            ("/data/session/", Some(FILE_NAME)),
+            ("/data/session/.", Some(FILE_NAME)),
+            ("/data/session/..", Some(FILE_NAME)),
+            ("/data/session/telegram_backup", None),
+            // POSIX keeps trailing dots and spaces in a file name.
+            ("/data/session/.tg-archive.lock.", None),
+            ("/data/session/.tg-archive.lock ", None),
+            ("/data/session/.telegram-archive.lock", None),
+        ] {
+            assert_eq!(store_name_problem(joined, false), problem, "{joined}");
+        }
+    }
+
+    // On Windows the session folder joins as Python does, so a drive-relative
+    // name lands inside the folder. The joined path must still be refused.
+    #[test]
+    fn drive_relative_names_are_judged_after_the_same_drive_join() {
+        let dir = r"C:\data\session";
+        for (name, problem) in [
+            ("C:.tg-archive.lock", LOCK_NAME),
+            ("C:.tg-archive.lock.session", LOCK_NAME),
+            ("c:.TG-Archive.LOCK", LOCK_NAME),
+            ("C:", FILE_NAME),
+            ("C:.", FILE_NAME),
+            ("C:..", FILE_NAME),
+        ] {
+            let joined = super::join_same_drive(dir, name).unwrap();
+            assert_eq!(
+                store_name_problem(&joined, true),
+                Some(problem),
+                "{name} -> {joined}"
+            );
+        }
+        let joined = super::join_same_drive(dir, "C:work").unwrap();
+        assert_eq!(store_name_problem(&joined, true), None);
+    }
+
+    #[test]
+    fn a_name_windows_trims_to_nothing_is_refused() {
+        for (joined, problem) in [
+            (r"C:\data\session\...", Some(FILE_NAME)),
+            (r"C:\data\session\. .", Some(FILE_NAME)),
+            ("C:...", Some(FILE_NAME)),
+            // Control: these keep a name, and their store is `.store`.
+            (r"C:\data\session\.session", None),
+            (r"C:\data\session\..session", None),
+            // A verbatim path keeps trailing dots.
+            (r"\\?\C:\data\session\...", None),
+        ] {
+            assert_eq!(store_name_problem(joined, true), problem, "{joined}");
+        }
+        assert_eq!(store_name_problem("/data/session/...", false), None);
+    }
+
+    #[test]
+    fn the_name_as_written_must_end_in_a_file_name() {
+        for (name, windows, problem) in [
+            (".", true, Some(FILE_NAME)),
+            ("..", true, Some(FILE_NAME)),
+            (r"sub\.", true, Some(FILE_NAME)),
+            ("C:..", true, Some(FILE_NAME)),
+            ("telegram_backup", true, None),
+            // Trailing dots stay for the joined check, which knows the folder.
+            (".tg-archive.lock.", true, None),
+            (r"sub\.", false, None),
+            ("sub/.", false, Some(FILE_NAME)),
+            ("telegram_backup", false, None),
+        ] {
+            assert_eq!(super::name_shape_problem(name, windows), problem, "{name}");
+        }
+    }
+
+    // A verbatim folder makes `Path::join` drop `.` and resolve `..`, so the
+    // joined path alone would end in the folder's own name.
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_folder_still_refuses_dot_names() {
+        let dir = std::path::Path::new(r"\\?\C:\data\session");
+        for name in [".", ".."] {
+            assert_eq!(
+                super::session_name_problem(dir, name),
+                Some(FILE_NAME),
+                "{name}"
+            );
+        }
+        assert_eq!(super::session_name_problem(dir, "telegram_backup"), None);
     }
 }

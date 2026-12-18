@@ -7,16 +7,25 @@ impl Database {
     /// DATABASE_URL takes priority over DB_TYPE. The config parser has already
     /// resolved DATABASE_PATH, DATABASE_DIR, DB_PATH and BACKUP_PATH in order.
     pub async fn from_config(config: &ta_config::Config) -> Result<Self> {
-        let url = archive_url(&config.database_path, |key| {
-            config.database_option(key).map(str::to_owned)
-        })?;
-        crate::connect::with_timeout(&url, config.database_timeout).await
+        crate::connect::with_timeout(&configured_url(config)?, config.database_timeout).await
     }
+
+    /// Parse the database settings as [`Database::from_config`] does, without
+    /// opening, creating or connecting to anything.
+    pub fn check_config(config: &ta_config::Config) -> Result<()> {
+        crate::connect::target(&configured_url(config)?).map(drop)
+    }
+}
+
+fn configured_url(config: &ta_config::Config) -> Result<String> {
+    archive_url(&config.database_path, |key| {
+        config.database_option(key).map(str::to_owned)
+    })
 }
 
 pub(crate) fn archive_url(file: &Path, get: impl Fn(&str) -> Option<String>) -> Result<String> {
     if let Some(url) = get("DATABASE_URL").filter(|value| !value.is_empty()) {
-        return Ok(url);
+        return Ok(literal_sqlite_name(url));
     }
     let setting = |key, default: &str| get(key).unwrap_or_else(|| default.to_owned());
     if matches!(
@@ -44,6 +53,28 @@ pub(crate) fn archive_url(file: &Path, get: impl Fn(&str) -> Option<String>) -> 
         return Ok(url.to_string());
     }
     sqlite_url(file)
+}
+
+/// 9.x read DATABASE_URL with SQLAlchemy, which keeps a SQLite filename
+/// literal: `a%20b.db` is a file with `%20` in its name. SQLx percent-decodes
+/// the filename, so `%` is escaped and the same file opens. Refusing it would
+/// break an archive that works under 9.x. The query and other URLs are kept.
+pub fn literal_sqlite_name(url: String) -> String {
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return url;
+    };
+    if !matches!(scheme, "sqlite" | "sqlite+aiosqlite") {
+        return url;
+    }
+    let (name, query) = rest
+        .split_once('?')
+        .map_or((rest, None), |(n, q)| (n, Some(q)));
+    let mut escaped = format!("{scheme}:{}", name.replace('%', "%25"));
+    if let Some(query) = query {
+        escaped.push('?');
+        escaped.push_str(query);
+    }
+    escaped
 }
 
 /// Name a SQLite file as a URL that [`crate::connect`] opens as that exact
@@ -85,6 +116,20 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result, original);
+    }
+
+    #[tokio::test]
+    async fn a_database_url_names_the_sqlite_file_literally_as_9x_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a%20b%25c.db");
+        let url = format!("sqlite+aiosqlite:///{}?mode=rwc", file.display());
+        let url = archive_url(Path::new("unused"), |key| {
+            (key == "DATABASE_URL").then(|| url.clone())
+        })
+        .unwrap();
+        Database::connect(&url).await.unwrap().close().await;
+        assert!(file.is_file());
+        assert!(!dir.path().join("a b%c.db").exists());
     }
 
     #[test]

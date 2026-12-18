@@ -6,7 +6,7 @@ use std::{collections::VecDeque, future::pending};
 use ta_backup::{Client, Document, Folder, Message, Result, User};
 use ta_config::Config;
 use ta_db::Database;
-use ta_listener::{Listener, Source};
+use ta_listener::{Listener, ScopeReload, Source};
 use ta_telegram::{
     PeerId, UpdateAndPeers,
     tl::{enums as e, types as t},
@@ -451,10 +451,16 @@ struct Feed {
     queue: VecDeque<UpdateAndPeers>,
     acks: usize,
     fail_ack: bool,
+    held: Option<u64>,
 }
 impl Source for Feed {
     async fn batch(&mut self) -> ta_telegram::Result<&UpdateAndPeers> {
-        self.queue.front().ok_or(ta_telegram::Error::Stopped)
+        let envelope = self.queue.front().ok_or(ta_telegram::Error::Stopped)?;
+        self.held.get_or_insert_with(ta_telegram::envelope_id);
+        Ok(envelope)
+    }
+    fn pending_id(&self) -> u64 {
+        self.held.unwrap_or(0)
     }
     async fn ack(&mut self) -> ta_telegram::Result<()> {
         if self.fail_ack {
@@ -462,6 +468,7 @@ impl Source for Feed {
         }
         self.acks += 1;
         self.queue.pop_front();
+        self.held = None;
         Ok(())
     }
 }
@@ -476,6 +483,7 @@ async fn failure_keeps_entire_batch_for_retry_and_status_survives_restart() {
         ]),
         acks: 0,
         fail_ack: false,
+        held: None,
     };
     sqlx::query("CREATE TRIGGER fail_history BEFORE INSERT ON reaction_history BEGIN SELECT RAISE(ABORT,'retry'); END").execute(&p).await.unwrap();
     assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
@@ -508,6 +516,9 @@ async fn failure_keeps_entire_batch_for_retry_and_status_survives_restart() {
 }
 
 fn doc(id: i64) -> t::Message {
+    sized(id, 3)
+}
+fn sized(id: i64, size: i64) -> t::Message {
     let mut m = msg(7, 2, "file");
     let d = t::Document {
         id,
@@ -515,7 +526,7 @@ fn doc(id: i64) -> t::Message {
         file_reference: vec![],
         date: 40,
         mime_type: "application/octet-stream".into(),
-        size: 3,
+        size,
         thumbs: None,
         video_thumbs: None,
         dc_id: 1,
@@ -542,6 +553,51 @@ fn doc(id: i64) -> t::Message {
         .into(),
     );
     m
+}
+
+/// A transport that refuses every file transfer.
+struct NoTransfer;
+impl Client for NoTransfer {
+    async fn dialogs(&mut self, _: bool) -> Result<Vec<User>> {
+        panic!()
+    }
+    async fn history(&mut self, _: i64, _: i64) -> Result<()> {
+        panic!()
+    }
+    fn history_observed_at(&self) -> chrono::NaiveDateTime {
+        unreachable!("a listener never returns history rows")
+    }
+    async fn next_message(&mut self) -> Result<Option<Message>> {
+        panic!()
+    }
+    async fn pinned(&mut self, _: i64, _: usize) -> Result<Vec<i64>> {
+        panic!()
+    }
+    async fn folders(&mut self) -> Result<Vec<Folder>> {
+        panic!()
+    }
+    async fn download(&mut self, _: i64, _: i64, _: &Document) -> Result<Vec<u8>> {
+        panic!("a file transfer was requested")
+    }
+}
+
+// As in 9.x, a document declared as 0 bytes is stored as an empty file and
+// marked downloaded. There is nothing to transfer, so the client is not asked.
+#[tokio::test]
+async fn a_document_declared_as_empty_is_stored_without_a_transfer() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut NoTransfer, &batch(vec![new(sized(5, 0))]))
+        .await
+        .unwrap();
+    let (downloaded, path): (i64, String) =
+        sqlx::query_as("SELECT downloaded,file_path FROM media WHERE message_id=2")
+            .fetch_one(&p)
+            .await
+            .unwrap();
+    assert_eq!(downloaded, 1);
+    assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
 }
 
 #[tokio::test]
@@ -736,6 +792,9 @@ impl Source for &Idle {
         self.0.notify_one();
         pending().await
     }
+    fn pending_id(&self) -> u64 {
+        0
+    }
     async fn ack(&mut self) -> ta_telegram::Result<()> {
         panic!()
     }
@@ -824,6 +883,147 @@ async fn private_writer_uses_envelope_identity_and_preserves_tombstone_on_replay
     assert_eq!(scalar(&p, "SELECT count(*) FROM sync_status").await, 0);
 }
 
+// As 9.x does, a sender that drops a field clears it, and a deleted sender
+// keeps the archived identity.
+#[tokio::test]
+async fn a_sender_profile_clears_a_removed_field_and_a_deleted_one_keeps_it() {
+    use ta_telegram::tl::{Deserializable, Serializable};
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    // A synthetic User: flags, flags2, id, then the flagged strings in order.
+    let user = |flags: i32, fields: &[&str]| {
+        let mut bytes = Vec::new();
+        bytes.extend(flags.to_bytes());
+        bytes.extend(0i32.to_bytes());
+        bytes.extend(7i64.to_bytes());
+        for field in fields {
+            bytes.extend(field.to_string().to_bytes());
+        }
+        t::User::from_bytes(&bytes).unwrap()
+    };
+    for (id, sent) in [
+        (
+            2,
+            user(2 | 4 | 8 | 16, &["Example", "Person", "example", "100"]),
+        ),
+        (3, user(1 << 13, &[])),
+    ] {
+        let mut b = batch(vec![new(msg(7, id, "text"))]);
+        b.1.push(sent.into());
+        l.apply(&mut Offline, &b).await.unwrap();
+    }
+    let full = "SELECT count(*) FROM users WHERE id=7 AND first_name='Example' \
+        AND last_name='Person' AND username='example' AND phone='100'";
+    assert_eq!(scalar(&p, full).await, 1);
+    // A phone keeps this row off the plain private path.
+    let mut b = batch(vec![new(msg(7, 4, "text"))]);
+    b.1.push(user(2 | 16, &["Example", "100"]).into());
+    l.apply(&mut Offline, &b).await.unwrap();
+    let cleared = "SELECT count(*) FROM users WHERE id=7 AND first_name='Example' \
+        AND last_name IS NULL AND username IS NULL AND phone='100'";
+    assert_eq!(scalar(&p, cleared).await, 1);
+    // A first name alone clears the rest.
+    let mut b = batch(vec![new(msg(7, 5, "text"))]);
+    b.1.push(user(2, &["Example"]).into());
+    l.apply(&mut Offline, &b).await.unwrap();
+    let plain = "SELECT count(*) FROM users WHERE id=7 AND first_name='Example' \
+        AND last_name IS NULL AND username IS NULL AND phone IS NULL";
+    assert_eq!(scalar(&p, plain).await, 1);
+}
+
+// As 9.x does, a chat identity that drops a name clears it on the chat row.
+// An envelope without the chat's identity keeps the archived names.
+#[tokio::test]
+async fn a_chat_identity_clears_a_removed_name_and_a_missing_one_keeps_it() {
+    use ta_telegram::tl::{Deserializable, Serializable};
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    let user = |flags: i32, fields: &[&str]| {
+        let mut bytes = Vec::new();
+        bytes.extend(flags.to_bytes());
+        bytes.extend(0i32.to_bytes());
+        bytes.extend(7i64.to_bytes());
+        for field in fields {
+            bytes.extend(field.to_string().to_bytes());
+        }
+        t::User::from_bytes(&bytes).unwrap()
+    };
+    let mut b = batch(vec![new(msg(7, 2, "text"))]);
+    b.1.push(user(2 | 4 | 8, &["Example", "Person", "example"]).into());
+    l.apply(&mut Offline, &b).await.unwrap();
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 3, "text"))]))
+        .await
+        .unwrap();
+    let full = "SELECT count(*) FROM chats WHERE id=7 AND first_name='Example' \
+        AND last_name='Person' AND username='example'";
+    assert_eq!(scalar(&p, full).await, 1);
+    // A chat last name keeps this row off the plain private path.
+    let mut b = batch(vec![new(msg(7, 4, "text"))]);
+    b.1.push(user(2 | 4, &["Example", "Person"]).into());
+    l.apply(&mut Offline, &b).await.unwrap();
+    let cleared = "SELECT count(*) FROM chats WHERE id=7 AND first_name='Example' \
+        AND last_name='Person' AND username IS NULL";
+    assert_eq!(scalar(&p, cleared).await, 1);
+    // A first name alone clears the rest.
+    let mut b = batch(vec![new(msg(7, 5, "text"))]);
+    b.1.push(user(2, &["Example"]).into());
+    l.apply(&mut Offline, &b).await.unwrap();
+    let plain = "SELECT count(*) FROM chats WHERE id=7 AND first_name='Example' \
+        AND last_name IS NULL AND username IS NULL";
+    assert_eq!(scalar(&p, plain).await, 1);
+}
+
+// A cleared name and its message are one write: a failed message insert
+// leaves the archived identity as it was.
+#[tokio::test]
+async fn a_failed_message_keeps_the_identity_it_would_have_cleared() {
+    use ta_telegram::tl::{Deserializable, Serializable};
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    let user = |flags: i32, fields: &[&str]| {
+        let mut bytes = Vec::new();
+        bytes.extend(flags.to_bytes());
+        bytes.extend(0i32.to_bytes());
+        bytes.extend(7i64.to_bytes());
+        for field in fields {
+            bytes.extend(field.to_string().to_bytes());
+        }
+        t::User::from_bytes(&bytes).unwrap()
+    };
+    let mut b = batch(vec![new(msg(7, 2, "text"))]);
+    b.1.push(user(2 | 4 | 8 | 16, &["Example", "Person", "example", "100"]).into());
+    l.apply(&mut Offline, &b).await.unwrap();
+    let full = "SELECT count(*) FROM users u JOIN chats c ON c.id=u.id WHERE u.id=7 \
+        AND u.last_name='Person' AND u.username='example' AND u.phone='100' \
+        AND c.last_name='Person' AND c.username='example'";
+    assert_eq!(scalar(&p, full).await, 1);
+    sqlx::query("CREATE TRIGGER fail_message BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'retry'); END")
+        .execute(&p)
+        .await
+        .unwrap();
+    let mut b = batch(vec![new(msg(7, 3, "text"))]);
+    b.1.push(user(2, &["Example"]).into());
+    let _ = l.apply(&mut Offline, &b).await;
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE id=3").await,
+        0
+    );
+    assert_eq!(scalar(&p, full).await, 1);
+    sqlx::query("DROP TRIGGER fail_message")
+        .execute(&p)
+        .await
+        .unwrap();
+    l.apply(&mut Offline, &b).await.unwrap();
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE id=3").await,
+        1
+    );
+    let cleared = "SELECT count(*) FROM users u JOIN chats c ON c.id=u.id WHERE u.id=7 \
+        AND u.first_name='Example' AND u.last_name IS NULL AND u.username IS NULL \
+        AND u.phone IS NULL AND c.last_name IS NULL AND c.username IS NULL";
+    assert_eq!(scalar(&p, cleared).await, 1);
+}
+
 #[tokio::test]
 async fn topic_creation_and_channel_deletion_use_separate_gates() {
     let chat = -1_000_000_000_012;
@@ -889,6 +1089,8 @@ async fn topic_creation_and_channel_deletion_use_separate_gates() {
 
 #[path = "offline/delivery.rs"]
 mod delivery;
+#[path = "offline/postgres.rs"]
+mod postgres;
 #[path = "offline/reactions.rs"]
 mod reactions;
 
@@ -972,6 +1174,7 @@ async fn live_copy_of_a_shared_document_has_a_media_row_at_acknowledgement() {
         queue: VecDeque::from([batch(vec![new(doc(12345))])]),
         acks: 0,
         fail_ack: false,
+        held: None,
     };
     // The offline source stops immediately after its only batch.
     assert!(
@@ -1041,4 +1244,1609 @@ async fn marked_inline_text_survives_live_capture() {
         raw["rich_message"]["blocks"][0]["text"]["texts"][1]["text"]["text"],
         "B"
     );
+}
+
+// A message deleted while its file downloads must not get a media row, and
+// its envelope must still apply instead of failing on the missing parent.
+struct Vanishing(SqlitePool);
+impl Client for Vanishing {
+    async fn dialogs(&mut self, _: bool) -> Result<Vec<User>> {
+        panic!()
+    }
+    async fn history(&mut self, _: i64, _: i64) -> Result<()> {
+        panic!()
+    }
+    fn history_observed_at(&self) -> chrono::NaiveDateTime {
+        unreachable!("a listener never returns history rows")
+    }
+    async fn next_message(&mut self) -> Result<Option<Message>> {
+        panic!()
+    }
+    async fn pinned(&mut self, _: i64, _: usize) -> Result<Vec<i64>> {
+        panic!()
+    }
+    async fn folders(&mut self) -> Result<Vec<Folder>> {
+        panic!()
+    }
+    async fn download(&mut self, _: i64, _: i64, doc: &Document) -> Result<Vec<u8>> {
+        assert_eq!(doc.id, 12345);
+        for table in ["message_versions", "messages"] {
+            let id = if table == "messages" {
+                "id"
+            } else {
+                "message_id"
+            };
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE account_id=1 AND chat_id=7 AND {id}=2"
+            )))
+            .execute(&self.0)
+            .await
+            .unwrap();
+        }
+        Ok(vec![1, 2, 3])
+    }
+}
+
+#[tokio::test]
+async fn message_deleted_during_download_gets_no_media_row() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
+    let (mut listener, pool) = setup(&cfg).await;
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![new(doc(12345))])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    let mut client = Vanishing(pool.clone());
+    // The offline source stops immediately after its only batch.
+    let stopped = listener.drive(&mut feed, &mut client, pending()).await;
+    assert!(stopped.is_err());
+    assert_eq!(feed.acks, 1, "{stopped:?}");
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT COUNT(*) FROM messages WHERE chat_id=7 AND id=2"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT COUNT(*) FROM media WHERE chat_id=7 AND message_id=2"
+        )
+        .await,
+        0
+    );
+}
+
+// 9.x writes SQLite times with exactly six fractional digits, and SQLite
+// compares them as text, so a sub-microsecond clock must not leak through.
+#[tokio::test]
+async fn listener_times_keep_six_fractional_digits() {
+    let at = chrono::DateTime::from_timestamp(1_735_689_600, 123_456_789)
+        .unwrap()
+        .naive_utc();
+    let _clock = ta_clock::fix(at.and_utc());
+    let cfg = config(&[("LISTEN_DELETIONS", "true")]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(
+        &mut Offline,
+        &batch(vec![
+            new(msg(7, 2, "body")),
+            edit(msg(7, 2, "edited"), 55),
+            delete(&[2]),
+        ]),
+    )
+    .await
+    .unwrap();
+    for q in [
+        "SELECT created_at FROM messages WHERE chat_id=7 AND id=2",
+        "SELECT deleted_at FROM messages WHERE chat_id=7 AND id=2",
+        "SELECT created_at FROM chats WHERE id=7",
+        "SELECT MIN(captured_at) FROM message_versions WHERE chat_id=7 AND message_id=2",
+    ] {
+        let text: String = sqlx::query_scalar(q).fetch_one(&p).await.unwrap();
+        assert_eq!(text, "2025-01-01 00:00:00.123456", "{q}");
+    }
+}
+
+// File 12345 as an earlier message in chat 8 archived it, with these bytes.
+#[cfg(unix)]
+async fn archived_copy(pool: &SqlitePool, bytes: &[u8]) {
+    use sha2::{Digest, Sha256};
+    sqlx::raw_sql(
+        "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+             VALUES(1,8,'other','private',0);
+         INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+             VALUES(1,8,1,'1970-01-01 00:00:51.000000','old',0,0);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,file_path,
+            file_name,file_size,content_hash,downloaded)
+         VALUES (1,'8_1_document',8,1,'document','12345','8/12345_test.bin','12345_test.bin',3,$1,1)",
+    )
+    .bind(hex::encode(Sha256::digest(bytes)))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+// A shared file with this name and size is not proof of the bytes, even
+// when the archive knows this file. The listener fetches the file from
+// Telegram and stores those bytes, and the other shared file stays as it is.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shared_file_with_this_name_and_size_but_other_bytes_is_not_linked() {
+    use sha2::{Digest, Sha256};
+    for archived in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
+        let (mut listener, pool) = setup(&cfg).await;
+        let other = cfg.media_path.join("_shared/ab/12345_test.bin");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, [9, 9, 9]).unwrap();
+        if archived {
+            // The archive knows file 12345, with Telegram's bytes.
+            archived_copy(&pool, &[1, 2, 3]).await;
+        }
+        let mut feed = Feed {
+            queue: VecDeque::from([batch(vec![new(doc(12345))])]),
+            acks: 0,
+            fail_ack: false,
+            held: None,
+        };
+        assert!(
+            listener
+                .drive(&mut feed, &mut Offline, pending())
+                .await
+                .is_err()
+        );
+        let link = cfg.media_path.join("7/12345_test.bin");
+        assert_eq!(std::fs::read(&link).unwrap(), [1, 2, 3], "{archived}");
+        assert_eq!(std::fs::read(&other).unwrap(), [9, 9, 9], "{archived}");
+        let hash: String =
+            sqlx::query_scalar("SELECT content_hash FROM media WHERE chat_id=7 AND downloaded=1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(hash, hex::encode(Sha256::digest([1, 2, 3])), "{archived}");
+    }
+}
+
+// A reused shared file that is a link inside _shared, as shared migration
+// keeps them, is resolved to its regular file. The chat entry links to that
+// file, and the media row is stored before the envelope is acknowledged.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_download_reuses_a_shared_alias_through_its_regular_file() {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
+    let (mut listener, pool) = setup(&cfg).await;
+    let shared = cfg.media_path.join("_shared");
+    std::fs::create_dir_all(shared.join("03")).unwrap();
+    std::fs::create_dir_all(shared.join("ab")).unwrap();
+    std::fs::write(shared.join("ab/real.bin"), [1, 2, 3]).unwrap();
+    std::os::unix::fs::symlink("../ab/real.bin", shared.join("03/99999_old.bin")).unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+             VALUES(1,8,'other','private',0);
+         INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+             VALUES(1,8,1,'1970-01-01 00:00:51.000000','old',0,0);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,file_path,
+            file_name,file_size,content_hash,downloaded)
+         VALUES (1,'8_1_document',8,1,'document','99999','8/99999_old.bin','99999_old.bin',3,$1,1)",
+    )
+    .bind(hex::encode(Sha256::digest([1, 2, 3])))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![new(doc(12345))])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(
+        listener
+            .drive(&mut feed, &mut Offline, pending())
+            .await
+            .is_err()
+    );
+    assert_eq!(feed.acks, 1);
+    let link = cfg.media_path.join("7/12345_test.bin");
+    assert_eq!(
+        link.canonicalize().unwrap(),
+        shared.join("ab/real.bin").canonicalize().unwrap()
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT count(*) FROM media WHERE chat_id=7 AND downloaded=1 AND file_size=3"
+        )
+        .await,
+        1
+    );
+}
+
+// A chat link to a shared entry that is itself a link inside _shared is
+// read through to its regular file: the media row is stored with no second
+// download.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_chat_link_to_a_shared_alias_is_read_through_to_its_file() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
+    let (mut listener, pool) = setup(&cfg).await;
+    let shared = cfg.media_path.join("_shared");
+    std::fs::create_dir_all(shared.join("03")).unwrap();
+    std::fs::create_dir_all(shared.join("ab")).unwrap();
+    std::fs::create_dir_all(cfg.media_path.join("7")).unwrap();
+    std::fs::write(shared.join("ab/real.bin"), [1, 2, 3]).unwrap();
+    std::os::unix::fs::symlink("../ab/real.bin", shared.join("03/12345_test.bin")).unwrap();
+    let link = cfg.media_path.join("7/12345_test.bin");
+    std::os::unix::fs::symlink("../_shared/03/12345_test.bin", &link).unwrap();
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![new(doc(12345))])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(
+        listener
+            .drive(&mut feed, &mut Offline, pending())
+            .await
+            .is_err()
+    );
+    assert_eq!(feed.acks, 1);
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        std::path::Path::new("../_shared/03/12345_test.bin")
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT count(*) FROM media WHERE chat_id=7 AND downloaded=1 AND file_size=3"
+        )
+        .await,
+        1
+    );
+}
+
+// A chat link whose target is gone is restored as 9.x restores it: the file
+// is downloaded into the target under its own name, with _shared and the
+// bucket made as needed, and the row is stored before the acknowledgment.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dangling_live_link_restores_its_target() {
+    for dedup in ["true", "false"] {
+        for shared_present in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let cfg = config(&[
+                ("BACKUP_PATH", root.path().to_str().unwrap()),
+                ("DEDUPLICATE_MEDIA", dedup),
+            ]);
+            let (mut listener, pool) = setup(&cfg).await;
+            let shared = cfg.media_path.join("_shared");
+            if shared_present {
+                // _shared is there, but the link's bucket is gone.
+                std::fs::create_dir_all(shared.join("03")).unwrap();
+            }
+            std::fs::create_dir_all(cfg.media_path.join("7")).unwrap();
+            let link = cfg.media_path.join("7/12345_test.bin");
+            let target = std::path::Path::new("../_shared/ab/12345_test.bin");
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let mut feed = Feed {
+                queue: VecDeque::from([batch(vec![new(doc(12345))])]),
+                acks: 0,
+                fail_ack: false,
+                held: None,
+            };
+            assert!(
+                listener
+                    .drive(&mut feed, &mut Offline, pending())
+                    .await
+                    .is_err()
+            );
+            let case = format!("dedup {dedup}, _shared present {shared_present}");
+            assert_eq!(feed.acks, 1, "{case}");
+            assert_eq!(std::fs::read_link(&link).unwrap(), target, "{case}");
+            assert_eq!(std::fs::read(&link).unwrap(), [1, 2, 3], "{case}");
+            assert_eq!(
+                scalar(
+                    &pool,
+                    "SELECT count(*) FROM media WHERE chat_id=7 AND downloaded=1 AND file_size=3"
+                )
+                .await,
+                1,
+                "{case}"
+            );
+        }
+    }
+}
+
+// A short file at the chat path is repaired by the download, even when
+// _shared holds a whole file under the same name.
+#[tokio::test]
+async fn a_short_live_file_is_repaired_when_shared_has_the_whole_file() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
+    let (mut listener, pool) = setup(&cfg).await;
+    let shared = cfg.media_path.join("_shared/03");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("12345_test.bin"), [1, 2, 3]).unwrap();
+    let chat = cfg.media_path.join("7");
+    std::fs::create_dir_all(&chat).unwrap();
+    std::fs::write(chat.join("12345_test.bin"), [1]).unwrap();
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![new(doc(12345))])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(
+        listener
+            .drive(&mut feed, &mut Offline, pending())
+            .await
+            .is_err()
+    );
+    assert_eq!(feed.acks, 1);
+    assert_eq!(
+        std::fs::read(chat.join("12345_test.bin")).unwrap(),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT count(*) FROM media WHERE chat_id=7 AND downloaded=1 AND file_size=3"
+        )
+        .await,
+        1
+    );
+}
+
+// A live download whose bytes this account already archived under another
+// name links that shared file and publishes no second copy.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_download_reuses_a_shared_file_with_the_same_bytes() {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
+    let (mut listener, pool) = setup(&cfg).await;
+    let shared = cfg.media_path.join("_shared/03");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("99999_old.bin"), [1, 2, 3]).unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+             VALUES(1,8,'other','private',0);
+         INSERT INTO messages(account_id,chat_id,id,date,text,is_outgoing,is_pinned)
+             VALUES(1,8,1,'1970-01-01 00:00:51.000000','old',0,0);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,file_path,
+            file_name,file_size,content_hash,downloaded)
+         VALUES (1,'8_1_document',8,1,'document','99999','8/99999_old.bin','99999_old.bin',3,$1,1)",
+    )
+    .bind(hex::encode(Sha256::digest([1, 2, 3])))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![new(doc(12345))])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(
+        listener
+            .drive(&mut feed, &mut Offline, pending())
+            .await
+            .is_err()
+    );
+    let link = cfg.media_path.join("7/12345_test.bin");
+    assert_eq!(std::fs::read(&link).unwrap(), [1, 2, 3]);
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        std::path::Path::new("../_shared/03/99999_old.bin")
+    );
+    assert!(!shared.join("12345_test.bin").exists());
+}
+
+enum Step {
+    Envelope(UpdateAndPeers),
+    /// A sweep records a new chat and asks the running listener to reload.
+    NewChat(i64),
+}
+struct Sweep {
+    steps: VecDeque<Step>,
+    pool: SqlitePool,
+    reload: ScopeReload,
+    held: Option<u64>,
+    /// Yield after the reload request, before the envelope is returned.
+    yields: bool,
+}
+impl Source for Sweep {
+    async fn batch(&mut self) -> ta_telegram::Result<&UpdateAndPeers> {
+        if let Some(&Step::NewChat(chat)) = self.steps.front() {
+            self.steps.pop_front();
+            sqlx::query(
+                "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES(1,$1,'new','private',0)",
+            )
+            .bind(chat)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+            self.reload.request();
+            // Give the listener its turn: the reload comes before this envelope.
+            if self.yields {
+                tokio::task::yield_now().await;
+            }
+        }
+        match self.steps.front() {
+            Some(Step::Envelope(b)) => {
+                self.held.get_or_insert_with(ta_telegram::envelope_id);
+                Ok(b)
+            }
+            _ => Err(ta_telegram::Error::Stopped),
+        }
+    }
+    fn pending_id(&self) -> u64 {
+        self.held.unwrap_or(0)
+    }
+    async fn ack(&mut self) -> ta_telegram::Result<()> {
+        self.steps.pop_front();
+        self.held = None;
+        Ok(())
+    }
+}
+
+// A scope change reaches the running listener in place: no reconnect, and the
+// mass-deletion window keeps counting across it.
+#[tokio::test]
+async fn a_scope_change_applies_in_place_and_keeps_the_deletion_window() {
+    let config = config(&[
+        ("LISTEN_DELETIONS", "true"),
+        ("MASS_OPERATION_THRESHOLD", "1"),
+        ("INCLUDE_CHAT_IDS", "7"),
+    ]);
+    let (mut l, p) = setup(&config).await;
+    let mut sweep = Sweep {
+        steps: VecDeque::from([
+            Step::Envelope(batch(vec![new(msg(7, 1, "a")), new(msg(7, 2, "b"))])),
+            Step::Envelope(batch(vec![delete(&[1])])),
+            Step::NewChat(9),
+            Step::Envelope(batch(vec![new(msg(9, 50, "found")), delete(&[2])])),
+        ]),
+        pool: p.clone(),
+        reload: l.scope_reload(),
+        held: None,
+        yields: true,
+    };
+    // The source ends with Stopped once every envelope is acknowledged.
+    assert!(l.drive(&mut sweep, &mut Offline, pending()).await.is_err());
+    assert!(sweep.steps.is_empty());
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE chat_id=9").await,
+        1
+    );
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE is_deleted=1").await,
+        1
+    );
+    assert_eq!(l.stats().operations_discarded, 1);
+}
+
+// A reload requested while the envelope arrives, in the same poll, still
+// applies to that envelope.
+#[tokio::test]
+async fn a_scope_change_with_the_envelope_applies_to_it() {
+    let config = config(&[("INCLUDE_CHAT_IDS", "7")]);
+    let (mut l, p) = setup(&config).await;
+    let mut sweep = Sweep {
+        steps: VecDeque::from([
+            Step::NewChat(9),
+            Step::Envelope(batch(vec![new(msg(9, 50, "found"))])),
+        ]),
+        pool: p.clone(),
+        reload: l.scope_reload(),
+        held: None,
+        yields: false,
+    };
+    assert!(l.drive(&mut sweep, &mut Offline, pending()).await.is_err());
+    assert!(sweep.steps.is_empty());
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE chat_id=9").await,
+        1
+    );
+}
+
+// A reload that fails is not lost: the driver's retry on the same listener
+// applies it before the next envelope.
+#[tokio::test]
+async fn a_failed_scope_reload_applies_on_the_retry() {
+    let config = config(&[
+        ("INCLUDE_CHAT_IDS", "7"),
+        ("FOLLOW_CHAT_MIGRATIONS", "true"),
+    ]);
+    let (mut l, p) = setup(&config).await;
+    sqlx::query(
+        "INSERT INTO chats(account_id,id,ref,type,last_synced_message_id) VALUES(1,9,'new','private',0)",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let mut sweep = Sweep {
+        steps: VecDeque::from([Step::Envelope(batch(vec![new(msg(9, 50, "found"))]))]),
+        pool: p.clone(),
+        reload: l.scope_reload(),
+        held: None,
+        yields: false,
+    };
+    // The reload reads the followed chats from metadata; without it, it fails.
+    sqlx::query("ALTER TABLE metadata RENAME TO metadata_away")
+        .execute(&p)
+        .await
+        .unwrap();
+    sweep.reload.request();
+    assert!(l.drive(&mut sweep, &mut Offline, pending()).await.is_err());
+    assert_eq!(
+        sweep.steps.len(),
+        1,
+        "nothing is received before the reload"
+    );
+    sqlx::query("ALTER TABLE metadata_away RENAME TO metadata")
+        .execute(&p)
+        .await
+        .unwrap();
+    // The source ends with Stopped once the envelope is acknowledged.
+    assert!(l.drive(&mut sweep, &mut Offline, pending()).await.is_err());
+    assert!(sweep.steps.is_empty());
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE chat_id=9").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn failed_checkpoint_does_not_spend_the_deletion_budget_twice() {
+    let cfg = config(&[
+        ("LISTEN_DELETIONS", "true"),
+        ("MASS_OPERATION_THRESHOLD", "2"),
+    ]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(
+        &mut Offline,
+        &batch(vec![new(msg(7, 2, "one")), new(msg(7, 3, "two"))]),
+    )
+    .await
+    .unwrap();
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![delete(&[2])]), batch(vec![delete(&[3])])]),
+        acks: 0,
+        fail_ack: true,
+        held: None,
+    };
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    feed.fail_ack = false;
+    // The source stops once both envelopes are checkpointed.
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 2);
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE is_deleted=1").await,
+        2
+    );
+    assert_eq!(l.stats().operations_discarded, 0);
+}
+
+#[tokio::test]
+async fn a_failed_envelope_keeps_its_committed_deletion_charges() {
+    let cfg = config(&[
+        ("LISTEN_DELETIONS", "true"),
+        ("DELETION_MODE", "hard"),
+        ("MASS_OPERATION_THRESHOLD", "2"),
+    ]);
+    let (mut l, p) = setup(&cfg).await;
+    let rows = (2..=5).map(|id| new(msg(7, id, "row"))).collect();
+    l.apply(&mut Offline, &batch(rows)).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_edit BEFORE UPDATE OF text ON messages WHEN NEW.id=5 BEGIN SELECT RAISE(ABORT,'retry'); END")
+        .execute(&p)
+        .await
+        .unwrap();
+    // Peerless deletions: once committed, 2 and 3 no longer resolve.
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![
+            delete(&[2, 3, 4]),
+            edit(msg(7, 5, "edited"), 55),
+        ])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 0);
+    sqlx::query("DROP TRIGGER fail_edit")
+        .execute(&p)
+        .await
+        .unwrap();
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 1);
+    assert_eq!(
+        scalar(
+            &p,
+            "SELECT count(*) FROM messages WHERE chat_id=7 AND id IN (2,3)"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE chat_id=7 AND id=4").await,
+        1
+    );
+    assert_eq!(
+        scalar(
+            &p,
+            "SELECT count(*) FROM messages WHERE id=5 AND text='edited'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(l.stats().operations_discarded, 1);
+}
+
+#[tokio::test]
+async fn a_failed_envelope_is_not_charged_again_on_retry() {
+    let cfg = config(&[
+        ("LISTEN_DELETIONS", "true"),
+        ("MASS_OPERATION_THRESHOLD", "2"),
+    ]);
+    let (mut l, p) = setup(&cfg).await;
+    let rows = (2..=4).map(|id| new(msg(7, id, "row"))).collect();
+    l.apply(&mut Offline, &batch(rows)).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_edit BEFORE UPDATE OF text ON messages WHEN NEW.id=4 BEGIN SELECT RAISE(ABORT,'retry'); END")
+        .execute(&p)
+        .await
+        .unwrap();
+    let mut feed = Feed {
+        queue: VecDeque::from([
+            batch(vec![delete(&[2]), edit(msg(7, 4, "edited"), 55)]),
+            batch(vec![delete(&[3])]),
+        ]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    sqlx::query("DROP TRIGGER fail_edit")
+        .execute(&p)
+        .await
+        .unwrap();
+    // The soft-deleted row still resolves, so the retry meets 2 again.
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 2);
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE is_deleted=1").await,
+        2
+    );
+    assert_eq!(l.stats().operations_discarded, 0);
+}
+
+#[tokio::test]
+async fn retried_envelope_keeps_its_reaction_receipt_time() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "one"))]))
+        .await
+        .unwrap();
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![react(4, false)])]),
+        acks: 0,
+        fail_ack: true,
+        held: None,
+    };
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 4);
+    // A newer observation commits while the source still holds the envelope.
+    l.apply(&mut Offline, &batch(vec![react(6, false)]))
+        .await
+        .unwrap();
+    feed.fail_ack = false;
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 1);
+    assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 6);
+}
+
+#[tokio::test]
+async fn a_held_receipt_does_not_move_to_another_envelope() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "one"))]))
+        .await
+        .unwrap();
+    let mut first = Feed {
+        queue: VecDeque::from([batch(vec![react(4, false)])]),
+        acks: 0,
+        fail_ack: true,
+        held: None,
+    };
+    assert!(l.drive(&mut first, &mut Offline, pending()).await.is_err());
+    l.apply(&mut Offline, &batch(vec![react(6, false)]))
+        .await
+        .unwrap();
+    // A fresh count from another source is newer than both.
+    let mut second = Feed {
+        queue: VecDeque::from([batch(vec![react(8, false)])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(l.drive(&mut second, &mut Offline, pending()).await.is_err());
+    assert_eq!(second.acks, 1);
+    assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 8);
+}
+
+#[tokio::test]
+async fn immediate_reaction_frame_follows_the_committed_aggregate() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(
+        &mut Offline,
+        &batch(vec![new(msg(7, 2, "one")), react(2, false)]),
+    )
+    .await
+    .unwrap();
+    // A backup page received after this listener's next receipt holds 2.
+    sqlx::query(
+        "INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,previous_count,observed_at,source)
+         SELECT account_id,chat_id,message_id,emoji,2,2,'2999-01-01 00:00:00.000000','backup' FROM reactions",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let mut rx = l.subscribe();
+    l.apply(&mut Offline, &batch(vec![react(1, false)]))
+        .await
+        .unwrap();
+    assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 2);
+    while let Ok(frame) = rx.try_recv() {
+        assert_ne!(frame["type"], "reaction");
+    }
+}
+
+// The reaction writer registers a custom emoji in its own transaction. No
+// second write after the commit may fail and cost the viewer its frame.
+#[tokio::test]
+async fn a_custom_reaction_is_registered_once_and_framed() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "one"))]))
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER one_registration BEFORE INSERT ON custom_emoji
+         WHEN EXISTS (SELECT 1 FROM custom_emoji WHERE document_id=NEW.document_id)
+         BEGIN SELECT RAISE(ABORT,'second registration'); END",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let mut rx = l.subscribe();
+    l.apply(&mut Offline, &batch(vec![react(2, false)]))
+        .await
+        .unwrap();
+    let mut frames = 0;
+    while let Ok(frame) = rx.try_recv() {
+        frames += usize::from(frame["type"] == "reaction");
+    }
+    assert_eq!(frames, 1);
+    assert_eq!(scalar(&p, "SELECT document_id FROM custom_emoji").await, 99);
+}
+
+#[tokio::test]
+async fn reaction_frame_follows_the_change_decided_under_the_write_lock() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(
+        &mut Offline,
+        &batch(vec![new(msg(7, 2, "one")), react(2, false)]),
+    )
+    .await
+    .unwrap();
+    // A backup observation of 3 that the writer meets under its lock, while
+    // the aggregate an earlier read sees still holds 2.
+    sqlx::query(
+        "INSERT INTO reaction_history(account_id,chat_id,message_id,emoji,count,previous_count,observed_at,source)
+         SELECT account_id,chat_id,message_id,emoji,3,2,(SELECT MAX(observed_at) FROM reaction_history),'backup' FROM reactions",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let mut rx = l.subscribe();
+    l.apply(&mut Offline, &batch(vec![react(2, false)]))
+        .await
+        .unwrap();
+    let mut frames = 0;
+    while let Ok(frame) = rx.try_recv() {
+        frames += usize::from(frame["type"] == "reaction");
+    }
+    assert_eq!(frames, 1);
+    assert_eq!(
+        scalar(
+            &p,
+            "SELECT count FROM reaction_history ORDER BY id DESC LIMIT 1"
+        )
+        .await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn edit_reaches_delivery_even_when_its_media_row_needs_a_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "file"))]))
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,downloaded)
+            VALUES(1,'7_2_document',7,2,'document','777',1);
+        CREATE TRIGGER fail_capture BEFORE UPDATE ON media WHEN NEW.downloaded=1
+            BEGIN SELECT RAISE(ABORT,'retry'); END;",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let mut rx = l.subscribe();
+    let update = batch(vec![edit(doc(12345), 55)]);
+    assert!(l.apply(&mut Offline, &update).await.is_err());
+    sqlx::query("DROP TRIGGER fail_capture")
+        .execute(&p)
+        .await
+        .unwrap();
+    l.apply(&mut Offline, &update).await.unwrap();
+    assert_eq!(
+        scalar(
+            &p,
+            "SELECT count(*) FROM media WHERE telegram_file_id='12345' AND downloaded=1"
+        )
+        .await,
+        1
+    );
+    let mut edits = 0;
+    while let Ok(frame) = rx.try_recv() {
+        edits += usize::from(frame["type"] == "edit");
+    }
+    assert_eq!(edits, 1);
+}
+
+#[tokio::test]
+async fn an_unfetched_replacement_reaches_the_edit_frame() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[
+        ("BACKUP_PATH", temp.path().to_str().unwrap()),
+        ("DOWNLOAD_MEDIA", "false"),
+    ]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "file"))]))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,downloaded)
+            VALUES(1,'7_2_document',7,2,'document','777',1)",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    let mut rx = l.subscribe();
+    l.apply(&mut Offline, &batch(vec![edit(doc(12345), 55)]))
+        .await
+        .unwrap();
+    let mut media = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        if frame["type"] == "edit" {
+            media.push(frame["data"]["media"].clone());
+        }
+    }
+    assert_eq!(media.len(), 1);
+    assert_eq!(media[0]["downloaded"], 0);
+    assert_ne!(media[0]["id"], "7_2_document");
+}
+
+#[tokio::test]
+async fn a_caption_edit_leaves_a_pending_backup_row_to_the_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "file"))]))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,downloaded)
+            VALUES(1,'7_2_document',7,2,'document','12345',0)",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    l.apply(&mut Offline, &batch(vec![edit(doc(12345), 55)]))
+        .await
+        .unwrap();
+    assert_eq!(
+        scalar(&p, "SELECT downloaded FROM media WHERE id='7_2_document'").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn short_cached_file_is_downloaded_again_and_repaired() {
+    for linked in [false, cfg!(unix)] {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = config(&[("BACKUP_PATH", root.path().to_str().unwrap())]);
+        let (mut l, p) = setup(&cfg).await;
+        let chat = cfg.media_path.join("7");
+        std::fs::create_dir_all(&chat).unwrap();
+        let short = if linked {
+            let shared = cfg.media_path.join("_shared/03");
+            std::fs::create_dir_all(&shared).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("../_shared/03/12345_test.bin", chat.join("12345_test.bin"))
+                .unwrap();
+            shared.join("12345_test.bin")
+        } else {
+            chat.join("12345_test.bin")
+        };
+        std::fs::write(&short, [1, 2]).unwrap();
+        l.apply(&mut Offline, &batch(vec![new(doc(12345))]))
+            .await
+            .unwrap();
+        let path: String = sqlx::query_scalar(
+            "SELECT file_path FROM media WHERE telegram_file_id='12345' AND downloaded=1 AND file_size=3",
+        )
+        .fetch_one(&p)
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), [1, 2, 3], "linked {linked}");
+        assert_eq!(std::fs::read(&short).unwrap(), [1, 2, 3], "linked {linked}");
+    }
+}
+
+// A client whose download outlasts a one-second DOWNLOAD_TIMEOUT_SECONDS.
+struct SlowDownload;
+impl Client for SlowDownload {
+    async fn dialogs(&mut self, _: bool) -> Result<Vec<User>> {
+        panic!()
+    }
+    async fn history(&mut self, _: i64, _: i64) -> Result<()> {
+        panic!()
+    }
+    fn history_observed_at(&self) -> chrono::NaiveDateTime {
+        unreachable!("a listener never returns history rows")
+    }
+    async fn next_message(&mut self) -> Result<Option<Message>> {
+        panic!()
+    }
+    async fn pinned(&mut self, _: i64, _: usize) -> Result<Vec<i64>> {
+        panic!()
+    }
+    async fn folders(&mut self) -> Result<Vec<Folder>> {
+        panic!()
+    }
+    async fn download(&mut self, _: i64, _: i64, doc: &Document) -> Result<Vec<u8>> {
+        assert_eq!(doc.id, 12345);
+        // Move the clock past the configured limit while the transfer runs.
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        tokio::time::resume();
+        Ok(vec![1, 2, 3])
+    }
+}
+
+// DOWNLOAD_TIMEOUT_SECONDS limits the backup only. A live download has no
+// time limit, as in 9.x.
+#[tokio::test]
+async fn a_live_download_has_no_time_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = config(&[
+        ("BACKUP_PATH", root.path().to_str().unwrap()),
+        ("DOWNLOAD_TIMEOUT_SECONDS", "1"),
+    ]);
+    let (mut listener, pool) = setup(&cfg).await;
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![new(doc(12345))])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(
+        listener
+            .drive(&mut feed, &mut SlowDownload, pending())
+            .await
+            .is_err()
+    );
+    let paths: Vec<String> = sqlx::query_scalar(
+        "SELECT file_path FROM media WHERE chat_id=7 AND downloaded=1 AND file_size=3",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), [1, 2, 3]);
+}
+
+// The deletion limiter keeps its state in the archive. A restart, a replayed
+// envelope and a second listener all meet the charges already made.
+fn guarded(threshold: &'static str) -> Config {
+    config(&[
+        ("LISTEN_DELETIONS", "true"),
+        ("DELETION_MODE", "hard"),
+        ("MASS_OPERATION_THRESHOLD", threshold),
+        ("MASS_OPERATION_WINDOW_SECONDS", "30"),
+    ])
+}
+fn instant(seconds: i64) -> chrono::NaiveDateTime {
+    chrono::DateTime::from_timestamp(1_735_689_600 + seconds, 0)
+        .unwrap()
+        .naive_utc()
+}
+async fn reopen<'c>(db: &Database, cfg: &'c Config) -> Listener<'c> {
+    Listener::open(db.clone(), cfg.for_account(1).unwrap(), 100)
+        .await
+        .unwrap()
+}
+async fn count(db: &Database, q: &'static str) -> i64 {
+    match db {
+        Database::Sqlite(p) => sqlx::query_scalar(q).fetch_one(p).await.unwrap(),
+        Database::Postgres(p) => sqlx::query_scalar(q).fetch_one(p).await.unwrap(),
+    }
+}
+async fn limiter_row(db: &Database) -> Option<String> {
+    const Q: &str = "SELECT value FROM metadata WHERE key='listener:deletion:1:7'";
+    match db {
+        Database::Sqlite(p) => sqlx::query_scalar(Q).fetch_optional(p).await.unwrap(),
+        Database::Postgres(p) => sqlx::query_scalar(Q).fetch_optional(p).await.unwrap(),
+    }
+}
+async fn rows(l: &mut Listener<'_>, ids: std::ops::RangeInclusive<i32>) {
+    let rows = ids.map(|id| new(msg(7, id, "row"))).collect();
+    l.apply(&mut Offline, &batch(rows)).await.unwrap();
+}
+
+async fn a_denial_survives_a_restart(db: Database) {
+    let _clock = ta_clock::fix(instant(0).and_utc());
+    let cfg = guarded("1");
+    let mut l = reopen(&db, &cfg).await;
+    rows(&mut l, 2..=3).await;
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![delete(&[2, 3])])]),
+        acks: 0,
+        fail_ack: true,
+        held: None,
+    };
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM messages WHERE id=3").await,
+        1
+    );
+    drop(l);
+    // The transport redelivers the envelope to a restarted listener.
+    let mut l = reopen(&db, &cfg).await;
+    feed.fail_ack = false;
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 1);
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM messages WHERE id=2").await,
+        0
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM messages WHERE id=3").await,
+        1
+    );
+}
+
+async fn charges_survive_a_restart(db: Database) {
+    let _clock = ta_clock::fix(instant(0).and_utc());
+    let cfg = guarded("1");
+    let mut l = reopen(&db, &cfg).await;
+    rows(&mut l, 2..=3).await;
+    l.apply(&mut Offline, &batch(vec![delete(&[2])]))
+        .await
+        .unwrap();
+    drop(l);
+    let mut l = reopen(&db, &cfg).await;
+    l.apply(&mut Offline, &batch(vec![delete(&[3])]))
+        .await
+        .unwrap();
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM messages WHERE id=2").await,
+        0
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM messages WHERE id=3").await,
+        1
+    );
+    assert_eq!(l.stats().rate_limit_trips, 1);
+}
+
+#[tokio::test]
+async fn a_denied_deletion_stays_denied_after_a_restart() {
+    let (_, p) = setup(&config(&[])).await;
+    a_denial_survives_a_restart(Database::Sqlite(p)).await;
+}
+
+#[tokio::test]
+async fn deletion_charges_survive_a_restart() {
+    let (_, p) = setup(&config(&[])).await;
+    charges_survive_a_restart(Database::Sqlite(p)).await;
+}
+
+#[tokio::test]
+async fn two_listeners_charge_one_window() {
+    let _clock = ta_clock::fix(instant(0).and_utc());
+    let cfg = guarded("2");
+    let (mut a, p) = setup(&cfg).await;
+    let db = Database::Sqlite(p);
+    let mut b = reopen(&db, &cfg).await;
+    rows(&mut a, 2..=4).await;
+    // A listener follows a chat once it has seen a message there.
+    rows(&mut b, 5..=5).await;
+    // The first charge for the chat creates its row.
+    assert_eq!(limiter_row(&db).await, None);
+    let (mut one, mut two) = (Offline, Offline);
+    let (left, right) = (batch(vec![delete(&[2])]), batch(vec![delete(&[3])]));
+    let (first, second) = tokio::join!(a.apply(&mut one, &left), b.apply(&mut two, &right));
+    first.unwrap();
+    second.unwrap();
+    let row: Value = serde_json::from_str(&limiter_row(&db).await.unwrap()).unwrap();
+    assert_eq!(row["charges"].as_array().unwrap().len(), 2);
+    // Both charges count against the third deletion.
+    a.apply(&mut Offline, &batch(vec![delete(&[4])]))
+        .await
+        .unwrap();
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM messages WHERE id IN (2,3)").await,
+        0
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM messages WHERE id=4").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_expired_denial_is_decided_again() {
+    let cfg = guarded("1");
+    let (mut l, p) = setup(&cfg).await;
+    {
+        let _clock = ta_clock::fix(instant(0).and_utc());
+        rows(&mut l, 2..=5).await;
+        sqlx::query("CREATE TRIGGER fail_edit BEFORE UPDATE OF text ON messages WHEN NEW.id=5 BEGIN SELECT RAISE(ABORT,'retry'); END")
+            .execute(&p)
+            .await
+            .unwrap();
+        let held = batch(vec![delete(&[2, 3]), edit(msg(7, 5, "edited"), 55)]);
+        assert!(l.apply(&mut Offline, &held).await.is_err());
+        sqlx::query("DROP TRIGGER fail_edit")
+            .execute(&p)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE id=3").await,
+        1
+    );
+    // Another envelope after the window decides afresh.
+    let _clock = ta_clock::fix(instant(31).and_utc());
+    l.apply(&mut Offline, &batch(vec![delete(&[3])]))
+        .await
+        .unwrap();
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE id=3").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_limiter_row_is_replaced() {
+    let _clock = ta_clock::fix(instant(0).and_utc());
+    let cfg = guarded("1");
+    let (mut l, p) = setup(&cfg).await;
+    rows(&mut l, 2..=2).await;
+    sqlx::query("INSERT INTO metadata(key,value) VALUES('listener:deletion:1:7','not json')")
+        .execute(&p)
+        .await
+        .unwrap();
+    l.apply(&mut Offline, &batch(vec![delete(&[2])]))
+        .await
+        .unwrap();
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE id=2").await,
+        0
+    );
+    assert_eq!(
+        limiter_row(&Database::Sqlite(p)).await.unwrap(),
+        r#"{"blocked_at":null,"charges":[[2,"2025-01-01T00:00:00.000000Z",false]]}"#
+    );
+}
+
+#[tokio::test]
+async fn a_failed_deletion_leaves_no_charge() {
+    let _clock = ta_clock::fix(instant(0).and_utc());
+    let cfg = guarded("1");
+    let (mut l, p) = setup(&cfg).await;
+    rows(&mut l, 2..=2).await;
+    sqlx::query("CREATE TRIGGER fail_delete BEFORE DELETE ON messages WHEN OLD.id=2 BEGIN SELECT RAISE(ABORT,'retry'); END")
+        .execute(&p)
+        .await
+        .unwrap();
+    let envelope = batch(vec![delete(&[2])]);
+    assert!(l.apply(&mut Offline, &envelope).await.is_err());
+    // The charge was written in the deletion's transaction and rolled back.
+    assert_eq!(limiter_row(&Database::Sqlite(p.clone())).await, None);
+    sqlx::query("DROP TRIGGER fail_delete")
+        .execute(&p)
+        .await
+        .unwrap();
+    l.apply(&mut Offline, &envelope).await.unwrap();
+    assert_eq!(
+        scalar(&p, "SELECT count(*) FROM messages WHERE id=2").await,
+        0
+    );
+    assert_eq!(l.stats().rate_limit_trips, 0);
+}
+
+// A trip that rolls back is decided again on redelivery, so it must not
+// count in the stats until its transaction commits.
+#[tokio::test]
+async fn a_rolled_back_trip_is_not_counted() {
+    let _clock = ta_clock::fix(instant(0).and_utc());
+    let cfg = guarded("1");
+    let (mut l, p) = setup(&cfg).await;
+    rows(&mut l, 2..=3).await;
+    l.apply(&mut Offline, &batch(vec![delete(&[2])]))
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER fail_charge BEFORE UPDATE ON metadata WHEN NEW.key='listener:deletion:1:7' BEGIN SELECT RAISE(ABORT,'retry'); END")
+        .execute(&p)
+        .await
+        .unwrap();
+    assert!(
+        l.apply(&mut Offline, &batch(vec![delete(&[3])]))
+            .await
+            .is_err()
+    );
+    let stats = l.stats();
+    assert_eq!(
+        (
+            stats.rate_limit_trips,
+            stats.operations_discarded,
+            stats.last_rate_limit
+        ),
+        (0, 0, None)
+    );
+}
+
+#[tokio::test]
+async fn the_limiter_row_is_read_by_its_primary_key() {
+    let (_, p) = setup(&config(&[])).await;
+    let plan: Vec<(i64, i64, i64, String)> =
+        sqlx::query_as("EXPLAIN QUERY PLAN SELECT value FROM metadata WHERE key=$1")
+            .bind("listener:deletion:1:7")
+            .fetch_all(&p)
+            .await
+            .unwrap();
+    assert!(
+        plan.iter().any(|row| row
+            .3
+            .contains("USING INDEX sqlite_autoindex_metadata_1 (key=?)")),
+        "{plan:#?}"
+    );
+}
+
+#[tokio::test]
+async fn identical_updates_from_another_source_get_their_own_receipt() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "one"))]))
+        .await
+        .unwrap();
+    let mut first = Feed {
+        queue: VecDeque::from([batch(vec![react(4, false)])]),
+        acks: 0,
+        fail_ack: true,
+        held: None,
+    };
+    assert!(l.drive(&mut first, &mut Offline, pending()).await.is_err());
+    l.apply(&mut Offline, &batch(vec![react(6, false)]))
+        .await
+        .unwrap();
+    // The same updates from another source are a newer observation.
+    let mut second = Feed {
+        queue: VecDeque::from([batch(vec![react(4, false)])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(l.drive(&mut second, &mut Offline, pending()).await.is_err());
+    assert_eq!(second.acks, 1);
+    assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 4);
+}
+
+async fn replacement_fixture(cfg: &Config) -> (Listener<'_>, SqlitePool) {
+    let (mut l, p) = setup(cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "file"))]))
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO media(account_id,id,chat_id,message_id,type,telegram_file_id,downloaded)
+            VALUES(1,'7_2_document',7,2,'document','777',1);
+        CREATE TRIGGER fail_capture BEFORE UPDATE ON media WHEN NEW.downloaded=1
+            BEGIN SELECT RAISE(ABORT,'retry'); END;",
+    )
+    .execute(&p)
+    .await
+    .unwrap();
+    (l, p)
+}
+const FETCHED: &str = "SELECT count(*) FROM media WHERE telegram_file_id='12345' AND downloaded=1";
+
+#[tokio::test]
+async fn a_failed_standalone_envelope_lends_its_replacement_to_no_other() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+    let (mut l, p) = replacement_fixture(&cfg).await;
+    assert!(
+        l.apply(&mut Offline, &batch(vec![edit(doc(12345), 55)]))
+            .await
+            .is_err()
+    );
+    sqlx::query("DROP TRIGGER fail_capture")
+        .execute(&p)
+        .await
+        .unwrap();
+    // A later edit that keeps the file leaves the pending row to the backup.
+    l.apply(&mut Offline, &batch(vec![edit(doc(12345), 56)]))
+        .await
+        .unwrap();
+    assert_eq!(scalar(&p, FETCHED).await, 0);
+}
+
+#[tokio::test]
+async fn a_standalone_envelope_keeps_the_held_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+    let (mut l, p) = replacement_fixture(&cfg).await;
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![edit(doc(12345), 55)])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 0);
+    sqlx::query("DROP TRIGGER fail_capture")
+        .execute(&p)
+        .await
+        .unwrap();
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 9, "other"))]))
+        .await
+        .unwrap();
+    // The held envelope still retries its own replacement.
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 1);
+    assert_eq!(scalar(&p, FETCHED).await, 1);
+}
+
+/// A transport that stops at its first file transfer: it sets the flag,
+/// then waits forever.
+struct Stalled(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Client for Stalled {
+    async fn dialogs(&mut self, _: bool) -> Result<Vec<User>> {
+        panic!()
+    }
+    async fn history(&mut self, _: i64, _: i64) -> Result<()> {
+        panic!()
+    }
+    fn history_observed_at(&self) -> chrono::NaiveDateTime {
+        unreachable!("a listener never returns history rows")
+    }
+    async fn next_message(&mut self) -> Result<Option<Message>> {
+        panic!()
+    }
+    async fn pinned(&mut self, _: i64, _: usize) -> Result<Vec<i64>> {
+        panic!()
+    }
+    async fn folders(&mut self) -> Result<Vec<Folder>> {
+        panic!()
+    }
+    async fn download(&mut self, _: i64, _: i64, _: &Document) -> Result<Vec<u8>> {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        pending().await
+    }
+}
+
+// A standalone call that is dropped midway must not take the held
+// envelope's replacements with it: the retry still fetches its file.
+#[tokio::test]
+async fn a_dropped_standalone_call_keeps_the_held_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&[("BACKUP_PATH", temp.path().to_str().unwrap())]);
+    let (mut l, p) = replacement_fixture(&cfg).await;
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![edit(doc(12345), 55)])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 0);
+    sqlx::query("DROP TRIGGER fail_capture")
+        .execute(&p)
+        .await
+        .unwrap();
+    let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut stalled = Stalled(reached.clone());
+    let mut other = doc(999);
+    other.id = 9;
+    let envelope = batch(vec![new(other)]);
+    {
+        let mut apply = std::pin::pin!(l.apply(&mut stalled, &envelope));
+        std::future::poll_fn(|cx| match apply.as_mut().poll(cx) {
+            std::task::Poll::Ready(r) => panic!("the call ended: {r:?}"),
+            std::task::Poll::Pending if reached.load(std::sync::atomic::Ordering::SeqCst) => {
+                std::task::Poll::Ready(())
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        })
+        .await;
+    }
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(feed.acks, 1);
+    assert_eq!(scalar(&p, FETCHED).await, 1);
+}
+
+#[tokio::test]
+async fn a_retried_standalone_envelope_keeps_its_receipt_time() {
+    let cfg = config(&[]);
+    let (mut l, p) = setup(&cfg).await;
+    l.apply(&mut Offline, &batch(vec![new(msg(7, 2, "one"))]))
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER fail_history BEFORE INSERT ON reaction_history BEGIN SELECT RAISE(ABORT,'retry'); END")
+        .execute(&p)
+        .await
+        .unwrap();
+    let envelope = batch(vec![react(4, false)]);
+    assert!(l.apply(&mut Offline, &envelope).await.is_err());
+    sqlx::query("DROP TRIGGER fail_history")
+        .execute(&p)
+        .await
+        .unwrap();
+    // A newer observation commits through the driver before the retry.
+    let mut feed = Feed {
+        queue: VecDeque::from([batch(vec![react(6, false)])]),
+        acks: 0,
+        fail_ack: false,
+        held: None,
+    };
+    assert!(l.drive(&mut feed, &mut Offline, pending()).await.is_err());
+    assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 6);
+    l.apply(&mut Offline, &envelope).await.unwrap();
+    assert_eq!(scalar(&p, "SELECT count FROM reactions").await, 6);
+}
+
+// PostgreSQL runs the restart cases on a socket-only cluster (ci/integration.sh).
+// The limiter row is one exact primary-key lookup, never a key range, so the
+// database collation cannot change which rows it reads.
+async fn postgres(name: &str) -> Database {
+    let socket = std::env::var("TA_LISTENER_TEST_SOCKET").unwrap();
+    let options = sqlx::postgres::PgConnectOptions::new()
+        .socket(socket)
+        .username("fixture")
+        .database(name);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let db = Database::Postgres(pool);
+    db.migrate().await.unwrap();
+    db
+}
+
+// Another writer holds the chat's limiter row. The listener's charge waits
+// for that transaction and then counts its charge as well, so both are open
+// at once and neither charge is lost.
+#[tokio::test]
+#[ignore = "requires an empty disposable PostgreSQL database on a dedicated Unix socket"]
+async fn postgres_a_charge_waits_for_another_writer_of_its_row() {
+    let _clock = ta_clock::fix(instant(0).and_utc());
+    let db = postgres("listener_concurrent").await;
+    let cfg = guarded("2");
+    let mut l = reopen(&db, &cfg).await;
+    rows(&mut l, 2..=3).await;
+    let Database::Postgres(pool) = &db else {
+        unreachable!()
+    };
+    sqlx::query("INSERT INTO metadata(key,value) VALUES('listener:deletion:1:7','')")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query("SELECT value FROM metadata WHERE key='listener:deletion:1:7' FOR UPDATE")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let removal = batch(vec![delete(&[3])]);
+    let mut source = Offline;
+    let writer = async move {
+        // Commit only once the listener waits for this row.
+        let mut polls = 0;
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname=current_database() AND wait_event_type='Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+            == 0
+        {
+            polls += 1;
+            assert!(polls < 10_000, "the listener never waited for the row");
+        }
+        sqlx::query("UPDATE metadata SET value=$1 WHERE key='listener:deletion:1:7'")
+            .bind(r#"{"blocked_at":null,"charges":[[2,"2025-01-01T00:00:00.000000Z",false]]}"#)
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        other.commit().await.unwrap();
+    };
+    let (applied, ()) = tokio::join!(l.apply(&mut source, &removal), writer);
+    applied.unwrap();
+    let row: Value = serde_json::from_str(&limiter_row(&db).await.unwrap()).unwrap();
+    assert_eq!(row["charges"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+#[ignore = "requires an empty disposable PostgreSQL database on a dedicated Unix socket"]
+async fn postgres_denied_deletion_stays_denied_after_a_restart() {
+    let db = postgres("listener_restart").await;
+    a_denial_survives_a_restart(db.clone()).await;
+    let Database::Postgres(p) = &db else {
+        unreachable!()
+    };
+    let mut c = p.acquire().await.unwrap();
+    sqlx::query("SET enable_seqscan=off")
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    let plan: Vec<String> =
+        sqlx::query_scalar("EXPLAIN SELECT value FROM metadata WHERE key=$1 FOR UPDATE")
+            .bind("listener:deletion:1:7")
+            .fetch_all(&mut *c)
+            .await
+            .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("Index Scan using metadata_pkey")),
+        "{plan:#?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires an empty disposable PostgreSQL database on a dedicated Unix socket"]
+async fn postgres_deletion_charges_survive_a_restart() {
+    charges_survive_a_restart(postgres("listener_charges").await).await;
 }

@@ -4,7 +4,6 @@
 mod formatting;
 mod media;
 pub use formatting::{Formatting, archive_json};
-pub use store::Stamp;
 mod store;
 
 use chrono::NaiveDateTime;
@@ -13,6 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     num::NonZeroUsize,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 use store::Tx;
 use ta_db::Database;
@@ -22,8 +22,15 @@ pub fn reaction_prefix(account: i32, chat: i64) -> String {
     format!("reaction_observed_us:{account}:{chat}:")
 }
 
+/// The listener journals a pending reaction snapshot under this prefix,
+/// followed by `{chat}:{message}`.
+pub fn listener_reaction_prefix(account: i32) -> String {
+    format!("listener:reaction:{account}:")
+}
+
 /// Execute inside the chat purge transaction, after deleting its messages.
-/// Bind [reaction_prefix] as the sole parameter. Literal comparison avoids
+/// Bind [reaction_prefix], or [listener_reaction_prefix] followed by
+/// `{chat}:`, as the sole parameter. Literal comparison avoids
 /// treating underscores as wildcards or folding case on SQLite.
 pub const PURGE_REACTION_OBSERVATIONS: &str = "DELETE FROM metadata WHERE key >= CAST($1 AS TEXT)
         AND key <= CAST($1 AS TEXT) || '99999999999999999999'
@@ -43,7 +50,17 @@ pub enum Error {
     ShortDownload,
     #[error("client request failed")]
     Client,
+    /// Telegram rejected the session. No file attempt can fix it, so the
+    /// caller ends its pass and reports a sign-in problem.
+    #[error("{SIGN_IN}")]
+    Unauthorized,
 }
+
+/// What a rejected session tells the user: 9.14.2's sentence
+/// (telegram_backup.py:1272), then the login page it names
+/// (telegram_archive/__init__.py:25).
+pub const SIGN_IN: &str = "Session not authorized. Please run authentication setup. \
+    https://geiserx.github.io/Telegram-Archive/getting-started/telegram-login/";
 
 impl From<sqlx::Error> for Error {
     fn from(_: sqlx::Error) -> Self {
@@ -168,6 +185,13 @@ pub trait Client {
     fn shared_dialog(&self, _peer: i64) -> Option<SharedDialog<'_>> {
         None
     }
+    /// How many times a history sweep asks for a file that came back
+    /// short. 9.x tries a file in one loop of MEDIA_REFRESH_MAX_ATTEMPTS, 3
+    /// by default (telegram_backup.py:4964-4966). A client whose transport
+    /// runs that loop itself returns 1, so the setting is the whole budget.
+    fn download_tries(&self) -> usize {
+        media::HISTORY_TRIES
+    }
     /// Required for forums. Start a fresh listing on each call. The transport owns pagination.
     fn topics(&mut self, _peer: i64) -> impl Future<Output = Result<Vec<ForumTopic>>> + Send {
         std::future::ready(Err(Error::Invalid))
@@ -235,6 +259,37 @@ pub struct Archive {
     media: PathBuf,
     account: i32,
     owner: i64,
+    deduplicate: bool,
+    /// Turns true when the flag reset of a sweep that panicked or was
+    /// dropped has finished. A receiver can be cloned, so a dropped wait
+    /// leaves it for the next one.
+    cut: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
+}
+
+/// Clears the in-progress flag when a sweep ends without reaching its own
+/// reset. Drop cannot wait, so the runtime that ran the sweep runs the reset,
+/// even when the sweep is dropped outside it. The reset clears only the flag
+/// this sweep set, so a late one never clears a newer sweep's flag.
+struct InProgress<'a> {
+    archive: Option<&'a Archive>,
+    runtime: Option<tokio::runtime::Handle>,
+    stamp: Option<String>,
+}
+
+impl Drop for InProgress<'_> {
+    fn drop(&mut self) {
+        let Some(archive) = self.archive else { return };
+        let (Some(runtime), Some(stamp)) = (self.runtime.take(), self.stamp.take()) else {
+            return;
+        };
+        let (db, account) = (archive.db.clone(), archive.account);
+        let (done, cut) = tokio::sync::watch::channel(false);
+        runtime.spawn(async move {
+            let _ = Archive::clear_own(&db, account, &stamp).await;
+            let _ = done.send(true);
+        });
+        *archive.cut.lock().unwrap_or_else(PoisonError::into_inner) = Some(cut);
+    }
 }
 
 /// Bound to the account and chat that prepared its file.
@@ -273,7 +328,13 @@ impl Prepared {
                 return Err(Error::Invalid);
             }
             info.size = info.size.or_else(|| i64::try_from(doc.size).ok());
-            info.mime.get_or_insert_with(|| doc.mime_type.clone());
+            // An empty type is no type, as in 9.x: a photo has none.
+            if info.mime.as_deref() == Some("") {
+                info.mime = None;
+            }
+            if info.mime.is_none() && !doc.mime_type.is_empty() {
+                info.mime = Some(doc.mime_type.clone());
+            }
         }
         Ok(Self {
             account,
@@ -305,7 +366,16 @@ impl Archive {
             media,
             owner,
             account,
+            deduplicate: true,
+            cut: Mutex::new(None),
         })
+    }
+
+    /// DEDUPLICATE_MEDIA: share identical files through `_shared`, or keep
+    /// each file at its chat path. On by default.
+    pub fn deduplicate_media(mut self, on: bool) -> Self {
+        self.deduplicate = on;
+        self
     }
 
     pub fn account_id(&self) -> i32 {
@@ -318,10 +388,36 @@ impl Archive {
         now: NaiveDateTime,
         batch_size: NonZeroUsize,
     ) -> Result<()> {
-        self.start(now).await?;
-        let outcome = self.capture(client, now, batch_size.get()).await;
-        self.finish().await?;
-        outcome
+        self.settle().await;
+        // As 9.x clears the flag in `finally`, a sweep that fails, panics or
+        // is dropped still clears it. The first error wins.
+        let mut guard = InProgress {
+            archive: Some(self),
+            runtime: tokio::runtime::Handle::try_current().ok(),
+            stamp: None,
+        };
+        let outcome = match self.start(now, &mut guard.stamp).await {
+            Ok(()) => self.capture(client, now, batch_size.get()).await,
+            Err(e) => Err(e),
+        };
+        let finished = self.finish().await;
+        guard.archive = None;
+        outcome.and(finished)
+    }
+
+    /// Wait for the flag reset of a sweep that panicked or was dropped. A new
+    /// sweep waits for it first. Call it before the process exits.
+    /// A dropped wait leaves the reset for the next one.
+    pub async fn settle(&self) {
+        let cut = self
+            .cut
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(mut cut) = cut {
+            // An error means the runtime stopped and dropped the reset.
+            let _ = cut.wait_for(|done| *done).await;
+        }
     }
 
     async fn capture(
@@ -358,7 +454,11 @@ impl Archive {
             } else {
                 "avatars/users"
             };
-            tokio::fs::create_dir_all(self.media.join(avatars)).await?;
+            // 9.x makes the avatar folder for every chat. A folder that
+            // cannot be made costs only the avatars, never the history.
+            if let Err(e) = tokio::fs::create_dir_all(self.media.join(avatars)).await {
+                eprintln!("Could not create the avatar folder: {e}");
+            }
             if forum {
                 self.refresh_topics(client, chat, now).await?;
             }
@@ -382,9 +482,8 @@ impl Archive {
                     tx.commit().await?;
                     senders.insert(message.sender.id, message.sender.clone());
                 }
-                item.download = self
-                    .document(client, chat, &item, media::HISTORY_TRIES)
-                    .await?;
+                let tries = client.download_tries();
+                item.download = self.document(client, chat, &item, tries).await?;
                 batch.push(item);
                 if batch.len() == batch_size {
                     self.checkpoint(chat, &batch, client.history_cursor_limit(), now)
@@ -486,19 +585,29 @@ impl Archive {
     ) -> Result<Prepared> {
         let observed_at = client.history_observed_at();
         let mut item = Prepared::observe(self.account, chat, client, message, observed_at)?;
-        item.download = self
-            .document(client, chat, &item, media::HISTORY_TRIES)
-            .await?;
+        let tries = client.download_tries();
+        item.download = self.document(client, chat, &item, tries).await?;
         Ok(item)
     }
 
     /// Commit one batch without updating the incremental sweep cursor.
     /// Reject the whole batch if any row was prepared for another account or chat.
     pub async fn recover(&self, chat: i64, batch: &[Prepared], now: NaiveDateTime) -> Result<()> {
-        self.write_batch(chat, batch, now, true)
-            .await?
-            .commit()
-            .await
+        self.recover_enriched(chat, batch, &[], now).await
+    }
+
+    /// Commit a recovered batch and its legacy topic, quote, edit and media
+    /// fields, so a failed enrichment leaves the rows eligible for recovery.
+    pub async fn recover_enriched(
+        &self,
+        chat: i64,
+        batch: &[Prepared],
+        extras: &[Extra],
+        now: NaiveDateTime,
+    ) -> Result<()> {
+        let mut tx = self.write_batch(chat, batch, now, true).await?;
+        tx.enrich(self.account, chat, extras).await?;
+        tx.commit().await
     }
 
     async fn write_batch(
@@ -559,6 +668,15 @@ impl Archive {
             pending: IndexMap::new(),
         }
     }
+}
+
+/// Fields the legacy capture stored beside a recovered message.
+pub struct Extra {
+    pub id: i64,
+    pub top: Option<i64>,
+    pub quote: Option<String>,
+    pub hidden: bool,
+    pub media: Option<(&'static str, i64)>,
 }
 
 pub enum Update {
@@ -692,10 +810,12 @@ impl Listener<'_> {
     }
 
     /// Preserve first arrival order while retaining only the newest snapshot.
-    /// Leave the queue intact if the transaction fails.
-    pub async fn flush(&mut self, _now: NaiveDateTime) -> Result<()> {
+    /// Leave the queue intact if the transaction fails. Return the messages
+    /// whose aggregate the commit changed, decided under the write lock.
+    pub async fn flush(&mut self, _now: NaiveDateTime) -> Result<Vec<(i64, i64)>> {
+        let mut changed = vec![];
         if self.pending.is_empty() {
-            return Ok(());
+            return Ok(changed);
         }
         let mut tx = self.archive.writer().await?;
         tx.lock_chats(
@@ -708,18 +828,22 @@ impl Listener<'_> {
             if snapshot.partial && tx.has_reactions(self.archive.account, chat, id).await? {
                 continue;
             }
-            tx.reconcile(
-                self.archive.account,
-                chat,
-                id,
-                &snapshot.counts,
-                snapshot.at,
-                "listener",
-            )
-            .await?;
+            if tx
+                .reconcile(
+                    self.archive.account,
+                    chat,
+                    id,
+                    &snapshot.counts,
+                    snapshot.at,
+                    "listener",
+                )
+                .await?
+            {
+                changed.push((chat, id));
+            }
         }
         tx.commit().await?;
         self.pending.clear();
-        Ok(())
+        Ok(changed)
     }
 }

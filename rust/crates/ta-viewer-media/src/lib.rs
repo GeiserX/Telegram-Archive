@@ -2,7 +2,7 @@
 use axum::{
     Extension, Json, Router,
     extract::{Path as Params, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -26,6 +26,7 @@ macro_rules! with_pool {
     };
 }
 mod files;
+pub use files::{ByteRanges, parse_byte_ranges};
 mod gallery;
 mod images;
 mod open;
@@ -96,7 +97,6 @@ pub fn router_with_options(db: Database, options: Options) -> Router {
         .with_state(Arc::new(App {
             db,
             options,
-            root,
             thumbs,
             senders: images::Senders::default(),
         }))
@@ -105,7 +105,6 @@ pub fn router_with_options(db: Database, options: Options) -> Router {
 struct App {
     db: Database,
     options: Options,
-    root: Option<PathBuf>,
     thumbs: Arc<thumbnails::Cache>,
     senders: images::Senders,
 }
@@ -169,9 +168,6 @@ struct Media {
 
 fn parse_key(key: &str) -> Option<(i64, &str)> {
     let (id, kind) = key.split_once('_')?;
-    if kind.is_empty() {
-        return None;
-    }
     Some((id.trim().parse().ok()?, kind))
 }
 fn digits(value: &str) -> bool {
@@ -191,12 +187,18 @@ impl App {
             .ok_or_else(|| missing("Chat not found"))?;
         Ok(Chat { account, id, kind })
     }
-    fn root(&self) -> Result<&Path> {
-        self.root
-            .as_deref()
+    fn resolved_root(&self) -> Option<PathBuf> {
+        self.options
+            .media_root
+            .canonicalize()
+            .ok()
+            .filter(|p| p.is_dir())
+    }
+    fn root(&self) -> Result<PathBuf> {
+        self.resolved_root()
             .ok_or_else(|| missing("Media directory not configured"))
     }
-    fn download_root(&self, user: &Principal) -> Result<&Path> {
+    fn download_root(&self, user: &Principal) -> Result<PathBuf> {
         let root = self.root()?;
         if user.no_download {
             return Err(forbidden("Downloads disabled for this account"));
@@ -256,7 +258,7 @@ impl App {
         } else {
             with_pool!(self.db, |pool| sqlx::query_as(
                 "SELECT file_path,file_name FROM media
-                WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND type=$4
+                WHERE account_id=$1 AND chat_id=$2 AND message_id=$3 AND COALESCE(type,'')=$4
                 ORDER BY downloaded DESC,id LIMIT 1"
             )
             .bind(chat.account)
@@ -276,6 +278,7 @@ async fn media(
     Extension(user): Extension<Principal>,
     Params((reference, key)): Params<(String, String)>,
     Query(args): Query<Args>,
+    method: Method,
     headers: HeaderMap,
 ) -> Result<Response> {
     let chat = app.chat(&user, &reference).await?;
@@ -286,8 +289,8 @@ async fn media(
         .unwrap_or(0);
     let root = app.download_root(&user)?;
     let row = app.row(&chat, &key).await?;
-    let path = files::resolve(root, row.path.as_deref(), chat.id, async |path: &Path| {
-        app.owns(&chat, root, path).await
+    let path = files::resolve(&root, row.path.as_deref(), chat.id, async |path: &Path| {
+        app.owns(&chat, &root, path).await
     })
     .await
     .ok_or_else(no_file)?;
@@ -306,6 +309,7 @@ async fn media(
     files::serve(
         &path,
         &headers,
+        method == Method::HEAD,
         mime.unwrap_or("application/octet-stream"),
         disposition,
         files::PRIVATE,

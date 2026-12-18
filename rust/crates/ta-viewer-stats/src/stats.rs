@@ -16,7 +16,25 @@ const FILES: &str = "per_account_chat_media_counts";
 const BYTES: &str = "per_account_chat_media_bytes";
 
 type Pair = (i64, i64);
-pub(crate) type SizeCache = Mutex<HashMap<Vec<Pair>, (Instant, i64)>>;
+
+/// Scoped byte totals. A refresh clears the map and advances the generation,
+/// so a read that started before the refresh cannot store its older total.
+#[derive(Default)]
+pub(crate) struct Sizes {
+    generation: u64,
+    pub(crate) entries: HashMap<Vec<Pair>, (Instant, i64)>,
+    /// Test hook: signalled once a read has noted the generation.
+    #[cfg(test)]
+    pub(crate) noted: Option<std::sync::Arc<tokio::sync::Notify>>,
+}
+pub(crate) type SizeCache = Mutex<Sizes>;
+
+impl Sizes {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.generation += 1;
+    }
+}
 
 fn mb(bytes: i64) -> f64 {
     (bytes as f64 * 100.0 / 1_048_576.0).round_ties_even() / 100.0
@@ -38,15 +56,23 @@ async fn visible_pairs(db: &Database, scope: &ChatScope) -> Result<Vec<Pair>> {
 
 // Bind the exact pairs used for the cache key, even if grants or chat rows
 // change between queries. Unhashed rows each occupy their own file.
-async fn visible_bytes(state: &Shared, pairs: Vec<Pair>) -> Result<i64> {
+pub(crate) async fn visible_bytes(state: &Shared, pairs: Vec<Pair>) -> Result<i64> {
     if pairs.is_empty() {
         return Ok(0);
     }
-    if let Some((at, bytes)) = state.bytes.lock().await.get(&pairs)
-        && at.elapsed() < Duration::from_secs(300)
-    {
-        return Ok(*bytes);
-    }
+    let generation = {
+        let cache = state.bytes.lock().await;
+        if let Some((at, bytes)) = cache.entries.get(&pairs)
+            && at.elapsed() < Duration::from_secs(300)
+        {
+            return Ok(*bytes);
+        }
+        #[cfg(test)]
+        if let Some(noted) = &cache.noted {
+            noted.notify_one();
+        }
+        cache.generation
+    };
     let pairs_sql = match &state.db {
         Database::Sqlite(_) => {
             "SELECT json_extract(value, '$[0]') AS account_id,
@@ -71,10 +97,12 @@ async fn visible_bytes(state: &Shared, pairs: Vec<Pair>) -> Result<i64> {
         .fetch_one(pool)
         .await)?;
     let mut cache = state.bytes.lock().await;
-    if cache.len() >= 256 {
-        cache.clear();
+    if cache.generation == generation {
+        if cache.entries.len() >= 256 {
+            cache.entries.clear();
+        }
+        cache.entries.insert(pairs, (Instant::now(), value));
     }
-    cache.insert(pairs, (Instant::now(), value));
     Ok(value)
 }
 
@@ -96,13 +124,22 @@ pub(crate) async fn read(
     push: Option<Extension<PushEnabled>>,
 ) -> Result<Json<Value>> {
     let principal = user(principal)?;
-    let cached = with_pool!(&state.db, |pool| sqlx::query_scalar::<_, Option<String>>(
-        "SELECT value FROM metadata WHERE key='cached_stats'"
+    // One statement reads the payload and its timestamp, which the writer
+    // stores together, so a refresh in between cannot pair old counts with
+    // the new calculation time.
+    let published = with_pool!(&state.db, |pool| sqlx::query_as::<
+        _,
+        (String, Option<String>),
+    >(
+        "SELECT key, value FROM metadata WHERE key IN ('cached_stats','stats_calculated_at')"
     )
-    .fetch_optional(pool)
-    .await)?
-    .flatten();
-    let cache = cached
+    .fetch_all(pool)
+    .await)?;
+    let mut published: HashMap<String, Option<String>> = published.into_iter().collect();
+    let calculated = published.remove("stats_calculated_at").flatten();
+    let cache = published
+        .remove("cached_stats")
+        .flatten()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .unwrap_or_default();
 
@@ -143,7 +180,7 @@ pub(crate) async fn read(
         .filter(|s| s.active)
         .filter_map(|s| s.active_since.as_deref())
         .min();
-    out["stats_calculated_at"] = json!(signals.calculated);
+    out["stats_calculated_at"] = json!(calculated);
     if let Some(last) = signals.last_run.filter(|v| !v.is_empty()) {
         out["last_backup_time"] = json!(last);
         out["last_backup_time_source"] = json!("metadata");

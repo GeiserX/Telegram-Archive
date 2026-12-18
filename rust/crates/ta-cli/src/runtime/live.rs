@@ -35,7 +35,7 @@ pub(super) async fn run(
         let listener = listener.with_delivery(viewer).map_err(|_| Failure::Other)?;
         // Optional delivery never blocks capture. Name only the settings.
         for part in listener.disabled_delivery() {
-            eprintln!("{part}. Archive capture continues.");
+            ta_say::err!("{part}. Archive capture continues.");
         }
         let mut channels = Vec::new();
         for folder in [TelegramFolder::Main, TelegramFolder::Archived] {
@@ -68,7 +68,16 @@ pub(super) async fn run(
             || ready.send(()).map_err(|_| ta_listener::Error::Invalid),
         )
         .await
-        .map_err(|_| Failure::Other)
+        .map_err(stopped_listening)
+}
+
+fn stopped_listening(e: ta_listener::Error) -> Failure {
+    match e {
+        ta_listener::Error::Telegram(ta_telegram::Error::Flood { seconds, .. }) => {
+            Failure::Flood(seconds)
+        }
+        _ => Failure::Other,
+    }
 }
 
 // Listener::run performs live downloads and rich-message lookups on its
@@ -96,5 +105,28 @@ impl Client for LiveOnly {
     }
     async fn folders(&mut self) -> Result<Vec<Folder>> {
         Err(Error::Client)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A flood that ends the run keeps its wait, as one during setup does,
+    /// so the watchdog defers the restart.
+    #[test]
+    fn a_flood_that_ends_the_listener_keeps_its_wait() {
+        let flood = ta_telegram::Error::Flood {
+            seconds: 120,
+            premium: false,
+        };
+        assert!(matches!(
+            stopped_listening(ta_listener::Error::Telegram(flood)),
+            Failure::Flood(120)
+        ));
+        assert!(matches!(
+            stopped_listening(ta_listener::Error::Invalid),
+            Failure::Other
+        ));
     }
 }

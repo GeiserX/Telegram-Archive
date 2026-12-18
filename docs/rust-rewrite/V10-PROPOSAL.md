@@ -523,7 +523,7 @@ For native installs starting outside the old checkout, use `--env-file /path/to/
     sh /path/to/v10/scripts/rollback-viewer.sh --revoke-all
     ```
 
-    The script uses the restored viewer’s database settings to revoke all viewer logins. It starts the 9.14.2 viewer only after confirming the change committed and the session table is empty. It leaves share links and archived messages intact. If the check fails, keep both services stopped and correct the reported problem. Do not start an old viewer directly on a database that 10.0 has used.
+    The script uses the restored viewer’s database settings to revoke all viewer logins. It also removes the record of 10.0’s last clean stop, so a later return to 10.0 clears stored push subscriptions at its first start. It starts the 9.14.2 viewer only after confirming the change committed and the session table is empty. It leaves share links and archived messages intact. If the check fails, keep both services stopped and correct the reported problem. Do not start an old viewer directly on a database that 10.0 has used.
 
     For a native installation, stop both applications, activate the 9.14.2 Python environment and export the restored viewer’s database settings. The helper reads the process environment. It does not load a local `.env` file. From the 9.14.2 checkout, run the helper before starting the viewer.
 

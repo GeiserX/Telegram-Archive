@@ -15,14 +15,14 @@ PYTHON_DOTENV_DISABLED=1 ALLOW_ANONYMOUS_VIEWER=true \
   cargo run --locked --manifest-path rust/Cargo.toml --bin telegram-archive-viewer
 ```
 
-Visit <http://127.0.0.1:8000/>. Stop the process with Ctrl+C. Remove the temporary demo directory once you finish. For automated checks see the [browser exercise](../../parity/browser/README.md) and [API comparison](../../parity/viewer/README.md).
+Visit <http://127.0.0.1:8000/>. Stop the process with Ctrl+C. Remove the temporary demo directory once you finish. For automated checks see the [API comparison](../../parity/viewer/README.md).
 
 ## Configuration
 
 - Set `VIEWER_WEB_DIR` to the directory containing `templates/index.html` and `static/` when launching outside the repository. A port of zero requests a free port. The process prints the bound address on stderr.
 - `VIEWER_DEFAULT_THEME` and `VIEWER_CHAT_BACKGROUND` supply the theme and wallpaper. Put a custom wallpaper in `static/`.
 - Set `MEDIA_OPEN_CMD` and `MEDIA_OPEN_PATH_CMD` only on a trusted workstation. These controls run local programs.
-- `CORS_ORIGINS` accepts a comma-separated list. The default wildcard disables credentials. An explicit list enables them.
+- `CORS_ORIGINS` accepts a comma-separated list. Any list containing `*` disables credentials. An explicit list without `*` enables them.
 - Set `DATABASE_URL` to a SQLite or PostgreSQL URL, including the SQLAlchemy driver prefixes. Otherwise use `DB_TYPE` with the existing PostgreSQL connection settings or set `DATABASE_PATH` for SQLite. The viewer initializes empty SQLite databases. Use the backup migration command for existing archives.
 - `GET /api/health` checks the archive. A failed chat count or five-second timeout returns 503. The local schema is available at `/openapi.json`.
 

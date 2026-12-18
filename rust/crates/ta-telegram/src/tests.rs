@@ -685,6 +685,37 @@ async fn download_migration_and_flood_retry_resume_same_chunk_without_clobber() 
     assert_eq!(calls[2], calls[3]);
 }
 
+// 9.x raises ShortDownloadError for any file shorter than its declared size,
+// an empty one included (message_utils.py:562-577).
+// As in 9.x, a file declared as 0 bytes is saved as an empty file. There is
+// nothing to read, so no request reaches Telegram.
+#[tokio::test]
+async fn a_file_declared_as_empty_is_saved_without_a_request() {
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("file");
+    let mock = Mock::new([]);
+    let result = mock.backup().download(&source(Some(0)), &dest).await;
+    assert!(
+        matches!(result, Ok(FileOutcome::Saved { bytes: 0 })),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::metadata(&dest).unwrap().len(), 0);
+    assert!(mock.sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_empty_transfer_of_a_known_size_is_short() {
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("file");
+    let mock = Mock::new([chunk(vec![]), chunk(vec![])]);
+    let backup = mock.backup();
+    let result = backup.download(&source(Some(2)), &dest).await;
+    assert!(matches!(result, Err(Error::Short)), "{result:?}");
+    let result = backup.download(&source(None), &dest).await;
+    assert!(matches!(result, Err(Error::Size)), "{result:?}");
+    assert!(!dest.exists());
+}
+
 #[tokio::test]
 async fn empty_truncated_oversized_expired_and_cdn_leave_no_files() {
     let root = tempfile::tempdir().unwrap();
@@ -704,11 +735,13 @@ async fn empty_truncated_oversized_expired_and_cdn_leave_no_files() {
         Ok(redirect.to_bytes()),
     ]);
     let backup = mock.backup();
-    for size in [None, Some(2), Some(2)] {
-        assert!(matches!(
-            backup.download(&source(size), &dest).await,
-            Err(Error::Size)
-        ));
+    for (size, short) in [(None, false), (Some(2), true), (Some(2), false)] {
+        let result = backup.download(&source(size), &dest).await;
+        if short {
+            assert!(matches!(result, Err(Error::Short)), "{result:?}");
+        } else {
+            assert!(matches!(result, Err(Error::Size)), "{result:?}");
+        }
     }
     assert!(matches!(
         backup.download(&source(None), &dest).await,

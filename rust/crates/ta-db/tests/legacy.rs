@@ -479,7 +479,7 @@ async fn occupied_wal_archive_stays_at_021() {
         .fetch_one(&mut *snapshot)
         .await
         .unwrap();
-    assert!(db.migrate().await.is_err());
+    assert_eq!(db.migrate().await, Err(Error::UpgradeBusy));
     snapshot.rollback().await.unwrap();
     assert_eq!(
         reader.capabilities().await.unwrap().revision.as_deref(),

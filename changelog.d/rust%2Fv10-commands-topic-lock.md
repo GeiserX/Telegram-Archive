@@ -1,0 +1,2 @@
+- Take every account's session store before `backfill-topics` resets the chat cursor or touches media files, so a refused run changes nothing.
+- `auth import-telethon` now imports a 9.x Telethon session. It runs beside other v10 processes and stops only for a running 9.x.

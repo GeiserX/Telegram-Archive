@@ -109,7 +109,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "CHECKPOINT_INTERVAL",
         Some("1"),
-        "Accepted for 9.x compatibility. 10.0 ignores it and saves a chat's progress after every batch.",
+        "Accepted for 9.x compatibility. A value must still be an integer, but 10.0 saves a chat's progress after every batch.",
     )
     .backup(),
     row(
@@ -296,7 +296,7 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "GLOBAL_EXCLUDE_CHAT_IDS",
         Some(""),
-        "Never archive these chats. Checked before every other rule.",
+        "Never archive these chats. Checked before every other rule, except that CHAT_IDS alone decides when it is set.",
     )
     .ids()
     .backup(),
@@ -504,13 +504,13 @@ pub(super) static SETTINGS: &[Setting] = &[
     row(
         "MEDIA_REFRESH_MAX_ATTEMPTS",
         Some("3"),
-        "Accepted for 9.x compatibility. 10.0 ignores it and makes up to 3 download attempts per file within one run.",
+        "Attempts per file while messages are archived, the first included. The retry pass at the end of a run has its own budget of 3 attempts.",
     )
     .backup(),
     row(
         "MEDIA_REFRESH_TIMEOUT_SECONDS",
         Some("120"),
-        "Accepted for 9.x compatibility. 10.0 ignores it.",
+        "Time limit for re-fetching one message to refresh its file reference.",
     )
     .backup(),
     row(

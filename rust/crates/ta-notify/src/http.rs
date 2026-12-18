@@ -35,6 +35,7 @@ impl Endpoint {
         if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
             return Err(ConfigError::HttpEndpoint);
         }
+        let mut ca = None;
         let mut builder = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -43,11 +44,10 @@ impl Endpoint {
         // External webhooks follow the deployment's proxy and CA settings.
         // The internal viewer request must always stay on its direct route.
         if webhook {
+            // Lowercase first, as in Python's urllib: a set but empty lowercase
+            // value means no proxy. Every process value comes before any .env value.
             let setting = |name: &str| {
-                ta_config::environment::var(&name.to_ascii_lowercase())
-                    .or_else(|_| ta_config::environment::var(name))
-                    .ok()
-                    .filter(|s| !s.is_empty())
+                ta_config::environment::first_var(&[name.to_ascii_lowercase().as_str(), name])
             };
             let name = if url.scheme() == "https" {
                 "HTTPS_PROXY"
@@ -57,26 +57,23 @@ impl Endpoint {
             if let Some(proxy) = setting(name).or_else(|| setting("ALL_PROXY")) {
                 let proxy = reqwest::Proxy::all(proxy)
                     .map_err(|_| ConfigError::HttpEndpoint)?
-                    .no_proxy(reqwest::NoProxy::from_env());
+                    .no_proxy(
+                        // Lowercase first here too, as in Python's urllib.
+                        ta_config::environment::first_var(&["no_proxy", "NO_PROXY"])
+                            .and_then(|s| reqwest::NoProxy::from_string(&s)),
+                    );
                 builder = builder.proxy(proxy);
             }
-            if url.scheme() == "https"
-                && let Some(ca) =
-                    ta_config::environment::var_os("SSL_CERT_FILE").filter(|s| !s.is_empty())
-            {
-                let pem = std::fs::read(ca).map_err(|_| ConfigError::HttpEndpoint)?;
-                let certs = reqwest::Certificate::from_pem_bundle(&pem)
-                    .map_err(|_| ConfigError::HttpEndpoint)?;
-                if certs.is_empty() {
-                    return Err(ConfigError::HttpEndpoint);
-                }
-                builder = builder.tls_built_in_root_certs(false);
-                for cert in certs {
-                    builder = builder.add_root_certificate(cert);
-                }
+            if url.scheme() == "https" {
+                ca = ta_config::environment::var_os("SSL_CERT_FILE").filter(|s| !s.is_empty());
             }
         }
-        let client = builder.build().map_err(|_| ConfigError::HttpEndpoint)?;
+        let tls = ta_http::tls_config(ca.as_deref().map(std::path::Path::new))
+            .ok_or(ConfigError::HttpEndpoint)?;
+        let client = builder
+            .tls_backend_preconfigured(tls)
+            .build()
+            .map_err(|_| ConfigError::HttpEndpoint)?;
         Ok(Self {
             client,
             method,

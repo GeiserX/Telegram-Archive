@@ -13,10 +13,10 @@ impl Database {
             return Ok(());
         }
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        if !sqlx::query_scalar::<_, bool>(ANY)
+        let created = !sqlx::query_scalar::<_, bool>(ANY)
             .fetch_one(&mut *tx)
-            .await?
-        {
+            .await?;
+        if created {
             for sql in [
                 include_str!("../sql/sqlite_core.sql"),
                 include_str!("../sql/sqlite_history.sql"),
@@ -37,6 +37,16 @@ impl Database {
             }
         }
         tx.commit().await?;
+        if created {
+            // Python builds the schema on connections it closes at once, and
+            // the last close copies the WAL into the main file. Copy it here
+            // too, so the file holds the schema while this pool stays open
+            // and `status` reports the same size. Like that close, this is
+            // best effort: a busy reader only leaves the copy for later.
+            let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+                .execute(pool)
+                .await;
+        }
         Ok(())
     }
 }
@@ -55,6 +65,22 @@ mod tests {
         assert!(schema.has_table("messages"));
         assert!(schema.messages_fts && schema.transcripts_fts);
         assert!(!schema.has_table("alembic_version"));
+    }
+
+    // Python builds this schema on connections it closes at once, so the
+    // last close moves the WAL into the main file before status measures it.
+    #[tokio::test]
+    async fn a_fresh_viewer_schema_is_in_the_main_file_while_the_pool_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.db");
+        let db = Database::connect(&crate::sqlite_url(&path).unwrap())
+            .await
+            .unwrap();
+        db.initialize_viewer().await.unwrap();
+        let open = std::fs::metadata(&path).unwrap().len();
+        db.close().await;
+        assert_eq!(open, std::fs::metadata(&path).unwrap().len());
+        assert!(open > 4096);
     }
 
     #[tokio::test]
@@ -131,9 +157,11 @@ impl AvatarPhotos {
         };
         match self {
             Self::Any => stem.split('_').next() == Some(id.to_string().as_str()),
+            // The route opens `{id}_{photo}.jpg` with the id as written, so
+            // another spelling of the number (`7_007.jpg`) is not served.
             Self::Only(photos) => stem
                 .strip_prefix(&format!("{id}_"))
-                .and_then(|photo| photo.parse().ok())
+                .and_then(|photo| photo.parse::<i64>().ok().filter(|p| p.to_string() == photo))
                 .is_some_and(|photo| photos.contains(&photo)),
         }
     }
@@ -232,6 +260,7 @@ mod avatar_tests {
         let only = AvatarPhotos::Only(HashSet::from([45]));
         assert!(only.allows("8_45.jpg", 8));
         assert!(!only.allows("8.jpg", 8) && !only.allows("8_46.jpg", 8));
+        assert!(!only.allows("8_045.jpg", 8) && !only.allows("8_+45.jpg", 8));
         assert!(!AvatarPhotos::Only(HashSet::new()).allows("8_45.jpg", 8));
     }
 }

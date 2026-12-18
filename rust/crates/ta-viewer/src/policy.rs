@@ -28,7 +28,7 @@ impl Cors {
             .map(String::from)
             .collect();
         let wildcard = origins.iter().any(|s| s == "*");
-        let credentials = !wildcard || origins.len() != 1;
+        let credentials = !wildcard;
         Self {
             origins,
             wildcard,

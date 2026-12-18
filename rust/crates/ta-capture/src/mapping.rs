@@ -65,13 +65,7 @@ pub struct Mapped {
     pub extra: Option<Extra>,
 }
 
-pub struct Extra {
-    pub id: i64,
-    pub top: Option<i64>,
-    pub quote: Option<String>,
-    pub hidden: bool,
-    pub media: Option<(&'static str, i64)>,
-}
+pub use ta_backup::Extra;
 
 pub struct Attachment {
     pub id: i64,
@@ -132,7 +126,8 @@ fn observe(media: &e::MessageMedia, config: &MediaConfig) -> Option<Observation>
     let mut meta = MediaMetadata::default();
     let (id, name, download) = if let Some(e::Photo::Photo(p)) = photo {
         meta.kind = if web { "webpage" } else { "photo" };
-        meta.mime = Some("image/jpeg".into());
+        // 9.x reads a MIME type only from a document, so a photo has none.
+        // The YouTube cleanup reads one on a link preview as a video file.
         let (size, w, h) = p
             .sizes
             .iter()

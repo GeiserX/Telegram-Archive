@@ -301,10 +301,7 @@ async fn methods_and_slash_redirects() {
     ] {
         let (parts, body) = request(&app, "GET", path, &[]).await;
         assert_eq!(parts.status, 307);
-        assert_eq!(
-            parts.headers["location"],
-            format!("http://example.invalid{target}")
-        );
+        assert_eq!(parts.headers["location"], target);
         assert!(body.is_empty());
     }
 }
@@ -428,6 +425,11 @@ async fn framework_documents_only_mounted_operations() {
             for path in ["/", "/sw.js", "/api/health"] {
                 assert!(schema["paths"][path]["get"]["operationId"].is_string());
             }
+            let login_req = &schema["paths"]["/api/login"]["post"]["requestBody"];
+            assert_eq!(login_req["required"], true);
+            let props = &login_req["content"]["application/json"]["schema"]["properties"];
+            assert_eq!(props["username"]["type"], "string");
+            assert_eq!(props["password"]["type"], "string");
         } else {
             assert_eq!(parts.headers["content-type"], "text/html; charset=utf-8");
             assert!(!body.is_empty());
@@ -444,13 +446,20 @@ async fn integrated_handlers_get_common_errors() {
         "/database",
         get(|| async { ViewerError::DatabaseUnavailable }),
     );
-    let app = router(ViewerConfig::new(WEB), routes);
+    let mut config = ViewerConfig::new(WEB);
+    config.cors_origins = "https://allowed.example".into();
+    let app = router(config, routes);
     for (path, status, detail) in [
         ("/failure", 500, "Internal server error"),
         ("/database", 503, "Database temporarily unavailable"),
     ] {
-        let (parts, body) = request(&app, "GET", path, &[]).await;
+        let (parts, body) =
+            request(&app, "GET", path, &[("origin", "https://allowed.example")]).await;
         assert_eq!(parts.status, status);
+        assert_eq!(
+            parts.headers["access-control-allow-origin"],
+            "https://allowed.example"
+        );
         assert_eq!(json_body(&body), json!({"detail":detail}));
     }
 }
@@ -472,4 +481,491 @@ fn invalid_launch_settings_fail_without_disclosing_values() {
             format!("Invalid {key}")
         );
     }
+}
+
+#[tokio::test]
+async fn static_assets_follow_rfc9110_ranges_and_handle_pre_epoch_mtime() {
+    let root = fixture();
+    let app = app(ViewerConfig::new(root.path()));
+
+    // Unknown range unit is ignored per RFC 9110 §14.2 -> 200 full asset.
+    let (parts, body) = request(&app, "GET", "/static/sw.js", &[("range", "items=0-0")]).await;
+    assert_eq!(parts.status, 200);
+    assert_eq!(body, &b"0123456789"[..]);
+
+    // HEAD ignores Range per RFC 9110 §14.2 -> 200 with full Content-Length.
+    let (parts, body) = request(&app, "HEAD", "/static/sw.js", &[("range", "bytes=0-0")]).await;
+    assert_eq!(parts.status, 200);
+    assert_eq!(parts.headers["content-length"], "10");
+    assert!(body.is_empty());
+
+    // Mixed satisfiable + unsatisfiable byte-range set returns 206 with the satisfiable member.
+    let (parts, body) = request(
+        &app,
+        "GET",
+        "/static/sw.js",
+        &[("range", "bytes=0-0,20-30")],
+    )
+    .await;
+    assert_eq!(parts.status, 206);
+    assert_eq!(parts.headers["content-range"], "bytes 0-0/10");
+    assert_eq!(body, &b"0"[..]);
+
+    // Unsatisfiable-only range still returns 416.
+    let (parts, _) = request(&app, "GET", "/static/sw.js", &[("range", "bytes=20-30")]).await;
+    assert_eq!(parts.status, 416);
+
+    // Pre-epoch mtime (1969-12-31) serves 200 instead of 500.
+    let old_file = root.path().join("static/old.txt");
+    fs::write(&old_file, b"vintage").unwrap();
+    let f = fs::File::options().write(true).open(&old_file).unwrap();
+    let pre_epoch = std::time::UNIX_EPOCH - std::time::Duration::from_secs(86_400);
+    f.set_modified(pre_epoch).unwrap();
+    let (parts, body) = request(&app, "GET", "/static/old.txt", &[]).await;
+    assert_eq!(parts.status, 200);
+    assert_eq!(body, &b"vintage"[..]);
+}
+
+#[tokio::test]
+async fn probe_accepts_all_sqlite_url_forms_and_mixed_cors_wildcard_disables_credentials() {
+    assert!(DatabaseProbe::from_url("sqlite::memory:").is_ok());
+    assert!(DatabaseProbe::from_url("sqlite+aiosqlite::memory:").is_ok());
+    assert!(DatabaseProbe::from_url("sqlite://relative.db").is_ok());
+    assert!(DatabaseProbe::from_url("sqlite:///relative.db").is_ok());
+
+    let mut cfg = ViewerConfig::new(WEB);
+    cfg.cors_origins = "*, https://allowed.example".into();
+    let (parts, _) = request(
+        &app(cfg),
+        "GET",
+        "/api/health",
+        &[("origin", "https://unlisted.example")],
+    )
+    .await;
+    assert_eq!(parts.headers["access-control-allow-origin"], "*");
+    assert!(
+        !parts
+            .headers
+            .contains_key("access-control-allow-credentials")
+    );
+}
+
+#[test]
+fn postgres_viewer_startup_does_not_create_session_or_backup_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("readonly-data");
+    fs::write(&blocker, b"not-a-dir").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_telegram-archive-viewer"))
+        .env_clear()
+        .env("PYTHON_DOTENV_DISABLED", "1")
+        .env("DB_TYPE", "postgresql")
+        .env("DATABASE_URL", "postgresql://127.0.0.1:1/telegram_backup")
+        .env("BACKUP_PATH", blocker.join("backups"))
+        .env("SESSION_DIR", blocker.join("session"))
+        .env("VIEWER_HOST", "127.0.0.1")
+        .env("VIEWER_PORT", "0")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Cannot open archive database"),
+        "expected viewer to reach DB connect without creating capture/session dirs; stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("Invalid archive settings"),
+        "viewer must not fail on unwritable session/backup dirs; stderr: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn openapi_declares_request_body_for_every_body_consuming_route() {
+    // Discover every handler that reads a request body directly from the
+    // ta-viewer* crate sources, rather than maintaining a manual list.
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut body_fns: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut routes: Vec<(String, String, String)> = Vec::new();
+    let mut stack = vec![crates_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if dir == crates_dir && !name.starts_with("ta-viewer") {
+                    continue;
+                }
+                if name == "tests" {
+                    continue;
+                }
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs")
+                && path.file_name().and_then(|n| n.to_str()) != Some("tests.rs")
+            {
+                let src = fs::read_to_string(&path).unwrap();
+                let stem = path.file_stem().unwrap().to_str().unwrap().to_owned();
+                let crate_name = path
+                    .strip_prefix(crates_dir)
+                    .unwrap()
+                    .components()
+                    .next()
+                    .unwrap()
+                    .as_os_str()
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                // Find async fn declarations whose parameter list has `body: Bytes` or
+                // whose body calls `payload(req)` (ta-viewer-access).
+                for chunk in src.split("async fn ").skip(1) {
+                    let Some(name_end) = chunk.find('(') else {
+                        continue;
+                    };
+                    let fn_name = chunk[..name_end].trim();
+                    let Some(sig_end) = chunk.find('{') else {
+                        continue;
+                    };
+                    let sig = &chunk[name_end..sig_end];
+                    let body_preview = &chunk[sig_end..chunk.len().min(sig_end + 800)];
+                    if sig.contains("body: Bytes") || body_preview.contains("payload(req)") {
+                        body_fns.insert(format!("{crate_name}::{stem}::{fn_name}"));
+                        body_fns.insert(format!("{crate_name}::{fn_name}"));
+                    }
+                }
+                // Find .route("/...", ... post(handler) / put(handler) / patch(handler))
+                let mut rest = src.as_str();
+                while let Some(idx) = rest.find(".route(") {
+                    rest = &rest[idx + 7..];
+                    let snippet = &rest[..rest.len().min(220)];
+                    let Some(q1) = snippet.find('"') else {
+                        continue;
+                    };
+                    let after_q1 = &snippet[q1 + 1..];
+                    let Some(q2) = after_q1.find('"') else {
+                        continue;
+                    };
+                    let route_path = after_q1[..q2].to_owned();
+                    let tail = &after_q1[q2 + 1..];
+                    for method in ["post", "put", "patch"] {
+                        let needle = format!("{method}(");
+                        if let Some(m) = tail.find(&needle) {
+                            let h_start = &tail[m + needle.len()..];
+                            if let Some(h_end) = h_start.find(')') {
+                                let handler = h_start[..h_end].trim();
+                                let key = if handler.contains("::") {
+                                    format!("{crate_name}::{handler}")
+                                } else {
+                                    format!("{crate_name}::{stem}::{handler}")
+                                };
+                                routes.push((method.to_owned(), route_path.clone(), key));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (_, raw) = request(&app(ViewerConfig::new(WEB)), "GET", "/openapi.json", &[]).await;
+    let spec = json_body(&raw);
+    let paths = spec["paths"].as_object().unwrap();
+
+    let mut checked = 0usize;
+    let mut missing = Vec::new();
+    for (method, path, key) in routes {
+        if !body_fns.contains(&key) {
+            continue;
+        }
+        let Some(op) = paths.get(&path).and_then(|p| p.get(&method)) else {
+            continue;
+        };
+        checked += 1;
+        if !op["requestBody"]["content"]["application/json"]["schema"].is_object() {
+            missing.push(format!("{} {}", method.to_uppercase(), path));
+        }
+    }
+    assert!(
+        checked >= 10,
+        "expected at least 10 body-consuming routes discovered from handlers, found {checked}"
+    );
+    assert!(
+        missing.is_empty(),
+        "OpenAPI operations missing requestBody: {missing:?}"
+    );
+}
+
+#[tokio::test]
+async fn docs_pages_load_only_csp_allowed_assets() {
+    let router = app(ViewerConfig::new(WEB));
+    for page in ["/docs", "/redoc"] {
+        let (parts, body) = request(&router, "GET", page, &[]).await;
+        assert_eq!(parts.status, 200, "{page}");
+        security(&parts);
+        let html = std::str::from_utf8(&body).unwrap();
+        let mut urls = Vec::new();
+        for attr in ["src=\"", "href=\""] {
+            let mut rest = html;
+            while let Some(idx) = rest.find(attr) {
+                rest = &rest[idx + attr.len()..];
+                if let Some(end) = rest.find('"') {
+                    urls.push(&rest[..end]);
+                }
+            }
+        }
+        assert!(
+            !urls.is_empty(),
+            "{page} must reference script/style assets"
+        );
+        for url in urls {
+            assert!(
+                url.starts_with('/'),
+                "{page} references external URL {url} blocked by self-only CSP"
+            );
+            let (asset_parts, asset_body) = request(&router, "GET", url, &[]).await;
+            assert_eq!(asset_parts.status, 200, "{page} asset {url} must serve 200");
+            assert!(
+                !asset_body.is_empty(),
+                "{page} asset {url} must be non-empty"
+            );
+        }
+    }
+}
+
+// The real binary: the start check runs before the viewer answers, a
+// clean stop leaves a record that the next start uses up, and a start after
+// a killed process clears the stored push subscriptions.
+#[cfg(unix)]
+#[tokio::test]
+async fn push_subscriptions_survive_only_a_clean_restart_of_the_binary() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Child, Command, Stdio},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    fs::create_dir(&data).unwrap();
+    let file = data.join("archive.db");
+    // Kills and reaps the viewer if an assertion fails first.
+    struct Viewer(Child);
+    impl Drop for Viewer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let start = || {
+        let mut viewer = Viewer(
+            Command::new(env!("CARGO_BIN_EXE_telegram-archive-viewer"))
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", dir.path())
+                .env("PYTHON_DOTENV_DISABLED", "1")
+                .env("BACKUP_PATH", &data)
+                .env("DATABASE_PATH", &file)
+                .env("SESSION_DIR", dir.path().join("sessions"))
+                .env("VIEWER_HOST", "127.0.0.1")
+                .env("VIEWER_PORT", "0")
+                .env("VIEWER_USERNAME", "sample-admin")
+                .env("VIEWER_PASSWORD", "sample-password-0001")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let (tx, rx) = mpsc::channel();
+        let stderr = viewer.0.stderr.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                // No backup ran on this archive, so the viewer warns that it
+                // cannot verify the backup's database. Count the other lines.
+                if line.starts_with("warning: The backup database location") {
+                    continue;
+                }
+                let _ = tx.send(line);
+            }
+        });
+        let mut lines = Vec::new();
+        loop {
+            let line = rx.recv_timeout(Duration::from_secs(120)).unwrap();
+            let bound = line.starts_with("Viewer listening");
+            lines.push(line);
+            if bound {
+                return (viewer, lines);
+            }
+        }
+    };
+    let stop = |mut viewer: Viewer, signal: &str| {
+        let status = Command::new("kill")
+            .args([signal, &viewer.0.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        viewer.0.wait().unwrap();
+    };
+    async fn count(file: &Path) -> i64 {
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(file);
+        let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+        let count = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM push_subscriptions) * 10
+              + (SELECT COUNT(*) FROM metadata WHERE key = 'viewer_clean_stop')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        count
+    }
+
+    let (child, _) = start();
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&file);
+    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO viewer_accounts (username, password_hash, salt) VALUES ('reader', 'x', 'x');
+         INSERT INTO push_subscriptions (endpoint, p256dh, auth, username)
+         VALUES ('endpoint-1', 'k', 'a', 'reader');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    stop(child, "-TERM");
+    // One subscription, and the record.
+    assert_eq!(count(&file).await, 11);
+
+    let (child, lines) = start();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(count(&file).await, 10);
+    stop(child, "-KILL");
+
+    let (child, lines) = start();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(
+        lines[0],
+        "Cleared 1 stored push subscriptions at start. \
+         Browsers subscribe again when the app is opened."
+    );
+    assert_eq!(count(&file).await, 0);
+    stop(child, "-TERM");
+}
+
+// The real binary: a start that fails on a busy address keeps the record of
+// the last clean stop, so the next start keeps push.
+#[tokio::test]
+async fn a_failed_start_keeps_the_clean_stop_record() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Child, Command, Stdio},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    fs::create_dir(&data).unwrap();
+    let file = data.join("archive.db");
+    struct Viewer(Child);
+    impl Drop for Viewer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let start = |port: u16| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_telegram-archive-viewer"));
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", dir.path())
+            .env("PYTHON_DOTENV_DISABLED", "1")
+            .env("BACKUP_PATH", &data)
+            .env("DATABASE_PATH", &file)
+            .env("SESSION_DIR", dir.path().join("sessions"))
+            .env("VIEWER_HOST", "127.0.0.1")
+            .env("VIEWER_PORT", port.to_string())
+            .env("VIEWER_USERNAME", "sample-admin")
+            .env("VIEWER_PASSWORD", "sample-password-0001")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // Windows sockets need it.
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", root);
+        }
+        let mut viewer = Viewer(command.spawn().unwrap());
+        let (tx, rx) = mpsc::channel();
+        let stderr = viewer.0.stderr.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                // No backup ran on this archive, so the viewer warns that it
+                // cannot verify the backup's database. Count the other lines.
+                if line.starts_with("warning: The backup database location") {
+                    continue;
+                }
+                let _ = tx.send(line);
+            }
+        });
+        let mut lines = Vec::new();
+        while let Ok(line) = rx.recv_timeout(Duration::from_secs(120)) {
+            let bound = line.starts_with("Viewer listening");
+            lines.push(line);
+            if bound {
+                return (Some(viewer), lines);
+            }
+        }
+        // The pipe closed: the viewer stopped without serving.
+        assert!(!viewer.0.wait().unwrap().success(), "{lines:?}");
+        (None, lines)
+    };
+    async fn pool(file: &Path) -> sqlx::SqlitePool {
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(file);
+        sqlx::SqlitePool::connect_with(options).await.unwrap()
+    }
+    async fn count(file: &Path) -> i64 {
+        let pool = pool(file).await;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM push_subscriptions) * 10
+              + (SELECT COUNT(*) FROM metadata WHERE key = 'viewer_clean_stop')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        count
+    }
+
+    // The first start prepares the schema. Then one subscription and the
+    // record a clean stop leaves.
+    let (viewer, _) = start(0);
+    drop(viewer);
+    let db = ta_db::Database::Sqlite(pool(&file).await);
+    if let ta_db::Database::Sqlite(pool) = &db {
+        sqlx::raw_sql(
+            "INSERT INTO viewer_accounts (username, password_hash, salt) VALUES ('reader', 'x', 'x');
+             INSERT INTO push_subscriptions (endpoint, p256dh, auth, username)
+             VALUES ('endpoint-1', 'k', 'a', 'reader');",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    ta_viewer_events::clean_stop::record(&db).await.unwrap();
+    db.close().await;
+    assert_eq!(count(&file).await, 11);
+
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (viewer, lines) = start(busy.local_addr().unwrap().port());
+    assert!(viewer.is_none());
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("Cannot bind viewer address")
+    );
+    assert_eq!(count(&file).await, 11);
+    drop(busy);
+
+    // Nothing was cleared: the subscription stays, the record is used up.
+    let (viewer, lines) = start(0);
+    assert!(viewer.is_some());
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(count(&file).await, 10);
 }

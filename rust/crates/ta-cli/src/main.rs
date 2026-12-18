@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![forbid(unsafe_code)]
 #![recursion_limit = "256"]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+#![cfg_attr(test, allow(clippy::print_stdout, clippy::print_stderr))]
 use std::{ffi::OsString, io, path::PathBuf, process::ExitCode};
 use ta_config::v10::{Loaded, Role, commands};
 
 fn main() -> ExitCode {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
     if args == ["--version"] {
-        println!("Archive-TG {}", ta_export::APP_VERSION);
-        return ExitCode::SUCCESS;
+        return ExitCode::from(ta_say::status(ta_say::out!(
+            "Archive-TG {}",
+            ta_export::APP_VERSION
+        )));
     }
     let mut file = None;
     let mut role = Role::Backup;
@@ -27,7 +31,7 @@ fn main() -> ExitCode {
                     .map(OsString::from)
             };
             let Some(path) = path.filter(|p| !p.is_empty() && file.is_none()) else {
-                eprintln!("Use --env-file PATH once before the command.");
+                ta_say::err!("Use --env-file PATH once before the command.");
                 return ExitCode::from(2);
             };
             file = Some(PathBuf::from(path));
@@ -42,7 +46,7 @@ fn main() -> ExitCode {
             .map(OsString::into_string)
             .collect::<Result<Vec<_>, _>>()
         else {
-            eprintln!("Invalid config option.");
+            ta_say::err!("Invalid config option.");
             return ExitCode::from(2);
         };
         let mut loaded = if options.first().is_some_and(|v| v == "docs") {
@@ -50,6 +54,18 @@ fn main() -> ExitCode {
         } else {
             Loaded::from_process(role, file.as_deref())
         };
+        if role == Role::Backup
+            && options.first().is_some_and(|v| v == "check")
+            && let Some(error) = loaded.schedule_error()
+        {
+            loaded.report.errors.push(error);
+        }
+        if options.first().is_some_and(|v| v == "check")
+            && let Some(config) = loaded.config()
+            && let Err(error) = ta_db::Database::check_config(config)
+        {
+            loaded.report.errors.push(format!("DATABASE_URL: {error}"));
+        }
         if role == Role::Viewer
             && options.first().is_some_and(|v| v == "check")
             && let Some(config) = loaded.config()
@@ -89,18 +105,28 @@ fn main() -> ExitCode {
     }
     if role == Role::Viewer && !args.is_empty() {
         if args == ["--help"] || args == ["-h"] {
-            println!("Usage: archive-tg viewer [config <check|show|migrate|docs>]");
-            return ExitCode::SUCCESS;
+            return ExitCode::from(ta_say::status(ta_say::out!(
+                "Usage: archive-tg viewer [config <check|show|migrate|docs>]"
+            )));
         }
-        eprintln!("Unexpected viewer arguments. Use archive-tg viewer --help.");
+        ta_say::err!("Unexpected viewer arguments. Use archive-tg viewer --help.");
         return ExitCode::from(2);
     }
     let args = ta_cli::native_args(args);
     // Keep help and liveness probes independent of archive and credential settings.
+    // A 9.x entry point such as `telegram_archive.listener` runs its command
+    // with no arguments, so it loads the settings like any other command.
+    // The other 9.x modules ignore argv, so `--help` there runs the command.
+    let reads_argv = ta_cli::entry_point().is_none_or(|e| {
+        matches!(
+            e.split_once('.'),
+            Some((_, "" | "__main__" | "export_backup"))
+        )
+    });
     let health = ta_cli::legacy_command(&args).filter(|(_, name, _)| *name == "check-health");
     let early = role == Role::Backup
-        && (args.is_empty()
-            || ta_command::parse(&args).is_err_and(|error| error.exit_code() == 0)
+        && ((args.is_empty() && ta_cli::entry_point().is_none())
+            || (reads_argv && ta_command::parse(&args).is_err_and(|error| error.exit_code() == 0))
             || health.is_some());
     let env = if early {
         let settings = if let Some((_, _, options)) = health {
@@ -108,7 +134,7 @@ fn main() -> ExitCode {
             match Loaded::heartbeat(file.as_deref(), folders(options.data_dir)) {
                 Ok(values) => values,
                 Err(error) => {
-                    eprintln!("error: {error}");
+                    ta_say::err!("error: {error}");
                     return ExitCode::FAILURE;
                 }
             }
@@ -117,9 +143,10 @@ fn main() -> ExitCode {
         };
         ta_command::Environment::from_map(&settings)
     } else {
+        // A 9.x module that ignores argv also ignores a --data-dir there.
         let parsed = ta_command::parse(&args)
             .ok()
-            .filter(|_| role == Role::Backup);
+            .filter(|_| role == Role::Backup && reads_argv);
         let migrate = parsed.as_ref().is_some_and(|parsed| {
             matches!(parsed.command, Some(ta_command::Command::Migrate { .. }))
         });
@@ -130,10 +157,10 @@ fn main() -> ExitCode {
             migrate,
         );
         for warning in &loaded.report.warnings {
-            eprintln!("warning: {warning}");
+            ta_say::err!("warning: {warning}");
         }
         for error in &loaded.report.errors {
-            eprintln!("error: {error}");
+            ta_say::err!("error: {error}");
         }
         let Ok(loaded) = loaded.install() else {
             return ExitCode::FAILURE;
@@ -147,7 +174,7 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
     else {
-        eprintln!("Cannot start the backup runtime.");
+        ta_say::err!("Cannot start the backup runtime.");
         return ExitCode::FAILURE;
     };
     runtime.block_on(ta_cli::run(env, args))

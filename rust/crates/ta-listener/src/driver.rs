@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{Error, Listener, Result, Stats};
 use chrono::{Local, Utc};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
+    time::Duration,
+};
 use ta_backup::Client;
 use ta_db::Database;
-use ta_telegram::{Account, ChannelState, UpdateAndPeers};
+use ta_telegram::{Account, ChannelState, UpdateAndPeers, tl::Serializable};
 use tokio::{
     sync::watch,
     time::{sleep, timeout},
@@ -19,6 +23,9 @@ pub trait Source {
     const TIMED_REACTIONS: bool = false;
 
     fn batch(&mut self) -> impl Future<Output = ta_telegram::Result<&UpdateAndPeers>> + Send;
+    /// The identity of the envelope that `batch` returned. Every repeat of it
+    /// keeps the identity until ack; no other envelope in the process shares it.
+    fn pending_id(&self) -> u64;
     fn ack(&mut self) -> impl Future<Output = ta_telegram::Result<()>> + Send;
 }
 
@@ -27,6 +34,9 @@ impl Source for ta_telegram::Listener<'_> {
 
     async fn batch(&mut self) -> ta_telegram::Result<&UpdateAndPeers> {
         self.batch().await
+    }
+    fn pending_id(&self) -> u64 {
+        self.pending_id()
     }
     async fn ack(&mut self) -> ta_telegram::Result<()> {
         self.ack().await
@@ -110,12 +120,13 @@ impl<'a> Listener<'a> {
             let period =
                 Duration::try_from_secs_f64(cfg.reaction_debounce_seconds).unwrap_or(Duration::MAX);
             let tick = sleep(period);
+            let scope = self.scope.clone();
             tokio::pin!(shutdown, tick);
             let result: Result<()> = async {
                 loop {
                     // Keep the same receive future across ticks. Restarting a
                     // transport difference request could starve the receiver.
-                    let batch = {
+                    {
                         let receive = source.batch();
                         tokio::pin!(receive);
                         loop {
@@ -127,24 +138,52 @@ impl<'a> Listener<'a> {
                                     let _ = self.drain_reactions(client, &mut window).await;
                                     tick.set(sleep(period));
                                 }
-                                batch = &mut receive => break batch?,
+                                () = scope.notified() => {
+                                    // A sweep changed the archived chats. Apply
+                                    // them between envelopes, keeping the windows.
+                                    reload(self, &scope).await?;
+                                }
+                                batch = &mut receive => break batch.map(|_| ())?,
                             }
                         }
-                    };
+                    }
+                    // A reload requested while the envelope arrived applies
+                    // to it: the request leaves a permit.
+                    tokio::select! {
+                        biased;
+                        () = scope.notified() => reload(self, &scope).await?,
+                        () = std::future::ready(()) => {}
+                    }
+                    // The source repeats the envelope until its checkpoint.
+                    let id = source.pending_id();
+                    let batch = source.batch().await?;
                     if !batch.0.is_empty() {
                         self.stats.last_update = Some(Utc::now());
                         tx.send_replace(self.stats.clone());
                     }
-                    self.apply_envelope(client, batch, timed.then_some(&mut window))
+                    // A retry keeps the first receipt time and replacements. Any
+                    // other envelope, also one with the same updates, starts fresh.
+                    // Deletion decisions are stored with the deletion itself.
+                    if self.receipt.is_none_or(|(held, _)| held != id) {
+                        self.receipt = Some((id, Utc::now().naive_utc()));
+                        self.replacing.clear();
+                    }
+                    let at = self
+                        .receipt
+                        .map_or_else(|| Utc::now().naive_utc(), |(_, at)| at);
+                    self.apply_envelope(client, batch, at, timed.then_some(&mut window), None)
                         .await?;
                     tx.send_replace(self.stats.clone());
                     source.ack().await?;
+                    self.receipt = None;
+                    self.replacing.clear();
                 }
             }
             .await;
             // Shutdown, failed checkpoint, transport stop or dispatch error.
-            self.drain_reactions(client, &mut window).await?;
-            result
+            // Keep that first error. The drain counts its own failures.
+            let drained = self.drain_reactions(client, &mut window).await;
+            result.and(drained)
         };
         // This future runs concurrently even while the transport is waiting
         // for differences or a file. Dropping it cannot orphan a timer task.
@@ -173,6 +212,35 @@ struct Status {
     account: i32,
     written: HashMap<&'static str, String>,
 }
+
+trait Scope {
+    async fn reload_scope(&mut self) -> Result<()>;
+}
+
+impl Scope for Listener<'_> {
+    async fn reload_scope(&mut self) -> Result<()> {
+        Listener::reload_scope(self).await
+    }
+}
+
+/// Apply a requested scope reload, and then every request made while it
+/// ran, so the next envelope sees the newest scope. A reload that fails is
+/// requested again, so a retry of the driver on the same listener still
+/// applies it.
+async fn reload(listener: &mut impl Scope, scope: &tokio::sync::Notify) -> Result<()> {
+    loop {
+        if let Err(error) = listener.reload_scope().await {
+            scope.notify_one();
+            return Err(error);
+        }
+        tokio::select! {
+            biased;
+            () = scope.notified() => {}
+            () = std::future::ready(()) => return Ok(()),
+        }
+    }
+}
+
 impl Status {
     fn new(db: Database, account: i32) -> Self {
         Self {
@@ -258,17 +326,26 @@ impl Listener<'_> {
             let enums::Message::Message(m) = m else {
                 return None;
             };
-            (i64::from(m.id) == msg.id()
-                && marked(&m.peer_id) == msg.chat()
-                && matches!(&m.rich_message,Some(enums::RichMessage::Message(r)) if !r.part))
-            .then_some(m)
+            whole(&m, msg).then_some(m)
         })
     }
 
     /// Recheck a bounded set of IDs after a gap. Only a verified, aligned
     /// tombstone from the transport is deletion evidence. Missing peers,
     /// incomplete results and unrelated messages cannot remove archive rows.
+    /// Recovery is no envelope: it keeps no replacements of its own and
+    /// leaves those of the envelope that a source holds.
     pub async fn recover(
+        &mut self,
+        account: &Account,
+        client: &mut impl Client,
+        peer: PeerRef,
+        ids: &[i32],
+    ) -> Result<()> {
+        self.recheck(account, client, peer, ids).await
+    }
+
+    async fn recheck(
         &mut self,
         account: &Account,
         client: &mut impl Client,
@@ -290,16 +367,166 @@ impl Listener<'_> {
             Messages::NotModified(_) => return Ok(()),
         };
         let mut pending = indexmap::IndexMap::new();
+        let mut own = HashSet::new();
         for (id, observation) in lookup.observations() {
             match observation {
                 Observation::Present(enums::Message::Message(m)) => {
-                    self.message(client, Message::Regular(m), true, &peers, &mut pending)
-                        .await?
+                    let at = Utc::now().naive_utc();
+                    self.message(
+                        client,
+                        Message::Regular(m),
+                        true,
+                        &peers,
+                        crate::Envelope {
+                            pending: &mut pending,
+                            own: Some(&mut own),
+                        },
+                        at,
+                    )
+                    .await?
                 }
-                Observation::Deleted => self.delete(Some(chat), &[id]).await?,
+                Observation::Deleted => {
+                    for key in self.delete(Some(chat), &[id]).await? {
+                        pending.shift_remove(&key);
+                    }
+                }
                 _ => {}
             }
         }
-        self.flush(client, pending.iter(), false).await
+        self.flush(client, pending.iter()).await
+    }
+}
+
+/// The complete tree of the same message at the same edit, whose text starts
+/// with the text that arrived, as 9.x requires (telegram_backup.py:816-826).
+/// A later edit's text must not take this event's edit date.
+fn whole(m: &types::Message, event: Message<'_>) -> bool {
+    let Message::Regular(arrived) = event else {
+        return false;
+    };
+    i64::from(m.id) == event.id()
+        && marked(&m.peer_id) == event.chat()
+        && Message::Regular(m).edit_date() == event.edit_date()
+        && matches!(&m.rich_message, Some(enums::RichMessage::Message(r)) if !r.part)
+        && plain(m).starts_with(&plain(arrived))
+}
+
+/// The wire text, or the rendered tree when that is empty, as 9.x's
+/// `message_plain_text` reads a message (message_utils.py:2022-2044).
+fn plain(m: &types::Message) -> String {
+    if !m.message.is_empty() {
+        return m.message.clone();
+    }
+    m.rich_message.as_ref().map_or_else(String::new, |tree| {
+        ta_messages::render_rich_message(&ta_capture::rich_message(tree)).0
+    })
+}
+
+/// Identify a standalone envelope by its updates. A driven one has its
+/// source's identity, because two sources can deliver the same updates.
+pub(crate) fn digest(batch: &UpdateAndPeers) -> u64 {
+    let mut hash = DefaultHasher::new();
+    for (update, _) in &batch.0 {
+        update.to_bytes().hash(&mut hash);
+    }
+    hash.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    // A request made during a reload applies before the reload returns.
+    #[tokio::test]
+    async fn a_reload_requested_during_a_reload_applies_before_the_envelope() {
+        struct Sweep<'a> {
+            scope: &'a tokio::sync::Notify,
+            reloads: usize,
+        }
+        impl super::Scope for Sweep<'_> {
+            async fn reload_scope(&mut self) -> crate::Result<()> {
+                self.reloads += 1;
+                if self.reloads == 1 {
+                    // A sweep archives another chat while this one runs.
+                    self.scope.notify_one();
+                }
+                Ok(())
+            }
+        }
+        let scope = tokio::sync::Notify::new();
+        let mut sweep = Sweep {
+            scope: &scope,
+            reloads: 0,
+        };
+        super::reload(&mut sweep, &scope).await.unwrap();
+        assert_eq!(sweep.reloads, 2);
+    }
+
+    use super::*;
+    use ta_telegram::tl::{Deserializable, Serializable};
+
+    fn message(edit: i32, part: bool) -> types::Message {
+        text_message(edit, part, "", "")
+    }
+
+    // `wire` is the message's wire text, `words` a paragraph in its tree.
+    fn text_message(edit: i32, part: bool, wire: &str, words: &str) -> types::Message {
+        let mut raw = vec![0; 8];
+        raw.extend(2_i32.to_bytes());
+        raw.extend(enums::Peer::from(PeerId::user(7).unwrap()).to_bytes());
+        raw.extend(10_i32.to_bytes());
+        raw.extend(wire.to_string().to_bytes());
+        let mut m = types::Message::from_bytes(&raw).unwrap();
+        m.edit_date = Some(edit);
+        m.rich_message = Some(
+            types::RichMessage {
+                rtl: false,
+                part,
+                photos: vec![],
+                documents: vec![],
+                blocks: if words.is_empty() {
+                    vec![]
+                } else {
+                    vec![
+                        types::PageBlockParagraph {
+                            text: types::TextPlain { text: words.into() }.into(),
+                        }
+                        .into(),
+                    ]
+                },
+            }
+            .into(),
+        );
+        m
+    }
+
+    #[test]
+    fn partial_edit_expands_only_from_the_same_edit() {
+        let queued = message(50, true);
+        let event = Message::Regular(&queued);
+        assert!(whole(&message(50, false), event));
+        assert!(!whole(&message(51, false), event));
+        assert!(!whole(&message(50, true), event));
+    }
+
+    // 9.x takes the fetched copy only when its plain text starts with the text
+    // that arrived (telegram_backup.py:816-826, `complete_rich_message` at
+    // :775, called by listener.py:1628 and :1926). The plain text is the wire
+    // text, or the rendered tree when that is empty (message_utils.py:2022).
+    #[test]
+    fn a_completed_rich_message_must_start_with_the_text_that_arrived() {
+        let queued = text_message(50, true, "", "The north");
+        let event = Message::Regular(&queued);
+        assert!(whole(&text_message(50, false, "", "The north lot."), event));
+        assert!(!whole(
+            &text_message(50, false, "", "The south lot."),
+            event
+        ));
+    }
+
+    #[test]
+    fn a_completed_message_with_wire_text_must_start_with_that_text() {
+        let queued = text_message(50, true, "The north", "");
+        let event = Message::Regular(&queued);
+        assert!(whole(&text_message(50, false, "The north lot.", ""), event));
+        assert!(!whole(&text_message(50, false, "A north lot.", ""), event));
     }
 }

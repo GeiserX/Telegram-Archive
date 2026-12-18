@@ -3,6 +3,8 @@
 
 import io
 import os
+import shutil
+import subprocess
 import sys
 import unittest
 from contextlib import redirect_stderr
@@ -49,7 +51,9 @@ class BenchmarkTests(unittest.TestCase):
             "chats": "/api/chats?limit=50",
             "search": "/api/search/messages?q=the&limit=20",
         }
-        py_chats = b'{"chats":[{"id":1,"is_forum":0,"is_archived":1,"last_message_date":"2026-01-15T12:00:00"}],"has_more":0}'
+        py_chats = (
+            b'{"chats":[{"id":1,"is_forum":0,"is_archived":1,"last_message_date":"2026-01-15T12:00:00"}],"has_more":0}'
+        )
         rs_chats = b'{"chats":[{"id":1,"is_forum":false,"is_archived":true,"last_message_date":"2026-01-15T12:00:00Z"}],"has_more":false}'
         py_search = b'{"results":[{"id":1,"date":"2026-01-15T12:00:00","is_deleted":0,"chat":{"is_forum":1}}],"has_more":0,"indexed":1,"total_capped":0}'
         rs_search = b'{"results":[{"id":1,"date":"2026-01-15T12:00:00Z","is_deleted":false,"chat":{"is_forum":true}}],"has_more":false,"indexed":true,"total_capped":false}'
@@ -110,6 +114,8 @@ class BenchmarkTests(unittest.TestCase):
             with common.launch([sys.executable, "-c", "pass"], home, common.environment(home)) as (child, _):
                 self.assertGreater(common.reap(child, 10), 0)
             command = [sys.executable, "-c", "import time; time.sleep(60)"]
+            with common.launch(command, home, common.environment(home)) as (child, _):
+                self.assertGreater(common.reap(child, 10, stop=True), 0)
             with (
                 redirect_stderr(io.StringIO()),
                 self.assertRaises(TimeoutError),
@@ -117,6 +123,37 @@ class BenchmarkTests(unittest.TestCase):
             ):
                 common.reap(child, 0)
             self.assertIsNotNone(child.returncode)
+
+    def test_reap_excludes_parent_memory_after_large_allocation(self):
+        true_bin = shutil.which("true") or "/usr/bin/true"
+        probe = (
+            "from pathlib import Path; "
+            "from tempfile import TemporaryDirectory; "
+            "from rust.parity.bench import common; "
+            "buf = bytearray(500 * 1024 * 1024); "
+            "buf[::4096] = b'\\x01' * (len(buf) // 4096); "
+            "tmp = TemporaryDirectory(); "
+            "home = Path(tmp.name); "
+            f"ctx = common.launch([{true_bin!r}], home, common.environment(home)); "
+            "child, _ = ctx.__enter__(); "
+            "peak = common.reap(child, 10); "
+            "ctx.__exit__(None, None, None); "
+            "tmp.cleanup(); "
+            "print(peak)"
+        )
+        env = os.environ | {"PYTHONPATH": str(common.ROOT)}
+        out = subprocess.check_output([sys.executable, "-c", probe], env=env, text=True, timeout=60)
+        peak = int(out.strip().splitlines()[-1])
+        self.assertGreater(peak, 0)
+        self.assertLess(peak, 20 * 1024 * 1024, f"peak={peak} bytes after 500 MiB parent alloc")
+
+    def test_reap_reports_fast_target_memory_spike(self):
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            spike = "b = bytearray(64 * 1024 * 1024); b[::4096] = b'\\x01' * (len(b) // 4096)"
+            with common.launch([sys.executable, "-c", spike], home, common.environment(home)) as (child, _):
+                peak = common.reap(child, 10)
+            self.assertGreaterEqual(peak, 50 * 1024 * 1024, f"peak={peak} bytes for 64 MiB spike")
 
 
 if __name__ == "__main__":

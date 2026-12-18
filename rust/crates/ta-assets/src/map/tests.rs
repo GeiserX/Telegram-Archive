@@ -114,3 +114,168 @@ async fn rejects_redirected_chat_directory() {
     ));
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn coordinates_are_spelled_as_python_repr_spells_them() {
+    // Python 3: repr(float), checked against CPython.
+    for (bits, python) in [
+        (0x3eb2000000000000_u64, "1.0728836059570312e-06"),
+        (0x3f80050000000000, "0.007822036743164062"),
+        (0x3f800b0000000000, "0.007833480834960938"),
+        (0x3ee4f8b588e368f1, "1e-05"),
+        (0x4004000000000000, "2.5"),
+        (0x4066800000000000, "180.0"),
+        (0xc040ef34d6a161e5, "-33.8688"),
+        (0x3f1a36e2eb1c432d, "0.0001"),
+        (0x3fb999999999999a, "0.1"),
+        (0x8000000000000000, "-0.0"),
+        (0x0000000000000001, "5e-324"),
+        (0x419d6f3454800000, "123456789.125"),
+    ] {
+        assert_eq!(coordinate(f64::from_bits(bits)), python, "{bits:#x}");
+    }
+    // The cache key Python wrote for a point on such a tie.
+    let point = t::GeoPoint {
+        lat: f64::from_bits(0x3eb2000000000000),
+        long: 2.5,
+        access_hash: 11,
+        accuracy_radius: None,
+    };
+    assert_eq!(stem(&point), "map_a91cd5d3bc227335");
+}
+
+// Opens an edit of the message while its preview downloads, and keeps it
+// open until the test commits it.
+#[cfg(unix)]
+struct Editing {
+    pool: sqlx::PgPool,
+    edit: Mutex<Option<sqlx::Transaction<'static, sqlx::Postgres>>>,
+}
+
+#[cfg(unix)]
+impl Source for Editing {
+    async fn dc(&self) -> Rpc<i32> {
+        Err(Error::Disconnected)
+    }
+    async fn chunk(&self, _: i32, _: &t::InputWebFileGeoPointLocation, _: i32) -> Chunk {
+        let mut tx = self.pool.begin().await.unwrap();
+        sqlx::query("UPDATE messages SET raw_data='{}' WHERE account_id=1 AND chat_id=7 AND id=1")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        *self.edit.lock().unwrap() = Some(tx);
+        Ok((3, b"\xff\xd8\xff".to_vec()))
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires local initdb and pg_ctl"]
+async fn postgres_does_not_publish_a_preview_over_a_concurrent_edit() {
+    use std::process::Command;
+    struct Cluster(tempfile::TempDir);
+    impl Drop for Cluster {
+        fn drop(&mut self) {
+            let _ = Command::new("pg_ctl")
+                .arg("-D")
+                .arg(self.0.path().join("data"))
+                .args(["-m", "immediate", "-w", "stop"])
+                .status();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    let initdb = Command::new("initdb")
+        .arg("-D")
+        .arg(&data)
+        .args([
+            "--no-locale",
+            "-E",
+            "UTF8",
+            "-U",
+            "synthetic",
+            "-A",
+            "trust",
+        ])
+        .output()
+        .unwrap();
+    assert!(initdb.status.success());
+    assert!(
+        Command::new("pg_ctl")
+            .arg("-D")
+            .arg(&data)
+            .arg("-l")
+            .arg(root.join("server.log"))
+            .arg("-o")
+            .arg(format!("-c listen_addresses='' -k '{}'", root.display()))
+            .args(["-w", "start"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let _cluster = Cluster(dir);
+    let db = Database::connect(&format!(
+        "postgresql://synthetic@localhost/postgres?host={}&sslmode=disable",
+        root.display()
+    ))
+    .await
+    .unwrap();
+    let Database::Postgres(pool) = &db else {
+        unreachable!()
+    };
+    for sql in [
+        include_str!("../../../ta-db/sql/postgresql_core.sql"),
+        include_str!("../../../ta-db/sql/postgresql_history.sql"),
+        include_str!("../../../ta-db/sql/indexes.sql"),
+        r#"INSERT INTO chats(account_id,id,ref,type,last_synced_message_id)
+            VALUES (1,7,'c','private',1);
+        INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned,raw_data)
+            VALUES (1,7,1,CURRENT_TIMESTAMP,0,0,'{"geo":{"lat":1e-05,"long":2.5}}');"#,
+    ] {
+        sqlx::raw_sql(sql).execute(pool).await.unwrap();
+    }
+    let mut cfg = ta_config::Config::from_map([("DOWNLOAD_MEDIA", "true")]).unwrap();
+    cfg.media_path = root.join("media");
+    fs::create_dir(&cfg.media_path).unwrap();
+    let scope = cfg.for_account(1).unwrap();
+    let source = Editing {
+        pool: pool.clone(),
+        edit: Mutex::default(),
+    };
+    let mut maps = Previews::listener();
+    let capture = maps.capture(&db, 1, &scope, Some(&source), location());
+    tokio::pin!(capture);
+    // Commit the edit only once the publish itself waits on the message's
+    // row lock. Finishing first means the race under test never happened.
+    let locked = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                 WHERE wait_event_type='Lock' AND query LIKE '%FOR UPDATE OF m%')",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = &mut capture => panic!("the capture finished before its publish met the row lock"),
+        found = tokio::time::timeout(std::time::Duration::from_secs(60), locked) => {
+            found.expect("the publish never waited on the row lock")
+        }
+    }
+    let edit = source.edit.lock().unwrap().take().unwrap();
+    edit.commit().await.unwrap();
+    let published = capture.await.unwrap();
+    assert_eq!(published, None);
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}

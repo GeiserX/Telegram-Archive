@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![forbid(unsafe_code)]
 #![recursion_limit = "256"]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+#![cfg_attr(test, allow(clippy::print_stdout, clippy::print_stderr))]
 
 mod export;
 mod gaps;
@@ -32,33 +34,27 @@ impl Handlers for Commands {
         })
     }
 
-    async fn migrate(&mut self, env: &Environment) -> HandlerResult {
+    async fn migrate(&mut self, env: &Environment) -> HandlerResult<Vec<String>> {
         // migrate runs with the backup's settings against the same database,
         // so it publishes the identity marker as the backup does. Otherwise a
         // viewer started before the first backup cannot verify the database.
         let root = ta_config::backup_path(env.get("BACKUP_PATH"))
             .map_err(|_| Failure::failed("Invalid BACKUP_PATH."))?;
         with_db(env, async |db| {
-            db.migrate().await.map_err(db_error)?;
-            if db.record_backup_database(&root).await.is_err() {
-                eprintln!("warning: Cannot record the backup database identity for the viewer.");
+            let migrated = db.migrate_report().await.map_err(db_error)?;
+            // `migrate` returns before the root is created. A failure here
+            // leaves the migration's result unchanged.
+            let _ = std::fs::create_dir_all(&root);
+            if db.record_migrated_database(&root).await.is_err() {
+                ta_say::err!("warning: Cannot record the backup database identity for the viewer.");
             }
-            Ok(())
+            Ok(migrated.warning().into_iter().collect())
         })
         .await
     }
 
-    async fn reset_chat_sync_cursor(
-        &mut self,
-        env: &Environment,
-        chat_id: i64,
-    ) -> HandlerResult<u64> {
-        with_db(env, async |db| {
-            ta_import_store::reset_chat_sync_cursor(db, chat_id)
-                .await
-                .map_err(|_| Failure::failed("Could not reset the chat cursor."))
-        })
-        .await
+    async fn backfill_topics(&mut self, ctx: Context<'_>, chat_id: i64) -> HandlerResult<bool> {
+        runtime::backfill_topics(ctx, chat_id).await
     }
 
     async fn migrate_shared_media(&mut self, ctx: Context<'_>) -> HandlerResult {
@@ -90,6 +86,15 @@ impl Handlers for Commands {
         chat_id: Option<i64>,
     ) -> HandlerResult<ta_command::MediaReport> {
         media::check(ctx, repair, chat_id).await
+    }
+
+    async fn import_telethon(
+        &mut self,
+        ctx: Context<'_>,
+        from: String,
+        account: Option<usize>,
+    ) -> HandlerResult {
+        runtime::import_telethon(ctx, from, account).await
     }
 
     async fn auth(&mut self, ctx: Context<'_>, qr: bool) -> HandlerResult {
@@ -191,6 +196,10 @@ impl Handlers for Commands {
                 })
         })
         .await?;
+        // A missing or unreadable HTML page must never pass silently.
+        for warning in &summary.warnings {
+            writeln!(ctx.err, "warning: {warning}")?;
+        }
         let prefix = if args.dry_run { "[DRY RUN] " } else { "" };
         writeln!(ctx.out, "\n{prefix}Import complete:")?;
         writeln!(ctx.out, "  Chats: {}", summary.chats_imported)?;
@@ -218,11 +227,12 @@ fn heartbeat(env: &Environment) -> &str {
 // Like the container probe, use only process settings and the file's mtime.
 fn check_health(env: &Environment, args: &[OsString]) -> u8 {
     if matches!(args, [opt] if opt == "-h" || opt == "--help") {
-        println!("usage: archive-tg check-health\nCheck the scheduler heartbeat file.");
-        return 0;
+        return ta_say::status(ta_say::out!(
+            "usage: archive-tg check-health\nCheck the scheduler heartbeat file."
+        ));
     }
     if !args.is_empty() {
-        eprintln!("usage: archive-tg check-health");
+        ta_say::err!("usage: archive-tg check-health");
         return 2;
     }
     let Some(age) = env
@@ -234,7 +244,7 @@ fn check_health(env: &Environment, args: &[OsString]) -> u8 {
         .and_then(Duration::try_seconds)
         .filter(|age| *age > Duration::zero())
     else {
-        eprintln!("Invalid HEARTBEAT_MAX_AGE_SECONDS.");
+        ta_say::err!("Invalid HEARTBEAT_MAX_AGE_SECONDS.");
         return 1;
     };
     u8::from(!heartbeat_file_fresh(heartbeat(env), Utc::now(), age))
@@ -266,6 +276,17 @@ pub fn native_args(mut args: Vec<OsString>) -> Vec<OsString> {
     args
 }
 
+/// The 9.x module entry point this process was started as, such as
+/// `telegram_archive.listener`, or `None` for the plain executable.
+pub fn entry_point() -> Option<String> {
+    let argv0 = env::args_os().next()?;
+    std::path::Path::new(&argv0)
+        .file_name()
+        .and_then(|v| v.to_str())
+        .filter(|v| v.starts_with("telegram_archive.") || v.starts_with("src."))
+        .map(str::to_owned)
+}
+
 /// Execute the native command selected by this process's argument vector.
 pub async fn run(mut env: Environment, args: Vec<OsString>) -> ExitCode {
     // Validate the prefix with the real parser, without applying --data-dir
@@ -274,14 +295,9 @@ pub async fn run(mut env: Environment, args: Vec<OsString>) -> ExitCode {
         return check_health(&env, &args[i + 1..]).into();
     }
     let args = native_args(args);
-    let argv0 = env::args_os().next().unwrap_or_default();
-    let entry = std::path::Path::new(&argv0)
-        .file_name()
-        .and_then(|v| v.to_str())
-        .filter(|v| v.starts_with("telegram_archive.") || v.starts_with("src."))
-        .unwrap_or("archive-tg");
+    let entry = entry_point();
     let code = ta_command::run(
-        entry,
+        entry.as_deref().unwrap_or("archive-tg"),
         args,
         &mut env,
         &mut Commands,

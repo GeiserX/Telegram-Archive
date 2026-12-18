@@ -1,0 +1,1 @@
+- The live listener completes a cut-off rich message only from a copy whose text starts with the text that arrived, as 9.x does. The backup already did this.

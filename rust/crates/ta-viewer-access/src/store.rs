@@ -81,7 +81,7 @@ pub(super) async fn candidates(db: &Database) -> Result<Vec<Candidate>, Error> {
             "SELECT id,token_salt,token_hash FROM viewer_tokens
          WHERE is_revoked=0 AND (expires_at IS NULL OR expires_at >= $1)"
         )
-        .bind(ta_clock::now().naive_utc())
+        .bind(ta_db::Stamp(ta_clock::now().naive_utc()))
         .fetch_all(pool)
         .await
     )
@@ -145,7 +145,7 @@ pub(super) async fn issue(db: &Database, key: &str, login: Login<'_>) -> Result<
                          WHERE id=$2 AND token_salt=$3 AND token_hash=$4 AND is_revoked=0
                          AND (expires_at IS NULL OR expires_at >= $1)
                          RETURNING label,allowed_accounts,allowed_chat_refs,allowed_chat_ids,no_download"
-                    ).bind(ta_clock::now().naive_utc()).bind(id).bind(salt).bind(hash)
+                    ).bind(ta_db::Stamp(ta_clock::now().naive_utc())).bind(id).bind(salt).bind(hash)
                      .fetch_optional(&mut *$tx).await?;
                     let (label, accounts, refs, legacy, no_download) = row.ok_or(Failure::TOKEN)?;
                     let mut user = Identity::viewer(
@@ -291,50 +291,205 @@ pub(super) async fn remove(db: &Database, key: &str) -> Result<Option<(String, S
 
 /// End one session and remove its owner's push channels in one transaction.
 /// On an error nothing changes, so the same cookie can retry the logout.
-pub async fn end_session(db: &Database, key: &str) -> Result<Option<(String, String)>, Error> {
-    on_pool!(db, pool, {
-        let mut tx = pool.begin().await?;
-        let row: Option<(String, String)> =
-            sqlx::query_as("DELETE FROM viewer_sessions WHERE token=$1 RETURNING username,role")
-                .bind(ta_scope::viewer_session_id(key))
-                .fetch_optional(&mut *tx)
-                .await?;
-        if let Some((name, _)) = &row {
-            ta_db::purge_channels(&mut *tx, name).await?;
+#[cfg(test)]
+pub(super) type AfterReadHook = Box<
+    dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Runs inside the next end_session or revoke_share of the task that
+    /// set it, after its first read. Task-local, so a parallel test cannot
+    /// take it.
+    static AFTER_READ: std::cell::RefCell<Option<AfterReadHook>>;
+}
+
+/// Run `fut` with `hook` installed for the end_session and revoke_share
+/// calls it makes.
+#[cfg(test)]
+pub(super) async fn with_after_read_hook<F: std::future::Future>(
+    hook: AfterReadHook,
+    fut: F,
+) -> F::Output {
+    AFTER_READ
+        .scope(std::cell::RefCell::new(Some(hook)), fut)
+        .await
+}
+
+/// Run this task's after-read hook, if a test set one.
+async fn after_read() {
+    #[cfg(test)]
+    {
+        let hook = AFTER_READ
+            .try_with(|hook| hook.borrow_mut().take())
+            .ok()
+            .flatten();
+        if let Some(hook) = hook {
+            hook().await;
         }
-        tx.commit().await?;
-        Ok(row)
-    })
+    }
+}
+
+pub async fn end_session(db: &Database, key: &str) -> Result<Option<(String, String)>, Error> {
+    // viewer_sessions stores the hashed session id, never the cookie.
+    let stored = ta_scope::viewer_session_id(key);
+    macro_rules! run {
+        ($tx:expr) => {{
+            let mut tx = $tx;
+            // Lock the share link before deleting the session row so concurrent
+            // token updates/deletes take locks in the same order, and so a stale
+            // pre-rename session purges only the link's current name, never a
+            // name now owned by another principal.
+            let meta: Option<(String, Option<i32>)> =
+                sqlx::query_as("SELECT role, source_token_id FROM viewer_sessions WHERE token=$1")
+                    .bind(&stored)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            after_read().await;
+            let current_link = match meta {
+                Some((ref role, Some(source_id))) if role == "token" => {
+                    ta_db::share_link_name(&mut *tx, source_id.into()).await?
+                }
+                _ => None,
+            };
+            let row: Option<(String, String)> = sqlx::query_as(
+                "DELETE FROM viewer_sessions WHERE token=$1 RETURNING username,role",
+            )
+            .bind(&stored)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((name, role)) = &row {
+                let target = if role == "token" {
+                    current_link.as_deref()
+                } else {
+                    Some(name.as_str())
+                };
+                if let Some(owner) = target {
+                    ta_db::purge_channels(&mut *tx, owner).await?;
+                }
+            }
+            tx.commit().await?;
+            Ok(row)
+        }};
+    }
+    // On SQLite, take the write lock up front so the initial SELECT cannot
+    // open a deferred read snapshot whose upgrade to DELETE fails with
+    // SQLITE_BUSY_SNAPSHOT under a concurrent writer.
+    match db {
+        Database::Sqlite(pool) => run!(pool.begin_with("BEGIN IMMEDIATE").await?),
+        Database::Postgres(pool) => run!(pool.begin().await?),
+    }
 }
 
 /// End every session except `keep`, and remove the push channels of every
 /// owner whose session ended, including `extra` owners of sessions that only
-/// live in memory. One transaction: on an error nothing changes.
+/// live in memory. One transaction: on an error nothing changes. Returns the
+/// ended sessions, and whether `keep` is still a live session: stored, or
+/// `keep_in_memory` when it lives only in this process.
 pub(super) async fn end_all(
     db: &Database,
     keep: Option<&str>,
     extra: Option<&str>,
-) -> Result<Vec<(String, String)>, Error> {
-    on_pool!(db, pool, {
-        let mut tx = pool.begin().await?;
-        let ended: Vec<(String, String)> = sqlx::query_as(
-            "DELETE FROM viewer_sessions WHERE CAST($1 AS TEXT) IS NULL OR token<>$1 RETURNING token,username",
-        )
-        .bind(keep.map(ta_scope::viewer_session_id))
-        .fetch_all(&mut *tx)
-        .await?;
-        // Every session ends, the configured master's too, so the channels
-        // stored without a name (theirs, as in 9.x) go as well.
-        let owners = ended
-            .iter()
-            .map(|(_, name)| name.as_str())
-            .chain(extra)
-            .chain([""]);
-        ta_db::purge_channels_many(&mut *tx, owners).await?;
-        tx.commit().await?;
-        Ok(ended)
-    })
+    keep_in_memory: bool,
+) -> Result<(Vec<(String, String)>, bool), Error> {
+    let keep = keep.map(ta_scope::viewer_session_id);
+    macro_rules! attempt {
+        ($tx:expr) => {{
+            let mut tx = $tx;
+            // Lock the share links of the sessions about to end, in id order,
+            // before deleting them. Token updates and deletes also lock the
+            // link before its sessions, and a locked link cannot be renamed,
+            // so the name purged below still belongs to that link.
+            let ids: Vec<i32> = sqlx::query_scalar(
+                "SELECT DISTINCT source_token_id FROM viewer_sessions
+                 WHERE (CAST($1 AS TEXT) IS NULL OR token<>$1)
+                   AND role='token' AND source_token_id IS NOT NULL
+                 ORDER BY source_token_id",
+            )
+            .bind(&keep)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut links = std::collections::HashMap::new();
+            for id in ids {
+                links.insert(id, ta_db::share_link_name(&mut *tx, id.into()).await?);
+            }
+            let ended: Vec<(String, String, String, Option<i32>)> = sqlx::query_as(
+                "DELETE FROM viewer_sessions WHERE CAST($1 AS TEXT) IS NULL OR token<>$1
+                 RETURNING token,username,role,source_token_id",
+            )
+            .bind(&keep)
+            .fetch_all(&mut *tx)
+            .await?;
+            // A share login can commit between the scan and the DELETE. Its
+            // link is not locked, and locking it now would take the link
+            // after its session, the reverse order: roll back and start again.
+            let unlocked = ended.iter().any(|(_, _, role, id)| {
+                role == "token" && id.is_some_and(|id| !links.contains_key(&id))
+            });
+            if unlocked {
+                tx.rollback().await?;
+                None
+            } else {
+                // A logout can end the kept session while this runs. Then no
+                // master session is kept, whatever the request asked.
+                let kept = match &keep {
+                    Some(id) => {
+                        keep_in_memory
+                            || sqlx::query_scalar::<_, bool>(
+                                "SELECT EXISTS(SELECT 1 FROM viewer_sessions WHERE token=$1)",
+                            )
+                            .bind(id)
+                            .fetch_one(&mut *tx)
+                            .await?
+                    }
+                    None => false,
+                };
+                let mut owners: Vec<String> = Vec::new();
+                for (_, name, role, source_id) in &ended {
+                    if role == "token" {
+                        if let Some(name) =
+                            source_id.and_then(|id| links.get(&id).cloned().flatten())
+                        {
+                            owners.push(name);
+                        }
+                    } else {
+                        owners.push(name.clone());
+                    }
+                }
+                owners.extend(extra.map(str::to_owned));
+                // Only purge legacy unnamed 9.x channels (owned by the
+                // configured master) when no master session is kept.
+                if !kept {
+                    owners.push(String::new());
+                }
+                ta_db::purge_channels_many(&mut *tx, owners).await?;
+                tx.commit().await?;
+                let ended: Vec<(String, String)> = ended
+                    .into_iter()
+                    .map(|(token, name, _, _)| (token, name))
+                    .collect();
+                Some((ended, kept))
+            }
+        }};
+    }
+    for _ in 0..END_ALL_ATTEMPTS {
+        // On SQLite, take the write lock before the scan, so no login can
+        // land between the scan and the DELETE.
+        let done = match db {
+            Database::Sqlite(pool) => attempt!(pool.begin_with("BEGIN IMMEDIATE").await?),
+            Database::Postgres(pool) => attempt!(pool.begin().await?),
+        };
+        if let Some(done) = done {
+            return Ok(done);
+        }
+    }
+    Err(Error::Protocol(
+        "new sessions kept starting while every session was ended; try again".into(),
+    ))
 }
+
+/// Each attempt fails only when a share login commits inside it.
+const END_ALL_ATTEMPTS: usize = 8;
 
 /// Remove the push channels of a session owner that has no stored session.
 pub(super) async fn purge(db: &Database, name: &str) -> Result<(), Error> {
@@ -393,7 +548,7 @@ pub(super) async fn audit(
         let _=sqlx::query("INSERT INTO viewer_audit_log
             (username,role,action,endpoint,ip_address,user_agent,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)")
             .bind(clamp(name,255)).bind(clamp(role,20)).bind(action).bind(endpoint)
-            .bind(ip.map(|s|clamp(s,45))).bind(agent).bind(ta_clock::now().naive_utc()).execute(pool).await;
+            .bind(ip.map(|s|clamp(s,45))).bind(agent).bind(ta_db::Stamp(ta_clock::now().naive_utc())).execute(pool).await;
     })
 }
 
@@ -412,23 +567,30 @@ pub async fn revoke_viewer(db: &Database, username: &str) -> ta_db::Result<()> {
 }
 
 /// Invalidate sessions and push channels minted by a changed or revoked share.
-/// A channel records only its owner name, and every link with the same label
-/// mints that name, so every channel with the link's name goes, the siblings'
-/// too, with the channels of the ended sessions' names.
+/// Only the link's current name is purged: an earlier rename already purged
+/// the old name, which may now belong to another principal.
 pub async fn revoke_share(db: &Database, source_id: i32) -> ta_db::Result<()> {
-    on_pool!(db, pool, {
-        let mut tx = pool.begin().await?;
-        // Ended sessions may carry a name from before a rename.
-        let mut owners: Vec<String> = sqlx::query_scalar(
-            "DELETE FROM viewer_sessions WHERE source_token_id=$1 RETURNING username",
-        )
-        .bind(source_id)
-        .fetch_all(&mut *tx)
-        .await?;
-        owners.extend(ta_db::share_link_name(&mut *tx, source_id.into()).await?);
-        ta_db::purge_channels_many(&mut *tx, owners).await?;
-        tx.commit().await?;
-    });
+    macro_rules! run {
+        ($tx:expr) => {{
+            let mut tx = $tx;
+            let current = ta_db::share_link_name(&mut *tx, source_id.into()).await?;
+            after_read().await;
+            sqlx::query("DELETE FROM viewer_sessions WHERE source_token_id=$1")
+                .bind(source_id)
+                .execute(&mut *tx)
+                .await?;
+            if let Some(name) = current {
+                ta_db::purge_channels(&mut *tx, &name).await?;
+            }
+            tx.commit().await?;
+        }};
+    }
+    // As in end_session: on SQLite, take the write lock before the name read,
+    // so the DELETE never has to upgrade a stale read snapshot.
+    match db {
+        Database::Sqlite(pool) => run!(pool.begin_with("BEGIN IMMEDIATE").await?),
+        Database::Postgres(pool) => run!(pool.begin().await?),
+    }
     Ok(())
 }
 

@@ -119,7 +119,15 @@ async fn cleanup_is_opt_in_and_account_scoped() {
             ("SKIP_MEDIA_DELETE_EXISTING", enabled),
         ])
         .unwrap();
-        cleanup(&db, 1, &cfg.for_account(1).unwrap()).await.unwrap();
+        let report = ta_capture::Report {
+            account_id: 1,
+            completed: vec![7],
+            ..Default::default()
+        };
+        let scope = cfg.for_account(1).unwrap();
+        cleanup(&db, &cfg, &report, &scope.skip_media_chat_ids)
+            .await
+            .unwrap();
         let (count,): (i64,) = rows!(&db, fetch_one, "SELECT count(*) FROM media").unwrap();
         assert_eq!(count, expected);
     }
@@ -240,4 +248,139 @@ async fn startup_leaves_empty_mount_alone_and_runs_both_passes_before_capture() 
     .unwrap();
     assert!(!report.failed(false));
     assert!(!String::from_utf8(out).unwrap().contains("example.jpg"));
+}
+
+#[tokio::test]
+async fn skip_cleanup_preserves_media_outside_capture() {
+    let (dir, db) = fixture().await;
+    let cfg = Config::from_map([
+        ("BACKUP_PATH", dir.path().to_str().unwrap()),
+        ("CHAT_IDS", "7"),
+        ("SKIP_MEDIA_CHAT_IDS", "7,8"),
+        ("SKIP_MEDIA_DELETE_EXISTING", "true"),
+    ])
+    .unwrap();
+    let path = cfg.media_path.join("8/other");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"abc").unwrap();
+    sql(
+        &db,
+        "INSERT INTO media_versions(account_id,chat_id,message_id,media_id,downloaded,date,captured_at)
+         VALUES (1,8,1,'older',0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+         INSERT INTO media_transcripts(account_id,media_id,status,requested_at,created_at)
+         VALUES (1,'w','queued',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);",
+    )
+    .await;
+    let scope = cfg.for_account(1).unwrap();
+    for completed in [vec![], vec![7]] {
+        let report = ta_capture::Report {
+            account_id: 1,
+            completed,
+            ..Default::default()
+        };
+        cleanup(&db, &cfg, &report, &scope.skip_media_chat_ids)
+            .await
+            .unwrap();
+    }
+    let kept: (i64, i64, i64) = rows!(
+        &db,
+        fetch_one,
+        "SELECT (SELECT count(*) FROM media WHERE account_id=1 AND chat_id=8),
+                (SELECT count(*) FROM media_versions),
+                (SELECT count(*) FROM media_transcripts)"
+    )
+    .unwrap();
+    assert_eq!(kept, (1, 1, 1));
+    assert_eq!(fs::read(path).unwrap(), b"abc");
+}
+
+/// As 9.14.2's run_reclassify_round_videos (telegram_backup.py:6393-6422)
+/// and run_backfill_details (:6466-6490): with several accounts, one account
+/// failing does not skip the others, the command fails only when every
+/// account failed, and each failed account is reported by its index. One
+/// account's failure still fails the command. Both commands walk their
+/// accounts through `turns`.
+#[tokio::test]
+async fn one_account_failing_does_not_skip_the_other_accounts() {
+    for (command, failure) in [
+        (
+            "reclassify-round-videos",
+            "Media database operation failed.",
+        ),
+        ("backfill-details", "Account shutdown failed."),
+    ] {
+        let mut ran = vec![];
+        let mut err = Vec::new();
+        let result = turns(
+            &[1, 2],
+            &mut err,
+            async |i: usize, _: &mut dyn std::io::Write| -> HandlerResult<Turn> {
+                ran.push(i);
+                if i == 1 {
+                    Err(Failure::failed(failure))
+                } else {
+                    Ok(Turn::Ran(true))
+                }
+            },
+        )
+        .await;
+        let text = String::from_utf8(err).unwrap();
+        assert!(result.is_ok(), "{command}: {text}");
+        assert_eq!(ran, [1, 2], "{command}");
+        assert!(
+            text.contains(&format!("Account 1: {failure}")),
+            "{command}: {text}"
+        );
+
+        let mut err = Vec::new();
+        let result = turns(
+            &[1, 2],
+            &mut err,
+            async |i: usize, _: &mut dyn std::io::Write| -> HandlerResult<Turn> {
+                if i == 1 {
+                    Ok(Turn::Unresumed)
+                } else {
+                    Err(Failure::failed(failure))
+                }
+            },
+        )
+        .await;
+        let text = String::from_utf8(err).unwrap();
+        assert!(result.is_err(), "{command}: {text}");
+        assert!(text.contains("Account 1: "), "{command}: {text}");
+        assert!(
+            text.contains(&format!("Account 2: {failure}")),
+            "{command}: {text}"
+        );
+
+        let mut err = Vec::new();
+        let result = turns(
+            &[1],
+            &mut err,
+            async |_: usize, _: &mut dyn std::io::Write| -> HandlerResult<Turn> {
+                Err(Failure::failed(failure))
+            },
+        )
+        .await;
+        assert!(result.is_err(), "{command}");
+    }
+}
+
+/// A flood wait stops the remaining accounts even when the shutdown after it
+/// failed, and the failed shutdown is still reported.
+#[test]
+fn a_flood_stops_the_accounts_even_when_shutdown_fails() {
+    let mut err = Vec::new();
+    let turn = settle(1, &mut err, false, Ok(true), true);
+    assert!(matches!(turn, Ok(Turn::Stop)));
+    let text = String::from_utf8(err).unwrap();
+    assert!(
+        text.contains("Account 1: Account shutdown failed."),
+        "{text}"
+    );
+    let mut err = Vec::new();
+    assert!(matches!(
+        settle(1, &mut err, false, Ok(true), false),
+        Err(Failure::Failed(_))
+    ));
 }

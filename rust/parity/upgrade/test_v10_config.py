@@ -403,10 +403,11 @@ class RoleDifferences(Case):
             for value in ("1", "yes", "on", " TRUE "):
                 result = self.config(["check"], dict(base, **{name: value}), role=role)
                 self.assertEqual(result.code, 1, f"{name}={value!r}: {result.text}")
-                self.assertIn(f"{name} was false in 9.x but would become true", result.out)
+                shown = value if value == value.strip() else f'"{value}"'
+                self.assertIn(f"{name}={shown}: 9.x read this value as false; set true or false explicitly.", result.out)
             for value in ("true", "TRUE", "false", "0", "no", ""):
                 result = self.config(["check"], dict(base, **{name: value}), role=role)
-                self.assertNotIn("was false in 9.x", result.out, f"{name}={value!r}")
+                self.assertNotIn("9.x read this value as false", result.out, f"{name}={value!r}")
 
     def test_secure_cookies_keeps_three_states(self):
         for value in ("true", "false", "0", "auto", ""):
@@ -416,10 +417,15 @@ class RoleDifferences(Case):
     def test_viewer_cross_checks(self):
         result = self.config(["check"], self.viewer_env(VIEWER_USERNAME="synthetic"), role="viewer")
         self.assertIn("Set VIEWER_PASSWORD with VIEWER_USERNAME.", result.out)
+        # As in 9.x, an incomplete OIDC setup leaves single sign-on off and
+        # password login on, so it is a warning, not an error.
         result = self.config(["check"], self.viewer_env(OIDC_ISSUER="https://id.invalid"), role="viewer")
-        self.assertEqual(result.code, 1, result.text)
-        for name in ("OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "OIDC_REDIRECT_URI"):
-            self.assertIn(f"Set {name} to complete the OIDC configuration.", result.out)
+        self.assertEqual(result.code, 0, result.text)
+        self.assertIn(
+            "OIDC_* is set but incomplete, single sign-on is OFF; "
+            "missing: OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_REDIRECT_URI",
+            result.text,
+        )
         (self.root / "data" / "session").mkdir()
         result = self.config(["check"], self.viewer_env(), role="viewer")
         self.assertIn("The viewer can see a session directory.", result.out)
@@ -652,7 +658,9 @@ class BackupOnlyIsolation(Case):
         self.assertEqual(migrate.code, 0, migrate.text)
         _, telegram = migrate_sections(migrate.out)
         self.assertIn("# (nothing to set)", telegram)
-        self.assertNotIn("TELEGRAM_", migrate.out)
+        # The fixed telegram.env usage note names the TELEGRAM_* pattern; no
+        # line may set or ask for a TELEGRAM_ setting.
+        self.assertIsNone(re.search(r"^#? ?TELEGRAM_\w*=", migrate.out, re.M), migrate.out)
 
     def test_backup_never_reads_viewer_inputs(self):
         fifo = self.root / "data" / "fifo"
@@ -870,10 +878,17 @@ class Precedence(Case):
 
     @unittest.skipIf(IN_CONTAINER, "container mode is forced here")
     def test_native_warning_without_any_file(self):
-        result = self.config(["check"], self.backup_env(), container=False)
-        self.assertIn("No local .env found", result.out)
-        quiet = self.config(["check"], self.backup_env())
-        self.assertNotIn("No local .env found", quiet.out)
+        hint = "No local .env found"
+        # An environment that already configures v10 needs no file.
+        native = self.config(["check", "--strict"], self.backup_env(), container=False)
+        self.assertEqual(native.code, 0, native.text)
+        self.assertNotIn(hint, native.out)
+        # No settings at all, or a 9.x name, looks like an upgrade in progress.
+        for env in (dict(PATH="/usr/bin:/bin", HOME=self.base["HOME"]), self.backup_env(INCLUDE_CHAT_IDS="1")):
+            result = self.config(["check"], env, container=False)
+            self.assertIn(hint, result.out, sorted(env))
+        quiet = self.config(["check"], self.backup_env(INCLUDE_CHAT_IDS="1"))
+        self.assertNotIn(hint, quiet.out)
 
     @unittest.skipIf(IN_CONTAINER, "container mode is forced here")
     def test_native_upgrade_names_the_skipped_checkout(self):
@@ -1126,7 +1141,8 @@ class LegacyCommands(Case):
     def script(self, name):
         path = Path(ENTRYPOINTS) / name
         if not path.is_file():
-            self.skipTest(f"{path} not found")
+            # A wrong TA_UPGRADE_ENTRYPOINTS must not pass as skipped tests.
+            self.fail(f"{path} not found; TA_UPGRADE_ENTRYPOINTS must name the directory with {name}")
         return path
 
     def entry(self, script, args, env, alias=None, **kwargs):

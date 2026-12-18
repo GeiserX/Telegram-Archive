@@ -17,7 +17,7 @@ pub async fn file_sha256(path: &Path) -> std::io::Result<String> {
         }
         hash.update(&buf[..n]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hex::encode(hash.finalize()))
 }
 
 #[derive(Debug, Clone, Copy)]

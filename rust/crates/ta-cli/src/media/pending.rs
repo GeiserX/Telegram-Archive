@@ -66,13 +66,38 @@ type Fields = (
     Option<String>,
     Option<String>,
     Option<String>,
+    // The stored message, when there is one, and its forum topic.
+    Option<i64>,
+    Option<i64>,
 );
 
 fn filtered(cfg: &MediaConfig, kind: &str, mime: Option<&str>, name: Option<&str>) -> bool {
     !cfg.should_download_media_type(Some(kind))
-        || (kind == "document"
-            && (mime.is_some() || name.is_some())
-            && !cfg.document_mime_allowed(mime, name))
+        || (kind == "document" && !document_kept(cfg, mime, name))
+}
+
+/// 9.x's SQL mirror of the document filter (`_document_mime_condition`). It is
+/// never stricter than the predicate: a row it keeps stays pending, and the
+/// drain decides from the live message. A MIME type with `;parameters` matches
+/// on its prefix, and a name matches on its ending, so `.pdf` alone is kept.
+fn document_kept(cfg: &MediaConfig, mime: Option<&str>, name: Option<&str>) -> bool {
+    let types = &cfg.download_document_mime_types;
+    if types.is_empty() || (mime.is_none() && name.is_none()) {
+        return true;
+    }
+    // SQLite's LOWER and LIKE fold ASCII letters only, so U+212A KELVIN SIGN
+    // never matches `k` there. Fold the same way on both sides.
+    let mime = mime.unwrap_or_default().to_ascii_lowercase();
+    let name = name.unwrap_or_default().to_ascii_lowercase();
+    types.contains(&mime)
+        || types.iter().any(|t| {
+            mime.strip_prefix(t.to_ascii_lowercase().as_str())
+                .is_some_and(|rest| rest.contains(';'))
+        })
+        || cfg
+            .download_document_mime_extensions
+            .iter()
+            .any(|extension| name.ends_with(extension.to_ascii_lowercase().as_str()))
 }
 
 impl Pass<'_> {
@@ -83,11 +108,16 @@ impl Pass<'_> {
         let mut cursor = String::new();
         let cfg = &self.cfg.media;
         loop {
-            let page: Vec<Fields> = rows!(self.db, fetch_all,
-                "SELECT id,chat_id,message_id,type,downloaded,download_attempts,skip_reason,
-                 mime_type,file_name,file_size,telegram_file_id,file_path,content_hash FROM media
-                 WHERE account_id=$1 AND id>$2 AND type IS NOT NULL
-                 AND (downloaded=0 OR skip_reason IN ('oversize','filtered')) ORDER BY id LIMIT 512",
+            let page: Vec<Fields> =
+                rows!(self.db, fetch_all,
+                "SELECT md.id,md.chat_id,md.message_id,md.type,md.downloaded,md.download_attempts,
+                 md.skip_reason,md.mime_type,md.file_name,md.file_size,md.telegram_file_id,
+                 md.file_path,md.content_hash,ms.id,ms.reply_to_top_id FROM media md
+                 LEFT JOIN messages ms ON ms.account_id=md.account_id AND ms.chat_id=md.chat_id
+                 AND ms.id=md.message_id
+                 WHERE md.account_id=$1 AND md.id>$2 AND md.type IS NOT NULL
+                 AND (md.downloaded=0 OR md.skip_reason IN ('oversize','filtered'))
+                 ORDER BY md.id LIMIT 512",
                 self.account, &cursor)?;
             let Some(last) = page.last() else { break };
             cursor.clone_from(&last.0);
@@ -105,6 +135,8 @@ impl Pass<'_> {
                 file,
                 path,
                 hash,
+                stored,
+                topic,
             ) in page
             {
                 if ta_messages::METADATA_ONLY_MEDIA_TYPES.contains(&kind.as_str()) {
@@ -141,6 +173,15 @@ impl Pass<'_> {
                 }
                 if i64::from(attempts) >= cfg.max_media_download_attempts {
                     report.capped += 1;
+                    continue;
+                }
+                // A topic SKIP_TOPIC_IDS skips, known from the stored message:
+                // the row must not take a place an eligible row needs.
+                // `process` still checks the live message.
+                if let (Some(chat), Some(_)) = (chat, stored)
+                    && self.cfg.should_skip_topic(chat, topic)
+                {
+                    report.skipped += 1;
                     continue;
                 }
                 let (Some(chat), Some(message)) = (
@@ -445,7 +486,7 @@ impl Pass<'_> {
                 for salted in [false, true] {
                     if salted { payload["entities"] = json!(spans); }
                     payload.sort_all_objects();
-                    let hash = format!("{:x}", Sha256::digest(payload.to_string()));
+                    let hash = hex::encode(Sha256::digest(payload.to_string()));
                     let inserted = sqlx::query(
                         "INSERT INTO message_versions(account_id,chat_id,message_id,text,date,change_hash,
                          source,entities,rich_message) VALUES($1,$2,$3,$4,$5,$6,'backup',$7,$8)
@@ -461,13 +502,24 @@ impl Pass<'_> {
                         break;
                     }
                 }
-                // A partial rich tree must never erase the archived caption.
-                let caption = if m.rich_message.is_some() && m.message.is_empty() {
-                    text.as_deref()
-                } else {
-                    data["entities"] = entities(m);
-                    data.as_object_mut().unwrap().remove("rich_message");
-                    Some(m.message.as_str())
+                // A partial rich tree must never erase the archived caption. A
+                // complete one is the caption, as 9.14.2's _apply_edit takes it.
+                let rendered;
+                let caption = match &m.rich_message {
+                    Some(tree @ e::RichMessage::Message(r)) if m.message.is_empty() && !r.part => {
+                        let tree = ta_capture::rich_message(tree);
+                        let (whole, spans) = ta_messages::render_rich_message(&tree);
+                        data["entities"] = spans.into();
+                        data["rich_message"] = tree;
+                        rendered = whole;
+                        Some(rendered.as_str())
+                    }
+                    Some(_) if m.message.is_empty() => text.as_deref(),
+                    _ => {
+                        data["entities"] = entities(m);
+                        data.as_object_mut().unwrap().remove("rich_message");
+                        Some(m.message.as_str())
+                    }
                 };
                 sqlx::query("UPDATE messages SET text=$4,edit_date=$5,edit_hide=$6,raw_data=$7
                              WHERE account_id=$1 AND chat_id=$2 AND id=$3")
@@ -809,9 +861,10 @@ impl Pass<'_> {
                 .push(row);
         }
         if report.capped != 0 {
-            eprintln!(
+            ta_say::err!(
                 "{} media file(s) reached MEDIA_MAX_DOWNLOAD_ATTEMPTS ({}).",
-                report.capped, self.cfg.media.max_media_download_attempts
+                report.capped,
+                self.cfg.media.max_media_download_attempts
             );
         }
         if chats.is_empty() {
@@ -892,15 +945,20 @@ pub(super) async fn run(
     };
     let r = pass.drain(&reader, index).await?;
     if r.oversize + r.filtered + r.cleared > 0 {
-        eprintln!(
+        ta_say::err!(
             "Media skip reasons changed: {} oversize, {} filtered, {} cleared.",
-            r.oversize, r.filtered, r.cleared
+            r.oversize,
+            r.filtered,
+            r.cleared
         );
     }
     if r.downloaded + r.failed + r.skipped > 0 || r.twins > 0 {
-        eprintln!(
+        ta_say::err!(
             "Pending media retry: {} downloaded, {} skipped, {} failed, {} duplicate row(s) removed.",
-            r.downloaded, r.skipped, r.failed, r.twins
+            r.downloaded,
+            r.skipped,
+            r.failed,
+            r.twins
         );
     }
     Ok(r.downloaded)
