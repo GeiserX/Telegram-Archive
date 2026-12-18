@@ -149,6 +149,9 @@ struct Fake {
     short: usize,
     /// This many first saves never finish.
     slow: usize,
+    /// Every save reports the declared size but leaves one byte less on
+    /// disk.
+    truncated: bool,
     /// The first save publishes these bytes and then never finishes, as a
     /// timeout during its directory sync. Later saves find the file there.
     late: Option<&'static [u8]>,
@@ -341,6 +344,10 @@ impl Source for Fake {
         }
         if attempt <= self.short {
             return Err(RpcError::Short);
+        }
+        if self.truncated {
+            tokio::fs::write(path, b"ab").await?;
+            return Ok(FileOutcome::Saved { bytes: 3 });
         }
         tokio::fs::write(path, b"abc").await?;
         Ok(FileOutcome::Saved { bytes: 3 })
@@ -610,6 +617,63 @@ async fn the_attempt_count_comes_from_media_refresh_max_attempts() {
         assert_eq!(*source.saves.lock().unwrap(), saves, "{value:?}");
         assert!(!path.exists());
     }
+}
+
+// 9.x tries a file in one loop of MEDIA_REFRESH_MAX_ATTEMPTS. Each attempt
+// removes the old temporary file, checks the new one with
+// check_complete_download, and retries a short file within the same budget,
+// raising it on the last attempt (telegram_backup.py:4964-4985). This sweep
+// runs the production client, whose writer adds no attempts of its own, so a
+// file short on disk is asked for exactly N times in total, never N times 3.
+#[tokio::test]
+async fn a_file_short_on_disk_uses_the_media_refresh_attempts() {
+    for (value, saves) in [(Some("2"), 2), (Some("5"), 5), (None, 3)] {
+        let temp = tempfile::tempdir().unwrap();
+        let config = Config::from_map([("BACKUP_PATH", temp.path().to_str().unwrap())]).unwrap();
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.migrate().await.unwrap();
+        let Database::Sqlite(pool) = &db else {
+            unreachable!()
+        };
+        let archive = Archive::open(db.clone(), config.media_path.clone(), OWNER, 1, "A")
+            .await
+            .unwrap();
+        let mut row = raw(4);
+        row.media = Some(media(12));
+        let source = Fake {
+            truncated: true,
+            policy: Some(policy("MEDIA_REFRESH_MAX_ATTEMPTS", value)),
+            ..scripted(vec![row.into()])
+        };
+        let mut c = client(source, &db, archive.account_id(), &config);
+        c.run(&archive).await.unwrap();
+        assert_eq!(*c.source.saves.lock().unwrap(), saves, "{value:?}");
+        let downloaded: i32 = sqlx::query_scalar("SELECT downloaded FROM media")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(downloaded, 0, "{value:?}");
+    }
+}
+
+// A file short on disk is never kept, and the next attempt starts clean.
+#[tokio::test]
+async fn a_file_short_on_disk_on_every_attempt_is_not_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let source = Fake {
+        truncated: true,
+        policy: Some(policy("MEDIA_REFRESH_MAX_ATTEMPTS", Some("2"))),
+        ..Default::default()
+    };
+    assert!(matches!(
+        transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await,
+        Err(RpcError::Short)
+    ));
+    assert_eq!(*source.saves.lock().unwrap(), 2);
+    assert!(!path.exists());
 }
 
 #[tokio::test(start_paused = true)]

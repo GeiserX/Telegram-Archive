@@ -185,6 +185,13 @@ pub trait Client {
     fn shared_dialog(&self, _peer: i64) -> Option<SharedDialog<'_>> {
         None
     }
+    /// How many times a history sweep asks for a file that came back
+    /// short. 9.x tries a file in one loop of MEDIA_REFRESH_MAX_ATTEMPTS, 3
+    /// by default (telegram_backup.py:4964-4966). A client whose transport
+    /// runs that loop itself returns 1, so the setting is the whole budget.
+    fn download_tries(&self) -> usize {
+        media::HISTORY_TRIES
+    }
     /// Required for forums. Start a fresh listing on each call. The transport owns pagination.
     fn topics(&mut self, _peer: i64) -> impl Future<Output = Result<Vec<ForumTopic>>> + Send {
         std::future::ready(Err(Error::Invalid))
@@ -475,9 +482,8 @@ impl Archive {
                     tx.commit().await?;
                     senders.insert(message.sender.id, message.sender.clone());
                 }
-                item.download = self
-                    .document(client, chat, &item, media::HISTORY_TRIES)
-                    .await?;
+                let tries = client.download_tries();
+                item.download = self.document(client, chat, &item, tries).await?;
                 batch.push(item);
                 if batch.len() == batch_size {
                     self.checkpoint(chat, &batch, client.history_cursor_limit(), now)
@@ -579,9 +585,8 @@ impl Archive {
     ) -> Result<Prepared> {
         let observed_at = client.history_observed_at();
         let mut item = Prepared::observe(self.account, chat, client, message, observed_at)?;
-        item.download = self
-            .document(client, chat, &item, media::HISTORY_TRIES)
-            .await?;
+        let tries = client.download_tries();
+        item.download = self.document(client, chat, &item, tries).await?;
         Ok(item)
     }
 
