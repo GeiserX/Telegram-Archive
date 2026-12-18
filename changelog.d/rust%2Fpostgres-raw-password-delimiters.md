@@ -1,0 +1,3 @@
+- A PostgreSQL password that holds a raw `?`, `#` or `/` connects as it did in 9.x. The password runs from the first `:` to the first `@` after it.
+- A PostgreSQL URL whose port is followed by a `?` and whose query holds an `@` is refused as ambiguous. Percent-encode the password: `?` as `%3F` and `@` as `%40`.
+- A PostgreSQL URL whose user name holds a raw `?` before the `@` is refused as ambiguous. Percent-encode the user name: `?` as `%3F`.

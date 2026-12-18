@@ -65,6 +65,10 @@ pub enum Error {
     #[error("invalid archive database URL")]
     InvalidUrl,
     #[error(
+        "ambiguous archive database URL: it reads both as a host with a query and as a login on another host. Percent-encode the user name and password: ? as %3F and @ as %40"
+    )]
+    AmbiguousUrl,
+    #[error(
         "unsupported or conflicting ssl setting in the archive database URL: use one of disable, allow, prefer, require, verify-ca or verify-full"
     )]
     InvalidSsl,
