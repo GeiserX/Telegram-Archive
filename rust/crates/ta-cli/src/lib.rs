@@ -225,11 +225,11 @@ fn heartbeat(env: &Environment) -> &str {
 fn check_health(env: &Environment, args: &[OsString]) -> u8 {
     if matches!(args, [opt] if opt == "-h" || opt == "--help") {
         return ta_say::status(ta_say::out!(
-            "usage: telegram-archive check-health\nCheck the scheduler heartbeat file."
+            "usage: archive-tg check-health\nCheck the scheduler heartbeat file."
         ));
     }
     if !args.is_empty() {
-        ta_say::err!("usage: telegram-archive check-health");
+        ta_say::err!("usage: archive-tg check-health");
         return 2;
     }
     let Some(age) = env
@@ -286,7 +286,7 @@ pub async fn run(mut env: Environment, mut args: Vec<OsString>) -> ExitCode {
     }
     let entry = entry_point();
     let code = ta_command::run(
-        entry.as_deref().unwrap_or("telegram-archive"),
+        entry.as_deref().unwrap_or("archive-tg"),
         args,
         &mut env,
         &mut Commands,

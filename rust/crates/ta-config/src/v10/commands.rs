@@ -253,7 +253,7 @@ fn check(report: &Report, strict: bool, for9: bool) -> Output {
         let for9 = if for9 { " --for 9" } else { "" };
         let _ = writeln!(
             out,
-            "Fix each setting above where it is set, run `telegram-archive {viewer}config check{strict}{for9}` again with the same `--env-file PATH` if you gave one, then `docker compose up -d`."
+            "Fix each setting above where it is set, run `archive-tg {viewer}config check{strict}{for9}` again with the same `--env-file PATH` if you gave one, then `docker compose up -d`."
         );
     }
     Output {
@@ -1040,7 +1040,7 @@ mod tests {
         viewer.warnings.push("a warning".into());
         let (_, out, _) = call(&viewer, &["check", "--strict"]);
         assert!(
-            out.contains("run `telegram-archive viewer config check --strict` again"),
+            out.contains("run `archive-tg viewer config check --strict` again"),
             "{out}"
         );
         let mut backup = report(Role::Backup, &[]);
@@ -1048,13 +1048,13 @@ mod tests {
         let (code, out, _) = call(&backup, &["check", "--for", "9", "--strict"]);
         assert_eq!(code, EXIT_INVALID);
         assert!(
-            out.contains("run `telegram-archive config check --strict --for 9` again"),
+            out.contains("run `archive-tg config check --strict --for 9` again"),
             "{out}"
         );
         backup.errors.push("an error".into());
         let (_, out, _) = call(&backup, &["check"]);
         assert!(
-            out.contains("run `telegram-archive config check` again"),
+            out.contains("run `archive-tg config check` again"),
             "{out}"
         );
         // The hint cannot know the selected file, so it names the option.

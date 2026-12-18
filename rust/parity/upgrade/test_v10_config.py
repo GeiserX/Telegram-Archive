@@ -62,8 +62,8 @@ STRICT_BOOLEANS = ["ALLOW_ANONYMOUS_VIEWER", "TRUST_PROXY_HEADERS", "DB_ECHO"]
 
 MISMATCH = "Viewer and backup database locations or revisions differ."
 UNVERIFIED = "The backup database location could not be verified."
-LEGACY_PYTHON = "Running the legacy Python command as telegram-archive."
-LEGACY_UVICORN = "Running the legacy Uvicorn command as telegram-archive viewer."
+LEGACY_PYTHON = "Running the legacy Python command as archive-tg."
+LEGACY_UVICORN = "Running the legacy Uvicorn command as archive-tg viewer."
 
 _binary_dir = None
 _binary = None
@@ -252,7 +252,7 @@ class CommandSurface(Case):
     def test_version_and_docs_need_no_settings(self):
         result = self.run_cli(["--version"], {"PATH": "/usr/bin:/bin"})
         self.assertEqual(result.code, 0, result.err)
-        self.assertTrue(result.out.startswith("telegram-archive "))
+        self.assertTrue(result.out.startswith("Archive-TG "))
         clean = self.run_cli(["config", "docs"], self.base)
         broken = self.run_cli(["config", "docs"], dict(self.base, BATCH_SIZE="broken", CHAT_IDS="abc"))
         self.assertEqual(clean.code, 0, clean.err)
@@ -294,7 +294,7 @@ class CommandSurface(Case):
         for args in (["--help"], ["check", "--help"], ["help"]):
             result = self.config(args, self.backup_env())
             self.assertEqual(result.code, 0, f"{args}: {result.text}")
-            self.assertIn("usage: telegram-archive config", result.out)
+            self.assertIn("usage: archive-tg config", result.out)
 
 
 class CheckExitCodes(Case):
@@ -1181,8 +1181,8 @@ class LegacyCommands(Case):
         # DB_ECHO=1 stays in the database-only settings, so migrate stops before opening the database.
         invalid = self.backup_env(DB_ECHO="1")
         for argv, notice in (
-            (["alembic", "upgrade", "head"], "Running the legacy Alembic command as telegram-archive migrate."),
-            (["alembic", "current"], "telegram-archive migrate --status"),
+            (["alembic", "upgrade", "head"], "Running the legacy Alembic command as archive-tg migrate."),
+            (["alembic", "current"], "archive-tg migrate --status"),
         ):
             with self.subTest(argv=argv):
                 result = self.entry("start-archive.sh", argv, invalid)
@@ -1211,7 +1211,7 @@ class LegacyCommands(Case):
 
     def test_legacy_health_check(self):
         result = self.entry("start-archive.sh", ["python3", "/app/scripts/healthcheck_backup.py"], self.backup_env())
-        self.assertIn("Running the legacy health check as telegram-archive check-health.", result.err)
+        self.assertIn("Running the legacy health check as archive-tg check-health.", result.err)
         self.assertIn(result.code, (0, 1), result.text)
 
     def test_unknown_forms_exit_two(self):
@@ -1250,7 +1250,7 @@ class LegacyCommands(Case):
                 self.assertIn("ALLOW_ANONYMOUS_VIEWER", result.err)
                 self.assertNotIn("198.51.100.7", result.err)
         version = self.entry("start-viewer.sh", ["--version"], self.viewer_env())
-        self.assertTrue(version.out.startswith("telegram-archive "), version.text)
+        self.assertTrue(version.out.startswith("Archive-TG "), version.text)
 
 
 if __name__ == "__main__":
