@@ -321,6 +321,53 @@ async fn live_mime_and_size_are_saved_without_spending_attempts_and_relaxation_r
     assert_eq!((r.cleared, r.downloaded), (1, 1));
 }
 
+fn rich(text: &str, part: bool) -> e::RichMessage {
+    t::RichMessage {
+        rtl: false,
+        part,
+        photos: vec![],
+        documents: vec![],
+        blocks: vec![
+            t::PageBlockParagraph {
+                text: t::TextPlain { text: text.into() }.into(),
+            }
+            .into(),
+        ],
+    }
+    .into()
+}
+
+/// As 9.14.2's _apply_edit: a replacement whose rich caption is complete
+/// takes that caption, even with empty wire text. A partial tree still keeps
+/// the archived caption.
+#[tokio::test]
+async fn a_replacement_with_a_complete_rich_caption_takes_it() {
+    for (part, caption) in [(false, "next caption"), (true, "prior")] {
+        let (dir, db) = fixture().await;
+        pending(&db).await;
+        sql(
+            &db,
+            "UPDATE messages SET text='prior',raw_data='{}' WHERE account_id=1 AND chat_id=7;",
+        )
+        .await;
+        let cfg = config(&dir);
+        let mut m = document(42, 3);
+        m.edit_date = Some(120);
+        m.message = String::new();
+        m.rich_message = Some(rich("next caption", part));
+        let p = pass(&db, &cfg);
+        let _ = p.drain(&Fake(m, Action::Stop), 1).await;
+        let (text, raw): (String, String) = rows!(
+            &db,
+            fetch_one,
+            "SELECT text,raw_data FROM messages WHERE account_id=1 AND chat_id=7 AND id=1"
+        )
+        .unwrap();
+        assert_eq!(text, caption, "part={part}");
+        assert_eq!(raw.contains("rich_message"), !part, "part={part}: {raw}");
+    }
+}
+
 #[tokio::test]
 async fn cancelled_replacement_is_durable_and_restart_does_not_version_twice() {
     let (dir, db) = fixture().await;

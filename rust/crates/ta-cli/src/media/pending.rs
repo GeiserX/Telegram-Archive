@@ -502,13 +502,24 @@ impl Pass<'_> {
                         break;
                     }
                 }
-                // A partial rich tree must never erase the archived caption.
-                let caption = if m.rich_message.is_some() && m.message.is_empty() {
-                    text.as_deref()
-                } else {
-                    data["entities"] = entities(m);
-                    data.as_object_mut().unwrap().remove("rich_message");
-                    Some(m.message.as_str())
+                // A partial rich tree must never erase the archived caption. A
+                // complete one is the caption, as 9.14.2's _apply_edit takes it.
+                let rendered;
+                let caption = match &m.rich_message {
+                    Some(tree @ e::RichMessage::Message(r)) if m.message.is_empty() && !r.part => {
+                        let tree = ta_capture::rich_message(tree);
+                        let (whole, spans) = ta_messages::render_rich_message(&tree);
+                        data["entities"] = spans.into();
+                        data["rich_message"] = tree;
+                        rendered = whole;
+                        Some(rendered.as_str())
+                    }
+                    Some(_) if m.message.is_empty() => text.as_deref(),
+                    _ => {
+                        data["entities"] = entities(m);
+                        data.as_object_mut().unwrap().remove("rich_message");
+                        Some(m.message.as_str())
+                    }
                 };
                 sqlx::query("UPDATE messages SET text=$4,edit_date=$5,edit_hide=$6,raw_data=$7
                              WHERE account_id=$1 AND chat_id=$2 AND id=$3")
