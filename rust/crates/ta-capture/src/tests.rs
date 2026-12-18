@@ -157,6 +157,8 @@ struct Fake {
     late: Option<&'static [u8]>,
     /// The refresh fails with this error.
     refresh_error: Option<fn() -> RpcError>,
+    /// The refresh answers with an empty message.
+    refresh_empty: bool,
     policy: Option<RefreshPolicy>,
     /// The followed lookup of this peer fails: with a flood when `flood` is
     /// set, otherwise with a lost connection.
@@ -362,6 +364,9 @@ impl Source for Fake {
         }
         if let Some(error) = self.refresh_errors.lock().unwrap().pop() {
             return Err(error);
+        }
+        if self.refresh_empty {
+            return Ok(t::MessageEmpty { id, peer_id: None }.into());
         }
         let mut m = raw(id);
         m.media = Some(media(self.refresh.unwrap()));
@@ -676,6 +681,73 @@ async fn a_file_short_on_disk_on_every_attempt_is_not_kept() {
     assert!(!path.exists());
 }
 
+// When the refresh finds no message, 9.x keeps the message it has and tries
+// the file again within MEDIA_REFRESH_MAX_ATTEMPTS: `_refresh_message_for_media`
+// returns None (telegram_backup.py:4916-4917), and the loop logs "retrying
+// anyway" (:5004-5018).
+#[tokio::test]
+async fn a_refresh_that_finds_no_message_tries_the_file_again() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    for empty in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let source = Fake {
+            expired: 1,
+            refresh_empty: empty,
+            // No message found: the lookup has nothing present.
+            refresh_errors: Mutex::new(if empty {
+                vec![]
+            } else {
+                vec![RpcError::RefreshFile]
+            }),
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await,
+                Ok(())
+            ),
+            "{empty}"
+        );
+        assert_eq!(
+            (
+                *source.saves.lock().unwrap(),
+                *source.refreshes.lock().unwrap()
+            ),
+            (2, 1),
+            "{empty}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+    }
+}
+
+// A message that never comes back uses the attempts and no more.
+#[tokio::test]
+async fn a_refresh_that_never_finds_the_message_stops_after_the_attempts() {
+    let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
+    let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    let source = Fake {
+        expired: usize::MAX,
+        refresh_empty: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await,
+        Err(RpcError::RefreshFile)
+    ));
+    assert_eq!(
+        (
+            *source.saves.lock().unwrap(),
+            *source.refreshes.lock().unwrap()
+        ),
+        (3, 2)
+    );
+    assert!(!path.exists());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_stalled_refresh_stops_at_its_deadline_and_the_file_is_tried_again() {
     let dir = tempfile::tempdir().unwrap();
@@ -741,12 +813,13 @@ async fn a_failed_refresh_counts_and_tries_the_file_again_only_when_transient() 
     // Any other refresh error ends the transfer. A protocol failure is not
     // in 9.x's list either: Telethon raises it as TypeNotFoundError,
     // InvalidBufferError or SecurityError, which the refresh lets through.
-    let passed: [fn() -> RpcError; 7] = [
+    // A refresh that finds no message (RefreshFile) is not here: it tries the
+    // file again, see a_refresh_that_finds_no_message_tries_the_file_again.
+    let passed: [fn() -> RpcError; 6] = [
         || RpcError::Protocol,
         || RpcError::Unauthorized,
         || RpcError::CodeExpired,
         || RpcError::Stopped,
-        || RpcError::RefreshFile,
         || RpcError::Store,
         || RpcError::Reply("message"),
     ];
@@ -996,12 +1069,11 @@ async fn a_transient_refresh_failure_tries_the_file_again() {
     assert!(!path.exists());
 }
 
-// A message deleted on Telegram ends the transfer at its first refresh. 9.x
-// tries the old reference again until its attempts run out
-// (telegram_backup.py:4916-4918, :5004-5018). Both leave the file not
-// downloaded.
+// A message deleted on Telegram tries the old reference again until the
+// attempts run out, as 9.x does (telegram_backup.py:4916-4917, :5004-5018),
+// and leaves the file not downloaded.
 #[tokio::test]
-async fn a_deleted_message_ends_the_transfer_at_its_refresh() {
+async fn a_deleted_message_uses_the_attempts_before_the_transfer_ends() {
     let config = Config::from_map([("DOWNLOAD_MEDIA_TYPES", "document")]).unwrap();
     let (_, file) = mapping::attachment(Some(&media(12)), &config.media).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -1015,7 +1087,13 @@ async fn a_deleted_message_ends_the_transfer_at_its_refresh() {
         transport::transfer(&source, peer(), 4, &file, &path, &config.media, None).await,
         Err(RpcError::RefreshFile)
     ));
-    assert_eq!(*source.saves.lock().unwrap(), 1);
+    assert_eq!(
+        (
+            *source.saves.lock().unwrap(),
+            *source.refreshes.lock().unwrap()
+        ),
+        (3, 2)
+    );
     assert!(!path.exists());
 }
 

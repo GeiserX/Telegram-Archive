@@ -359,13 +359,19 @@ pub(crate) async fn transfer(
                 else {
                     continue;
                 };
+                // A refresh that finds no message keeps the current reference
+                // too: 9.x's refresh returns None and the file is tried again
+                // (telegram_backup.py:4916-4917 and :5004-5018).
                 let fresh = match fresh {
                     Ok(fresh) => fresh,
+                    Err(Error::RefreshFile) => continue,
                     Err(e) if passing(&e) => continue,
                     Err(e) => return Err(e),
                 };
-                let e::Message::Message(m) = fresh else {
-                    return Err(Error::RefreshFile);
+                let m = match fresh {
+                    e::Message::Message(m) => m,
+                    e::Message::Empty(_) => continue,
+                    e::Message::Service(_) => return Err(Error::RefreshFile),
                 };
                 if m.id != id || PeerId::from(&m.peer_id) != peer.id {
                     return Err(Error::RefreshFile);
