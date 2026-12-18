@@ -593,8 +593,13 @@ class EndToEndTest(unittest.TestCase):
             )
             wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
             # A full example can legitimately fail config validation on both
-            # sides, in which case there is no batch_size to perturb.
-            recipe = "md:docs/configuration/choosing-chats.md#L96#base"
+            # sides, in which case there is no batch_size to perturb. The
+            # first chat-selection recipe validates; find it by name, not by
+            # line, so a docs edit above it cannot break this test.
+            universe = m.load_universe(CHECKOUT, set())
+            cases = m.build_cases(universe, m.extract(universe, CHECKOUT), ("environ",))
+            prefix = "md:docs/configuration/choosing-chats.md#"
+            recipe = next(c.name for c in cases if c.name.startswith(prefix) and c.name.endswith("#base"))
             code, out = self.main(wrapper, recipe)
         self.assertEqual(code, 1, out)
         self.assertIn(f"DIFF {recipe} batch_size", out)
