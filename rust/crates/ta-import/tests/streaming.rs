@@ -544,7 +544,7 @@ fn fingerprint_hashes_the_whole_file_and_rewinds() {
     let mut file = fs::File::open(&path).unwrap();
     assert_eq!(
         fingerprint(&mut file).unwrap(),
-        "3:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
     assert_eq!(file.stream_position().unwrap(), 0);
     let mut bytes = vec![0; 1024 * 1024 + 1];

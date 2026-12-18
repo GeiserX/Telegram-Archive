@@ -251,52 +251,6 @@ pub(crate) fn session_location(env: &Env) -> Result<(PathBuf, String)> {
     Ok((dir, name.to_owned()))
 }
 
-/// Join a session name to its folder as Python's `os.path.join` does. On
-/// Windows, `Path::join` replaces the folder with a drive-relative name such
-/// as `C:work`, while Python keeps a folder on the same drive.
-pub(crate) fn session_join(dir: &Path, name: &str) -> PathBuf {
-    if cfg!(windows)
-        && let Some(joined) = dir.to_str().and_then(|dir| join_same_drive(dir, name))
-    {
-        return PathBuf::from(joined);
-    }
-    dir.join(name)
-}
-
-/// `ntpath.join(dir, name)` when `name` is relative to the drive of `dir`.
-/// Returns `None` for every other case, where `Path::join` already agrees.
-/// Pure string logic, so it is tested on every platform.
-pub(crate) fn join_same_drive(dir: &str, name: &str) -> Option<String> {
-    fn drive(path: &str) -> Option<&str> {
-        let bytes = path.as_bytes();
-        (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':').then(|| &path[..2])
-    }
-    let name_drive = drive(name)?;
-    let rest = &name[2..];
-    if rest.starts_with(['\\', '/']) || !drive(dir)?.eq_ignore_ascii_case(name_drive) {
-        return None;
-    }
-    // Python keeps the drive letter as the name writes it.
-    let mut joined = format!("{name_drive}{}", &dir[2..]);
-    if joined.len() > 2 && !joined.ends_with(['\\', '/']) {
-        joined.push('\\');
-    }
-    joined.push_str(rest);
-    Some(joined)
-}
-
-pub(crate) const LOCK_NAME: &str = "must not name the session lock file .tg-archive.lock";
-
-// The process lock is `.tg-archive.lock` in the session folder. The store of
-// `x` and of `x.session` is `x`, so either spelling would put the store on
-// the lock file. Compare without case for case-insensitive file systems.
-pub(crate) fn names_lock_file(name: &str) -> bool {
-    let last = name.rsplit(std::path::is_separator).next().unwrap_or("");
-    last.strip_suffix(".session")
-        .unwrap_or(last)
-        .eq_ignore_ascii_case(".tg-archive.lock")
-}
-
 /// Resolve the archive root even for commands that run before full validation.
 pub fn backup_path(value: Option<&str>) -> Result<PathBuf> {
     absolute(value.unwrap_or("/data/backups"))

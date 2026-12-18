@@ -80,16 +80,12 @@ pub fn marker_key(account: i64) -> String {
 /// Hash every byte. The tag also keeps the value distinct from 9.x's
 /// size-and-first-MiB fingerprint.
 pub fn fingerprint(file: &mut File) -> io::Result<String> {
-    Ok(hash_export(file, io::sink())?.0)
+    hash_export(file, io::sink())
 }
 
-/// Return the full fingerprint and, for exports over 1 MiB, the Python
-/// fingerprint, which covers only the first MiB.
-fn hash_export(file: &mut File, mut stage: impl Write) -> io::Result<(String, Option<String>)> {
+fn hash_export(file: &mut File, mut stage: impl Write) -> io::Result<String> {
     file.rewind()?;
     let mut digest = Sha256::new();
-    let mut prefix = Sha256::new();
-    let mut seen = 0;
     let mut buf = [0; 16384];
     loop {
         let n = file.read(&mut buf)?;
@@ -97,20 +93,10 @@ fn hash_export(file: &mut File, mut stage: impl Write) -> io::Result<(String, Op
             break;
         }
         digest.update(&buf[..n]);
-        let take = n.min(PREFIX - seen);
-        prefix.update(&buf[..take]);
-        seen += take;
         stage.write_all(&buf[..n])?;
     }
     file.rewind()?;
-    let len = file.metadata()?.len();
-    let hash = hex::encode(digest.finalize());
-    Ok(if len <= PREFIX as u64 {
-        (format!("{len}:{hash}"), None)
-    } else {
-        let legacy = format!("{len}:{}", hex::encode(prefix.finalize()));
-        (format!("sha256:{hash}"), Some(legacy))
-    })
+    Ok(format!("sha256:{}", hex::encode(digest.finalize())))
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -598,7 +584,7 @@ pub fn import(
         // Parse exactly the bytes that granted resume, even if the source
         // is edited in place between fingerprinting and reading the marker.
         let mut staged = tempfile::tempfile()?;
-        let (fingerprint, legacy) = hash_export(&mut file, &mut staged)?;
+        let fingerprint = hash_export(&mut file, &mut staged)?;
         staged.rewind()?;
         file = staged;
         let chat_id_override = options.chat_id_override.filter(|id| *id != 0);
@@ -608,15 +594,6 @@ pub fn import(
             .metadata(&marker)?
             .and_then(|raw| serde_json::from_str::<Progress>(&raw).ok());
         let pending = current.as_ref().is_some_and(|p| !p.retry_media.is_empty());
-        // Python's marker for an export over 1 MiB hashes only the first
-        // MiB, so it cannot prove which chats the rest holds. It grants no
-        // skip or replay. Keep it intact so Python can still resume, and
-        // checkpoint this run beside it under the scoped key.
-        python_marker = legacy.is_some_and(|legacy| {
-            current
-                .as_ref()
-                .is_some_and(|p| p.fingerprint == legacy && p.retry_media.is_empty())
-        });
         if let Some(progress) = current.filter(matches) {
             progress
         } else {
@@ -628,7 +605,7 @@ pub fn import(
                 .metadata(&scoped)?
                 .and_then(|raw| serde_json::from_str::<Progress>(&raw).ok())
                 .filter(matches);
-            if pending || python_marker || saved.is_some() {
+            if pending || saved.is_some() {
                 marker = scoped;
             }
             saved.unwrap_or_else(|| Progress {
