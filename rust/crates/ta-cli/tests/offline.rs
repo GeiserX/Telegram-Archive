@@ -774,7 +774,13 @@ async fn html_import_warns_on_stderr_about_a_missing_page() {
 fn a_closed_stdout_ends_the_command_quietly() {
     use std::process::Stdio;
     let f = Fixture::new();
-    for args in [&["check-health", "--help"][..], &["migrate"][..]] {
+    f.migrate();
+    for args in [
+        &["check-health", "--help"][..],
+        &["migrate"][..],
+        &["status"][..],
+        &["status", "--json"][..],
+    ] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
         let output = f
