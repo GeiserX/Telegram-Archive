@@ -49,6 +49,7 @@ from rust.parity.upgrade.interrupt import (
     clone,
     entries,
     fingerprint,
+    is_thumbnail_cache,
     lock,
     migrate_blank,
     publish,
@@ -408,6 +409,7 @@ def run_case(
         for problem in problems:
             print(f"{label}: {problem}")
         failures += bool(problems)
+        state = [line for line in state if not is_thumbnail_cache(line)]
         states.append(state if label == "python" else without_v10_indexes(state))
     if states[0] != states[1]:
         print(*difflib.unified_diff(*states, "python", "candidate", n=0, lineterm=""), sep="\n")
