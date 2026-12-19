@@ -601,9 +601,7 @@ async fn retries_short_writes_and_reuses_shared_content() {
     assert_eq!(paths.len(), 3);
     for path in &paths {
         assert_eq!(std::fs::read(path).unwrap(), [1, 2, 3]);
-        assert!(
-            std::path::Path::new(path).starts_with(dir.path().canonicalize().unwrap().join("44"))
-        );
+        assert!(std::path::Path::new(path).starts_with(dir.path().join("44")));
         assert!(path.ends_with("__CON.txt"));
     }
     #[cfg(unix)]
@@ -3018,10 +3016,8 @@ async fn an_unproven_row_whose_file_is_gone_or_short_downloads_this_file() {
             .await
             .unwrap();
         assert_eq!(client.transfers, 1, "{name}");
-        let new = root
-            .canonicalize()
-            .unwrap()
-            .join(format!("44/{current}_scan.bin"));
+        // Recorded below the media folder as configured, as 9.x does.
+        let new = root.join("44").join(format!("{current}_scan.bin"));
         let row = legacy_state(&pool).await;
         let id = current.to_string();
         assert_eq!(
@@ -3077,7 +3073,7 @@ async fn an_unproven_link_into_a_lost_shared_folder_downloads_this_file() {
         .await
         .unwrap();
     assert_eq!(client.transfers, 1);
-    let new = root.canonicalize().unwrap().join("44/123_scan.bin");
+    let new = root.join("44").join("123_scan.bin");
     let row = legacy_state(&pool).await;
     assert_eq!(
         (row.0.as_deref(), row.5, row.6.as_deref()),
@@ -3625,4 +3621,59 @@ async fn a_failed_still_leaves_the_download_and_its_row() {
     assert_eq!(downloaded, 1);
     assert_eq!(std::fs::read(path).unwrap(), b"not a jpeg");
     assert!(stills(dir.path()).is_empty());
+}
+
+/// The stored file_path of the one downloaded row of chat 44.
+async fn recorded(pool: &sqlx::SqlitePool) -> (String, String) {
+    sqlx::query_as("SELECT file_name,file_path FROM media WHERE chat_id=44 AND downloaded=1")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+// 9.14.2 stores os.path.join(MEDIA_PATH, chat, name) with MEDIA_PATH an
+// abspath of the setting (config.py:728,1000; telegram_backup.py:5401-5406),
+// never the resolved path. On Windows that is `C:\...`, not `\\?\C:\...`
+// with long names for 8.3 ones.
+#[tokio::test]
+async fn a_download_is_recorded_below_the_media_folder_as_configured() {
+    let (_, pool, dir, a) = setup().await;
+    let mut client = Transport::new(vec![attached("note.txt", "text/plain", b"abc")]);
+    client.downloads.push_back(Ok(b"abc".to_vec()));
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let (name, path) = recorded(&pool).await;
+    assert_eq!(path, dir.path().join("44").join(&name).to_str().unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+}
+
+// A media folder below a linked folder (BACKUP_PATH=/data/backups with /data
+// a link to a disk): 9.x kept the link in every row, so a row written by
+// either version still resolves after the link moves to another disk.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_backup_folder_keeps_its_spelling_in_the_rows() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let Database::Sqlite(pool) = db.clone() else {
+        unreachable!()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let linked = dir.path().join("linked");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    let media = linked.join("media");
+    let a = Archive::open(db.clone(), media.clone(), 33, 1, "Synthetic")
+        .await
+        .unwrap();
+    let mut client = Transport::new(vec![attached("note.txt", "text/plain", b"abc")]);
+    client.downloads.push_back(Ok(b"abc".to_vec()));
+    a.sweep(&mut client, time(), 1.try_into().unwrap())
+        .await
+        .unwrap();
+    let (name, path) = recorded(&pool).await;
+    assert_eq!(path, media.join("44").join(&name).to_str().unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), b"abc");
 }

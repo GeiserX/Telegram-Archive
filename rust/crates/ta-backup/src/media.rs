@@ -417,6 +417,10 @@ impl Stage {
 
 struct Destination {
     path: PathBuf,
+    // The row's file_path: the chat path below the media folder as
+    // configured, as 9.x's os.path.join(MEDIA_PATH, chat, name). `path`
+    // is the same file below the resolved folder, for the checks.
+    stored: PathBuf,
     name: String,
     shared: PathBuf,
     expected_hash: Option<String>,
@@ -433,6 +437,7 @@ impl Destination {
         deduplicate: bool,
     ) -> Result<(Self, Option<Missing>)> {
         directory(root)?;
+        let named = std::path::absolute(root)?.join(chat.to_string());
         let root = root.canonicalize()?;
         let folder = root.join(chat.to_string());
         let shared = root.join("_shared");
@@ -479,6 +484,7 @@ impl Destination {
         Ok((
             Self {
                 path,
+                stored: named.join(&name),
                 name,
                 shared,
                 expected_hash,
@@ -507,7 +513,7 @@ impl Destination {
         Ok(inspect(&self.path, root, Some(size))?
             .filter(|(hash, _)| self.accepts(hash))
             .map(|(hash, size)| FileRecord {
-                path: self.path.clone(),
+                path: self.stored.clone(),
                 name: self.name.clone(),
                 size,
                 hash,
@@ -538,7 +544,7 @@ impl Destination {
             {
                 link(&self.path, &self.shared, &candidate.canonicalize()?)?;
                 return Ok(Some(FileRecord {
-                    path: self.path.clone(),
+                    path: self.stored.clone(),
                     name: self.name.clone(),
                     size,
                     hash,
@@ -582,7 +588,7 @@ impl Destination {
                 return Err(e);
             }
             return Ok(FileRecord {
-                path: self.path,
+                path: self.stored,
                 name: self.name,
                 size,
                 hash,
@@ -608,7 +614,7 @@ impl Destination {
         };
         link(&self.path, &self.shared, &target)?;
         Ok(FileRecord {
-            path: self.path,
+            path: self.stored,
             name: self.name,
             size,
             hash,
