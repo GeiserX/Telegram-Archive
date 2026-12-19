@@ -1115,3 +1115,44 @@ async fn the_retry_pass_downloads_a_row_an_edit_replacement_left_pending() {
     // Nothing is left for the next run.
     assert!(pass.queue(&mut Report::default()).await.unwrap().is_empty());
 }
+
+/// The backup's own step after the walk: with a dialog backed up it runs the
+/// retry pass, which downloads a row an earlier run left pending; with none,
+/// as 9.14.2 returns before `_retry_pending_media_downloads`
+/// (telegram_backup.py:1777), it asks Telegram for nothing.
+#[tokio::test]
+async fn the_backup_retries_pending_media_only_after_backing_up_a_dialog() {
+    let (dir, db) = fixture().await;
+    pending(&db).await;
+    let cfg = config(&dir);
+    let skip = Ids::default();
+    let state = "SELECT downloaded,file_path FROM media WHERE account_id=1 AND id='v'";
+
+    let mut none = ta_capture::Report {
+        account_id: 1,
+        ..Default::default()
+    };
+    let src = Fake(document(41, 3), Action::Unexpected);
+    let ran = super::super::retry_pending(&db, &src, &cfg, 1, &mut none, &skip)
+        .await
+        .unwrap();
+    assert!(!ran);
+    assert_eq!(none.downloads, 0);
+    let left: (i32, Option<String>) = rows!(&db, fetch_one, state).unwrap();
+    assert_eq!(left, (0, None));
+
+    let mut one = ta_capture::Report {
+        account_id: 1,
+        dialogs: 1,
+        ..Default::default()
+    };
+    let src = Fake(document(41, 3), Action::Save);
+    let ran = super::super::retry_pending(&db, &src, &cfg, 1, &mut one, &skip)
+        .await
+        .unwrap();
+    assert!(ran);
+    assert_eq!(one.downloads, 1);
+    let (saved, path): (i32, Option<String>) = rows!(&db, fetch_one, state).unwrap();
+    assert_eq!(saved, 1);
+    assert_eq!(std::fs::read(path.unwrap()).unwrap(), b"abc");
+}
