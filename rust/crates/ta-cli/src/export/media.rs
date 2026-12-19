@@ -158,7 +158,8 @@ mod tests {
     }
 
     // F003: a missing file of chat -3 comes from the shared old folder `3`
-    // only when a row of chat -3 in the same account names it there.
+    // only when a row of chat -3 in the same account names it in the chat's
+    // current folder `-3/`, as migration 013 left it.
     #[tokio::test(flavor = "multi_thread")]
     async fn legacy_fallback_needs_a_row_of_the_exported_chat() {
         let base = tempfile::tempdir().unwrap();
@@ -179,11 +180,11 @@ mod tests {
             INSERT INTO messages(account_id,chat_id,id,date,is_outgoing,is_pinned) VALUES
              (1,-3,1,'2025-01-01',0,0),(1,3,1,'2025-01-01',0,0),(2,-3,1,'2025-01-01',0,0);
             INSERT INTO media(account_id,chat_id,message_id,id,type,file_path,downloaded) VALUES
-             (1,-3,1,'own','document','3/1_doc.bin',1),
+             (1,-3,1,'own','document','-3/1_doc.bin',1),
              (1,3,1,'user','document','3/2_doc.bin',1),
-             (2,-3,1,'other','document','3/2_doc.bin',1);
+             (2,-3,1,'other','document','-3/2_doc.bin',1);
             INSERT INTO media_versions(account_id,chat_id,message_id,media_id,date,captured_at,downloaded,file_path)
-             VALUES (1,-3,1,'own','2025-01-01','2025-01-01',1,'3/3_doc.bin');",
+             VALUES (1,-3,1,'own','2025-01-01','2025-01-01',1,'-3/3_doc.bin');",
         )
         .execute(pool)
         .await
