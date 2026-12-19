@@ -30,7 +30,7 @@ The [10.0 upgrade guide](../operations/upgrading.md#upgrading-to-100) lists the 
 | `CHANNELS_INCLUDE_FOLDER_IDS` | empty | backup | list, `_FILE` | <span id="channels_include_folder_ids"></span>Folder-based allow-list for channels. |
 | `CHAT_IDS` | empty | backup | list, `_FILE` | <span id="chat_ids"></span>Whitelist mode: archive only these chats and ignore every other filter, folder filters included. |
 | `CHAT_TYPES` | `private,groups,channels` | backup |  | <span id="chat_types"></span>Types archived: private, groups, channels, bots. An empty value means no types, as in 9.x. |
-| `CHECKPOINT_INTERVAL` | `1` | backup |  | <span id="checkpoint_interval"></span>Accepted for 9.x compatibility. A value must still be an integer, but 10.0 saves a chat's progress after every batch. |
+| `CHECKPOINT_INTERVAL` | `1` | backup |  | <span id="checkpoint_interval"></span>Batches the backup writes before it saves a chat's position, as in 9.x. A finished chat always saves the rest. Values below 1 mean 1. |
 | `CORS_ORIGINS` | `*` | viewer |  | <span id="cors_origins"></span>Allowed cross-origin origins. With *, credentials are not allowed. |
 | `DATABASE_TIMEOUT` | `60.0` | backup, viewer |  | <span id="database_timeout"></span>Seconds to wait for SQLite locks or for a schema status check on either database. |
 | `DATABASE_URL` | unset | backup, viewer | secret, `_FILE` | <span id="database_url"></span>Full database connection URL. Overrides DB_TYPE and the POSTGRES_* settings. |

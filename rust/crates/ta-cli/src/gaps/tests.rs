@@ -469,3 +469,34 @@ async fn page_receipt_time_is_taken_before_media_downloads() {
     .unwrap();
     assert_eq!(left, (0, 0, newer));
 }
+
+// A rejected session ends the scan at once, as it ends the sweep: the next
+// range is never requested and the caller reports a sign-in problem. Before,
+// each range and chat counted one error and the scan kept asking Telegram.
+#[tokio::test]
+async fn a_rejected_session_stops_the_scan_and_asks_nothing_more() {
+    let f = Fixture::new(&[1, 8, 11]).await;
+    let scan = f.scan([(1, 8, Err(Error::Unauthorized))]);
+    assert!(matches!(scan.run(None).await, Err(Error::Unauthorized)));
+    assert!(scan.source.requests.lock().unwrap().is_empty());
+    assert_eq!(f.ids(1).await, [1, 8, 11]);
+}
+
+// Only a rejected session stops the scan. Every other Telegram error costs
+// the chat or range it hit, as in 9.14.2.
+#[test]
+fn only_auth_errors_read_as_a_rejected_session() {
+    use super::telegram::rejected;
+    assert!(matches!(
+        rejected(ta_telegram::Error::Unauthorized),
+        Error::Unauthorized
+    ));
+    assert!(matches!(
+        rejected(ta_telegram::Error::CodeExpired),
+        Error::Unauthorized
+    ));
+    assert!(matches!(
+        rejected(ta_telegram::Error::Stopped),
+        Error::Client
+    ));
+}
