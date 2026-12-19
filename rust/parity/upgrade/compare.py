@@ -833,7 +833,8 @@ def builtin_viewer_fixture(revision: str) -> str:
     """The viewer expectations for the fixture built at ``revision``.
 
     Migration 013 renames the old positive folder in the media rows of an older
-    fixture, so v10 refuses its old-folder photo (answers.BUILTIN_BEFORE_013).
+    fixture. v10 still serves its old-folder photo (#894), so both expect 9.14.2's
+    answer today; the split stays so a refusal can be named per revision.
     """
     return "builtin" if revision >= "013" else "builtin-before-013"
 

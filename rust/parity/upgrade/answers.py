@@ -75,7 +75,8 @@ class Fixture:
     attachments: dict[str, bytes]  # media key in that chat -> exact bytes
     absent: str  # a media key in that chat with no row
     # (chat, media key) whose file 9.14.2 finds in the chat's old positive folder
-    # and v10 refuses with the uniform 404 (ledger row 101, fixtures before revision 013).
+    # and v10 refuses with the uniform 404. No fixture has one: #894 carries the
+    # fallback for a row migration 013 moved (ledger row 103).
     old_folder: tuple[tuple[tuple[int, int], str], ...] = ()
 
 
@@ -108,10 +109,10 @@ BUILTIN = Fixture(
     absent="3_photo",
 )
 # The same rows seeded before revision 013. m-legacy's photo sits in the old folder
-# 4004; migration 013 points its row at -1000000004004, so no row of the chat names
-# the old file and v10 refuses it (ledger row 101). Seeded at 013 or later, the row
-# keeps naming 4004/legacy.jpg and v10 serves it.
-BUILTIN_BEFORE_013 = replace(BUILTIN, name="builtin-before-013", old_folder=(((1, -1000000004004), "100_photo"),))
+# 4004 and migration 013 points its row at -1000000004004. v10 serves it from 4004,
+# because the broadcast's own row names that file (#894, ledger row 103), so the
+# 9.14.2 answer stands.
+BUILTIN_BEFORE_013 = replace(BUILTIN, name="builtin-before-013")
 FIXTURES = {fixture.name: fixture for fixture in (SEED, BUILTIN, BUILTIN_BEFORE_013)}
 
 
@@ -281,10 +282,10 @@ def expect_v10_added(url: str, expected: dict, native: dict, accounts: set[int])
 def expect_v10_old_folder(fixture: Fixture | None, answers: dict, url: str, expected: dict) -> dict:
     """A fixture's old-folder file: v10 answers as 9.14.2 answers the fixture's absent key.
 
-    9.14.2 tries a chat's old positive folder without checking the chat. That folder is
-    shared with user chat X, so v10 serves a file there only when a row of the chat names
-    it (docs/rust-rewrite/PLAN.md, ledger row 101). Migration 013 renamed the folder in
-    the row, so v10 refuses the file.
+    9.14.2 tries a chat's old positive folder for any path. That folder is shared with
+    user chat X, so v10 serves a file there only for a row of the chat that names it
+    (docs/rust-rewrite/PLAN.md, ledger row 103). A fixture lists a file here only when
+    v10 must refuse it.
     """
     if fixture is None or not fixture.old_folder or expected.get("status") != 200:
         return expected
