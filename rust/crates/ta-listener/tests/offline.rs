@@ -2850,3 +2850,104 @@ async fn postgres_denied_deletion_stays_denied_after_a_restart() {
 async fn postgres_deletion_charges_survive_a_restart() {
     charges_survive_a_restart(postgres("listener_charges").await).await;
 }
+
+// 9.14.2's listener downloads through a media folder or a chat folder that is
+// a link to another disk (listener.py:1415, os.makedirs follows links); only
+// links into _shared are confined (message_utils.py:330-338).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_download_goes_through_a_linked_media_or_chat_folder() {
+    for linked_root in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("disk");
+        std::fs::create_dir(&disk).unwrap();
+        let backup = dir.path().join("backup");
+        std::fs::create_dir(&backup).unwrap();
+        let cfg = config(&[("BACKUP_PATH", backup.to_str().unwrap())]);
+        if linked_root {
+            std::os::unix::fs::symlink(&disk, &cfg.media_path).unwrap();
+        } else {
+            std::fs::create_dir(&cfg.media_path).unwrap();
+            std::os::unix::fs::symlink(&disk, cfg.media_path.join("7")).unwrap();
+        }
+        let (mut l, p) = setup(&cfg).await;
+        l.apply(&mut Offline, &batch(vec![new(doc(12345))]))
+            .await
+            .unwrap();
+        let path: Option<String> = sqlx::query_scalar(
+            "SELECT file_path FROM media WHERE telegram_file_id='12345' AND downloaded=1",
+        )
+        .fetch_optional(&p)
+        .await
+        .unwrap();
+        let case = format!("linked root {linked_root}");
+        let path = path.unwrap_or_else(|| panic!("no download: {case}"));
+        assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3], "{case}");
+        assert_eq!(
+            std::fs::read(cfg.media_path.join("7/12345_test.bin")).unwrap(),
+            [1, 2, 3],
+            "{case}"
+        );
+    }
+}
+
+// A chat folder linked to another mount. With DEDUPLICATE_MEDIA on, the file
+// is published under _shared, on the media folder's mount, so the download
+// is staged there: a rename from the chat folder's mount fails (EXDEV). The
+// second filesystem is /dev/shm on Linux, /tmp or the target dir on another
+// volume, or TA_TEST_OTHER_FS.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_live_download_into_a_chat_folder_on_another_filesystem() {
+    use std::os::unix::fs::MetadataExt;
+    let device = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+    let base = std::env::temp_dir();
+    let other = [
+        std::env::var_os("TA_TEST_OTHER_FS").map(std::path::PathBuf::from),
+        Some("/dev/shm".into()),
+        Some("/tmp".into()),
+        Some(env!("CARGO_TARGET_TMPDIR").into()),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| device(p).is_some() && device(p) != device(&base));
+    let Some(other) = other else {
+        let msg = format!("skipped: no second filesystem beside {}", base.display());
+        let ci = std::env::var("CI").is_ok_and(|v| !matches!(v.as_str(), "" | "false" | "0"));
+        if ci {
+            panic!("{msg}");
+        }
+        eprintln!("{msg}");
+        return;
+    };
+    for deduplicate in ["true", "false"] {
+        let dir = tempfile::tempdir_in(&base).unwrap();
+        let disk = tempfile::tempdir_in(&other).unwrap();
+        let backup = dir.path().join("backup");
+        std::fs::create_dir(&backup).unwrap();
+        let cfg = config(&[
+            ("BACKUP_PATH", backup.to_str().unwrap()),
+            ("DEDUPLICATE_MEDIA", deduplicate),
+        ]);
+        std::fs::create_dir(&cfg.media_path).unwrap();
+        std::os::unix::fs::symlink(disk.path(), cfg.media_path.join("7")).unwrap();
+        let (mut l, p) = setup(&cfg).await;
+        l.apply(&mut Offline, &batch(vec![new(doc(12345))]))
+            .await
+            .unwrap();
+        let path: Option<String> = sqlx::query_scalar(
+            "SELECT file_path FROM media WHERE telegram_file_id='12345' AND downloaded=1",
+        )
+        .fetch_optional(&p)
+        .await
+        .unwrap();
+        let case = format!("deduplicate {deduplicate}");
+        let path = path.unwrap_or_else(|| panic!("no download: {case}"));
+        assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3], "{case}");
+        assert_eq!(
+            std::fs::read(cfg.media_path.join("7/12345_test.bin")).unwrap(),
+            [1, 2, 3],
+            "{case}"
+        );
+    }
+}

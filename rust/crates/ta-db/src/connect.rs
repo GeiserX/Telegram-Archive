@@ -303,7 +303,13 @@ fn passwords_split_as_sqlalchemy_make_url_splits_them() {
     // With no password, the user ends at the last `@` before the host.
     let (user, debug, host, port, _) = login("postgresql://us@er@db.invalid:5433/db").unwrap();
     assert_eq!((&*user, &*host, port), ("us@er", "db.invalid", 5433));
-    assert!(debug.contains("password: None"), "{debug}");
+    // With none in the URL, the driver falls back to PGPASSWORD, as asyncpg
+    // did in 9.x. The Windows CI runners set it.
+    let fallback = std::env::var("PGPASSWORD").ok();
+    assert!(
+        debug.contains(&format!("password: {fallback:?}")),
+        "{debug}"
+    );
     for url in [
         "postgresql://role@db.invalid/archive",
         "postgresql://db.invalid:5433/archive",
@@ -771,8 +777,14 @@ mod tests {
     async fn a_sqlite_open_error_names_the_path_and_the_cause() {
         let dir = tempfile::tempdir().unwrap();
         // A directory cannot be opened as a database file. The name holds
-        // characters the URL escapes, so only the plain path matches.
-        let path = dir.path().join("100% done? Ünï");
+        // characters the URL escapes, so only the plain path matches. A
+        // Windows file name cannot hold `?`, so `#` stands in there.
+        let name = if cfg!(windows) {
+            "100% done# Ünï"
+        } else {
+            "100% done? Ünï"
+        };
+        let path = dir.path().join(name);
         std::fs::create_dir(&path).unwrap();
         let url = format!("{}?mode=rw", crate::sqlite_url(&path).unwrap());
         let message = connect(&url).await.unwrap_err().to_string();
@@ -975,7 +987,13 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains(&secret), "{message}");
-        assert!(message.contains("Connection refused"), "{message}");
+        // The cause is the system's own text for a refused connection.
+        let refused = if cfg!(windows) {
+            "actively refused"
+        } else {
+            "Connection refused"
+        };
+        assert!(message.contains(refused), "{message}");
     }
 
     #[tokio::test]

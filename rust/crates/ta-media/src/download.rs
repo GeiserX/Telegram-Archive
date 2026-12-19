@@ -107,7 +107,11 @@ pub fn deduplicate_shared_file(
     // A link inside the shared store gives its regular file, so a chat
     // entry never links to a link.
     let real = blob.canonicalize().ok()?;
-    (real.starts_with(shared.canonicalize().ok()?) && real.is_file()).then_some(real)
+    let inside = real.strip_prefix(shared.canonicalize().ok()?).ok()?;
+    // Name it below `shared` as the caller spells it, as a new blob is
+    // named. The resolved form differs through a linked folder, and on
+    // Windows (`\\?\C:\...`, long names for 8.3 ones).
+    real.is_file().then(|| shared.join(inside))
 }
 
 fn stored(
@@ -173,7 +177,8 @@ pub fn store_download(
     let root = std::path::absolute(root)?;
     let chat = root.join(request.chat_id.to_string());
     let shared = root.join(SHARED);
-    require_inside(&root, &chat)?;
+    // A chat folder may be a link to another disk, as 9.x allows: it writes
+    // through it (telegram_backup.py:5401-5406). Only _shared stays confined.
     let path = chat.join(request.name);
     let minimum = request.declared.minimum().unwrap_or(0);
     let mut missing = None;

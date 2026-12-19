@@ -78,6 +78,44 @@ async fn listener_retries_short_wait_once_defers_long_wait_then_reuses_image() {
     assert!(fake.0.lock().unwrap().is_empty());
 }
 
+/// The saved picture, named below `root` as `picture` reports it.
+async fn recorded(root: &Path, files: &Path) -> PathBuf {
+    let name = "map_206a66029fdcb66a.jpg";
+    fs::create_dir_all(files.join("7")).unwrap();
+    fs::write(files.join("7").join(name), b"\xff\xd8\xff\x00").unwrap();
+    let source: Option<&Fake> = None;
+    let Outcome::Saved(image) = Previews::history()
+        .picture(source, root, &location(), 60)
+        .await
+    else {
+        panic!()
+    };
+    assert_eq!(image.name, name);
+    image.path
+}
+
+// 9.14.2 names a picture os.path.join(MEDIA_PATH, chat, stem), with
+// MEDIA_PATH as configured (listener.py:1216-1220, map_preview.py:229).
+// On Windows the resolved form is `\\?\C:\...` with long names.
+#[tokio::test]
+async fn a_picture_is_named_below_the_media_folder_as_configured() {
+    let root = tempfile::tempdir().unwrap();
+    let path = recorded(root.path(), root.path()).await;
+    assert_eq!(path, root.path().join("7").join("map_206a66029fdcb66a.jpg"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_media_folder_keeps_its_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    fs::create_dir(&real).unwrap();
+    let media = dir.path().join("media");
+    std::os::unix::fs::symlink(&real, &media).unwrap();
+    let path = recorded(&media, &real).await;
+    assert_eq!(path, media.join("7").join("map_206a66029fdcb66a.jpg"));
+}
+
 #[tokio::test]
 async fn rejects_non_images_and_inconsistent_lengths() {
     let fake = Fake(Mutex::new(VecDeque::from([
