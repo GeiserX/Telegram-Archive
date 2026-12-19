@@ -70,8 +70,12 @@ async fn a_migrated_archive_is_verified_before_the_first_backup() {
     f.migrate();
     let backups = f.0.path().join("backups");
     let backups = backups.to_str().unwrap();
-    // Without file IDs (non-unix) the marker cannot prove identity.
-    let verified = if cfg!(unix) { Some(true) } else { None };
+    // Without file IDs (neither unix nor Windows) the marker cannot prove identity.
+    let verified = if cfg!(any(unix, windows)) {
+        Some(true)
+    } else {
+        None
+    };
     assert_eq!(viewer_check(&[("BACKUP_PATH", backups)]), verified);
     // Control: a viewer set to another database still gets the mismatch.
     let other = f.0.path().join("other.db");
@@ -100,11 +104,11 @@ fn migration_creates_a_missing_backup_root_for_the_marker() {
             ("BACKUP_PATH", backups.to_str().unwrap()),
             ("DB_PATH", db.to_str().unwrap()),
         ]),
-        cfg!(unix).then_some(true)
+        cfg!(any(unix, windows)).then_some(true)
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn migrating_another_database_keeps_the_backup_record() {
     let f = Fixture::new();
@@ -172,6 +176,41 @@ async fn a_migrated_postgres_archive_is_verified_before_the_first_backup() {
     let other = format!("postgresql://fixture@localhost/postgres?host={socket}");
     let settings = [("BACKUP_PATH", backups), ("DATABASE_URL", other.as_str())];
     assert_eq!(viewer_check(&settings), Some(false));
+    // Live PostgreSQL identity includes current_schema(), so another schema in
+    // the same database mismatches.
+    let marker: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(root.path().join(".telegram-archive-database.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(marker["schema"], "public");
+    let primary = Database::connect(&url).await.unwrap();
+    assert_eq!(
+        primary.backup_database_matches(root.path()).await.unwrap(),
+        Some(true)
+    );
+    primary.close().await;
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::query("CREATE SCHEMA IF NOT EXISTS alt_identity")
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query("CREATE ROLE alt_identity LOGIN SUPERUSER")
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query("ALTER ROLE alt_identity SET search_path = alt_identity")
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+    let alt_url = format!("postgresql://alt_identity@localhost/identity_test?host={socket}");
+    let alt = Database::connect(&alt_url).await.unwrap();
+    alt.migrate().await.unwrap();
+    assert_eq!(
+        alt.backup_database_matches(root.path()).await.unwrap(),
+        Some(false)
+    );
+    alt.close().await;
 }
 
 #[test]

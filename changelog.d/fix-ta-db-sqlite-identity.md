@@ -1,0 +1,1 @@
+- Verify SQLite database markers against the opened file instead of trusting a replaced path, record Windows volume serial number and file index so native Windows confirms database matches, and include `current_schema()` in live PostgreSQL database markers.
