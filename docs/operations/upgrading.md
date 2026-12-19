@@ -143,7 +143,7 @@ docker compose run --rm --no-deps telegram-backup config check --for 9
 docker compose run --rm --no-deps telegram-viewer config check
 ```
 
-Fix every error. Review all warnings, including settings absent from 9.x. `config show --all` identifies the source of each setting. The viewer may have no database identity to compare until the backup has opened the archive. Run the viewer check again after migration and investigate any mismatch before starting it.
+Fix every error. Review all warnings, including settings absent from 9.x. `config show --all` identifies the source of each setting. The viewer may have no database identity to compare until the backup has opened the archive. Run the viewer check again after migration and investigate any mismatch before starting it. With PostgreSQL, this check cannot read the schema without connecting, so it always reports the location as unverified. The viewer compares the schema when it starts.
 
 #### 4. Check the database { #check-the-copy }
 
