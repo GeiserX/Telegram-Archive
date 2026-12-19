@@ -56,7 +56,8 @@ PY
 )
 case "${image#docker.io/}" in
     drumsergio/telegram-archive-viewer:9.14.2|drumsergio/telegram-archive-viewer:v9.14.2) ;;
-    *) echo 'Pin the restored viewer to 9.14.2 or v9.14.2 first.' >&2; exit 1 ;;
+    drumsergio/telegram-archive-viewer:9.15.0|drumsergio/telegram-archive-viewer:v9.15.0) ;;
+    *) echo 'Pin the restored viewer to 9.14.2, v9.14.2, 9.15.0 or v9.15.0 first.' >&2; exit 1 ;;
 esac
 
 # Use the viewer's own mounts, database settings and Python dependencies.

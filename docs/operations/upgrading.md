@@ -68,6 +68,8 @@ Start on [9.14.2](#python-releases-before-100). Until you are ready, pin both im
 
 While it runs, 10.0 locks its own session store in the folder `SESSION_DIR/<name>/`, where the name is `SESSION_NAME` without a `.session` ending. If the file system cannot lock files, 10.0 prints a warning and runs without the lock. Then nothing stops a second client, so make sure only one runs.
 
+**Run exactly one 10.0 installation per archive.** Never point a second 10.0 backup, such as a rehearsal copy, at the same database or session folder. A [second viewer](../viewer/access.md#a-second-viewer) on the same archive works, but a viewer start then clears the stored push subscriptions. Browsers subscribe again when the app is opened.
+
 1. Record your image tags, mounts, permissions, restart policies, sync positions and sample search results. Before stopping the 9.14.2 backup, record its schema revision, status and counts.
 
     ```bash
@@ -131,7 +133,7 @@ docker compose run --rm --no-deps telegram-backup config migrate
 - Keep only one name per setting. A non-empty global filter wins over its old alias. For SQLite the old order is `DATABASE_PATH`, `DATABASE_DIR` and then `DB_PATH`. An explicit `DATABASE_URL` takes precedence over the other database settings. Check both services select the intended archive. For bundled PostgreSQL, keep the Compose default `POSTGRES_HOST=postgres`.
 - Review the [settings that changed in 10.0](#settings-that-changed-in-100).
 - Replace an ambiguous `ALLOW_ANONYMOUS_VIEWER=1` with an explicit `false` to keep access restricted. Choose `true` only if you intend public read access.
-- Leave `command` and `entrypoint` unset in the 10.0 Compose file. The standard 9.x Python and Uvicorn commands still translate with a notice. Replace custom scripts with native commands. The backup sends SQLite updates to `telegram-viewer:8000` by default. If you set a custom destination, keep `VIEWER_HOST` and `VIEWER_PORT` in the project’s `.env`. The viewer listens on `0.0.0.0:8000` inside its container. Publish only the address you intend to expose.
+- Leave `command` and `entrypoint` unset in the 10.0 Compose file. The standard 9.x Python and Uvicorn commands still translate with a notice. Replace custom scripts with native commands. The backup sends SQLite updates to `telegram-viewer:8000` by default. If you set a custom destination, keep `VIEWER_HOST` and `VIEWER_PORT` in the project’s `.env`. The backup always sends these updates, with the push secret, over plain `http://`. When the backup and the viewer run on different hosts, keep that path on a private network or inside an encrypted tunnel, such as a VPN. The viewer listens on `0.0.0.0:8000` inside its container. Publish only the address you intend to expose.
 - Both services need the archive under `/data/backups`. Mount any separate database and media directories at the same paths in both containers. For example, if `BACKUP_PATH=/data` and the database lives under `/data/backups`, also mount `./data/media:/data/media` in the viewer. Give UID 1000 write access to the database directory, and keep `/tmp` writable. With PostgreSQL, the viewer can read a read-only media mount.
 - To limit viewer access in an older Compose file, replace the viewer’s `./data:/data` mount with `./data/backups:/data/backups`. Both services run as UID 1000. Keep private account storage exclusive to the backup. Check account names before startup.
 
@@ -205,7 +207,7 @@ Disable restarts and stop all jobs and viewers. Run `docker compose down` in the
 
 #### Revoke viewer logins
 
-Pin the restored viewer image to `9.14.2` or `v9.14.2`. In the restored project directory, download both helpers into the same folder. Stop if either download fails.
+Pin the restored viewer image to `9.14.2`, `v9.14.2`, `9.15.0` or `v9.15.0`. In the restored project directory, download both helpers into the same folder. Stop if either download fails.
 
 ```sh
 mkdir -p ../ta-rollback
