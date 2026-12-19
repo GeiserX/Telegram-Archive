@@ -15,6 +15,39 @@ use ta_media::download::{self, DeclaredSize, DownloadOutcome, StoredFile};
 use ta_telegram::{Download, DownloadOptions, FileOutcome, Options, Parallel};
 use tokio::sync::oneshot;
 
+/// Whether a record of another attachment names this row's stored path, or
+/// recorded the same bytes, which deduplication shares. A database error
+/// counts as shared: the old file is then left as it is.
+async fn shared_with_another(
+    db: &Database,
+    account: i32,
+    id: &str,
+    file: Option<&str>,
+    path: Option<&str>,
+    hashes: [Option<String>; 2],
+) -> bool {
+    let [first, second] = hashes;
+    let found: Result<Option<(i32,)>, _> = rows!(
+        db,
+        fetch_optional,
+        "SELECT 1 FROM media WHERE account_id=$1 AND id<>$2
+           AND telegram_file_id IS DISTINCT FROM $3
+           AND (file_path=$4 OR content_hash=$5 OR content_hash=$6)
+         UNION ALL
+         SELECT 1 FROM media_versions WHERE account_id=$1 AND media_id<>$2
+           AND telegram_file_id IS DISTINCT FROM $3
+           AND (file_path=$4 OR content_hash=$5 OR content_hash=$6)
+         LIMIT 1",
+        account,
+        id,
+        file,
+        path,
+        first,
+        second
+    );
+    !matches!(found, Ok(None))
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -621,7 +654,7 @@ impl Pass<'_> {
                     };
                     let mut reply = match reply {
                         Ok(reply) => reply,
-                        Err(e) if ta_capture::refresh_failure_passes(&e) => continue,
+                        Err(e) if super::refresh_passes(&e) => continue,
                         Err(e) => return Err(e),
                     };
                     let Some(m) = reply.remove(&row.message).flatten() else {
@@ -668,6 +701,7 @@ impl Pass<'_> {
         let size = live.size as u64;
         let old = row.path.clone();
         let hash = row.hash.clone().filter(|h| !h.is_empty());
+        let (account_id, id, file) = (self.account, row.id.clone(), row.file.clone());
         let worker = tokio::task::spawn_blocking(move || {
             use ta_media::layout::{SHARED, broken_shared_link_target, resolve_stored_media_path};
             if let Some(path) = old
@@ -680,6 +714,17 @@ impl Pass<'_> {
                 && (broken_shared_link_target(&path, &root.join(SHARED)).is_some()
                     || path.metadata().is_ok_and(|m| m.is_file() && m.len() < size))
                 && let Some(original) = path.file_name().and_then(|n| n.to_str())
+                // A record of another attachment can name the same file. Its
+                // bytes stay as they are, and this one publishes under its
+                // live name instead.
+                && !tokio::runtime::Handle::current().block_on(shared_with_another(
+                    &db,
+                    account_id,
+                    &id,
+                    file.as_deref(),
+                    old.as_deref(),
+                    [hash.clone(), ta_media::atomic::compute_file_hash(&path).ok()],
+                ))
             {
                 name = original.to_owned();
             }

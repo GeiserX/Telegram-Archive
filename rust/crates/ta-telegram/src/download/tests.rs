@@ -663,3 +663,23 @@ fn a_downloads_a_progressive_document_thumb() {
     assert_eq!(download.expected_bytes, Some(1400));
     assert_eq!(download.dc, Some(document.dc_id));
 }
+
+// A thumbnail is best effort. One request, whatever retry budget the reader
+// has: a failed read gives None at once and never waits for a retry.
+#[tokio::test]
+async fn read_small_makes_one_request_whatever_the_reader_retry() {
+    let session = erase(Arc::new(MemorySession::default()));
+    let wire = Script::default();
+    wire.replies
+        .lock()
+        .unwrap()
+        .extend([rpc(500, "INTERNAL"), page(vec![7; 3])]);
+    let backup = Backup {
+        wire: &wire,
+        session: &*session,
+        retry: Retry::default(),
+        account: None,
+    };
+    assert_eq!(backup.read_small(&source(3)).await, None);
+    assert_eq!(wire.requests.lock().unwrap().len(), 1);
+}

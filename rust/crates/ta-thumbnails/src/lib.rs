@@ -11,6 +11,11 @@ use turbojpeg::{Decompressor, PixelFormat, ScalingFactor};
 
 pub use video::video;
 
+/// Decodes running at once in this process, shared by the viewer and by
+/// the backup and listener stills: 8 images, 2 videos.
+pub static IMAGE_DECODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+pub static VIDEO_DECODES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 const MAX_PIXELS: u64 = 25_000_000;
 const SIZE: u32 = 320;
 
