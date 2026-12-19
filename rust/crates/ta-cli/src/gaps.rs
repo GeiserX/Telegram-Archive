@@ -208,15 +208,21 @@ impl<S: Source> Scan<'_, S> {
 
     async fn run(&self, requested: Option<i64>) -> Result<Summary> {
         let mut summary = Summary::default();
+        let mut signed_out = false;
         for chat in self.chats(requested).await? {
             summary.chats_scanned += 1;
             match self.scan_chat(chat, &mut summary).await {
                 Ok(()) => {}
                 // Every later request would be rejected too.
-                Err(Error::Unauthorized) => return Err(Error::Unauthorized),
+                Err(Error::Unauthorized) => {
+                    signed_out = true;
+                    break;
+                }
                 Err(_) => summary.errors += 1,
             }
         }
+        // Messages recovered before a sign-out are committed: refresh the
+        // viewer's totals for them too, as 9.x does after every recovery.
         if summary.total_recovered > 0 {
             summary.stats_failed = ta_viewer_stats::calculate_and_store_statistics(
                 self.db,
@@ -224,6 +230,9 @@ impl<S: Source> Scan<'_, S> {
             )
             .await
             .is_err();
+        }
+        if signed_out {
+            return Err(Error::Unauthorized);
         }
         Ok(summary)
     }
@@ -277,6 +286,7 @@ impl<S: Source> Scan<'_, S> {
             recovered: 0,
             leading_hole_before_id,
         };
+        let mut signed_out = false;
         for (lo, hi) in gaps {
             // As in Python, the summary counts completed ranges. Batches
             // committed before an interruption still narrow the next scan.
@@ -285,12 +295,20 @@ impl<S: Source> Scan<'_, S> {
                 .await
             {
                 Ok(count) => detail.recovered += count,
-                Err(Error::Unauthorized) => return Err(Error::Unauthorized),
+                Err(Error::Unauthorized) => {
+                    signed_out = true;
+                    break;
+                }
                 Err(_) => summary.errors += 1,
             }
         }
+        // Ranges completed before a sign-out stay counted, so the caller
+        // refreshes the viewer's totals for them.
         summary.total_recovered += detail.recovered;
         summary.details.push(detail);
+        if signed_out {
+            return Err(Error::Unauthorized);
+        }
         Ok(())
     }
 

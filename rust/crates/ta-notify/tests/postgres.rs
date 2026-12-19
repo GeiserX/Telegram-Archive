@@ -371,3 +371,43 @@ async fn listen_retries_after_a_stall_during_listen() {
     .expect("listener never reconnected after a stall during LISTEN");
     timeout(STOP_BOUND, listener.stop()).await.unwrap();
 }
+
+/// Wait until the server side of `peer` reads end of file, dropping any frame
+/// the client still sends (its UNLISTEN). False when it stays open.
+async fn closes_within(peer: &mut TcpStream, bound: Duration) -> bool {
+    let mut sink = [0; 256];
+    timeout(bound, async {
+        loop {
+            match peer.read(&mut sink).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+#[tokio::test]
+async fn stalled_listen_attempts_close_their_sockets() {
+    let (server, notifier) = setup().await;
+    let mut listener = notifier.listen(|_| async {});
+    // Each attempt finishes startup, then never gets an answer to LISTEN.
+    let mut first = timeout(Duration::from_secs(3), startup(&server))
+        .await
+        .unwrap();
+    let mut second = timeout(HANDSHAKE_BOUND, startup(&server))
+        .await
+        .expect("listener never retried after a stall during LISTEN");
+    // The abandoned attempt holds no socket: at most one stays open.
+    assert!(
+        closes_within(&mut first, Duration::from_secs(3)).await,
+        "the abandoned attempt kept its socket open"
+    );
+    timeout(STOP_BOUND, listener.stop()).await.unwrap();
+    // stop() leaves none.
+    assert!(
+        closes_within(&mut second, Duration::from_secs(1)).await,
+        "stop() left the running attempt's socket open"
+    );
+}

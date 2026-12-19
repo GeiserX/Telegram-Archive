@@ -482,6 +482,28 @@ async fn a_rejected_session_stops_the_scan_and_asks_nothing_more() {
     assert_eq!(f.ids(1).await, [1, 8, 11]);
 }
 
+// Ranges recovered before the session is rejected are committed, so the
+// viewer's cached totals are refreshed for them before the scan reports the
+// sign-in problem, as 9.14.2 refreshes them after every recovery.
+#[tokio::test]
+async fn a_rejected_session_still_refreshes_totals_for_what_it_recovered() {
+    let f = Fixture::new(&[1, 8, 11]).await;
+    let scan = f.scan([
+        (1, 8, page(&[2, 3, 4, 5, 6, 7], None)),
+        (8, 11, Err(Error::Unauthorized)),
+    ]);
+    assert!(matches!(scan.run(None).await, Err(Error::Unauthorized)));
+    assert_eq!(f.ids(1).await, [1, 2, 3, 4, 5, 6, 7, 8, 11]);
+    let cache: String = sqlx::query_scalar("SELECT value FROM metadata WHERE key='cached_stats'")
+        .fetch_one(f.pool())
+        .await
+        .expect("cached totals were not refreshed after the recovery");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&cache).unwrap()["messages"],
+        9
+    );
+}
+
 // Only a rejected session stops the scan. Every other Telegram error costs
 // the chat or range it hit, as in 9.14.2.
 #[test]
