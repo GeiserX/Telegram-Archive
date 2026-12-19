@@ -12029,6 +12029,7 @@
                 const loadingNewer = ref(false)
                 const newerLoadError = ref('')
                 let newestMessageId = null
+                let newestMessageCursor = null
                 let newerLoadRequestSeq = 0
                 // True while the view is a detached jump-to-message window (loadMessagesAroundId)
                 // that does NOT contain the live tail. The realtime poll fetches the latest page
@@ -12099,14 +12100,16 @@
                     }
                 }
 
-                const newestLoadedMessageId = () => {
-                    let newestId = null
+                const newestLoadedMessage = () => {
+                    let newest = null
                     for (const msg of messages.value) {
-                        const id = Number(msg?.id)
-                        if (Number.isFinite(id) && (newestId === null || id > newestId)) newestId = id
+                        if (!messageCursor(msg)) continue
+                        if (newest === null || compareMessagesDesc(msg, newest) < 0) newest = msg
                     }
-                    return newestId
+                    return newest
                 }
+
+                const newestLoadedMessageId = () => newestLoadedMessage()?.id ?? null
 
                 const resetCalendarAvailability = () => {
                     calendarAvailabilityRequestSeq++
@@ -12131,6 +12134,7 @@
                     loadingNewer.value = false
                     newerLoadError.value = ''
                     newestMessageId = null
+                    if (typeof newestMessageCursor !== 'undefined') newestMessageCursor = null
                     newerLoadRequestSeq++
                     resetCalendarAvailability()
                     // Every openChat/openTopic/search entry loads a tail-inclusive view through
@@ -16672,7 +16676,7 @@
                     if (!ticket) startViewJump()
                     galleryReturnState = null  // the jump repositions the view itself
                     showMediaGallery.value = false
-                    await loadMessagesAroundId(item.message_id)
+                    await loadMessagesAroundDate(item.message_id, item.message_date)
                 }
 
                 // A gallery row's day: "Sep 29" this year, "Sep 29, 2025" before.
@@ -16708,7 +16712,15 @@
                     stopMessageRefresh()
                 }
 
+                const jumpDateById = new Map()
+                const loadMessagesAroundDate = (messageId, date, externalGuard = null, instant = false, hold = false) => {
+                    if (date) jumpDateById.set(messageId, date)
+                    return loadMessagesAroundId(messageId, externalGuard, instant, hold)
+                }
+
                 const loadMessagesAroundId = async (messageId, externalGuard = null, instant = false, hold = false) => {
+                    const messageDate = typeof jumpDateById !== 'undefined' ? (jumpDateById.get(messageId) || null) : null
+                    if (typeof jumpDateById !== 'undefined') jumpDateById.delete(messageId)
                     if (!selectedChat.value) return false
                     // Same stale-response idiom as selectChat/selectTopic: bump chatVersion so
                     // in-flight polls/loads for the previous view discard themselves, and re-check
@@ -16738,10 +16750,16 @@
                             const data = await response.json()
                             return data.messages || data
                         }
+                        // A date+id cursor has one ordering in both directions. The
+                        // numeric fallback remains for old links that carry only an id.
+                        const cursorDate = messageDate ? `&before_date=${encodeURIComponent(messageDate)}` : ''
+                        const afterCursor = messageDate
+                            ? `after_date=${encodeURIComponent(messageDate)}&after_id=${messageId}`
+                            : `after_id=${messageId}`
                         // The history page includes the target. Newer context is optional.
                         const [windowRows, newer] = await Promise.all([
-                            fetchWindow(`before_id=${messageId + 1}`),
-                            fetchWindow(`after_id=${messageId}`).catch(() => null)
+                            fetchWindow(`before_id=${messageId + 1}${cursorDate}`),
+                            fetchWindow(afterCursor).catch(() => null)
                         ])
                         if (!isCurrentIntent()) return
                         const afterFetchComplete = newer !== null
@@ -16762,6 +16780,10 @@
                         // resetMessagePagination, which clears the flag by design.
                         messageWindowIsContiguous.value = topicId == null && !searchFilters
                         newestMessageId = newestLoadedMessageId()
+                        if (typeof newestMessageCursor !== 'undefined') {
+                            newestMessageCursor = typeof newestLoadedMessage === 'function'
+                                ? messageCursor(newestLoadedMessage()) : null
+                        }
                         hasMoreNewer.value = !afterFetchComplete || afterRows.length === windowLimit
                         // A short after-page proves the window already reaches the newest
                         // message — stay live. Otherwise (full page, or the after-fetch
@@ -17760,8 +17782,12 @@
                     loadingNewer.value = true
                     try {
                         const limit = 50
+                        const cursor = newestMessageCursor || messageCursor(newestLoadedMessage())
+                        const cursorParams = cursor
+                            ? `after_date=${encodeURIComponent(cursor.date)}&after_id=${cursor.id}`
+                            : `after_id=${newestMessageId}`
                         const res = await fetch(
-                            `/api/chats/${encodeURIComponent(chatRef)}/messages?after_id=${newestMessageId}&limit=${limit}${topicParam}${viewerFilterParams()}`,
+                            `/api/chats/${encodeURIComponent(chatRef)}/messages?${cursorParams}&limit=${limit}${topicParam}${viewerFilterParams()}`,
                             { credentials: 'include' }
                         )
                         if (requestSeq !== newerLoadRequestSeq || chatVersion !== myVersion ||
@@ -17787,6 +17813,10 @@
                         }, null)
                         if (newest) {
                             newestMessageId = newest.id
+                            const newestRow = newMessages.find(msg => Number(msg?.id) === newest.id)
+                            if (typeof newestMessageCursor !== 'undefined') {
+                                newestMessageCursor = messageCursor(newestRow) || newestMessageCursor
+                            }
                         }
 
                         if (newMessages.length < limit) {
@@ -18304,7 +18334,7 @@
                     if (!loadedHit) {
                         // The hit is beyond the pages worth walking in one step: load
                         // its window and land instantly, without a visible sweep.
-                        await loadMessagesAroundId(hit.id, current, true)
+                        await loadMessagesAroundDate(hit.id, hit.date, current, true)
                         if (!current()) return
                         await scrollToMessage(hit.id, true)
                         return
@@ -19824,7 +19854,7 @@
                     editedOnly.value = false
                     messageSearchQuery.value = ''
                     chatSearchOpen.value = false
-                    await loadMessagesAroundId(msg.id)
+                    await loadMessagesAroundDate(msg.id, msg.date)
                 }
                 // The pencil in the meta row. A message counts as edited when Telegram
                 // marks it or the archive kept an earlier version, the same rule as the
@@ -23253,6 +23283,7 @@
                         // than ~1000 messages never got their gap filled, and the realtime
                         // poll's near-bottom autoscroll could snap the view back to the
                         // tail mid-fill.
+                        jumpDateById.set(message.id, message.date)
                         await loadMessagesAroundId(
                             message.id,
                             () => jump.current() && jumpRequestSeq === dateJumpRequestSeq
