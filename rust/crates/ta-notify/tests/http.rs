@@ -662,6 +662,8 @@ async fn proxy_delivery_child() {
     assert_eq!(sender.stats().webhook_sent, expected);
 }
 
+/// Regression cover: the client's 5 s total timeout, as in 9.x
+/// (`ClientTimeout(total=5)`), also bounds connect and the body read.
 #[tokio::test]
 async fn sqlite_push_times_out_when_viewer_never_answers() {
     let server = bind().await;
@@ -687,6 +689,8 @@ async fn sqlite_push_times_out_when_viewer_never_answers() {
     peer.abort();
 }
 
+/// Regression cover: the client's 5 s total timeout, as in 9.x
+/// (`ClientTimeout(total=5)`), also bounds connect and the body read.
 #[tokio::test]
 async fn sqlite_push_times_out_when_viewer_stalls_response_body() {
     let server = bind().await;

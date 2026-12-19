@@ -750,9 +750,10 @@ fn show_qr(uri: &str) -> bool {
 }
 
 /// Build the native session of one account from a 9.x Telethon file, which
-/// stays untouched. v10 never holds the 9.x session lock (.tg-archive.lock)
-/// itself, so only a running 9.x refuses the import, never this process or
-/// another v10 process on the same data directory.
+/// stays untouched. A v10 import holds the 9.x session lock (.tg-archive.lock)
+/// only while it imports, and v10 processes first queue on
+/// .tg-archive.import.lock in the same folder. So a v10 process on the same
+/// data directory is waited for, and only a running 9.x refuses the import.
 pub async fn import_telethon(
     ctx: Context<'_>,
     from: String,

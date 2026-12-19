@@ -330,7 +330,10 @@ async fn a_key_still_in_the_write_ahead_log_stops_the_import_until_the_writer_cl
     let names: Vec<_> = fs::read_dir(&sessions)
         .unwrap()
         .map(|e| e.unwrap().file_name())
-        .filter(|n| !n.to_string_lossy().starts_with("telegram_backup.session") && n != LOCK_FILE)
+        .filter(|n| {
+            !n.to_string_lossy().starts_with("telegram_backup.session")
+                && !fs81_is_lock(Path::new(n))
+        })
         .collect();
     assert_eq!(names, ["telegram_backup"]);
 }
@@ -883,7 +886,7 @@ async fn unusable_files_are_refused_without_leaving_a_store() {
     let names: Vec<_> = fs::read_dir(root.path())
         .unwrap()
         .map(|e| e.unwrap().file_name())
-        .filter(|n| n != LOCK_FILE)
+        .filter(|n| !fs81_is_lock(Path::new(n)))
         .collect();
     assert_eq!(names, ["source.session"]);
 }
@@ -1429,10 +1432,12 @@ type Fs81Entry = (PathBuf, Option<Vec<u8>>, std::time::SystemTime);
 
 /// Every entry under `root`, recursively: (relative path, bytes or None for a
 /// directory, mtime). Detects any created, removed or modified file.
-/// The session lock file: an import creates it and never deletes it, as 9.x
-/// does. The lock tests check it on their own.
+/// The session lock file and the v10 queue lock beside it: an import creates
+/// them and never deletes them, as 9.x does its lock. The lock tests check
+/// them on their own.
 fn fs81_is_lock(path: &Path) -> bool {
-    path.file_name().is_some_and(|n| n == LOCK_FILE)
+    path.file_name()
+        .is_some_and(|n| n == LOCK_FILE || n == IMPORT_LOCK_FILE)
 }
 
 fn fs81_tree(root: &Path) -> Vec<Fs81Entry> {
@@ -3172,25 +3177,83 @@ async fn firststart81_a_live_link_moved_to_another_folder_during_the_import_stop
     assert!(!store_dir(&dir).exists());
 }
 
+/// Another v10 start holds the folder through a login check longer than any
+/// fixed retry: this start waits for it and does not report a running 9.x.
 #[cfg(unix)]
 #[tokio::test]
-async fn firststart81_a_concurrent_first_start_waits_when_another_process_briefly_holds_the_lock() {
+async fn firststart81_a_v10_start_holding_the_folder_through_a_slow_login_check_is_waited_for() {
     let root = tempfile::tempdir().unwrap();
-    let dir = root.path().join("brief81");
+    let dir = root.path().join("slow81");
     let [live, ..] = telethon_files(&dir);
     let key = random_key();
     fs81_session(&live, &key).await;
-    let holder = Fs81Lock::hold(root.path());
+    let import = Fs81Lock::hold_named(root.path(), ".tg-archive.import.lock");
+    let session = Fs81Lock::hold(root.path());
+    let held = std::time::Duration::from_millis(2500);
     let releaser = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        drop(holder);
+        tokio::time::sleep(held).await;
+        // As a v10 start ends: the 9.x lock first, then its place in the queue.
+        drop(session);
+        drop(import);
     });
+    let started = std::time::Instant::now();
     let imported = import_if_missing(&dir)
         .await
-        .expect("transient lock holder must not fail first start with LOCK_HELD")
+        .expect("another v10 start must be waited for, not reported as 9.x")
         .expect("import should produce a native store");
+    assert!(started.elapsed() >= held);
     releaser.await.unwrap();
     assert_eq!(imported.auth_key_id, key_id(&key));
+}
+
+/// Only a running 9.x holds `.tg-archive.lock` without the v10 queue lock:
+/// it is refused at once, with nothing copied.
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_a_9x_lock_holder_is_refused_at_once() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("nine81");
+    let [live, ..] = telethon_files(&dir);
+    fs81_session(&live, &random_key()).await;
+    let _nine = Fs81Lock::hold(root.path());
+    let started = std::time::Instant::now();
+    let result = import_if_missing(&dir).await;
+    assert!(
+        matches!(&result, Err(Error::Invalid(m)) if *m == LOCK_HELD),
+        "{result:?}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "a 9.x lock holder must be refused without waiting: {:?}",
+        started.elapsed()
+    );
+    assert!(!store_dir(&dir).exists());
+}
+
+/// `stop` ends the wait for another v10 start, and nothing is staged.
+#[cfg(unix)]
+#[tokio::test]
+async fn firststart81_stop_ends_the_wait_for_another_v10_start() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("stop81");
+    let [live, ..] = telethon_files(&dir);
+    fs81_session(&live, &random_key()).await;
+    let _import = Fs81Lock::hold_named(root.path(), ".tg-archive.import.lock");
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stage_if_missing(
+            &dir,
+            tokio::time::sleep(std::time::Duration::from_millis(200)),
+        ),
+    )
+    .await
+    .expect("stop must end the wait");
+    assert!(
+        matches!(result, Err(Error::Cancelled)),
+        "{:?}",
+        result.err()
+    );
+    assert!(!store_dir(&dir).exists());
 }
 
 #[tokio::test]

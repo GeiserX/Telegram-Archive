@@ -111,7 +111,7 @@ pub async fn import_if_missing(session_path: &Path) -> Result<Option<Imported>> 
 /// yet. The import and session locks stay held until the returned
 /// [`Staged`] is published or dropped; a drop deletes the staged store.
 /// `stop` ends only the wait for another import of the same session folder,
-/// with `Error::Cancelled`.
+/// in this process or another v10 process, with `Error::Cancelled`.
 pub(crate) async fn stage_if_missing(
     session_path: &Path,
     stop: impl Future<Output = ()>,
@@ -145,6 +145,8 @@ pub(crate) async fn stage_if_missing(
         () = stop.as_mut() => return Err(Error::Cancelled),
     };
     let live = session_lock(&files[0], stop.as_mut()).await?;
+    // A v10 start in another process may have published while this one
+    // waited for the import lock.
     if exists(store_dir)? {
         return Ok(None);
     }
@@ -214,16 +216,20 @@ fn busy(e: &Error) -> bool {
 /// The lock file a 9.x that knows it (9.x PR #716 and later) holds in the
 /// folder of its session for as long as it runs.
 const LOCK_FILE: &str = ".tg-archive.lock";
-/// Bounded wait when `.tg-archive.lock` is held: a concurrent v10 first start
-/// in another process releases the lock once its import finishes, while a
-/// running 9.x holds it for its whole lifetime and still fails with `LOCK_HELD`.
-const LOCK_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-const LOCK_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+/// The lock v10 first starts queue on, in the same folder, before they take
+/// [`LOCK_FILE`]. 9.x never takes it, so a start in another v10 process waits
+/// here, with no deadline, until the other start has published or given up,
+/// however long its login check takes. Only then is `LOCK_FILE` tried, once:
+/// whoever holds it then is a running 9.x.
+const IMPORT_LOCK_FILE: &str = ".tg-archive.import.lock";
+/// How often a start polls for [`IMPORT_LOCK_FILE`] that another process holds.
+const IMPORT_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// One import at a time per folder 9.x locks, in this process: a second
 /// handle on the same lock file would find it held and refuse as if 9.x were
-/// running. Sessions in other folders import side by side, so a slow identity
-/// check of one account never holds up another.
+/// running. Other processes queue on [`IMPORT_LOCK_FILE`]. Sessions in other
+/// folders import side by side, so a slow identity check of one account never
+/// holds up another.
 static IMPORTS: std::sync::Mutex<BTreeMap<PathBuf, Weak<tokio::sync::Mutex<()>>>> =
     std::sync::Mutex::new(BTreeMap::new());
 
@@ -280,7 +286,11 @@ struct Live {
     /// The file and its `-wal` as seen right after the lock was taken.
     seen: (Stamp, Stamp),
     /// Kept open for the whole import; `None` where locking is unsupported.
+    /// Declared before `_import`, so it is released first: the next v10
+    /// start in the queue must find it free.
     _lock: Option<fs::File>,
+    /// This start's place at the head of the [`IMPORT_LOCK_FILE`] queue.
+    _import: Option<fs::File>,
 }
 
 /// The real path of the live file `session`: the real file, or, while it is
@@ -307,49 +317,28 @@ fn resolve_live(session: &Path) -> Result<PathBuf> {
 }
 
 /// Take the lock 9.x holds while it runs: `.tg-archive.lock` in the folder
-/// 9.x locks for `session`, the real folder of the real file. The returned
-/// [`Live`] keeps the lock for the whole import, so a 9.x that starts
+/// 9.x locks for `session`, the real folder of the real file. First wait,
+/// until `stop`, for a v10 start in another process to finish with the
+/// folder (see [`IMPORT_LOCK_FILE`]). The returned
+/// [`Live`] keeps both locks for the whole import, so a 9.x that starts
 /// meanwhile refuses to run. Where the file system cannot lock files, 9.x
 /// runs without the lock, and so does the import. An older 9.x takes no
 /// lock, so the best-effort checks run in every case.
 async fn session_lock(session: &Path, stop: impl Future<Output = ()>) -> Result<Live> {
     let real = resolve_live(session)?;
     let folder = real.parent().unwrap_or(&real);
-    let mut options = fs::OpenOptions::new();
-    // Never truncate or delete it: 9.x may hold it, and its existence means
-    // nothing.
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(folder.join(LOCK_FILE))?;
-    let deadline = tokio::time::Instant::now() + LOCK_RETRY_TIMEOUT;
-    let mut stop = std::pin::pin!(stop);
-    let lock = loop {
-        match file.try_lock() {
-            Ok(()) => break Some(file),
-            Err(fs::TryLockError::WouldBlock) => {
-                let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
-                else {
-                    return Err(Error::Invalid(LOCK_HELD));
-                };
-                let wait = remaining.min(LOCK_RETRY_INTERVAL);
-                tokio::select! {
-                    biased;
-                    () = stop.as_mut() => return Err(Error::Cancelled),
-                    () = tokio::time::sleep(wait) => {}
-                }
-            }
-            Err(fs::TryLockError::Error(e)) if locking_unsupported(&e) => {
-                ta_say::err!(
-                    "The session folder cannot lock files, so only best-effort checks can tell whether 9.x is running. Make sure 9.x is stopped."
-                );
-                break None;
-            }
-            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+    let import = wait_lock(lock_file(folder, IMPORT_LOCK_FILE)?, stop).await?;
+    let file = lock_file(folder, LOCK_FILE)?;
+    let lock = match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(fs::TryLockError::WouldBlock) => return Err(Error::Invalid(LOCK_HELD)),
+        Err(fs::TryLockError::Error(e)) if locking_unsupported(&e) => {
+            ta_say::err!(
+                "The session folder cannot lock files, so only best-effort checks can tell whether 9.x is running. Make sure 9.x is stopped."
+            );
+            None
         }
+        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
     };
     // Seen only with the lock held: every candidate must find the live file
     // as it was here, so a write or a restore between candidates stops the
@@ -360,7 +349,42 @@ async fn session_lock(session: &Path, stop: impl Future<Output = ()>) -> Result<
         real,
         seen,
         _lock: lock,
+        _import: import,
     })
+}
+
+fn lock_file(folder: &Path, name: &str) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    // Never truncate or delete it: another process may hold it, and its
+    // existence means nothing.
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok(options.open(folder.join(name))?)
+}
+
+/// Lock `file`, waiting while another process holds it, until `stop`. `None`
+/// where the file system cannot lock files: [`session_lock`] says so once
+/// for `LOCK_FILE`.
+async fn wait_lock(file: fs::File, stop: impl Future<Output = ()>) -> Result<Option<fs::File>> {
+    let mut stop = std::pin::pin!(stop);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => {
+                tokio::select! {
+                    biased;
+                    () = stop.as_mut() => return Err(Error::Cancelled),
+                    () = tokio::time::sleep(IMPORT_LOCK_POLL) => {}
+                }
+            }
+            Err(fs::TryLockError::Error(e)) if locking_unsupported(&e) => return Ok(None),
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
 }
 
 /// Build a new native store for the configured `session_path` (at

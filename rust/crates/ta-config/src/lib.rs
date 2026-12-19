@@ -190,7 +190,8 @@ pub(crate) fn name_shape_problem(name: &str, windows: bool) -> Option<&'static s
     matches!(last, "" | "." | "..").then_some(FILE_NAME)
 }
 
-pub(crate) const LOCK_NAME: &str = "must not name the session lock file .tg-archive.lock";
+pub(crate) const LOCK_NAME: &str =
+    "must not name a session lock file (.tg-archive.lock or .tg-archive.import.lock)";
 
 /// Why `name` cannot name a session store in `dir`, if it cannot. Judge the
 /// joined path, not the name, so a drive prefix or separator in the name
@@ -222,16 +223,19 @@ pub(crate) fn store_name_problem(joined: &str, windows: bool) -> Option<&'static
     if trimmed && last.trim_end_matches(['.', ' ']).is_empty() {
         return Some(FILE_NAME);
     }
-    // The process lock is `.tg-archive.lock` in the session folder. The store
-    // of `x` and of `x.session` is `x`, so either spelling would put the store
-    // on the lock file. Compare without case for case-insensitive file systems.
+    // The process lock is `.tg-archive.lock` in the session folder, and v10
+    // first starts queue on `.tg-archive.import.lock` there. The store of `x`
+    // and of `x.session` is `x`, so either spelling would put the store on a
+    // lock file. Compare without case for case-insensitive file systems.
     let store = last.strip_suffix(".session").unwrap_or(last);
     let store = if trimmed {
         store.trim_end_matches(['.', ' '])
     } else {
         store
     };
-    if store.eq_ignore_ascii_case(".tg-archive.lock") {
+    if store.eq_ignore_ascii_case(".tg-archive.lock")
+        || store.eq_ignore_ascii_case(".tg-archive.import.lock")
+    {
         return Some(LOCK_NAME);
     }
     None
@@ -778,6 +782,8 @@ mod store_name_tests {
             ("C:.tg-archive.lock.session", Some(LOCK_NAME)),
             ("c:.TG-Archive.LOCK", Some(LOCK_NAME)),
             (r"C:\data\session\.tg-archive.lock", Some(LOCK_NAME)),
+            (r"C:\data\session\.tg-archive.import.lock", Some(LOCK_NAME)),
+            ("C:.TG-Archive.Import.Lock.session", Some(LOCK_NAME)),
             ("C:", Some(FILE_NAME)),
             ("C:.", Some(FILE_NAME)),
             ("C:..", Some(FILE_NAME)),
