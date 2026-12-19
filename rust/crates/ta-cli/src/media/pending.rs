@@ -737,6 +737,31 @@ impl Pass<'_> {
         published
     }
 
+    /// The 320 px still for the viewer, as 9.x's retry pass saves it through
+    /// _process_media (telegram_backup.py:3052 and :5537-5549). Telegram's
+    /// own thumbnail comes first for a video. Best effort: the row is done.
+    async fn still(&self, source: &impl Transfer, live: &Live, path: &Path) {
+        let Ok(root) = std::path::absolute(&self.cfg.media_path) else {
+            return;
+        };
+        let telegram = async {
+            let thumb = live.file.thumb.as_ref()?;
+            let temp = tempfile::tempdir().ok()?;
+            let staged = temp.path().join("thumb");
+            match source
+                .save(thumb, &staged, &DownloadOptions::default())
+                .await
+            {
+                Ok(FileOutcome::Saved { bytes }) if Some(bytes) == thumb.expected_bytes => {}
+                _ => return None,
+            }
+            let bytes = tokio::fs::read(&staged).await.ok()?;
+            (Some(bytes.len() as u64) == thumb.expected_bytes).then_some(bytes)
+        };
+        let cache = self.cfg.thumbnail_cache.as_deref();
+        ta_thumbnails::still::pregenerate(&root, cache, path, telegram).await;
+    }
+
     // A concurrent edit may have re-keyed the row during transfer. Only
     // complete the matching retained version, never recreate the old ID.
     async fn complete(&self, row: &Item, stored: StoredFile) -> ta_backup::Result<bool> {
@@ -866,7 +891,11 @@ impl Pass<'_> {
             row.hash = None;
         }
         match self.publish(source, scope, row, &live).await {
-            Ok(stored) => report.downloaded += usize::from(self.complete(row, stored).await?),
+            Ok(stored) => {
+                let path = stored.path.clone();
+                report.downloaded += usize::from(self.complete(row, stored).await?);
+                self.still(source, &live, &path).await;
+            }
             Err(err) if stop(&err) => return Err(err.into()),
             Err(Error::RefreshFile) => report.skipped += 1,
             Err(_) => {

@@ -250,6 +250,18 @@ pub trait Client {
             media::save_bytes(path, bytes).await
         }
     }
+    /// Telegram's own thumbnail for the current message's video, animation
+    /// or round video, when it has a usable one. It is asked for only when
+    /// the file has no 320 px still yet. None skips it, and any failure is
+    /// None: the still then comes from the file itself.
+    fn video_thumb(
+        &mut self,
+        _peer: i64,
+        _message: i64,
+        _document: &Document,
+    ) -> impl Future<Output = Option<Vec<u8>>> + Send {
+        std::future::ready(None)
+    }
     fn pinned(&mut self, peer: i64, limit: usize) -> impl Future<Output = Result<Vec<i64>>> + Send;
     fn folders(&mut self) -> impl Future<Output = Result<Vec<Folder>>> + Send;
 }
@@ -260,6 +272,7 @@ pub struct Archive {
     account: i32,
     owner: i64,
     deduplicate: bool,
+    thumbnail_cache: Option<PathBuf>,
     /// Turns true when the flag reset of a sweep that panicked or was
     /// dropped has finished. A receiver can be cloned, so a dropped wait
     /// leaves it for the next one.
@@ -367,6 +380,7 @@ impl Archive {
             owner,
             account,
             deduplicate: true,
+            thumbnail_cache: None,
             cut: Mutex::new(None),
         })
     }
@@ -375,6 +389,13 @@ impl Archive {
     /// each file at its chat path. On by default.
     pub fn deduplicate_media(mut self, on: bool) -> Self {
         self.deduplicate = on;
+        self
+    }
+
+    /// THUMBNAIL_CACHE_DIR as the viewer reads it, where a stored file's
+    /// 320 px still is saved. None means `<media>/.thumbs`.
+    pub fn thumbnail_cache(mut self, dir: Option<PathBuf>) -> Self {
+        self.thumbnail_cache = dir;
         self
     }
 

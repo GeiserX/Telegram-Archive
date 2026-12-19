@@ -13,6 +13,8 @@ pub(super) struct Attachment {
     pub name: String,
     pub attrs: Value,
     download: Download,
+    /// Telegram's own thumbnail of a video, animation or round video.
+    thumb: Option<Download>,
     document: Option<Document>,
     youtube: bool,
 }
@@ -41,6 +43,7 @@ impl Attachment {
         };
         let max = i64::MAX as u64;
         let mut original = None;
+        let mut thumb = None;
         let (id, download, payload) = if let Some(e::Photo::Photo(p)) = photo {
             let sizes = p
                 .sizes
@@ -69,6 +72,7 @@ impl Attachment {
                     _=>return None,
                 })
             }).collect::<Vec<_>>();
+            thumb = Download::video_thumb(d);
             (
                 d.id,
                 Download::document(d, max).ok()?,
@@ -103,6 +107,7 @@ impl Attachment {
             name,
             attrs,
             download,
+            thumb: thumb.filter(|_| matches!(kind, "video" | "animation" | "video_note")),
             document,
             youtube: doc.is_some() && url.is_some_and(|u| ta_messages::is_youtube_url(u)),
         })
@@ -217,7 +222,24 @@ impl Attachment {
         };
         // A live download has no time limit. DOWNLOAD_TIMEOUT_SECONDS applies
         // to the backup only, as in 9.x, whose listener downloads without one.
-        transfer.await
+        let file = transfer.await?;
+        // The 320 px still for the viewer, as 9.x's listener saves it after a
+        // download (listener.py:1501-1510). Best effort, and the file stays.
+        let telegram = async {
+            match (listener.telegram.as_ref(), &self.thumb, &self.document) {
+                (Some(tg), Some(thumb), _) => tg.read_small(thumb).await,
+                (None, Some(_), Some(doc)) => client.video_thumb(chat, id, doc).await,
+                _ => None,
+            }
+        };
+        ta_thumbnails::still::pregenerate(
+            &listener.config.base.media_path,
+            listener.config.base.thumbnail_cache.as_deref(),
+            Path::new(&file.path),
+            telegram,
+        )
+        .await;
+        Some(file)
     }
 }
 

@@ -307,6 +307,40 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// The backup saves a downloaded file's still where the viewer looks for
+    /// it, with THUMBNAIL_CACHE_DIR unset, set with spaces around it, or blank.
+    #[tokio::test]
+    async fn backup_and_viewer_resolve_one_cache_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backup = tmp.path().join("backups");
+        std::fs::create_dir_all(backup.join("media/7")).unwrap();
+        let thumbs = tmp.path().join("thumbs");
+        for configured in [
+            None,
+            Some(format!("  {}  ", thumbs.display())),
+            Some(" ".into()),
+        ] {
+            let mut env = vec![("BACKUP_PATH".to_owned(), backup.display().to_string())];
+            if let Some(value) = configured {
+                env.push(("THUMBNAIL_CACHE_DIR".to_owned(), value));
+            }
+            let lookup = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+            let options = crate::options(lookup("BACKUP_PATH").map(Into::into), lookup);
+            let media = options.media_root.canonicalize().unwrap();
+            let viewer = Cache::new(Some(&media), options.thumbnail_cache.as_deref())
+                .destination(&media, Path::new("7/clip.mp4"))
+                .await
+                .unwrap();
+            let config = ta_config::Config::from_map(env.clone()).unwrap();
+            let saved = ta_export::media::StillCache::open(
+                &config.media_path,
+                config.thumbnail_cache.as_deref(),
+            )
+            .unwrap();
+            assert_eq!(viewer, saved.path().join("320/7/clip.mp4.webp"));
+        }
+    }
+
     /// A media root with chat 7's `clip.mp4` linking into `_shared`, and an
     /// old 400px still keyed by its stem.
     #[cfg(unix)]

@@ -100,7 +100,8 @@ pub async fn sweep(
         &config.account.label,
     )
     .await?
-    .deduplicate_media(config.base.deduplicate_media);
+    .deduplicate_media(config.base.deduplicate_media)
+    .thumbnail_cache(config.base.thumbnail_cache.clone());
     let store = Store {
         db,
         account: archive.account_id(),
@@ -724,6 +725,39 @@ impl<S: Source> Client for TelegramClient<'_, S> {
         }
         self.report.downloads += 1;
         Ok(())
+    }
+
+    // One plain read of a small file: no reference refresh and no retry.
+    // A failure here never counts against the sweep.
+    async fn video_thumb(
+        &mut self,
+        chat: i64,
+        message: i64,
+        document: &Document,
+    ) -> Option<Vec<u8>> {
+        let h = self.history.as_ref()?;
+        let (id, file) = h.current.as_ref()?;
+        if h.chat != chat || *id != message || file.id != document.id {
+            return None;
+        }
+        let thumb = file.thumb.as_ref()?;
+        let temp = tempfile::tempdir().ok()?;
+        let path = temp.path().join("thumb");
+        let saved = self
+            .source
+            .save(
+                thumb,
+                &path,
+                &ta_telegram::DownloadOptions::default(),
+                self.config.base.media.media_flood_sleep_threshold,
+            )
+            .await;
+        if !matches!(saved, Ok(ta_telegram::FileOutcome::Saved { bytes }) if Some(bytes) == thumb.expected_bytes)
+        {
+            return None;
+        }
+        let bytes = tokio::fs::read(&path).await.ok()?;
+        (Some(bytes.len() as u64) == thumb.expected_bytes).then_some(bytes)
     }
 
     async fn pinned(&mut self, chat: i64, limit: usize) -> Result<Vec<i64>> {

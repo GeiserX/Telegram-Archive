@@ -133,6 +133,19 @@ impl Backup<'_> {
             .await
     }
 
+    /// Read a small file, such as a thumbnail, whole. One plain read, with
+    /// no reference refresh and no retry. Any failure is None.
+    pub async fn read_small(&self, source: &Download) -> Option<Vec<u8>> {
+        let temp = tempfile::tempdir().ok()?;
+        let path = temp.path().join("small");
+        match self.download(source, &path).await {
+            Ok(FileOutcome::Saved { bytes }) if Some(bytes) == source.expected_bytes => {}
+            _ => return None,
+        }
+        let bytes = tokio::fs::read(&path).await.ok()?;
+        (Some(bytes.len() as u64) == source.expected_bytes).then_some(bytes)
+    }
+
     /// All transports share one private staging path. Dropping this future
     /// drops outstanding reads and unlinks the staging path before publication.
     pub async fn download_with(
@@ -351,6 +364,41 @@ impl Download {
             dc: Some(document.dc_id),
             expected_bytes: Some(size),
             max_bytes,
+        })
+    }
+
+    /// Telegram's own thumbnail for a video, animation or round video: the
+    /// largest plain or progressive size at least 200 px on its longer side.
+    /// Stripped and smaller sizes are placeholders too soft for a still.
+    /// A progressive size's largest byte offset is its length.
+    pub fn video_thumb(document: &tl::types::Document) -> Option<Self> {
+        use tl::enums::PhotoSize;
+        let (_, size, thumb_size) = document
+            .thumbs
+            .iter()
+            .flatten()
+            .filter_map(|item| {
+                let (w, h, size) = match item {
+                    PhotoSize::Size(s) => (s.w, s.h, s.size),
+                    PhotoSize::Progressive(s) => (s.w, s.h, *s.sizes.iter().max()?),
+                    _ => return None,
+                };
+                let side = w.max(h);
+                (side >= 200 && size > 0).then(|| (side, size as u64, item.r#type()))
+            })
+            // The first of equal sizes, as 9.x's max() picks it.
+            .reduce(|best, next| if next.0 > best.0 { next } else { best })?;
+        Some(Self {
+            location: tl::types::InputDocumentFileLocation {
+                id: document.id,
+                access_hash: document.access_hash,
+                file_reference: document.file_reference.clone(),
+                thumb_size,
+            }
+            .into(),
+            dc: Some(document.dc_id),
+            expected_bytes: Some(size),
+            max_bytes: size,
         })
     }
 
