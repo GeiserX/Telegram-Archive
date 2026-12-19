@@ -133,18 +133,18 @@ impl Snapshot {
                         Param::Text(s) => query.bind(s),
                     };
                 }
-                query
-                    .fetch_all(&mut **$tx)
-                    .await?
-                    .iter()
-                    .map(|r| {
-                        Ok((
-                            $account(r)?,
-                            r.try_get::<i64, _>(1)?,
-                            r.try_get::<i64, _>(2)?,
-                        ))
-                    })
-                    .collect()
+                // Stream rows into compact keys. Buffering every driver row
+                // first costs several hundred bytes per key at peak.
+                let mut rows = query.fetch(&mut **$tx);
+                let mut out = Vec::new();
+                while let Some(r) = futures_util::TryStreamExt::try_next(&mut rows).await? {
+                    out.push((
+                        $account(&r)?,
+                        r.try_get::<i64, _>(1)?,
+                        r.try_get::<i64, _>(2)?,
+                    ));
+                }
+                Ok(out)
             }};
         }
         match &mut self.tx {
@@ -245,6 +245,9 @@ impl Snapshot {
         filter: Selection,
         after: Option<Key>,
     ) -> sqlx::Result<(Vec<Value>, Option<Key>)> {
+        // Changed exports page through `changed_keys`; this cursor has no
+        // change filter.
+        debug_assert!(filter.changed.is_none());
         let backup = filter.account.is_none();
         let mut sql = format!("{} WHERE TRUE", parent_select(backup));
         let mut args = Vec::new();
