@@ -19,7 +19,10 @@ use storage::{Target, db_error, with_db};
 use ta_command::{
     Context, Environment, Failure, HandlerResult, Handlers, Import, Merge, optional_id,
 };
-use ta_schedule::{runtime::DEFAULT_HEARTBEAT_FILE, status::heartbeat_file_fresh};
+use ta_schedule::{
+    runtime::{DEFAULT_HEARTBEAT_FILE, write_heartbeat},
+    status::heartbeat_file_fresh,
+};
 
 struct Commands;
 
@@ -40,8 +43,18 @@ impl Handlers for Commands {
         // viewer started before the first backup cannot verify the database.
         let root = ta_config::backup_path(env.get("BACKUP_PATH"))
             .map_err(|_| Failure::failed("Invalid BACKUP_PATH."))?;
+        // The container launcher migrates before the scheduler writes its
+        // heartbeat, and the image's health check reads only that file. Keep
+        // it fresh while SQLite works, so a long first-start migrate is not
+        // reported unhealthy. A migrate that stops working lets it go stale.
+        let beat = (env.get("TA_CONTAINER_MIGRATE") == Some("1"))
+            .then(|| migrate_heartbeat(heartbeat(env).to_owned()));
         with_db(env, async |db| {
-            let migrated = db.migrate_report().await.map_err(db_error)?;
+            let migrated = match beat {
+                Some(beat) => db.migrate_report_with_progress(beat).await,
+                None => db.migrate_report().await,
+            }
+            .map_err(db_error)?;
             // `migrate` returns before the root is created. A failure here
             // leaves the migration's result unchanged.
             let _ = std::fs::create_dir_all(&root);
@@ -221,6 +234,22 @@ impl Handlers for Commands {
 
 fn heartbeat(env: &Environment) -> &str {
     env.get("HEARTBEAT_FILE").unwrap_or(DEFAULT_HEARTBEAT_FILE)
+}
+
+/// Well inside the health check's default 180 s heartbeat age.
+const MIGRATE_HEARTBEAT_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Rewrite the heartbeat file at most every [MIGRATE_HEARTBEAT_EVERY].
+fn migrate_heartbeat(path: String) -> impl FnMut() + Send + 'static {
+    let mut last: Option<std::time::Instant> = None;
+    move || {
+        if last.is_none_or(|at| at.elapsed() >= MIGRATE_HEARTBEAT_EVERY) {
+            last = Some(std::time::Instant::now());
+            // The heartbeat is advisory. A failed write must not fail the
+            // migration; the health check then reports the stale file.
+            let _ = write_heartbeat(&path, Utc::now().timestamp());
+        }
+    }
 }
 
 // Liveness must work even when the archive or configuration is unavailable.
