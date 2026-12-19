@@ -202,13 +202,32 @@ async fn a_migrated_postgres_archive_is_verified_before_the_first_backup() {
         .execute(&admin)
         .await
         .unwrap();
+    sqlx::query("CREATE TABLE alt_identity.alembic_version (version_num VARCHAR(32) PRIMARY KEY)")
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO alt_identity.alembic_version (version_num) VALUES ($1)")
+        .bind(ta_db::HEAD)
+        .execute(&admin)
+        .await
+        .unwrap();
     admin.close().await;
     let alt_url = format!("postgresql://alt_identity@localhost/identity_test?host={socket}");
     let alt = Database::connect(&alt_url).await.unwrap();
-    alt.migrate().await.unwrap();
     assert_eq!(
         alt.backup_database_matches(root.path()).await.unwrap(),
         Some(false)
+    );
+    let alt_root = tempfile::tempdir().unwrap();
+    alt.record_backup_database(alt_root.path()).await.unwrap();
+    let alt_marker: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(alt_root.path().join(".telegram-archive-database.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(alt_marker["schema"], "alt_identity");
+    assert_eq!(
+        alt.backup_database_matches(alt_root.path()).await.unwrap(),
+        Some(true)
     );
     alt.close().await;
 }
